@@ -11,6 +11,7 @@ use reqwest::StatusCode;
 mod assertion;
 mod credential;
 mod endpoints;
+mod evidence;
 mod identity;
 mod management;
 mod onboarding;
@@ -20,6 +21,10 @@ mod workload;
 
 pub use credential::{
     Credential, MAX_LOCAL_FILE_BYTES, PublicCredential, read_bounded, refuse_shared_file,
+};
+pub use evidence::{
+    EvidenceError, SignedEvidence, canonical_evidence_record_content,
+    canonical_evidence_transition_content, sign_evidence_content,
 };
 pub use onboarding::PreparedOnboarding;
 pub use transport::{
@@ -2697,5 +2702,323 @@ mod tests {
         server.join().unwrap();
         let expected_padding = "x".repeat(padding_len);
         assert_eq!(value["p"].as_str(), Some(expected_padding.as_str()));
+    }
+
+    const EVIDENCE_RECORD_REQUEST: &str = include_str!(
+        "../../../api/production-consumer-v1/fixtures/positive/evidence-record-request.json"
+    );
+    const EVIDENCE_RECORD_RESPONSE: &str = include_str!(
+        "../../../api/production-consumer-v1/fixtures/positive/evidence-record-response.json"
+    );
+    const EVIDENCE_TRANSITION_REQUEST: &str = include_str!(
+        "../../../api/production-consumer-v1/fixtures/positive/evidence-transition-request.json"
+    );
+    const EVIDENCE_TRANSITION_RESPONSE: &str = include_str!(
+        "../../../api/production-consumer-v1/fixtures/positive/evidence-transition-response.json"
+    );
+
+    fn evidence_client(address: &std::net::SocketAddr) -> ConsumerClient {
+        ConsumerClient::new(
+            &format!("http://{address}"),
+            Some("https://public.example.test/api/v1/token"),
+            evidence::tests::fixture_credential(),
+            Duration::from_secs(5),
+        )
+        .unwrap()
+    }
+
+    fn header_present(headers: &str, name: &str) -> bool {
+        headers
+            .lines()
+            .any(|line| line.to_ascii_lowercase().starts_with(&format!("{name}:")))
+    }
+
+    /// The record route receives exactly the contract fixture: signed by the client's own key,
+    /// with the content's delivery key as the only Idempotency-Key and no contribution headers.
+    #[tokio::test(flavor = "current_thread")]
+    async fn evidence_record_reaches_the_records_route_signed_with_the_content_key() {
+        let signed: Value = serde_json::from_str(EVIDENCE_RECORD_REQUEST).unwrap();
+        let receipt: Value = serde_json::from_str(EVIDENCE_RECORD_RESPONSE).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let expected = signed.clone();
+        let answer = receipt.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let server = serve_until(listener, Arc::clone(&stop), move |stream| {
+            let (headers, body) = read_request(&stream);
+            if headers.starts_with("POST /api/v1/token HTTP/1.1") {
+                return respond(stream, "200 OK", token_body("rt1_evidence", 600));
+            }
+            assert!(
+                headers.starts_with("POST /api/v1/evidence/records HTTP/1.1"),
+                "{headers}"
+            );
+            assert_eq!(bearer_token(&headers), "rt1_evidence");
+            assert_eq!(idempotency_header(&headers), "Kq3yN0b2fGx7TzA1pLw9cE");
+            assert!(!header_present(&headers, "expected-participation-epoch"));
+            assert!(!header_present(&headers, "owner-presentation-grant-id"));
+            assert_eq!(body, expected);
+            respond(stream, "200 OK", answer.clone());
+        });
+        let client = evidence_client(&address);
+        let result = client
+            .submit_evidence_record(&evidence::tests::unsigned_record(&signed))
+            .await
+            .unwrap();
+        assert_eq!(result, receipt);
+        stop.store(true, Ordering::SeqCst);
+        server.join().unwrap();
+    }
+
+    /// A 401 drops the cached token and resends once; the signed body and its delivery key are
+    /// identical on both attempts, so the retry is the same delivery.
+    #[tokio::test(flavor = "current_thread")]
+    async fn evidence_transition_retries_one_401_with_the_same_body_and_key() {
+        let signed: Value = serde_json::from_str(EVIDENCE_TRANSITION_REQUEST).unwrap();
+        let receipt: Value = serde_json::from_str(EVIDENCE_TRANSITION_RESPONSE).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let expected = signed.clone();
+        let answer = receipt.clone();
+        let server = std::thread::spawn(move || {
+            let mut deliveries = Vec::new();
+            for (token, status) in [("rt1_stale", "401 Unauthorized"), ("rt1_fresh", "200 OK")] {
+                let (stream, _) = listener.accept().unwrap();
+                let (headers, _) = read_request(&stream);
+                assert!(headers.starts_with("POST /api/v1/token HTTP/1.1"));
+                respond(stream, "200 OK", token_body(token, 600));
+                let (stream, _) = listener.accept().unwrap();
+                let (headers, body) = read_request(&stream);
+                assert!(headers.starts_with("POST /api/v1/evidence/transitions HTTP/1.1"));
+                assert_eq!(bearer_token(&headers), token);
+                deliveries.push((idempotency_header(&headers), body));
+                if token == "rt1_stale" {
+                    respond(stream, status, json!({"code": "invalid-token"}));
+                } else {
+                    respond(stream, status, answer.clone());
+                }
+            }
+            for (key, body) in &deliveries {
+                assert_eq!(key, "Wd9XyZ1aB3cD5eF7gH9iJ1");
+                assert_eq!(body, &expected);
+            }
+        });
+        let result = evidence_client(&address)
+            .submit_evidence_transition(&evidence::tests::unsigned_transition(&signed))
+            .await
+            .unwrap();
+        assert_eq!(result, receipt);
+        server.join().unwrap();
+    }
+
+    /// Every problem the evidence routes answer reaches the caller as the crate's typed HTTP
+    /// error with its contract status and code, without a retry (only 401 retries).
+    #[tokio::test(flavor = "current_thread")]
+    async fn evidence_problem_codes_surface_as_typed_http_errors() {
+        let signed: Value = serde_json::from_str(EVIDENCE_RECORD_REQUEST).unwrap();
+        let unsigned = evidence::tests::unsigned_record(&signed);
+        for code in [
+            "malformed-request",
+            "evidence-scope-refused",
+            "evidence-record-not-found",
+            "idempotency-conflict",
+            "evidence-record-conflict",
+            "evidence-transition-forbidden",
+            "membership-not-admitted",
+            "contextual-evidence-unconfigured",
+            "evidence-record-invalid",
+            "evidence-signature-refused",
+            "evidence-unavailable",
+        ] {
+            let status = problem::canonical_status(code).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let submits = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&submits);
+            let stop = Arc::new(AtomicBool::new(false));
+            let server = serve_until(listener, Arc::clone(&stop), move |stream| {
+                let (headers, _) = read_request(&stream);
+                if headers.starts_with("POST /api/v1/token HTTP/1.1") {
+                    return respond(stream, "200 OK", token_body("rt1_problem", 600));
+                }
+                counted.fetch_add(1, Ordering::SeqCst);
+                respond_with_retry_after(
+                    stream,
+                    &format!("{status} Problem"),
+                    json!({"code": code, "detail": "refused"}),
+                    7,
+                );
+            });
+            let outcome = evidence_client(&address)
+                .submit_evidence_record(&unsigned)
+                .await;
+            stop.store(true, Ordering::SeqCst);
+            server.join().unwrap();
+            match outcome {
+                Err(EvidenceError::Client(Error::Http {
+                    status: received,
+                    code: Some(received_code),
+                    retry_after,
+                    ..
+                })) => {
+                    assert_eq!(received.as_u16(), status, "{code}");
+                    assert_eq!(received_code, code);
+                    assert_eq!(retry_after, Some(7), "{code}");
+                }
+                other => panic!("{code}: {other:?}"),
+            }
+            assert_eq!(submits.load(Ordering::SeqCst), 1, "{code}");
+        }
+    }
+
+    /// Evidence input refusals happen before any token exchange and name the input member, never
+    /// the credential; only a broken credential is reported as one.
+    #[tokio::test(flavor = "current_thread")]
+    async fn evidence_input_refusals_name_the_input_not_the_credential() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let client = evidence_client(&listener.local_addr().unwrap());
+        let record: Value = serde_json::from_str(EVIDENCE_RECORD_REQUEST).unwrap();
+        let transition: Value = serde_json::from_str(EVIDENCE_TRANSITION_REQUEST).unwrap();
+        let unsigned = evidence::tests::unsigned_record(&record);
+        let mutate = |edit: &dyn Fn(&mut Value)| {
+            let mut value = unsigned.clone();
+            edit(&mut value);
+            value
+        };
+        let record_cases = [
+            (mutate(&|v| v["kind"] = json!("reputation-score")), "`kind`"),
+            (
+                mutate(&|v| v["content"]["score"] = json!(5)),
+                "`content.score`",
+            ),
+            (
+                mutate(&|v| {
+                    v["content"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("upstream_fact");
+                }),
+                "`content.upstream_fact`",
+            ),
+            (
+                mutate(&|v| v["content"]["envelope"]["key_epoch"] = json!(-1)),
+                "`content.envelope.key_epoch`",
+            ),
+            (
+                mutate(&|v| v["content"]["envelope"]["occurred_at"] = json!(1.5)),
+                "`content.envelope.occurred_at`",
+            ),
+            (
+                mutate(&|v| v["content"]["envelope"]["contexts"][0]["extra"] = json!("x")),
+                "`content.envelope.contexts[0].extra`",
+            ),
+            (
+                mutate(&|v| v["content"]["envelope"]["idempotency_key"] = json!("short")),
+                "`content.envelope.idempotency_key`",
+            ),
+            (
+                mutate(&|v| v["content"]["envelope"]["actor_handle"] = Value::Null),
+                "`content.envelope.actor_handle`",
+            ),
+            (
+                mutate(&|v| v["signature_hex"] = json!("00")),
+                "`signature_hex`",
+            ),
+            (
+                mutate(&|v| {
+                    v.as_object_mut().unwrap().remove("retention");
+                }),
+                "`retention`",
+            ),
+            (json!([]), "evidence request"),
+        ];
+        for (input, member) in record_cases {
+            match client.submit_evidence_record(&input).await {
+                Err(EvidenceError::Input(message)) => {
+                    assert!(message.contains(member), "{member}: {message}");
+                    assert!(!message.contains("credential"), "{message}");
+                }
+                other => panic!("{member}: {other:?}"),
+            }
+        }
+        let mut target = evidence::tests::unsigned_transition(&transition);
+        target["content"]["target"]["custodian"] = json!("application-example");
+        let mut body_key = evidence::tests::unsigned_transition(&transition);
+        body_key["idempotency_key"] = json!("Wd9XyZ1aB3cD5eF7gH9iJ1");
+        for (input, member) in [
+            (target, "`content.target.custodian`"),
+            (body_key, "`idempotency_key`"),
+        ] {
+            match client.submit_evidence_transition(&input).await {
+                Err(EvidenceError::Input(message)) => {
+                    assert!(message.contains(member), "{member}: {message}");
+                    assert!(!message.contains("credential"), "{message}");
+                }
+                other => panic!("{member}: {other:?}"),
+            }
+        }
+        let bearer = AssertionBearer::new("https://example.test", Duration::from_secs(1)).unwrap();
+        let signed = SignedEvidence::from_signed_transition(&transition).unwrap();
+        assert!(matches!(
+            bearer
+                .submit_evidence_record("client-one", "header.payload.signature", &signed)
+                .await,
+            Err(EvidenceError::Input(message)) if !message.contains("credential")
+        ));
+        let broken: Credential = serde_json::from_value(json!({
+            "client_id": "client-one", "key_id": "key-one", "seed": "too-short"
+        }))
+        .unwrap();
+        assert!(matches!(
+            SignedEvidence::sign_record(&broken, &unsigned),
+            Err(EvidenceError::Client(Error::InvalidCredential))
+        ));
+        assert!(
+            listener
+                .accept()
+                .is_err_and(|error| error.kind() == ErrorKind::WouldBlock),
+            "a refused submission reached the network"
+        );
+    }
+
+    /// The assertion bearer sends a request signed elsewhere unchanged, once, with its key.
+    #[tokio::test(flavor = "current_thread")]
+    async fn assertion_bearer_submits_presigned_evidence_once() {
+        let signed: Value = serde_json::from_str(EVIDENCE_RECORD_REQUEST).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let expected = signed.clone();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let (headers, _) = read_request(&stream);
+            assert!(headers.starts_with("POST /api/v1/token HTTP/1.1"));
+            respond(stream, "200 OK", token_body("rt1_once", 600));
+            let (stream, _) = listener.accept().unwrap();
+            let (headers, body) = read_request(&stream);
+            assert!(headers.starts_with("POST /api/v1/evidence/records HTTP/1.1"));
+            assert_eq!(idempotency_header(&headers), "Kq3yN0b2fGx7TzA1pLw9cE");
+            assert_eq!(body, expected);
+            respond(stream, "401 Unauthorized", json!({"code": "invalid-token"}));
+        });
+        let bearer =
+            AssertionBearer::new(&format!("http://{address}"), Duration::from_secs(5)).unwrap();
+        let presigned = SignedEvidence::from_signed_record(&signed).unwrap();
+        let outcome = bearer
+            .submit_evidence_record(
+                "application-example",
+                "header.payload.signature",
+                &presigned,
+            )
+            .await;
+        assert!(
+            matches!(
+                outcome,
+                Err(EvidenceError::Client(Error::Http { status, .. }))
+                    if status == StatusCode::UNAUTHORIZED
+            ),
+            "{outcome:?}"
+        );
+        server.join().unwrap();
     }
 }

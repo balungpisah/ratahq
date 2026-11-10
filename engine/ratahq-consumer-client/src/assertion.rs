@@ -6,7 +6,9 @@ use std::time::Duration;
 use url::Url;
 
 use crate::{
-    AssertionBearer, AssertionGrant, Error, PassportQuery, endpoints,
+    AssertionBearer, AssertionGrant, Error, EvidenceError, PassportQuery, SignedEvidence,
+    endpoints,
+    evidence::EvidenceRoute,
     transport::{
         ExchangedToken, PostHeaders, build_http_client, exchange_assertion, now, send_get,
         send_post, send_public_post, write_key,
@@ -89,6 +91,60 @@ impl AssertionBearer {
             },
         )
         .await
+    }
+
+    /// Submit an evidence record signed where the seed lives (see
+    /// [`SignedEvidence::from_signed_record`]). One exchange, one request, no retry.
+    pub async fn submit_evidence_record(
+        &self,
+        client_id: &str,
+        assertion: &str,
+        signed: &SignedEvidence,
+    ) -> Result<Value, EvidenceError> {
+        self.submit_evidence(client_id, assertion, signed, EvidenceRoute::Record)
+            .await
+    }
+
+    /// Submit an evidence lifecycle transition signed where the seed lives.
+    pub async fn submit_evidence_transition(
+        &self,
+        client_id: &str,
+        assertion: &str,
+        signed: &SignedEvidence,
+    ) -> Result<Value, EvidenceError> {
+        self.submit_evidence(client_id, assertion, signed, EvidenceRoute::Transition)
+            .await
+    }
+
+    async fn submit_evidence(
+        &self,
+        client_id: &str,
+        assertion: &str,
+        signed: &SignedEvidence,
+        route: EvidenceRoute,
+    ) -> Result<Value, EvidenceError> {
+        if signed.route() != route {
+            return Err(EvidenceError::Input(match route {
+                EvidenceRoute::Record => "a transition request is not an evidence record".into(),
+                EvidenceRoute::Transition => {
+                    "a record request is not an evidence transition".into()
+                }
+            }));
+        }
+        let url = endpoints::evidence_url(&self.origin, route)?;
+        Ok(self
+            .post_once(
+                client_id,
+                assertion,
+                &url,
+                signed.body(),
+                PostHeaders {
+                    idempotency_key: Some(signed.idempotency_key()),
+                    expected_epoch: None,
+                    owner_presentation_grant_id: None,
+                },
+            )
+            .await?)
     }
 
     pub async fn get_dispute_state(

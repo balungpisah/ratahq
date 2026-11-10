@@ -4,7 +4,7 @@ mod cli_commands;
 
 use cli_commands::Command;
 use ratahq_consumer_client::{
-    ConsumerClient, Credential, HistoryFilter, PassportQuery, PreparedOnboarding,
+    ConsumerClient, Credential, HistoryFilter, PassportQuery, PreparedOnboarding, SignedEvidence,
     normalize_consumer_history_query,
 };
 use serde_json::Value;
@@ -26,6 +26,10 @@ const USAGE: &str = r#"usage:
   ratahq-consumer get-client-lifecycle-operation --base-url <origin> --credential <file> --operation-id <id>
   ratahq-consumer submit-typed-claim --base-url <origin> --credential <file> --input <file|-> --expected-participation-epoch <n> --owner-presentation-grant-id <id> [--idempotency-key <key>]
   ratahq-consumer submit-lifecycle-event --base-url <origin> --credential <file> --input <file|-> --expected-participation-epoch <n> [--idempotency-key <key>]
+  ratahq-consumer submit-evidence-record --base-url <origin> --credential <file> --input <file|->
+  ratahq-consumer submit-evidence-transition --base-url <origin> --credential <file> --input <file|->
+  ratahq-consumer sign-evidence-record --credential <file> --input <file|->
+  ratahq-consumer sign-evidence-transition --credential <file> --input <file|->
   ratahq-consumer get-dispute-state --base-url <origin> --credential <file> --claim-id <id>
   ratahq-consumer get-management-dispute-state --base-url <origin> --credential <file> --application-id <id> --claim-id <id>
   ratahq-consumer get-application-roster --base-url <origin> --credential <file> --application-id <id>
@@ -50,6 +54,8 @@ environment:
 --base-url is https://host[:port], or http:// to a loopback host (tunnel or local proxy), written canonically. --token-audience defaults to <base-url>/api/v1/token; with an https base URL it must be that same endpoint, and only a loopback base URL may name the public edge it tunnels to.
 
 --input (file or - for stdin) is read up to 4 MiB; credential and prepared-request files up to 64 KiB.
+
+Evidence --input is the unsigned request: {kind, content, provenance, authority, protected_references, retention} for a record, {content, provenance} for a transition. The client writes the content's canonical bytes, signs them with the credential's key, and sends the content's own idempotency_key as the Idempotency-Key. sign-evidence-* prints the signed request without sending it.
 
 Onboard writes <credential>.onboard.<application-id>.json (or --prepared-request) before HTTP so a lost response can be retried after process restart without changing the service fingerprint. Keep that file until the operation is observed.
 "#;
@@ -185,6 +191,27 @@ async fn dispatch(args: &[String], stdin: &mut impl Read) -> Result<Value, Strin
                     .await
                     .map_err(|e| e.to_string())
             }
+        }
+        Command::SubmitEvidenceRecord | Command::SubmitEvidenceTransition => {
+            let unsigned = read_json_input(&flags, stdin)?;
+            let client = client(&flags, credential()?)?;
+            if command == Command::SubmitEvidenceRecord {
+                client.submit_evidence_record(&unsigned).await
+            } else {
+                client.submit_evidence_transition(&unsigned).await
+            }
+            .map_err(|e| e.to_string())
+        }
+        Command::SignEvidenceRecord | Command::SignEvidenceTransition => {
+            let unsigned = read_json_input(&flags, stdin)?;
+            let credential = credential()?;
+            if command == Command::SignEvidenceRecord {
+                SignedEvidence::sign_record(&credential, &unsigned)
+            } else {
+                SignedEvidence::sign_transition(&credential, &unsigned)
+            }
+            .map(|signed| signed.body().clone())
+            .map_err(|e| e.to_string())
         }
         Command::GetDisputeState => client(&flags, credential()?)?
             .get_dispute_state(req(&flags, "claim-id")?)
@@ -1133,5 +1160,185 @@ mod tests {
         server.join().unwrap();
         std::fs::remove_file(&credential).unwrap();
         std::fs::remove_file(&sidecar).unwrap();
+    }
+
+    const EVIDENCE_RECORD_REQUEST: &str = include_str!(
+        "../../../api/production-consumer-v1/fixtures/positive/evidence-record-request.json"
+    );
+    const EVIDENCE_TRANSITION_REQUEST: &str = include_str!(
+        "../../../api/production-consumer-v1/fixtures/positive/evidence-transition-request.json"
+    );
+    const EVIDENCE_TRANSITION_RESPONSE: &str = include_str!(
+        "../../../api/production-consumer-v1/fixtures/positive/evidence-transition-response.json"
+    );
+
+    /// A private credential file holding the contract fixtures' illustrative key (seed `[12; 32]`)
+    /// and an unsigned-input file; both removed on drop.
+    struct EvidenceFiles {
+        credential: std::path::PathBuf,
+        input: std::path::PathBuf,
+    }
+
+    impl EvidenceFiles {
+        fn new(label: &str, unsigned: &Value) -> Self {
+            let base = std::env::temp_dir().join(format!(
+                "ratahq-cli-evidence-{label}-{}",
+                std::process::id()
+            ));
+            let files = Self {
+                credential: base.with_extension("credential.json"),
+                input: base.with_extension("input.json"),
+            };
+            let _ = std::fs::remove_file(&files.credential);
+            let credential: Credential = serde_json::from_value(serde_json::json!({
+                "client_id": "application-example",
+                "key_id": "key-example",
+                "seed": "DAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAw",
+            }))
+            .unwrap();
+            credential.save_new(&files.credential).unwrap();
+            std::fs::write(&files.input, serde_json::to_vec(unsigned).unwrap()).unwrap();
+            files
+        }
+
+        fn credential(&self) -> &str {
+            self.credential.to_str().unwrap()
+        }
+
+        fn input(&self) -> &str {
+            self.input.to_str().unwrap()
+        }
+    }
+
+    impl Drop for EvidenceFiles {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.credential);
+            let _ = std::fs::remove_file(&self.input);
+        }
+    }
+
+    fn unsigned_record(signed: &Value) -> Value {
+        serde_json::json!({
+            "kind": signed["record"]["kind"],
+            "content": signed["record"]["wire"]["content"],
+            "provenance": signed["provenance"],
+            "authority": signed["authority"],
+            "protected_references": signed["protected_references"],
+            "retention": signed["retention"],
+        })
+    }
+
+    /// Signing offline prints exactly the contract fixture: the same key over the same canonical
+    /// bytes gives the same Ed25519 signature.
+    #[test]
+    fn sign_evidence_record_prints_the_signed_request_without_sending() {
+        let signed: Value = serde_json::from_str(EVIDENCE_RECORD_REQUEST).unwrap();
+        let files = EvidenceFiles::new("sign", &unsigned_record(&signed));
+        let (code, out, err) = run_args(&[
+            "sign-evidence-record",
+            "--credential",
+            files.credential(),
+            "--input",
+            files.input(),
+        ]);
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(serde_json::from_str::<Value>(&out).unwrap(), signed);
+        let (code, out, err) = run_args(&[
+            "sign-evidence-record",
+            "--base-url",
+            "http://127.0.0.1:1",
+            "--credential",
+            files.credential(),
+            "--input",
+            files.input(),
+        ]);
+        assert_eq!(code, 2, "{err}");
+        assert!(out.is_empty());
+        assert!(err.contains("--base-url"), "{err}");
+    }
+
+    #[test]
+    fn submit_evidence_transition_prints_the_receipt() {
+        let signed: Value = serde_json::from_str(EVIDENCE_TRANSITION_REQUEST).unwrap();
+        let receipt: Value = serde_json::from_str(EVIDENCE_TRANSITION_RESPONSE).unwrap();
+        let files = EvidenceFiles::new(
+            "submit",
+            &serde_json::json!({
+                "content": signed["transition"]["content"],
+                "provenance": signed["provenance"],
+            }),
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let expected = signed.clone();
+        let answer = receipt.clone();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let (headers, _) = read_request(&stream);
+            assert!(headers.starts_with("POST /api/v1/token HTTP/1.1"));
+            respond(
+                stream,
+                serde_json::json!({
+                    "access_token": "rt1_evidence_cli",
+                    "token_type": "Bearer",
+                    "expires_at": 4_000_000_000u64,
+                    "scope": ["trust-submit"],
+                }),
+            );
+            let (stream, _) = listener.accept().unwrap();
+            let (headers, body) = read_request(&stream);
+            assert!(headers.starts_with("POST /api/v1/evidence/transitions HTTP/1.1"));
+            assert!(
+                headers
+                    .to_ascii_lowercase()
+                    .contains("idempotency-key: wd9xyz1ab3cd5ef7gh9ij1\r\n")
+            );
+            assert_eq!(body, expected);
+            respond(stream, answer);
+        });
+        let (code, out, err) = run_args(&[
+            "submit-evidence-transition",
+            "--base-url",
+            &format!("http://{address}"),
+            "--credential",
+            files.credential(),
+            "--input",
+            files.input(),
+        ]);
+        server.join().unwrap();
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(serde_json::from_str::<Value>(&out).unwrap(), receipt);
+        assert!(!out.contains("rt1_"));
+    }
+
+    #[test]
+    fn invalid_evidence_input_is_refused_before_transport() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let signed: Value = serde_json::from_str(EVIDENCE_RECORD_REQUEST).unwrap();
+        let mut unsigned = unsigned_record(&signed);
+        unsigned["content"]["envelope"]["contexts"]
+            .as_array_mut()
+            .unwrap()
+            .push(signed["record"]["wire"]["content"]["envelope"]["contexts"][0].clone());
+        let files = EvidenceFiles::new("invalid", &unsigned);
+        let (code, out, err) = run_args(&[
+            "submit-evidence-record",
+            "--base-url",
+            &format!("http://{}", listener.local_addr().unwrap()),
+            "--credential",
+            files.credential(),
+            "--input",
+            files.input(),
+        ]);
+        assert_eq!(code, 1, "{err}");
+        assert!(out.is_empty());
+        assert!(err.contains("content.envelope.contexts"), "{err}");
+        assert!(!err.contains("credential"), "{err}");
+        assert!(
+            listener
+                .accept()
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::WouldBlock)
+        );
     }
 }

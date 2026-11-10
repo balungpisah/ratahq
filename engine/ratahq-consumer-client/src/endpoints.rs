@@ -11,6 +11,7 @@ use url::Url;
 
 use crate::{
     Error, PassportQuery,
+    evidence::EvidenceRoute,
     validate::{validate_claim_identifier, validate_event_id, validate_idempotency_key},
 };
 
@@ -59,6 +60,16 @@ fn validate_participation_epoch(epoch: u64) -> Result<(), Error> {
         return Err(Error::InvalidExpectedParticipationEpoch);
     }
     Ok(())
+}
+
+pub(crate) fn evidence_url(origin: &Url, route: EvidenceRoute) -> Result<Url, Error> {
+    api_url(
+        origin,
+        match route {
+            EvidenceRoute::Record => "api/v1/evidence/records",
+            EvidenceRoute::Transition => "api/v1/evidence/transitions",
+        },
+    )
 }
 
 pub(crate) fn contribution_dispute_url(origin: &Url, claim_id: &str) -> Result<Url, Error> {

@@ -34,7 +34,7 @@ pub struct ConsumerClient {
     pub(crate) origin: Url,
     token_audience: String,
     http: Client,
-    credential: Credential,
+    pub(crate) credential: Credential,
     token_cache: Mutex<TokenCache>,
     pub(crate) token_refresh: tokio::sync::Mutex<()>,
     /// Bound for waiting on `token_refresh`; equal to the HTTP timeout the client was built with.

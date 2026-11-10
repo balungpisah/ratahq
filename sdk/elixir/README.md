@@ -102,6 +102,57 @@ atom keys) validated locally — canonical `application_id`/`key_id`, canonical 
 `:invalid_registration_status_request` before anything is sent. The proof is caller-signed;
 the SDK does not sign or verify it.
 
+### Submitting evidence
+
+`Session.submit_evidence_record/2` and `Session.submit_evidence_transition/2` sign evidence with
+the session credential's key (the key its token assertions use) and post it to
+`/api/v1/evidence/records` and `/api/v1/evidence/transitions`:
+
+```elixir
+{:ok, %{"result" => receipt}} =
+  RatahqConsumer.Session.submit_evidence_record(session, %{
+    "kind" => "assessment",
+    "content" => %{
+      "assessment_id" => "application-example:assessment-7f3a",
+      "envelope" => %{
+        "tenant_id" => "tenant-example",
+        "application_id" => "application-example",
+        "actor_handle" => actor_handle,
+        "idempotency_key" => RatahqConsumer.Session.idempotency_key(),
+        "key_epoch" => 1,
+        "contexts" => [
+          %{"context_id" => "moderation-context",
+            "vocabulary_pack_id" => "community-vocabulary",
+            "vocabulary_pack_version" => 1}
+        ],
+        "visibility" => "purpose-bound-recipient",
+        "portability" => "portable-passport-evidence",
+        "occurred_at" => occurred_at,
+        "expires_at" => expires_at
+      },
+      "subject_handle" => subject_handle,
+      "meaning" => "observation",
+      "direction" => "favorable",
+      "upstream_fact" => "application-example:exchange-42"
+    },
+    "provenance" => %{"channel" => "direct-observation",
+                      "observation_opportunity_id" => "room-42-session-7"},
+    "authority" => %{"purposes" => ["moderation"], "conflicts" => [],
+                     "independence_dependencies" => []},
+    "protected_references" => [],
+    "retention" => "retained-until-expiry"
+  })
+```
+
+A transition takes `%{"content" => ..., "provenance" => ...}`. `RatahqConsumer.Evidence` writes the
+content's canonical bytes (members in the schema's declared order, `contexts` sorted without
+duplicates, absent optional members as `null`), signs them, and fills `content_digest`,
+`signature_sha256`, and `signature_hex`; the `Idempotency-Key` header is the content's own
+`idempotency_key`. Unknown, missing, or mistyped members are refused locally as
+`{:invalid_evidence, message}`, where the message names the member. A 401 retry resends the same
+signed body, so it is the same delivery; to redeliver after a lost response, submit the same
+content (and so the same key) again.
+
 `Session.request/5` is the authenticated escape hatch for contract routes not yet wrapped;
 `Session.public_request/5` is its unauthenticated counterpart. Tests inject `:transport` and
 `:now`, so the unit tests need no external service. Transport regressions use loopback TCP/TLS
@@ -111,7 +162,7 @@ servers.
 
 Supports the contribution, lifecycle, dispute-state, passport projection, contextual passport
 (reliability derivation / room-moderation projection), grant (register / inspect / withdraw /
-supersede / narrow), history and history-detail, management-operation, registration-request, and
-public registration-status endpoints of the v1 contract. Credential bootstrap (`generate` /
+supersede / narrow), history and history-detail, evidence record / transition submission, management-operation,
+registration-request, and public registration-status endpoints of the v1 contract. Credential bootstrap (`generate` /
 `verifying_key` / `save`) is pure Elixir — no Rust toolchain. Add routes through
 `Session.request/5` or extend the module as new consumers need them.

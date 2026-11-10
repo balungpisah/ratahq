@@ -18,7 +18,7 @@ defmodule RatahqConsumer.Session do
 
   use GenServer
 
-  alias RatahqConsumer.{Assertion, Client, Error, HTTP}
+  alias RatahqConsumer.{Assertion, Client, Error, Evidence, HTTP}
 
   @refresh_skew_seconds 30
   @assertion_type "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
@@ -457,6 +457,42 @@ defmodule RatahqConsumer.Session do
       ],
       event
     )
+  end
+
+  @doc """
+  Signs one evidence record with the session's credential and submits it.
+
+  `unsigned` is `%{kind, content, provenance, authority, protected_references,
+  retention}`. The content is signed over its canonical bytes (see
+  `RatahqConsumer.Evidence`); the `Idempotency-Key` is the content's own
+  `envelope.idempotency_key`. A 401 retry resends the same signed body.
+  """
+  @spec submit_evidence_record(GenServer.server(), map()) :: {:ok, map()} | {:error, Error.t()}
+  def submit_evidence_record(session, unsigned) do
+    submit_evidence(session, "/api/v1/evidence/records", &Evidence.sign_record(&1, unsigned))
+  end
+
+  @doc """
+  Signs one evidence lifecycle transition and submits it. `unsigned` is
+  `%{content, provenance}`; the `Idempotency-Key` is the content's own
+  `idempotency_key`.
+  """
+  @spec submit_evidence_transition(GenServer.server(), map()) ::
+          {:ok, map()} | {:error, Error.t()}
+  def submit_evidence_transition(session, unsigned) do
+    submit_evidence(
+      session,
+      "/api/v1/evidence/transitions",
+      &Evidence.sign_transition(&1, unsigned)
+    )
+  end
+
+  defp submit_evidence(session, path, sign) do
+    %Client{credentials: credentials} = GenServer.call(session, :client, @token_call_timeout)
+
+    with {:ok, %{body: body, idempotency_key: key}} <- sign.(credentials) do
+      request(session, :post, path, [{"idempotency-key", key}], body)
+    end
   end
 
   @doc "Reads a claim's dispute state."

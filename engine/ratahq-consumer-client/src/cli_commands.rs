@@ -71,6 +71,16 @@ commands! {
         required: ["base-url", "credential", "input", "expected-participation-epoch"],
         optional: ["token-audience", "idempotency-key"]
     },
+    SubmitEvidenceRecord => "submit-evidence-record"
+    | SubmitEvidenceTransition => "submit-evidence-transition" {
+        required: ["base-url", "credential", "input"],
+        optional: ["token-audience"]
+    },
+    SignEvidenceRecord => "sign-evidence-record"
+    | SignEvidenceTransition => "sign-evidence-transition" {
+        required: ["credential", "input"],
+        optional: []
+    },
     GetDisputeState => "get-dispute-state" {
         required: ["base-url", "credential", "claim-id"],
         optional: ["token-audience"]

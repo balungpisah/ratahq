@@ -91,7 +91,7 @@ impl Credential {
         &self.client_id
     }
 
-    fn signing_key(&self) -> Result<SigningKey, Error> {
+    pub(crate) fn signing_key(&self) -> Result<SigningKey, Error> {
         validate_consumer_identifier(&self.client_id).map_err(|_| Error::InvalidCredential)?;
         validate_consumer_identifier(&self.key_id).map_err(|_| Error::InvalidCredential)?;
         let bytes = URL_SAFE_NO_PAD
