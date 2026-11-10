@@ -128,6 +128,40 @@ the server configuration and a restart before any answer; that is wrong for the 
   (application, context). Setting it without an operator and without a restart (a platform-facing
   route) is a follow-up; the operator-signed catalog entry keeps working meanwhile.
 
+**Default parameter set `ratahq-trust-defaults/1`** (first values; untuned — tuning is a hardening
+item, and a change is a new version, never an edit):
+
+| Parameter | Value |
+| --- | --- |
+| restart `ρ` | 1/4 |
+| decay `δ` | 1 |
+| depth `D` | 3 |
+| prior weight `W`, base rate `β0` | 2, 1/2 |
+| judge prior `q0`, weight `Wq` | 1/4, 2 |
+| class weights | outcome-verified 1, activity-attested 3/4, vouch 1/2, hearsay 1/8, interaction 1/20 |
+| endorsement weight | 1/2 |
+| time decay | retention 17/18 per 30 days for every class and for endorsements (half-life about one year); interaction 3/4 per 30 days |
+| pair cap `K` | 5 |
+| budgets | independent 1, common-control 1/2, provisional 1/4 |
+| clip cap `C` | 1 |
+| quorum | 1 |
+| publication floor `M_min` | 1/4 |
+| bands | weak from 1/2, moderate from 3, strong from 10 |
+| lower tail `τ` | 1/10 |
+| decimal places | 4 |
+
+**The platform handle in the evidence rules.**
+- An assessment with meaning `observation` whose actor is the platform handle is the platform's own
+  first-hand knowledge of an outcome: it maps to `outcome-verified` directly.
+- The platform handle may author both an outcome and the resolution that names it (the ledger's
+  "resolver differs from the outcome's author" rule exists to stop members validating themselves;
+  the platform is the declared authority in its own application). It never resolves its own
+  assessments.
+- The platform handle is admitted only as an actor, only for its own application, and only on
+  workload submissions.
+- A platform learns its handle from `GET /api/v1/evidence/platform-handle`; the derivation is
+  documented so clients can also compute it.
+
 ## 4a. Governed release (optional override)
 
 Trust is computed for an (application, area) only when the tenant's governor has signed a release:
