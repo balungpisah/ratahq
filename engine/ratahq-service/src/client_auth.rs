@@ -3674,7 +3674,13 @@ mod registration_queue_tests {
     }
 }
 
+#[cfg(test)]
+#[path = "client_auth_rows_fixture.rs"]
+pub(crate) mod rows_fixture;
 
+#[cfg(test)]
+#[path = "client_auth_rows_tests.rs"]
+mod rows_tests;
 
 #[path = "client_auth_rows.rs"]
 mod rows;

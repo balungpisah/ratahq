@@ -1466,6 +1466,9 @@ mod owner_grant_isolation_tests {
     }
 }
 
+#[cfg(test)]
+#[path = "owner_grants_rows_tests.rs"]
+mod rows_tests;
 
 #[path = "owner_grants_rows.rs"]
 mod rows;
