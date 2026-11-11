@@ -1455,6 +1455,28 @@ async fn per_client_retention_shares_survive_restart_and_isolate_noisy_neighbors
     let mut assertions = PersistedService::start(config(), assertion_store)
         .await
         .unwrap();
+    // A is still at its bound after the restart: the rebuilt count refuses it exactly.
+    let fourth_assertion = jwt(
+        CONSUMER_CLIENT,
+        "consumer-key",
+        12,
+        "assertion-share-a-four",
+    );
+    assert!(matches!(
+        assertions
+            .commit(|service| service.exchange_client_assertion(
+                ClientAssertionRequest {
+                    client_id: CONSUMER_CLIENT,
+                    client_assertion_type: CLIENT_ASSERTION_TYPE,
+                    client_assertion: &fourth_assertion,
+                },
+                TokenEntropy::from_csprng([117; 32]).unwrap(),
+                NOW,
+            ))
+            .await,
+        Err(ServiceError::ClientAuth(error))
+            if error.code() == "assertion-replay-capacity-exhausted"
+    ));
     token(
         &mut assertions,
         "client-secondary",
@@ -1509,6 +1531,22 @@ async fn per_client_retention_shares_survive_restart_and_isolate_noisy_neighbors
     let mut tokens = PersistedService::start(config(), token_store)
         .await
         .unwrap();
+    let fourth_token_assertion = jwt(CONSUMER_CLIENT, "consumer-key", 12, "token-share-a-four");
+    assert!(matches!(
+        tokens
+            .commit(|service| service.exchange_client_assertion(
+                ClientAssertionRequest {
+                    client_id: CONSUMER_CLIENT,
+                    client_assertion_type: CLIENT_ASSERTION_TYPE,
+                    client_assertion: &fourth_token_assertion,
+                },
+                TokenEntropy::from_csprng([118; 32]).unwrap(),
+                NOW,
+            ))
+            .await,
+        Err(ServiceError::ClientAuth(error))
+            if error.code() == "access-token-capacity-exhausted"
+    ));
     token(
         &mut tokens,
         "client-secondary",

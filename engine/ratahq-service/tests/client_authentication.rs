@@ -8,6 +8,10 @@ use ratahq_service::client_auth::{
 };
 use std::sync::{Arc, Barrier, Mutex};
 
+mod common;
+#[path = "common/managed_service_fixture.rs"]
+mod managed;
+
 const NOW: u64 = 1_800_000_000;
 
 fn signing_key() -> SigningKey {
@@ -197,8 +201,57 @@ fn strict_private_key_jwt_profile_is_fail_closed() {
     }
 }
 
-#[test]
-fn assertion_replay_and_stale_authority_refuse_across_restart() {
+#[tokio::test]
+#[allow(clippy::unwrap_used)]
+async fn assertion_replay_and_stale_authority_refuse_across_restart() {
+    // Across a real restart (`PersistedService::start` over the same store): an assertion
+    // exchanged before the restart is refused as a replay after it, and the refusal changes
+    // nothing; a fresh assertion still exchanges.
+    let store = ratahq_store::InMemoryStore::new();
+    let mut before = managed::managed(store.clone()).await;
+    let token = managed::try_exchange(&mut before, "one-use-across-restart", managed::NOW, 7)
+        .await
+        .unwrap();
+    assert!(token.starts_with("rt1_"));
+    let revision = before.revision();
+    drop(before);
+    let mut restarted = ratahq_service::PersistedService::start(managed::config(), store.clone())
+        .await
+        .unwrap();
+    assert_eq!(restarted.revision(), revision);
+    let fingerprint = restarted.state_fingerprint_for_test().unwrap();
+    assert!(matches!(
+        managed::try_exchange(&mut restarted, "one-use-across-restart", managed::NOW, 8).await,
+        Err(ratahq_service::ServiceError::ClientAuth(
+            ClientAuthError::AssertionReplay
+        ))
+    ));
+    assert_eq!(restarted.state_fingerprint_for_test().unwrap(), fingerprint);
+    assert_eq!(restarted.revision(), revision);
+    assert!(!restarted.is_poisoned());
+    // Stale authority across the restart: the restored token still authorizes, and the
+    // restored replay window still refuses after a second restart.
+    assert!(
+        restarted
+            .service()
+            .authorize(&token, "management-onboard", managed::NOW)
+            .is_ok()
+    );
+    managed::try_exchange(&mut restarted, "fresh-after-restart", managed::NOW, 9)
+        .await
+        .unwrap();
+    drop(restarted);
+    let mut again = ratahq_service::PersistedService::start(managed::config(), store)
+        .await
+        .unwrap();
+    assert!(matches!(
+        managed::try_exchange(&mut again, "fresh-after-restart", managed::NOW, 10).await,
+        Err(ratahq_service::ServiceError::ClientAuth(
+            ClientAuthError::AssertionReplay
+        ))
+    ));
+
+    // The component rules the restart relies on.
     let registered = registration();
     let jwt = valid_assertion("one-use-across-restart");
     let mut authority = ClientAuthAuthority::new();
@@ -212,6 +265,8 @@ fn assertion_replay_and_stale_authority_refuse_across_restart() {
         Err(ClientAuthError::AssertionReplay)
     );
 
+    // The component codec is not the restart path; an unconfigured standalone authentication
+    // cache it produces is not a restorable service authority either.
     let serialized = serde_json::to_vec(&authority.snapshot())
         .unwrap_or_else(|error| panic!("state must serialize: {error}"));
     let restored_state = serde_json::from_slice(&serialized)
