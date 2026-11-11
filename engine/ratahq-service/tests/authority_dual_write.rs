@@ -635,6 +635,186 @@ async fn load_refuses_more_token_rows_than_its_read_bound() {
     assert_presented_refusal(&store, stuffed, "token-ceiling").await;
 }
 
+/// One business-history row as a maintenance writer appends it; the store stamps the head
+/// revision it holds at the time (0 before genesis).
+fn history_row(id: &str) -> BusinessHistoryEvent {
+    BusinessHistoryEvent {
+        event_id: id.to_owned(),
+        schema_version: 1,
+        scope: HistoryScope::Workload {
+            client_id: "manager".to_owned(),
+            application_id: APPLICATION.to_owned(),
+            tenant_id: TENANT.to_owned(),
+        },
+        actor_client_id: "manager".to_owned(),
+        kind: ratahq_store::BusinessEventKind::ClaimSubmitted,
+        target: ratahq_store::HistoryTarget {
+            resource_type: "claim".to_owned(),
+            resource_id: id.to_owned(),
+            secondary_id: None,
+        },
+        operation_id: Some(format!("operation-{id}")),
+        recorded_at_unix_seconds: NOW,
+        result_state: "committed".to_owned(),
+        summary: ratahq_store::BusinessEventSummary {
+            label: Some("claim submitted".to_owned()),
+            state: Some("committed".to_owned()),
+            idempotency_key: Some(format!("idem-{id}")),
+            ..ratahq_store::BusinessEventSummary::default()
+        },
+        provenance: "atomic-operation".to_owned(),
+        coverage_revision: 0,
+        service_revision: 0,
+        event_position: 0,
+    }
+}
+
+async fn probe(store: &InMemoryStore) -> ratahq_store::AuthorityStartProbe {
+    store
+        .authority_start_probe(&OperatorPrincipal::new(OPERATOR).unwrap())
+        .await
+        .unwrap()
+}
+
+/// Design section 12, F4 (a): the head and the authority rows rolled back to an older
+/// consistent pair while business history stayed current. The older pair is itself valid
+/// (it would load), so only the history revision above its head refuses it.
+#[tokio::test]
+async fn load_refuses_business_history_above_the_head_revision() {
+    let (store, views) = persisted().await;
+    store
+        .inner
+        .append_business_history(
+            &OperatorPrincipal::new(OPERATOR).unwrap(),
+            &[history_row("f4-history-at-head")],
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        probe(&store.inner).await.business_history_max_revision,
+        Some(SnapshotRevision(3))
+    );
+    let rolled_back = views[1].clone();
+    assert_eq!(
+        rolled_back.head.as_ref().map(|head| head.revision),
+        Some(SnapshotRevision(2))
+    );
+    let detail = assert_presented_refusal(&store, rolled_back, "history-revision").await;
+    assert!(detail.contains("revision 3"), "{detail}");
+}
+
+/// History at exactly the head revision is the ordinary state after a commit: it starts.
+#[tokio::test]
+async fn business_history_at_the_head_revision_starts() {
+    let (store, _) = persisted().await;
+    store
+        .inner
+        .append_business_history(
+            &OperatorPrincipal::new(OPERATOR).unwrap(),
+            &[history_row("f4-history-equal")],
+            0,
+        )
+        .await
+        .unwrap();
+    let probed = probe(&store.inner).await;
+    assert_eq!(
+        probed.business_history_max_revision,
+        Some(SnapshotRevision(3))
+    );
+    let started = PersistedService::start(config(), store.clone())
+        .await
+        .unwrap();
+    assert_eq!(started.revision(), Some(SnapshotRevision(3)));
+}
+
+/// F4, pre-genesis: the head and every authority row are gone but an operation receipt a real
+/// commit wrote remains. The start refuses instead of offering genesis again.
+#[tokio::test]
+async fn a_pre_genesis_store_with_a_receipt_refuses() {
+    let (store, _) = persisted().await;
+    let mut service = PersistedService::start(config(), store.clone())
+        .await
+        .unwrap();
+    service
+        .commit_operation_receipt_for_test(OperationRecord {
+            key: OperationKey {
+                client_id: "manager".to_owned(),
+                application_id: APPLICATION.to_owned(),
+                tenant_id: TENANT.to_owned(),
+                api_major: "v1".to_owned(),
+                operation_kind: "consumer-submission".to_owned(),
+                idempotency_key: "f4-receipt-without-snapshot".to_owned(),
+            },
+            operation_id: "f4-receipt-operation".to_owned(),
+            semantic_fingerprint_sha256: format!("sha256:{}", "ab".repeat(32)),
+            created_at_unix_seconds: NOW,
+            result_bytes: b"{}".to_vec(),
+        })
+        .await
+        .unwrap();
+    drop(service);
+    let probed = probe(&store.inner).await;
+    assert!(probed.has_operations && !probed.has_business_history);
+    let headless = AuthoritySnapshot {
+        head: None,
+        entities: Vec::new(),
+        tokens: Vec::new(),
+    };
+    assert_presented_refusal(&store, headless, "receipts-without-snapshot").await;
+}
+
+/// F4, pre-genesis: one business-history row written before any head (the store stamps
+/// revision 0) refuses the start; nothing else exists.
+#[tokio::test]
+async fn a_pre_genesis_store_with_a_history_row_refuses() {
+    let store = FaultStore::new();
+    store
+        .inner
+        .append_business_history(
+            &OperatorPrincipal::new(OPERATOR).unwrap(),
+            &[history_row("f4-history-before-genesis")],
+            0,
+        )
+        .await
+        .unwrap();
+    let probed = probe(&store.inner).await;
+    assert!(probed.has_business_history && !probed.has_operations);
+    assert_eq!(
+        probed.business_history_max_revision,
+        Some(SnapshotRevision(0))
+    );
+    let error = PersistedService::start(config(), store.clone())
+        .await
+        .err()
+        .expect("a pre-genesis store with history must refuse");
+    assert_rows_refusal(error, "history-without-snapshot");
+    assert!(view(&store.inner).await.head.is_none());
+}
+
+/// An empty store starts a fresh service that requires genesis, and start-up reads the F4
+/// probe before the head (the order the race argument in `PersistedService::start` needs).
+#[tokio::test]
+async fn an_empty_store_starts_and_reads_the_probe_before_the_head() {
+    let store = FaultStore::new();
+    assert_eq!(
+        probe(&store.inner).await,
+        ratahq_store::AuthorityStartProbe::default()
+    );
+    let started = PersistedService::start(config(), store.clone())
+        .await
+        .unwrap();
+    assert_eq!(started.revision(), None);
+    assert_eq!(store.fault.lock().unwrap().reads[..2], ["probe", "head"]);
+
+    let (store, _) = persisted().await;
+    store.fault.lock().unwrap().reads.clear();
+    PersistedService::start(config(), store.clone())
+        .await
+        .unwrap();
+    assert_eq!(store.fault.lock().unwrap().reads[..2], ["probe", "head"]);
+}
+
 /// A real format-10 envelope through the legacy codec (its components are only shape).
 fn format_10_composite() -> SealedServiceSnapshot {
     SealedServiceSnapshot {
@@ -722,6 +902,8 @@ struct Fault {
     timeline: VecDeque<AuthoritySnapshot>,
     /// Start-up's bounded reads (the oracle's unbounded read after a start is not counted).
     snapshot_reads: usize,
+    /// The order of the F4 probe and the head reads, as start-up issued them.
+    reads: Vec<&'static str>,
 }
 
 #[derive(Clone)]
@@ -792,6 +974,7 @@ impl ServiceStateStore for FaultStore {
         &self,
         operator: &OperatorPrincipal,
     ) -> Result<Option<StoredServiceSnapshot>, StoreError> {
+        self.fault.lock().unwrap().reads.push("head");
         if let Some(current) = self.fault.lock().unwrap().current.as_ref() {
             return Ok(current.head.clone());
         }
@@ -871,6 +1054,13 @@ impl ServiceStateStore for FaultStore {
         self.inner
             .authority_tokens_page(operator, after, limit)
             .await
+    }
+    async fn authority_start_probe(
+        &self,
+        operator: &OperatorPrincipal,
+    ) -> Result<ratahq_store::AuthorityStartProbe, StoreError> {
+        self.fault.lock().unwrap().reads.push("probe");
+        self.inner.authority_start_probe(operator).await
     }
     async fn authority_snapshot(
         &self,

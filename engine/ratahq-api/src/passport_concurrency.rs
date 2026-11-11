@@ -255,6 +255,12 @@ impl ServiceStateStore for GatedStore {
         let committed = matches!(result, Ok(AtomicServiceOperationOutcome::Committed { .. }));
         self.gate.acknowledge(committed, result).await
     }
+    async fn authority_start_probe(
+        &self,
+        operator: &OperatorPrincipal,
+    ) -> Result<ratahq_store::AuthorityStartProbe, StoreError> {
+        self.inner.authority_start_probe(operator).await
+    }
     async fn authority_snapshot(
         &self,
         operator: &OperatorPrincipal,

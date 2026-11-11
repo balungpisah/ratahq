@@ -2467,8 +2467,9 @@ impl<S: Store> PersistedService<S> {
     /// Start a service, loading its authority rows if a head was written before.
     ///
     /// The `authority_integrity` custody secret is mandatory (`integrity-secret`). An absent
-    /// head with no entity row, token row or contribution record starts a fresh service that
-    /// requires genesis; an absent head with any of them refuses. A stored head is verified
+    /// head with no entity row, token row, contribution record, operation receipt or
+    /// business-history row starts a fresh service that requires genesis; an absent head with
+    /// any of them refuses. A stored head is verified
     /// before the bounded row read, then every row, the set, the tokens and the contribution
     /// chain head (`load_authority`). Any refusal installs and publishes nothing: starting
     /// empty because durable state looked wrong would silently discard every registered
@@ -2481,6 +2482,15 @@ impl<S: Store> PersistedService<S> {
         let mut service = RataHqService::start(config)?;
         crate::authority_rows::integrity_keys(service.core.custody())?;
 
+        // F4 probe first, head second. Every writer stamps a history row with the head revision
+        // it commits or reads in the same transaction, and writes a receipt only with a head;
+        // the head revision never decreases. So whatever the probe sees is at or below every
+        // head read after it, and a concurrent commit cannot turn into a false refusal; a row
+        // above the head that existed before start is always seen.
+        let probe = store
+            .authority_start_probe(&operator)
+            .await
+            .map_err(unreadable)?;
         let stored = store
             .get_service_snapshot(&operator)
             .await
@@ -2488,12 +2498,12 @@ impl<S: Store> PersistedService<S> {
         let (revision, authority) = match stored {
             Some(stored) => {
                 let loaded =
-                    load_authority(&store, &service, &operator, &handle_key, stored).await?;
+                    load_authority(&store, &service, &operator, &handle_key, stored, probe).await?;
                 service.install_loaded_components(loaded.components);
                 (Some(loaded.revision), loaded.state)
             }
             None => {
-                refuse_headless_durable_state(&store, &operator).await?;
+                refuse_headless_durable_state(&store, &operator, probe).await?;
                 (None, crate::authority_rows::AuthorityState::empty())
             }
         };
@@ -4263,11 +4273,13 @@ async fn authority_rows_exist(
     Ok(!matches!(read, AuthoritySnapshotRead::Complete(_)))
 }
 
-/// The fresh-store rule of design section 5, step 1 (absent head): no entity row, token row
-/// or contribution record may exist without a head.
+/// The fresh-store rule of design section 5, step 1 (absent head): no entity row, token row,
+/// contribution record, operation receipt or business-history row may exist without a head
+/// (section 12, F4).
 async fn refuse_headless_durable_state(
     store: &impl Store,
     operator: &ratahq_engine::OperatorPrincipal,
+    probe: ratahq_store::AuthorityStartProbe,
 ) -> Result<(), ServiceError> {
     if load_contribution_chain_head(store, operator)
         .await?
@@ -4283,9 +4295,38 @@ async fn refuse_headless_durable_state(
             "authority entity or token rows exist without a service snapshot",
         ));
     }
-    // F4: the pre-genesis path also refuses when operation receipts or business history exist
-    // for this operator; that needs the store read being added on branch r8-5-store.
+    if probe.has_operations {
+        return Err(rows_refused(
+            "receipts-without-snapshot",
+            "operation receipts exist without a service snapshot",
+        ));
+    }
+    if probe.has_business_history {
+        return Err(rows_refused(
+            "history-without-snapshot",
+            "business-history rows exist without a service snapshot",
+        ));
+    }
     Ok(())
+}
+
+/// Design section 12, F4: no business-history row may carry a revision above the verified
+/// head's. Such a row means the head and the authority rows were rolled back while the history
+/// stayed current. `probe` was read before the first head read (see [`PersistedService::start`]).
+fn refuse_history_above_head(
+    probe: ratahq_store::AuthorityStartProbe,
+    head: SnapshotRevision,
+) -> Result<(), ServiceError> {
+    match probe.business_history_max_revision {
+        Some(highest) if highest > head => Err(rows_refused(
+            "history-revision",
+            format!(
+                "business history was written at revision {highest}, above the verified head's \
+                 revision {head}"
+            ),
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// How many times start-up restarts its load when the consistent row read reports a head
@@ -4321,7 +4362,8 @@ struct LoadedAuthority {
 ///    single entity row is read, so only an authenticated count bounds the read;
 /// 3. one consistent read of the head, the entity rows (stopping at `n + 1`) and the token rows;
 ///    its head must be the verified one, else the load restarts from the head it saw, at most
-///    [`MAX_AUTHORITY_LOAD_ATTEMPTS`] times; then every row verifies and goes to its loader;
+///    [`MAX_AUTHORITY_LOAD_ATTEMPTS`] times; no business-history row is above the verified
+///    head (`history-revision`, F4); then every row verifies and goes to its loader;
 /// 4. the set's count and head tag verify; tokens verify; only then do the loaders finish;
 /// 5. the token bounds of the loaded policy hold;
 /// 6. the contribution chain head matches the head's scalars.
@@ -4333,6 +4375,7 @@ async fn load_authority<S: Store>(
     operator: &ratahq_engine::OperatorPrincipal,
     handle_key: &ratahq_identity::domain::HandleDerivationKey,
     first: ratahq_store::StoredServiceSnapshot,
+    probe: ratahq_store::AuthorityStartProbe,
 ) -> Result<LoadedAuthority, ServiceError> {
     let custody = service.core.custody();
     let mut stored = first;
@@ -4404,9 +4447,9 @@ async fn load_authority<S: Store>(
             }
         }
     };
-    // F4: refuse here when any operation receipt or business-history row was written at a
-    // revision above `stored.revision`; that needs the store read being added on branch
-    // r8-5-store. Token rows are covered already (`token-revision`).
+    // F4: `stored` is verified and is at or above the head the probe preceded, so history
+    // above it was there before start. Token rows are checked in the load (`token-revision`).
+    refuse_history_above_head(probe, stored.revision)?;
     let verified = crate::authority_rows::verify_and_load(
         custody,
         operator.as_str(),
@@ -4684,6 +4727,14 @@ mod projection_flight_tests {
             operation_id: &str,
         ) -> impl Future<Output = Result<Option<OperationRecord>, StoreError>> + Send {
             self.inner.get_operation_by_id(operator, operation_id)
+        }
+
+        fn authority_start_probe(
+            &self,
+            operator: &ratahq_engine::OperatorPrincipal,
+        ) -> impl Future<Output = Result<ratahq_store::AuthorityStartProbe, StoreError>> + Send
+        {
+            self.inner.authority_start_probe(operator)
         }
     }
     impl ratahq_store::EvidenceV2Store for ProbeStore {}
