@@ -4834,16 +4834,6 @@ mod projection_flight_tests {
             )
         }
 
-        fn put_service_snapshot(
-            &self,
-            operator: &ratahq_engine::OperatorPrincipal,
-            snapshot: &SealedServiceSnapshot,
-            expected: Option<SnapshotRevision>,
-        ) -> impl Future<Output = Result<SnapshotRevision, StoreError>> + Send {
-            self.inner
-                .put_service_snapshot(operator, snapshot, expected)
-        }
-
         fn get_service_snapshot(
             &self,
             operator: &ratahq_engine::OperatorPrincipal,
@@ -4852,14 +4842,42 @@ mod projection_flight_tests {
             self.inner.get_service_snapshot(operator)
         }
 
-        fn put_service_snapshot_and_operation(
+        fn commit_authority(
             &self,
             operator: &ratahq_engine::OperatorPrincipal,
-            write: ratahq_store::ServiceOperationWrite<'_>,
+            commit: ratahq_store::AuthorityCommit<'_>,
         ) -> impl Future<Output = Result<AtomicServiceOperationOutcome, StoreError>> + Send
         {
-            self.inner
-                .put_service_snapshot_and_operation(operator, write)
+            self.inner.commit_authority(operator, commit)
+        }
+
+        fn authority_entities_page(
+            &self,
+            operator: &ratahq_engine::OperatorPrincipal,
+            after: Option<&ratahq_store::EntityKey>,
+            limit: usize,
+        ) -> impl Future<Output = Result<ratahq_store::AuthorityEntityPage, StoreError>> + Send
+        {
+            self.inner.authority_entities_page(operator, after, limit)
+        }
+
+        fn authority_tokens_page(
+            &self,
+            operator: &ratahq_engine::OperatorPrincipal,
+            after: Option<&str>,
+            limit: usize,
+        ) -> impl Future<Output = Result<ratahq_store::AuthorityTokenPage, StoreError>> + Send
+        {
+            self.inner.authority_tokens_page(operator, after, limit)
+        }
+
+        fn authority_snapshot(
+            &self,
+            operator: &ratahq_engine::OperatorPrincipal,
+            limits: ratahq_store::AuthoritySnapshotLimits,
+        ) -> impl Future<Output = Result<ratahq_store::AuthoritySnapshotRead, StoreError>> + Send
+        {
+            self.inner.authority_snapshot(operator, limits)
         }
 
         fn get_operation(

@@ -148,13 +148,20 @@ async fn an_unverified_head_count_cannot_expand_the_startup_read_budget() {
             1,
         )
         .into_bytes();
+    // The forged head replaces the stored one; no row is written.
     store
-        .put_service_snapshot(
+        .commit_authority(
             &operator,
-            &ratahq_store::SealedServiceSnapshot {
-                snapshot_bytes: wire,
+            ratahq_store::AuthorityCommit {
+                head: &ratahq_store::SealedServiceSnapshot {
+                    snapshot_bytes: wire,
+                },
+                expected: Some(stored.revision),
+                entities: &[],
+                token_inserts: &[],
+                token_deletes: &[],
+                operation: None,
             },
-            Some(stored.revision),
         )
         .await
         .unwrap();

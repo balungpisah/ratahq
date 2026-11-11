@@ -24,8 +24,8 @@ use ratahq_store::{
     AtomicServiceOperationOutcome, ContributionChainHead, ContributionLedgerStore,
     ContributionProjectionPage, ContributionProjectionQuery, ContributionRecordKind,
     EvidenceV2Store, InMemoryStore, OperationKey, OperationRecord, RegistrationArchiveRecord,
-    SealedServiceSnapshot, ServiceOperationWrite, ServiceStateStore, SnapshotRevision,
-    StatusChallengeRecord, StoreError, StoredContributionRecord, StoredServiceSnapshot,
+    ServiceStateStore, SnapshotRevision, StatusChallengeRecord, StoreError,
+    StoredContributionRecord, StoredServiceSnapshot,
 };
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -199,51 +199,11 @@ struct GatedStore {
 }
 
 impl ServiceStateStore for GatedStore {
-    async fn put_service_snapshot(
-        &self,
-        operator: &OperatorPrincipal,
-        snapshot: &SealedServiceSnapshot,
-        expected: Option<SnapshotRevision>,
-    ) -> Result<SnapshotRevision, StoreError> {
-        self.gate.hold_write().await;
-        let result = self
-            .inner
-            .put_service_snapshot(operator, snapshot, expected)
-            .await;
-        self.gate.acknowledge(result.is_ok(), result).await
-    }
     async fn get_service_snapshot(
         &self,
         operator: &OperatorPrincipal,
     ) -> Result<Option<StoredServiceSnapshot>, StoreError> {
         self.inner.get_service_snapshot(operator).await
-    }
-    async fn put_service_snapshot_and_operation(
-        &self,
-        operator: &OperatorPrincipal,
-        write: ServiceOperationWrite<'_>,
-    ) -> Result<AtomicServiceOperationOutcome, StoreError> {
-        self.gate.hold_write().await;
-        let result = self
-            .inner
-            .put_service_snapshot_and_operation(operator, write)
-            .await;
-        let committed = matches!(result, Ok(AtomicServiceOperationOutcome::Committed { .. }));
-        self.gate.acknowledge(committed, result).await
-    }
-    async fn put_service_snapshot_and_operation_with_history(
-        &self,
-        operator: &OperatorPrincipal,
-        write: ServiceOperationWrite<'_>,
-        history: &ratahq_store::BusinessHistoryWrite,
-    ) -> Result<AtomicServiceOperationOutcome, StoreError> {
-        self.gate.hold_write().await;
-        let result = self
-            .inner
-            .put_service_snapshot_and_operation_with_history(operator, write, history)
-            .await;
-        let committed = matches!(result, Ok(AtomicServiceOperationOutcome::Committed { .. }));
-        self.gate.acknowledge(committed, result).await
     }
     async fn commit_authority(
         &self,

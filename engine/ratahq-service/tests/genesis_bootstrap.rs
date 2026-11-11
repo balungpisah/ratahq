@@ -22,8 +22,8 @@ use ratahq_service::{
 };
 use ratahq_store::{
     AtomicServiceOperationOutcome, ContributionLedgerStore, EvidenceV2Store, InMemoryStore,
-    OperationKey, OperationRecord, SealedServiceSnapshot, ServiceOperationWrite, ServiceStateStore,
-    SnapshotRevision, StoreError, StoredServiceSnapshot,
+    OperationKey, OperationRecord, ServiceStateStore, SnapshotRevision, StoreError,
+    StoredServiceSnapshot,
 };
 use ratahq_tenancy::{
     GenesisDeploymentId, GenesisIdentity, GenesisRegistryPlan, ResolutionOutcome,
@@ -263,67 +263,6 @@ impl ServiceStateStore for TestStore {
             .await
     }
 
-    async fn put_service_snapshot(
-        &self,
-        operator: &OperatorPrincipal,
-        snapshot: &SealedServiceSnapshot,
-        expected: Option<SnapshotRevision>,
-    ) -> Result<SnapshotRevision, StoreError> {
-        let (fault, put_number) = {
-            let mut state = self.state.lock().unwrap();
-            state.puts += 1;
-            (state.fault, state.puts)
-        };
-        let injected = || StoreError::Backend {
-            reason: "injected genesis persistence fault".to_owned(),
-        };
-        match fault {
-            Fault::None => {
-                self.inner
-                    .put_service_snapshot(operator, snapshot, expected)
-                    .await
-            }
-            Fault::Fail | Fault::FailBlind => Err(injected()),
-            Fault::CommitThenError | Fault::CommitThenErrorBlind => {
-                self.inner
-                    .put_service_snapshot(operator, snapshot, expected)
-                    .await?;
-                Err(injected())
-            }
-            Fault::ReturnWrongRevision => {
-                let revision = self
-                    .inner
-                    .put_service_snapshot(operator, snapshot, expected)
-                    .await?;
-                Ok(SnapshotRevision(revision.0 + 1))
-            }
-            Fault::LostAckStaleThenConflict if put_number == 1 => {
-                self.inner
-                    .put_service_snapshot(operator, snapshot, expected)
-                    .await?;
-                Err(injected())
-            }
-            Fault::LostAckStaleThenConflict => {
-                self.inner
-                    .put_service_snapshot(operator, snapshot, expected)
-                    .await
-            }
-            Fault::BlockBeforeCommit => {
-                self.entered.store(true, Ordering::SeqCst);
-                pending::<()>().await;
-                unreachable!()
-            }
-            Fault::BlockAfterCommit => {
-                self.inner
-                    .put_service_snapshot(operator, snapshot, expected)
-                    .await?;
-                self.entered.store(true, Ordering::SeqCst);
-                pending::<()>().await;
-                unreachable!()
-            }
-        }
-    }
-
     async fn get_service_snapshot(
         &self,
         operator: &OperatorPrincipal,
@@ -342,18 +281,8 @@ impl ServiceStateStore for TestStore {
         }
     }
 
-    async fn put_service_snapshot_and_operation(
-        &self,
-        operator: &OperatorPrincipal,
-        write: ServiceOperationWrite<'_>,
-    ) -> Result<AtomicServiceOperationOutcome, StoreError> {
-        self.inner
-            .put_service_snapshot_and_operation(operator, write)
-            .await
-    }
-
-    /// Genesis now commits through `commit_authority` with its authority rows (R8 phase 4):
-    /// a commit without an operation takes exactly the faults `put_service_snapshot` takes.
+    /// Genesis commits through `commit_authority` with its authority rows: a commit without an
+    /// operation takes the injected fault; one with an operation passes through.
     async fn commit_authority(
         &self,
         operator: &OperatorPrincipal,
