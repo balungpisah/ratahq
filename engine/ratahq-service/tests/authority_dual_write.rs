@@ -544,9 +544,10 @@ async fn load_refuses_a_head_whose_revision_is_not_the_stores() {
     assert_presented_refusal(&store, older, "row-revision").await;
 }
 
-/// Design section 5, step 3: the consistent read reports the head it read with the rows. A
-/// head other than the verified one (a commit landed between the reads) restarts the load from
-/// that head; a store that keeps moving refuses after three reads (`store-moved`).
+/// Design section 5, step 3: every page reports the head revision it read with its rows. A
+/// revision other than the verified one (a commit landed between the head read and the entity
+/// read) restarts the load from the head the store then holds; a store that keeps moving
+/// refuses after three load attempts (`store-moved`).
 #[tokio::test]
 async fn a_page_from_another_revision_is_retried_then_refused() {
     let (store, mut views) = persisted().await;
@@ -575,13 +576,13 @@ async fn a_page_from_another_revision_is_retried_then_refused() {
         let mut fault = store.fault.lock().unwrap();
         fault.current = Some(views[2].clone());
         fault.timeline = VecDeque::from([views[3].clone()]);
-        fault.snapshot_reads = 0;
+        fault.load_attempts = 0;
     }
     let started = PersistedService::start(config(), store.clone())
         .await
         .unwrap();
     assert_eq!(started.revision(), Some(SnapshotRevision(4)));
-    assert_eq!(store.fault.lock().unwrap().snapshot_reads, 2);
+    assert_eq!(store.fault.lock().unwrap().load_attempts, 2);
     drop(started);
 
     // A writer that commits between every pair of reads: refused after three reads.
@@ -589,13 +590,13 @@ async fn a_page_from_another_revision_is_retried_then_refused() {
         let mut fault = store.fault.lock().unwrap();
         fault.current = Some(views[0].clone());
         fault.timeline = views[1..].iter().cloned().collect();
-        fault.snapshot_reads = 0;
+        fault.load_attempts = 0;
     }
     let error = PersistedService::start(config(), store.clone())
         .await
         .unwrap_err();
     assert_rows_refusal(error, "store-moved");
-    assert_eq!(store.fault.lock().unwrap().snapshot_reads, 3);
+    assert_eq!(store.fault.lock().unwrap().load_attempts, 3);
     store.fault.lock().unwrap().current = None;
     let restarted = PersistedService::start(config(), store).await.unwrap();
     assert_eq!(restarted.revision(), Some(SnapshotRevision(4)));
@@ -638,11 +639,12 @@ async fn a_format_10_snapshot_refuses_start_and_names_reinitialisation() {
     assert_eq!(view(&store.inner).await.entities, current.entities);
 }
 
-/// The token read is bounded from the verified head alone (the head carries no token count):
-/// at most `MAX_RETAINED_TOKENS` (10,000), the cap every stored retention policy validates
-/// under. A store holding more token rows refuses before any of them is loaded.
+/// R8 phase 6 removed the global token read bound: the token read is bounded only by the
+/// verified rows. A token table stuffed with 10,001 copies of a real row under other verifiers
+/// (no key, so no valid MAC) refuses at the first forged row it reads, and start-up reads no
+/// further page.
 #[tokio::test]
-async fn load_refuses_more_token_rows_than_its_read_bound() {
+async fn load_refuses_a_stuffed_token_table_at_its_first_forged_row() {
     let (store, views) = persisted().await;
     let mut stuffed = views.last().unwrap().clone();
     let token = stuffed.tokens.first().unwrap().clone();
@@ -652,7 +654,64 @@ async fn load_refuses_more_token_rows_than_its_read_bound() {
             ..token.clone()
         })
         .collect();
-    assert_presented_refusal(&store, stuffed, "token-ceiling").await;
+    store.fault.lock().unwrap().token_rows_served = 0;
+    assert_presented_refusal(&store, stuffed, "token-mac").await;
+    let served = store.fault.lock().unwrap().token_rows_served;
+    assert!(served > 0 && served < 10_001, "{served} token rows read");
+}
+
+/// The two-step read: entity rows first, then token pages that must each report the verified
+/// head's revision. A commit landing between the entity read and the first token page restarts
+/// the load from the newer head and starts there; a writer that commits between every entity
+/// read and token read is refused after three load attempts (`store-moved`).
+#[tokio::test]
+async fn a_head_that_moves_between_the_entity_and_token_reads_restarts_then_refuses() {
+    let (store, mut views) = persisted().await;
+    let mut service = PersistedService::start(config(), store.clone())
+        .await
+        .unwrap();
+    exchange(
+        &mut service,
+        "persisted-authority-token-moving-assertion",
+        NOW,
+        12,
+    )
+    .await;
+    drop(service);
+    views.push(view(&store.inner).await);
+    let revisions: Vec<_> = views
+        .iter()
+        .map(|view| view.head.as_ref().unwrap().revision.0)
+        .collect();
+    assert_eq!(revisions, [1, 2, 3, 4]);
+
+    {
+        let mut fault = store.fault.lock().unwrap();
+        fault.current = Some(views[2].clone());
+        fault.token_timeline = VecDeque::from([views[3].clone()]);
+        fault.load_attempts = 0;
+    }
+    let started = PersistedService::start(config(), store.clone())
+        .await
+        .unwrap();
+    assert_eq!(started.revision(), Some(SnapshotRevision(4)));
+    assert_eq!(store.fault.lock().unwrap().load_attempts, 2);
+    drop(started);
+
+    {
+        let mut fault = store.fault.lock().unwrap();
+        fault.current = Some(views[0].clone());
+        fault.token_timeline = views[1..].iter().cloned().collect();
+        fault.load_attempts = 0;
+    }
+    let error = PersistedService::start(config(), store.clone())
+        .await
+        .unwrap_err();
+    assert_rows_refusal(error, "store-moved");
+    assert_eq!(store.fault.lock().unwrap().load_attempts, 3);
+    store.fault.lock().unwrap().current = None;
+    let restarted = PersistedService::start(config(), store).await.unwrap();
+    assert_eq!(restarted.revision(), Some(SnapshotRevision(4)));
 }
 
 /// Review M1: token rows sit outside the set digest. Two writers at the same revision that
@@ -1064,11 +1123,23 @@ struct Fault {
     tampered_reads: usize,
     /// When set, reads of the head and the rows return this view instead of the store's.
     current: Option<AuthoritySnapshot>,
-    /// Views that later commits produce: each authority read first moves `current` to the
-    /// next one, as a concurrent writer committing between start-up's reads would.
+    /// Views that later commits produce: each load attempt's first entity read first moves
+    /// `current` to the next one, as a concurrent writer committing between start-up's head
+    /// read and its row reads would.
     timeline: VecDeque<AuthoritySnapshot>,
-    /// Start-up's bounded reads (the oracle's unbounded read after a start is not counted).
+    /// As `timeline`, moved at each load attempt's first token read: a writer committing
+    /// between start-up's entity read and its token read.
+    token_timeline: VecDeque<AuthoritySnapshot>,
+    /// Start-up's bounded row reads: every entity and token page and every bounded snapshot
+    /// (the oracle's unbounded read after a start is not counted).
     snapshot_reads: usize,
+    /// Load attempts: entity reads that start from the first row.
+    load_attempts: usize,
+    /// Entity and token rows the paged reads returned.
+    entity_rows_served: usize,
+    token_rows_served: usize,
+    /// Positional paging over `current`.
+    pages: common::PresentedPages,
     /// The order of the F4 probe and the head reads, as start-up issued them.
     reads: Vec<&'static str>,
     /// The next `commit_authority` lands and then reports an unknown outcome.
@@ -1188,9 +1259,37 @@ impl ServiceStateStore for FaultStore {
         after: Option<&EntityKey>,
         limit: usize,
     ) -> Result<AuthorityEntityPage, StoreError> {
-        self.inner
+        let first = after.is_none();
+        {
+            let mut fault = self.fault.lock().unwrap();
+            fault.snapshot_reads += 1;
+            if first {
+                fault.load_attempts += 1;
+                if let Some(next) = fault.timeline.pop_front() {
+                    fault.current = Some(next);
+                }
+            }
+            let fault = &mut *fault;
+            if let Some(current) = fault.current.as_ref() {
+                let page = fault.pages.entities(current, first, limit);
+                fault.entity_rows_served += page.rows.len();
+                return Ok(page);
+            }
+        }
+        let mut page = self
+            .inner
             .authority_entities_page(operator, after, limit)
-            .await
+            .await?;
+        let mut fault = self.fault.lock().unwrap();
+        fault.entity_rows_served += page.rows.len();
+        if first
+            && matches!(fault.tamper, Tamper::Entity)
+            && let Some(row) = page.rows.first_mut()
+        {
+            row.row_mac[0] ^= 1;
+            fault.tampered_reads += 1;
+        }
+        Ok(page)
     }
     async fn authority_tokens_page(
         &self,
@@ -1198,9 +1297,34 @@ impl ServiceStateStore for FaultStore {
         after: Option<&str>,
         limit: usize,
     ) -> Result<AuthorityTokenPage, StoreError> {
-        self.inner
+        let first = after.is_none();
+        {
+            let mut fault = self.fault.lock().unwrap();
+            fault.snapshot_reads += 1;
+            if first && let Some(next) = fault.token_timeline.pop_front() {
+                fault.current = Some(next);
+            }
+            let fault = &mut *fault;
+            if let Some(current) = fault.current.as_ref() {
+                let page = fault.pages.tokens(current, first, limit);
+                fault.token_rows_served += page.rows.len();
+                return Ok(page);
+            }
+        }
+        let mut page = self
+            .inner
             .authority_tokens_page(operator, after, limit)
-            .await
+            .await?;
+        let mut fault = self.fault.lock().unwrap();
+        fault.token_rows_served += page.rows.len();
+        if first
+            && matches!(fault.tamper, Tamper::Token)
+            && let Some(token) = page.rows.first_mut()
+        {
+            token.row_mac[0] ^= 1;
+            fault.tampered_reads += 1;
+        }
+        Ok(page)
     }
     async fn authority_start_probe(
         &self,

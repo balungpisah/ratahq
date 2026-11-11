@@ -98,6 +98,7 @@ struct SharedStore {
     /// When set, every read of the head and the authority rows returns this view, as an
     /// adversary who rewrote those tables between processes would leave them.
     presented: Arc<Mutex<Option<ratahq_store::AuthoritySnapshot>>>,
+    presented_pages: Arc<Mutex<common::PresentedPages>>,
 }
 
 impl Default for SharedStore {
@@ -122,6 +123,7 @@ impl Default for SharedStore {
             writes_committed: Arc::new(tokio::sync::Semaphore::new(0)),
             ack_release: Arc::new(tokio::sync::Semaphore::new(0)),
             presented: Arc::new(Mutex::new(None)),
+            presented_pages: Arc::new(Mutex::new(common::PresentedPages::default())),
         }
     }
 }
@@ -334,6 +336,12 @@ impl ServiceStateStore for SharedStore {
         after: Option<&ratahq_store::EntityKey>,
         limit: usize,
     ) -> Result<ratahq_store::AuthorityEntityPage, StoreError> {
+        if let Some(view) = self.presented.lock().as_ref() {
+            return Ok(self
+                .presented_pages
+                .lock()
+                .entities(view, after.is_none(), limit));
+        }
         self.inner
             .authority_entities_page(operator, after, limit)
             .await
@@ -345,6 +353,12 @@ impl ServiceStateStore for SharedStore {
         after: Option<&str>,
         limit: usize,
     ) -> Result<ratahq_store::AuthorityTokenPage, StoreError> {
+        if let Some(view) = self.presented.lock().as_ref() {
+            return Ok(self
+                .presented_pages
+                .lock()
+                .tokens(view, after.is_none(), limit));
+        }
         self.inner
             .authority_tokens_page(operator, after, limit)
             .await
