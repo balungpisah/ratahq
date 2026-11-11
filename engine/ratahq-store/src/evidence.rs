@@ -360,12 +360,7 @@ pub trait EvidenceV2Store: Send + Sync {
     fn put_evidence_record(
         &self,
         envelope: &EvidenceRecordEnvelope,
-    ) -> impl Future<Output = Result<EvidencePutOutcome, StoreError>> + Send {
-        async move {
-            let _ = (self, envelope);
-            Err(v2_evidence_unsupported())
-        }
-    }
+    ) -> impl Future<Output = Result<EvidencePutOutcome, StoreError>> + Send;
 
     /// Read one stored v2 evidence record from `tenant_id`'s partition. Reads fail
     /// closed: an available payload whose digest no longer re-derives is reported as
@@ -375,24 +370,14 @@ pub trait EvidenceV2Store: Send + Sync {
         tenant_id: &str,
         record_kind: &str,
         record_id: &str,
-    ) -> impl Future<Output = Result<Option<StoredEvidenceRecord>, StoreError>> + Send {
-        async move {
-            let _ = (self, tenant_id, record_kind, record_id);
-            Err(v2_evidence_unsupported())
-        }
-    }
+    ) -> impl Future<Output = Result<Option<StoredEvidenceRecord>, StoreError>> + Send;
 
     /// List every stored v2 evidence record in `tenant_id`'s partition, for complete-set
     /// rebuild cross-checks.
     fn list_evidence_records(
         &self,
         tenant_id: &str,
-    ) -> impl Future<Output = Result<Vec<StoredEvidenceRecord>, StoreError>> + Send {
-        async move {
-            let _ = (self, tenant_id);
-            Err(v2_evidence_unsupported())
-        }
-    }
+    ) -> impl Future<Output = Result<Vec<StoredEvidenceRecord>, StoreError>> + Send;
 
     /// List the payload-free coordinates of every stored v2 evidence record in
     /// `tenant_id`'s partition, ordered by `(record_kind, record_id)`. Reads fail closed
@@ -401,12 +386,7 @@ pub trait EvidenceV2Store: Send + Sync {
     fn list_evidence_record_coordinates(
         &self,
         tenant_id: &str,
-    ) -> impl Future<Output = Result<Vec<StoredEvidenceRecordCoordinate>, StoreError>> + Send {
-        async move {
-            let _ = (self, tenant_id);
-            Err(v2_evidence_unsupported())
-        }
-    }
+    ) -> impl Future<Output = Result<Vec<StoredEvidenceRecordCoordinate>, StoreError>> + Send;
 
     /// Store one v2 evidence lifecycle transition immutably under its `(tenant_id,
     /// transition_id)` identity, binding its delivery identity. The tenant partition is
@@ -419,35 +399,20 @@ pub trait EvidenceV2Store: Send + Sync {
     fn put_evidence_transition(
         &self,
         envelope: &EvidenceTransitionEnvelope,
-    ) -> impl Future<Output = Result<EvidencePutOutcome, StoreError>> + Send {
-        async move {
-            let _ = (self, envelope);
-            Err(v2_evidence_unsupported())
-        }
-    }
+    ) -> impl Future<Output = Result<EvidencePutOutcome, StoreError>> + Send;
 
     /// Read one stored v2 evidence lifecycle transition from `tenant_id`'s partition.
     fn get_evidence_transition(
         &self,
         tenant_id: &str,
         transition_id: &str,
-    ) -> impl Future<Output = Result<Option<StoredEvidenceTransition>, StoreError>> + Send {
-        async move {
-            let _ = (self, tenant_id, transition_id);
-            Err(v2_evidence_unsupported())
-        }
-    }
+    ) -> impl Future<Output = Result<Option<StoredEvidenceTransition>, StoreError>> + Send;
 
     /// List every stored v2 evidence lifecycle transition in `tenant_id`'s partition.
     fn list_evidence_transitions(
         &self,
         tenant_id: &str,
-    ) -> impl Future<Output = Result<Vec<StoredEvidenceTransition>, StoreError>> + Send {
-        async move {
-            let _ = (self, tenant_id);
-            Err(v2_evidence_unsupported())
-        }
-    }
+    ) -> impl Future<Output = Result<Vec<StoredEvidenceTransition>, StoreError>> + Send;
 
     /// List the payload-free coordinates of every stored v2 evidence lifecycle transition in
     /// `tenant_id`'s partition, ordered by `transition_id`. Reads fail closed exactly like
@@ -455,13 +420,7 @@ pub trait EvidenceV2Store: Send + Sync {
     fn list_evidence_transition_coordinates(
         &self,
         tenant_id: &str,
-    ) -> impl Future<Output = Result<Vec<StoredEvidenceTransitionCoordinate>, StoreError>> + Send
-    {
-        async move {
-            let _ = (self, tenant_id);
-            Err(v2_evidence_unsupported())
-        }
-    }
+    ) -> impl Future<Output = Result<Vec<StoredEvidenceTransitionCoordinate>, StoreError>> + Send;
 
     /// Replace one stored record's content payload with the request's tombstone bytes,
     /// inside `request.tenant_id`'s partition.
@@ -474,12 +433,7 @@ pub trait EvidenceV2Store: Send + Sync {
     fn erase_evidence_record(
         &self,
         request: &EvidenceErasureRequest,
-    ) -> impl Future<Output = Result<(), StoreError>> + Send {
-        async move {
-            let _ = (self, request);
-            Err(v2_evidence_unsupported())
-        }
-    }
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
 
     /// The digest one delivery identity is currently bound to, if any. Delivery bindings
     /// survive erasure: they exist for invalidation safety, not for content. The key
@@ -487,12 +441,7 @@ pub trait EvidenceV2Store: Send + Sync {
     fn get_evidence_delivery(
         &self,
         delivery: &EvidenceDeliveryKey,
-    ) -> impl Future<Output = Result<Option<String>, StoreError>> + Send {
-        async move {
-            let _ = (self, delivery);
-            Err(v2_evidence_unsupported())
-        }
-    }
+    ) -> impl Future<Output = Result<Option<String>, StoreError>> + Send;
 
     /// Every delivery binding currently stored under one tenant, keyed by delivery
     /// identity. Delivery bindings survive erasure: they exist for invalidation safety,
@@ -500,13 +449,7 @@ pub trait EvidenceV2Store: Send + Sync {
     fn list_evidence_deliveries(
         &self,
         tenant_id: &str,
-    ) -> impl Future<Output = Result<BTreeMap<EvidenceDeliveryKey, String>, StoreError>> + Send
-    {
-        async move {
-            let _ = (self, tenant_id);
-            Err(v2_evidence_unsupported())
-        }
-    }
+    ) -> impl Future<Output = Result<BTreeMap<EvidenceDeliveryKey, String>, StoreError>> + Send;
 
     /// Replace one tenant's sealed canonical-continuity roster whole, journalling the
     /// replacement. Current state exactly like a first-party control roster: the newest
@@ -530,66 +473,45 @@ pub trait EvidenceV2Store: Send + Sync {
         tenant_id: &str,
         roster: &SealedContinuityRoster,
         expected: Option<SnapshotRevision>,
-    ) -> impl Future<Output = Result<SnapshotRevision, StoreError>> + Send {
-        async move {
-            let _ = (self, tenant_id, roster, expected);
-            Err(v2_evidence_unsupported())
-        }
-    }
+    ) -> impl Future<Output = Result<SnapshotRevision, StoreError>> + Send;
 
     /// Read one tenant's stored canonical-continuity roster.
     fn get_continuity_roster(
         &self,
         tenant_id: &str,
-    ) -> impl Future<Output = Result<Option<StoredContinuityRoster>, StoreError>> + Send {
-        async move {
-            let _ = (self, tenant_id);
-            Err(v2_evidence_unsupported())
-        }
-    }
+    ) -> impl Future<Output = Result<Option<StoredContinuityRoster>, StoreError>> + Send;
 
     /// Read journal records from `tenant_id`'s evidence stream with
     /// `tenant_sequence > after_tenant_sequence`, oldest first, at most `limit`, clamped
     /// to [`MAX_JOURNAL_PAGE`](crate::MAX_JOURNAL_PAGE). A caller that needs more than the clamp pages on from the
     /// last returned `tenant_sequence`.
     ///
-    /// The stream contains exactly the tenant-scoped events — every [`StoreEvent`](crate::StoreEvent) whose
-    /// [`StoreEvent::tenant_id`](crate::StoreEvent::tenant_id) is `Some(tenant_id)` — in commit order. Events belonging
-    /// to other tenants and store-global bookkeeping are never returned, so a routine
-    /// commit elsewhere neither appears in nor displaces this tenant's coordinates.
+    /// The stream contains exactly the events whose
+    /// [`StoreEvent::tenant_id`](crate::StoreEvent::tenant_id) is `tenant_id`, in commit order. Events belonging
+    /// to other tenants are never returned, so a routine commit elsewhere neither appears in
+    /// nor displaces this tenant's coordinates.
     fn tenant_journal(
         &self,
         tenant_id: &str,
         after_tenant_sequence: u64,
         limit: usize,
-    ) -> impl Future<Output = Result<Vec<TenantJournalRecord>, StoreError>> + Send {
-        async move {
-            let _ = (self, tenant_id, after_tenant_sequence, limit);
-            Err(v2_evidence_unsupported())
-        }
-    }
+    ) -> impl Future<Output = Result<Vec<TenantJournalRecord>, StoreError>> + Send;
 
     /// Greatest committed `tenant_sequence` in `tenant_id`'s evidence stream, or 0 when
     /// the tenant has no journal rows.
     ///
     /// The probe also verifies the tenant stream is gapless from 1, refusing with
     /// [`StoreError::JournalNotGapless`] on a hole — adapters answer from row counts over
-    /// that one tenant's stream, never by loading every event and never by scanning the
-    /// store-global journal. The stream is append-only through every adapter, so two
+    /// that one tenant's stream, never by loading every event and never by scanning other
+    /// tenants' rows. The stream is append-only through every adapter, so two
     /// reads with equal high waters observed the identical tenant history: nothing can
     /// change or vanish beneath the water mark. Seal, rebuild, and authenticated-cut guards
-    /// compare this instead of the global [`EngineArtifactStore::journal_high_water`](crate::EngineArtifactStore::journal_high_water); its
-    /// cost grows with the tenant's stream, so hot staleness probes and read-path cache
-    /// keys use the cheaper [`EvidenceV2Store::tenant_journal_head`].
+    /// compare this; its cost grows with the tenant's stream, so hot staleness probes and
+    /// read-path cache keys use the cheaper [`EvidenceV2Store::tenant_journal_head`].
     fn tenant_journal_high_water(
         &self,
         tenant_id: &str,
-    ) -> impl Future<Output = Result<u64, StoreError>> + Send {
-        async move {
-            let _ = (self, tenant_id);
-            Err(v2_evidence_unsupported())
-        }
-    }
+    ) -> impl Future<Output = Result<u64, StoreError>> + Send;
 
     /// Greatest committed `tenant_sequence` in `tenant_id`'s evidence stream, or 0,
     /// WITHOUT the gapless verification
@@ -607,14 +529,6 @@ pub trait EvidenceV2Store: Send + Sync {
         tenant_id: &str,
     ) -> impl Future<Output = Result<u64, StoreError>> + Send {
         async move { self.tenant_journal_high_water(tenant_id).await }
-    }
-}
-
-/// The fail-closed default for stores that do not implement the Contextual Passport v2
-/// evidence contract: refusing, never pretending to persist.
-fn v2_evidence_unsupported() -> StoreError {
-    StoreError::Backend {
-        reason: "v2 evidence persistence is not supported by this store implementation".to_owned(),
     }
 }
 

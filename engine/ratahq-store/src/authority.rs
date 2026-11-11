@@ -3,7 +3,7 @@
 //! Design: `docs/plans/2026-11-10-authority-rows-design.md` section 3. The head is the
 //! operator's `service_snapshots` row; entity and token rows are partitioned by operator and
 //! written only by [`ServiceStateStore::commit_authority`](crate::ServiceStateStore::commit_authority),
-//! which never appends to the store-global journal (lead decision 6). Row values and MACs are
+//! which journals nothing (lead decision 6). Row values and MACs are
 //! opaque here: the service computes and verifies them.
 
 use std::collections::BTreeSet;

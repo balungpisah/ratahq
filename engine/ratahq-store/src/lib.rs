@@ -8,15 +8,10 @@
 //!
 //! Semantics every implementation must honor, fixed here and tested against the reference:
 //!
-//! - **Digest-keyed records are immutable.** Manifests and execution artifacts are keyed by
-//!   their own content digest: storing the identical content again is an idempotent no-op,
-//!   and storing different content under an existing key refuses with a conflict. There is
-//!   no update and no delete.
-//! - **Current-state records are replaced, never merged.** A roster is current state: a
-//!   put replaces the previous roster whole. Every replacement is journalled, so history
-//!   is in the journal, not in overwritten rows.
-//! - **The journal is append-only with a gapless sequence.** Events are assigned
-//!   consecutive sequence numbers starting at 1; readers page by `after_sequence`.
+//! - **The journal is the tenant evidence stream: append-only and gapless per tenant.** Every
+//!   event belongs to one tenant; each append takes the next `tenant_sequence` of that tenant's
+//!   stream from 1, and readers page one tenant's stream by `after_tenant_sequence`. Authority
+//!   commits journal nothing.
 //! - **The authority head is opaque and is the sole revision authority.** Its signed bytes
 //!   and the authority rows' values are stored verbatim. The store never parses or verifies
 //!   them: verification belongs to whoever holds the verifying keys. The store refuses an
@@ -25,11 +20,8 @@
 //!   compared, not parsed, only to tell an earlier build's format-10 composite
 //!   (`StoreError::LegacyCompositeHead`) from any other oversized value.
 //! - **Nothing is validated away.** The store refuses invalid input rather than storing
-//!   it: a snapshot that fails structural validation, a manifest whose digest does not
-//!   verify, an artifact that fails its own `validate`, an artifact whose manifest is not
-//!   already stored or whose binding to it does not verify, and any record containing
-//!   U+0000 (which no backend can represent) all refuse. A stored record is one the
-//!   engine already accepted.
+//!   it: a record that fails its shape gates, and any record containing U+0000 (which no
+//!   backend can represent), refuses. A stored record is one the engine already accepted.
 //! - **v2 evidence bytes are opaque, evidence identities are not.** Contextual Passport v2
 //!   evidence records and lifecycle transitions are stored as exact canonical bytes the
 //!   store never parses, under identities and delivery keys it does judge: a record
@@ -49,10 +41,6 @@ mod evidence;
 pub mod memory;
 mod service;
 
-use ratahq_engine::{
-    ExecutionArtifact, FirstPartyControlRoster, MechanismManifest, ObservationSnapshot,
-    OperatorPrincipal,
-};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -130,8 +118,9 @@ pub enum StoreError {
     LegacyCompositeHead { stored_bytes: u64 },
 }
 
-/// One append-only journal event. The store assigns `sequence` (gapless, from 1) and
-/// `recorded_at_unix_seconds`; the caller supplies what happened.
+/// One append-only journal event. The store assigns `sequence` (increasing across all tenants;
+/// not gapless, and not a coordinate any reader verifies) and `recorded_at_unix_seconds`; the
+/// caller supplies what happened.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct JournalRecord {
@@ -145,29 +134,6 @@ pub struct JournalRecord {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields, tag = "kind", rename_all = "kebab-case")]
 pub enum StoreEvent {
-    RosterReplaced {
-        operator_principal: String,
-        roster_sha256: String,
-    },
-    /// Written only by the retired legacy composite write. No store appends it any more (an
-    /// authority commit journals nothing), but journals written before phase 6 hold it, so
-    /// the variant stays decodable.
-    ServiceSnapshotReplaced {
-        operator_principal: String,
-        service_snapshot_sha256: String,
-    },
-    SnapshotStored {
-        consumer_id: String,
-        snapshot_epoch: String,
-        snapshot_sha256: String,
-    },
-    ManifestStored {
-        mechanism_sha256: String,
-    },
-    ArtifactStored {
-        artifact_sha256: String,
-        manifest_sha256: String,
-    },
     /// One Contextual Passport v2 evidence record was stored under its immutable
     /// `(tenant_id, record_kind, record_id)` identity.
     EvidenceRecordStored {
@@ -204,37 +170,30 @@ pub enum StoreEvent {
 }
 
 impl StoreEvent {
-    /// The tenant partition the event belongs to, when it carries one. Evidence record,
-    /// transition, erasure, and continuity-roster events are tenant-scoped; every other
-    /// event is store-global and returns `None`.
+    /// The tenant partition the event belongs to. Every event is tenant-scoped: evidence
+    /// records, transitions, erasures and continuity-roster replacements.
     ///
-    /// Tenant-scoped events are the ones [`EvidenceV2Store::tenant_journal`] serves: each
-    /// append assigns them a per-tenant `tenant_sequence` in commit order so one tenant's
-    /// history can be paged, verified gapless, and fenced without scanning or advancing
-    /// on every other tenant's writes or on store-global bookkeeping.
-    pub fn tenant_id(&self) -> Option<&str> {
+    /// [`EvidenceV2Store::tenant_journal`] serves each tenant's events: each append assigns a
+    /// per-tenant `tenant_sequence` in commit order so one tenant's history can be paged,
+    /// verified gapless, and fenced without scanning or advancing on every other tenant's
+    /// writes.
+    pub fn tenant_id(&self) -> &str {
         match self {
             Self::EvidenceRecordStored { tenant_id, .. }
             | Self::EvidenceTransitionStored { tenant_id, .. }
             | Self::EvidenceRecordErased { tenant_id, .. }
-            | Self::ContinuityRosterReplaced { tenant_id, .. } => Some(tenant_id),
-            Self::RosterReplaced { .. }
-            | Self::ServiceSnapshotReplaced { .. }
-            | Self::SnapshotStored { .. }
-            | Self::ManifestStored { .. }
-            | Self::ArtifactStored { .. } => None,
+            | Self::ContinuityRosterReplaced { tenant_id, .. } => tenant_id,
         }
     }
 }
 
 /// One journal record in a single tenant's evidence stream.
 ///
-/// `tenant_sequence` is the gapless per-tenant coordinate assigned at commit order over
-/// tenant-scoped events only (see [`StoreEvent::tenant_id`]); `record` is the underlying
-/// journal row, whose `sequence` is the global coordinate. Tenant sequences are dense in
-/// exactly the way global sequences are, scoped: two observations of one tenant's stream
-/// with equal high waters saw the identical history, and a removed or reordered middle
-/// row produces a gap a verifier refuses rather than reads past.
+/// `tenant_sequence` is the gapless per-tenant coordinate assigned in commit order (see
+/// [`StoreEvent::tenant_id`]); `record` is the underlying journal row, whose `sequence` is
+/// the store-wide order. Two observations of one tenant's stream with equal high waters saw
+/// the identical history, and a removed or reordered middle row produces a gap a verifier
+/// refuses rather than reads past.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TenantJournalRecord {
@@ -249,8 +208,8 @@ pub const CONTINUITY_SIGNATURE_HEX_LEN: usize = 128;
 pub const MAX_OPERATION_RESULT_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_STORE_KEY_BYTES: usize = 512;
 
-/// Greatest journal page either [`Store`] adapter serves in one call, whatever the caller
-/// asks for. Callers that need more page with `after_sequence`. The serving shell caps
+/// Greatest tenant journal page either [`Store`] adapter serves in one call, whatever the
+/// caller asks for. Callers that need more page with `after_tenant_sequence`. The serving shell caps
 /// lower still, and rebuild pages at 512; this bound exists so one unbounded `LIMIT`
 /// cannot turn a journal read into an O(history) allocation.
 pub const MAX_JOURNAL_PAGE: usize = 10_000;
@@ -289,99 +248,11 @@ pub const MAX_CONTINUITY_ROSTER_BYTES: usize = 128 * 1024 * 1024;
 /// resolves immediately. `Store` composes the three service domain sub-traits: any type that
 /// implements [`ServiceStateStore`], [`ContributionLedgerStore`] and [`EvidenceV2Store`] is a
 /// `Store` through the blanket implementation below, so consumers keep `S: Store` bounds while
-/// adapters implement each domain trait directly. Engine artifact access is the separate
-/// [`EngineArtifactStore`] capability: callers that read or write artifacts, manifests,
-/// rosters, observation snapshots, or the global journal bound it explicitly.
+/// adapters implement each domain trait directly. Every method of the three is required: no
+/// trait answers "unsupported" on an adapter's behalf.
 /// Implementations must be `Send + Sync`, which every domain sub-trait already requires.
 pub trait Store: ServiceStateStore + ContributionLedgerStore + EvidenceV2Store {}
 impl<T> Store for T where T: ServiceStateStore + ContributionLedgerStore + EvidenceV2Store {}
-
-/// Domain sub-trait for Level-A engine artifacts, observation snapshots, manifests, and journals.
-pub trait EngineArtifactStore: Send + Sync {
-    /// Replace the operator's current roster whole, journalling the replacement.
-    fn put_roster(
-        &self,
-        roster: &FirstPartyControlRoster,
-    ) -> impl Future<Output = Result<(), StoreError>> + Send;
-
-    fn get_roster(
-        &self,
-        operator: &OperatorPrincipal,
-    ) -> impl Future<Output = Result<Option<FirstPartyControlRoster>, StoreError>> + Send;
-
-    /// Store one structurally valid snapshot immutably, keyed by (consumer, epoch).
-    /// Identical content is idempotent; different content under the same key refuses.
-    fn put_snapshot(
-        &self,
-        snapshot: &ObservationSnapshot,
-    ) -> impl Future<Output = Result<(), StoreError>> + Send;
-
-    fn get_snapshot(
-        &self,
-        consumer_id: &str,
-        snapshot_epoch: &str,
-    ) -> impl Future<Output = Result<Option<ObservationSnapshot>, StoreError>> + Send;
-
-    /// Store one manifest immutably under its own verified mechanism digest.
-    fn put_manifest(
-        &self,
-        manifest: &MechanismManifest,
-    ) -> impl Future<Output = Result<(), StoreError>> + Send;
-
-    fn get_manifest(
-        &self,
-        mechanism_sha256: &str,
-    ) -> impl Future<Output = Result<Option<MechanismManifest>, StoreError>> + Send;
-
-    /// Store one validated execution artifact immutably under its canonical content
-    /// digest, returning that digest. The manifest the artifact binds must already be
-    /// stored, and `ExecutionArtifact::verify_binding` against it must pass: an artifact
-    /// about a mechanism the store has never seen is refused, not archived.
-    fn put_artifact(
-        &self,
-        artifact: &ExecutionArtifact,
-    ) -> impl Future<Output = Result<String, StoreError>> + Send;
-
-    fn get_artifact(
-        &self,
-        artifact_sha256: &str,
-    ) -> impl Future<Output = Result<Option<ExecutionArtifact>, StoreError>> + Send;
-
-    /// Read journal records with `sequence > after_sequence`, oldest first, at most
-    /// `limit`, clamped to [`MAX_JOURNAL_PAGE`]. A caller that needs more than the clamp
-    /// pages on from the last returned sequence.
-    fn journal(
-        &self,
-        after_sequence: u64,
-        limit: usize,
-    ) -> impl Future<Output = Result<Vec<JournalRecord>, StoreError>> + Send;
-
-    /// Greatest committed journal sequence, or 0 when the journal is empty.
-    ///
-    /// The probe also verifies the journal is gapless from 1, refusing with
-    /// [`StoreError::JournalNotGapless`] on a hole — adapters answer from row
-    /// counts, never by loading every event. The journal is append-only through
-    /// every adapter — no update or delete path exists — so two reads with equal
-    /// high waters observed the identical journal: nothing can change or vanish
-    /// beneath the water mark. Seal, rebuild, and derivation guards compare this
-    /// instead of loading every event; hot staleness probes use the cheaper
-    /// [`EngineArtifactStore::journal_head`].
-    fn journal_high_water(&self) -> impl Future<Output = Result<u64, StoreError>> + Send;
-
-    /// Greatest committed journal sequence, or 0 when the journal is empty, WITHOUT the
-    /// gapless verification [`EngineArtifactStore::journal_high_water`] performs.
-    ///
-    /// Adapters answer from the sequence key alone, so the probe stays cheap however long
-    /// the journal grows. Because the journal is append-only and every append takes the
-    /// next sequence, two reads with equal heads still observed the identical journal.
-    /// Use it only for staleness comparisons on hot paths; anything that seals, rebuilds,
-    /// or attests to the journal must use the verified
-    /// [`EngineArtifactStore::journal_high_water`]. The default delegates to the verified
-    /// probe.
-    fn journal_head(&self) -> impl Future<Output = Result<u64, StoreError>> + Send {
-        self.journal_high_water()
-    }
-}
 
 /// Canonical content digest used for digest-keyed records: `sha256:<hex>` over the
 /// canonical serde bytes.
@@ -480,47 +351,11 @@ mod persist_06_tests {
 }
 
 #[cfg(test)]
-mod journal_event_tests {
-    #![allow(clippy::unwrap_used)]
-
-    use super::*;
-
-    /// No store appends `ServiceSnapshotReplaced` any more, but journals written before the
-    /// legacy composite write was retired hold it: such a row must still decode exactly.
-    #[test]
-    fn a_retired_service_snapshot_replaced_journal_row_still_decodes() {
-        let digest = bytes_sha256(b"legacy-head");
-        let row = serde_json::json!({
-            "sequence": 7,
-            "recorded_at_unix_seconds": 1_700_000_000_u64,
-            "event": {
-                "kind": "service-snapshot-replaced",
-                "operator_principal": "operator-principal",
-                "service_snapshot_sha256": digest,
-            },
-        });
-        let decoded: JournalRecord = serde_json::from_value(row.clone()).unwrap();
-        assert_eq!(
-            decoded,
-            JournalRecord {
-                sequence: 7,
-                recorded_at_unix_seconds: 1_700_000_000,
-                event: StoreEvent::ServiceSnapshotReplaced {
-                    operator_principal: "operator-principal".to_owned(),
-                    service_snapshot_sha256: digest,
-                },
-            }
-        );
-        assert_eq!(decoded.event.tenant_id(), None);
-        assert_eq!(serde_json::to_value(&decoded).unwrap(), row);
-    }
-}
-
-#[cfg(test)]
 mod persist_07_store_tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+    use ratahq_engine::OperatorPrincipal;
 
     fn operator() -> OperatorPrincipal {
         OperatorPrincipal::new("operator-principal").unwrap()
@@ -582,67 +417,5 @@ mod persist_07_store_tests {
             .unwrap()
             .unwrap();
         assert_eq!(after, held);
-    }
-}
-
-#[cfg(test)]
-mod contribution_default_tests {
-    #![allow(clippy::unwrap_used)]
-
-    use super::*;
-
-    struct UnsupportedContributionStore;
-
-    impl ContributionLedgerStore for UnsupportedContributionStore {}
-
-    fn assert_unsupported<T: std::fmt::Debug>(method: &str, result: Result<T, StoreError>) {
-        match result {
-            Err(StoreError::Backend { reason })
-                if reason
-                    == "contribution ledger is not supported by this store implementation" => {}
-            other => panic!("{method} must refuse as unsupported, got {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn unsupported_contribution_store_refuses_all_reads() {
-        let store = UnsupportedContributionStore;
-        let operator = OperatorPrincipal::new("unsupported-contribution-store").unwrap();
-        let scope = "tenant\u{1f}application\u{1f}subject";
-        let query = ContributionProjectionQuery {
-            scope_keys: vec![scope.to_owned()],
-            grant_id: "grant".to_owned(),
-            purpose: "living_record".to_owned(),
-            recipient: "recipient".to_owned(),
-            period_start: 1,
-            period_end: 2,
-            after_record_key: None,
-            limit: 1,
-        };
-
-        assert_unsupported(
-            "list_contribution_records",
-            store.list_contribution_records(&operator).await,
-        );
-        assert_unsupported(
-            "contribution_chain_head",
-            store.contribution_chain_head(&operator).await,
-        );
-        assert_unsupported(
-            "latest_contribution_record",
-            store
-                .latest_contribution_record(&operator, ContributionRecordKind::Claim, "claim-1")
-                .await,
-        );
-        assert_unsupported(
-            "first_contribution_record_in_scope",
-            store
-                .first_contribution_record_in_scope(&operator, ContributionRecordKind::Claim, scope)
-                .await,
-        );
-        assert_unsupported(
-            "contribution_projection",
-            store.contribution_projection(&operator, &query).await,
-        );
     }
 }

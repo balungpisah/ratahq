@@ -10,17 +10,13 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-mod artifact;
 #[cfg(test)]
 mod conformance_tests;
 mod contribution;
 mod evidence;
 mod service;
 
-use ratahq_engine::{
-    ExecutionArtifact, FirstPartyControlRoster, MechanismManifest, ObservationSnapshot,
-    OperatorPrincipal,
-};
+use ratahq_engine::OperatorPrincipal;
 
 use crate::{
     BusinessHistoryEvent, EntityRow, EvidenceDeliveryKey, EvidencePayload, JournalRecord,
@@ -50,7 +46,6 @@ impl MemoryOperation {
 
 #[derive(Clone, Default)]
 struct State {
-    rosters: BTreeMap<String, FirstPartyControlRoster>,
     service_snapshots: BTreeMap<String, StoredServiceSnapshot>,
     /// `(operator, collection, entity_key)`.
     authority_entities: BTreeMap<(String, String, String), EntityRow>,
@@ -69,9 +64,6 @@ struct State {
     contribution_first_in_scope: BTreeMap<(String, u8, String), usize>,
     /// `(operator, scope_key)` → claim record key → index of that claim's latest row.
     contribution_scope_claims: BTreeMap<(String, String), BTreeMap<String, usize>>,
-    snapshots: BTreeMap<(String, String), (String, ObservationSnapshot)>,
-    manifests: BTreeMap<String, MechanismManifest>,
-    artifacts: BTreeMap<String, ExecutionArtifact>,
     /// `(tenant_id, record_kind, record_id)`: the record identity is tenant-partitioned.
     evidence_records: BTreeMap<(String, String, String), StoredEvidenceRecord>,
     /// `(tenant_id, transition_id)`.
@@ -89,12 +81,12 @@ struct State {
     status_challenges: BTreeMap<(String, String), StatusChallengeRecord>,
     /// `(operator, verifier)`.
     subject_sessions: BTreeMap<(String, String), SubjectSessionRecord>,
-    journal: Vec<JournalRecord>,
-    /// Tenant-scoped evidence streams: `tenant_id` → `tenant_sequence` → journal record.
-    /// Populated in the same locked mutation as the `journal` push, so a tenant's
-    /// coordinates advance only on that tenant's own events. Stored per tenant rather
-    /// than recomputed from `journal` so a row the test seam excises leaves a detectable
-    /// gap here instead of silently renumbering.
+    /// The store-wide order of the last journal append (the PostgreSQL `"sequence"` column):
+    /// increasing, never reused, not a coordinate any reader verifies.
+    journal_sequence: u64,
+    /// The journal, as tenant evidence streams: `tenant_id` → `tenant_sequence` → record.
+    /// A tenant's coordinates advance only on that tenant's own events, and a row the test
+    /// seam excises leaves a detectable gap instead of silently renumbering.
     tenant_journal: BTreeMap<String, BTreeMap<u64, JournalRecord>>,
 }
 
@@ -366,22 +358,19 @@ fn now_unix_seconds() -> Result<u64, StoreError> {
 }
 
 fn append(state: &mut State, recorded_at: u64, event: StoreEvent) {
-    let sequence = state.journal.len() as u64 + 1;
+    // Same assignment rule as the PostgreSQL adapter: the store-wide order is the successor of
+    // the last one, and the tenant sequence is the successor of the tenant stream's present
+    // maximum, both inside the one lock that also writes the recorded mutation.
+    state.journal_sequence = state.journal_sequence.saturating_add(1);
     let record = JournalRecord {
-        sequence,
+        sequence: state.journal_sequence,
         recorded_at_unix_seconds: recorded_at,
         event,
     };
-    if let Some(tenant_id) = record.event.tenant_id() {
-        // Same assignment rule as the PostgreSQL adapter: the tenant sequence is the
-        // successor of the tenant stream's present maximum, inside the same lock/transaction
-        // as the journal append itself.
-        let stream = state
-            .tenant_journal
-            .entry(tenant_id.to_owned())
-            .or_default();
-        let tenant_sequence = stream.last_key_value().map_or(1, |(tail, _)| tail + 1);
-        stream.insert(tenant_sequence, record.clone());
-    }
-    state.journal.push(record);
+    let stream = state
+        .tenant_journal
+        .entry(record.event.tenant_id().to_owned())
+        .or_default();
+    let tenant_sequence = stream.last_key_value().map_or(1, |(tail, _)| tail + 1);
+    stream.insert(tenant_sequence, record);
 }

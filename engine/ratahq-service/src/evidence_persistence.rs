@@ -3186,7 +3186,7 @@ fn decode_tombstone(
 /// start at 1 and increment by exactly 1 with no gap and no repeat: an excised or
 /// reordered middle row means the partition's history was truncated or tampered with,
 /// and is refused rather than read past, so a rebuild or manifest derivation can never
-/// silently accept a hole. Foreign-tenant and non-evidence events can never legitimately
+/// silently accept a hole. A foreign tenant's event can never legitimately
 /// occupy this stream — a row that claims one is store corruption and is refused.
 /// Everything rebuild derives from the journal, collected while paging so the full
 /// event list is never retained. Only identities and witness digests accumulate; the
@@ -3226,11 +3226,9 @@ async fn read_journal_witnesses<S: EvidenceV2Store>(
             }
             expected += 1;
             // The tenant stream holds exactly this tenant's evidence events: a row that
-            // carries no tenant identity or another tenant's identity means the store
-            // partitioned a foreign commit into this stream, and the read refuses.
-            let event_tenant = wrapped.record.event.tenant_id().ok_or_else(|| {
-                corrupt("tenant journal stream holds an event with no tenant identity".to_owned())
-            })?;
+            // carries another tenant's identity means the store partitioned a foreign commit
+            // into this stream, and the read refuses.
+            let event_tenant = wrapped.record.event.tenant_id();
             if event_tenant != tenant_id.as_str() {
                 return Err(corrupt(format!(
                     "tenant journal stream holds an event for tenant {event_tenant}"
@@ -3290,11 +3288,6 @@ async fn read_journal_witnesses<S: EvidenceV2Store>(
                 // Roster replacements live in the tenant stream but carry no evidence
                 // witness the rebuild cross-checks.
                 StoreEvent::ContinuityRosterReplaced { .. } => {}
-                _ => {
-                    return Err(corrupt(
-                        "tenant journal stream holds a non-evidence event".to_owned(),
-                    ));
-                }
             }
         }
         if let Some(last) = page.last() {

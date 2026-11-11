@@ -10,10 +10,10 @@ use super::support::{
 };
 use crate::{
     AtomicServiceOperationOutcome, AuthorityStartProbe, BusinessEventKind, BusinessHistoryWrite,
-    ContributionChainHead, ContributionRecordKind, MAX_OPERATION_HISTORY_BACKFILL_PAGE,
-    MAX_OPERATION_PURGE_PER_COMMIT, MAX_STORE_KEY_BYTES, OperationRecord,
-    RegistrationArchiveRecord, SnapshotRevision, Store, StoreError, TenantJournalRecord,
-    contribution_chain_genesis_sha256, contribution_chain_step_sha256, contribution_record_sha256,
+    ContributionChainHead, ContributionRecordKind, MAX_OPERATION_PURGE_PER_COMMIT,
+    MAX_STORE_KEY_BYTES, OperationRecord, RegistrationArchiveRecord, SnapshotRevision, Store,
+    StoreError, TenantJournalRecord, contribution_chain_genesis_sha256,
+    contribution_chain_step_sha256, contribution_record_sha256,
 };
 
 /// What a refused or replayed commit must leave alone besides the head and the ledger: the
@@ -1206,104 +1206,5 @@ pub async fn check_replay_precedes_history_and_archive_preflight<S: Store>(store
         Some(None),
         "replay leaves the filing pending"
     );
-    Ok(())
-}
-
-/// Backfill pages surviving receipts by `(created_at, operation_id)`; out-of-bound pages and
-/// half cursors refuse.
-pub async fn check_operation_history_backfill_pages_in_stable_order<S: Store>(
-    store: &S,
-) -> Outcome {
-    let principal = operator("operator-history-backfill")?;
-    publish_head(store, &principal, &sealed(b"backfill-state-1"), None)
-        .await
-        .ctx("genesis")?;
-    let operations = [
-        operation("idem-a", "operation-a", 'a', 100),
-        operation("idem-b", "operation-b", 'a', 100),
-        operation("idem-c", "operation-c", 'a', 101),
-    ];
-    for (index, row) in operations.iter().enumerate() {
-        commit_operation(
-            store,
-            &principal,
-            write(
-                &sealed(format!("backfill-state-{}", index + 2).as_bytes()),
-                index as u64 + 1,
-                row,
-                0,
-                &[],
-                0,
-            ),
-        )
-        .await
-        .ctx("backfill commit")?;
-    }
-    let first = store
-        .list_operations_for_history_backfill(&principal, None, None, 2)
-        .await
-        .ctx("first page")?;
-    ensure_eq!(
-        first
-            .iter()
-            .map(|row| row.operation_id.as_str())
-            .collect::<Vec<_>>(),
-        vec!["operation-a", "operation-b"],
-        "first page"
-    );
-    ensure_eq!(first[0], operations[0], "exact receipt");
-    let second = store
-        .list_operations_for_history_backfill(
-            &principal,
-            Some(first[1].created_at_unix_seconds),
-            Some(&first[1].operation_id),
-            2,
-        )
-        .await
-        .ctx("second page")?;
-    ensure_eq!(
-        second
-            .iter()
-            .map(|row| row.operation_id.as_str())
-            .collect::<Vec<_>>(),
-        vec!["operation-c"],
-        "second page"
-    );
-    for (label, refused) in [
-        (
-            "page above the bound",
-            store
-                .list_operations_for_history_backfill(
-                    &principal,
-                    None,
-                    None,
-                    MAX_OPERATION_HISTORY_BACKFILL_PAGE + 1,
-                )
-                .await,
-        ),
-        (
-            "zero page",
-            store
-                .list_operations_for_history_backfill(&principal, None, None, 0)
-                .await,
-        ),
-        (
-            "time without id",
-            store
-                .list_operations_for_history_backfill(&principal, Some(100), None, 2)
-                .await,
-        ),
-        (
-            "id without time",
-            store
-                .list_operations_for_history_backfill(&principal, None, Some("operation-a"), 2)
-                .await,
-        ),
-    ] {
-        ensure!(
-            matches!(refused, Err(StoreError::RecordRefused { .. })),
-            "{label}: {refused:?}"
-        );
-    }
     Ok(())
 }

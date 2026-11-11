@@ -8,55 +8,6 @@ use crate::conformance;
 use std::collections::BTreeSet;
 
 #[tokio::test]
-async fn rosters_replace_and_journal() {
-    conformance::check_rosters_replace_and_journal(&InMemoryStore::new())
-        .await
-        .unwrap();
-}
-
-#[tokio::test]
-async fn immutable_records_are_idempotent_and_conflict_refused() {
-    conformance::check_immutable_records_are_idempotent_and_conflict_refused(&InMemoryStore::new())
-        .await
-        .unwrap();
-}
-
-#[tokio::test]
-async fn artifacts_require_their_stored_manifest_and_nul_content_refuses() {
-    conformance::check_artifact_admission(&InMemoryStore::new())
-        .await
-        .unwrap();
-}
-
-#[tokio::test]
-async fn invalid_records_are_refused_before_storage() {
-    conformance::check_invalid_records_are_refused_before_storage(&InMemoryStore::new())
-        .await
-        .unwrap();
-}
-
-#[tokio::test]
-async fn absent_records_read_as_none() {
-    conformance::check_absent_records_read_as_none(&InMemoryStore::new())
-        .await
-        .unwrap();
-}
-
-#[tokio::test]
-async fn journal_pages_by_sequence() {
-    conformance::check_journal_pages_by_sequence(&InMemoryStore::new())
-        .await
-        .unwrap();
-}
-
-#[tokio::test]
-async fn remediation_math_01_memory_adapter_put_artifact_matrix() {
-    conformance::check_artifact_binding_store_conformance(&InMemoryStore::new())
-        .await
-        .unwrap();
-}
-
-#[tokio::test]
 async fn service_snapshots_replace_whole_and_journal() {
     conformance::check_service_snapshots_replace_whole_and_journal(&InMemoryStore::new())
         .await
@@ -147,13 +98,6 @@ async fn replay_does_not_release_an_unrelated_expired_operation_id() {
 #[tokio::test]
 async fn replay_precedes_history_and_archive_preflight() {
     conformance::check_replay_precedes_history_and_archive_preflight(&InMemoryStore::new())
-        .await
-        .unwrap();
-}
-
-#[tokio::test]
-async fn operation_history_backfill_pages_in_stable_order() {
-    conformance::check_operation_history_backfill_pages_in_stable_order(&InMemoryStore::new())
         .await
         .unwrap();
 }

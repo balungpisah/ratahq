@@ -1,4 +1,4 @@
-//! Gapless journal append, paging, high-water observation, and row mapping.
+//! Tenant journal append, paging, high-water observation, and row mapping.
 
 use crate::PostgresStore;
 use crate::rows::{from_json, read_failed, to_json};
@@ -48,54 +48,36 @@ fn tenant_journal_row(row: &sqlx::postgres::PgRow) -> Result<TenantJournalRecord
     })
 }
 
-/// Append one journal record with the next gapless sequence, inside the caller's
-/// transaction. The maximum is read and the successor written in the same statement and
-/// the same serializable transaction as the mutation being recorded, so either both are
-/// visible or neither is.
-///
-/// Tenant-scoped events additionally take the next `tenant_sequence` inside their own
-/// partition's stream — the successor of that stream's present maximum, in the same
-/// statement — so a tenant's evidence coordinates advance only on its own commits.
-/// `journal_tenant_sequence` makes a same-tenant double-assignment impossible for the
-/// serialization loser to keep.
+/// Append one journal record inside the caller's transaction, as the next `tenant_sequence` of
+/// the event's tenant stream: the successor of that stream's present maximum, read and written
+/// in the same statement and the same serializable transaction as the mutation being
+/// recorded, so either both are visible or neither is. `journal_tenant_sequence` makes a
+/// same-tenant double-assignment impossible for the serialization loser to keep. The
+/// store-wide `"sequence"` takes `MAX + 1` over the whole table.
 pub(crate) async fn append_journal(
     connection: &mut PgConnection,
     recorded_at: i64,
     event: StoreEvent,
 ) -> Result<(), AttemptError> {
-    let tenant_id = event.tenant_id().map(str::to_owned);
+    let tenant_id = event.tenant_id().to_owned();
     let payload = to_json(&event)?;
-    match tenant_id {
-        Some(tenant_id) => {
-            sqlx::query(
-                r#"INSERT INTO journal
-                   ("sequence", recorded_at_unix_seconds, event, tenant_id, tenant_sequence)
-                   SELECT
-                       COALESCE(MAX("sequence"), 0) + 1,
-                       $1,
-                       $2,
-                       $3,
-                       (SELECT COALESCE(MAX(tenant_sequence), 0) + 1
-                        FROM journal WHERE tenant_id = $3)
-                   FROM journal"#,
-            )
-            .bind(recorded_at)
-            .bind(payload)
-            .bind(tenant_id)
-            .execute(connection)
-            .await?;
-        }
-        None => {
-            sqlx::query(
-                r#"INSERT INTO journal ("sequence", recorded_at_unix_seconds, event)
-                   SELECT COALESCE(MAX("sequence"), 0) + 1, $1, $2 FROM journal"#,
-            )
-            .bind(recorded_at)
-            .bind(payload)
-            .execute(connection)
-            .await?;
-        }
-    }
+    sqlx::query(
+        r#"INSERT INTO journal
+           ("sequence", recorded_at_unix_seconds, event, tenant_id, tenant_sequence)
+           SELECT
+               COALESCE(MAX("sequence"), 0) + 1,
+               $1,
+               $2,
+               $3,
+               (SELECT COALESCE(MAX(tenant_sequence), 0) + 1
+                FROM journal WHERE tenant_id = $3)
+           FROM journal"#,
+    )
+    .bind(recorded_at)
+    .bind(payload)
+    .bind(tenant_id)
+    .execute(connection)
+    .await?;
     Ok(())
 }
 

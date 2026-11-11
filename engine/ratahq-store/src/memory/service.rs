@@ -7,15 +7,14 @@ use crate::{
     BusinessHistoryEvent, BusinessHistoryPage, BusinessHistoryQuery, ContributionRecordKind,
     ContributionRecordWrite, EntityKey, EntityWrite, LEGACY_COMPOSITE_PREFIX,
     MAX_AUTHORITY_HEAD_BYTES, MAX_AUXILIARY_PURGE_PER_COMMIT, MAX_BUSINESS_HISTORY_SCAN_WINDOW,
-    MAX_OPERATION_HISTORY_BACKFILL_PAGE, MAX_OPERATION_PURGE_PER_COMMIT, MAX_STORE_KEY_BYTES,
-    OperationCommit, OperationKey, OperationRecord, RegistrationArchiveRecord,
-    SealedServiceSnapshot, ServiceStateStore, SnapshotRevision, StatusChallengeRecord, StoreError,
-    StoredContributionRecord, StoredServiceSnapshot, SubjectSessionRecord, TokenRow,
-    authority_write_miss, bytes_sha256, check_authority_commit, check_authority_head,
-    check_authority_page_limit, check_authority_revisions, check_business_history_event,
-    check_business_history_query, check_entity_key, check_history_scope, check_operation_key,
-    check_registration_archive, check_status_challenge, check_store_key, check_subject_session,
-    check_subject_session_revocation_reason, check_token_verifier,
+    MAX_OPERATION_PURGE_PER_COMMIT, MAX_STORE_KEY_BYTES, OperationCommit, OperationKey,
+    OperationRecord, RegistrationArchiveRecord, SealedServiceSnapshot, ServiceStateStore,
+    SnapshotRevision, StatusChallengeRecord, StoreError, StoredContributionRecord,
+    StoredServiceSnapshot, SubjectSessionRecord, TokenRow, authority_write_miss, bytes_sha256,
+    check_authority_commit, check_authority_head, check_authority_page_limit,
+    check_authority_revisions, check_business_history_query, check_entity_key, check_history_scope,
+    check_operation_key, check_registration_archive, check_status_challenge, check_store_key,
+    check_subject_session, check_subject_session_revocation_reason, check_token_verifier,
     contribution_chain_genesis_sha256, contribution_chain_step_sha256, contribution_kind_tag,
     contribution_record_sha256, contribution_scope_moved, history_row_in_scope,
     next_authority_revision, refuse_oversized_stored_head,
@@ -181,30 +180,6 @@ impl ServiceStateStore for InMemoryStore {
         })
     }
 
-    async fn append_business_history(
-        &self,
-        operator: &OperatorPrincipal,
-        events: &[BusinessHistoryEvent],
-        retention_before_unix_seconds: u64,
-    ) -> Result<(), StoreError> {
-        for event in events {
-            check_business_history_event(event)?;
-        }
-        self.with_state(|state| {
-            let revision = state
-                .service_snapshots
-                .get(operator.as_str())
-                .map_or(0, |snapshot| snapshot.revision.0);
-            append_business_history_rows(
-                state,
-                operator.as_str(),
-                events,
-                retention_before_unix_seconds,
-                revision,
-            )
-        })?
-    }
-
     async fn business_history(
         &self,
         operator: &OperatorPrincipal,
@@ -279,58 +254,6 @@ impl ServiceStateStore for InMemoryStore {
                 upper_revision,
                 retention_before_unix_seconds: query.retention_before_unix_seconds,
             })
-        })?
-    }
-
-    async fn list_operations_for_history_backfill(
-        &self,
-        operator: &OperatorPrincipal,
-        after_created_at_unix_seconds: Option<u64>,
-        after_operation_id: Option<&str>,
-        limit: u16,
-    ) -> Result<Vec<OperationRecord>, StoreError> {
-        if limit == 0 || limit > MAX_OPERATION_HISTORY_BACKFILL_PAGE {
-            return Err(StoreError::RecordRefused {
-                reason: "operation history backfill page is outside its bound".to_owned(),
-            });
-        }
-        if after_operation_id.is_some() != after_created_at_unix_seconds.is_some() {
-            return Err(StoreError::RecordRefused {
-                reason: "operation history backfill cursor is incomplete".to_owned(),
-            });
-        }
-        if after_created_at_unix_seconds.is_some_and(|value| value > i64::MAX as u64) {
-            return Err(StoreError::RecordRefused {
-                reason: "operation history backfill cursor is not PostgreSQL-representable"
-                    .to_owned(),
-            });
-        }
-        if let Some(operation_id) = after_operation_id {
-            check_store_key(operation_id, "operation history backfill cursor")?;
-        }
-        self.with_state(|state| {
-            let mut rows = state
-                .operations
-                .range((operator.to_string(), minimal_operation_key())..)
-                .take_while(|((stored_operator, _), _)| stored_operator == operator.as_str())
-                .map(|(_, stored)| stored.verified_record())
-                .collect::<Result<Vec<_>, _>>()?;
-            rows.sort_by(|left, right| {
-                (left.created_at_unix_seconds, &left.operation_id)
-                    .cmp(&(right.created_at_unix_seconds, &right.operation_id))
-            });
-            Ok(rows
-                .into_iter()
-                .filter(|operation| {
-                    after_created_at_unix_seconds.is_none_or(|after| {
-                        (
-                            operation.created_at_unix_seconds,
-                            operation.operation_id.as_str(),
-                        ) > (after, after_operation_id.unwrap_or_default())
-                    })
-                })
-                .take(usize::from(limit))
-                .collect())
         })?
     }
 
@@ -415,33 +338,6 @@ impl ServiceStateStore for InMemoryStore {
                 check_registration_archive(row)?;
             }
             Ok(rows)
-        })?
-    }
-
-    async fn put_registration_archive(
-        &self,
-        operator: &OperatorPrincipal,
-        archive: &RegistrationArchiveRecord,
-    ) -> Result<(), StoreError> {
-        check_registration_archive(archive)?;
-        if archive.operator_principal != operator.as_str() {
-            return Err(StoreError::RecordRefused {
-                reason: "registration archive operator does not match its store partition"
-                    .to_owned(),
-            });
-        }
-        self.with_state(|state| {
-            let key = (operator.to_string(), archive.request_id.clone());
-            if let Some(existing) = state.registration_archives.get(&key) {
-                if existing == archive {
-                    return Ok(());
-                }
-                return Err(StoreError::IdempotencyConflict {
-                    key: archive.request_id.clone(),
-                });
-            }
-            state.registration_archives.insert(key, archive.clone());
-            Ok(())
         })?
     }
 

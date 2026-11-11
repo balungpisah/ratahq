@@ -382,7 +382,7 @@ pub trait ServiceStateStore: Send + Sync {
     /// inserted token carries the new revision; entity writes are exact (`Insert` creates,
     /// `Replace` and `Delete` find exactly one row); token deletes each remove exactly one
     /// stored row, then token inserts create; then history and archive. Any refusal writes
-    /// nothing anywhere. The store-global journal is not appended to.
+    /// nothing anywhere. Nothing is journalled.
     ///
     /// When an operation rides the commit: an exact existing operation returns its original
     /// bytes and leaves the head revision unchanged, writing nothing, including no
@@ -450,59 +450,11 @@ pub trait ServiceStateStore: Send + Sync {
         operator: &OperatorPrincipal,
     ) -> impl Future<Output = Result<AuthorityStartProbe, StoreError>> + Send;
 
-    /// Append history rows for maintenance/recovery writes that do not publish an operation.
-    /// Normal consumer mutations must use the atomic method above.
-    fn append_business_history(
-        &self,
-        operator: &OperatorPrincipal,
-        events: &[BusinessHistoryEvent],
-        retention_before_unix_seconds: u64,
-    ) -> impl Future<Output = Result<(), StoreError>> + Send {
-        async move {
-            let _ = (self, operator, events, retention_before_unix_seconds);
-            Err(StoreError::Backend {
-                reason: "business history is not supported by this store implementation".to_owned(),
-            })
-        }
-    }
-
-    /// Enumerate bounded pages of surviving operation receipts. Rows are ordered by
-    /// `(created_at_unix_seconds, operation_id)`; the pair supplied as `after` is an opaque
-    /// service cursor and never caller authority.
-    fn list_operations_for_history_backfill(
-        &self,
-        operator: &OperatorPrincipal,
-        after_created_at_unix_seconds: Option<u64>,
-        after_operation_id: Option<&str>,
-        limit: u16,
-    ) -> impl Future<Output = Result<Vec<OperationRecord>, StoreError>> + Send {
-        async move {
-            let _ = (
-                self,
-                operator,
-                after_created_at_unix_seconds,
-                after_operation_id,
-                limit,
-            );
-            Err(StoreError::Backend {
-                reason: "operation history backfill is not supported by this store implementation"
-                    .to_owned(),
-            })
-        }
-    }
-
     fn business_history(
         &self,
         operator: &OperatorPrincipal,
         query: &BusinessHistoryQuery,
-    ) -> impl Future<Output = Result<BusinessHistoryPage, StoreError>> + Send {
-        async move {
-            let _ = (self, operator, query);
-            Err(StoreError::Backend {
-                reason: "business history is not supported by this store implementation".to_owned(),
-            })
-        }
-    }
+    ) -> impl Future<Output = Result<BusinessHistoryPage, StoreError>> + Send;
 
     fn business_history_detail(
         &self,
@@ -518,15 +470,7 @@ pub trait ServiceStateStore: Send + Sync {
         &self,
         operator: &OperatorPrincipal,
         request_id: &str,
-    ) -> impl Future<Output = Result<Option<RegistrationArchiveRecord>, StoreError>> + Send {
-        async move {
-            let _ = (self, operator, request_id);
-            Err(StoreError::Backend {
-                reason: "registration archive lookup is not supported by this store implementation"
-                    .to_owned(),
-            })
-        }
-    }
+    ) -> impl Future<Output = Result<Option<RegistrationArchiveRecord>, StoreError>> + Send;
 
     /// Read durable registration archives by the original public identity. The result is
     /// intentionally a bounded metadata record and never includes a private seed or token.
@@ -536,46 +480,13 @@ pub trait ServiceStateStore: Send + Sync {
         application_id: &str,
         key_id: &str,
         verifying_key: &[u8; 32],
-    ) -> impl Future<Output = Result<Vec<RegistrationArchiveRecord>, StoreError>> + Send {
-        async move {
-            let _ = (self, operator, application_id, key_id, verifying_key);
-            Err(StoreError::Backend {
-                reason: "registration archives are not supported by this store implementation"
-                    .to_owned(),
-            })
-        }
-    }
-
-    /// Insert one upgrade backfill archive outside a business operation. Normal filing and
-    /// decision rows use the atomic snapshot/history method above.
-    fn put_registration_archive(
-        &self,
-        operator: &OperatorPrincipal,
-        archive: &RegistrationArchiveRecord,
-    ) -> impl Future<Output = Result<(), StoreError>> + Send {
-        async move {
-            let _ = (self, operator, archive);
-            Err(StoreError::Backend {
-                reason:
-                    "registration archive backfill is not supported by this store implementation"
-                        .to_owned(),
-            })
-        }
-    }
+    ) -> impl Future<Output = Result<Vec<RegistrationArchiveRecord>, StoreError>> + Send;
 
     fn put_status_challenge(
         &self,
         operator: &OperatorPrincipal,
         challenge: &StatusChallengeRecord,
-    ) -> impl Future<Output = Result<(), StoreError>> + Send {
-        async move {
-            let _ = (self, operator, challenge);
-            Err(StoreError::Backend {
-                reason: "status challenges are not supported by this store implementation"
-                    .to_owned(),
-            })
-        }
-    }
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
 
     /// Atomically consume one applicant status challenge. A second consume, an expired record,
     /// or an unknown challenge is indistinguishable to the caller and returns `None`.
@@ -584,15 +495,7 @@ pub trait ServiceStateStore: Send + Sync {
         operator: &OperatorPrincipal,
         challenge_id: &str,
         now_unix_seconds: u64,
-    ) -> impl Future<Output = Result<Option<StatusChallengeRecord>, StoreError>> + Send {
-        async move {
-            let _ = (self, operator, challenge_id, now_unix_seconds);
-            Err(StoreError::Backend {
-                reason: "status challenges are not supported by this store implementation"
-                    .to_owned(),
-            })
-        }
-    }
+    ) -> impl Future<Output = Result<Option<StatusChallengeRecord>, StoreError>> + Send;
 
     /// Read a challenge without consuming it. Signature verification happens before the
     /// single-use delete so an invalid proof cannot burn a valid applicant challenge.
@@ -600,45 +503,21 @@ pub trait ServiceStateStore: Send + Sync {
         &self,
         operator: &OperatorPrincipal,
         challenge_id: &str,
-    ) -> impl Future<Output = Result<Option<StatusChallengeRecord>, StoreError>> + Send {
-        async move {
-            let _ = (self, operator, challenge_id);
-            Err(StoreError::Backend {
-                reason: "status challenges are not supported by this store implementation"
-                    .to_owned(),
-            })
-        }
-    }
+    ) -> impl Future<Output = Result<Option<StatusChallengeRecord>, StoreError>> + Send;
 
     /// Store a new subject session. A duplicate verifier is an `IdempotencyConflict`.
     fn put_subject_session(
         &self,
         operator: &OperatorPrincipal,
         session: &SubjectSessionRecord,
-    ) -> impl Future<Output = Result<(), StoreError>> + Send {
-        async move {
-            let _ = (self, operator, session);
-            Err(StoreError::Backend {
-                reason: "subject sessions are not supported by this store implementation"
-                    .to_owned(),
-            })
-        }
-    }
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
 
     /// Read one session by verifier, revoked or not.
     fn get_subject_session(
         &self,
         operator: &OperatorPrincipal,
         verifier: &str,
-    ) -> impl Future<Output = Result<Option<SubjectSessionRecord>, StoreError>> + Send {
-        async move {
-            let _ = (self, operator, verifier);
-            Err(StoreError::Backend {
-                reason: "subject sessions are not supported by this store implementation"
-                    .to_owned(),
-            })
-        }
-    }
+    ) -> impl Future<Output = Result<Option<SubjectSessionRecord>, StoreError>> + Send;
 
     /// Record a use of a live session. Returns `false` when the session is unknown or revoked.
     fn touch_subject_session(
@@ -646,15 +525,7 @@ pub trait ServiceStateStore: Send + Sync {
         operator: &OperatorPrincipal,
         verifier: &str,
         last_used_at_unix_seconds: u64,
-    ) -> impl Future<Output = Result<bool, StoreError>> + Send {
-        async move {
-            let _ = (self, operator, verifier, last_used_at_unix_seconds);
-            Err(StoreError::Backend {
-                reason: "subject sessions are not supported by this store implementation"
-                    .to_owned(),
-            })
-        }
-    }
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
 
     /// Revoke one live session. Returns `false` when it is unknown or already revoked. A reason
     /// outside [`check_subject_session_revocation_reason`] is `RecordRefused`.
@@ -664,15 +535,7 @@ pub trait ServiceStateStore: Send + Sync {
         verifier: &str,
         reason: &str,
         now_unix_seconds: u64,
-    ) -> impl Future<Output = Result<bool, StoreError>> + Send {
-        async move {
-            let _ = (self, operator, verifier, reason, now_unix_seconds);
-            Err(StoreError::Backend {
-                reason: "subject sessions are not supported by this store implementation"
-                    .to_owned(),
-            })
-        }
-    }
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
 
     /// Revoke every live session of one family. Returns how many were revoked. The reason is
     /// judged like [`Self::revoke_subject_session`]'s.
@@ -682,15 +545,7 @@ pub trait ServiceStateStore: Send + Sync {
         family: &str,
         reason: &str,
         now_unix_seconds: u64,
-    ) -> impl Future<Output = Result<u64, StoreError>> + Send {
-        async move {
-            let _ = (self, operator, family, reason, now_unix_seconds);
-            Err(StoreError::Backend {
-                reason: "subject sessions are not supported by this store implementation"
-                    .to_owned(),
-            })
-        }
-    }
+    ) -> impl Future<Output = Result<u64, StoreError>> + Send;
 
     /// Delete sessions whose absolute expiry is before `before_unix_seconds`, at most
     /// [`MAX_AUXILIARY_PURGE_PER_COMMIT`] per call, oldest expiry first (then verifier).
@@ -699,15 +554,7 @@ pub trait ServiceStateStore: Send + Sync {
         &self,
         operator: &OperatorPrincipal,
         before_unix_seconds: u64,
-    ) -> impl Future<Output = Result<u64, StoreError>> + Send {
-        async move {
-            let _ = (self, operator, before_unix_seconds);
-            Err(StoreError::Backend {
-                reason: "subject sessions are not supported by this store implementation"
-                    .to_owned(),
-            })
-        }
-    }
+    ) -> impl Future<Output = Result<u64, StoreError>> + Send;
 }
 
 pub fn check_operation(operation: &OperationRecord) -> Result<(), StoreError> {
@@ -769,10 +616,6 @@ pub const MAX_AUXILIARY_PURGE_PER_COMMIT: usize = 1_000;
 /// short (possibly empty) and its continuation cursor resumes after the last examined row.
 pub const MAX_BUSINESS_HISTORY_SCAN_WINDOW: usize = 1_000;
 const _: () = assert!(MAX_BUSINESS_HISTORY_SCAN_WINDOW > MAX_BUSINESS_HISTORY_PAGE as usize);
-/// Maximum number of surviving operation receipts inspected in one upgrade-history page.
-/// Startup backfill advances this cursor across bounded transactions so a large receipt table
-/// cannot monopolize the service process.
-pub const MAX_OPERATION_HISTORY_BACKFILL_PAGE: u16 = 200;
 pub const STATUS_CHALLENGE_TTL_SECONDS: u64 = 120;
 
 pub fn check_history_scope(scope: &HistoryScope) -> Result<(), StoreError> {
