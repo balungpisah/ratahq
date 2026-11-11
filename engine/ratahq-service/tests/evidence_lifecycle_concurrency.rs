@@ -1,9 +1,8 @@
 #![allow(clippy::unwrap_used)]
 
 use ratahq_store::{
-    EngineArtifactStore, EvidenceDeliveryKey, EvidencePutOutcome, EvidenceRecordEnvelope,
-    EvidenceTransitionEnvelope, EvidenceV2Store, InMemoryStore, MAX_EVIDENCE_LIFECYCLE_REVISION,
-    StoreError,
+    EvidenceDeliveryKey, EvidencePutOutcome, EvidenceRecordEnvelope, EvidenceTransitionEnvelope,
+    EvidenceV2Store, InMemoryStore, MAX_EVIDENCE_LIFECYCLE_REVISION, StoreError,
 };
 
 fn delivery(idempotency_key: &str) -> EvidenceDeliveryKey {
@@ -87,7 +86,14 @@ async fn concurrent_store_handles_commit_one_lifecycle_transition_and_no_loser_e
             .len(),
         1
     );
-    assert_eq!(store.journal(0, 100).await.unwrap().len(), 2);
+    assert_eq!(
+        store
+            .tenant_journal("tenant-concurrency", 0, 100)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
     assert!(
         store
             .get_evidence_transition("tenant-concurrency", &loser.transition_id)
@@ -116,5 +122,12 @@ async fn concurrent_store_handles_commit_one_lifecycle_transition_and_no_loser_e
             .len(),
         1
     );
-    assert_eq!(store.journal(0, 100).await.unwrap().len(), 2);
+    assert_eq!(
+        store
+            .tenant_journal("tenant-concurrency", 0, 100)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
 }

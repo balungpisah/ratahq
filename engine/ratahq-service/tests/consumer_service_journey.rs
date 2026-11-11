@@ -3557,10 +3557,8 @@ async fn registration_management_is_scoped_before_decisions_and_receipt_replay()
             .unwrap();
         let request_id = &filed.result.request_id;
         let before = store.get_service_snapshot(&operator).await.unwrap();
-        let receipts = store
-            .list_operations_for_history_backfill(&operator, None, None, 100)
-            .await
-            .unwrap();
+        // Any receipt a refused decision wrote would move the probe's receipt maximum.
+        let receipts = store.authority_start_probe(&operator).await.unwrap();
         let archive = store
             .get_registration_archive(&operator, request_id)
             .await
@@ -3632,10 +3630,7 @@ async fn registration_management_is_scoped_before_decisions_and_receipt_replay()
         }
         assert_eq!(store.get_service_snapshot(&operator).await.unwrap(), before);
         assert_eq!(
-            store
-                .list_operations_for_history_backfill(&operator, None, None, 100)
-                .await
-                .unwrap(),
+            store.authority_start_probe(&operator).await.unwrap(),
             receipts
         );
         assert_eq!(

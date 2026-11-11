@@ -16,10 +16,7 @@
 
 use std::collections::BTreeSet;
 
-use ratahq_store::{
-    ContributionLedgerStore, EngineArtifactStore, InMemoryStore, MAX_JOURNAL_PAGE,
-    ServiceStateStore,
-};
+use ratahq_store::{ContributionLedgerStore, InMemoryStore, ServiceStateStore};
 use ratahq_tenancy::{
     domain::{OperatorReference, TenantId, TenantKind, UnixSeconds},
     record::{DisplayMetadata, DisplayMetadataWire, TenantRecord, TenantRecordWire},
@@ -71,24 +68,19 @@ impl Pair {
         restarted
     }
 
-    /// Everything durable, with journal timestamps (wall clock) excluded.
+    /// Everything durable: head, ledger, chain head, the start probe (receipt and history
+    /// revisions) and every retained receipt.
     async fn durable(&self, store: &InMemoryStore) -> String {
         let operator = ratahq_engine::OperatorPrincipal::new(OPERATOR).unwrap();
         let snapshot = store.get_service_snapshot(&operator).await.unwrap();
         let records = store.list_contribution_records(&operator).await.unwrap();
         let head = store.contribution_chain_head(&operator).await.unwrap();
-        let journal: Vec<_> = store
-            .journal(0, MAX_JOURNAL_PAGE)
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|record| (record.sequence, record.event))
-            .collect();
+        let probe = store.authority_start_probe(&operator).await.unwrap();
         let mut operations = Vec::new();
         for id in &self.operation_ids {
             operations.push(store.get_operation_by_id(&operator, id).await.unwrap());
         }
-        format!("{snapshot:?}\n{records:?}\n{head:?}\n{journal:?}\n{operations:?}")
+        format!("{snapshot:?}\n{records:?}\n{head:?}\n{probe:?}\n{operations:?}")
     }
 
     fn collect_operation_ids(&mut self, outcome: &str) {

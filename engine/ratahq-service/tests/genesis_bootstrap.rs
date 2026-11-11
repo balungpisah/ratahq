@@ -384,6 +384,126 @@ impl ServiceStateStore for TestStore {
     ) -> Result<Option<OperationRecord>, StoreError> {
         self.inner.get_operation_by_id(operator, operation_id).await
     }
+
+    async fn business_history(
+        &self,
+        operator: &ratahq_engine::OperatorPrincipal,
+        query: &ratahq_store::BusinessHistoryQuery,
+    ) -> Result<ratahq_store::BusinessHistoryPage, ratahq_store::StoreError> {
+        self.inner.business_history(operator, query).await
+    }
+
+    async fn get_registration_archive(
+        &self,
+        operator: &ratahq_engine::OperatorPrincipal,
+        request_id: &str,
+    ) -> Result<Option<ratahq_store::RegistrationArchiveRecord>, ratahq_store::StoreError> {
+        self.inner
+            .get_registration_archive(operator, request_id)
+            .await
+    }
+
+    async fn registration_archives(
+        &self,
+        operator: &ratahq_engine::OperatorPrincipal,
+        application_id: &str,
+        key_id: &str,
+        verifying_key: &[u8; 32],
+    ) -> Result<Vec<ratahq_store::RegistrationArchiveRecord>, ratahq_store::StoreError> {
+        self.inner
+            .registration_archives(operator, application_id, key_id, verifying_key)
+            .await
+    }
+
+    async fn put_status_challenge(
+        &self,
+        operator: &ratahq_engine::OperatorPrincipal,
+        challenge: &ratahq_store::StatusChallengeRecord,
+    ) -> Result<(), ratahq_store::StoreError> {
+        self.inner.put_status_challenge(operator, challenge).await
+    }
+
+    async fn consume_status_challenge(
+        &self,
+        operator: &ratahq_engine::OperatorPrincipal,
+        challenge_id: &str,
+        now_unix_seconds: u64,
+    ) -> Result<Option<ratahq_store::StatusChallengeRecord>, ratahq_store::StoreError> {
+        self.inner
+            .consume_status_challenge(operator, challenge_id, now_unix_seconds)
+            .await
+    }
+
+    async fn get_status_challenge(
+        &self,
+        operator: &ratahq_engine::OperatorPrincipal,
+        challenge_id: &str,
+    ) -> Result<Option<ratahq_store::StatusChallengeRecord>, ratahq_store::StoreError> {
+        self.inner
+            .get_status_challenge(operator, challenge_id)
+            .await
+    }
+
+    async fn put_subject_session(
+        &self,
+        operator: &ratahq_engine::OperatorPrincipal,
+        session: &ratahq_store::SubjectSessionRecord,
+    ) -> Result<(), ratahq_store::StoreError> {
+        self.inner.put_subject_session(operator, session).await
+    }
+
+    async fn get_subject_session(
+        &self,
+        operator: &ratahq_engine::OperatorPrincipal,
+        verifier: &str,
+    ) -> Result<Option<ratahq_store::SubjectSessionRecord>, ratahq_store::StoreError> {
+        self.inner.get_subject_session(operator, verifier).await
+    }
+
+    async fn touch_subject_session(
+        &self,
+        operator: &ratahq_engine::OperatorPrincipal,
+        verifier: &str,
+        last_used_at_unix_seconds: u64,
+    ) -> Result<bool, ratahq_store::StoreError> {
+        self.inner
+            .touch_subject_session(operator, verifier, last_used_at_unix_seconds)
+            .await
+    }
+
+    async fn revoke_subject_session(
+        &self,
+        operator: &ratahq_engine::OperatorPrincipal,
+        verifier: &str,
+        reason: &str,
+        now_unix_seconds: u64,
+    ) -> Result<bool, ratahq_store::StoreError> {
+        self.inner
+            .revoke_subject_session(operator, verifier, reason, now_unix_seconds)
+            .await
+    }
+
+    async fn revoke_subject_session_family(
+        &self,
+        operator: &ratahq_engine::OperatorPrincipal,
+        family: &str,
+        reason: &str,
+        now_unix_seconds: u64,
+    ) -> Result<u64, ratahq_store::StoreError> {
+        self.inner
+            .revoke_subject_session_family(operator, family, reason, now_unix_seconds)
+            .await
+    }
+
+    async fn purge_subject_sessions(
+        &self,
+        operator: &ratahq_engine::OperatorPrincipal,
+        before_unix_seconds: u64,
+    ) -> Result<u64, ratahq_store::StoreError> {
+        self.inner
+            .purge_subject_sessions(operator, before_unix_seconds)
+            .await
+    }
 }
 
 impl ContributionLedgerStore for TestStore {
@@ -393,9 +513,187 @@ impl ContributionLedgerStore for TestStore {
     ) -> Result<Option<ratahq_store::ContributionChainHead>, StoreError> {
         self.inner.contribution_chain_head(operator).await
     }
+
+    async fn list_contribution_records(
+        &self,
+        operator: &ratahq_engine::OperatorPrincipal,
+    ) -> Result<Vec<ratahq_store::StoredContributionRecord>, ratahq_store::StoreError> {
+        self.inner.list_contribution_records(operator).await
+    }
+
+    async fn latest_contribution_record(
+        &self,
+        operator: &ratahq_engine::OperatorPrincipal,
+        kind: ratahq_store::ContributionRecordKind,
+        record_key: &str,
+    ) -> Result<Option<ratahq_store::StoredContributionRecord>, ratahq_store::StoreError> {
+        self.inner
+            .latest_contribution_record(operator, kind, record_key)
+            .await
+    }
+
+    async fn first_contribution_record_in_scope(
+        &self,
+        operator: &ratahq_engine::OperatorPrincipal,
+        kind: ratahq_store::ContributionRecordKind,
+        scope_key: &str,
+    ) -> Result<Option<ratahq_store::StoredContributionRecord>, ratahq_store::StoreError> {
+        self.inner
+            .first_contribution_record_in_scope(operator, kind, scope_key)
+            .await
+    }
+
+    async fn contribution_scope_claims(
+        &self,
+        operator: &ratahq_engine::OperatorPrincipal,
+        scope_key: &str,
+        limit: u16,
+    ) -> Result<Vec<ratahq_store::StoredContributionRecord>, ratahq_store::StoreError> {
+        self.inner
+            .contribution_scope_claims(operator, scope_key, limit)
+            .await
+    }
+
+    async fn contribution_projection(
+        &self,
+        operator: &ratahq_engine::OperatorPrincipal,
+        query: &ratahq_store::ContributionProjectionQuery,
+    ) -> Result<ratahq_store::ContributionProjectionPage, ratahq_store::StoreError> {
+        self.inner.contribution_projection(operator, query).await
+    }
 }
 
-impl EvidenceV2Store for TestStore {}
+impl EvidenceV2Store for TestStore {
+    async fn put_evidence_record(
+        &self,
+        envelope: &ratahq_store::EvidenceRecordEnvelope,
+    ) -> Result<ratahq_store::EvidencePutOutcome, ratahq_store::StoreError> {
+        self.inner.put_evidence_record(envelope).await
+    }
+
+    async fn get_evidence_record(
+        &self,
+        tenant_id: &str,
+        record_kind: &str,
+        record_id: &str,
+    ) -> Result<Option<ratahq_store::StoredEvidenceRecord>, ratahq_store::StoreError> {
+        self.inner
+            .get_evidence_record(tenant_id, record_kind, record_id)
+            .await
+    }
+
+    async fn list_evidence_records(
+        &self,
+        tenant_id: &str,
+    ) -> Result<Vec<ratahq_store::StoredEvidenceRecord>, ratahq_store::StoreError> {
+        self.inner.list_evidence_records(tenant_id).await
+    }
+
+    async fn list_evidence_record_coordinates(
+        &self,
+        tenant_id: &str,
+    ) -> Result<Vec<ratahq_store::StoredEvidenceRecordCoordinate>, ratahq_store::StoreError> {
+        self.inner.list_evidence_record_coordinates(tenant_id).await
+    }
+
+    async fn put_evidence_transition(
+        &self,
+        envelope: &ratahq_store::EvidenceTransitionEnvelope,
+    ) -> Result<ratahq_store::EvidencePutOutcome, ratahq_store::StoreError> {
+        self.inner.put_evidence_transition(envelope).await
+    }
+
+    async fn get_evidence_transition(
+        &self,
+        tenant_id: &str,
+        transition_id: &str,
+    ) -> Result<Option<ratahq_store::StoredEvidenceTransition>, ratahq_store::StoreError> {
+        self.inner
+            .get_evidence_transition(tenant_id, transition_id)
+            .await
+    }
+
+    async fn list_evidence_transitions(
+        &self,
+        tenant_id: &str,
+    ) -> Result<Vec<ratahq_store::StoredEvidenceTransition>, ratahq_store::StoreError> {
+        self.inner.list_evidence_transitions(tenant_id).await
+    }
+
+    async fn list_evidence_transition_coordinates(
+        &self,
+        tenant_id: &str,
+    ) -> Result<Vec<ratahq_store::StoredEvidenceTransitionCoordinate>, ratahq_store::StoreError>
+    {
+        self.inner
+            .list_evidence_transition_coordinates(tenant_id)
+            .await
+    }
+
+    async fn erase_evidence_record(
+        &self,
+        request: &ratahq_store::EvidenceErasureRequest,
+    ) -> Result<(), ratahq_store::StoreError> {
+        self.inner.erase_evidence_record(request).await
+    }
+
+    async fn get_evidence_delivery(
+        &self,
+        delivery: &ratahq_store::EvidenceDeliveryKey,
+    ) -> Result<Option<String>, ratahq_store::StoreError> {
+        self.inner.get_evidence_delivery(delivery).await
+    }
+
+    async fn list_evidence_deliveries(
+        &self,
+        tenant_id: &str,
+    ) -> Result<
+        std::collections::BTreeMap<ratahq_store::EvidenceDeliveryKey, String>,
+        ratahq_store::StoreError,
+    > {
+        self.inner.list_evidence_deliveries(tenant_id).await
+    }
+
+    async fn put_continuity_roster(
+        &self,
+        tenant_id: &str,
+        roster: &ratahq_store::SealedContinuityRoster,
+        expected: Option<ratahq_store::SnapshotRevision>,
+    ) -> Result<ratahq_store::SnapshotRevision, ratahq_store::StoreError> {
+        self.inner
+            .put_continuity_roster(tenant_id, roster, expected)
+            .await
+    }
+
+    async fn get_continuity_roster(
+        &self,
+        tenant_id: &str,
+    ) -> Result<Option<ratahq_store::StoredContinuityRoster>, ratahq_store::StoreError> {
+        self.inner.get_continuity_roster(tenant_id).await
+    }
+
+    async fn tenant_journal(
+        &self,
+        tenant_id: &str,
+        after_tenant_sequence: u64,
+        limit: usize,
+    ) -> Result<Vec<ratahq_store::TenantJournalRecord>, ratahq_store::StoreError> {
+        self.inner
+            .tenant_journal(tenant_id, after_tenant_sequence, limit)
+            .await
+    }
+
+    async fn tenant_journal_high_water(
+        &self,
+        tenant_id: &str,
+    ) -> Result<u64, ratahq_store::StoreError> {
+        self.inner.tenant_journal_high_water(tenant_id).await
+    }
+
+    async fn tenant_journal_head(&self, tenant_id: &str) -> Result<u64, ratahq_store::StoreError> {
+        self.inner.tenant_journal_head(tenant_id).await
+    }
+}
 
 async fn genesis(
     service: &mut PersistedService<TestStore>,
