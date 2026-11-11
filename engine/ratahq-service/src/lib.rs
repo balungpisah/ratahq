@@ -297,5 +297,3 @@ pub use service::{
     IdentityMembershipProvisioning, InstanceId, LocalGenesisApproval, ProvisionedInvitation,
     ProvisionedMembership, RataHqService, ServiceConfig,
 };
-
-pub mod snapshot_capacity;
