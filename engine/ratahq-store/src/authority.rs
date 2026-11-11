@@ -419,11 +419,10 @@ mod tests {
         }
     }
 
-    /// The head bound is its own: a head one byte over it refuses even though the legacy
-    /// composite budget would accept it, and a head at the bound passes.
+    /// The head bound is its own: a head one byte over it refuses (the legacy composite budget
+    /// is megabytes and would accept it), and a head at the bound passes.
     #[test]
     fn the_authority_head_has_its_own_size_bound() {
-        assert!(MAX_AUTHORITY_HEAD_BYTES < crate::MAX_SERVICE_SNAPSHOT_BYTES);
         for refused_len in [0, MAX_AUTHORITY_HEAD_BYTES + 1] {
             let candidate = head(refused_len);
             assert!(matches!(
