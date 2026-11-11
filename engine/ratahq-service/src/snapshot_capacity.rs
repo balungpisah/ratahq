@@ -6,8 +6,6 @@
 
 use std::io::{self, Write};
 
-use crate::ServiceError;
-
 /// Ordinary mutations may publish at most this many canonical bytes across the identity,
 /// registry and client-authority components.
 pub const NORMAL_AUTHORITY_BYTES: usize = 4 * 1024 * 1024;
@@ -42,15 +40,6 @@ pub const MAX_OWNER_GRANT_TENANT_BYTES: usize = 512 * 1024;
 /// so a tampered snapshot is refused instead of silently inheriting more space than
 /// admission could have granted.
 pub const MAX_OWNER_GRANT_APPLICATION_BYTES: usize = 256 * 1024;
-
-pub(crate) fn refused(limit: usize) -> ServiceError {
-    ServiceError::ConsumerRefused {
-        code: "registration-capacity-exhausted",
-        detail: format!(
-            "authority snapshot exceeds the runtime capacity budget ({limit} bytes); growth refused before publication"
-        ),
-    }
-}
 
 pub(crate) struct Budget {
     used: usize,

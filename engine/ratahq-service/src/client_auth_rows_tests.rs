@@ -26,10 +26,9 @@ async fn rich_authority() -> ClientAuthAuthority {
         .clone()
 }
 
+/// The whole client-authority state in its canonical sorted-key JSON, for byte equality.
 fn sealed_bytes(authority: &ClientAuthAuthority) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    authority.write_snapshot(&mut bytes).unwrap();
-    bytes
+    serde_json::to_vec(&authority.snapshot()).unwrap()
 }
 
 /// A signed assertion issued at `iat`, valid for 120 seconds.
@@ -101,53 +100,6 @@ fn apply_changes(model: &mut RowSet, live: &mut ClientAuthAuthority, base: &Clie
         },
     )
     .unwrap();
-}
-
-/// R8 phase 2c changes the sealed client-authority bytes only by deleting `eligible_clients`
-/// and every token's `revoked`, and by the version. Captured from this generator at `e2db5cc`,
-/// before the change: version 12, 17,047 bytes,
-/// `219e6c1c361e7deb1a2999caa5bfe3ebc4d257c7c3fadc4f244d7d793925db81`; with the
-/// `"eligible_clients":[…],` member and the six `,"revoked":false` members removed and the
-/// version set to 13, 16,782 bytes with the digest below.
-#[tokio::test]
-async fn legacy_client_authority_bytes_differ_only_by_the_deleted_fields_and_the_version() {
-    let authority = rich_authority().await;
-    let sealed = sealed_bytes(&authority);
-    assert_eq!(sealed.len(), 16_782);
-    assert_eq!(
-        hex::encode(Sha256::digest(&sealed)),
-        "25d228c016ab7accedfde14785bb6e8e6efc803ddddbf5e9b4cdafe000bce474"
-    );
-    let restored =
-        ClientAuthAuthority::restore(ClientAuthAuthority::decode_sealed_state(&sealed).unwrap())
-            .unwrap();
-    assert_eq!(sealed_bytes(&restored), sealed);
-    assert!(restored == authority);
-}
-
-#[tokio::test]
-async fn a_version_12_client_authority_is_refused_by_its_version() {
-    let current = String::from_utf8(sealed_bytes(&rich_authority().await)).unwrap();
-    let legacy = current
-        .replacen("{\"version\":13,", "{\"version\":12,", 1)
-        .replacen(
-            ",\"contribution_chain\":",
-            ",\"eligible_clients\":[],\"contribution_chain\":",
-            1,
-        );
-    let refusal = ClientAuthAuthority::decode_sealed_state(legacy.as_bytes()).unwrap_err();
-    assert!(
-        refusal.contains("version 12") && refusal.contains("migrates none"),
-        "{refusal}"
-    );
-    // A version-13 state carrying a version-12 member is not current state either.
-    let smuggled = current.replacen(
-        ",\"contribution_chain\":",
-        ",\"eligible_clients\":[],\"contribution_chain\":",
-        1,
-    );
-    let refusal = ClientAuthAuthority::decode_sealed_state(smuggled.as_bytes()).unwrap_err();
-    assert!(refusal.contains("eligible_clients"), "{refusal}");
 }
 
 #[tokio::test]

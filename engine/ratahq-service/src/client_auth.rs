@@ -950,28 +950,6 @@ impl ClientAuthAuthority {
         })
     }
 
-    /// Decode legacy sealed client-authority bytes (the format-10 composite's component, which
-    /// R8 phase 5 no longer restores; tests only until phase 6). Another version is refused by
-    /// name before the strict decode, which would otherwise fail on the first field that
-    /// version carried.
-    #[cfg(test)]
-    pub(crate) fn decode_sealed_state(bytes: &[u8]) -> Result<ClientAuthState, String> {
-        #[derive(Deserialize)]
-        struct Version {
-            version: u8,
-        }
-        if let Ok(Version { version }) = serde_json::from_slice::<Version>(bytes)
-            && version != CLIENT_AUTH_STATE_VERSION
-        {
-            return Err(format!(
-                "the bound client authority is version {version}; this build reads only version \
-                 {CLIENT_AUTH_STATE_VERSION} and migrates none: initialise a new deployment"
-            ));
-        }
-        serde_json::from_slice(bytes)
-            .map_err(|error| format!("the bound client authority did not decode: {error}"))
-    }
-
     /// Test-only: an authority over a state no restore would accept, with its indexes built.
     #[cfg(test)]
     pub(crate) fn from_state_for_test(state: ClientAuthState) -> Self {
@@ -981,12 +959,6 @@ impl ClientAuthAuthority {
             indexes,
             pending_records: Vec::new(),
         }
-    }
-
-    /// The legacy composite's canonical component seal (tests only until R8 phase 6).
-    #[cfg(test)]
-    pub(crate) fn write_snapshot(&self, writer: impl std::io::Write) -> serde_json::Result<()> {
-        serde_json::to_writer(writer, &self.state)
     }
 
     pub fn snapshot(&self) -> ClientAuthState {

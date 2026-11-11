@@ -1,7 +1,7 @@
 //! Owner-presentation grants and per-membership consent revisions.
 //!
 //! This authority is its own sealed component: [`OwnerGrantState`] serializes to the
-//! `owner_grants` bytes of [`crate::service::SealedServiceState`], is bound by the composite
+//! `owner_grants` bytes of the retired format-10 composite, is bound by the composite
 //! state signature, and is budgeted separately from identity, registry and client authority.
 //! Its derived byte ledger tracks the exact canonical component length so capacity checks never
 //! re-serialize the grant maps.
