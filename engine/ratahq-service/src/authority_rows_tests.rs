@@ -861,6 +861,37 @@ async fn head_tampering_is_refused_and_the_tag_covers_every_scalar() {
     }
 }
 
+/// Probe of the falsifier guarantee `head-revision-in-tag`: the head tag covers the revision.
+/// A holder of the attribution key alone moves the current head to the store's next revision
+/// and re-signs it. The rows, the count and the set sum are unchanged, the signature verifies
+/// and the head is fresh against a store at that revision, so only the integrity-keyed tag can
+/// refuse it. Absence probe: the refused load constructs nothing; it never reads which check
+/// refused.
+#[tokio::test]
+async fn probe_a_head_re_signed_at_another_revision_never_loads() {
+    let scenario = populated().await;
+    let (revision, current) = scenario.latest();
+    let signer = scenario
+        .service
+        .service()
+        .core
+        .custody()
+        .state_binding_signer();
+    assert_eq!(scenario.load(&current, revision), Ok(()));
+    let mut moved = head_with(&current, |head| {
+        head.revision = SnapshotRevision(revision + 1);
+    });
+    moved.resign_for_test(signer);
+    let moved = ShadowSnapshot {
+        head_bytes: moved.to_bytes().unwrap(),
+        ..current.clone()
+    };
+    assert!(
+        scenario.load(&moved, revision + 1).is_err(),
+        "a head re-signed at another revision loaded"
+    );
+}
+
 fn token_value(client_id: &str, expires_at: u64) -> Vec<u8> {
     serde_json::to_vec(&serde_json::json!({
         "client_id": client_id,

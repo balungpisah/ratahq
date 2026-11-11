@@ -516,6 +516,33 @@ GUARANTEES: list[Guarantee] = [
             ),
         ),
     ),
+    # The revision is inside the signed head twice: in the attribution signature and in the
+    # integrity-keyed head tag. A holder of the attribution key alone can re-sign a head at
+    # another revision, so against that attacker the tag is the line that binds the revision:
+    # the probe re-signs the current head at the store's next revision and must never load it.
+    Guarantee(
+        name="head-revision-in-tag",
+        kind="state",
+        crate="ratahq-service",
+        target=("--lib",),
+        probe="probe_a_head_re_signed_at_another_revision_never_loads",
+        guards=(
+            Mutation(
+                name="head-revision-in-tag",
+                path="ratahq-service/src/authority_integrity.rs",
+                old=(
+                    "                &revision.0.to_be_bytes(),\n"
+                    "                &entity_count.to_be_bytes(),\n"
+                    "                &sum.to_le_bytes(),\n"
+                ),
+                new=(
+                    "                &(revision.0 & 0).to_be_bytes(),\n"
+                    "                &entity_count.to_be_bytes(),\n"
+                    "                &sum.to_le_bytes(),\n"
+                ),
+            ),
+        ),
+    ),
     Guarantee(
         name="restore-key-matches-record",
         kind="state",
