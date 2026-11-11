@@ -383,6 +383,27 @@ async fn a_tampered_head_is_refused_before_authority_rows_can_be_installed() {
     assert_persisted_tamper(Tamper::Head, "head-signature").await;
 }
 
+/// The bounded start-up read takes its row budget from the head, so the head is verified
+/// first: a head that fails its signature refuses before any row read is issued.
+#[tokio::test]
+async fn an_unverified_head_refuses_before_any_bounded_row_read() {
+    let (store, _) = persisted().await;
+    {
+        let mut fault = store.fault.lock().unwrap();
+        fault.tamper = Tamper::Head;
+        fault.snapshot_reads = 0;
+        fault.reads.clear();
+    }
+    let error = PersistedService::start(config(), store.clone())
+        .await
+        .unwrap_err();
+    assert_rows_refusal(error, "head-signature");
+    let fault = store.fault.lock().unwrap();
+    assert!(fault.tampered_reads > 0);
+    assert_eq!(fault.reads[..2], ["probe", "head"]);
+    assert_eq!(fault.snapshot_reads, 0);
+}
+
 #[tokio::test]
 async fn a_tampered_persisted_entity_is_refused_on_restart() {
     assert_persisted_tamper(Tamper::Entity, "row-mac").await;
