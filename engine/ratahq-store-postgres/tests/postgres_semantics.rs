@@ -37,6 +37,7 @@ use ratahq_store::{
     SealedContinuityRoster, SealedServiceSnapshot, ServiceOperationWrite, ServiceStateStore,
     SnapshotRevision, StoreError, StoreEvent, StoredContinuityRoster,
     StoredEvidenceRecordCoordinate, StoredEvidenceTransitionCoordinate, bytes_sha256,
+    conformance::support::{self, OperationWrite},
 };
 use ratahq_store_postgres::PostgresStore;
 use sqlx::{
@@ -308,7 +309,7 @@ async fn runtime_readiness_requires_primary_writable_and_least_privilege_dml() {
     store.check_runtime_readiness().await.unwrap();
     let readiness_operator = OperatorPrincipal::new("operator-readiness-control").unwrap();
     let service_revision = store
-        .put_service_snapshot(
+        .publish_head(
             &readiness_operator,
             &service_snapshot(b"readiness-service-one"),
             None,
@@ -323,10 +324,10 @@ async fn runtime_readiness_requires_primary_writable_and_least_privilege_dml() {
         projection: Some(projection_fields()),
     }];
     store
-        .put_service_snapshot_and_operation(
+        .commit_operation(
             &readiness_operator,
-            ServiceOperationWrite {
-                snapshot: &service_snapshot(b"readiness-service-two"),
+            OperationWrite {
+                head: &service_snapshot(b"readiness-service-two"),
                 expected: service_revision,
                 operation: &operation(),
                 prune_before_unix_seconds: 0,
@@ -1249,6 +1250,41 @@ fn roster() -> FirstPartyControlRoster {
     }
 }
 
+/// Head publications and operation commits through
+/// [`ServiceStateStore::commit_authority`] with no entity or token rows, so each test keeps
+/// its method-call shape. `commit_authority` appends nothing to the store-global journal.
+trait AuthorityWrites: ServiceStateStore + Sized + Sync {
+    fn publish_head(
+        &self,
+        operator: &OperatorPrincipal,
+        head: &SealedServiceSnapshot,
+        expected: Option<SnapshotRevision>,
+    ) -> impl std::future::Future<Output = Result<SnapshotRevision, StoreError>> + Send {
+        support::publish_head(self, operator, head, expected)
+    }
+
+    fn commit_operation(
+        &self,
+        operator: &OperatorPrincipal,
+        write: OperationWrite<'_>,
+    ) -> impl std::future::Future<Output = Result<AtomicServiceOperationOutcome, StoreError>> + Send
+    {
+        support::commit_operation(self, operator, write)
+    }
+
+    fn commit_operation_with_history(
+        &self,
+        operator: &OperatorPrincipal,
+        write: OperationWrite<'_>,
+        history: &BusinessHistoryWrite,
+    ) -> impl std::future::Future<Output = Result<AtomicServiceOperationOutcome, StoreError>> + Send
+    {
+        support::commit_operation_with_history(self, operator, write, history)
+    }
+}
+
+impl<S: ServiceStateStore + Sync> AuthorityWrites for S {}
+
 // --------------------------------------------------------------------------
 // The suite
 // --------------------------------------------------------------------------
@@ -1410,7 +1446,7 @@ async fn registration_archive_pending_row_transitions_to_decision() {
         .unwrap()
     };
     store
-        .put_service_snapshot(&pending, &service_snapshot(b"genesis"), None)
+        .publish_head(&pending, &service_snapshot(b"genesis"), None)
         .await
         .unwrap();
     let mut filing_operation = operation();
@@ -1418,10 +1454,10 @@ async fn registration_archive_pending_row_transitions_to_decision() {
     filing_operation.operation_id = "operation.filing".to_owned();
     filing_operation.created_at_unix_seconds = now;
     store
-        .put_service_snapshot_and_operation_with_history(
+        .commit_operation_with_history(
             &pending,
-            ServiceOperationWrite {
-                snapshot: &service_snapshot(b"filed"),
+            OperationWrite {
+                head: &service_snapshot(b"filed"),
                 expected: SnapshotRevision(1),
                 operation: &filing_operation,
                 prune_before_unix_seconds: 0,
@@ -1452,10 +1488,10 @@ async fn registration_archive_pending_row_transitions_to_decision() {
     };
     assert!(matches!(
         store
-            .put_service_snapshot_and_operation_with_history(
+            .commit_operation_with_history(
                 &pending,
-                ServiceOperationWrite {
-                    snapshot: &service_snapshot(b"approval-rollback"),
+                OperationWrite {
+                    head: &service_snapshot(b"approval-rollback"),
                     expected: SnapshotRevision(2),
                     operation: &rollback_operation,
                     prune_before_unix_seconds: 0,
@@ -1586,11 +1622,11 @@ async fn identity_adjudication_history_kinds_persist_and_filter_like_memory() {
         .collect::<Vec<_>>();
     let snapshot = service_snapshot(b"identity-history-snapshot");
     postgres
-        .put_service_snapshot(&operator, &snapshot, None)
+        .publish_head(&operator, &snapshot, None)
         .await
         .unwrap();
     memory
-        .put_service_snapshot(&operator, &snapshot, None)
+        .publish_head(&operator, &snapshot, None)
         .await
         .unwrap();
     postgres
@@ -1698,11 +1734,11 @@ async fn business_history_identifier_search_is_literal_across_adapters_and_pages
     for principal in [&operator, &other] {
         let snapshot = service_snapshot(b"literal-history-snapshot");
         postgres
-            .put_service_snapshot(principal, &snapshot, None)
+            .publish_head(principal, &snapshot, None)
             .await
             .unwrap();
         memory
-            .put_service_snapshot(principal, &snapshot, None)
+            .publish_head(principal, &snapshot, None)
             .await
             .unwrap();
     }
@@ -1892,7 +1928,7 @@ async fn atomic_history_retention_sees_new_rows_in_every_projection_path() {
     let operator = OperatorPrincipal::new("history-retention-paths").unwrap();
     harness
         .store
-        .put_service_snapshot(&operator, &service_snapshot(b"genesis"), None)
+        .publish_head(&operator, &service_snapshot(b"genesis"), None)
         .await
         .unwrap();
     let scope = HistoryScope::Tenant {
@@ -1926,10 +1962,10 @@ async fn atomic_history_retention_sees_new_rows_in_every_projection_path() {
             .collect();
         harness
             .store
-            .put_service_snapshot_and_operation_with_history(
+            .commit_operation_with_history(
                 &operator,
-                ServiceOperationWrite {
-                    snapshot: &service_snapshot(b"committed"),
+                OperationWrite {
+                    head: &service_snapshot(b"committed"),
                     expected: SnapshotRevision(revision),
                     operation: &next,
                     prune_before_unix_seconds: 0,
@@ -2117,7 +2153,7 @@ async fn service_snapshot_row_lock_wait_is_bounded_and_fails_closed() {
     let operator = OperatorPrincipal::new("lock-wait-bound").unwrap();
     harness
         .store
-        .put_service_snapshot(&operator, &service_snapshot(b"genesis"), None)
+        .publish_head(&operator, &service_snapshot(b"genesis"), None)
         .await
         .unwrap();
 
@@ -2134,10 +2170,10 @@ async fn service_snapshot_row_lock_wait_is_bounded_and_fails_closed() {
     let started = std::time::Instant::now();
     let blocked = tokio::time::timeout(
         std::time::Duration::from_secs(20),
-        harness.store.put_service_snapshot_and_operation(
+        harness.store.commit_operation(
             &operator,
-            ServiceOperationWrite {
-                snapshot: &service_snapshot(b"blocked-write"),
+            OperationWrite {
+                head: &service_snapshot(b"blocked-write"),
                 expected: SnapshotRevision(1),
                 operation: &operation(),
                 prune_before_unix_seconds: 0,
@@ -2168,10 +2204,10 @@ async fn service_snapshot_row_lock_wait_is_bounded_and_fails_closed() {
     assert_eq!(
         harness
             .store
-            .put_service_snapshot_and_operation(
+            .commit_operation(
                 &operator,
-                ServiceOperationWrite {
-                    snapshot: &service_snapshot(b"released-write"),
+                OperationWrite {
+                    head: &service_snapshot(b"released-write"),
                     expected: SnapshotRevision(1),
                     operation: &operation(),
                     prune_before_unix_seconds: 0,
@@ -2325,10 +2361,7 @@ async fn service_snapshot_is_the_only_revision_authority() {
     );
     let first = service_snapshot(b"complete\x00service\xffone");
     assert_eq!(
-        store
-            .put_service_snapshot(&operator, &first, None)
-            .await
-            .unwrap(),
+        store.publish_head(&operator, &first, None).await.unwrap(),
         SnapshotRevision(1)
     );
     let stored = store
@@ -2341,7 +2374,7 @@ async fn service_snapshot_is_the_only_revision_authority() {
     let second = service_snapshot(b"complete-service-two");
     assert_eq!(
         store
-            .put_service_snapshot(&operator, &second, Some(SnapshotRevision(1)))
+            .publish_head(&operator, &second, Some(SnapshotRevision(1)))
             .await
             .unwrap(),
         SnapshotRevision(2)
@@ -2349,7 +2382,7 @@ async fn service_snapshot_is_the_only_revision_authority() {
     let journal = store.journal(0, 100).await.unwrap();
     assert_eq!(
         store
-            .put_service_snapshot(&operator, &first, Some(SnapshotRevision(1)))
+            .publish_head(&operator, &first, Some(SnapshotRevision(1)))
             .await,
         Err(StoreError::RevisionConflict {
             expected: Some(1),
@@ -2357,7 +2390,7 @@ async fn service_snapshot_is_the_only_revision_authority() {
         })
     );
     assert_eq!(
-        store.put_service_snapshot(&operator, &first, None).await,
+        store.publish_head(&operator, &first, None).await,
         Err(StoreError::RevisionConflict {
             expected: None,
             found: Some(2)
@@ -2413,10 +2446,10 @@ async fn append_projection_batch<S: ServiceStateStore>(
     next.operation_id = format!("operation.projection-{revision}");
     assert_eq!(
         store
-            .put_service_snapshot_and_operation(
+            .commit_operation(
                 operator,
-                ServiceOperationWrite {
-                    snapshot: &service_snapshot(b"projection-state"),
+                OperationWrite {
+                    head: &service_snapshot(b"projection-state"),
                     expected: SnapshotRevision(revision),
                     operation: &next,
                     prune_before_unix_seconds: 0,
@@ -2452,11 +2485,11 @@ async fn fresh_projection_path_matches_reference_without_general_update() {
     let operator = OperatorPrincipal::new("fresh-projection-parity").unwrap();
     harness
         .store
-        .put_service_snapshot(&operator, &service_snapshot(b"genesis"), None)
+        .publish_head(&operator, &service_snapshot(b"genesis"), None)
         .await
         .unwrap();
     memory
-        .put_service_snapshot(&operator, &service_snapshot(b"genesis"), None)
+        .publish_head(&operator, &service_snapshot(b"genesis"), None)
         .await
         .unwrap();
     let mut count = 0;
@@ -2548,10 +2581,10 @@ async fn fresh_projection_path_matches_reference_without_general_update() {
         assert!(matches!(
             harness
                 .store
-                .put_service_snapshot_and_operation(
+                .commit_operation(
                     &operator,
-                    ServiceOperationWrite {
-                        snapshot: &service_snapshot(b"rejected"),
+                    OperationWrite {
+                        head: &service_snapshot(b"rejected"),
                         expected: SnapshotRevision(count + 1),
                         operation: &next,
                         prune_before_unix_seconds: 0,
@@ -2599,9 +2632,14 @@ async fn fresh_projection_guard_detects_counts_members_and_journal_drift() {
         let operator = OperatorPrincipal::new("fresh-projection-drift").unwrap();
         harness
             .store
-            .put_service_snapshot(&operator, &service_snapshot(b"genesis"), None)
+            .publish_head(&operator, &service_snapshot(b"genesis"), None)
             .await
             .unwrap();
+        // Authority commits journal nothing, so the journal leg needs a row to delete: a
+        // roster replace seeds one. Without it the deletion would be a no-op and both
+        // updaters would agree.
+        harness.store.put_roster(&roster()).await.unwrap();
+        assert_eq!(harness.store.journal(0, 100).await.unwrap().len(), 1);
         append_projection_batch(
             &harness.store,
             &operator,
@@ -2641,10 +2679,10 @@ async fn fresh_projection_guard_detects_counts_members_and_journal_drift() {
         let next = operation();
         let result = harness
             .store
-            .put_service_snapshot_and_operation(
+            .commit_operation(
                 &operator,
-                ServiceOperationWrite {
-                    snapshot: &service_snapshot(b"refused"),
+                OperationWrite {
+                    head: &service_snapshot(b"refused"),
                     expected: SnapshotRevision(2),
                     operation: &next,
                     prune_before_unix_seconds: 0,
@@ -2710,7 +2748,7 @@ async fn fresh_projection_failure_rolls_back_counts_members_receipt_and_journal(
     let operator = OperatorPrincipal::new("fresh-projection-rollback").unwrap();
     harness
         .store
-        .put_service_snapshot(&operator, &service_snapshot(b"genesis"), None)
+        .publish_head(&operator, &service_snapshot(b"genesis"), None)
         .await
         .unwrap();
     append_projection_batch(
@@ -2746,10 +2784,10 @@ async fn fresh_projection_failure_rolls_back_counts_members_receipt_and_journal(
     assert!(matches!(
         harness
             .store
-            .put_service_snapshot_and_operation(
+            .commit_operation(
                 &operator,
-                ServiceOperationWrite {
-                    snapshot: &service_snapshot(b"rejected"),
+                OperationWrite {
+                    head: &service_snapshot(b"rejected"),
                     expected: SnapshotRevision(2),
                     operation: &next,
                     prune_before_unix_seconds: 0,
@@ -2851,11 +2889,11 @@ async fn temporal_projection_matches_memory_for_arbitrary_ranges_and_sparse_page
     }
     harness
         .store
-        .put_service_snapshot(&operator, &service_snapshot(b"genesis"), None)
+        .publish_head(&operator, &service_snapshot(b"genesis"), None)
         .await
         .unwrap();
     memory
-        .put_service_snapshot(&operator, &service_snapshot(b"genesis"), None)
+        .publish_head(&operator, &service_snapshot(b"genesis"), None)
         .await
         .unwrap();
     append_projection_batch(&harness.store, &operator, 1, 0, &records).await;
@@ -3108,7 +3146,7 @@ async fn membership_index_skips_stable_eligibility_and_reads_sequence_from_curre
     let operator = OperatorPrincipal::new("membership-skip").unwrap();
     harness
         .store
-        .put_service_snapshot(&operator, &service_snapshot(b"genesis"), None)
+        .publish_head(&operator, &service_snapshot(b"genesis"), None)
         .await
         .unwrap();
     let mut active = projection_claim("claim-stable", "scope", 100);
@@ -3223,7 +3261,7 @@ async fn projection_apply_resolves_partitions_by_primary_key_without_relation_pr
     let operator = OperatorPrincipal::new("partition-pkey-probe").unwrap();
     harness
         .store
-        .put_service_snapshot(&operator, &service_snapshot(b"genesis"), None)
+        .publish_head(&operator, &service_snapshot(b"genesis"), None)
         .await
         .unwrap();
     append_projection_batch(
@@ -3300,7 +3338,7 @@ async fn partition_numbers_are_unique_exhausted_and_restored() {
     let operator = OperatorPrincipal::new("partition-identity").unwrap();
     harness
         .store
-        .put_service_snapshot(&operator, &service_snapshot(b"genesis"), None)
+        .publish_head(&operator, &service_snapshot(b"genesis"), None)
         .await
         .unwrap();
     let first = projection_claim("one", "scope", 100);
@@ -3365,10 +3403,10 @@ async fn partition_numbers_are_unique_exhausted_and_restored() {
     overflow_op.operation_id = "operation.projection-4".to_owned();
     let overflow = harness
         .store
-        .put_service_snapshot_and_operation(
+        .commit_operation(
             &operator,
-            ServiceOperationWrite {
-                snapshot: &service_snapshot(b"projection-state"),
+            OperationWrite {
+                head: &service_snapshot(b"projection-state"),
                 expected: SnapshotRevision(4),
                 operation: &overflow_op,
                 prune_before_unix_seconds: 0,
@@ -3461,7 +3499,7 @@ async fn concurrent_partition_numbers_stay_unique() {
         let operator = OperatorPrincipal::new(format!("partition-op-{index}")).unwrap();
         harness
             .store
-            .put_service_snapshot(&operator, &service_snapshot(b"genesis"), None)
+            .publish_head(&operator, &service_snapshot(b"genesis"), None)
             .await
             .unwrap();
         operators.push(operator);
@@ -3522,7 +3560,7 @@ async fn grant_overlap_is_independent_of_eligibility_and_preserves_wide_identiti
     query.recipient = fields.recipient.clone();
     harness
         .store
-        .put_service_snapshot(&operator, &service_snapshot(b"genesis"), None)
+        .publish_head(&operator, &service_snapshot(b"genesis"), None)
         .await
         .unwrap();
     append_projection_batch(&harness.store, &operator, 1, 0, &[record]).await;
@@ -3616,7 +3654,7 @@ async fn projection_revision_counts_and_payload_share_one_snapshot_under_writes(
     let operator = OperatorPrincipal::new("coherent-projection").unwrap();
     harness
         .store
-        .put_service_snapshot(&operator, &service_snapshot(b"genesis"), None)
+        .publish_head(&operator, &service_snapshot(b"genesis"), None)
         .await
         .unwrap();
     let writer = harness.store.clone();
@@ -3733,10 +3771,10 @@ async fn contribution_records_are_atomic_fenced_replay_safe_and_digest_checked()
     let rollback_rows = [claim, rejected];
     assert!(matches!(
         store
-            .put_service_snapshot_and_operation(
+            .commit_operation(
                 &operator,
-                ServiceOperationWrite {
-                    snapshot: &service_snapshot(b"with-contributions"),
+                OperationWrite {
+                    head: &service_snapshot(b"with-contributions"),
                     expected: SnapshotRevision(3),
                     operation: &rejected_operation,
                     prune_before_unix_seconds: 0,
@@ -3802,15 +3840,12 @@ async fn contribution_indexed_reads_select_scope_versions_and_refuse_corruption(
         record_bytes: b"zeta-v2".to_vec(),
         projection: Some(projection_fields()),
     }];
+    store.publish_head(&damaged, &snapshot, None).await.unwrap();
     store
-        .put_service_snapshot(&damaged, &snapshot, None)
-        .await
-        .unwrap();
-    store
-        .put_service_snapshot_and_operation(
+        .commit_operation(
             &damaged,
-            ServiceOperationWrite {
-                snapshot: &snapshot,
+            OperationWrite {
+                head: &snapshot,
                 expected: SnapshotRevision(1),
                 operation: &operation(),
                 prune_before_unix_seconds: 0,
@@ -3879,7 +3914,7 @@ async fn contribution_projection_fetches_and_checks_only_bounded_payloads() {
     let principal = OperatorPrincipal::new("bounded-projection").unwrap();
     let snapshot = service_snapshot(b"bounded");
     let revision = store
-        .put_service_snapshot(&principal, &snapshot, None)
+        .publish_head(&principal, &snapshot, None)
         .await
         .unwrap();
     let records: Vec<_> = ["alpha", "bravo", "charlie", "delta"]
@@ -3893,10 +3928,10 @@ async fn contribution_projection_fetches_and_checks_only_bounded_payloads() {
         })
         .collect();
     store
-        .put_service_snapshot_and_operation(
+        .commit_operation(
             &principal,
-            ServiceOperationWrite {
-                snapshot: &snapshot,
+            OperationWrite {
+                head: &snapshot,
                 expected: revision,
                 operation: &operation(),
                 prune_before_unix_seconds: 0,
@@ -3953,7 +3988,7 @@ async fn contribution_projection_count_and_page_share_snapshot_during_lifecycle_
     let snapshot = service_snapshot(b"lifecycle");
     let revision = harness
         .store
-        .put_service_snapshot(&principal, &snapshot, None)
+        .publish_head(&principal, &snapshot, None)
         .await
         .unwrap();
     let mut record = ContributionRecordWrite {
@@ -3966,10 +4001,10 @@ async fn contribution_projection_count_and_page_share_snapshot_during_lifecycle_
     let mut operation = operation();
     harness
         .store
-        .put_service_snapshot_and_operation(
+        .commit_operation(
             &principal,
-            ServiceOperationWrite {
-                snapshot: &snapshot,
+            OperationWrite {
+                head: &snapshot,
                 expected: revision,
                 operation: &operation,
                 prune_before_unix_seconds: 0,
@@ -4082,10 +4117,10 @@ async fn contribution_projection_count_and_page_share_snapshot_during_lifecycle_
     operation.key.idempotency_key = "projection-ineligible".to_owned();
     harness
         .store
-        .put_service_snapshot_and_operation(
+        .commit_operation(
             &principal,
-            ServiceOperationWrite {
-                snapshot: &snapshot,
+            OperationWrite {
+                head: &snapshot,
                 expected: SnapshotRevision(2),
                 operation: &operation,
                 prune_before_unix_seconds: 0,
@@ -4186,10 +4221,7 @@ async fn atomic_service_operation_is_concurrent_partitioned_and_restart_durable(
     let initial = service_snapshot(b"initial-service");
     for operator in [&operator_a, &operator_b] {
         assert_eq!(
-            store
-                .put_service_snapshot(operator, &initial, None)
-                .await
-                .unwrap(),
+            store.publish_head(operator, &initial, None).await.unwrap(),
             SnapshotRevision(1)
         );
     }
@@ -4197,10 +4229,10 @@ async fn atomic_service_operation_is_concurrent_partitioned_and_restart_durable(
     let operation_a = operation();
     let candidate_a = service_snapshot(b"operator-a-candidate");
     let (first, second) = tokio::join!(
-        store.put_service_snapshot_and_operation(
+        store.commit_operation(
             &operator_a,
-            ServiceOperationWrite {
-                snapshot: &candidate_a,
+            OperationWrite {
+                head: &candidate_a,
                 expected: SnapshotRevision(1),
                 operation: &operation_a,
                 prune_before_unix_seconds: 0,
@@ -4208,10 +4240,10 @@ async fn atomic_service_operation_is_concurrent_partitioned_and_restart_durable(
                 expected_record_count: 0,
             },
         ),
-        store.put_service_snapshot_and_operation(
+        store.commit_operation(
             &operator_a,
-            ServiceOperationWrite {
-                snapshot: &candidate_a,
+            OperationWrite {
+                head: &candidate_a,
                 expected: SnapshotRevision(1),
                 operation: &operation_a,
                 prune_before_unix_seconds: 0,
@@ -4246,10 +4278,10 @@ async fn atomic_service_operation_is_concurrent_partitioned_and_restart_durable(
     changed_replay.result_bytes = b"changed-result".to_vec();
     assert!(matches!(
         store
-            .put_service_snapshot_and_operation(
+            .commit_operation(
                 &operator_a,
-                ServiceOperationWrite {
-                    snapshot: &candidate_a,
+                OperationWrite {
+                    head: &candidate_a,
                     expected: SnapshotRevision(1),
                     operation: &changed_replay,
                     prune_before_unix_seconds: 0,
@@ -4270,10 +4302,10 @@ async fn atomic_service_operation_is_concurrent_partitioned_and_restart_durable(
     };
     assert_eq!(
         store
-            .put_service_snapshot_and_operation(
+            .commit_operation(
                 &operator_b,
-                ServiceOperationWrite {
-                    snapshot: &service_snapshot(b"operator-b-candidate"),
+                OperationWrite {
+                    head: &service_snapshot(b"operator-b-candidate"),
                     expected: SnapshotRevision(1),
                     operation: &operation_b,
                     prune_before_unix_seconds: 1_000,
@@ -4313,10 +4345,10 @@ async fn atomic_service_operation_is_concurrent_partitioned_and_restart_durable(
         };
         assert!(matches!(
             store
-                .put_service_snapshot_and_operation(
+                .commit_operation(
                     &operator_a,
-                    ServiceOperationWrite {
-                        snapshot: &service_snapshot(b"must-not-commit"),
+                    OperationWrite {
+                        head: &service_snapshot(b"must-not-commit"),
                         expected: SnapshotRevision(2),
                         operation: &invalid_operation,
                         prune_before_unix_seconds: 0,
@@ -4338,10 +4370,10 @@ async fn atomic_service_operation_is_concurrent_partitioned_and_restart_durable(
     };
     assert!(matches!(
         store
-            .put_service_snapshot_and_operation(
+            .commit_operation(
                 &operator_a,
-                ServiceOperationWrite {
-                    snapshot: &service_snapshot(b"must-not-commit"),
+                OperationWrite {
+                    head: &service_snapshot(b"must-not-commit"),
                     expected: SnapshotRevision(2),
                     operation: &uppercase_digest,
                     prune_before_unix_seconds: 0,
@@ -5340,9 +5372,8 @@ async fn tenant_journal_streams_partition_fence_and_refuse_holes_against_postgre
     // The tenant evidence coordinate against real PostgreSQL: a per-tenant stream inside
     // the shared journal that advances only on that tenant's evidence commits, pages in
     // commit order, and refuses to attest a stream with a hole. Store-global commits
-    // (ServiceSnapshotReplaced, written by every service command including token
-    // exchange) and foreign tenants' evidence events share the journal but never enter
-    // this tenant's stream.
+    // (here a first-party roster replace) and foreign tenants' evidence events share the
+    // journal but never enter this tenant's stream.
     let harness = required_harness().await;
     let store = &harness.store;
 
@@ -5373,13 +5404,12 @@ async fn tenant_journal_streams_partition_fence_and_refuse_holes_against_postgre
         1
     );
 
-    // A store-global service commit journals a row with no tenant coordinate: the global
-    // head advances, tenant-1's revision does not.
-    let operator = OperatorPrincipal::new("operator-tenant-stream").unwrap();
-    store
-        .put_service_snapshot(&operator, &service_snapshot(b"sealed-service-v1"), None)
-        .await
-        .unwrap();
+    // A store-global commit journals a row with no tenant coordinate: the global head
+    // advances, tenant-1's revision does not. Service authority commits journal nothing
+    // (design lead decision 6), so a first-party roster replace is the store-global row.
+    let global_head = store.journal_head().await.unwrap();
+    store.put_roster(&roster()).await.unwrap();
+    assert_eq!(store.journal_head().await.unwrap(), global_head + 1);
     assert_eq!(
         store.tenant_journal_high_water("tenant-1").await.unwrap(),
         1
@@ -5592,7 +5622,7 @@ async fn cancelled_writer_queries_retain_capacity_until_return_validation_finish
     let operator = OperatorPrincipal::new("cancelled-writer-capacity").unwrap();
     harness
         .store
-        .put_service_snapshot(&operator, &service_snapshot(b"genesis"), None)
+        .publish_head(&operator, &service_snapshot(b"genesis"), None)
         .await
         .unwrap();
     let mut blocker = harness.admin.begin().await.unwrap();
@@ -5656,7 +5686,7 @@ async fn cancelled_writer_queries_retain_capacity_until_return_validation_finish
             std::time::Duration::from_secs(5),
             harness
                 .store
-                .put_service_snapshot(&operator, &snapshot, Some(SnapshotRevision(1)))
+                .publish_head(&operator, &snapshot, Some(SnapshotRevision(1)))
         )
         .await
         .unwrap()
@@ -5688,7 +5718,7 @@ async fn writes_and_readback_proceed_while_every_serving_connection_is_held_by_r
     let operator = OperatorPrincipal::new("writer-pool-separation").unwrap();
     harness
         .store
-        .put_service_snapshot(&operator, &service_snapshot(b"genesis"), None)
+        .publish_head(&operator, &service_snapshot(b"genesis"), None)
         .await
         .unwrap();
 
@@ -5794,7 +5824,7 @@ async fn writes_and_readback_proceed_while_every_serving_connection_is_held_by_r
     assert_eq!(subject.unwrap(), None);
     let revision = harness
         .store
-        .put_service_snapshot(
+        .publish_head(
             &operator,
             &service_snapshot(b"written-under-read-saturation"),
             Some(SnapshotRevision(1)),
@@ -5856,13 +5886,13 @@ async fn a_write_that_cannot_begin_is_reported_not_committed() {
     let operator = OperatorPrincipal::new("not-committed-before-begin").unwrap();
     harness
         .store
-        .put_service_snapshot(&operator, &service_snapshot(b"genesis"), None)
+        .publish_head(&operator, &service_snapshot(b"genesis"), None)
         .await
         .unwrap();
     harness.store.close().await;
     match harness
         .store
-        .put_service_snapshot(
+        .publish_head(
             &operator,
             &service_snapshot(b"after-close"),
             Some(SnapshotRevision(1)),
@@ -5890,22 +5920,126 @@ async fn oversized_historical_service_snapshot_is_refused_before_transfer() {
     let operator = OperatorPrincipal::new("capacity-read-operator").unwrap();
     harness
         .store
-        .put_service_snapshot(&operator, &service_snapshot(b"small"), None)
+        .publish_head(&operator, &service_snapshot(b"small"), None)
         .await
         .unwrap();
     // Model a row written by an older deployment. Create its bytes server-side;
     // the new adapter must return a capacity refusal, not transfer then hash them.
+    // Migration 0010's head bound is NOT VALID, so such a row survives it: lift the
+    // constraint, write the row, and add the constraint back exactly as 0010 does.
+    let mut older = harness.admin.begin().await.unwrap();
+    sqlx::query(AssertSqlSafe(format!(
+        "ALTER TABLE \"{}\".service_snapshots DROP CONSTRAINT service_snapshots_authority_head_bytes",
+        harness.schema
+    )))
+    .execute(&mut *older)
+    .await
+    .unwrap();
     sqlx::query(AssertSqlSafe(format!(
         "UPDATE \"{}\".service_snapshots SET snapshot_bytes = decode(repeat('aa', $1), 'hex') WHERE operator_principal = $2",
         harness.schema
     )))
     .bind((ratahq_store::MAX_SERVICE_SNAPSHOT_BYTES + 1) as i32)
     .bind(operator.as_str())
-    .execute(&harness.admin).await.unwrap();
+    .execute(&mut *older).await.unwrap();
+    sqlx::query(AssertSqlSafe(format!(
+        "ALTER TABLE \"{}\".service_snapshots ADD CONSTRAINT service_snapshots_authority_head_bytes \
+         CHECK (octet_length(snapshot_bytes) <= 4096) NOT VALID",
+        harness.schema
+    )))
+    .execute(&mut *older)
+    .await
+    .unwrap();
+    older.commit().await.unwrap();
     assert!(matches!(
         harness.store.get_service_snapshot(&operator).await,
         Err(StoreError::RecordRefused { .. })
     ));
+    harness.teardown().await;
+}
+
+/// The head row is bounded twice. Through the adapter the store's own bound
+/// (`ratahq_store::check_authority_head`) fires first: an oversized head is `RecordRefused`
+/// before any SQL runs and the stored head is untouched. A write that goes around the
+/// adapter meets migration 0010's CHECK (SQLSTATE 23514). The CHECK is `NOT VALID`, so the
+/// migration never scanned existing rows.
+#[tokio::test]
+async fn an_oversized_authority_head_is_refused_by_the_store_bound_and_the_database() {
+    let harness = required_harness().await;
+    let operator = OperatorPrincipal::new("authority-head-bound").unwrap();
+    let bound = ratahq_store::MAX_AUTHORITY_HEAD_BYTES;
+    let at_bound = service_snapshot(&vec![b'h'; bound]);
+    let over = service_snapshot(&vec![b'h'; bound + 1]);
+    assert_eq!(
+        harness
+            .store
+            .publish_head(&operator, &at_bound, None)
+            .await
+            .unwrap(),
+        SnapshotRevision(1)
+    );
+    let stored = harness.store.get_service_snapshot(&operator).await.unwrap();
+    assert!(matches!(
+        harness
+            .store
+            .publish_head(&operator, &over, Some(SnapshotRevision(1)))
+            .await,
+        Err(StoreError::RecordRefused { .. })
+    ));
+    assert_eq!(
+        harness.store.get_service_snapshot(&operator).await.unwrap(),
+        stored
+    );
+
+    let schema = &harness.schema;
+    for statement in [
+        format!(
+            "UPDATE \"{schema}\".service_snapshots SET snapshot_bytes = $1 \
+             WHERE operator_principal = $2"
+        ),
+        format!(
+            "INSERT INTO \"{schema}\".service_snapshots \
+             (snapshot_bytes, operator_principal, snapshot_sha256, revision) \
+             VALUES ($1, $2 || '-other', 'sha256:' || repeat('a', 64), 1)"
+        ),
+    ] {
+        let error = sqlx::query(AssertSqlSafe(statement.clone()))
+            .bind(&over.snapshot_bytes)
+            .bind(operator.as_str())
+            .execute(&harness.admin)
+            .await
+            .unwrap_err();
+        let database = error.as_database_error().unwrap();
+        assert_eq!(database.code().as_deref(), Some("23514"), "{statement}");
+        assert_eq!(
+            database.constraint(),
+            Some("service_snapshots_authority_head_bytes"),
+            "{statement}"
+        );
+    }
+    // A head at the bound passes the database too.
+    sqlx::query(AssertSqlSafe(format!(
+        "UPDATE \"{schema}\".service_snapshots SET snapshot_bytes = $1 WHERE operator_principal = $2"
+    )))
+    .bind(&at_bound.snapshot_bytes)
+    .bind(operator.as_str())
+    .execute(&harness.admin)
+    .await
+    .unwrap();
+    assert_eq!(
+        harness.store.get_service_snapshot(&operator).await.unwrap(),
+        stored
+    );
+    let validated: bool = sqlx::query_scalar(
+        "SELECT convalidated FROM pg_constraint \
+         WHERE conname = 'service_snapshots_authority_head_bytes' \
+         AND conrelid = format('%I.service_snapshots', $1::text)::regclass",
+    )
+    .bind(schema)
+    .fetch_one(&harness.admin)
+    .await
+    .unwrap();
+    assert!(!validated, "migration 0010 must add the bound NOT VALID");
     harness.teardown().await;
 }
 

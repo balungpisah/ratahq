@@ -1,14 +1,15 @@
 //! Store-level timing of the durable typed-claim write, not an HTTP benchmark.
 //! Each run owns a fresh schema. Requires RATAHQ_BENCH_DATABASE_URL.
-//! `write_txn_timing [writes] [snapshot_bytes]` (defaults 300, 226524: the sealed service state
-//! size of the in-crate write-path profile with 256 issued tokens).
+//! `write_txn_timing [writes] [head_bytes]` (defaults 300, 700: the worst-case size of the
+//! format-11 authority head). Writes go through `commit_authority` with no entity or token rows,
+//! so a head over `MAX_AUTHORITY_HEAD_BYTES` refuses.
 
 use ratahq_engine::OperatorPrincipal;
 use ratahq_store::{
-    AtomicServiceOperationOutcome, ContributionLedgerStore, ContributionProjectionFields,
-    ContributionProjectionState, ContributionRecordKind, ContributionRecordWrite, OperationKey,
-    OperationRecord, SealedServiceSnapshot, ServiceOperationWrite, ServiceStateStore,
-    SnapshotRevision, bytes_sha256,
+    AtomicServiceOperationOutcome, AuthorityCommit, BusinessHistoryWrite, ContributionLedgerStore,
+    ContributionProjectionFields, ContributionProjectionState, ContributionRecordKind,
+    ContributionRecordWrite, OperationCommit, OperationKey, OperationRecord, SealedServiceSnapshot,
+    ServiceStateStore, SnapshotRevision, bytes_sha256,
 };
 use ratahq_store_postgres::PostgresStore;
 use sqlx::{
@@ -26,8 +27,8 @@ type Result<T, E = Box<dyn Error + Send + Sync>> = std::result::Result<T, E>;
 const SCOPE: &str = "tenant\u{1f}application\u{1f}subject";
 
 fn snapshot(index: u64, size: usize) -> SealedServiceSnapshot {
-    // A real sealed state when RATAHQ_BENCH_SNAPSHOT_FILE names one (its tail varied per
-    // write), otherwise a printable payload with the compressibility of hex-heavy state.
+    // A real signed head when RATAHQ_BENCH_SNAPSHOT_FILE names one (its tail varied per
+    // write), otherwise a printable payload with the compressibility of a hex-heavy head.
     if let Ok(path) = env::var("RATAHQ_BENCH_SNAPSHOT_FILE") {
         let mut snapshot_bytes = std::fs::read(path).unwrap_or_default();
         let tail = snapshot_bytes.len().saturating_sub(24);
@@ -102,9 +103,27 @@ fn summary(label: &str, mut samples: Vec<Duration>) {
 
 async fn run(store: &PostgresStore, admin: &PgPool, writes: u64, size: usize) -> Result<()> {
     let operator = OperatorPrincipal::new("operator-timing")?;
-    let mut revision = store
-        .put_service_snapshot(&operator, &snapshot(0, size), None)
+    let genesis = store
+        .commit_authority(
+            &operator,
+            AuthorityCommit {
+                head: &snapshot(0, size),
+                expected: None,
+                entities: &[],
+                token_inserts: &[],
+                token_deletes: &[],
+                operation: None,
+            },
+        )
         .await?;
+    let AtomicServiceOperationOutcome::Committed { mut revision } = genesis else {
+        return Err("genesis head publication replayed".into());
+    };
+    let no_history = BusinessHistoryWrite {
+        events: Vec::new(),
+        retention_before_unix_seconds: 0,
+        registration_archive: None,
+    };
     let mut records = 0_u64;
 
     let mut round_trip = Vec::new();
@@ -134,15 +153,21 @@ async fn run(store: &PostgresStore, admin: &PgPool, writes: u64, size: usize) ->
 
         let started = Instant::now();
         let outcome = store
-            .put_service_snapshot_and_operation(
+            .commit_authority(
                 &operator,
-                ServiceOperationWrite {
-                    snapshot: &snapshot(index, size),
-                    expected: revision,
-                    operation: &operation,
-                    prune_before_unix_seconds: 1_000,
-                    records: std::slice::from_ref(&record),
-                    expected_record_count: records,
+                AuthorityCommit {
+                    head: &snapshot(index, size),
+                    expected: Some(revision),
+                    entities: &[],
+                    token_inserts: &[],
+                    token_deletes: &[],
+                    operation: Some(OperationCommit {
+                        operation: &operation,
+                        prune_before_unix_seconds: 1_000,
+                        records: std::slice::from_ref(&record),
+                        expected_record_count: records,
+                        history: &no_history,
+                    }),
                 },
             )
             .await?;
@@ -157,12 +182,12 @@ async fn run(store: &PostgresStore, admin: &PgPool, writes: u64, size: usize) ->
         records += 1;
     }
     println!(
-        "snapshot_bytes={} writes={writes}",
+        "head_bytes={} writes={writes}",
         snapshot(0, size).snapshot_bytes.len()
     );
     summary("SELECT 1 round trip (admin pool)", round_trip);
     summary("pre-write reads (3 sequential SELECTs)", reads_timed);
-    summary("put_service_snapshot_and_operation", writes_timed);
+    summary("commit_authority (operation, no rows)", writes_timed);
     Ok(())
 }
 
@@ -170,7 +195,7 @@ async fn run(store: &PostgresStore, admin: &PgPool, writes: u64, size: usize) ->
 async fn main() -> Result<()> {
     let mut args = env::args().skip(1);
     let writes: u64 = args.next().map_or(Ok(300), |value| value.parse())?;
-    let size: usize = args.next().map_or(Ok(226_524), |value| value.parse())?;
+    let size: usize = args.next().map_or(Ok(700), |value| value.parse())?;
     let url = env::var("RATAHQ_BENCH_DATABASE_URL")?;
     let schema = format!(
         "write_timing_{}_{}",
