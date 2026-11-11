@@ -34,9 +34,9 @@ use ratahq_store::{
     EngineArtifactStore, EvidenceDeliveryKey, EvidenceErasureRequest, EvidencePayload,
     EvidencePutOutcome, EvidenceRecordEnvelope, EvidenceTransitionEnvelope, EvidenceV2Store,
     HistoryScope, HistoryTarget, OperationKey, OperationRecord, RegistrationArchiveRecord,
-    SealedContinuityRoster, SealedServiceSnapshot, ServiceOperationWrite, ServiceStateStore,
-    SnapshotRevision, StoreError, StoreEvent, StoredContinuityRoster,
-    StoredEvidenceRecordCoordinate, StoredEvidenceTransitionCoordinate, bytes_sha256,
+    SealedContinuityRoster, SealedServiceSnapshot, ServiceStateStore, SnapshotRevision, StoreError,
+    StoreEvent, StoredContinuityRoster, StoredEvidenceRecordCoordinate,
+    StoredEvidenceTransitionCoordinate, bytes_sha256,
     conformance::support::{self, OperationWrite},
 };
 use ratahq_store_postgres::PostgresStore;
@@ -2226,9 +2226,10 @@ async fn service_snapshot_row_lock_wait_is_bounded_and_fails_closed() {
 }
 
 /// The serving pool's session bounds must be in force on the connections the store actually
-/// uses. Admin-installed triggers on `journal` run inside the store's own write: one records
-/// the session's settings, the other sleeps past `statement_timeout`, which must fail the write
-/// closed with SQLSTATE 57014 after exactly one attempt.
+/// uses. Admin-installed triggers on `service_snapshots` (the head row every authority commit
+/// writes) run inside the store's own write: one records the session's settings, the other
+/// sleeps past `statement_timeout`, which must fail the write closed with SQLSTATE 57014 after
+/// exactly one attempt.
 #[tokio::test]
 async fn serving_sessions_apply_bounds_and_statement_timeout_fails_closed_without_retry() {
     let harness = required_harness().await;
@@ -2248,7 +2249,7 @@ async fn serving_sessions_apply_bounds_and_statement_timeout_fails_closed_withou
              END $$"
         ),
         format!(
-            "CREATE TRIGGER observe_session BEFORE INSERT ON \"{schema}\".journal \
+            "CREATE TRIGGER observe_session BEFORE INSERT OR UPDATE ON \"{schema}\".service_snapshots \
              FOR EACH ROW EXECUTE FUNCTION \"{schema}\".observe_session()"
         ),
     ] {
@@ -2259,7 +2260,7 @@ async fn serving_sessions_apply_bounds_and_statement_timeout_fails_closed_withou
     }
     harness
         .store
-        .put_service_snapshot(&operator, &service_snapshot(b"genesis"), None)
+        .publish_head(&operator, &service_snapshot(b"genesis"), None)
         .await
         .unwrap();
     let observed: Vec<(String, String)> = sqlx::query_as(AssertSqlSafe(format!(
@@ -2282,13 +2283,13 @@ async fn serving_sessions_apply_bounds_and_statement_timeout_fails_closed_withou
     );
 
     for statement in [
-        format!("DROP TRIGGER observe_session ON \"{schema}\".journal"),
+        format!("DROP TRIGGER observe_session ON \"{schema}\".service_snapshots"),
         format!(
             "CREATE FUNCTION \"{schema}\".stall_session() RETURNS trigger LANGUAGE plpgsql AS $$ \
              BEGIN PERFORM pg_sleep(16); RETURN NEW; END $$"
         ),
         format!(
-            "CREATE TRIGGER stall_session BEFORE INSERT ON \"{schema}\".journal \
+            "CREATE TRIGGER stall_session BEFORE INSERT OR UPDATE ON \"{schema}\".service_snapshots \
              FOR EACH ROW EXECUTE FUNCTION \"{schema}\".stall_session()"
         ),
     ] {
@@ -2300,7 +2301,7 @@ async fn serving_sessions_apply_bounds_and_statement_timeout_fails_closed_withou
     let started = std::time::Instant::now();
     let stalled = tokio::time::timeout(
         std::time::Duration::from_secs(60),
-        harness.store.put_service_snapshot(
+        harness.store.publish_head(
             &operator,
             &service_snapshot(b"stalled-write"),
             Some(SnapshotRevision(1)),
@@ -2325,7 +2326,7 @@ async fn serving_sessions_apply_bounds_and_statement_timeout_fails_closed_withou
     );
 
     sqlx::query(AssertSqlSafe(format!(
-        "DROP TRIGGER stall_session ON \"{schema}\".journal"
+        "DROP TRIGGER stall_session ON \"{schema}\".service_snapshots"
     )))
     .execute(&harness.admin)
     .await
@@ -2333,7 +2334,7 @@ async fn serving_sessions_apply_bounds_and_statement_timeout_fails_closed_withou
     assert_eq!(
         harness
             .store
-            .put_service_snapshot(
+            .publish_head(
                 &operator,
                 &service_snapshot(b"after-timeout"),
                 Some(SnapshotRevision(1))
@@ -2941,11 +2942,11 @@ async fn temporal_projection_batches_cancel_deltas_and_remove_old_partitions() {
     let operator = OperatorPrincipal::new("temporal-transitions").unwrap();
     harness
         .store
-        .put_service_snapshot(&operator, &service_snapshot(b"genesis"), None)
+        .publish_head(&operator, &service_snapshot(b"genesis"), None)
         .await
         .unwrap();
     memory
-        .put_service_snapshot(&operator, &service_snapshot(b"genesis"), None)
+        .publish_head(&operator, &service_snapshot(b"genesis"), None)
         .await
         .unwrap();
     let initial = vec![
@@ -3012,10 +3013,10 @@ async fn temporal_projection_batches_cancel_deltas_and_remove_old_partitions() {
         assert!(matches!(
             harness
                 .store
-                .put_service_snapshot_and_operation(
+                .commit_operation(
                     &operator,
-                    ServiceOperationWrite {
-                        snapshot: &service_snapshot(b"projection-state"),
+                    OperationWrite {
+                        head: &service_snapshot(b"projection-state"),
                         expected: SnapshotRevision(revision),
                         operation: &replay,
                         prune_before_unix_seconds: 0,
@@ -3052,34 +3053,56 @@ async fn temporal_projection_batches_cancel_deltas_and_remove_old_partitions() {
         .unwrap();
     assert!(before.matched_grant);
     assert!(before.counts_by_type.is_empty());
-    // The journal is appended AFTER the derived function completes: this is a genuinely
-    // late failure, not an input rejection before counters and memberships were touched.
-    sqlx::query(AssertSqlSafe(format!(
-        "ALTER TABLE \"{}\".journal ADD CONSTRAINT refuse_late_append CHECK (false) NOT VALID",
-        harness.schema,
-    )))
-    .execute(&harness.admin)
-    .await
-    .unwrap();
+    // The derived function's last statement writes `contribution_projection_current`, after
+    // its counter and membership deletes and upserts. A statement-level AFTER trigger on that
+    // table fires only once that whole statement has run, so this is a genuinely late failure,
+    // not an input rejection before counters and memberships were touched. The projection is
+    // the last stage of an authority commit, which writes no journal row to fail on.
+    for statement in [
+        format!(
+            "CREATE FUNCTION \"{}\".refuse_late_projection() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN RAISE EXCEPTION 'late projection failure'; END $$",
+            harness.schema,
+        ),
+        format!(
+            "CREATE TRIGGER refuse_late_projection AFTER INSERT OR UPDATE \
+             ON \"{0}\".contribution_projection_current \
+             FOR EACH STATEMENT EXECUTE FUNCTION \"{0}\".refuse_late_projection()",
+            harness.schema,
+        ),
+    ] {
+        sqlx::query(AssertSqlSafe(statement))
+            .execute(&harness.admin)
+            .await
+            .unwrap();
+    }
     let mut failed = operation();
     failed.key.idempotency_key = "late-failure".to_owned();
     failed.operation_id = "operation.late-failure".to_owned();
+    let head_before = harness.store.get_service_snapshot(&operator).await.unwrap();
+    let refused = harness
+        .store
+        .commit_operation(
+            &operator,
+            OperationWrite {
+                head: &service_snapshot(b"refused"),
+                expected: SnapshotRevision(4),
+                operation: &failed,
+                prune_before_unix_seconds: 0,
+                records: &initial,
+                expected_record_count: previous,
+            },
+        )
+        .await;
+    // The commit really reached the injected failure, not an earlier refusal.
     assert!(
-        harness
-            .store
-            .put_service_snapshot_and_operation(
-                &operator,
-                ServiceOperationWrite {
-                    snapshot: &service_snapshot(b"refused"),
-                    expected: SnapshotRevision(4),
-                    operation: &failed,
-                    prune_before_unix_seconds: 0,
-                    records: &initial,
-                    expected_record_count: previous,
-                },
-            )
-            .await
-            .is_err()
+        matches!(&refused, Err(StoreError::NotCommitted { reason })
+            if reason.contains("P0001") && reason.contains("late projection failure")),
+        "{refused:?}"
+    );
+    assert_eq!(
+        harness.store.get_service_snapshot(&operator).await.unwrap(),
+        head_before
     );
     assert_eq!(
         harness
@@ -4498,9 +4521,14 @@ async fn concurrent_service_snapshot_writers_leave_exactly_one_winner() {
 
     harness
         .store
-        .put_service_snapshot(&operator, &service_snapshot(b"sealed-seed"), None)
+        .publish_head(&operator, &service_snapshot(b"sealed-seed"), None)
         .await
         .unwrap();
+    // Authority commits do not append to the store-global journal: seed it with one roster
+    // row so "unchanged" is observed against a non-empty journal.
+    harness.store.put_roster(&roster()).await.unwrap();
+    let journal = harness.store.journal(0, 1000).await.unwrap();
+    assert_eq!(journal.len(), 1);
 
     for round in 1..=ROUNDS {
         let expected = Some(SnapshotRevision(round));
@@ -4514,9 +4542,7 @@ async fn concurrent_service_snapshot_writers_leave_exactly_one_winner() {
                 service_snapshot(format!("sealed-round-{round}-writer-{writer}").as_bytes());
             tasks.push(tokio::spawn(async move {
                 tokio::time::sleep_until(start).await;
-                store
-                    .put_service_snapshot(&operator, &payload, expected)
-                    .await
+                store.publish_head(&operator, &payload, expected).await
             }));
         }
 
@@ -4539,8 +4565,9 @@ async fn concurrent_service_snapshot_writers_leave_exactly_one_winner() {
         assert_eq!(winners, 1, "round {round}: expected exactly one winner");
         assert_eq!(conflicts, 1, "round {round}: expected exactly one conflict");
 
-        // One winner means one row advance and one journal append per round: the loser wrote
-        // nothing at all, which is the property a lost update would violate.
+        // One winner means exactly one row advance per round, to the winner's bytes: the
+        // loser wrote nothing at all, which is the property a lost update would violate. The
+        // store-global journal is unchanged by either writer.
         let read = harness
             .store
             .get_service_snapshot(&operator)
@@ -4548,10 +4575,12 @@ async fn concurrent_service_snapshot_writers_leave_exactly_one_winner() {
             .unwrap()
             .unwrap();
         assert_eq!(read.revision, SnapshotRevision(round + 1));
-        assert_eq!(
-            harness.store.journal(0, 1000).await.unwrap().len() as u64,
-            round + 1
+        assert!(
+            (0..2u8).any(|writer| read.snapshot
+                == service_snapshot(format!("sealed-round-{round}-writer-{writer}").as_bytes())),
+            "round {round}: the head holds one writer's bytes"
         );
+        assert_eq!(harness.store.journal(0, 1000).await.unwrap(), journal);
     }
 
     harness.teardown().await;
@@ -5578,7 +5607,7 @@ async fn terminated_writer_sessions_never_acknowledge_an_uncommitted_snapshot() 
         let snapshot = service_snapshot(b"after-session-termination");
         let outcome = tokio::time::timeout(
             std::time::Duration::from_secs(10),
-            store.put_service_snapshot(&operator, &snapshot, None),
+            store.publish_head(&operator, &snapshot, None),
         )
         .await
         .unwrap();
@@ -5594,7 +5623,7 @@ async fn terminated_writer_sessions_never_acknowledge_an_uncommitted_snapshot() 
                 assert_eq!(harness.store.journal_head().await.unwrap(), head);
                 assert_eq!(
                     store
-                        .put_service_snapshot(&operator, &snapshot, None)
+                        .publish_head(&operator, &snapshot, None)
                         .await
                         .unwrap(),
                     SnapshotRevision(1)
@@ -5610,7 +5639,9 @@ async fn terminated_writer_sessions_never_acknowledge_an_uncommitted_snapshot() 
             .unwrap();
         assert_eq!(persisted.revision, SnapshotRevision(1));
         assert_eq!(persisted.snapshot, snapshot);
-        assert_eq!(harness.store.journal_head().await.unwrap(), head + 1);
+        // The acknowledged commit is the authority commit itself; it appends nothing to the
+        // store-global journal.
+        assert_eq!(harness.store.journal_head().await.unwrap(), head);
         store.close().await;
     }
     harness.teardown().await;

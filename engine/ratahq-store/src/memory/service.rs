@@ -1556,22 +1556,30 @@ mod tests {
     }
 
     /// Guarantee probe: asserts what the store holds, independent of the returned error.
-    /// `scripts/falsify_guards.py` reruns it with the fence disabled.
+    /// `scripts/falsify_guards.py` reruns it with the head fence in `fence` (the
+    /// fence every [`ServiceStateStore::commit_authority`] passes through) disabled.
     #[tokio::test]
     async fn probe_a_stale_writer_changes_neither_bytes_nor_revision() {
         let store = InMemoryStore::new();
         let principal = operator("operator-principal");
-        store
-            .put_service_snapshot(&principal, &sealed(b"first"), None)
+        publish_head(&store, &principal, &sealed(b"first"), None)
             .await
             .unwrap();
-        store
-            .put_service_snapshot(&principal, &sealed(b"second"), Some(SnapshotRevision(1)))
-            .await
-            .unwrap();
-        let _ = store
-            .put_service_snapshot(&principal, &sealed(b"clobber"), Some(SnapshotRevision(1)))
-            .await;
+        publish_head(
+            &store,
+            &principal,
+            &sealed(b"second"),
+            Some(SnapshotRevision(1)),
+        )
+        .await
+        .unwrap();
+        let _ = publish_head(
+            &store,
+            &principal,
+            &sealed(b"clobber"),
+            Some(SnapshotRevision(1)),
+        )
+        .await;
         let read = store
             .get_service_snapshot(&principal)
             .await

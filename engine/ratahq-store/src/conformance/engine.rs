@@ -16,7 +16,7 @@ fn subject(value: &str) -> Result<SubjectId, String> {
     SubjectId::new(value).ctx("subject id")
 }
 
-fn roster() -> Result<FirstPartyControlRoster, String> {
+pub(super) fn roster() -> Result<FirstPartyControlRoster, String> {
     Ok(FirstPartyControlRoster {
         operator_principal: operator("operator-principal")?,
         entries: [(

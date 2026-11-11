@@ -505,15 +505,20 @@ mod persist_07_store_tests {
         OperatorPrincipal::new("operator-principal").unwrap()
     }
 
+    /// The persistence budget is now the authority head bound: a head one byte over
+    /// [`MAX_AUTHORITY_HEAD_BYTES`] is refused before storage (no row, no journal), a head at
+    /// the bound round trips exactly, and an over-bound head never replaces it.
     #[tokio::test]
     async fn remediation_persist_07_accepted_put_round_trips_and_over_budget_predicate_refuses() {
+        use crate::conformance::support::publish_head;
+
         let store = InMemoryStore::new();
         let principal = operator();
         let over_budget = SealedServiceSnapshot {
-            snapshot_bytes: vec![0; MAX_SERVICE_SNAPSHOT_BYTES + 1],
+            snapshot_bytes: vec![0; MAX_AUTHORITY_HEAD_BYTES + 1],
         };
         assert!(matches!(
-            ServiceStateStore::put_service_snapshot(&store, &principal, &over_budget, None).await,
+            publish_head(&store, &principal, &over_budget, None).await,
             Err(StoreError::RecordRefused { .. })
         ));
         assert_eq!(
@@ -525,12 +530,11 @@ mod persist_07_store_tests {
         assert!(store.journal(0, 10).await.unwrap().is_empty());
 
         let at_budget = SealedServiceSnapshot {
-            snapshot_bytes: vec![1; MAX_SERVICE_SNAPSHOT_BYTES],
+            snapshot_bytes: vec![1; MAX_AUTHORITY_HEAD_BYTES],
         };
-        let revision =
-            ServiceStateStore::put_service_snapshot(&store, &principal, &at_budget, None)
-                .await
-                .unwrap();
+        let revision = publish_head(&store, &principal, &at_budget, None)
+            .await
+            .unwrap();
         let held = ServiceStateStore::get_service_snapshot(&store, &principal)
             .await
             .unwrap()
@@ -538,13 +542,7 @@ mod persist_07_store_tests {
         assert_eq!(held.revision, revision);
         assert_eq!(held.snapshot, at_budget);
         assert!(matches!(
-            ServiceStateStore::put_service_snapshot(
-                &store,
-                &principal,
-                &over_budget,
-                Some(held.revision)
-            )
-            .await,
+            publish_head(&store, &principal, &over_budget, Some(held.revision)).await,
             Err(StoreError::RecordRefused { .. })
         ));
         let after = ServiceStateStore::get_service_snapshot(&store, &principal)
