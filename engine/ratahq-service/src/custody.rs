@@ -907,7 +907,7 @@ mod authority_integrity_custody_tests {
     /// integrity keys at all, which a persisted start refuses as `integrity-secret`
     /// (`tests/authority_dual_write.rs`); configured keys stay redacted.
     #[test]
-    fn an_absent_authority_integrity_secret_keys_the_shadow_per_process() {
+    fn an_absent_authority_integrity_secret_holds_no_keys_and_refuses() {
         let mut absent = tests::material();
         absent.authority_integrity = None;
         let first = ServiceCustody::establish(absent).unwrap();

@@ -266,7 +266,7 @@ async fn configured_custody_writes_rows_and_restart_loads_them() {
 /// R8 phase 5: the secret is mandatory. Without it start-up refuses (`integrity-secret`)
 /// before reading or writing anything; the configured deployment then starts and writes rows.
 #[tokio::test]
-async fn absent_custody_secret_keeps_rows_ephemeral_then_configured_restart_bootstraps() {
+async fn absent_custody_secret_refuses_the_start_and_writes_nothing() {
     let store = InMemoryStore::new_with_clock(2_000);
     let mut absent = config();
     absent.custody.authority_integrity = None;
@@ -319,7 +319,7 @@ async fn absent_custody_secret_refuses_when_durable_rows_already_exist() {
 /// for example the prefix an interrupted phase-4 bootstrap left — refuse the start, and the
 /// refusal writes nothing.
 #[tokio::test]
-async fn a_headless_partial_bootstrap_is_repaired_on_the_next_start() {
+async fn headless_authority_rows_refuse_the_start_and_are_not_repaired() {
     let (store, views) = persisted().await;
     let mut headless = views[0].clone();
     headless.head = None;

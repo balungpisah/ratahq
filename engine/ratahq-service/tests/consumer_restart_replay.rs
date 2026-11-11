@@ -1395,11 +1395,13 @@ async fn restart_revalidates_complete_authority_and_refuses_bad_composites() {
         .extend(client_rows(&before_client_authority));
     spliced.entities.sort_by_key(ratahq_store::EntityRow::key);
     assert_ne!(client_rows(&sealed), client_rows(&before_client_authority));
+    // The older client authority has fewer rows: the verified head's count refuses first.
+    assert!(spliced.entities.len() < sealed.entities.len());
     store.present(Some(spliced));
-    assert!(matches!(
+    assert_eq!(
         refusal(PersistedService::start(config(), store.clone()).await),
-        "set-count" | "set-digest"
-    ));
+        "set-count"
+    );
 
     // One flipped byte in a client-authority row, and in a registry row.
     for collection in ["client/", "tenancy/"] {

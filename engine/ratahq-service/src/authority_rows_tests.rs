@@ -37,7 +37,7 @@ const KEPT_GRANT: &str = "tamper-grant-one-000001";
 /// authority, so every failure of change capture or of the revision sequence refuses the
 /// command and leaves the installed state untouched; nothing is ever tolerated.
 #[test]
-fn only_the_production_in_process_shadow_tolerates_failure() {
+fn every_capture_or_sequence_failure_refuses_without_changing_state() {
     use super::{AuthorityState, CommitInput};
     let custody = crate::custody::ServiceCustody::establish(config().custody).unwrap();
     let operator = ratahq_engine::OperatorPrincipal::new(OPERATOR).unwrap();

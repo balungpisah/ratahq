@@ -1599,11 +1599,11 @@ mod tests {
                 .retain(|row| !row.collection.starts_with("grants/"));
             spliced.entities.extend(grant_rows(donor));
             spliced.entities.sort_by_key(ratahq_store::EntityRow::key);
-            assert!(
-                matches!(
-                    load_refusal(&granted_service, head, spliced),
-                    Some("set-count" | "set-digest")
-                ),
+            // The two grant sets differ in size, so the verified head's count refuses first.
+            assert_ne!(spliced.entities.len(), base.entities.len());
+            assert_eq!(
+                load_refusal(&granted_service, head, spliced),
+                Some("set-count"),
                 "spliced owner-grant rows must not load"
             );
         }
