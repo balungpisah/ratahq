@@ -2494,7 +2494,7 @@ impl<S: Store> PersistedService<S> {
         let stored = store
             .get_service_snapshot(&operator)
             .await
-            .map_err(unreadable)?;
+            .map_err(head_unreadable)?;
         let (revision, authority) = match stored {
             Some(stored) => {
                 let loaded =
@@ -4355,6 +4355,19 @@ async fn join_reads<A, B>(
 fn unreadable(error: StoreError) -> ServiceError {
     ServiceError::DurableStateUnreadable {
         detail: error.to_string(),
+    }
+}
+
+/// A start-up head read refusal. An earlier build's format-10 composite is too large for the
+/// store to transfer, so the store recognises it ([`StoreError::LegacyCompositeHead`]); it is
+/// the same `head-format` refusal, naming re-initialisation, that a small composite meets in
+/// the head's own format check.
+fn head_unreadable(error: StoreError) -> ServiceError {
+    match error {
+        StoreError::LegacyCompositeHead { .. } => {
+            crate::authority_rows::legacy_composite_head_refusal()
+        }
+        other => unreadable(other),
     }
 }
 

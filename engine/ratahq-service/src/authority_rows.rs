@@ -529,6 +529,12 @@ impl From<IntegrityError> for StartRefusal {
     }
 }
 
+/// The start-up refusal of a stored format-10 composite the store refused before transfer
+/// (`StoreError::LegacyCompositeHead`): identical to the head format check's own.
+pub(crate) fn legacy_composite_head_refusal() -> ServiceError {
+    StartRefusal::from(IntegrityError::HeadIsLegacyComposite).into()
+}
+
 impl From<StartRefusal> for ServiceError {
     fn from(refusal: StartRefusal) -> Self {
         ServiceError::AuthorityRowsRefused {

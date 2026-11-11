@@ -926,6 +926,56 @@ fn format_10_composite() -> SealedServiceSnapshot {
     }
 }
 
+/// Test (b) of the R8 phase 6 review: a real format-10 composite is far larger than the head
+/// bound, so the store refuses it before transfer rather than handing it to the format check.
+/// Start-up must still refuse it as `head-format` and name re-initialisation, exactly as for
+/// the small composite, and must not degrade it to an unreadable-state or size error.
+#[tokio::test]
+async fn a_real_size_format_10_composite_refuses_start_by_format() {
+    let (store, views) = persisted().await;
+    let operator = OperatorPrincipal::new(OPERATOR).unwrap();
+    let current = views.last().unwrap().clone();
+    let composite = real_size_format_10_composite();
+    assert!(
+        composite.len() > 4 * ratahq_store::MAX_AUTHORITY_HEAD_BYTES,
+        "{}",
+        composite.len()
+    );
+    store
+        .inner
+        .overwrite_service_snapshot_bytes_for_test(&operator, composite)
+        .unwrap();
+    let detail = assert_rows_refusal(
+        PersistedService::start(config(), store.clone())
+            .await
+            .unwrap_err(),
+        "head-format",
+    );
+    assert!(detail.contains("re-initialise"), "{detail}");
+    assert!(detail.contains("format-10"), "{detail}");
+    assert_eq!(view(&store.inner).await.entities, current.entities);
+}
+
+/// A format-10 composite at the size an earlier build wrote one: the deleted codec's exact
+/// compact wire form (fields in declaration order, base64 components) over components of
+/// 16 KiB each, all-zero signatures and revision 1.
+fn real_size_format_10_composite() -> Vec<u8> {
+    let component = "AAAA".repeat(16 * 1024 / 3 + 1);
+    let signature = "00".repeat(64);
+    format!(
+        concat!(
+            r#"{{"format_version":10,"#,
+            r#""identity":{{"snapshot":"{component}","signature_hex":"{signature}"}},"#,
+            r#""registry":{{"snapshot":"{component}","signature_hex":"{signature}"}},"#,
+            r#""client_authority":"{component}","owner_grants":"{component}","#,
+            r#""binding_signature_hex":"{signature}","revision":1}}"#
+        ),
+        component = component,
+        signature = signature
+    )
+    .into_bytes()
+}
+
 /// Replace the stored head with `head` through the one authority write, writing no entity or
 /// token row: the forger's write the store cannot tell from a real one.
 async fn put_head(
