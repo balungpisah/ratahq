@@ -125,6 +125,21 @@ impl AuthorityIntegrityKeys {
         }
     }
 
+    /// Unit tests only: each of the five sub-keys' HMAC over `message`, in field order (row,
+    /// term, head, token, witness). Two sub-keys tag a fixed message alike exactly when they
+    /// are the same key, so this compares the keys [`Self::from_secret`] derived without
+    /// exposing them.
+    #[cfg(test)]
+    pub(crate) fn sub_key_tags_for_test(&self, message: &[u8]) -> [Mac; 5] {
+        [
+            self.row.tag(message),
+            self.term.tag(message),
+            self.head.tag(message),
+            self.token.tag(message),
+            self.witness.tag(message),
+        ]
+    }
+
     /// Unit tests only: a process-local random key. Rows MACed under it can never be written
     /// ([`AuthorityAdvance::durable_writes`] refuses them). Production has no such key: the
     /// `authority_integrity` custody secret is mandatory (R8 phase 5).

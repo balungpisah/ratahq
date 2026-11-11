@@ -578,29 +578,25 @@ mod tests {
     /// state-binding key: a shared label would let a row MAC stand in for a head tag.
     #[test]
     fn every_derived_authority_integrity_key_differs_from_every_other() {
-        use crate::authority_integrity::{
-            HEAD_KEY_INFO, ROW_KEY_INFO, TERM_KEY_INFO, TOKEN_KEY_INFO, WITNESS_KEY_INFO,
-        };
+        // Keys are compared by their HMAC over one fixed message: equal keys tag it alike.
+        const PROBE: &[u8] = b"ratahq:custody-test:distinct-authority-integrity-keys";
         let material = material();
         let secret = material.authority_integrity.unwrap();
         let custody = ServiceCustody::establish(material).unwrap();
         let state_binding =
             hex::decode(custody.published_verification_keys().state_binding_hex).unwrap();
-        let mut keys: Vec<Vec<u8>> = [
-            ROW_KEY_INFO,
-            TERM_KEY_INFO,
-            HEAD_KEY_INFO,
-            TOKEN_KEY_INFO,
-            WITNESS_KEY_INFO,
-        ]
-        .into_iter()
-        .map(|info| hmac_sha256(&secret, info).to_vec())
-        .collect();
-        keys.push(secret.to_vec());
-        keys.push(state_binding);
-        for (index, key) in keys.iter().enumerate() {
-            for other in keys.iter().skip(index + 1) {
-                assert_ne!(key, other, "two custody keys coincide");
+        // The five sub-keys production derives through custody, not a re-derivation here.
+        let mut tags: Vec<[u8; 32]> = custody
+            .authority_integrity()
+            .unwrap()
+            .sub_key_tags_for_test(PROBE)
+            .to_vec();
+        assert_eq!(tags.len(), 5);
+        tags.push(hmac_sha256(&secret, PROBE));
+        tags.push(hmac_sha256(&state_binding, PROBE));
+        for (index, tag) in tags.iter().enumerate() {
+            for other in tags.iter().skip(index + 1) {
+                assert_ne!(tag, other, "two custody keys coincide");
             }
         }
     }
@@ -814,9 +810,9 @@ mod tests {
     fn debug_output_carries_no_secret_material() {
         let custody = ServiceCustody::establish(material()).unwrap();
         let rendered = format!("{custody:?}");
-        assert!(!rendered.contains("0101010101"));
+        assert!(!rendered.contains("a1a1a1a1a1"));
         let material_rendered = format!("{:?}", material());
-        assert!(!material_rendered.contains("0101010101"));
+        assert!(!material_rendered.contains("a1a1a1a1a1"));
         assert!(!material_rendered.contains('['));
         // Every configured secret, by its hex and its decimal byte rendering.
         for rendered in [&rendered, &material_rendered] {
