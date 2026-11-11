@@ -4499,8 +4499,9 @@ fn refuse_operations_above_head(
     }
 }
 
-/// How many times start-up restarts its load when a page reports a head revision other than the
-/// one it verified (a commit landed between two reads). The set digest makes this an
+/// How many load attempts start-up makes in all (the first and at most two restarts) when a
+/// page reports a head revision other than the one it verified (a commit landed between two
+/// reads); then it refuses `store-moved`. The set digest makes this an
 /// availability rule, not a security one (design section 5, step 3).
 const MAX_AUTHORITY_LOAD_ATTEMPTS: usize = 3;
 

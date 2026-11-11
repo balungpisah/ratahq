@@ -255,10 +255,12 @@ store-global journal (it remains for rosters and tenant evidence streams).
 
 Startup verifies, in order, before it serves anything: the `authority_integrity` secret is
 configured; the start probe; the head (format, operator, signature, revision equal to the
-store's); the entity rows (shape, schema, MAC, written revision, order) and the set count and
-digest; no business history and no operation receipt above the head revision; the tokens, read in pages after the
-entity rows verify, each page at the verified head's revision (a page at another revision
-restarts the load, at most three times), each token naming a registered client within its
+store's); the entity rows, read in pages up to the verified count (`set-count`); once they
+are read and before any is verified, no business history and no operation receipt above the
+head revision; then the entity rows verify (shape, schema, MAC, written revision, order) with
+the set count and digest; the tokens, read in pages after the entity rows verify, each page
+at the verified head's revision (a page at another revision restarts the load, at most three
+attempts in all), each token naming a registered client within its
 per-client bound; the contribution chain head. Any failure installs nothing and names its
 check (for example `head-format`, `head-signature`, `head-revision`, `row-mac`, `set-count`,
 `set-digest`, `history-revision`, `operation-revision`, `token-count`, `store-moved`). Without a head, any authority row, contribution record, operation
