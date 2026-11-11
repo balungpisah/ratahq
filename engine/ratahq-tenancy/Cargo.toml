@@ -6,8 +6,6 @@ publish.workspace = true
 description = "The tenant and application registry: one immutable owning tenant per application, for the application's whole lifetime"
 
 [dependencies]
-hex.workspace = true
-ed25519-dalek.workspace = true
 ratahq-canonical.workspace = true
 ratahq-identifiers.workspace = true
 ratahq-state.workspace = true
