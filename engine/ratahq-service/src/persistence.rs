@@ -2483,8 +2483,9 @@ impl<S: Store> PersistedService<S> {
         crate::authority_rows::integrity_keys(service.core.custody())?;
 
         // F4 probe first, head second. Every writer stamps a history row with the head revision
-        // it commits or reads in the same transaction, and writes a receipt only with a head;
-        // the head revision never decreases. So whatever the probe sees is at or below every
+        // it commits or reads in the same transaction, and writes a receipt only with a head,
+        // stamped by the store with the revision of the commit that writes it; the head
+        // revision never decreases. So whatever the probe sees is at or below every
         // head read after it, and a concurrent commit cannot turn into a false refusal; a row
         // above the head that existed before start is always seen.
         let probe = store
@@ -4472,24 +4473,50 @@ fn refuse_history_above_head(
     }
 }
 
-/// How many times start-up restarts its load when the consistent row read reports a head
-/// other than the one it verified (a commit landed between the two reads). The set digest
-/// makes this an availability rule, not a security one (design section 5, step 3).
-const MAX_AUTHORITY_LOAD_ATTEMPTS: usize = 3;
-
-/// The token read bound of a start-up load, from the verified head alone (the head carries no
-/// token count). A token row needs a registered client, so a set with no rows holds no token.
-/// Otherwise every stored retention policy that validates caps the live tokens of all clients
-/// at `max_tokens <= MAX_RETAINED_TOKENS`, which live admission enforces and the client loader
-/// re-checks, and each client's share at its per-client bound, which the load checks once the
-/// policy row is verified (`token-count`). The read stops one row past this bound.
-fn token_read_bound(head: &crate::authority_integrity::AuthorityHead) -> u64 {
-    if head.entity_count == 0 {
-        0
-    } else {
-        crate::client_auth::MAX_RETAINED_TOKENS as u64
+/// Design section 12, F4: no operation receipt may carry a revision above the verified head's.
+/// Such a receipt means the head and the authority rows were rolled back while the receipt
+/// stayed, and replaying it would answer for a commit the loaded state does not contain. Checked
+/// beside `history-revision`, so a rollback that left newer receipts untouched still refuses
+/// when its history rows were deleted too.
+///
+/// This narrows the rollback class; it is not proof against an attacker who can write the
+/// `operations` table. `service_revision` and the receipt carry no MAC (`result_sha256` is a
+/// plain hash), so such an attacker can lower a stamp or forge a receipt. The possible later
+/// hardening, not built: a MAC per receipt under a key derived from `authority_integrity`,
+/// covering operator, key, operation id, fingerprint, `created_at`, `result_sha256` and
+/// `service_revision`, checked on replay reads and on the probe row.
+/// `probe` was read before the first head read (see [`PersistedService::start`]).
+fn refuse_operations_above_head(
+    probe: ratahq_store::AuthorityStartProbe,
+    head: SnapshotRevision,
+) -> Result<(), ServiceError> {
+    match probe.operation_max_revision {
+        Some(highest) if highest > head => Err(rows_refused(
+            "operation-revision",
+            format!(
+                "an operation receipt was written at revision {highest}, above the verified \
+                 head's revision {head}{}",
+                if highest.0 == i64::MAX as u64 {
+                    " (a receipt stored before migration 0011 carries the maximum revision: \
+                     re-initialise the store)"
+                } else {
+                    ""
+                }
+            ),
+        )),
+        _ => Ok(()),
     }
 }
+
+/// How many load attempts start-up makes in all (the first and at most two restarts) when a
+/// page reports a head revision other than the one it verified (a commit landed between two
+/// reads); then it refuses `store-moved`. The set digest makes this an
+/// availability rule, not a security one (design section 5, step 3).
+const MAX_AUTHORITY_LOAD_ATTEMPTS: usize = 3;
+
+/// Rows one start-up page asks for at most. A constant of the code, never a stored number: the
+/// authenticated bounds below decide how many pages are read.
+const START_PAGE_ROWS: usize = 1_024;
 
 /// A verified start-up load: the revision, the integrity state and the components to install.
 struct LoadedAuthority {
@@ -4498,16 +4525,111 @@ struct LoadedAuthority {
     components: crate::authority_rows::LoadedComponents,
 }
 
+/// One start-up read of the rows of a verified head: loaded, or a page reported another head
+/// revision (a commit landed), and the load restarts from the head.
+enum LoadAttempt {
+    Loaded(Box<crate::authority_rows::VerifiedLoad>),
+    Moved,
+}
+
+/// Design section 5, steps 3 and 4, in two steps over the verified head `stored` with
+/// `entity_count` rows. Every page carries the head revision read in its own snapshot; a page
+/// at another revision is [`LoadAttempt::Moved`]. Heads only move up and every commit bumps the
+/// revision in the transaction that writes its rows, so pages that all report the verified
+/// revision describe the state at that revision.
+///
+/// 1. The entity rows, paged, stopping at `entity_count + 1` (`set-count`); then no
+///    business-history row is above the verified head (`history-revision`) and no operation
+///    receipt is (`operation-revision`); then they verify
+///    with the set's count and head tag, so the retention policy and the registered clients
+///    are authenticated.
+/// 2. The token rows, paged in verifier order and checked one at a time: each names a registered
+///    client and keeps that client within its verified per-client bound (`token-count`), so the
+///    read stops at the first row past a bound. Only those authenticated values size a page.
+async fn read_authority_rows<S: Store>(
+    store: &S,
+    custody: &crate::custody::ServiceCustody,
+    operator: &ratahq_engine::OperatorPrincipal,
+    handle_key: &ratahq_identity::domain::HandleDerivationKey,
+    stored: &ratahq_store::StoredServiceSnapshot,
+    entity_count: u64,
+    probe: ratahq_store::AuthorityStartProbe,
+) -> Result<LoadAttempt, ServiceError> {
+    let revision = Some(stored.revision);
+    let mut entities = Vec::new();
+    let mut after: Option<ratahq_store::EntityKey> = None;
+    loop {
+        // One past the rows the verified count still allows, so an extra row is always seen.
+        let remaining = entity_count.saturating_sub(entities.len() as u64);
+        let limit = usize::try_from(remaining.saturating_add(1))
+            .unwrap_or(usize::MAX)
+            .min(START_PAGE_ROWS);
+        let page = store
+            .authority_entities_page(operator, after.as_ref(), limit)
+            .await
+            .map_err(unreadable)?;
+        if page.revision != revision {
+            return Ok(LoadAttempt::Moved);
+        }
+        let full = page.rows.len() == limit;
+        after = page.rows.last().map(ratahq_store::EntityRow::key);
+        entities.extend(page.rows);
+        if entities.len() as u64 > entity_count {
+            return Err(rows_refused(
+                "set-count",
+                format!(
+                    "more authority entity rows are stored than the verified head's {entity_count}"
+                ),
+            ));
+        }
+        if !full {
+            break;
+        }
+    }
+    // F4: `stored` is verified and is at or above the head the probe preceded, so history or
+    // a receipt above it was there before start. Token rows are checked in the load
+    // (`token-revision`).
+    refuse_history_above_head(probe, stored.revision)?;
+    refuse_operations_above_head(probe, stored.revision)?;
+    let mut load = crate::authority_rows::verify_entities(
+        custody,
+        operator.as_str(),
+        handle_key.clone(),
+        stored,
+        entities,
+    )?;
+    let mut after: Option<String> = None;
+    loop {
+        let limit = load.token_page_limit(START_PAGE_ROWS);
+        let page = store
+            .authority_tokens_page(operator, after.as_deref(), limit)
+            .await
+            .map_err(unreadable)?;
+        if page.revision != Some(load.revision()) {
+            return Ok(LoadAttempt::Moved);
+        }
+        let full = page.rows.len() == limit;
+        after = page.rows.last().map(|token| token.verifier.clone());
+        load.accept_tokens(custody, operator.as_str(), page.rows)?;
+        if !full {
+            break;
+        }
+    }
+    Ok(LoadAttempt::Loaded(Box::new(load.finish()?)))
+}
+
 /// Design section 5, steps 2–6, from the stored head `first`:
 ///
 /// 2. the head parses (format 11 only; a format-10 composite names re-initialisation), names
 ///    this operator, carries a valid signature and is at the store's revision — all before a
-///    single entity row is read, so only an authenticated count bounds the read;
-/// 3. one consistent read of the head, the entity rows (stopping at `n + 1`) and the token rows;
-///    its head must be the verified one, else the load restarts from the head it saw, at most
-///    [`MAX_AUTHORITY_LOAD_ATTEMPTS`] times; no business-history row is above the verified
-///    head (`history-revision`, F4); then every row verifies and goes to its loader;
-/// 4. the set's count and head tag verify; tokens verify; only then do the loaders finish;
+///    single row is read, so only an authenticated count bounds the read;
+/// 3. the rows of that head are read in two paged steps ([`read_authority_rows`]); a page at
+///    another revision restarts the load from the head the store then holds, at most
+///    [`MAX_AUTHORITY_LOAD_ATTEMPTS`] times (`store-moved`); once the entity rows are read, no
+///    business-history row may be above the verified head (`history-revision`, F4) and no
+///    operation receipt may be (`operation-revision`, F4);
+/// 4. the set's count and head tag verify before any token is admitted; tokens verify and stay
+///    within their verified per-client bounds; only then do the loaders finish;
 /// 5. the token bounds of the loaded policy hold;
 /// 6. the contribution chain head matches the head's scalars.
 ///
@@ -4523,61 +4645,30 @@ async fn load_authority<S: Store>(
     let custody = service.core.custody();
     let mut stored = first;
     let mut attempt = 1;
-    let snapshot = loop {
+    let verified = loop {
         let head = crate::authority_rows::verify_stored_head(custody, operator.as_str(), &stored)?;
-        let limits = AuthoritySnapshotLimits {
-            max_entity_rows: head.entity_count,
-            max_token_rows: token_read_bound(&head),
-        };
-        let read = store
-            .authority_snapshot(operator, limits)
+        match read_authority_rows(
+            store,
+            custody,
+            operator,
+            handle_key,
+            &stored,
+            head.entity_count,
+            probe,
+        )
+        .await?
+        {
+            LoadAttempt::Loaded(verified) => break *verified,
+            LoadAttempt::Moved => {}
+        }
+        match store
+            .get_service_snapshot(operator)
             .await
-            .map_err(unreadable)?;
-        let (observed, exceeded) = match read {
-            AuthoritySnapshotRead::Complete(snapshot)
-                if snapshot.head.as_ref() == Some(&stored) =>
-            {
-                break snapshot;
-            }
-            AuthoritySnapshotRead::Complete(snapshot) => (snapshot.head, None),
-            // An exceeded read returns no head: only a head that still equals the verified one
-            // makes the excess this head's. A moved head is a concurrent commit, and retries.
-            AuthoritySnapshotRead::EntityRowsExceedLimit => (
-                store
-                    .get_service_snapshot(operator)
-                    .await
-                    .map_err(unreadable)?,
-                Some(rows_refused(
-                    "set-count",
-                    format!(
-                        "more authority entity rows are stored than the verified head's {}",
-                        limits.max_entity_rows
-                    ),
-                )),
-            ),
-            AuthoritySnapshotRead::TokenRowsExceedLimit => (
-                store
-                    .get_service_snapshot(operator)
-                    .await
-                    .map_err(unreadable)?,
-                Some(rows_refused(
-                    "token-ceiling",
-                    format!(
-                        "more than {} authority token rows are stored",
-                        limits.max_token_rows
-                    ),
-                )),
-            ),
-        };
-        match observed {
+            .map_err(unreadable)?
+        {
             Some(moved) if moved != stored && attempt < MAX_AUTHORITY_LOAD_ATTEMPTS => {
                 attempt += 1;
                 stored = moved;
-            }
-            Some(unmoved) if unmoved == stored => {
-                if let Some(refusal) = exceeded {
-                    return Err(refusal);
-                }
             }
             _ => {
                 return Err(rows_refused(
@@ -4590,16 +4681,6 @@ async fn load_authority<S: Store>(
             }
         }
     };
-    // F4: `stored` is verified and is at or above the head the probe preceded, so history
-    // above it was there before start. Token rows are checked in the load (`token-revision`).
-    refuse_history_above_head(probe, stored.revision)?;
-    let verified = crate::authority_rows::verify_and_load(
-        custody,
-        operator.as_str(),
-        handle_key.clone(),
-        &stored,
-        snapshot,
-    )?;
     verified
         .components
         .client_auth

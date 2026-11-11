@@ -1356,8 +1356,6 @@ fn initial_authority(names: &Names, now: u64) -> InitialManagementAuthority {
             idempotency_max_age_seconds: 600,
             idempotency_max_future_skew_seconds: 10,
             replay_horizon_seconds: 610,
-            max_assertion_replays: 128,
-            max_tokens: 128,
             max_live_assertions_per_client:
                 ratahq_service::client_auth::DEFAULT_MAX_LIVE_ASSERTIONS_PER_CLIENT,
             max_live_tokens_per_client:

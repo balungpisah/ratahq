@@ -2752,6 +2752,10 @@ async fn fresh_projection_failure_rolls_back_counts_members_receipt_and_journal(
         .publish_head(&operator, &service_snapshot(b"genesis"), None)
         .await
         .unwrap();
+    // Authority commits journal nothing, so seed one roster row: the journal equality below is
+    // then observed against a non-empty journal rather than empty against empty.
+    harness.store.put_roster(&roster()).await.unwrap();
+    assert_eq!(harness.store.journal(0, 100).await.unwrap().len(), 1);
     append_projection_batch(
         &harness.store,
         &operator,
@@ -4548,11 +4552,14 @@ async fn concurrent_service_snapshot_writers_leave_exactly_one_winner() {
 
         let mut winners = 0usize;
         let mut conflicts = 0usize;
-        for task in tasks {
+        // Tasks are pushed in writer order, so a task's index is its writer.
+        let mut winner = None;
+        for (writer, task) in tasks.into_iter().enumerate() {
             match task.await.unwrap() {
                 Ok(revision) => {
                     assert_eq!(revision, SnapshotRevision(round + 1));
                     winners += 1;
+                    winner = Some(writer);
                 }
                 Err(StoreError::RevisionConflict { expected, found }) => {
                     assert_eq!(expected, Some(round));
@@ -4564,6 +4571,7 @@ async fn concurrent_service_snapshot_writers_leave_exactly_one_winner() {
         }
         assert_eq!(winners, 1, "round {round}: expected exactly one winner");
         assert_eq!(conflicts, 1, "round {round}: expected exactly one conflict");
+        let winner = winner.unwrap();
 
         // One winner means exactly one row advance per round, to the winner's bytes: the
         // loser wrote nothing at all, which is the property a lost update would violate. The
@@ -4579,6 +4587,11 @@ async fn concurrent_service_snapshot_writers_leave_exactly_one_winner() {
             (0..2u8).any(|writer| read.snapshot
                 == service_snapshot(format!("sealed-round-{round}-writer-{writer}").as_bytes())),
             "round {round}: the head holds one writer's bytes"
+        );
+        assert_eq!(
+            read.snapshot,
+            service_snapshot(format!("sealed-round-{round}-writer-{winner}").as_bytes()),
+            "round {round}: the head holds the bytes of the writer whose commit returned Ok"
         );
         assert_eq!(harness.store.journal(0, 1000).await.unwrap(), journal);
     }
@@ -6825,6 +6838,183 @@ async fn authority_start_probe_is_operator_partitioned() {
         .await
         .unwrap();
     harness.teardown().await;
+}
+
+#[tokio::test]
+async fn authority_start_probe_reports_the_highest_retained_receipt_revision() {
+    let harness = required_harness().await;
+    ratahq_store::conformance::check_authority_start_probe_reports_the_highest_retained_receipt_revision(&harness.store)
+        .await
+        .unwrap();
+    harness.teardown().await;
+}
+
+/// Design section 12, F4, in PostgreSQL: each commit stamps its receipt row with the revision
+/// it writes, inside the commit; the probe reads the highest stamp through
+/// `operations_revision_idx`, whose leading columns are `(operator_principal,
+/// service_revision)`; a head-only commit stamps nothing.
+#[tokio::test]
+async fn operation_receipts_store_their_commit_revision_and_the_probe_reads_the_highest() {
+    let harness = required_harness().await;
+    let operator = OperatorPrincipal::new("operator-receipt-revision").unwrap();
+    let store = &harness.store;
+    support::publish_head(store, &operator, &service_snapshot(b"receipt-rev-1"), None)
+        .await
+        .unwrap();
+    let first = support::operation("receipt-rev-a", "receipt.rev.a", 'a', 100);
+    let second = support::operation("receipt-rev-b", "receipt.rev.b", 'b', 101);
+    for (expected, head, operation) in [
+        (1, b"receipt-rev-2", &first),
+        (2, b"receipt-rev-3", &second),
+    ] {
+        support::commit_operation(
+            store,
+            &operator,
+            support::write(&service_snapshot(head), expected, operation, 0, &[], 0),
+        )
+        .await
+        .unwrap();
+    }
+    support::publish_head(
+        store,
+        &operator,
+        &service_snapshot(b"receipt-rev-4"),
+        Some(SnapshotRevision(3)),
+    )
+    .await
+    .unwrap();
+    let stamped: Vec<(String, i64)> = sqlx::query_as(AssertSqlSafe(format!(
+        "SELECT operation_id, service_revision FROM \"{}\".operations \
+         WHERE operator_principal = $1 ORDER BY operation_id",
+        harness.schema
+    )))
+    .bind(operator.as_str())
+    .fetch_all(&harness.admin)
+    .await
+    .unwrap();
+    assert_eq!(
+        stamped,
+        vec![
+            ("receipt.rev.a".to_owned(), 2),
+            ("receipt.rev.b".to_owned(), 3)
+        ]
+    );
+    let probed = store.authority_start_probe(&operator).await.unwrap();
+    assert_eq!(probed.operation_max_revision, Some(SnapshotRevision(3)));
+    assert!(probed.has_operations);
+    let index: String = sqlx::query_scalar(
+        "SELECT pg_get_indexdef(indexrelid) FROM pg_index \
+         JOIN pg_class ON pg_class.oid = pg_index.indexrelid \
+         JOIN pg_namespace ON pg_namespace.oid = pg_class.relnamespace \
+         WHERE pg_class.relname = 'operations_revision_idx' AND pg_namespace.nspname = $1",
+    )
+    .bind(&harness.schema)
+    .fetch_one(&harness.admin)
+    .await
+    .unwrap();
+    assert!(
+        index.ends_with("USING btree (operator_principal, service_revision)"),
+        "{index}"
+    );
+    harness.teardown().await;
+}
+
+/// Migration 0011 on a store that already holds a receipt: the old row takes the maximum
+/// revision, above any head, so start-up refuses it rather than trusting a receipt it cannot
+/// place; the column keeps no default, so an INSERT that omits the revision is refused; a
+/// non-positive revision is refused by the CHECK.
+#[tokio::test]
+async fn migration_0011_stamps_old_receipts_above_every_head_and_keeps_no_default() {
+    let Ok(url) = env::var("RATAHQ_TEST_DATABASE_URL") else {
+        panic!("RATAHQ_TEST_DATABASE_URL is required for production-consumer PostgreSQL evidence");
+    };
+    let admin = PgPool::connect(&url).await.unwrap();
+    let schema = unique_schema_name();
+    sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA \"{schema}\"")))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let options = harness_options(&schema);
+    let before = PgPool::connect_with(options.clone()).await.unwrap();
+    sqlx::migrate!("./migrations")
+        .run_to(10, &before)
+        .await
+        .unwrap();
+    let legacy_insert = format!(
+        "INSERT INTO \"{schema}\".operations (operator_principal, client_id, application_id, \
+         tenant_id, api_major, operation_kind, idempotency_key, operation_id, \
+         semantic_fingerprint_sha256, created_at_unix_seconds, result_bytes, result_sha256) \
+         VALUES ('operator-pre-0011', 'client', 'application', 'tenant', 'v1', 'kind', $1, $1, \
+         $2, 100, 'result', $3)"
+    );
+    sqlx::query(AssertSqlSafe(legacy_insert.clone()))
+        .bind("pre-0011-receipt")
+        .bind(digest('c'))
+        .bind(bytes_sha256(b"result"))
+        .execute(&before)
+        .await
+        .unwrap();
+    before.close().await;
+    PostgresStore::migrate_with_options(options.clone())
+        .await
+        .unwrap();
+    let stamped: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT service_revision FROM \"{schema}\".operations WHERE operation_id = 'pre-0011-receipt'"
+    )))
+    .fetch_one(&admin)
+    .await
+    .unwrap();
+    assert_eq!(stamped, i64::MAX);
+    let store = PostgresStore::connect_with_options(options).await.unwrap();
+    let probed = store
+        .authority_start_probe(&OperatorPrincipal::new("operator-pre-0011").unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        probed.operation_max_revision,
+        Some(SnapshotRevision(i64::MAX as u64))
+    );
+    let default: Option<String> = sqlx::query_scalar(
+        "SELECT column_default FROM information_schema.columns \
+         WHERE table_schema = $1 AND table_name = 'operations' AND column_name = 'service_revision'",
+    )
+    .bind(&schema)
+    .fetch_one(&admin)
+    .await
+    .unwrap();
+    assert_eq!(default, None, "the migration default is dropped");
+    let omitted = sqlx::query(AssertSqlSafe(legacy_insert))
+        .bind("post-0011-receipt")
+        .bind(digest('d'))
+        .bind(bytes_sha256(b"result"))
+        .execute(&admin)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        omitted
+            .as_database_error()
+            .and_then(|error| error.code())
+            .as_deref(),
+        Some("23502"),
+        "an INSERT without the revision violates NOT NULL: {omitted}"
+    );
+    let zero = sqlx::query(AssertSqlSafe(format!(
+        "UPDATE \"{schema}\".operations SET service_revision = 0 WHERE operation_id = 'pre-0011-receipt'"
+    )))
+    .execute(&admin)
+    .await
+    .unwrap_err();
+    assert_eq!(
+        zero.as_database_error()
+            .and_then(|error| error.constraint()),
+        Some("operations_service_revision_positive")
+    );
+    store.close().await;
+    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA \"{schema}\" CASCADE")))
+        .execute(&admin)
+        .await
+        .unwrap();
+    admin.close().await;
 }
 
 fn authority_commit<'a>(

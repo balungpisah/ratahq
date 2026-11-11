@@ -1743,10 +1743,12 @@ async fn start_probe<S: Store>(
     store.authority_start_probe(principal).await.ctx(what)
 }
 
-fn probe(max_revision: Option<u64>, has_operations: bool) -> AuthorityStartProbe {
+/// The expected probe from the highest history revision and the highest receipt revision.
+fn probe(max_revision: Option<u64>, operation_revision: Option<u64>) -> AuthorityStartProbe {
     AuthorityStartProbe {
         business_history_max_revision: max_revision.map(SnapshotRevision),
-        has_operations,
+        operation_max_revision: operation_revision.map(SnapshotRevision),
+        has_operations: operation_revision.is_some(),
         has_business_history: max_revision.is_some(),
     }
 }
@@ -1780,7 +1782,7 @@ pub async fn check_authority_start_probe_reports_empty_and_pre_genesis_history<
     let empty = operator("operator-probe-empty")?;
     ensure_eq!(
         start_probe(store, &empty, "empty probe").await?,
-        probe(None, false),
+        probe(None, None),
         "an empty store reports nothing"
     );
     let early = operator("operator-probe-pre-genesis")?;
@@ -1798,12 +1800,12 @@ pub async fn check_authority_start_probe_reports_empty_and_pre_genesis_history<
     );
     ensure_eq!(
         start_probe(store, &early, "pre-genesis probe").await?,
-        probe(Some(0), false),
+        probe(Some(0), None),
         "history without a head reports revision 0 and a history row"
     );
     ensure_eq!(
         start_probe(store, &empty, "empty probe again").await?,
-        probe(None, false),
+        probe(None, None),
         "another operator's history is not reported"
     );
     Ok(())
@@ -1823,7 +1825,7 @@ pub async fn check_authority_start_probe_reports_receipts_and_highest_history_re
         .ctx("genesis")?;
     ensure_eq!(
         start_probe(store, &principal, "head only").await?,
-        probe(None, false),
+        probe(None, None),
         "a head alone reports no receipt and no history"
     );
     let first = operation("probe-op-1", "probe.op.1", 'a', 100);
@@ -1836,8 +1838,8 @@ pub async fn check_authority_start_probe_reports_receipts_and_highest_history_re
     .ctx("receipt without history")?;
     ensure_eq!(
         start_probe(store, &principal, "receipts only").await?,
-        probe(None, true),
-        "receipts only"
+        probe(None, Some(2)),
+        "receipts only, the receipt stamped with its commit's revision 2"
     );
     let second = operation("probe-op-2", "probe.op.2", 'b', 101);
     commit_operation_with_history(
@@ -1850,8 +1852,8 @@ pub async fn check_authority_start_probe_reports_receipts_and_highest_history_re
     .ctx("history at revision 3")?;
     ensure_eq!(
         start_probe(store, &principal, "history at 3").await?,
-        probe(Some(3), true),
-        "history committed at revision 3 reports 3"
+        probe(Some(3), Some(3)),
+        "history and the receipt committed at revision 3 report 3"
     );
     for (expected, bytes) in [(3, b"probe-4"), (4, b"probe-5")] {
         publish_head(
@@ -1869,7 +1871,7 @@ pub async fn check_authority_start_probe_reports_receipts_and_highest_history_re
         .ctx("maintenance history at revision 5")?;
     ensure_eq!(
         start_probe(store, &principal, "history at 3 and 5").await?,
-        probe(Some(5), true),
+        probe(Some(5), Some(3)),
         "the maintenance append is stamped with the head revision and is the highest"
     );
     let third = operation("probe-op-3", "probe.op.3", 'c', 102);
@@ -1884,7 +1886,7 @@ pub async fn check_authority_start_probe_reports_receipts_and_highest_history_re
     let report = start_probe(store, &principal, "history at 3, 5 and 6").await?;
     ensure_eq!(
         report,
-        probe(Some(6), true),
+        probe(Some(6), Some(6)),
         "the highest of several revisions"
     );
     let revisions: Vec<u64> = observe_authority(store, &principal)
@@ -1924,7 +1926,7 @@ pub async fn check_authority_start_probe_is_operator_partitioned<S: Store + Engi
     .ctx("left receipt")?;
     ensure_eq!(
         start_probe(store, &right, "right before").await?,
-        probe(None, false),
+        probe(None, None),
         "left's receipt is not right's"
     );
     for (expected, bytes) in [
@@ -1947,12 +1949,12 @@ pub async fn check_authority_start_probe_is_operator_partitioned<S: Store + Engi
         .ctx("right history at 3")?;
     ensure_eq!(
         start_probe(store, &left, "left after right's history").await?,
-        probe(None, true),
+        probe(None, Some(2)),
         "right's history is not left's"
     );
     ensure_eq!(
         start_probe(store, &right, "right").await?,
-        probe(Some(3), false),
+        probe(Some(3), None),
         "right reports its own history and no receipt"
     );
     let left_second = operation("probe-left-op-2", "probe.left.op.2", 'b', 101);
@@ -1966,13 +1968,135 @@ pub async fn check_authority_start_probe_is_operator_partitioned<S: Store + Engi
     .ctx("left history at 3")?;
     ensure_eq!(
         start_probe(store, &left, "left").await?,
-        probe(Some(3), true),
+        probe(Some(3), Some(3)),
         "left reports its own history"
     );
     ensure_eq!(
         start_probe(store, &right, "right after left's history").await?,
-        probe(Some(3), false),
+        probe(Some(3), None),
         "left's writes leave right's report alone"
+    );
+    Ok(())
+}
+
+/// Every receipt carries the revision of the commit that wrote it, and the probe reports the
+/// highest one the operator still holds: head-only commits stamp nothing; a pruning commit
+/// leaves exactly the retained receipts, so the report is its own receipt's revision and no
+/// pruned receipt's; an expired key that re-binds fresh moves to the new revision; another
+/// operator's receipts never reach the report. A pruning commit always adds its own receipt
+/// at the new highest revision, so the report never falls below a retained receipt.
+pub async fn check_authority_start_probe_reports_the_highest_retained_receipt_revision<
+    S: Store + EngineArtifactStore,
+>(
+    store: &S,
+) -> Outcome {
+    let principal = operator("operator-probe-receipts")?;
+    let other = operator("operator-probe-receipts-other")?;
+    publish_head(store, &principal, &sealed(b"receipts-1"), None)
+        .await
+        .ctx("genesis")?;
+    let first = operation("receipt-op-1", "receipt.op.1", 'a', 100);
+    commit_operation(
+        store,
+        &principal,
+        write(&sealed(b"receipts-2"), 1, &first, 0, &[], 0),
+    )
+    .await
+    .ctx("receipt at 2")?;
+    let second = operation("receipt-op-2", "receipt.op.2", 'b', 101);
+    commit_operation(
+        store,
+        &principal,
+        write(&sealed(b"receipts-3"), 2, &second, 0, &[], 0),
+    )
+    .await
+    .ctx("receipt at 3")?;
+    ensure_eq!(
+        start_probe(store, &principal, "receipts at 2 and 3").await?,
+        probe(None, Some(3)),
+        "the highest of two receipt revisions"
+    );
+    publish_head(
+        store,
+        &principal,
+        &sealed(b"receipts-4"),
+        Some(SnapshotRevision(3)),
+    )
+    .await
+    .ctx("head-only commit at 4")?;
+    ensure_eq!(
+        start_probe(store, &principal, "after a head-only commit").await?,
+        probe(None, Some(3)),
+        "a commit without an operation stamps no receipt"
+    );
+    let replayed = commit_operation(
+        store,
+        &principal,
+        write(&sealed(b"receipts-replay"), 4, &second, 0, &[], 0),
+    )
+    .await
+    .ctx("exact replay")?;
+    ensure!(
+        matches!(replayed, AtomicServiceOperationOutcome::Existing { .. }),
+        "an exact retained operation replays: {replayed:?}"
+    );
+    ensure_eq!(
+        start_probe(store, &principal, "after a replay").await?,
+        probe(None, Some(3)),
+        "a replay writes nothing and moves no receipt revision"
+    );
+    publish_head(store, &other, &sealed(b"receipts-other-1"), None)
+        .await
+        .ctx("other genesis")?;
+    let foreign = operation("receipt-other-op", "receipt.other.op", 'c', 300);
+    commit_operation(
+        store,
+        &other,
+        write(&sealed(b"receipts-other-2"), 1, &foreign, 0, &[], 0),
+    )
+    .await
+    .ctx("other receipt at 2")?;
+    let third = operation("receipt-op-3", "receipt.op.3", 'd', 200);
+    commit_operation(
+        store,
+        &principal,
+        write(&sealed(b"receipts-5"), 4, &third, 150, &[], 0),
+    )
+    .await
+    .ctx("pruning commit at 5")?;
+    for (pruned, what) in [(&first, "first"), (&second, "second")] {
+        ensure!(
+            store
+                .get_operation(&principal, &pruned.key)
+                .await
+                .ctx("pruned receipt read")?
+                .is_none(),
+            "the {what} receipt was pruned"
+        );
+    }
+    ensure_eq!(
+        start_probe(store, &principal, "after pruning").await?,
+        probe(None, Some(5)),
+        "only the pruning commit's receipt remains"
+    );
+    ensure_eq!(
+        start_probe(store, &other, "other operator").await?,
+        probe(None, Some(2)),
+        "another operator's receipts are reported apart and its old receipt is not pruned"
+    );
+    // The same key after its receipt expired binds fresh at the new revision.
+    let rebound = operation("receipt-op-3", "receipt.op.3b", 'e', 400);
+    commit_operation(
+        store,
+        &principal,
+        write(&sealed(b"receipts-6"), 5, &rebound, 300, &[], 0),
+    )
+    .await
+    .ctx("expired key re-binds at 6")?;
+    ensure_eq!(
+        start_probe(store, &principal, "after re-binding").await?,
+        probe(None, Some(6)),
+        "the re-bound key reports its new revision"
     );
     Ok(())
 }

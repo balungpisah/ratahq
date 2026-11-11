@@ -618,6 +618,44 @@ GUARANTEES: list[Guarantee] = [
             ),
         ),
     ),
+    # Design section 12, F4: a business-history row above the verified head means the head and
+    # its rows were rolled back while history stayed current. The probe presents an older,
+    # itself valid head and rows over history written at a later revision and requires the
+    # `history-revision` refusal.
+    Guarantee(
+        name="history-revision",
+        kind="error-contract",
+        crate="ratahq-service",
+        target=("--test", "authority_dual_write"),
+        probe="load_refuses_business_history_above_the_head_revision",
+        guards=(
+            Mutation(
+                name="history-above-head",
+                path="ratahq-service/src/persistence.rs",
+                old="    match probe.business_history_max_revision {",
+                new="    match None::<SnapshotRevision> {",
+            ),
+        ),
+    ),
+    # Design section 12, F4 (review counterexample): the head, entity rows and token rows are
+    # rolled back to revision R while the receipt of an onboarding committed at R+1 is kept and
+    # its history row deleted. Only the receipt's store-stamped revision shows the rollback; the
+    # probe requires the `operation-revision` refusal.
+    Guarantee(
+        name="operation-revision",
+        kind="error-contract",
+        crate="ratahq-service",
+        target=("--test", "authority_dual_write"),
+        probe="load_refuses_an_operation_receipt_above_the_head_revision",
+        guards=(
+            Mutation(
+                name="operation-receipt-above-head",
+                path="ratahq-service/src/persistence.rs",
+                old="    match probe.operation_max_revision {",
+                new="    match None::<SnapshotRevision> {",
+            ),
+        ),
+    ),
     # Each guard disabled alone still sees the attack refused, so every guard reports
     # BACKSTOPPED. Disabling the four pre-row guards together is no longer enough to lose the
     # guarantee: the stager's revision check refuses, and with it disabled too the integrity

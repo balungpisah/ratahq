@@ -319,6 +319,7 @@ Fine: state machine tables single; counters checked_advance; BTreeMap everywhere
   Fix: prepare outside lock w/ O(1) recheck; store returns typed non-poisoning duplicate-identity refusal; drop probe.
 - S3 scale ceiling: token/replay capacity global, divided across never-removed clients: client_auth.rs:1418-1434 client_share; 1477-1487, 1579-1589, 1622-1632;
   registration.rs:435-447; api bootstrap.rs:365-366 max_tokens 1_024; client_auth.rs:770-775; restore 2323-2331. 1,024 clients lifetime; ~1.7 token exchanges/s.
+  (Removed in R8 phase 6: `max_tokens`, `client_share` and `MAX_RETAINED_TOKENS` are gone; only per-client bounds remain.)
   Fix: tokens + jti replay out of sealed authority into store table w/ TTL index; drop disabled from eligible set.
 - S4 scale ceiling: owner-grant consent revisions never pruned (owner_grants.rs:80-85, 284-312, 606-611; snapshot_capacity.rs:28, 37, 44): ~3,700 subjects/app ever.
   Fix: owner grants + revisions into store rows keyed by membership w/ CAS in commit txn.

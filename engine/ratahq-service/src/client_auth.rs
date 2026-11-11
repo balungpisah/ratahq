@@ -37,14 +37,6 @@ const MAX_IDEMPOTENCY_AGE_SECONDS: u64 = 7 * 24 * 60 * 60;
 const MAX_IDEMPOTENCY_FUTURE_SKEW_SECONDS: u64 = 5 * 60;
 const MAX_REPLAY_HORIZON_SECONDS: u64 =
     MAX_IDEMPOTENCY_AGE_SECONDS + MAX_IDEMPOTENCY_FUTURE_SKEW_SECONDS;
-/// The value `max_assertion_replays` takes in a default policy. The field stays on the policy
-/// wire but bounds nothing since R8 phase 6: replay entries are digest-covered rows counted by
-/// the verified head, and each client's are bounded by `max_live_assertions_per_client`.
-const DEFAULT_MAX_ASSERTION_REPLAYS: usize = 10_000;
-/// Ceiling on the configured global token cap. It stays while start-up bounds its token read
-/// by it (`persistence::token_read_bound`): the head carries no token count, and the two-step
-/// paged token read that would make a global bound unnecessary is not built yet.
-pub(crate) const MAX_RETAINED_TOKENS: usize = 10_000;
 /// The only sealed client-authority version restore accepts. Version 12 carried the
 /// `eligible_clients` set and a per-token `revoked` flag; it is refused, not migrated.
 pub(crate) const CLIENT_AUTH_STATE_VERSION: u8 = 13;
@@ -487,8 +479,6 @@ impl Default for ClientAuthState {
                 idempotency_max_age_seconds: MAX_IDEMPOTENCY_AGE_SECONDS,
                 idempotency_max_future_skew_seconds: MAX_IDEMPOTENCY_FUTURE_SKEW_SECONDS,
                 replay_horizon_seconds: MAX_REPLAY_HORIZON_SECONDS,
-                max_assertion_replays: DEFAULT_MAX_ASSERTION_REPLAYS,
-                max_tokens: MAX_RETAINED_TOKENS,
                 max_live_assertions_per_client: DEFAULT_MAX_LIVE_ASSERTIONS_PER_CLIENT,
                 max_live_tokens_per_client: DEFAULT_MAX_LIVE_TOKENS_PER_CLIENT,
             }),
@@ -565,19 +555,16 @@ pub(crate) struct LifecycleExpectation {
 }
 
 /// Service-owned token/assertion capacities and durable operation replay windows.
+///
+/// Tokens and assertion-replay entries are bounded per client only (R8 phase 6): there is no
+/// global cap. The retired fields `max_tokens` and `max_assertion_replays` are unknown fields
+/// now, so a configuration or a stored policy row that still names them is refused at decode.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RetentionPolicy {
     pub idempotency_max_age_seconds: u64,
     pub idempotency_max_future_skew_seconds: u64,
     pub replay_horizon_seconds: u64,
-    /// No longer enforced (R8 phase 6): kept so stored policies and configuration still decode.
-    /// Must be nonzero. Each client's replay entries are bounded by
-    /// `max_live_assertions_per_client`.
-    pub max_assertion_replays: usize,
-    /// The tokens all clients may hold together, at most `MAX_RETAINED_TOKENS`; start-up
-    /// bounds its token read by that ceiling. The per-client bound below is the fairness rule.
-    pub max_tokens: usize,
     /// Retained assertion-replay entries one client may hold. Omitted from the seal at its
     /// default, [`DEFAULT_MAX_LIVE_ASSERTIONS_PER_CLIENT`].
     #[serde(
@@ -1955,13 +1942,10 @@ impl ClientAuthAuthority {
         }
     }
 
-    /// Refuse a new token for `client_id` at its own bound, and at the global token cap that
-    /// the start-up token read bound still depends on.
+    /// Refuse a new token for `client_id` at its own bound, the only token bound.
     fn check_token_capacity(&self, client_id: &str) -> Result<(), ClientAuthError> {
         let policy = self.retention_policy()?;
-        if self.indexes.retained_tokens_of(client_id) >= policy.max_live_tokens_per_client
-            || self.state.tokens.len() >= policy.max_tokens
-        {
+        if self.indexes.retained_tokens_of(client_id) >= policy.max_live_tokens_per_client {
             return Err(ClientAuthError::TokenCapacity);
         }
         Ok(())
@@ -2640,14 +2624,11 @@ fn validate_retention_policy(policy: &RetentionPolicy) -> Result<(), ClientAuthE
         .ok_or(ClientAuthError::InvalidOperation)?;
     if policy.idempotency_max_age_seconds == 0
         || policy.replay_horizon_seconds < required_horizon
-        || policy.max_assertion_replays == 0
-        || policy.max_tokens == 0
         || policy.max_live_assertions_per_client == 0
         || policy.max_live_tokens_per_client == 0
         || policy.idempotency_max_age_seconds > MAX_IDEMPOTENCY_AGE_SECONDS
         || policy.idempotency_max_future_skew_seconds > MAX_IDEMPOTENCY_FUTURE_SKEW_SECONDS
         || policy.replay_horizon_seconds > MAX_REPLAY_HORIZON_SECONDS
-        || policy.max_tokens > MAX_RETAINED_TOKENS
     {
         return Err(ClientAuthError::InvalidOperation);
     }
@@ -2766,19 +2747,12 @@ fn validate_restored_state(state: &ClientAuthState) -> Result<(), ClientAuthErro
         || !state.adjudication_clients.is_empty()
         || !state.identity_proposals.is_empty()
         || !state.retired_adjudicator_keys.is_empty();
-    let policy = match state.retention_policy.as_ref() {
-        Some(policy) => {
-            validate_retention_policy(policy)?;
-            policy
-        }
+    match state.retention_policy.as_ref() {
+        Some(policy) => validate_retention_policy(policy)?,
         None if populated || state.clock_high_water_unix_seconds != 0 => {
             return Err(ClientAuthError::RetentionPolicyMissing);
         }
         None => return Ok(()),
-    };
-    // The global token cap stays while the start-up token read is bounded by it.
-    if state.tokens.len() > policy.max_tokens {
-        return Err(ClientAuthError::InvalidOperation);
     }
     if state.onboarding_packages.len() > 256
         || state
@@ -3196,8 +3170,6 @@ mod retention_tests {
             idempotency_max_age_seconds: 600,
             idempotency_max_future_skew_seconds: 10,
             replay_horizon_seconds: 610,
-            max_assertion_replays: 2,
-            max_tokens: 2,
             max_live_assertions_per_client: 2,
             max_live_tokens_per_client: 2,
         }
@@ -3377,17 +3349,42 @@ mod retention_tests {
         );
     }
 
+    /// R8 phase 6: the per-client bound is the only token bound. A policy whose clients may
+    /// together hold far more than the retired 10,000-token global cap validates; a per-client
+    /// bound of zero still refuses.
     #[test]
-    fn retention_policy_refuses_unbounded_token_cardinality() {
-        let mut unbounded = policy();
-        unbounded.max_tokens = MAX_RETAINED_TOKENS + 1;
+    fn retention_policy_bounds_tokens_per_client_only() {
+        let mut wide = policy();
+        wide.max_live_tokens_per_client = 50_000;
+        assert_eq!(validate_retention_policy(&wide), Ok(()));
+        let mut zero = policy();
+        zero.max_live_tokens_per_client = 0;
         assert_eq!(
-            validate_retention_policy(&unbounded).unwrap_err(),
+            validate_retention_policy(&zero).unwrap_err(),
             ClientAuthError::InvalidOperation
         );
+    }
 
-        // Cardinality is not a byte/memory budget. The owning service separately
-        // counts all six authority encodings before staging and before sealing.
+    /// The retired policy fields are refused, not ignored: a configuration or a stored policy
+    /// that still names `max_tokens` or `max_assertion_replays` does not decode.
+    #[test]
+    fn a_policy_naming_a_retired_field_does_not_decode() {
+        let current = serde_json::to_value(policy()).unwrap();
+        assert_eq!(
+            serde_json::from_value::<RetentionPolicy>(current.clone()).unwrap(),
+            policy()
+        );
+        for retired in ["max_tokens", "max_assertion_replays"] {
+            let mut stale = current.clone();
+            stale[retired] = serde_json::json!(1_024);
+            let error = serde_json::from_value::<RetentionPolicy>(stale).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("unknown field `{retired}`")),
+                "{error}"
+            );
+        }
     }
 
     #[test]
@@ -3414,7 +3411,7 @@ mod retention_tests {
     #[test]
     fn token_capacity_prunes_expiry_before_refusing_new_issuance() {
         let mut bounded = policy();
-        bounded.max_tokens = 1;
+        bounded.max_live_tokens_per_client = 1;
         let mut authority = ClientAuthAuthority::new();
         authority.state.retention_policy = Some(bounded);
         let registration = RegisteredWorkloadClient {

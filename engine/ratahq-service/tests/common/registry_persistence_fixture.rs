@@ -198,6 +198,7 @@ pub struct TestStore {
     fault: Arc<Mutex<Fault>>,
     put_calls: Arc<Mutex<usize>>,
     presented: Arc<Mutex<Option<ratahq_store::AuthoritySnapshot>>>,
+    presented_pages: Arc<Mutex<common::PresentedPages>>,
 }
 
 impl TestStore {
@@ -346,6 +347,13 @@ impl ServiceStateStore for TestStore {
         after: Option<&ratahq_store::EntityKey>,
         limit: usize,
     ) -> Result<ratahq_store::AuthorityEntityPage, StoreError> {
+        if let Some(view) = self.presented.lock().unwrap().as_ref() {
+            return Ok(self
+                .presented_pages
+                .lock()
+                .unwrap()
+                .entities(view, after.is_none(), limit));
+        }
         self.inner
             .authority_entities_page(operator, after, limit)
             .await
@@ -357,6 +365,13 @@ impl ServiceStateStore for TestStore {
         after: Option<&str>,
         limit: usize,
     ) -> Result<ratahq_store::AuthorityTokenPage, StoreError> {
+        if let Some(view) = self.presented.lock().unwrap().as_ref() {
+            return Ok(self
+                .presented_pages
+                .lock()
+                .unwrap()
+                .tokens(view, after.is_none(), limit));
+        }
         self.inner
             .authority_tokens_page(operator, after, limit)
             .await

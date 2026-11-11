@@ -43,7 +43,8 @@ admission policy, activation references, and credential timing; the HTTP caller 
 the approved application identifier. Contribution records are namespaced by
 (tenant, application), so each pair admits exactly one registered client — a later
 registration on an occupied pair is refused as `client_registration_conflict`. The retention policy has positive idempotency age/future-skew bounds, a replay horizon covering their
-sum, and positive `max_assertion_replays` and `max_tokens`. Those protected
+sum, and positive per-client bounds; a policy that still names the retired
+`max_tokens` or `max_assertion_replays` is refused. Those protected
 files are mounted read-only and are never stored in this repository.
 
 `public_issuer` is one validated HTTPS origin: a validated host with an optional nonzero port
@@ -245,33 +246,43 @@ owner-grant entities) and `authority_tokens`, plus one signed head of format 11 
 operation in one serializable transaction under the revision fence. The head is at most
 4,096 bytes: the store refuses a larger head before writing, and migration
 `0010_authority_head_bound.sql` adds a `NOT VALID` CHECK with the same bound for every later
-insert or update (existing rows are not scanned). Commands no longer carry composite snapshot,
+insert or update (existing rows are not scanned). Migration
+`0011_operation_service_revision.sql` stamps each operation receipt with the revision of the
+commit that wrote it; a receipt stored before it takes the maximum revision, so such a database
+refuses start-up (`operation-revision`) and needs re-initialisation. `history-revision` and
+`operation-revision` refuse a rollback of the head and its rows that left newer history or
+receipts untouched (a partial restore, or tampering that does not rewrite those tables). They
+do not stop an attacker who can write `operations` or `business_history`: receipt stamps and
+receipts carry no MAC, so such an attacker can lower a stamp or forge a receipt. A per-receipt
+MAC is the possible later hardening and is not built. Commands no longer carry composite snapshot,
 payload or owner-grant byte budgets, and authority commits no longer append to the
 store-global journal (it remains for rosters and tenant evidence streams).
 
 Startup verifies, in order, before it serves anything: the `authority_integrity` secret is
 configured; the start probe; the head (format, operator, signature, revision equal to the
-store's); the entity rows (shape, schema, MAC, written revision, order) and the set count and
-digest; the tokens and their per-client bounds; no business history above the head revision;
-the contribution chain head. Any failure installs nothing and names its check (for example
-`head-format`, `head-signature`, `head-revision`, `row-mac`, `set-count`, `set-digest`,
-`history-revision`). Without a head, any authority row, contribution record, operation
+store's); the entity rows, read in pages up to the verified count (`set-count`); once they
+are read and before any is verified, no business history and no operation receipt above the
+head revision; then the entity rows verify (shape, schema, MAC, written revision, order) with
+the set count and digest; the tokens, read in pages after the entity rows verify, each page
+at the verified head's revision (a page at another revision restarts the load, at most three
+attempts in all), each token naming a registered client within its
+per-client bound; the contribution chain head. Any failure installs nothing and names its
+check (for example `head-format`, `head-signature`, `head-revision`, `row-mac`, `set-count`,
+`set-digest`, `history-revision`, `operation-revision`, `token-count`, `store-moved`). Without a head, any authority row, contribution record, operation
 receipt or business-history row refuses the start.
 
 Bounds that remain are fairness and request bounds:
 
-- live tokens per client (`max_live_tokens_per_client`, default 1,024; `init` writes 128) and
+- live tokens per client (`max_live_tokens_per_client`, default and `init` value 1,024) and
   live assertion-replay entries per client (`max_live_assertions_per_client`, default and
   `init` value 512); a full client receives 429 `access-token-capacity-exhausted` or
   `assertion-replay-capacity-exhausted`;
-- the global token cap `max_tokens` (at most 10,000), which still bounds all clients' tokens
-  together and the startup token read until a two-step token read replaces it;
 - at most 64 live owner-presentation grants per membership in one application; a further grant
-  is refused as `owner-presentation-capacity` before mutation and never evicts a live grant;
-- `max_assertion_replays` remains a required positive policy field but limits nothing.
+  is refused as `owner-presentation-capacity` before mutation and never evicts a live grant.
 
-The global replay guard, the retired-adjudicator-key ceiling and the owner-grant byte budgets
-are gone. The API admits at most 64 requests (32 reads and 32 writes), with a separate
+The global token cap (`max_tokens`), the global replay guard (`max_assertion_replays`), the
+retired-adjudicator-key ceiling and the owner-grant byte budgets are gone; a retention policy
+that still names either retired field is refused. The API admits at most 64 requests (32 reads and 32 writes), with a separate
 16-page Passport limit.
 
 The row cutover is a **clean cut**. A store written before it — a format-10 composite head,

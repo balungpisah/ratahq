@@ -33,6 +33,8 @@ use crate::{
 struct MemoryOperation {
     record: OperationRecord,
     result_sha256: String,
+    /// The revision of the commit that wrote the receipt (design section 12, F4).
+    service_revision: u64,
 }
 
 impl MemoryOperation {
@@ -58,6 +60,8 @@ struct State {
     operation_ids: BTreeMap<(String, String), OperationKey>,
     /// `(operator, created_at, key)` of every stored operation: the oldest-first purge order.
     operation_ages: BTreeSet<(String, u64, OperationKey)>,
+    /// `(operator, service_revision, key)` of every stored operation: the probe's maximum.
+    operation_revisions: BTreeSet<(String, u64, OperationKey)>,
     contribution_records: BTreeMap<String, Vec<StoredContributionRecord>>,
     /// `(operator, kind, record_key)` → index of that key's latest row.
     contribution_latest: BTreeMap<(String, u8, String), usize>,
@@ -246,6 +250,36 @@ impl InMemoryStore {
                 stream.retain(|_, stored| stored.sequence != sequence);
             }
             state.journal.retain(|record| record.sequence != sequence);
+        })
+    }
+
+    /// Test seam for the F4 rollback tamper (design section 12): delete every business-history
+    /// row of `operator` stamped above `revision`, as an adversary with database write access
+    /// would after restoring an older head and its rows. Event positions and the high-water
+    /// mark stay as they were. Not a production capability; history is otherwise removed only
+    /// by retention.
+    #[doc(hidden)]
+    pub fn remove_business_history_above_for_test(
+        &self,
+        operator: &OperatorPrincipal,
+        revision: u64,
+    ) -> Result<(), StoreError> {
+        self.with_state(|state| {
+            let operator = operator.as_str();
+            let Some(rows) = state.business_history.get_mut(operator) else {
+                return;
+            };
+            let removed: Vec<String> = rows
+                .iter()
+                .filter(|event| event.service_revision > revision)
+                .map(|event| event.event_id.clone())
+                .collect();
+            rows.retain(|event| event.service_revision <= revision);
+            for event_id in removed {
+                state
+                    .business_history_ids
+                    .remove(&(operator.to_owned(), event_id));
+            }
         })
     }
 
