@@ -9,18 +9,19 @@ use sha2::{Digest, Sha256};
 
 use super::support::{
     Ctx, Outcome, history_event, journal_all, operation, operator, projection_query, record,
-    sealed, workload,
+    sealed, workload, write,
 };
 use crate::{
     AtomicServiceOperationOutcome, AuthorityCommit, AuthoritySnapshot, AuthoritySnapshotLimits,
-    AuthoritySnapshotRead, BusinessEventKind, BusinessHistoryEvent, BusinessHistoryQuery,
-    BusinessHistoryWrite, ContributionRecordKind, ContributionRecordWrite, EngineArtifactStore,
-    EntityKey, EntityRow, EntityWrite, JournalRecord, MAX_AUTHORITY_COLLECTION_BYTES,
-    MAX_AUTHORITY_COMMIT_VALUE_BYTES, MAX_AUTHORITY_IDENTIFIER_BYTES, MAX_AUTHORITY_PAGE_ROWS,
-    MAX_BUSINESS_HISTORY_PAGE, MAX_ENTITY_KEY_BYTES, MAX_ENTITY_SCHEMA_VERSION,
-    MAX_ENTITY_VALUE_BYTES, MAX_ENTITY_WRITES_PER_COMMIT, MAX_OPERATION_HISTORY_BACKFILL_PAGE,
-    MAX_TOKEN_VALUE_BYTES, OperationCommit, OperationRecord, SealedServiceSnapshot,
-    SnapshotRevision, Store, StoreError, StoredContributionRecord, StoredServiceSnapshot, TokenRow,
+    AuthoritySnapshotRead, AuthorityStartProbe, BusinessEventKind, BusinessHistoryEvent,
+    BusinessHistoryQuery, BusinessHistoryWrite, ContributionRecordKind, ContributionRecordWrite,
+    EngineArtifactStore, EntityKey, EntityRow, EntityWrite, JournalRecord,
+    MAX_AUTHORITY_COLLECTION_BYTES, MAX_AUTHORITY_COMMIT_VALUE_BYTES,
+    MAX_AUTHORITY_IDENTIFIER_BYTES, MAX_AUTHORITY_PAGE_ROWS, MAX_BUSINESS_HISTORY_PAGE,
+    MAX_ENTITY_KEY_BYTES, MAX_ENTITY_SCHEMA_VERSION, MAX_ENTITY_VALUE_BYTES,
+    MAX_ENTITY_WRITES_PER_COMMIT, MAX_OPERATION_HISTORY_BACKFILL_PAGE, MAX_TOKEN_VALUE_BYTES,
+    OperationCommit, OperationRecord, SealedServiceSnapshot, SnapshotRevision, Store, StoreError,
+    StoredContributionRecord, StoredServiceSnapshot, TokenRow,
 };
 
 const FIXTURE_TENANT: &str = "tenant.one";
@@ -1715,5 +1716,241 @@ pub async fn check_authority_snapshot_reads_one_revision_and_stops_early<
             "{name}"
         );
     }
+    Ok(())
+}
+
+async fn start_probe<S: Store>(
+    store: &S,
+    principal: &OperatorPrincipal,
+    what: &str,
+) -> Result<AuthorityStartProbe, String> {
+    store.authority_start_probe(principal).await.ctx(what)
+}
+
+fn probe(max_revision: Option<u64>, has_operations: bool) -> AuthorityStartProbe {
+    AuthorityStartProbe {
+        business_history_max_revision: max_revision.map(SnapshotRevision),
+        has_operations,
+        has_business_history: max_revision.is_some(),
+    }
+}
+
+fn probe_history(event_ids: &[&str]) -> BusinessHistoryWrite {
+    BusinessHistoryWrite {
+        events: event_ids
+            .iter()
+            .map(|event_id| {
+                history_event(
+                    event_id,
+                    workload("client.one", "application.one", FIXTURE_TENANT),
+                    200,
+                    BusinessEventKind::ClaimSubmitted,
+                )
+            })
+            .collect(),
+        retention_before_unix_seconds: 0,
+        registration_archive: None,
+    }
+}
+
+/// An operator the store has never seen probes as no history revision, no receipt and no
+/// history row. History appended before genesis (no head) is stamped revision 0 and is
+/// reported, so the pre-genesis start can refuse it.
+pub async fn check_authority_start_probe_reports_empty_and_pre_genesis_history<
+    S: Store + EngineArtifactStore,
+>(
+    store: &S,
+) -> Outcome {
+    let empty = operator("operator-probe-empty")?;
+    ensure_eq!(
+        start_probe(store, &empty, "empty probe").await?,
+        probe(None, false),
+        "an empty store reports nothing"
+    );
+    let early = operator("operator-probe-pre-genesis")?;
+    store
+        .append_business_history(&early, &probe_history(&["probe-early-1"]).events, 0)
+        .await
+        .ctx("history without a head")?;
+    ensure!(
+        store
+            .get_service_snapshot(&early)
+            .await
+            .ctx("head")?
+            .is_none(),
+        "the history append created no head"
+    );
+    ensure_eq!(
+        start_probe(store, &early, "pre-genesis probe").await?,
+        probe(Some(0), false),
+        "history without a head reports revision 0 and a history row"
+    );
+    ensure_eq!(
+        start_probe(store, &empty, "empty probe again").await?,
+        probe(None, false),
+        "another operator's history is not reported"
+    );
+    Ok(())
+}
+
+/// Receipts alone report `has_operations` with no history; a history row committed at
+/// revision r reports r; with several rows over several revisions, from both the atomic and the
+/// maintenance paths, the report is the highest revision, not the first or a count.
+pub async fn check_authority_start_probe_reports_receipts_and_highest_history_revision<
+    S: Store + EngineArtifactStore,
+>(
+    store: &S,
+) -> Outcome {
+    let principal = operator("operator-probe-revisions")?;
+    store
+        .put_service_snapshot(&principal, &sealed(b"probe-1"), None)
+        .await
+        .ctx("genesis")?;
+    ensure_eq!(
+        start_probe(store, &principal, "head only").await?,
+        probe(None, false),
+        "a head alone reports no receipt and no history"
+    );
+    let first = operation("probe-op-1", "probe.op.1", 'a', 100);
+    store
+        .put_service_snapshot_and_operation(
+            &principal,
+            write(&sealed(b"probe-2"), 1, &first, 0, &[], 0),
+        )
+        .await
+        .ctx("receipt without history")?;
+    ensure_eq!(
+        start_probe(store, &principal, "receipts only").await?,
+        probe(None, true),
+        "receipts only"
+    );
+    let second = operation("probe-op-2", "probe.op.2", 'b', 101);
+    store
+        .put_service_snapshot_and_operation_with_history(
+            &principal,
+            write(&sealed(b"probe-3"), 2, &second, 0, &[], 0),
+            &probe_history(&["probe-r3-a", "probe-r3-b"]),
+        )
+        .await
+        .ctx("history at revision 3")?;
+    ensure_eq!(
+        start_probe(store, &principal, "history at 3").await?,
+        probe(Some(3), true),
+        "history committed at revision 3 reports 3"
+    );
+    for (expected, bytes) in [(3, b"probe-4"), (4, b"probe-5")] {
+        store
+            .put_service_snapshot(&principal, &sealed(bytes), Some(SnapshotRevision(expected)))
+            .await
+            .ctx("advance the head")?;
+    }
+    store
+        .append_business_history(&principal, &probe_history(&["probe-r5"]).events, 0)
+        .await
+        .ctx("maintenance history at revision 5")?;
+    ensure_eq!(
+        start_probe(store, &principal, "history at 3 and 5").await?,
+        probe(Some(5), true),
+        "the maintenance append is stamped with the head revision and is the highest"
+    );
+    let third = operation("probe-op-3", "probe.op.3", 'c', 102);
+    store
+        .put_service_snapshot_and_operation_with_history(
+            &principal,
+            write(&sealed(b"probe-6"), 5, &third, 0, &[], 0),
+            &probe_history(&["probe-r6"]),
+        )
+        .await
+        .ctx("history at revision 6")?;
+    let report = start_probe(store, &principal, "history at 3, 5 and 6").await?;
+    ensure_eq!(
+        report,
+        probe(Some(6), true),
+        "the highest of several revisions"
+    );
+    let revisions: Vec<u64> = observe_authority(store, &principal)
+        .await?
+        .history
+        .iter()
+        .map(|event| event.service_revision)
+        .collect();
+    ensure_eq!(revisions, vec![3, 3, 5, 6], "the stored history revisions");
+    ensure_eq!(
+        report.business_history_max_revision,
+        revisions.iter().copied().max().map(SnapshotRevision),
+        "the report equals the maximum over every stored row"
+    );
+    Ok(())
+}
+
+/// Two operators' receipts and history are probed apart: one's rows never reach the other's
+/// report, and a write under one leaves the other's report unchanged.
+pub async fn check_authority_start_probe_is_operator_partitioned<S: Store + EngineArtifactStore>(
+    store: &S,
+) -> Outcome {
+    let (left, right) = (
+        operator("operator-probe-left")?,
+        operator("operator-probe-right")?,
+    );
+    let left_operation = operation("probe-left-op", "probe.left.op", 'a', 100);
+    store
+        .put_service_snapshot(&left, &sealed(b"left-1"), None)
+        .await
+        .ctx("left genesis")?;
+    store
+        .put_service_snapshot_and_operation(
+            &left,
+            write(&sealed(b"left-2"), 1, &left_operation, 0, &[], 0),
+        )
+        .await
+        .ctx("left receipt")?;
+    ensure_eq!(
+        start_probe(store, &right, "right before").await?,
+        probe(None, false),
+        "left's receipt is not right's"
+    );
+    for (expected, bytes) in [
+        (None, b"right-1"),
+        (Some(1), b"right-2"),
+        (Some(2), b"right-3"),
+    ] {
+        store
+            .put_service_snapshot(&right, &sealed(bytes), expected.map(SnapshotRevision))
+            .await
+            .ctx("right head")?;
+    }
+    store
+        .append_business_history(&right, &probe_history(&["probe-right-r3"]).events, 0)
+        .await
+        .ctx("right history at 3")?;
+    ensure_eq!(
+        start_probe(store, &left, "left after right's history").await?,
+        probe(None, true),
+        "right's history is not left's"
+    );
+    ensure_eq!(
+        start_probe(store, &right, "right").await?,
+        probe(Some(3), false),
+        "right reports its own history and no receipt"
+    );
+    let left_second = operation("probe-left-op-2", "probe.left.op.2", 'b', 101);
+    store
+        .put_service_snapshot_and_operation_with_history(
+            &left,
+            write(&sealed(b"left-3"), 2, &left_second, 0, &[], 0),
+            &probe_history(&["probe-left-r3"]),
+        )
+        .await
+        .ctx("left history at 3")?;
+    ensure_eq!(
+        start_probe(store, &left, "left").await?,
+        probe(Some(3), true),
+        "left reports its own history"
+    );
+    ensure_eq!(
+        start_probe(store, &right, "right after left's history").await?,
+        probe(Some(3), false),
+        "left's writes leave right's report alone"
+    );
     Ok(())
 }
