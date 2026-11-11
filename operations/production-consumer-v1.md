@@ -248,28 +248,39 @@ operation in one serializable transaction under the revision fence. The head is 
 `0010_authority_head_bound.sql` adds a `NOT VALID` CHECK with the same bound for every later
 insert or update (existing rows are not scanned). Migration
 `0011_operation_service_revision.sql` stamps each operation receipt with the revision of the
-commit that wrote it; a receipt stored before it takes the maximum revision, so such a database
-refuses start-up (`operation-revision`) and needs re-initialisation. `history-revision` and
+commit that wrote it; a receipt stored before it takes the maximum `BIGINT`, a revision reserved
+for that meaning (commits stop one below it), so such a database refuses start-up
+(`operation-revision`) whatever its head and needs re-initialisation. Migration
+`0012_retire_engine_artifacts_and_global_journal.sql` drops the unused `rosters`, `snapshots`,
+`manifests` and `artifacts` tables, deletes journal rows without a tenant and makes the
+journal's tenant coordinates NOT NULL; run it with the service stopped (it scans `journal`
+under lock). `history-revision` and
 `operation-revision` refuse a rollback of the head and its rows that left newer history or
 receipts untouched (a partial restore, or tampering that does not rewrite those tables). They
 do not stop an attacker who can write `operations` or `business_history`: receipt stamps and
 receipts carry no MAC, so such an attacker can lower a stamp or forge a receipt. A per-receipt
 MAC is the possible later hardening and is not built. Commands no longer carry composite snapshot,
-payload or owner-grant byte budgets, and authority commits no longer append to the
-store-global journal (it remains for rosters and tenant evidence streams).
+payload or owner-grant byte budgets, and authority commits journal nothing: the `journal` table
+holds only the tenant evidence streams.
 
 Startup verifies, in order, before it serves anything: the `authority_integrity` secret is
 configured; the start probe; the head (format, operator, signature, revision equal to the
 store's); the entity rows, read in pages up to the verified count (`set-count`); once they
 are read and before any is verified, no business history and no operation receipt above the
-head revision; then the entity rows verify (shape, schema, MAC, written revision, order) with
-the set count and digest; the tokens, read in pages after the entity rows verify, each page
-at the verified head's revision (a page at another revision restarts the load, at most three
-attempts in all), each token naming a registered client within its
-per-client bound; the contribution chain head. Any failure installs nothing and names its
+head revision in the first probe; then the entity rows verify (shape, schema, MAC, written
+revision, order) with the set count and digest; the tokens, read in pages after the entity rows
+verify, each page at the verified head's revision (a page at another revision restarts the
+load, at most three attempts in all), each token naming a registered client within its
+per-client bound; then the contribution chain head and, as the last read, the start probe
+again, against the head revision. If one of these last checks fails, start-up re-reads the
+head: a moved head restarts the load within the same three attempts, an unmoved one refuses.
+Every receipt or history row present when that final probe runs, which is after the last page
+read, is at or below the verified head; a change after the final probe is outside the start-up
+check. Any failure installs nothing and names its
 check (for example `head-format`, `head-signature`, `head-revision`, `row-mac`, `set-count`,
 `set-digest`, `history-revision`, `operation-revision`, `token-count`, `store-moved`). Without a head, any authority row, contribution record, operation
-receipt or business-history row refuses the start.
+receipt or business-history row refuses the start; the deciding probe is read after the
+emptiness reads, and a head that appears on the re-read is loaded instead.
 
 Bounds that remain are fairness and request bounds:
 

@@ -39,9 +39,10 @@ pub struct CustodyMaterial {
     /// configured and must refuse rather than fake an authority.
     pub evidence: EvidenceCustodyMaterial,
     /// The authority-row integrity secret (design `docs/plans/2026-11-10-authority-rows-design.md`
-    /// section 4 as amended by section 12, F7). `ratahq-api init` generates it. `None` is an
-    /// older configuration: R8 phase 3 then keys its in-process row shadow with a process-local
-    /// random key; phase 4 makes this secret required.
+    /// section 4 as amended by section 12, F7). `ratahq-api init` generates it. A persisted
+    /// service requires it: with `None`, start-up refuses (`integrity-secret`) because the
+    /// authority rows can be neither written nor verified. The type stays an `Option` so the
+    /// custody bundle can be read and that refusal named.
     pub authority_integrity: Option<[u8; 32]>,
 }
 

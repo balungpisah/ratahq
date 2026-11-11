@@ -18,8 +18,9 @@
 //! - Immutable-record conflicts are decided by reading the existing row and comparing, never
 //!   by `ON CONFLICT DO UPDATE`: an upsert would silently destroy the conflict the contract
 //!   requires be reported.
-//! - The journal's gapless sequence is not a PostgreSQL sequence; see
-//!   [`migrations/0001_schema.sql`](../migrations) for why.
+//! - Journal coordinates are not PostgreSQL sequences: each tenant's gapless `tenant_sequence`
+//!   and the store-wide `"sequence"` order are assigned inside the writing transaction; see
+//!   [`migrations/0001_schema.sql`](../migrations) and `0005_tenant_journal_streams.sql`.
 //! - Sealed service bytes and opaque evidence payloads live in `bytea`, byte-transparent; their
 //!   detached `sha256` witnesses are re-derived on every read.
 //!
@@ -114,11 +115,11 @@
 //! # Internal layout
 //!
 //! Each domain trait of the composed [`Store`](ratahq_store::Store) contract is implemented in
-//! its own module: `registry` (engine artifacts and the global journal), `service_operations`
+//! its own module: `service_operations`
 //! (service state, operations and the atomic commit, delegating history, registration and
 //! session SQL to `business_history`, `registration`, `subject_sessions` and the authority
 //! entity/token rows to `authority_rows`), `contribution`
-//! and `evidence`. `journal` owns journal appends and reads, `connection` owns pools,
+//! and `evidence`. `journal` owns the tenant journal's appends and reads, `connection` owns pools,
 //! migrations and readiness, `transaction` owns complete-attempt retry and every
 //! driver-error classification, and `rows` holds shared decoding and integrity helpers.
 

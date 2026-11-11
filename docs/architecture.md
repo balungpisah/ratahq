@@ -87,9 +87,12 @@ boundaries:
   covers the entity rows, and token rows carry their own MAC. The `authority_integrity`
   custody secret is mandatory.
   `Store` composes `ServiceStateStore`, `ContributionLedgerStore`,
-  and `EvidenceV2Store`; engine artifacts and the global journal are the separate
-  `EngineArtifactStore` capability, bounded explicitly where needed. Both adapters
-  implement all four. Each method belongs to one domain trait; concrete adapter
+  and `EvidenceV2Store`; both adapters implement all three, and every method is required
+  (no trait answers "unsupported" on an adapter's behalf). The engine-artifact store
+  (rosters, observation snapshots, manifests, artifacts) and the store-global journal were
+  deleted in R8 phase 6; migration `0012_retire_engine_artifacts_and_global_journal.sql`
+  drops their tables, deletes tenant-less journal rows and makes `journal.tenant_id` and
+  `tenant_sequence` NOT NULL. Each method belongs to one domain trait; concrete adapter
   callers import the trait they use. Contribution, service-state/history and
   evidence contracts have matching private modules in the reference adapter,
   behind the existing root exports and one shared state, mutex and journal.
@@ -106,12 +109,14 @@ boundaries:
   holds every later `service_snapshots` write to 4,096 bytes, the bound
   (`MAX_AUTHORITY_HEAD_BYTES`) the store also checks before writing;
   `0011_operation_service_revision.sql` stamps every operation receipt with the revision of
-  the commit that wrote it (rows written before it take the maximum revision and refuse
-  start-up) and indexes `(operator_principal, service_revision)` for the start probe.
+  the commit that wrote it (rows written before it take the maximum `BIGINT`, a value reserved
+  for them: commits stop one revision below it, and start-up refuses such a receipt whatever
+  the head) and indexes `(operator_principal, service_revision)` for the start probe.
   `ServiceStateStore::commit_authority` applies exact entity inserts, replaces and deletes
   (replaces and deletes checked against the expected old row MAC), token rows and the head
-  under the revision fence, in the operation's serializable transaction; it appends nothing
-  to the store-global journal, which remains for rosters and the tenant evidence streams.
+  under the revision fence, in the operation's serializable transaction; it journals
+  nothing. The `journal` table is the tenant evidence stream only (its store-wide
+  `"sequence"` column remains as an order, verified by no reader).
   `authority_snapshot` reads the head and rows from one snapshot. A row is keyed by
   collection (`identity/…`, `tenancy/…`, `client/…`, `grants/…`) and entity key and
   carries a schema version, the revision it was written at and its MAC. The head carries the
@@ -198,11 +203,18 @@ boundaries:
   may precede or follow an overlapping write, with current authority checked at release.
 - **Startup**: start-up is the only restore. Without the `authority_integrity` secret it
   refuses (`integrity-secret`) before reading the store. It reads the store's start probe, then
-  the head (format 11, operator, signature, revision), then the entity and token rows in one
-  consistent bounded read; it verifies every row, the set count and digest, the tokens and
-  their per-client bounds, refuses business history and operation receipts above the head
-  revision, and checks the
-  contribution chain head against the head's scalars. Only then does it install and publish.
+  the head (format 11, operator, signature, revision), then the entity and token rows in
+  pages: every page must report the verified head's revision; a page at another revision
+  restarts the load from the head the store then holds, three attempts in all, then
+  `store-moved`. It verifies every row, the set count and digest, the tokens and their
+  per-client bounds, then reads the contribution chain head and, as the attempt's last read,
+  the start probe again: the chain head must match the head's scalars and no business
+  history or operation receipt may be above the head revision. A failure of these last
+  checks re-reads the head; a head that moved restarts the load (same three attempts), an
+  unmoved head refuses. The guarantee is exactly: every receipt or history row present when
+  that final probe runs, which is after the last page read, is at or below the verified head;
+  a change after the final probe is outside the start-up check. The probe read before the head
+  refuses as well. Only then does it install and publish.
   The history and receipt checks (`history-revision`, `operation-revision`) refuse a
   head-and-rows rollback that left newer history or receipts untouched (a partial restore, or
   tampering that does not rewrite those tables). They are not proof against an attacker who
@@ -210,7 +222,8 @@ boundaries:
   lower a stamp or forge a receipt. A per-receipt MAC under a key derived from
   `authority_integrity` is the possible later hardening; it is not built.
   Without a head, any entity row, token row, contribution record, operation receipt or
-  history row refuses the start. A format-10 composite or an earlier row store refuses and
+  history row refuses the start; there too the deciding probe is read last, after the
+  emptiness reads, and a refusal re-reads the head (a head that appeared is loaded instead). A format-10 composite or an earlier row store refuses and
   names re-initialisation; nothing is migrated. Each refusal names its check (for example
   `head-format`, `head-signature`, `head-revision`, `row-mac`, `set-count`, `set-digest`,
   `history-revision`, `operation-revision`).

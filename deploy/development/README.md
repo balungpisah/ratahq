@@ -35,7 +35,9 @@ bundle's digest is repinned in `runtime.json` (the 2026-11-11 entry under "Store
 cutovers start a fresh ledger" below gives the exact step). The head in `service_snapshots` is at most 4,096
 bytes (migration 0010). Migration 0011 stamps each operation receipt with its commit's
 revision; a receipt stored before it refuses start-up (`operation-revision`) until the
-database is initialised again.
+database is initialised again. Migration 0012 drops the unused `rosters`, `snapshots`,
+`manifests` and `artifacts` tables and the journal rows without a tenant; the `migrate`
+service applies it while the API is stopped.
 
 A database written before this change (a composite snapshot, or the dual-write rows of the
 previous build) does not start and names re-initialisation. Initialise the development

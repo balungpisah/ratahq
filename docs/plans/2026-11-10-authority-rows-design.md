@@ -665,11 +665,19 @@ Must-fix before phase 3:
   pre-genesis path refuses when any of those tables has rows. The custody secret is per deployment.
   *Implemented (R8 phase 6):* every operation receipt carries the revision of the commit that wrote
   it, stamped by the store inside that commit (PostgreSQL migration
-  `0011_operation_service_revision.sql`; receipts written before it take the maximum revision and
-  refuse). Once the entity rows are read and before they verify, start-up refuses
-  `history-revision` for history and `operation-revision` for a receipt above the head, so a
-  rollback that left newer receipts untouched still refuses when its history rows were deleted
-  too. Like the history check, this narrows the class and does not close it: `service_revision`
+  `0011_operation_service_revision.sql`; receipts written before it take the maximum `BIGINT`,
+  a revision reserved for them: commits stop one below it, `MAX_AUTHORITY_REVISION`, and
+  start-up refuses such a receipt whatever the head). Start-up refuses `history-revision` for
+  history and `operation-revision` for a receipt above the head, so a rollback that left newer
+  receipts untouched still refuses when its history rows were deleted too. *Amended (R8 phase
+  6b):* a probe read only before the head missed a receipt or history row written after it and
+  before the head and page reads (a commit, then a partial rollback of head and rows). The
+  deciding probe is now the last read of an accepted attempt, after the last page and the
+  contribution chain head (and, without a head, after the emptiness reads); a failure there
+  re-reads the head, and a moved head restarts the load within the three attempts while an
+  unmoved one refuses. The guarantee: every receipt or history row present when that final
+  probe runs, which is after the last page read, is at or below the verified head; a change
+  after the final probe is outside the start-up check. The first probe still refuses early. Like the history check, this narrows the class and does not close it: `service_revision`
   and the receipt are not authenticated (`result_sha256` is a plain hash), so an adversary who
   can write `operations` can lower a stamp or forge a receipt. Residual gap, possible later
   hardening (not built): a MAC per receipt under a key derived from `authority_integrity`,
@@ -694,8 +702,9 @@ Adopted recommendations:
    *Decision (R8 phase 6):* start-up uses the per-page revision check for both entity and token
    pages instead of one `REPEATABLE READ` transaction, because the token read must be bounded by
    values (the registered clients and their per-client bounds) verified from the entity rows
-   first. Consequence: any commit during the paged load restarts it; after three attempts in all
-   start-up refuses `store-moved`. This is an availability cost, not a security one: the set
+   first. Consequence: any commit during the paged load restarts it, and so does one between
+   the last page and the final F4 probe when that probe or the chain check fails; after three
+   attempts in all start-up refuses `store-moved`. This is an availability cost, not a security one: the set
    digest and the per-page revision still bind what is installed.
 2. Paging stops as soon as the row count exceeds the head's `n` (refuse; do not load the rest).
 3. `Replace` and `Delete` carry the expected old `row_mac`; a mismatch refuses the whole commit, so

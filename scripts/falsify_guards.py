@@ -656,6 +656,61 @@ GUARANTEES: list[Guarantee] = [
             ),
         ),
     ),
+    # F4, the check-then-read race (R8 phase 6b): the first probe runs before an onboarding
+    # commits revision R+1; a partial rollback then restores the head and rows of R, deletes the
+    # newer history and keeps the receipt, all before start-up reads the head. Only the deciding
+    # probe, read after the last page, sees the receipt; the probe test scripts the first
+    # probe's answer and requires `operation-revision`.
+    Guarantee(
+        name="final-probe-receipt-revision",
+        kind="error-contract",
+        crate="ratahq-service",
+        target=("--test", "authority_dual_write"),
+        probe="a_receipt_that_appears_after_the_first_probe_refuses_the_start",
+        guards=(
+            Mutation(
+                name="final-probe-receipt-above-head",
+                path="ratahq-service/src/persistence.rs",
+                old="        .and_then(|()| refuse_operations_above_head(last, head))",
+                new="        .and_then(|()| Ok::<(), ServiceError>(()))",
+            ),
+        ),
+    ),
+    # The same race, history leg: the rollback keeps the R+1 history row; the deciding probe
+    # must refuse `history-revision`.
+    Guarantee(
+        name="final-probe-history-revision",
+        kind="error-contract",
+        crate="ratahq-service",
+        target=("--test", "authority_dual_write"),
+        probe="history_that_appears_after_the_first_probe_refuses_the_start",
+        guards=(
+            Mutation(
+                name="final-probe-history-above-head",
+                path="ratahq-service/src/persistence.rs",
+                old="    let refusal = refuse_history_above_head(last, head)",
+                new="    let refusal = Ok::<(), ServiceError>(())",
+            ),
+        ),
+    ),
+    # The same race on the absent-head path: the first probe saw an empty store and a receipt
+    # appears before the head read returns nothing; the deciding probe, read after the emptiness
+    # reads, must refuse `receipts-without-snapshot`.
+    Guarantee(
+        name="final-probe-headless-receipts",
+        kind="error-contract",
+        crate="ratahq-service",
+        target=("--test", "authority_dual_write"),
+        probe="a_receipt_that_appears_after_the_first_probe_refuses_a_headless_start",
+        guards=(
+            Mutation(
+                name="final-probe-headless-receipt",
+                path="ratahq-service/src/persistence.rs",
+                old="    if early.has_operations || last.has_operations {",
+                new="    if early.has_operations {",
+            ),
+        ),
+    ),
     # Each guard disabled alone still sees the attack refused, so every guard reports
     # BACKSTOPPED. Disabling the four pre-row guards together is no longer enough to lose the
     # guarantee: the stager's revision check refuses, and with it disabled too the integrity
