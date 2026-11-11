@@ -1,11 +1,13 @@
-//! Release-mode timing harness for the durable write path. Not part of any binary.
+//! Release-mode timing harness for the durable write path (R8 phase 5: the single staging path
+//! of stage, change capture, integrity advance, store commit and install). Not part of any
+//! binary.
 //!
 //! CI and the local static gate compile this opt-in configuration without running it.
 //! Execute explicitly with:
 //! `RUSTFLAGS="--cfg ratahq_write_path_profile" cargo test --release -p ratahq-service --lib \
 //!  write_path_profile -- --nocapture`
 //! Optional: `RATAHQ_PROFILE_TOKENS` (default 256) extra issued tokens and assertion replays in
-//! sealed client authority, `RATAHQ_PROFILE_ITERS` (default 300) timed typed-claim writes.
+//! client authority, `RATAHQ_PROFILE_ITERS` (default 300) timed typed-claim writes.
 
 #![allow(clippy::unwrap_used, clippy::print_stdout)]
 
@@ -182,13 +184,10 @@ async fn write_path_profile() {
         .as_str()
         .to_owned();
 
-    // End-to-end persisted typed-claim writes against the in-memory store, alternating the
-    // original staging path and the checkpoint-reusing path on the same growing state.
-    let (mut end_to_end_reference, mut end_to_end_checkpoint) =
-        (Samples::default(), Samples::default());
+    // End-to-end persisted typed-claim writes against the in-memory store: stage, capture,
+    // advance, one `commit_authority` and install, on the same growing state.
+    let mut end_to_end = Samples::default();
     for index in 0..iterations {
-        let reference = index % 2 == 0;
-        persisted.set_reference_staging(reference);
         let started = Instant::now();
         persisted
             .submit_typed_claim(
@@ -198,281 +197,102 @@ async fn write_path_profile() {
             )
             .await
             .unwrap();
-        if reference {
-            end_to_end_reference.push(started.elapsed());
-        } else {
-            end_to_end_checkpoint.push(started.elapsed());
-        }
+        end_to_end.push(started.elapsed());
     }
-    persisted.set_reference_staging(false);
 
-    // A detached owned copy to time each staging step in isolation.
-    let mut revision = persisted.revision().unwrap();
-    let sealed = persisted.service().seal(revision).unwrap();
-    let mut service = RataHqService::restore_sealed(config(), &sealed, revision).unwrap();
-    let bytes = sealed.to_bytes().unwrap();
-    if let Ok(path) = std::env::var("RATAHQ_PROFILE_SNAPSHOT_OUT") {
-        std::fs::write(path, &bytes).unwrap();
-    }
-    println!(
-        "state: tokens+replays filler={tokens}, snapshot_bytes={} identity={} \
-         registry={} client_authority={} owner_grants={}",
-        bytes.len(),
-        sealed.identity.snapshot.len(),
-        sealed.registry.snapshot.len(),
-        sealed.client_authority.len(),
-        sealed.owner_grants.len(),
-    );
-
-    let (mut checkpoint_seal, mut command, mut candidate_seal, mut reinstall) = (
+    // The in-memory steps of the same path in isolation, on the final state. Nothing is
+    // committed or installed: each staged command is discarded, so live state stays fixed.
+    let operator = config().operator;
+    let revision = persisted.revision().unwrap();
+    let candidate = SnapshotRevision(revision.0 + 1);
+    let (mut command, mut capture, mut advance, mut gate) = (
         Samples::default(),
         Samples::default(),
         Samples::default(),
         Samples::default(),
     );
-    let (mut to_bytes, mut preflight, mut install) =
-        (Samples::default(), Samples::default(), Samples::default());
-    let mut last_candidate = None;
+    let (mut entity_writes, mut head_bytes) = (0, 0);
     for index in 0..iterations {
-        let candidate_revision = SnapshotRevision(revision.0 + 1);
         let started = Instant::now();
-        let checkpoint = service.seal(revision).unwrap();
-        checkpoint_seal.push(started.elapsed());
-        service.pending_operation = None;
-
-        let started = Instant::now();
-        run_claim(&mut service, &consumer, index, &subject_handle).unwrap();
+        let (_, mut components, _pending) = persisted
+            .service_mut_for_profile()
+            .stage_command(|owner| run_claim(owner, &consumer, index, &subject_handle))
+            .unwrap();
         command.push(started.elapsed());
 
         let started = Instant::now();
-        let candidate = service.seal(candidate_revision).unwrap();
-        candidate_seal.push(started.elapsed());
-        let records = service.take_pending_contributions();
-        let _pending = service.pending_operation.take();
-
-        let started = Instant::now();
-        service.reinstall_checkpoint(&checkpoint, revision).unwrap();
-        reinstall.push(started.elapsed());
-
-        let started = Instant::now();
-        let stored = SealedServiceSnapshot {
-            snapshot_bytes: candidate.to_bytes().unwrap(),
-        };
-        to_bytes.push(started.elapsed());
-        let started = Instant::now();
-        ratahq_store::check_sealed_service_snapshot(&stored).unwrap();
-        for record in &records {
-            ratahq_store::check_contribution_record(record).unwrap();
-        }
-        preflight.push(started.elapsed());
-
-        let started = Instant::now();
-        service
-            .install_sealed_candidate(&candidate, candidate_revision)
-            .unwrap();
-        install.push(started.elapsed());
-        revision = candidate_revision;
-        last_candidate = Some(candidate);
-    }
-
-    // The checkpoint-reusing path on the same state: live memory is the decode of the last
-    // installed candidate, which is therefore the checkpoint.
-    let mut checkpoint = last_candidate.unwrap();
-    let (mut staged, mut staged_to_bytes, mut staged_install) =
-        (Samples::default(), Samples::default(), Samples::default());
-    for index in iterations..2 * iterations {
-        let candidate_revision = SnapshotRevision(revision.0 + 1);
-        let started = Instant::now();
-        let (_, staged_cmd, _) = service
-            .stage_command_on_checkpoint(&mut checkpoint, candidate_revision, |owner| {
-                run_claim(owner, &consumer, index, &subject_handle)
-            })
-            .unwrap();
-        staged.push(started.elapsed());
-        let started = Instant::now();
-        drop(staged_cmd.candidate.to_bytes().unwrap());
-        staged_to_bytes.push(started.elapsed());
-        let started = Instant::now();
-        let candidate = service
-            .install_staged_candidate(staged_cmd, candidate_revision)
-            .unwrap();
-        staged_install.push(started.elapsed());
-        revision = candidate_revision;
-        checkpoint = candidate;
-    }
-
-    // Per-component seal and verified decode, on the final state.
-    let custody = &service.core.custody;
-    let component = |label: &str, seal: &mut dyn FnMut(), decode: &mut dyn FnMut()| {
-        let (mut sealed_us, mut decoded_us) = (Samples::default(), Samples::default());
-        for _ in 0..50 {
-            let started = Instant::now();
-            seal();
-            sealed_us.push(started.elapsed());
-            let started = Instant::now();
-            decode();
-            decoded_us.push(started.elapsed());
-        }
-        println!(
-            "component {label:<17} seal {:>8.1} us   verified decode {:>8.1} us",
-            sealed_us.median_us(),
-            decoded_us.median_us()
+        let core = &persisted.service().core;
+        let scalars = components
+            .client_auth
+            .as_deref()
+            .unwrap_or(core.client_authority())
+            .head_scalars();
+        let changes = crate::authority_rows::take_changes(
+            &crate::authority_rows::ComponentBases::of(core),
+            crate::authority_rows::WorkingComponents {
+                identity: components.identity.as_mut(),
+                registry: components.registry.as_mut(),
+                client_auth: components.client_auth.as_mut(),
+                owner_grants: components.owner_grants.as_mut(),
+            },
         );
-    };
-    let sealed = service.seal(revision).unwrap();
-    component(
-        "identity",
-        &mut || {
-            drop(
-                service
-                    .core
-                    .identity
-                    .seal(custody.identity_snapshot())
-                    .unwrap(),
-            )
-        },
-        &mut || {
-            drop(
-                IdentityRegister::restore_sealed(
-                    &sealed.identity,
-                    &ratahq_identity::snapshot::SnapshotVerifyingKey::from_configured_hex(
-                        &custody.identity_snapshot().verification_key_hex(),
-                    )
-                    .unwrap(),
-                )
-                .unwrap(),
-            )
-        },
-    );
-    component(
-        "registry",
-        &mut || {
-            drop(
-                service
-                    .core
-                    .registry
-                    .seal(custody.registry_snapshot())
-                    .unwrap(),
-            )
-        },
-        &mut || {
-            drop(
-                ApplicationRegistry::restore_sealed(
-                    &sealed.registry,
-                    &custody.registry_verifying().unwrap(),
-                )
-                .unwrap(),
-            )
-        },
-    );
-    component(
-        "client_authority",
-        &mut || drop(serde_json::to_vec(&service.core.client_auth.snapshot()).unwrap()),
-        &mut || drop(restore_client_authority(&sealed.client_authority).unwrap()),
-    );
-    component(
-        "owner_grants",
-        &mut || {
-            let mut bytes = Vec::with_capacity(service.core.owner_grants.serialized_len());
-            service
-                .core
-                .owner_grants
-                .write_snapshot(&mut bytes)
-                .unwrap();
-            drop(bytes)
-        },
-        &mut || drop(restore_owner_grants(&sealed.owner_grants).unwrap()),
-    );
-    component(
-        "composite binding",
-        &mut || {
-            drop(
-                custody
-                    .state_binding_signer()
-                    .sign_message(&composite_binding_message(
-                        &sealed.identity.snapshot,
-                        &sealed.registry.snapshot,
-                        &sealed.client_authority,
-                        &sealed.owner_grants,
-                        revision,
-                    )),
-            )
-        },
-        &mut || {
-            custody
-                .state_binding_verifying_key()
-                .unwrap()
-                .verify_message(
-                    &composite_binding_message(
-                        &sealed.identity.snapshot,
-                        &sealed.registry.snapshot,
-                        &sealed.client_authority,
-                        &sealed.owner_grants,
-                        sealed.revision,
-                    ),
-                    &sealed.binding_signature_hex,
-                )
-                .unwrap()
-        },
-    );
+        capture.push(started.elapsed());
 
-    let staged_total = checkpoint_seal.median_us()
-        + command.median_us()
-        + candidate_seal.median_us()
-        + reinstall.median_us()
-        + to_bytes.median_us()
-        + preflight.median_us()
-        + install.median_us();
+        let started = Instant::now();
+        let staged = persisted
+            .authority_shadow()
+            .stage(
+                core.custody(),
+                &operator,
+                candidate,
+                crate::authority_rows::CommitInput { changes, scalars },
+            )
+            .unwrap();
+        advance.push(started.elapsed());
+
+        let started = Instant::now();
+        let head = SealedServiceSnapshot {
+            snapshot_bytes: staged.head_bytes().to_vec(),
+        };
+        let durable = staged.durable();
+        let entities = durable.entity_writes();
+        ratahq_store::check_authority_commit(&ratahq_store::AuthorityCommit {
+            head: &head,
+            expected: Some(revision),
+            entities: &entities,
+            token_inserts: durable.token_rows(),
+            token_deletes: durable.token_deletes(),
+            operation: None,
+        })
+        .unwrap();
+        gate.push(started.elapsed());
+        entity_writes = entities.len();
+        head_bytes = head.snapshot_bytes.len();
+    }
+
+    println!(
+        "state: tokens+replays filler={tokens}, typed-claim entity writes={entity_writes}, \
+         head bytes={head_bytes}"
+    );
     println!("typed-claim write, median (microseconds):");
     println!(
-        "  end-to-end PersistedService, in-memory store: original path {:>9.1}, checkpoint path {:>9.1}",
-        end_to_end_reference.median_us(),
-        end_to_end_checkpoint.median_us()
-    );
-    println!("original staging path:");
-    println!(
-        "  checkpoint seal                               {:>9.1}",
-        checkpoint_seal.median_us()
+        "  end-to-end PersistedService, in-memory store  {:>9.1}",
+        end_to_end.median_us()
     );
     println!(
-        "  command                                       {:>9.1}",
+        "  command on working copies (stage_command)     {:>9.1}",
         command.median_us()
     );
     println!(
-        "  candidate seal                                {:>9.1}",
-        candidate_seal.median_us()
+        "  change capture (take_changes)                 {:>9.1}",
+        capture.median_us()
     );
     println!(
-        "  checkpoint reinstall (verify+decode)          {:>9.1}",
-        reinstall.median_us()
+        "  integrity advance and head (stage)            {:>9.1}",
+        advance.median_us()
     );
     println!(
-        "  to_bytes                                      {:>9.1}",
-        to_bytes.median_us()
+        "  store input gate (check_authority_commit)     {:>9.1}",
+        gate.median_us()
     );
-    println!(
-        "  publication preflight                         {:>9.1}",
-        preflight.median_us()
-    );
-    println!(
-        "  candidate install (verify+decode)             {:>9.1}",
-        install.median_us()
-    );
-    println!("  sum of staged steps                           {staged_total:>9.1}");
-    let checkpoint_total =
-        staged.median_us() + staged_to_bytes.median_us() + staged_install.median_us();
-    println!("checkpoint staging path:");
-    println!(
-        "  stage (copies + command + one seal)           {:>9.1}",
-        staged.median_us()
-    );
-    println!(
-        "  to_bytes                                      {:>9.1}",
-        staged_to_bytes.median_us()
-    );
-    println!(
-        "  install changed components                    {:>9.1}",
-        staged_install.median_us()
-    );
-    println!("  sum of staged steps                           {checkpoint_total:>9.1}");
 }

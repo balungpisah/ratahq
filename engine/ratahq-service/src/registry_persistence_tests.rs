@@ -190,17 +190,21 @@ async fn a_multi_effect_command_that_refuses_leaves_nothing_for_a_later_commit_t
     );
 }
 
+/// R8 phase 5: the older state is the signed head of revision 1, presented over the store's
+/// current rows once the store has moved to revision 2. Start-up refuses it by the freshness
+/// equality (`head-revision`), and the newer durable state stays what a clean start loads.
 #[tokio::test]
 async fn an_older_sealed_state_refuses_once_the_store_revision_has_moved_on() {
     let store = TestStore::default();
+    let operator = OperatorPrincipal::new(OPERATOR).unwrap();
 
-    // Sealed at revision 1.
-    let older_sealed = {
+    // The head at revision 1.
+    let older = {
         let mut service = PersistedService::start(config(), store.clone())
             .await
             .unwrap();
         genesis_service(&mut service).await;
-        service.seal_state().unwrap()
+        store.authority_view(&operator).await.head.unwrap()
     };
 
     // The store moves to revision 2 with newer content.
@@ -209,15 +213,29 @@ async fn an_older_sealed_state_refuses_once_the_store_revision_has_moved_on() {
         SnapshotRevision(2)
     );
 
-    let error = PersistedService::restore_sealed_state(config(), &store, &older_sealed)
+    let mut presented = store.authority_view(&operator).await;
+    let current = presented.head.clone().unwrap();
+    presented.head = Some(StoredServiceSnapshot {
+        snapshot: older.snapshot.clone(),
+        revision: current.revision,
+    });
+    store.present(Some(presented));
+    let error = PersistedService::start(config(), store.clone())
         .await
         .unwrap_err();
     assert!(
-        matches!(error, ServiceError::StaleSealedState { .. }),
-        "a sealed state behind the store's revision must refuse: {error:?}"
+        matches!(
+            error,
+            ServiceError::AuthorityRowsRefused {
+                check: "head-revision",
+                ..
+            }
+        ),
+        "a head behind the store's revision must refuse: {error:?}"
     );
 
     // The refusal left the newer durable state untouched.
+    store.present(None);
     let after = PersistedService::start(config(), store).await.unwrap();
     assert_eq!(after.service().registry().tenant_count(), 2);
 }
@@ -259,27 +277,26 @@ async fn probe_a_refused_commands_effects_never_become_durable() {
     );
 }
 
-/// A complete OLDER sealed state must never become what the system resolves once the store
-/// has moved on.
+/// A complete OLDER head must never become what the system resolves once the store has moved
+/// on (R8 phase 5: the head and rows replace the sealed composite).
 ///
-/// The probe runs the attack twice. First the older state as-is against the newer current
-/// revision. Then the same state with its revision field rewritten to the current one — the
-/// form that only fails because the revision is INSIDE the signed binding; a field merely
-/// beside it could be swapped while every signature still verified. Outcomes are ignored;
-/// the probe asserts what any restored service HOLDS and what the durable store still
-/// resolves — never which error came back.
+/// The probe runs the attack twice, each over the store's current rows: the older head as-is
+/// against the newer current revision, and the same head with its revision field rewritten to
+/// the current one — the form that only fails because the revision is INSIDE the signed head.
+/// Outcomes are ignored; the probe asserts what any started service HOLDS and what the durable
+/// store still resolves — never which error came back.
 #[tokio::test]
 async fn probe_an_older_sealed_state_never_resolves_over_the_newer_durable_state() {
     let store = TestStore::default();
     let operator = OperatorPrincipal::new(OPERATOR).unwrap();
 
-    // Revision 1: one tenant and its application, sealed whole.
-    let older_sealed = {
+    // Revision 1: one tenant and its application, under its signed head.
+    let older = {
         let mut service = PersistedService::start(config(), store.clone())
             .await
             .unwrap();
         genesis_service(&mut service).await;
-        service.seal_state().unwrap()
+        store.authority_view(&operator).await.head.unwrap()
     };
 
     // Revision 2: a second tenant becomes the newer durable content.
@@ -294,22 +311,32 @@ async fn probe_an_older_sealed_state_never_resolves_over_the_newer_durable_state
         .unwrap()
         .revision;
 
-    // The attack: install the older state — as-is, and with its revision rewritten to the
-    // store's current one.
-    let mut rewritten = older_sealed.clone();
-    rewritten.revision = current;
-    for candidate in [&rewritten, &older_sealed] {
-        if let Ok(restored) =
-            PersistedService::restore_sealed_state(config(), &store, candidate).await
-        {
+    // The attack: present the older head — as-is, and with its revision rewritten to the
+    // store's current one — over the current rows.
+    let mut rewritten: serde_json::Value =
+        serde_json::from_slice(&older.snapshot.snapshot_bytes).unwrap();
+    rewritten["revision"] = serde_json::json!(current.0);
+    let rewritten = serde_json::to_vec(&rewritten).unwrap();
+    let rows = store.authority_view(&operator).await;
+    for head_bytes in [rewritten, older.snapshot.snapshot_bytes.clone()] {
+        let mut presented = rows.clone();
+        presented.head = Some(StoredServiceSnapshot {
+            snapshot: ratahq_store::SealedServiceSnapshot {
+                snapshot_bytes: head_bytes,
+            },
+            revision: current,
+        });
+        store.present(Some(presented));
+        if let Ok(restored) = PersistedService::start(config(), store.clone()).await {
             assert_eq!(
-                restored.registry().tenant_count(),
+                restored.service().registry().tenant_count(),
                 2,
-                "an older sealed state must never be what a restore resolves: the store \
-                 holds two tenants, this restored state would serve a different registry"
+                "an older head must never be what a start resolves: the store holds two \
+                 tenants, this started service would serve a different registry"
             );
         }
     }
+    store.present(None);
 
     // And the durable state still resolves the NEWER content, whatever the attack returned.
     let after = PersistedService::start(config(), store).await.unwrap();

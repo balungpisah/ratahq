@@ -226,6 +226,28 @@ impl TestStore {
     fn put_count(&self) -> usize {
         self.state.lock().unwrap().puts
     }
+
+    /// The operator's complete durable authority view: head, entity rows and token rows.
+    async fn authority_view(
+        &self,
+        operator: &OperatorPrincipal,
+    ) -> ratahq_store::AuthoritySnapshot {
+        match self
+            .inner
+            .authority_snapshot(
+                operator,
+                ratahq_store::AuthoritySnapshotLimits {
+                    max_entity_rows: u64::MAX,
+                    max_token_rows: u64::MAX,
+                },
+            )
+            .await
+            .unwrap()
+        {
+            ratahq_store::AuthoritySnapshotRead::Complete(view) => view,
+            other => panic!("unbounded authority read: {other:?}"),
+        }
+    }
 }
 
 impl ServiceStateStore for TestStore {
@@ -384,6 +406,12 @@ impl ServiceStateStore for TestStore {
         }
     }
 
+    async fn authority_start_probe(
+        &self,
+        operator: &OperatorPrincipal,
+    ) -> Result<ratahq_store::AuthorityStartProbe, StoreError> {
+        self.inner.authority_start_probe(operator).await
+    }
     async fn authority_snapshot(
         &self,
         operator: &OperatorPrincipal,
@@ -911,18 +939,57 @@ async fn genesis_time_boundaries_are_explicit() {
     );
 }
 
+/// R8 phase 5: genesis writes every component's rows at revision 1, but changes only the
+/// registry: the identity register is the fresh one, and the client-authority and owner-grant
+/// rows it writes are exactly a fresh start's export of those components.
 #[tokio::test]
 async fn genesis_changes_only_registry_state() {
     let store = TestStore::default();
     let baseline = RataHqService::start(config()).unwrap();
-    let baseline = baseline.seal(SnapshotRevision(1)).unwrap();
-    let mut service = PersistedService::start(config(), store).await.unwrap();
+    let mut service = PersistedService::start(config(), store.clone())
+        .await
+        .unwrap();
     genesis(&mut service).await.unwrap();
-    let after = service.seal_state().unwrap();
 
-    assert_eq!(after.identity, baseline.identity);
-    assert_eq!(after.client_authority, baseline.client_authority);
-    assert_eq!(after.owner_grants, baseline.owner_grants);
-    assert_ne!(after.registry, baseline.registry);
+    assert_eq!(service.service().identity(), baseline.identity());
+    assert_ne!(
+        format!("{:?}", service.service().registry()),
+        format!("{:?}", baseline.registry())
+    );
+    let mut fresh = Vec::new();
+    ratahq_service::client_auth::ClientAuthAuthority::new()
+        .rows(
+            |row| fresh.push((row.collection.to_owned(), row.key, row.value)),
+            |_| panic!("a fresh client authority holds no token"),
+        )
+        .unwrap();
+    ratahq_service::owner_grants::OwnerGrantAuthority::new()
+        .rows(|row| fresh.push((row.collection.to_owned(), row.key, row.value)))
+        .unwrap();
+    fresh.sort();
+    let rows = store
+        .authority_view(&OperatorPrincipal::new(OPERATOR).unwrap())
+        .await;
+    let written: Vec<_> = rows
+        .entities
+        .iter()
+        .filter(|row| {
+            row.collection.starts_with("client/") || row.collection.starts_with("grants/")
+        })
+        .map(|row| {
+            (
+                row.collection.clone(),
+                row.entity_key.clone(),
+                Some(row.value_bytes.clone()),
+            )
+        })
+        .collect();
+    assert_eq!(written, fresh);
+    assert!(
+        rows.entities
+            .iter()
+            .any(|row| row.collection.starts_with("tenancy/"))
+    );
+    assert!(rows.tokens.is_empty());
     assert!(service.service().identity().events().is_empty());
 }

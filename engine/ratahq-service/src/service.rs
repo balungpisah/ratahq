@@ -1,6 +1,7 @@
 //! The owning service holds identity, registry, confidential-workload and owner-grant
 //! authority. Operator provisioning and authenticated consumer commands mutate these components
-//! through tracked seams; sealed publication binds their exact bytes to one durable revision.
+//! through tracked seams; persistence turns each command's touched rows into one durable
+//! authority-row commit bound to one revision (module `authority_rows`).
 
 use std::sync::Arc;
 
@@ -20,7 +21,7 @@ use crate::{
     client_auth::ClientAuthAuthority,
     custody::{ConsumerHistoryCursorMac, CustodyMaterial, ServiceCustody},
     error::ServiceError,
-    owner_grants::{OwnerGrantAuthority, OwnerGrantState},
+    owner_grants::OwnerGrantAuthority,
 };
 
 /// The operator-supplied identity of a running instance, used for configuration and logs.
@@ -186,14 +187,13 @@ pub struct RataHqService {
     pub(crate) core: ReadCore,
     bootstrap: ConstitutionalBootstrap,
     pending_operation: Option<PendingOperation>,
-    /// Which sealed authority components have been mutated since the last staging reset.
-    /// Checkpoint staging resets this before the command runs; every mutating seam sets
-    /// its flag so the candidate seal can reuse the checkpoint's bytes for untouched
-    /// components instead of re-serializing and re-signing them.
+    /// Which authority components have been mutated since the last staging reset.
+    /// [`Self::stage_command`] resets this before the command runs; every mutating seam sets
+    /// its flag, so only touched components become working copies and contribute rows.
     dirty: ComponentTracker,
-    /// Active checkpoint backup during [`Self::stage_command_on_checkpoint`]; `None` outside
-    /// staging. Each mutating seam snapshots its component into this backup before the first
-    /// mutation, so untouched components are neither cloned nor decoded from the checkpoint.
+    /// Active backup during [`Self::stage_command`]; `None` outside staging. Each mutating seam
+    /// snapshots its component into this backup before the first mutation, so untouched
+    /// components are never cloned.
     staging_backup: Option<Box<StagingBackup>>,
 }
 
@@ -206,12 +206,10 @@ pub(crate) struct PendingOperation {
     pub history: ratahq_store::BusinessHistoryWrite,
 }
 
-/// One flag per sealed authority component, set when a service method mutates it.
+/// One flag per authority component, set when a service method mutates it.
 ///
-/// Checkpoint staging resets the tracker before the command runs and reads it before the
-/// candidate is sealed: a `false` flag means the component still equals the checkpoint's
-/// verified decode, so its sealed bytes can be reused without serializing or signing the
-/// live component again.
+/// Staging resets the tracker before the command runs: a `false` flag means the component
+/// still equals the live one, so it has no working copy and contributes no rows.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct ComponentTracker {
     pub identity: bool,
@@ -220,21 +218,8 @@ pub(crate) struct ComponentTracker {
     pub owner_grants: bool,
 }
 
-/// A sealed candidate plus the exact mutated live components it was sealed from.
-///
-/// `unchanged` records which candidate components carry byte-identical copies of the
-/// checkpoint's sealed components. After the durable store acknowledges the candidate's
-/// revision, [`RataHqService::install_staged_candidate`] installs the `Some(...)` fields of
-/// `components` in O(1) with no deserialization and no signature verification.
-pub(crate) struct StagedCandidate {
-    pub candidate: SealedServiceState,
-    // Boxed: the persistence wrapper holds the staged candidate across durable-write awaits,
-    // and an unboxed `LiveComponents` would inflate the async state machine past the stack.
-    pub components: Box<LiveComponents>,
-    pub unchanged: ComponentTracker,
-}
-
-/// Working-copy backups captured on first mutation during [`RataHqService::stage_command_on_checkpoint`].
+/// Pre-command component backups captured on first mutation during
+/// [`RataHqService::stage_command`].
 struct StagingBackup {
     components: LiveComponents,
 }
@@ -284,20 +269,6 @@ impl RataHqService {
         self.core.registry()
     }
 
-    /// Seal all authoritative state under the service's own keys.
-    ///
-    /// Component signatures and a composite binding authenticate all authoritative bytes.
-    ///
-    /// `revision` is the durable store revision this state is anchored to — the one the caller
-    /// last read from or wrote to the store. It is a field of the signed binding, not metadata
-    /// beside it, so restore can refuse a sealed state whose revision is not current: the
-    /// signature proves the four components and this revision were sealed as one.
-    pub fn seal(
-        &self,
-        revision: ratahq_store::SnapshotRevision,
-    ) -> Result<SealedServiceState, ServiceError> {
-        self.core.seal(revision)
-    }
     /// Start the service.
     ///
     /// This is the only constructor. It takes the [`ConstitutionalBootstrap`] returned by
@@ -343,7 +314,7 @@ impl RataHqService {
         self.touch_owner_grants()
     }
 
-    /// Mark one sealed component dirty, preserving its checkpoint value on the first touch
+    /// Mark one authority component dirty, preserving its pre-command value on the first touch
     /// during staging, then return its copy-on-write mutable value. Keeping this sequence in one
     /// helper is important: a mutating seam must capture the pre-command `Arc` before
     /// `Arc::make_mut` can clone it, and subsequent touches must not replace that original.
@@ -399,17 +370,6 @@ impl RataHqService {
             &mut self.dirty.owner_grants,
             backup,
         )
-    }
-
-    /// Snapshot and mark every component dirty before a test fixture reaches component fields
-    /// directly rather than through a tracked seam.
-    #[cfg(test)]
-    pub(crate) fn backup_all_for_test(&mut self) -> Result<(), ServiceError> {
-        self.touch_identity();
-        self.touch_registry();
-        self.touch_client_auth();
-        self.touch_owner_grants();
-        Ok(())
     }
 
     pub(crate) fn stage_pending_operation(
@@ -926,150 +886,22 @@ impl RataHqService {
         Ok((capability, tenant, self.touch_identity()))
     }
 
-    /// Stage one arbitrary service command as a sealed candidate and restore the live checkpoint.
+    /// Stage one arbitrary service command and return live memory to the pre-command state.
     ///
-    /// The command runs against live state, then this method reseals the candidate and
-    /// reinstalls the checkpoint taken before the command. Live memory is therefore back at
-    /// `current_revision` before this returns — it is not left ahead of the store. Persistence
-    /// may await the durable write after this returns: cancellation leaves the live service at
-    /// that checkpoint, while the wrapper remains poisoned until the durable outcome is
-    /// reconciled. The candidate is installed only after the store acknowledges the matching
-    /// revision.
-    ///
-    /// The persistence wrapper stages through [`Self::stage_command_on_checkpoint`] whenever it
-    /// holds the sealed state live memory was decoded from, and falls back to this method
-    /// otherwise (a restored snapshot that does not reseal byte-identically).
-    ///
-    /// Live memory is reinstalled by decode, so the command's change set for the authority-row
-    /// shadow is taken here, from the working copies against the pre-command components.
+    /// Each mutating seam captures the pre-command `Arc` of its component on first touch
+    /// ([`Self::touch_component`]) and marks it dirty; untouched components are never cloned.
+    /// After the command the mutated working copies are swapped aside while the pre-command
+    /// originals return to `self`, so live memory is back at the installed state on every
+    /// return path, before persistence awaits anything. Persistence then takes the command's
+    /// change set from the working copies against the live (pre-command) components, stages
+    /// the integrity advance, and installs the working copies with
+    /// [`Self::install_staged_components`] only after the store acknowledges the revision.
+    /// Cancellation while that write is pending leaves live memory at the pre-command state and
+    /// the wrapper poisoned until the durable outcome is reconciled.
     pub(crate) fn stage_command<Outcome>(
         &mut self,
-        current_revision: ratahq_store::SnapshotRevision,
-        candidate_revision: ratahq_store::SnapshotRevision,
         command: impl FnOnce(&mut Self) -> Result<Outcome, ServiceError>,
-    ) -> Result<
-        (
-            Outcome,
-            SealedServiceState,
-            Option<PendingOperation>,
-            crate::authority_rows::ShadowInput,
-        ),
-        ServiceError,
-    > {
-        let checkpoint = self.seal(current_revision)?;
-        self.pending_operation = None;
-        self.dirty = ComponentTracker::default();
-        let before = LiveComponents {
-            identity: Some(Arc::clone(&self.core.identity)),
-            registry: Some(Arc::clone(&self.core.registry)),
-            client_auth: Some(Arc::clone(&self.core.client_auth)),
-            owner_grants: Some(Arc::clone(&self.core.owner_grants)),
-        };
-        let expected_record_count = self.core.client_auth.contribution_record_count();
-        let genesis_before = self.core.registry.genesis_disposition().cloned();
-
-        let outcome = match command(self) {
-            Ok(outcome) => outcome,
-            Err(error) => {
-                self.reinstall_checkpoint(&checkpoint, current_revision)?;
-                return Err(error);
-            }
-        };
-
-        if self.core.registry.genesis_disposition() != genesis_before.as_ref() {
-            self.reinstall_checkpoint(&checkpoint, current_revision)?;
-            return Err(ServiceError::GenesisDispositionChanged);
-        }
-
-        let candidate = match self.seal(candidate_revision) {
-            Ok(candidate) => candidate,
-            Err(error) => {
-                self.reinstall_checkpoint(&checkpoint, current_revision)?;
-                return Err(error);
-            }
-        };
-        let records = self.take_pending_contributions();
-        let pending_operation = match self.pending_operation.take() {
-            Some(mut pending) => {
-                pending.records = records;
-                pending.expected_record_count = expected_record_count;
-                Some(pending)
-            }
-            None if records.is_empty() => None,
-            None => {
-                self.reinstall_checkpoint(&checkpoint, current_revision)?;
-                return Err(ServiceError::PersistenceFailed {
-                    detail: "contribution records require an atomic operation publication"
-                        .to_owned(),
-                });
-            }
-        };
-        let shadow = match self.take_reference_changes(&before) {
-            Ok(shadow) => shadow,
-            Err(error) => {
-                self.reinstall_checkpoint(&checkpoint, current_revision)?;
-                return Err(error);
-            }
-        };
-        self.reinstall_checkpoint(&checkpoint, current_revision)?;
-        Ok((outcome, candidate, pending_operation, shadow))
-    }
-
-    /// The reference path's change set: every touched live component against its pre-command
-    /// `Arc` in `before`.
-    fn take_reference_changes(
-        &mut self,
-        before: &LiveComponents,
-    ) -> Result<crate::authority_rows::ShadowInput, ServiceError> {
-        let (Some(identity), Some(registry), Some(client_auth), Some(owner_grants)) = (
-            before.identity.as_deref(),
-            before.registry.as_deref(),
-            before.client_auth.as_deref(),
-            before.owner_grants.as_deref(),
-        ) else {
-            return Err(ServiceError::PersistenceFailed {
-                detail: "the reference staging path lost a pre-command component".to_owned(),
-            });
-        };
-        let dirty = self.dirty;
-        let scalars = self.core.client_auth.head_scalars();
-        let changes = crate::authority_rows::take_changes(
-            &crate::authority_rows::ComponentBases {
-                identity,
-                registry,
-                client_auth,
-                owner_grants,
-            },
-            crate::authority_rows::WorkingComponents {
-                identity: dirty.identity.then_some(&mut self.core.identity),
-                registry: dirty.registry.then_some(&mut self.core.registry),
-                client_auth: dirty.client_auth.then_some(&mut self.core.client_auth),
-                owner_grants: dirty.owner_grants.then_some(&mut self.core.owner_grants),
-            },
-        );
-        Ok(crate::authority_rows::ShadowInput { changes, scalars })
-    }
-
-    /// Stage one command exactly as [`Self::stage_command`] does, without re-sealing or
-    /// re-decoding untouched checkpoint components.
-    ///
-    /// `checkpoint` must be the sealed state at the current durable revision whose verified
-    /// decode every live component equals; the persistence wrapper keeps that sealed state for
-    /// exactly this purpose. Each mutating seam captures a backup of its component on first
-    /// mutation and marks its flag in `self.dirty`. Untouched
-    /// components are never cloned, decoded, re-serialized, or re-signed. The mutated working
-    /// copies are then swapped aside while the checkpoint originals return to `self`, so live
-    /// memory is back at the checkpoint on every return path as with [`Self::stage_command`],
-    /// and the returned [`StagedCandidate`] installs in O(1) once the durable write
-    /// acknowledges.
-    pub(crate) fn stage_command_on_checkpoint<Outcome>(
-        &mut self,
-        checkpoint: &mut SealedServiceState,
-        candidate_revision: ratahq_store::SnapshotRevision,
-        command: impl FnOnce(&mut Self) -> Result<Outcome, ServiceError>,
-    ) -> Result<(Outcome, StagedCandidate, Option<PendingOperation>), ServiceError> {
-        // Refuse incompatible checkpoints before running the command.
-        checkpoint.check_stored_capacity()?;
+    ) -> Result<(Outcome, Box<LiveComponents>, Option<PendingOperation>), ServiceError> {
         self.dirty = ComponentTracker::default();
         self.pending_operation = None;
         self.staging_backup = Some(Box::new(StagingBackup {
@@ -1091,18 +923,6 @@ impl RataHqService {
             return Err(ServiceError::GenesisDispositionChanged);
         }
 
-        let dirty = self.dirty;
-        let (candidate, unchanged) =
-            match self
-                .core
-                .seal_from_checkpoint(checkpoint, dirty, candidate_revision)
-            {
-                Ok(sealed) => sealed,
-                Err(error) => {
-                    self.rollback_staging_backup();
-                    return Err(error);
-                }
-            };
         let records = self.take_pending_contributions();
         let pending_operation = match self.pending_operation.take() {
             Some(mut pending) => {
@@ -1119,22 +939,14 @@ impl RataHqService {
                 });
             }
         };
-        // Swap, not discard: the checkpoint components return to live memory exactly as the
-        // error paths above leave them, while the mutated working copies ride along inside
-        // the staged candidate for the O(1) install after durable acknowledgement.
+        // Swap, not discard: the pre-command components return to live memory exactly as the
+        // error paths above leave them, while the mutated working copies ride along with the
+        // staged commit for the O(1) install after durable acknowledgement.
         let components = self.take_staged_components();
-        Ok((
-            outcome,
-            StagedCandidate {
-                candidate,
-                components,
-                unchanged,
-            },
-            pending_operation,
-        ))
+        Ok((outcome, components, pending_operation))
     }
 
-    /// Reinstate any checkpoint originals captured in [`Self::staging_backup`], discarding the
+    /// Reinstate any pre-command originals captured in [`Self::staging_backup`], discarding the
     /// mutated working copies together with any transaction-local pending records.
     fn rollback_staging_backup(&mut self) {
         if let Some(backup) = self.staging_backup.take() {
@@ -1164,13 +976,8 @@ impl RataHqService {
         self.dirty = ComponentTracker::default();
     }
 
-    /// Reinstate the checkpoint originals captured in [`Self::staging_backup`] and return the
+    /// Reinstate the pre-command originals captured in [`Self::staging_backup`] and return the
     /// mutated working copies that replaced them.
-    ///
-    /// Used on the success path of [`Self::stage_command_on_checkpoint`]: live memory goes
-    /// back to the checkpoint while the durable write is awaited, and the returned working
-    /// copies — already mutated by the command — ride inside the staged candidate so the
-    /// acknowledged install needs no decode.
     fn take_staged_components(&mut self) -> Box<LiveComponents> {
         let mut components = self
             .staging_backup
@@ -1195,66 +1002,61 @@ impl RataHqService {
         components
     }
 
-    /// Install a candidate staged by [`Self::stage_command_on_checkpoint`] after its durable
-    /// acknowledgement, and return the sealed state for the wrapper to cache as the next
-    /// checkpoint.
-    ///
-    /// The result equals [`Self::install_sealed_candidate`] on the same candidate: for every
-    /// component whose sealed bytes changed, the already-mutated working copy moves into
-    /// live memory — it is exactly the state those bytes were sealed from — and a component
-    /// whose bytes equal the checkpoint's keeps the checkpoint's live component. The four-
-    /// component binding signature is not re-verified: it authenticates bytes read from
-    /// storage, and this candidate was sealed by this process and never left memory.
-    pub(crate) fn install_staged_candidate(
-        &mut self,
-        staged: StagedCandidate,
-        expected_revision: ratahq_store::SnapshotRevision,
-    ) -> Result<SealedServiceState, ServiceError> {
-        if staged.candidate.revision != expected_revision {
-            return Err(ServiceError::StaleSealedState {
-                detail: format!(
-                    "sealed at revision {} but installation expected revision {}",
-                    staged.candidate.revision, expected_revision
-                ),
-            });
-        }
-        let StagedCandidate {
-            candidate,
-            components,
-            unchanged,
-        } = staged;
+    /// Install the working components a command staged, after its durable acknowledgement.
+    /// Every touched component moves into live memory; an untouched one (`None`) keeps the
+    /// live component.
+    pub(crate) fn install_staged_components(&mut self, components: LiveComponents) {
         let LiveComponents {
             identity,
             registry,
             client_auth,
             owner_grants,
-        } = *components;
-
-        if !unchanged.identity
-            && let Some(identity) = identity
-        {
+        } = components;
+        if let Some(identity) = identity {
             self.core.identity = identity;
         }
-        if !unchanged.registry
-            && let Some(registry) = registry
-        {
+        if let Some(registry) = registry {
             self.core.registry = registry;
         }
         self.discard_pending_contributions();
-        if !unchanged.client_auth
-            && let Some(client_auth) = client_auth
-        {
+        if let Some(client_auth) = client_auth {
             self.core.client_auth = client_auth;
         }
-        if !unchanged.owner_grants
-            && let Some(owner_grants) = owner_grants
-        {
+        if let Some(owner_grants) = owner_grants {
             self.core.owner_grants = owner_grants;
         }
         self.pending_operation = None;
         self.dirty = ComponentTracker::default();
         self.staging_backup = None;
-        Ok(candidate)
+    }
+
+    /// Install the genesis registry candidate after its durable acknowledgement.
+    pub(crate) fn install_genesis_registry(&mut self, registry: ApplicationRegistry) {
+        self.core.registry = Arc::new(registry);
+        self.pending_operation = None;
+        self.dirty = ComponentTracker::default();
+        self.staging_backup = None;
+    }
+
+    /// Install the four components a verified start-up load produced. The caller has verified
+    /// the head, every row, the set, the tokens and the contribution chain head first.
+    pub(crate) fn install_loaded_components(
+        &mut self,
+        loaded: crate::authority_rows::LoadedComponents,
+    ) {
+        let crate::authority_rows::LoadedComponents {
+            identity,
+            registry,
+            client_auth,
+            owner_grants,
+        } = loaded;
+        self.core.identity = Arc::new(identity);
+        self.core.registry = Arc::new(registry);
+        self.core.client_auth = Arc::new(client_auth);
+        self.core.owner_grants = Arc::new(owner_grants);
+        self.pending_operation = None;
+        self.dirty = ComponentTracker::default();
+        self.staging_backup = None;
     }
 
     /// Test-only: every live component, including pending records, for whole-state equality.
@@ -1269,202 +1071,10 @@ impl RataHqService {
             self.pending_operation
         )
     }
-
-    /// Reinstall the checkpoint after a staging failure. A failed reinstall leaves live
-    /// memory uncertain relative to durable state, so it reports as
-    /// [`ServiceError::CheckpointReinstallFailed`] for the persistence wrapper to poison on.
-    fn reinstall_checkpoint(
-        &mut self,
-        checkpoint: &SealedServiceState,
-        current_revision: ratahq_store::SnapshotRevision,
-    ) -> Result<(), ServiceError> {
-        self.install_sealed_candidate(checkpoint, current_revision)
-            .map_err(|error| ServiceError::CheckpointReinstallFailed {
-                detail: error.to_string(),
-            })
-    }
-
-    /// Verify and atomically install every component of a staged service state.
-    ///
-    /// Expected-revision binding stays here, not in the decoder: a candidate is installed only
-    /// at the revision persistence asked for. Cryptographic verification of the four components
-    /// is the private verified-composite decoder.
-    pub(crate) fn install_sealed_candidate(
-        &mut self,
-        sealed: &SealedServiceState,
-        expected_revision: ratahq_store::SnapshotRevision,
-    ) -> Result<(), ServiceError> {
-        if sealed.revision != expected_revision {
-            return Err(ServiceError::StaleSealedState {
-                detail: format!(
-                    "sealed at revision {} but installation expected revision {}",
-                    sealed.revision, expected_revision
-                ),
-            });
-        }
-
-        let verified = VerifiedComposite::decode(&self.core.custody, sealed)?;
-        self.core.identity = Arc::new(verified.identity);
-        self.core.registry = Arc::new(verified.registry);
-        self.core.client_auth = Arc::new(verified.client_auth);
-        self.core.owner_grants = Arc::new(verified.owner_grants);
-        // Pending operation bytes are transaction-local and are never sealed into authority.
-        self.pending_operation = None;
-        self.dirty = ComponentTracker::default();
-        self.staging_backup = None;
-        Ok(())
-    }
-
-    /// Rehydrate a service from sealed state, under freshly established custody.
-    ///
-    /// Custody comes from the operator's configuration, never from the snapshot. Each component
-    /// is verified under the key the operator configured before any of it is installed, and the
-    /// service is only assembled once every component has verified: a partially restored
-    /// service would be a service whose state nobody signed.
-    ///
-    /// # Freshness
-    ///
-    /// Restores are fresh when the store is reachable and the revision is current.
-    /// `current_revision` is the revision the caller has JUST read from the durable store; the
-    /// sealed state refuses unless its own bound revision equals it exactly. An older sealed
-    /// revision would roll durable state back to a complete but superseded one; a sealed
-    /// revision the store has never reached claims a lineage the store does not know. Either
-    /// difference refuses with [`ServiceError::StaleSealedState`]. A caller that cannot reach
-    /// the store cannot supply a current revision, and must refuse rather than call this with a
-    /// guess — there is no argument shape that skips the comparison. The decoder below does not
-    /// perform this check: freshness is this equality, not a property of signature verification.
-    /// The durable contribution chain head must match the sealed count and digest exactly.
-    /// An absent head is accepted only for an empty sealed chain. This O(1) check does not
-    /// replay historical rows; contribution reads query the store and verify returned bytes.
-    pub fn restore_sealed_with_chain_head(
-        config: ServiceConfig,
-        sealed: &SealedServiceState,
-        current_revision: ratahq_store::SnapshotRevision,
-        head: Option<ratahq_store::ContributionChainHead>,
-    ) -> Result<Self, ServiceError> {
-        let service = Self::restore_sealed(config, sealed, current_revision)?;
-        service.core.verify_contribution_chain_head(head.as_ref())?;
-        Ok(service)
-    }
-
-    /// Composite-only restore for the persistence boundary, which verifies the durable chain
-    /// head before returning any service to callers.
-    pub(crate) fn restore_sealed(
-        config: ServiceConfig,
-        sealed: &SealedServiceState,
-        current_revision: ratahq_store::SnapshotRevision,
-    ) -> Result<Self, ServiceError> {
-        let history_retention_seconds = configured_business_history_retention_seconds()?;
-        let custody = ServiceCustody::establish(config.custody)?;
-        let contextual_evidence = crate::contextual_evidence::ContextualEvidence::establish(
-            &custody,
-            &config.contextual_evidence,
-        )?;
-
-        // The freshness anchor: the sealed state names the store revision it was sealed at,
-        // and it must BE the store's current revision — equality, not "not newer". Equality
-        // is what an unreachable store cannot fake, because the caller cannot supply a value
-        // it did not read. This comparison runs first, before decode installs anything.
-        if sealed.revision != current_revision {
-            return Err(ServiceError::StaleSealedState {
-                detail: format!(
-                    "sealed at revision {} but the store is at revision {}",
-                    sealed.revision, current_revision
-                ),
-            });
-        }
-
-        let verified = VerifiedComposite::decode(&custody, sealed)?;
-
-        // This is sound ONLY because `ConstitutionalBootstrap` is a stateless unit type, so a
-        // bootstrap taken from a throwaway register mints the same capabilities as one taken
-        // from the restored register. If a bootstrap ever gains register-bound state, this line
-        // becomes a real defect: it would mint against the wrong register.
-        //
-        // The bootstrap from this construction is dropped: the restored register carries the
-        // state, and the service keeps the bootstrap it needs for minting from the fresh
-        // register below.
-        let (_, bootstrap) = IdentityRegister::new(config.operator, config.handle_key);
-
-        Ok(Self {
-            core: ReadCore {
-                identity: Arc::new(verified.identity),
-                registry: Arc::new(verified.registry),
-                client_auth: Arc::new(verified.client_auth),
-                owner_grants: Arc::new(verified.owner_grants),
-                custody: Arc::new(custody),
-                contextual_evidence: contextual_evidence.map(Arc::new),
-                history_retention_seconds,
-            },
-            bootstrap,
-            pending_operation: None,
-            dirty: ComponentTracker::default(),
-            staging_backup: None,
-        })
-    }
 }
 
-/// Canonical binding over the four sealed component byte vectors and their revision.
-///
-/// Signing and verification use the same helper so a seal cannot cover a different tuple than
-/// restore checks. Identity and registry are still restored under their own configured keys;
-/// client authority and owner grants are authenticated only by this composite binding.
-fn composite_binding_message(
-    identity: &[u8],
-    registry: &[u8],
-    client_authority: &[u8],
-    owner_grants: &[u8],
-    revision: ratahq_store::SnapshotRevision,
-) -> Vec<u8> {
-    crate::state_binding::state_binding_message(
-        [identity, registry, client_authority, owner_grants],
-        revision,
-    )
-}
-
-/// Four components authenticated under configured keys after the composite binding verifies.
-/// Callers separately check the durable revision before decoding.
-struct VerifiedComposite {
-    identity: IdentityRegister,
-    registry: ApplicationRegistry,
-    client_auth: ClientAuthAuthority,
-    owner_grants: OwnerGrantAuthority,
-}
-
-impl VerifiedComposite {
-    fn decode(custody: &ServiceCustody, sealed: &SealedServiceState) -> Result<Self, ServiceError> {
-        sealed.check_stored_capacity()?;
-        // The binding is the only check that can tell a spliced composite from a state that
-        // was actually sealed as one. It is recomputed over the sealed state's OWN revision,
-        // which the signature therefore covers: rewriting the revision to match the store
-        // invalidates the binding. Equality with the store's current revision is a separate
-        // freshness check at restore, not this decoder.
-        custody.state_binding_verifying_key()?.verify_message(
-            &composite_binding_message(
-                &sealed.identity.snapshot,
-                &sealed.registry.snapshot,
-                &sealed.client_authority,
-                &sealed.owner_grants,
-                sealed.revision,
-            ),
-            &sealed.binding_signature_hex,
-        )?;
-        let identity = decode_identity(custody, &sealed.identity)?;
-        let registry = decode_registry(custody, &sealed.registry)?;
-        let client_auth = restore_client_authority(&sealed.client_authority)?;
-        let owner_grants = restore_owner_grants(&sealed.owner_grants)?;
-
-        Ok(Self {
-            identity,
-            registry,
-            client_auth,
-            owner_grants,
-        })
-    }
-}
-
-/// The mutated working copies captured during [`RataHqService::stage_command_on_checkpoint`].
-/// Untouched components remain `None` so staging never clones or decodes them.
+/// The mutated working copies captured during [`RataHqService::stage_command`]. Untouched
+/// components remain `None` so staging never clones them.
 #[derive(Default)]
 pub(crate) struct LiveComponents {
     pub identity: Option<Arc<IdentityRegister>>,
@@ -1473,47 +1083,16 @@ pub(crate) struct LiveComponents {
     pub owner_grants: Option<Arc<OwnerGrantAuthority>>,
 }
 
-fn decode_identity(
-    custody: &ServiceCustody,
-    sealed: &ratahq_identity::snapshot::SealedRegisterSnapshot,
-) -> Result<IdentityRegister, ServiceError> {
-    Ok(IdentityRegister::restore_sealed(
-        sealed,
-        &ratahq_identity::snapshot::SnapshotVerifyingKey::from_configured_hex(
-            &custody.identity_snapshot().verification_key_hex(),
-        )?,
-    )?)
-}
-
-fn decode_registry(
-    custody: &ServiceCustody,
-    sealed: &ratahq_tenancy::snapshot::SealedRegistrySnapshot,
-) -> Result<ApplicationRegistry, ServiceError> {
-    Ok(ApplicationRegistry::restore_sealed(
-        sealed,
-        &custody.registry_verifying()?,
-    )?)
-}
-
 #[cfg(all(test, ratahq_write_path_profile))]
 #[path = "write_path_profile.rs"]
 mod write_path_profile;
 
-fn restore_client_authority(bytes: &[u8]) -> Result<ClientAuthAuthority, ServiceError> {
-    let state = ClientAuthAuthority::decode_sealed_state(bytes)
-        .map_err(|detail| ServiceError::StartRefused { detail })?;
-    Ok(ClientAuthAuthority::restore(state)?)
-}
-
-fn restore_owner_grants(bytes: &[u8]) -> Result<OwnerGrantAuthority, ServiceError> {
-    let state: OwnerGrantState =
-        serde_json::from_slice(bytes).map_err(|error| ServiceError::StartRefused {
-            detail: format!("the bound owner grants did not decode: {error}"),
-        })?;
-    Ok(OwnerGrantAuthority::restore(state)?)
-}
-
-/// Every sealed component of the service's state, signed under the service's keys.
+/// The legacy format-10 sealed composite's wire codec.
+///
+/// R8 phase 5 neither writes nor restores it: the authority rows and their signed format-11
+/// head are the persisted authority, and start-up refuses a stored format-10 composite with a
+/// message that names re-initialisation. The codec remains only until phase 6 deletes the
+/// composite format with its budgets.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SealedServiceState {
     pub identity: ratahq_identity::snapshot::SealedRegisterSnapshot,
@@ -1647,8 +1226,8 @@ impl SealedServiceState {
         })
     }
 
-    /// Decode the complete opaque store payload. Cryptographic and semantic revalidation still
-    /// happens in [`RataHqService::restore_sealed_with_chain_head`] or `install_sealed_candidate`.
+    /// Decode the legacy opaque payload's envelope. Nothing restores it any more: R8 phase 5
+    /// refuses a stored format-10 composite at start-up and names re-initialisation.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, ServiceError> {
         if bytes.len() > ratahq_store::MAX_SERVICE_SNAPSHOT_BYTES {
             return Err(ServiceError::PersistenceFailed {
@@ -1753,12 +1332,97 @@ mod tests {
         }
     }
 
+    /// The legacy format-10 codec still decodes and budgets (until R8 phase 6); these values
+    /// are only its shape, never restored as authority.
+    fn legacy_sealed() -> SealedServiceState {
+        SealedServiceState {
+            identity: ratahq_identity::snapshot::SealedRegisterSnapshot {
+                snapshot: b"{}".to_vec(),
+                signature_hex: "00".repeat(64),
+            },
+            registry: ratahq_tenancy::snapshot::SealedRegistrySnapshot {
+                snapshot: b"{}".to_vec(),
+                signature_hex: "00".repeat(64),
+            },
+            client_authority: b"{}".to_vec(),
+            owner_grants: b"{}".to_vec(),
+            binding_signature_hex: "00".repeat(64),
+            revision: EARLIER,
+        }
+    }
+
+    /// The head and rows a whole-state commit of `service` writes at `revision` from an empty
+    /// authority, exactly as genesis writes them, in store order.
+    fn committed_rows(
+        service: &RataHqService,
+        revision: SnapshotRevision,
+    ) -> (
+        ratahq_store::StoredServiceSnapshot,
+        ratahq_store::AuthoritySnapshot,
+    ) {
+        let mut state = crate::authority_rows::AuthorityState::empty();
+        let mut head = None;
+        for step in 1..=revision.0 {
+            let changes = if step == 1 {
+                crate::authority_rows::full_changes(&crate::authority_rows::ComponentBases::of(
+                    &service.core,
+                ))
+            } else {
+                Ok(Default::default())
+            };
+            let staged = state
+                .stage(
+                    &service.core.custody,
+                    &OperatorPrincipal::new("operator-principal").unwrap(),
+                    SnapshotRevision(step),
+                    crate::authority_rows::CommitInput {
+                        changes,
+                        scalars: service.core.client_auth.head_scalars(),
+                    },
+                )
+                .unwrap();
+            head = Some(staged.head_bytes().to_vec());
+            state.install(staged);
+        }
+        let mut snapshot = state.snapshot();
+        snapshot.head_bytes = head.unwrap();
+        let stored = ratahq_store::StoredServiceSnapshot {
+            snapshot: ratahq_store::SealedServiceSnapshot {
+                snapshot_bytes: snapshot.head_bytes.clone(),
+            },
+            revision,
+        };
+        let rows = ratahq_store::AuthoritySnapshot {
+            head: Some(stored.clone()),
+            entities: snapshot.entities,
+            tokens: snapshot.tokens,
+        };
+        (stored, rows)
+    }
+
+    /// The check a start-up load over `stored` and `rows` refuses with, or `None`.
+    fn load_refusal(
+        service: &RataHqService,
+        stored: &ratahq_store::StoredServiceSnapshot,
+        rows: ratahq_store::AuthoritySnapshot,
+    ) -> Option<&'static str> {
+        crate::authority_rows::verify_and_load(
+            &service.core.custody,
+            "operator-principal",
+            config().handle_key,
+            stored,
+            rows,
+        )
+        .err()
+        .map(|refusal| refusal.check)
+    }
+
     #[test]
     fn refused_staged_contribution_restores_checkpoint_and_discards_pending() {
         let mut service = started();
-        let checkpoint = service.seal(EARLIER).unwrap().to_bytes().unwrap();
+        let checkpoint = service.debug_components();
         let key = "tenant\u{1f}application\u{1f}claim";
-        let outcome = service.stage_command(EARLIER, LATER, |owner| {
+        let outcome = service.stage_command(|owner| {
             owner.client_authority_mut().stage_contribution_record(
                 ratahq_store::ContributionRecordKind::Claim,
                 key.to_owned(),
@@ -1778,10 +1442,7 @@ mod tests {
                 ..
             })
         ));
-        assert_eq!(
-            service.seal(EARLIER).unwrap().to_bytes().unwrap(),
-            checkpoint
-        );
+        assert_eq!(service.debug_components(), checkpoint);
         assert_eq!(
             service.core.client_authority().contribution_record_count(),
             0
@@ -1792,9 +1453,9 @@ mod tests {
     #[test]
     fn contribution_without_atomic_operation_refuses_and_restores_checkpoint() {
         let mut service = started();
-        let checkpoint = service.seal(EARLIER).unwrap().to_bytes().unwrap();
+        let checkpoint = service.debug_components();
         let key = "tenant\u{1f}application\u{1f}claim";
-        let outcome = service.stage_command(EARLIER, LATER, |owner| {
+        let outcome = service.stage_command(|owner| {
             owner.client_authority_mut().stage_contribution_record(
                 ratahq_store::ContributionRecordKind::Claim,
                 key.to_owned(),
@@ -1808,10 +1469,7 @@ mod tests {
             outcome,
             Err(ServiceError::PersistenceFailed { .. })
         ));
-        assert_eq!(
-            service.seal(EARLIER).unwrap().to_bytes().unwrap(),
-            checkpoint
-        );
+        assert_eq!(service.debug_components(), checkpoint);
         assert_eq!(
             service.core.client_authority().contribution_record_count(),
             0
@@ -1819,10 +1477,14 @@ mod tests {
         assert!(service.take_pending_contributions().is_empty());
     }
 
+    /// R8 phase 5: the composite is gone; its splice protection is the set digest. A row of
+    /// one authentic state spliced into another authentic state's rows (each row individually
+    /// valid under the configured keys and revision) refuses, for identity rows and for the
+    /// owner-grant rows alike.
     #[test]
     fn remediation_persist_10_verified_composite_rejects_spliced_components() {
         let empty = started();
-        let first = empty.seal(EARLIER).unwrap();
+        let (first_head, first) = committed_rows(&empty, EARLIER);
         let mut provisioned_service = started();
         let provisioned = provisioned_service
             .provision_identity_membership(IdentityMembershipProvisioning {
@@ -1833,28 +1495,48 @@ mod tests {
                 account_user: "account-one".to_owned(),
             })
             .unwrap();
-        let second = provisioned_service.seal(EARLIER).unwrap();
-        let spliced = SealedServiceState {
-            identity: first.identity.clone(),
-            registry: second.registry.clone(),
-            client_authority: second.client_authority.clone(),
-            owner_grants: second.owner_grants.clone(),
-            binding_signature_hex: second.binding_signature_hex.clone(),
-            revision: second.revision,
-        };
-        let error = match VerifiedComposite::decode(&provisioned_service.core.custody, &spliced) {
-            Ok(_) => panic!("a spliced composite must not decode"),
-            Err(error) => error,
-        };
-        assert!(
-            matches!(error, ServiceError::StateBindingInvalid { .. }),
-            "a spliced composite must not decode: {error:?}"
+        let (second_head, second) = committed_rows(&provisioned_service, EARLIER);
+        assert_eq!(load_refusal(&empty, &first_head, first.clone()), None);
+        assert_eq!(
+            load_refusal(&provisioned_service, &second_head, second.clone()),
+            None
         );
-        VerifiedComposite::decode(&empty.core.custody, &first).unwrap();
-        VerifiedComposite::decode(&provisioned_service.core.custody, &second).unwrap();
+        let splice = |base: &ratahq_store::AuthoritySnapshot,
+                      donor: &ratahq_store::AuthoritySnapshot,
+                      collection: &str| {
+            let mut spliced = base.clone();
+            let donor_row = donor
+                .entities
+                .iter()
+                .find(|row| {
+                    row.collection == collection
+                        && base.entities.iter().any(|kept| {
+                            kept.collection == row.collection
+                                && kept.entity_key == row.entity_key
+                                && kept.value_bytes != row.value_bytes
+                        })
+                })
+                .unwrap()
+                .clone();
+            for row in &mut spliced.entities {
+                if row.collection == donor_row.collection && row.entity_key == donor_row.entity_key
+                {
+                    *row = donor_row.clone();
+                }
+            }
+            spliced
+        };
+        assert_eq!(
+            load_refusal(
+                &provisioned_service,
+                &second_head,
+                splice(&second, &first, "identity/counters")
+            ),
+            Some("set-digest")
+        );
 
-        // The owner-grant component is bound independently: swapping only its bytes between
-        // two same-key, same-revision snapshots refuses in both directions.
+        // The owner-grant rows are covered by the same digest: swapping only them between two
+        // authentic states refuses in both directions.
         let membership = provisioned_service
             .identity()
             .pair_reserving_membership(
@@ -1866,7 +1548,17 @@ mod tests {
             membership_epoch: membership.membership_epoch,
             binding_epoch: membership.binding_epoch,
         };
-        provisioned_service
+        let mut granted_service = started();
+        granted_service
+            .provision_identity_membership(IdentityMembershipProvisioning {
+                application: "app-ledger".to_owned(),
+                tenant: "tenant-north".to_owned(),
+                subject: "person-one".to_owned(),
+                participation_epoch: "epoch-one".to_owned(),
+                account_user: "account-one".to_owned(),
+            })
+            .unwrap();
+        granted_service
             .owner_grants_mut()
             .insert_owner_presentation_grant(
                 crate::owner_grants::StoredOwnerPresentationGrant {
@@ -1884,68 +1576,88 @@ mod tests {
                 0,
             )
             .unwrap();
-        let granted = provisioned_service.seal(EARLIER).unwrap();
-        assert_ne!(granted.owner_grants, second.owner_grants);
-        VerifiedComposite::decode(&provisioned_service.core.custody, &granted).unwrap();
-        for (base, owner_grants) in [
-            (&second, granted.owner_grants.clone()),
-            (&granted, second.owner_grants.clone()),
+        let (granted_head, granted) = committed_rows(&granted_service, EARLIER);
+        assert_eq!(
+            load_refusal(&granted_service, &granted_head, granted.clone()),
+            None
+        );
+        let grant_rows = |rows: &ratahq_store::AuthoritySnapshot| {
+            rows.entities
+                .iter()
+                .filter(|row| row.collection.starts_with("grants/"))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        assert_ne!(grant_rows(&granted), grant_rows(&second));
+        for (head, base, donor) in [
+            (&second_head, &second, &granted),
+            (&granted_head, &granted, &second),
         ] {
-            let spliced = SealedServiceState {
-                owner_grants,
-                ..base.clone()
-            };
-            assert!(
-                matches!(
-                    VerifiedComposite::decode(&provisioned_service.core.custody, &spliced),
-                    Err(ServiceError::StateBindingInvalid { .. })
-                ),
-                "a spliced owner-grant component must not decode"
+            let mut spliced = base.clone();
+            spliced
+                .entities
+                .retain(|row| !row.collection.starts_with("grants/"));
+            spliced.entities.extend(grant_rows(donor));
+            spliced.entities.sort_by_key(ratahq_store::EntityRow::key);
+            // The two grant sets differ in size, so the verified head's count refuses first.
+            assert_ne!(spliced.entities.len(), base.entities.len());
+            assert_eq!(
+                load_refusal(&granted_service, head, spliced),
+                Some("set-count"),
+                "spliced owner-grant rows must not load"
             );
         }
     }
 
+    /// R8 phase 5: a head signed under another state-binding key, rows MACed under another
+    /// integrity secret, and a signature by the configured key over another domain all refuse.
     #[test]
     fn remediation_persist_10_foreign_state_binding_key_refuses_decode() {
         use ed25519_dalek::{Signer, SigningKey};
 
         let service = started();
-        let mut sealed = service.seal(EARLIER).unwrap();
+        let (stored, rows) = committed_rows(&service, EARLIER);
+        assert_eq!(load_refusal(&service, &stored, rows.clone()), None);
         let foreign = RataHqService::start(config_with([8u8; 32])).unwrap();
-        let error = match VerifiedComposite::decode(&foreign.core.custody, &sealed) {
-            Ok(_) => panic!("a foreign state binding key must not decode"),
-            Err(error) => error,
-        };
-        assert!(
-            matches!(error, ServiceError::StateBindingInvalid { .. }),
-            "{error:?}"
+        assert_eq!(
+            load_refusal(&foreign, &stored, rows.clone()),
+            Some("head-signature")
         );
-        VerifiedComposite::decode(&service.core.custody, &sealed).unwrap();
+        let mut other_secret = config();
+        other_secret.custody.authority_integrity = Some([0xa2; 32]);
+        let other_secret = RataHqService::start(other_secret).unwrap();
+        assert_eq!(
+            load_refusal(&other_secret, &stored, rows.clone()),
+            Some("row-mac")
+        );
 
-        // Even the configured key cannot authenticate the new tuple under the old domain.
-        let mut old_domain = composite_binding_message(
-            &sealed.identity.snapshot,
-            &sealed.registry.snapshot,
-            &sealed.client_authority,
-            &sealed.owner_grants,
-            sealed.revision,
+        // Even the configured key cannot authenticate the head under another domain.
+        let mut wire: serde_json::Value =
+            serde_json::from_slice(&stored.snapshot.snapshot_bytes).unwrap();
+        let old_domain = crate::state_binding::state_binding_message(
+            [b"identity", b"registry", b"client", b"grants"],
+            EARLIER,
         );
-        let domain_end = 8 + crate::state_binding::SERVICE_STATE_SIGNING_DOMAIN.len();
-        old_domain[domain_end - 1] = b'6';
-        sealed.binding_signature_hex = hex::encode(
+        wire["signature_hex"] = serde_json::json!(hex::encode(
             SigningKey::from_bytes(&[5u8; 32])
                 .sign(&old_domain)
-                .to_bytes(),
-        );
-        assert!(matches!(
-            VerifiedComposite::decode(&service.core.custody, &sealed),
-            Err(ServiceError::StateBindingInvalid { .. })
+                .to_bytes()
         ));
+        let resigned = ratahq_store::StoredServiceSnapshot {
+            snapshot: ratahq_store::SealedServiceSnapshot {
+                snapshot_bytes: serde_json::to_vec(&wire).unwrap(),
+            },
+            revision: EARLIER,
+        };
+        assert_eq!(
+            load_refusal(&service, &resigned, rows),
+            Some("head-signature")
+        );
     }
 
     #[test]
     fn v9_sealed_state_requires_a_fresh_ledger() {
-        let current = started().seal(EARLIER).unwrap().to_bytes().unwrap();
+        let current = legacy_sealed().to_bytes().unwrap();
         let current: serde_json::Value = serde_json::from_slice(&current).unwrap();
 
         // A three-component v9 envelope is refused at the version gate, before any
@@ -1981,7 +1693,7 @@ mod tests {
     #[test]
     fn oversized_stored_component_is_not_retryable_workload_capacity() {
         use base64::Engine as _;
-        let sealed = started().seal(EARLIER).unwrap();
+        let sealed = legacy_sealed();
         let mut wire: serde_json::Value =
             serde_json::from_slice(&sealed.to_bytes().unwrap()).unwrap();
         wire["owner_grants"] =
@@ -1998,7 +1710,7 @@ mod tests {
 
     #[test]
     fn owner_grants_component_over_cap_refuses_below_ordinary_limit() {
-        let mut sealed = started().seal(EARLIER).unwrap();
+        let mut sealed = legacy_sealed();
         sealed.owner_grants = vec![b' '; crate::snapshot_capacity::OWNER_GRANT_PARTITION_BYTES + 1];
         let total = sealed.identity.snapshot.len()
             + sealed.registry.snapshot.len()
@@ -2021,38 +1733,73 @@ mod tests {
         );
     }
 
+    /// R8 phase 5: freshness is the start-up equality of the head's revision and the store's,
+    /// not a property of the head's signature or tag.
     #[test]
     fn remediation_persist_10_decoder_does_not_absorb_restore_freshness() {
         let service = started();
-        let sealed = service.seal(EARLIER).unwrap();
-        VerifiedComposite::decode(&service.core.custody, &sealed).unwrap();
-        let error = RataHqService::restore_sealed(config(), &sealed, LATER).unwrap_err();
-        assert!(
-            matches!(error, ServiceError::StaleSealedState { .. }),
-            "freshness must remain the restore equality check: {error:?}"
+        let (stored, rows) = committed_rows(&service, EARLIER);
+        assert_eq!(load_refusal(&service, &stored, rows.clone()), None);
+        let later = ratahq_store::StoredServiceSnapshot {
+            revision: LATER,
+            ..stored.clone()
+        };
+        assert_eq!(
+            crate::authority_rows::verify_stored_head(
+                &service.core.custody,
+                "operator-principal",
+                &later
+            )
+            .err()
+            .map(|refusal| refusal.check),
+            Some("head-revision"),
+            "freshness must remain the start-up equality check"
         );
-        RataHqService::restore_sealed(config(), &sealed, EARLIER).unwrap();
+        assert_eq!(load_refusal(&service, &later, rows), Some("head-revision"));
+        crate::authority_rows::verify_stored_head(
+            &service.core.custody,
+            "operator-principal",
+            &stored,
+        )
+        .unwrap();
     }
 
+    /// R8 phase 5: an advance is staged only at the revision after the installed head.
     #[test]
     fn remediation_persist_10_install_still_binds_expected_revision() {
-        let mut service = started();
-        let sealed = service.seal(EARLIER).unwrap();
-        VerifiedComposite::decode(&service.core.custody, &sealed).unwrap();
-        let error = service
-            .install_sealed_candidate(&sealed, LATER)
-            .unwrap_err();
-        assert!(
-            matches!(error, ServiceError::StaleSealedState { .. }),
-            "{error:?}"
-        );
-        service.install_sealed_candidate(&sealed, EARLIER).unwrap();
+        let service = started();
+        let operator = OperatorPrincipal::new("operator-principal").unwrap();
+        let input = || crate::authority_rows::CommitInput {
+            changes: Ok(Default::default()),
+            scalars: service.core.client_auth.head_scalars(),
+        };
+        let mut state = crate::authority_rows::AuthorityState::empty();
+        assert!(matches!(
+            state.stage(&service.core.custody, &operator, LATER, input()),
+            Err(ServiceError::PersistenceFailed { .. })
+        ));
+        let staged = state
+            .stage(&service.core.custody, &operator, EARLIER, input())
+            .unwrap();
+        state.install(staged);
+        assert!(matches!(
+            state.stage(
+                &service.core.custody,
+                &operator,
+                SnapshotRevision(3),
+                input()
+            ),
+            Err(ServiceError::PersistenceFailed { .. })
+        ));
+        state
+            .stage(&service.core.custody, &operator, LATER, input())
+            .unwrap();
     }
 }
 
 #[cfg(test)]
-#[path = "snapshot_capacity_tests.rs"]
-mod snapshot_capacity_tests;
+#[path = "command_cost_tests.rs"]
+mod command_cost_tests;
 
 #[cfg(test)]
 #[path = "adjudication_tests.rs"]
@@ -2101,19 +1848,6 @@ impl ReadCore {
         self.contextual_evidence.as_deref()
     }
 
-    pub(crate) fn verify_contribution_chain_head(
-        &self,
-        head: Option<&ratahq_store::ContributionChainHead>,
-    ) -> Result<(), ServiceError> {
-        self.client_auth
-            .verify_contribution_chain_head(head)
-            .map_err(|error| ServiceError::StartRefused {
-                detail: format!(
-                    "the contribution ledger does not match its sealed authority: {error}"
-                ),
-            })
-    }
-
     /// Read-only view of the identity register.
     pub fn identity(&self) -> &IdentityRegister {
         &self.identity
@@ -2124,203 +1858,8 @@ impl ReadCore {
         self.registry.as_ref().clone()
     }
 
-    /// Seal all authoritative state under the service's own keys.
-    ///
-    /// Component signatures and a composite binding authenticate all authoritative bytes.
-    ///
-    /// `revision` is the durable store revision this state is anchored to — the one the caller
-    /// last read from or wrote to the store. It is a field of the signed binding, not metadata
-    /// beside it, so restore can refuse a sealed state whose revision is not current: the
-    /// signature proves the four components and this revision were sealed as one.
-    pub fn seal(
-        &self,
-        revision: ratahq_store::SnapshotRevision,
-    ) -> Result<SealedServiceState, ServiceError> {
-        self.seal_with_registry(&self.registry, revision)
-    }
-
-    /// Count canonical authority bytes without cloning the growing collections. Identity,
-    /// registry and client authority are metered together against `limit`; the owner-grant
-    /// component's exact length comes from its O(1) ledger and is bounded separately by
-    /// [`crate::snapshot_capacity::OWNER_GRANT_PARTITION_BYTES`], so neither budget can crowd
-    /// out the other. The returned total covers all four components — the exact raw payload
-    /// the seal would publish — and never exceeds the hard publication bound.
-    pub(crate) fn check_snapshot_capacity(
-        &self,
-        registry: &ApplicationRegistry,
-        limit: usize,
-    ) -> Result<usize, ServiceError> {
-        let mut budget = crate::snapshot_capacity::Budget::new(limit);
-        let result = (|| {
-            self.identity.write_snapshot(&mut budget)?;
-            registry.write_snapshot(&mut budget)?;
-            self.client_auth.write_snapshot(&mut budget)
-        })();
-        result.map_err(|_: serde_json::Error| crate::snapshot_capacity::refused(limit))?;
-        let owner_grants = self.owner_grants.serialized_len();
-        if owner_grants > crate::snapshot_capacity::OWNER_GRANT_PARTITION_BYTES {
-            return Err(crate::snapshot_capacity::refused(
-                crate::snapshot_capacity::OWNER_GRANT_PARTITION_BYTES,
-            ));
-        }
-        budget
-            .used()
-            .checked_add(owner_grants)
-            .filter(|total| *total <= crate::snapshot_capacity::MAX_AUTHORITY_BYTES)
-            .ok_or_else(|| {
-                crate::snapshot_capacity::refused(crate::snapshot_capacity::MAX_AUTHORITY_BYTES)
-            })
-    }
-
-    /// Seal a detached registry candidate together with every other authoritative component.
-    pub(crate) fn seal_with_registry(
-        &self,
-        registry: &ApplicationRegistry,
-        revision: ratahq_store::SnapshotRevision,
-    ) -> Result<SealedServiceState, ServiceError> {
-        self.check_snapshot_capacity(registry, crate::snapshot_capacity::MAX_AUTHORITY_BYTES)?;
-        let Self {
-            identity, custody, ..
-        } = self;
-
-        let identity_sealed = identity.seal(custody.identity_snapshot())?;
-        let registry_sealed = registry.seal(custody.registry_snapshot())?;
-        let mut client_authority = Vec::new();
-        self.client_auth
-            .write_snapshot(&mut client_authority)
-            .map_err(|error| ServiceError::StartRefused {
-                detail: format!("the client authority did not serialize: {error}"),
-            })?;
-        let mut owner_grants = Vec::with_capacity(self.owner_grants.serialized_len());
-        self.owner_grants
-            .write_snapshot(&mut owner_grants)
-            .map_err(|error| ServiceError::StartRefused {
-                detail: format!("the owner grants did not serialize: {error}"),
-            })?;
-
-        let binding_signature_hex =
-            custody
-                .state_binding_signer()
-                .sign_message(&composite_binding_message(
-                    &identity_sealed.snapshot,
-                    &registry_sealed.snapshot,
-                    &client_authority,
-                    &owner_grants,
-                    revision,
-                ));
-
-        Ok(SealedServiceState {
-            identity: identity_sealed,
-            registry: registry_sealed,
-            client_authority,
-            owner_grants,
-            binding_signature_hex,
-            revision,
-        })
-    }
-
-    /// Seal the live components as one candidate, reusing the checkpoint's signed bytes for
-    /// every component `dirty` proves was not touched by the command.
-    ///
-    /// A dirty component is sealed exactly as [`Self::seal_with_registry`] seals it; when the
-    /// result still equals the checkpoint's sealed component byte for byte, the mask records
-    /// it as unchanged so the install keeps the checkpoint's live component rather than
-    /// taking an equal-value replacement. The composite binding signature and the sealed
-    /// capacity check cover the whole candidate either way, so the emitted state is
-    /// byte-identical to what [`Self::seal`] would produce for the same live components.
-    fn seal_from_checkpoint(
-        &self,
-        checkpoint: &SealedServiceState,
-        dirty: ComponentTracker,
-        revision: ratahq_store::SnapshotRevision,
-    ) -> Result<(SealedServiceState, ComponentTracker), ServiceError> {
-        let Self {
-            identity, custody, ..
-        } = self;
-        let mut unchanged = ComponentTracker::default();
-
-        let identity = if dirty.identity {
-            let sealed = identity.seal(custody.identity_snapshot())?;
-            unchanged.identity = sealed == checkpoint.identity;
-            sealed
-        } else {
-            unchanged.identity = true;
-            checkpoint.identity.clone()
-        };
-        let registry = if dirty.registry {
-            let sealed = self.registry.seal(custody.registry_snapshot())?;
-            unchanged.registry = sealed == checkpoint.registry;
-            sealed
-        } else {
-            unchanged.registry = true;
-            checkpoint.registry.clone()
-        };
-        let client_authority = if dirty.client_auth {
-            let mut bytes = Vec::new();
-            self.client_auth
-                .write_snapshot(&mut bytes)
-                .map_err(|error| ServiceError::StartRefused {
-                    detail: format!("the client authority did not serialize: {error}"),
-                })?;
-            unchanged.client_auth = bytes == checkpoint.client_authority;
-            bytes
-        } else {
-            unchanged.client_auth = true;
-            checkpoint.client_authority.clone()
-        };
-        let owner_grants = if dirty.owner_grants {
-            let mut bytes = Vec::with_capacity(self.owner_grants.serialized_len());
-            self.owner_grants
-                .write_snapshot(&mut bytes)
-                .map_err(|error| ServiceError::StartRefused {
-                    detail: format!("the owner grants did not serialize: {error}"),
-                })?;
-            unchanged.owner_grants = bytes == checkpoint.owner_grants;
-            bytes
-        } else {
-            unchanged.owner_grants = true;
-            checkpoint.owner_grants.clone()
-        };
-
-        let binding_signature_hex =
-            custody
-                .state_binding_signer()
-                .sign_message(&composite_binding_message(
-                    &identity.snapshot,
-                    &registry.snapshot,
-                    &client_authority,
-                    &owner_grants,
-                    revision,
-                ));
-
-        let candidate = SealedServiceState {
-            identity,
-            registry,
-            client_authority,
-            owner_grants,
-            binding_signature_hex,
-            revision,
-        };
-        // O(1) length summation over already-sealed bytes — exactly the budget
-        // `seal_with_registry` enforces before serializing, without metering a second pass.
-        candidate.check_capacity(crate::snapshot_capacity::MAX_AUTHORITY_BYTES)?;
-        Ok((candidate, unchanged))
-    }
-
     /// Read-only view of the tenant and application registry.
     pub fn registry(&self) -> &ApplicationRegistry {
         &self.registry
-    }
-
-    /// Shadow oracle only: whether the legacy seal of the live components fails to decode, so
-    /// a restart from the composite would refuse this state too.
-    #[cfg(any(test, feature = "authority-shadow-oracle"))]
-    pub(crate) fn legacy_round_trip_refuses(
-        &self,
-        revision: ratahq_store::SnapshotRevision,
-    ) -> bool {
-        self.seal(revision)
-            .and_then(|sealed| VerifiedComposite::decode(&self.custody, &sealed))
-            .is_err()
     }
 }

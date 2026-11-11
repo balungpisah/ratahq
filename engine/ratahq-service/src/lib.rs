@@ -26,11 +26,12 @@
 //! Consumer authority comes from authenticated workload registrations and scoped grants, never
 //! a caller-selected role. Identity provisioning remains an explicit operator operation.
 //!
-//! Every component of [`service::SealedServiceState`] is authenticated before installation.
-//! Identity and registry have component signatures; [`state_binding`] binds those bytes and
-//! the raw client-authority and owner-grant bytes to one durable revision in a four-component
-//! binding. Verification keys come from operator configuration through
-//! [`custody::ServiceCustody`], never from the snapshot.
+//! Every authority row is authenticated before installation (R8 phase 5): each row carries a
+//! MAC under the `authority_integrity` custody secret, and the signed head in the service
+//! snapshot binds the set of rows (a keyed set sum), its count, the revision and the head
+//! scalars. Start-up verifies the head, then every row and the set, before the component
+//! loaders run. Verification keys come from operator configuration through
+//! [`custody::ServiceCustody`], never from the store.
 //!
 //! Signing keys are held, not passed. [`custody::ServiceCustody`] refuses an all-zero
 //! secret and refuses one secret reused across two signing domains, then keeps every signer
@@ -57,27 +58,28 @@
 //!   This is local operator configuration, not external custody or independent governance.
 //!
 //! - **Complete authoritative state survives a restart.** [`persistence::PersistedService`]
-//!   writes one revision-bound composite containing registry, identity, confidential-workload
-//!   and owner-grant authority. Contribution claims and lifecycle events are
-//!   append-only rows published in the same transaction; the client authority seals their chain
-//!   length and head digest instead of copying the ledger. Startup verifies every component and
-//!   the four-component binding, then checks the durable chain head against the sealed count and digest
-//!   in O(1), without replaying historical rows. Contribution reads query the store and verify
-//!   returned row bytes; startup head verification alone does not detect altered historical
-//!   bytes. Subject participation epochs are derived from the first admitted claim row, not
-//!   sealed per subject. The v10 composite encodes all four component snapshots as base64 strings.
-//!   Typed genesis publishes the complete state at revision 1; this snapshot is the sole durable
-//!   revision authority.
+//!   writes each command's changed authority rows (registry, identity, confidential-workload
+//!   and owner-grant authority) and a signed format-11 head in one revision-bound commit.
+//!   Contribution claims and lifecycle events are append-only rows published in the same
+//!   transaction; the head carries their chain length and head digest instead of copying the
+//!   ledger. Startup verifies the head, every row and the set, then checks the durable chain
+//!   head against the head's count and digest in O(1), without replaying historical rows.
+//!   Contribution reads query the store and verify returned row bytes; startup head
+//!   verification alone does not detect altered historical bytes. Subject participation epochs
+//!   are derived from the first admitted claim row, not stored per subject. Typed genesis
+//!   publishes the complete state at revision 1; the head row is the sole durable revision
+//!   authority.
 //!   Idempotency receipts live only in the store's operation table, atomically published with
-//!   the snapshot. Public persisted command methods return exact stored receipts on retry without
-//!   resealing or changing revision; the sealed client authority contains no per-operation map.
+//!   the head. Public persisted command methods return exact stored receipts on retry without
+//!   writing rows or changing revision; the client authority contains no per-operation map.
 //!
-//! - **The restore freshness anchor depends on the store.** The whole-state binding signs the
-//!   store revision the state was sealed at, and
-//!   [`service::RataHqService::restore_sealed_with_chain_head`] refuses any sealed state whose revision is not
-//!   the store's current one. That claim is exactly: restores are fresh when the store is
-//!   reachable and the revision is current. It is not more: with the store unreachable a
-//!   restore refuses rather than skipping the check, and a writer that bypasses the store's
+//! - **The restore freshness anchor depends on the store.** The signed head carries the store
+//!   revision it was written at, and [`persistence::PersistedService::start`] refuses any head
+//!   whose revision is not the store's current one. That claim is exactly: restores are fresh
+//!   when the store is reachable and the revision is current. It is not more: with the store
+//!   unreachable start-up refuses rather than skipping the check, a complete older head with
+//!   its complete row set still verifies (whole-authority rollback is out of scope), and a
+//!   writer that bypasses the store's
 //!   revision fence (direct SQL that does not advance the revision) can make a read-back
 //!   "current" revision wrong — the fence binds cooperative writers only.
 //!

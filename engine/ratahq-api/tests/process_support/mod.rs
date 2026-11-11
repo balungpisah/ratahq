@@ -1437,6 +1437,8 @@ pub(crate) fn write_fixture_files(root: &Path, address: &str, names: &Names, now
         "history_cursor_secret": hex(&[4; 32]),
         "state_binding": hex(&[5; 32]),
         "registry_snapshot": hex(&[6; 32]),
+        // R8 phase 5: the authority rows are the persisted authority; start refuses without it.
+        "authority_integrity": hex(&[0xa1; 32]),
         "handle_derivation_key": format!("handle-key-fixture-{}", names.suffix),
     }))
     .unwrap();

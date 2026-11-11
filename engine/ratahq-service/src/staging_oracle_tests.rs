@@ -1,15 +1,16 @@
-//! Regression oracle for checkpoint-reusing staging.
+//! Regression oracle for the staged authority-row commit path (R8 phase 5).
 //!
-//! Two persisted services over separate in-memory stores run one scripted command sequence:
-//! `fast` stages through `stage_command_on_checkpoint`/`install_staged_candidate`, and
-//! `reference` is forced through the original seal → reinstall → install path. Sealing is
-//! deterministic (canonical JSON over ordered maps, deterministic Ed25519, caller-supplied
-//! token entropy and clock), so after every step the two must agree exactly on the returned
-//! outcome, the durable snapshot bytes and revision, every operation receipt, every
-//! contribution row, the chain head, and the journal events — and on every live in-memory
-//! component, including the event log that no seal covers. The fast
-//! service's cached checkpoint must also be byte-identical to its durable snapshot and decode
-//! to exactly its live state.
+//! Two persisted services over separate in-memory stores run one scripted command sequence
+//! through the single staging path (`stage_command` → change capture → integrity advance →
+//! `install_staged_components`). The phase-4 reference path (seal → reinstall → install) is
+//! gone with the composite; what remains to prove is that the path is deterministic
+//! (canonical JSON row values over ordered maps, deterministic HMAC and Ed25519,
+//! caller-supplied token entropy and clock), because exact head readback after an ambiguous
+//! commit depends on it. After every step the two must agree exactly on the returned outcome,
+//! the durable head bytes and revision, every operation receipt, every contribution row, the
+//! chain head, and the journal events — and on every live in-memory component. The durable
+//! head must also be the head the writer's integrity state installed; the persistence oracle
+//! separately loads the store's rows back to the live state after every commit.
 
 #![allow(clippy::unwrap_used)]
 
@@ -52,10 +53,9 @@ impl Pair {
         let fast = PersistedService::start(config(), fast_store.clone())
             .await
             .unwrap();
-        let mut reference = PersistedService::start(config(), reference_store.clone())
+        let reference = PersistedService::start(config(), reference_store.clone())
             .await
             .unwrap();
-        reference.reference_staging = true;
         Self {
             fast,
             reference,
@@ -128,8 +128,8 @@ impl Pair {
             self.durable(&self.reference_store).await,
             "durable state diverged at {label}"
         );
-        // The fast path's checkpoint is the durable snapshot and live memory is its decode.
-        if let (Some(checkpoint), Some(revision)) = (&self.fast.checkpoint, self.fast.revision) {
+        // The durable head is the head the writer's integrity state installed.
+        if let Some(revision) = self.fast.revision {
             let operator = ratahq_engine::OperatorPrincipal::new(OPERATOR).unwrap();
             let stored = self
                 .fast_store
@@ -137,17 +137,11 @@ impl Pair {
                 .await
                 .unwrap()
                 .unwrap();
-            assert_eq!(stored.revision, revision, "checkpoint revision at {label}");
+            assert_eq!(stored.revision, revision, "head revision at {label}");
             assert_eq!(
                 stored.snapshot.snapshot_bytes,
-                checkpoint.to_bytes().unwrap(),
-                "checkpoint bytes differ from the durable snapshot at {label}"
-            );
-            let decoded = RataHqService::restore_sealed(config(), checkpoint, revision).unwrap();
-            assert_eq!(
-                decoded.debug_components(),
-                self.fast.service.debug_components(),
-                "live memory is not the checkpoint's decode at {label}"
+                self.fast.authority_shadow().snapshot().head_bytes,
+                "the durable head differs from the installed head at {label}"
             );
         }
     }
@@ -845,10 +839,7 @@ async fn checkpoint_staging_is_byte_identical_to_the_reference_path() {
     let before_refusal = (
         format!("{:?}", pair.fast.service().core.owner_grants()),
         format!("{:?}", pair.reference.service().core.owner_grants()),
-        pair.fast
-            .checkpoint
-            .as_ref()
-            .map(|checkpoint| checkpoint.to_bytes().unwrap()),
+        pair.fast.authority_shadow().fingerprint(),
         pair.durable(&pair.fast_store).await,
         pair.durable(&pair.reference_store).await,
     );
@@ -868,10 +859,7 @@ async fn checkpoint_staging_is_byte_identical_to_the_reference_path() {
         (
             format!("{:?}", pair.fast.service().core.owner_grants()),
             format!("{:?}", pair.reference.service().core.owner_grants()),
-            pair.fast
-                .checkpoint
-                .as_ref()
-                .map(|checkpoint| checkpoint.to_bytes().unwrap()),
+            pair.fast.authority_shadow().fingerprint(),
             pair.durable(&pair.fast_store).await,
             pair.durable(&pair.reference_store).await,
         ),
@@ -937,12 +925,12 @@ async fn checkpoint_staging_is_byte_identical_to_the_reference_path() {
         )
         .await);
 
-    // Restart both from durable state: the fast service must reuse the stored snapshot as its
-    // checkpoint (it reseals byte-identically) and keep agreeing with the reference path.
+    // Restart both from durable state: each loads its verified rows (the persistence oracle
+    // checks the load equals the stored rows) and they keep agreeing.
     let mut pair = pair.restart().await;
     assert!(
-        pair.fast.checkpoint.is_some(),
-        "a restored snapshot that reseals exactly must be reused as the staging checkpoint"
+        pair.fast.revision().is_some(),
+        "a restart must load the durable head and continue from its revision"
     );
     pair.compare("restart", String::new(), String::new()).await;
     step!(pair, "token after restart", |service| exchange(

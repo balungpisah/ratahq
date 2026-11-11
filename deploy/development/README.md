@@ -20,25 +20,20 @@ killed inside its own cgroup rather than by the kernel choosing a victim. Measur
 of the release images is an order of magnitude below these ceilings;
 `scripts/production-consumer/check-packaging.sh` asserts them on the rendered configuration.
 
-## Authority rows during the dual-write phase
+## Authority rows
 
-With `authority_integrity` configured, each authority commit writes the sealed composite and
-authenticated entity/token rows in one transaction. Startup verifies the rows and requires
-them to match the composite; the composite remains the authority during this phase. Retain
-the same custody secret across restarts. Removing or changing it when durable rows exist
-refuses startup.
+The authority is stored as rows. Each commit writes its entity and token rows, the signed head
+(as `service_snapshots.snapshot_bytes`) and the operation in one transaction. Startup verifies
+the head, every row, the row set and the tokens before it serves anything; any failure refuses
+the start and names the failing check.
 
-A legacy composite with no row head is bootstrapped in bounded commits. An interrupted
-bootstrap resumes on the next start. Existing rows without their head produce a warning
-when repaired from the composite; do not remove a head to bypass a failed integrity check.
-Other integrity failures require investigation and recovery from a consistent backup.
+The `authority_integrity` custody secret is mandatory: without it the service does not start.
+Do not change or remove it while the database holds rows; the rows would no longer verify.
 
-Do not roll back to a binary that writes only the composite after enabling dual writes.
-That binary can advance the composite while leaving the rows behind, so the next dual-write
-startup refuses. Keep a dual-write-capable backend during a UI rollback, or restore a
-consistent database and matching custody bundle through the established recovery procedure.
-The later row-authority cutover removes headless bootstrap repair; these instructions apply
-only while the composite is authoritative.
+A database written before this change (a composite snapshot, or the dual-write rows of the
+previous build) does not start and names re-initialisation. Initialise the development
+database again; nothing is migrated. An integrity failure on a current database needs
+investigation and recovery from a consistent backup with its matching custody bundle.
 
 ## Business history and applicant status
 

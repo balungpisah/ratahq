@@ -81,7 +81,12 @@ boundaries:
   there is no current membership, the platform cannot automatically create a replacement
   person under that key. An operator rejoin follows the original person's membership
   lineage and retains the declaration. Unresolved merge/split provenance fails closed.
-- **Persistence**: `Store` composes `ServiceStateStore`, `ContributionLedgerStore`,
+- **Persistence**: the service authority is stored as rows. Each commit writes its
+  entity and token rows, the signed format-11 head (as `service_snapshots.snapshot_bytes`)
+  and the operation in one `commit_authority` transaction; the head's keyed set digest
+  covers the entity rows, and token rows carry their own MAC. The `authority_integrity`
+  custody secret is mandatory.
+  `Store` composes `ServiceStateStore`, `ContributionLedgerStore`,
   and `EvidenceV2Store`; engine artifacts and the global journal are the separate
   `EngineArtifactStore` capability, bounded explicitly where needed. Both adapters
   implement all four. Each method belongs to one domain trait; concrete adapter
@@ -182,11 +187,16 @@ boundaries:
   cannot apply; both cases retain snapshot locking and whole-transaction rollback.
   Dispute and operation single-row reads retain no store-revision fence; their fetched row
   may precede or follow an overlapping write, with current authority checked at release.
-- **Startup**: restore verifies the sealed snapshot and contribution chain head only.
+- **Startup**: start-up is the only restore. It reads the store's start probe, then the
+  head (format 11, operator, signature, revision), then the entity and token rows in one
+  consistent bounded read; it verifies every row, the set count and digest, the tokens and
+  their per-client bounds, refuses business history above the head revision, and checks the
+  contribution chain head against the head's scalars. Only then does it install and publish.
+  Without a head, any entity row, token row, contribution record, operation receipt or
+  history row refuses the start. A format-10 composite or an earlier row store refuses and
+  names re-initialisation; nothing is migrated.
   Registration archives and business history are written atomically with each
-  live operation, never reconstructed at boot. Composite format 10 restores only
-  client authority version 12 and owner grants version 1; every other version is
-  refused, not migrated.
+  live operation, never reconstructed at boot.
   Business-history and registration-archive validators accept only
   `atomic-operation` provenance; explicitly retired backfill rows are refused,
   not relabeled.

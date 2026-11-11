@@ -13,10 +13,7 @@
 //! see the crate documentation's residual-floor section.
 
 use ratahq_identity::snapshot::SnapshotSigner as IdentitySnapshotSigner;
-use ratahq_tenancy::{
-    domain::TenantId,
-    snapshot::{RegistrySnapshotSigner, RegistrySnapshotVerifyingKey},
-};
+use ratahq_tenancy::{domain::TenantId, snapshot::RegistrySnapshotSigner};
 
 use ed25519_dalek::SigningKey;
 use sha2::{Digest, Sha256};
@@ -186,7 +183,10 @@ pub struct ServiceCustody {
     /// Held, not expanded at startup: tenants are onboarded while the service runs, and each
     /// derives its keys on first use.
     evidence_master: Option<[u8; 32]>,
-    authority_integrity: crate::authority_integrity::AuthorityIntegrityKeys,
+    /// `None` when the custody bundle carries no `authority_integrity` secret: a persisted
+    /// service then refuses to start (`integrity-secret`), because the authority rows can be
+    /// neither written nor verified without it.
+    authority_integrity: Option<crate::authority_integrity::AuthorityIntegrityKeys>,
 }
 
 /// A capability for authenticating opaque consumer-history cursor material.
@@ -319,10 +319,10 @@ impl ServiceCustody {
             RegistrySnapshotSigner::from_custody_secret(material.registry_snapshot);
         let history_cursor_key = derive_history_cursor_key(material.history_cursor_secret);
         let subject_session_key = derive_subject_session_key(material.history_cursor_secret);
-        let authority_integrity = match &material.authority_integrity {
-            Some(secret) => crate::authority_integrity::AuthorityIntegrityKeys::from_secret(secret),
-            None => crate::authority_integrity::AuthorityIntegrityKeys::process_local()?,
-        };
+        let authority_integrity = material
+            .authority_integrity
+            .as_ref()
+            .map(crate::authority_integrity::AuthorityIntegrityKeys::from_secret);
 
         Ok(Self {
             identity_snapshot,
@@ -339,34 +339,19 @@ impl ServiceCustody {
 
     pub(crate) fn authority_integrity(
         &self,
-    ) -> &crate::authority_integrity::AuthorityIntegrityKeys {
-        &self.authority_integrity
-    }
-
-    pub(crate) fn identity_snapshot(&self) -> &IdentitySnapshotSigner {
-        &self.identity_snapshot
+    ) -> Option<&crate::authority_integrity::AuthorityIntegrityKeys> {
+        self.authority_integrity.as_ref()
     }
 
     pub(crate) fn state_binding_signer(&self) -> &StateBindingSigner {
         &self.state_binding
     }
 
-    /// The state binding verification key, for verifying a sealed composite on restore.
+    /// The state binding verification key, for verifying the authority head on start-up.
     pub(crate) fn state_binding_verifying_key(
         &self,
     ) -> Result<StateBindingVerifyingKey, ServiceError> {
         StateBindingVerifyingKey::from_configured_hex(&self.state_binding.verification_key_hex())
-    }
-
-    pub(crate) fn registry_snapshot(&self) -> &RegistrySnapshotSigner {
-        &self.registry_snapshot
-    }
-
-    /// The registry verification key, for verifying a sealed registry on restore.
-    pub(crate) fn registry_verifying(&self) -> Result<RegistrySnapshotVerifyingKey, ServiceError> {
-        Ok(RegistrySnapshotVerifyingKey::from_configured_hex(
-            &self.registry_snapshot.verification_key_hex(),
-        )?)
     }
 
     /// The MAC key for consumer history cursors. This key is derived from operator-supplied
@@ -918,14 +903,24 @@ mod authority_integrity_custody_tests {
         );
     }
 
+    /// R8 phase 5: there is no process-local key any more. Custody without the secret holds no
+    /// integrity keys at all, which a persisted start refuses as `integrity-secret`
+    /// (`tests/authority_dual_write.rs`); configured keys stay redacted.
     #[test]
-    fn an_absent_authority_integrity_secret_keys_the_shadow_per_process() {
+    fn an_absent_authority_integrity_secret_holds_no_keys_and_refuses() {
         let mut absent = tests::material();
         absent.authority_integrity = None;
         let first = ServiceCustody::establish(absent).unwrap();
-        assert!(first.authority_integrity().is_ephemeral());
+        assert!(first.authority_integrity().is_none());
+        assert!(matches!(
+            crate::authority_rows::integrity_keys(&first),
+            Err(ServiceError::AuthorityRowsRefused {
+                check: "integrity-secret",
+                ..
+            })
+        ));
         let configured = ServiceCustody::establish(tests::material()).unwrap();
-        assert!(!configured.authority_integrity().is_ephemeral());
+        assert!(configured.authority_integrity().is_some());
         let rendered = format!("{:?}", configured.authority_integrity());
         assert!(rendered.contains("<redacted>"), "{rendered}");
     }
