@@ -1427,7 +1427,9 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::super::InMemoryStore;
-    use crate::conformance::support::projection_fields;
+    use crate::conformance::support::{
+        OperationWrite, commit_operation, projection_fields, publish_head,
+    };
     use crate::*;
     use ratahq_engine::OperatorPrincipal;
 
@@ -1445,8 +1447,7 @@ mod tests {
     async fn atomic_late_failure_rolls_back_expired_operation_release() {
         let store = InMemoryStore::new();
         let principal = operator("operator-history-late-rollback");
-        store
-            .put_service_snapshot(&principal, &sealed(b"history-state-1"), None)
+        publish_head(&store, &principal, &sealed(b"history-state-1"), None)
             .await
             .unwrap();
         let old_key = OperationKey {
@@ -1471,20 +1472,20 @@ mod tests {
             record_bytes: b"claim-bytes".to_vec(),
             projection: Some(projection_fields()),
         };
-        store
-            .put_service_snapshot_and_operation(
-                &principal,
-                ServiceOperationWrite {
-                    snapshot: &sealed(b"history-state-2"),
-                    expected: SnapshotRevision(1),
-                    operation: &old_operation,
-                    prune_before_unix_seconds: 0,
-                    records: std::slice::from_ref(&record),
-                    expected_record_count: 0,
-                },
-            )
-            .await
-            .unwrap();
+        commit_operation(
+            &store,
+            &principal,
+            OperationWrite {
+                head: &sealed(b"history-state-2"),
+                expected: SnapshotRevision(1),
+                operation: &old_operation,
+                prune_before_unix_seconds: 0,
+                records: std::slice::from_ref(&record),
+                expected_record_count: 0,
+            },
+        )
+        .await
+        .unwrap();
 
         // Corrupt only the stored witness. The late chain validation occurs after the expired
         // operation-id binding would be released on a non-transactional implementation.
@@ -1508,19 +1509,19 @@ mod tests {
             result_bytes: b"new-result".to_vec(),
         };
         assert!(matches!(
-            store
-                .put_service_snapshot_and_operation(
-                    &principal,
-                    ServiceOperationWrite {
-                        snapshot: &sealed(b"history-state-3"),
-                        expected: SnapshotRevision(2),
-                        operation: &new_operation,
-                        prune_before_unix_seconds: 2,
-                        records: &[],
-                        expected_record_count: 1,
-                    },
-                )
-                .await,
+            commit_operation(
+                &store,
+                &principal,
+                OperationWrite {
+                    head: &sealed(b"history-state-3"),
+                    expected: SnapshotRevision(2),
+                    operation: &new_operation,
+                    prune_before_unix_seconds: 2,
+                    records: &[],
+                    expected_record_count: 1,
+                },
+            )
+            .await,
             Err(StoreError::Backend { .. })
         ));
         assert!(

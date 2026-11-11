@@ -1,7 +1,8 @@
 //! Business history: scope visibility, cursors, bounded scan windows, retention and atomicity.
 
 use super::support::{
-    Ctx, Outcome, history_event, operation, operator, sealed, tenant, workload, write,
+    Ctx, Outcome, commit_operation_with_history, history_event, operation, operator, publish_head,
+    sealed, tenant, workload, write,
 };
 use crate::{
     BusinessEventKind, BusinessHistoryEvent, BusinessHistoryQuery, BusinessHistoryWrite,
@@ -56,8 +57,7 @@ async fn all_pages<S: Store>(
 /// visible to a query whose scope contains it: its own workload, or its tenant.
 pub async fn check_history_rows_are_workload_scoped<S: Store>(store: &S) -> Outcome {
     let principal = operator("operator-history-scope")?;
-    store
-        .put_service_snapshot(&principal, &sealed(b"history-scope"), None)
+    publish_head(store, &principal, &sealed(b"history-scope"), None)
         .await
         .ctx("genesis")?;
     let own = workload("client.one", "application.one", "tenant.one");
@@ -77,17 +77,17 @@ pub async fn check_history_rows_are_workload_scoped<S: Store>(store: &S) -> Outc
         "a tenant-scoped row is refused on append: {refused:?}"
     );
     let op = operation("history-scope", "history-scope", 'a', 100);
-    let refused = store
-        .put_service_snapshot_and_operation_with_history(
-            &principal,
-            write(&sealed(b"history-scope-2"), 1, &op, 0, &[], 0),
-            &BusinessHistoryWrite {
-                events: vec![tenant_row.clone()],
-                retention_before_unix_seconds: 0,
-                registration_archive: None,
-            },
-        )
-        .await;
+    let refused = commit_operation_with_history(
+        store,
+        &principal,
+        write(&sealed(b"history-scope-2"), 1, &op, 0, &[], 0),
+        &BusinessHistoryWrite {
+            events: vec![tenant_row.clone()],
+            retention_before_unix_seconds: 0,
+            registration_archive: None,
+        },
+    )
+    .await;
     ensure!(
         matches!(refused, Err(StoreError::RecordRefused { .. })),
         "a tenant-scoped row is refused in an atomic commit: {refused:?}"
@@ -221,8 +221,7 @@ pub async fn check_business_history_selective_filters_scan_bounded_windows<S: St
     store: &S,
 ) -> Outcome {
     let principal = operator("operator-history-scan-window")?;
-    store
-        .put_service_snapshot(&principal, &sealed(b"history-scan-window"), None)
+    publish_head(store, &principal, &sealed(b"history-scan-window"), None)
         .await
         .ctx("genesis")?;
     let window = MAX_BUSINESS_HISTORY_SCAN_WINDOW;
@@ -370,30 +369,29 @@ pub async fn check_business_history_reads_apply_retention_cutoff<S: Store>(store
         200,
         BusinessEventKind::LifecycleChanged,
     );
-    store
-        .put_service_snapshot(&principal, &sealed(b"retention-state-1"), None)
+    publish_head(store, &principal, &sealed(b"retention-state-1"), None)
         .await
         .ctx("genesis")?;
-    store
-        .put_service_snapshot(
-            &principal,
-            &sealed(b"retention-state-2"),
-            Some(SnapshotRevision(1)),
-        )
-        .await
-        .ctx("second snapshot")?;
+    publish_head(
+        store,
+        &principal,
+        &sealed(b"retention-state-2"),
+        Some(SnapshotRevision(1)),
+    )
+    .await
+    .ctx("second snapshot")?;
     store
         .append_business_history(&principal, &[old.clone(), current.clone()], 0)
         .await
         .ctx("append")?;
-    store
-        .put_service_snapshot(
-            &principal,
-            &sealed(b"retention-state-3"),
-            Some(SnapshotRevision(2)),
-        )
-        .await
-        .ctx("third snapshot")?;
+    publish_head(
+        store,
+        &principal,
+        &sealed(b"retention-state-3"),
+        Some(SnapshotRevision(2)),
+    )
+    .await
+    .ctx("third snapshot")?;
     let retained = BusinessHistoryQuery {
         retention_before_unix_seconds: 150,
         ..query(tenant("tenant-history-retention"), 50)
@@ -607,8 +605,7 @@ pub async fn check_atomic_history_conflict_keeps_snapshot_operation_and_rows<S: 
     store: &S,
 ) -> Outcome {
     let principal = operator("operator-history-publish")?;
-    store
-        .put_service_snapshot(&principal, &sealed(b"history-state-1"), None)
+    publish_head(store, &principal, &sealed(b"history-state-1"), None)
         .await
         .ctx("genesis")?;
     let scope = workload("client.one", "application.one", "tenant-history");
@@ -619,18 +616,18 @@ pub async fn check_atomic_history_conflict_keeps_snapshot_operation_and_rows<S: 
         100,
         BusinessEventKind::ClaimSubmitted,
     );
-    store
-        .put_service_snapshot_and_operation_with_history(
-            &principal,
-            write(&sealed(b"history-state-2"), 1, &first, 0, &[], 0),
-            &BusinessHistoryWrite {
-                events: vec![event.clone()],
-                retention_before_unix_seconds: 0,
-                registration_archive: None,
-            },
-        )
-        .await
-        .ctx("first commit")?;
+    commit_operation_with_history(
+        store,
+        &principal,
+        write(&sealed(b"history-state-2"), 1, &first, 0, &[], 0),
+        &BusinessHistoryWrite {
+            events: vec![event.clone()],
+            retention_before_unix_seconds: 0,
+            registration_archive: None,
+        },
+    )
+    .await
+    .ctx("first commit")?;
     let second = operation("history-op-2", "operation-history-2", 'b', 101);
     let second_event = history_event(
         "event-history-publish-2",
@@ -638,17 +635,17 @@ pub async fn check_atomic_history_conflict_keeps_snapshot_operation_and_rows<S: 
         101,
         BusinessEventKind::ClaimSubmitted,
     );
-    let refused = store
-        .put_service_snapshot_and_operation_with_history(
-            &principal,
-            write(&sealed(b"history-state-3"), 2, &second, 0, &[], 0),
-            &BusinessHistoryWrite {
-                events: vec![second_event, event],
-                retention_before_unix_seconds: 0,
-                registration_archive: None,
-            },
-        )
-        .await;
+    let refused = commit_operation_with_history(
+        store,
+        &principal,
+        write(&sealed(b"history-state-3"), 2, &second, 0, &[], 0),
+        &BusinessHistoryWrite {
+            events: vec![second_event, event],
+            retention_before_unix_seconds: 0,
+            registration_archive: None,
+        },
+    )
+    .await;
     ensure!(
         matches!(refused, Err(StoreError::IdempotencyConflict { .. })),
         "a repeated history id refuses the commit: {refused:?}"

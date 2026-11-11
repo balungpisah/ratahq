@@ -8,8 +8,8 @@ use ratahq_engine::OperatorPrincipal;
 use sha2::{Digest, Sha256};
 
 use super::support::{
-    Ctx, Outcome, history_event, journal_all, operation, operator, projection_query, record,
-    sealed, workload, write,
+    Ctx, Outcome, commit_operation, commit_operation_with_history, history_event, journal_all,
+    operation, operator, projection_query, publish_head, record, sealed, workload, write,
 };
 use crate::{
     AtomicServiceOperationOutcome, AuthorityCommit, AuthoritySnapshot, AuthoritySnapshotLimits,
@@ -1818,8 +1818,7 @@ pub async fn check_authority_start_probe_reports_receipts_and_highest_history_re
     store: &S,
 ) -> Outcome {
     let principal = operator("operator-probe-revisions")?;
-    store
-        .put_service_snapshot(&principal, &sealed(b"probe-1"), None)
+    publish_head(store, &principal, &sealed(b"probe-1"), None)
         .await
         .ctx("genesis")?;
     ensure_eq!(
@@ -1828,37 +1827,41 @@ pub async fn check_authority_start_probe_reports_receipts_and_highest_history_re
         "a head alone reports no receipt and no history"
     );
     let first = operation("probe-op-1", "probe.op.1", 'a', 100);
-    store
-        .put_service_snapshot_and_operation(
-            &principal,
-            write(&sealed(b"probe-2"), 1, &first, 0, &[], 0),
-        )
-        .await
-        .ctx("receipt without history")?;
+    commit_operation(
+        store,
+        &principal,
+        write(&sealed(b"probe-2"), 1, &first, 0, &[], 0),
+    )
+    .await
+    .ctx("receipt without history")?;
     ensure_eq!(
         start_probe(store, &principal, "receipts only").await?,
         probe(None, true),
         "receipts only"
     );
     let second = operation("probe-op-2", "probe.op.2", 'b', 101);
-    store
-        .put_service_snapshot_and_operation_with_history(
-            &principal,
-            write(&sealed(b"probe-3"), 2, &second, 0, &[], 0),
-            &probe_history(&["probe-r3-a", "probe-r3-b"]),
-        )
-        .await
-        .ctx("history at revision 3")?;
+    commit_operation_with_history(
+        store,
+        &principal,
+        write(&sealed(b"probe-3"), 2, &second, 0, &[], 0),
+        &probe_history(&["probe-r3-a", "probe-r3-b"]),
+    )
+    .await
+    .ctx("history at revision 3")?;
     ensure_eq!(
         start_probe(store, &principal, "history at 3").await?,
         probe(Some(3), true),
         "history committed at revision 3 reports 3"
     );
     for (expected, bytes) in [(3, b"probe-4"), (4, b"probe-5")] {
-        store
-            .put_service_snapshot(&principal, &sealed(bytes), Some(SnapshotRevision(expected)))
-            .await
-            .ctx("advance the head")?;
+        publish_head(
+            store,
+            &principal,
+            &sealed(bytes),
+            Some(SnapshotRevision(expected)),
+        )
+        .await
+        .ctx("advance the head")?;
     }
     store
         .append_business_history(&principal, &probe_history(&["probe-r5"]).events, 0)
@@ -1870,14 +1873,14 @@ pub async fn check_authority_start_probe_reports_receipts_and_highest_history_re
         "the maintenance append is stamped with the head revision and is the highest"
     );
     let third = operation("probe-op-3", "probe.op.3", 'c', 102);
-    store
-        .put_service_snapshot_and_operation_with_history(
-            &principal,
-            write(&sealed(b"probe-6"), 5, &third, 0, &[], 0),
-            &probe_history(&["probe-r6"]),
-        )
-        .await
-        .ctx("history at revision 6")?;
+    commit_operation_with_history(
+        store,
+        &principal,
+        write(&sealed(b"probe-6"), 5, &third, 0, &[], 0),
+        &probe_history(&["probe-r6"]),
+    )
+    .await
+    .ctx("history at revision 6")?;
     let report = start_probe(store, &principal, "history at 3, 5 and 6").await?;
     ensure_eq!(
         report,
@@ -1909,17 +1912,16 @@ pub async fn check_authority_start_probe_is_operator_partitioned<S: Store + Engi
         operator("operator-probe-right")?,
     );
     let left_operation = operation("probe-left-op", "probe.left.op", 'a', 100);
-    store
-        .put_service_snapshot(&left, &sealed(b"left-1"), None)
+    publish_head(store, &left, &sealed(b"left-1"), None)
         .await
         .ctx("left genesis")?;
-    store
-        .put_service_snapshot_and_operation(
-            &left,
-            write(&sealed(b"left-2"), 1, &left_operation, 0, &[], 0),
-        )
-        .await
-        .ctx("left receipt")?;
+    commit_operation(
+        store,
+        &left,
+        write(&sealed(b"left-2"), 1, &left_operation, 0, &[], 0),
+    )
+    .await
+    .ctx("left receipt")?;
     ensure_eq!(
         start_probe(store, &right, "right before").await?,
         probe(None, false),
@@ -1930,10 +1932,14 @@ pub async fn check_authority_start_probe_is_operator_partitioned<S: Store + Engi
         (Some(1), b"right-2"),
         (Some(2), b"right-3"),
     ] {
-        store
-            .put_service_snapshot(&right, &sealed(bytes), expected.map(SnapshotRevision))
-            .await
-            .ctx("right head")?;
+        publish_head(
+            store,
+            &right,
+            &sealed(bytes),
+            expected.map(SnapshotRevision),
+        )
+        .await
+        .ctx("right head")?;
     }
     store
         .append_business_history(&right, &probe_history(&["probe-right-r3"]).events, 0)
@@ -1950,14 +1956,14 @@ pub async fn check_authority_start_probe_is_operator_partitioned<S: Store + Engi
         "right reports its own history and no receipt"
     );
     let left_second = operation("probe-left-op-2", "probe.left.op.2", 'b', 101);
-    store
-        .put_service_snapshot_and_operation_with_history(
-            &left,
-            write(&sealed(b"left-3"), 2, &left_second, 0, &[], 0),
-            &probe_history(&["probe-left-r3"]),
-        )
-        .await
-        .ctx("left history at 3")?;
+    commit_operation_with_history(
+        store,
+        &left,
+        write(&sealed(b"left-3"), 2, &left_second, 0, &[], 0),
+        &probe_history(&["probe-left-r3"]),
+    )
+    .await
+    .ctx("left history at 3")?;
     ensure_eq!(
         start_probe(store, &left, "left").await?,
         probe(Some(3), true),

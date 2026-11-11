@@ -2,8 +2,8 @@
 //! contribution ledger that rides with each commit.
 
 use super::support::{
-    Ctx, Outcome, history_event, journal_all, operation, operator, projection_query, record,
-    sealed, workload, write,
+    Ctx, Outcome, commit_operation, commit_operation_with_history, history_event, journal_all,
+    operation, operator, projection_query, publish_head, record, sealed, workload, write,
 };
 use crate::{
     AtomicServiceOperationOutcome, BusinessEventKind, BusinessHistoryWrite, ContributionChainHead,
@@ -29,8 +29,7 @@ pub async fn check_atomic_records_are_fenced_exact_and_replay_safe<
     let principal = operator("operator-principal")?;
     let initial = sealed(b"complete-service-state");
     ensure_eq!(
-        store
-            .put_service_snapshot(&principal, &initial, None)
+        publish_head(store, &principal, &initial, None)
             .await
             .ctx("genesis")?,
         SnapshotRevision(1),
@@ -53,20 +52,20 @@ pub async fn check_atomic_records_are_fenced_exact_and_replay_safe<
         ),
     ];
     let outcomes = [
-        store
-            .put_service_snapshot_and_operation(
-                &principal,
-                write(&candidate, 1, &first, 0, &records, 0),
-            )
-            .await
-            .ctx("first commit")?,
-        store
-            .put_service_snapshot_and_operation(
-                &principal,
-                write(&candidate, 1, &first, 0, &records, 0),
-            )
-            .await
-            .ctx("repeat commit")?,
+        commit_operation(
+            store,
+            &principal,
+            write(&candidate, 1, &first, 0, &records, 0),
+        )
+        .await
+        .ctx("first commit")?,
+        commit_operation(
+            store,
+            &principal,
+            write(&candidate, 1, &first, 0, &records, 0),
+        )
+        .await
+        .ctx("repeat commit")?,
     ];
     ensure!(
         committed(&outcomes[0], 2),
@@ -102,12 +101,12 @@ pub async fn check_atomic_records_are_fenced_exact_and_replay_safe<
     stale.key.idempotency_key = "stale-count".to_owned();
     stale.operation_id = "operation.claim-update".to_owned();
     ensure_eq!(
-        store
-            .put_service_snapshot_and_operation(
-                &principal,
-                write(&initial, 2, &stale, 100, &records, 0)
-            )
-            .await,
+        commit_operation(
+            store,
+            &principal,
+            write(&initial, 2, &stale, 100, &records, 0)
+        )
+        .await,
         Err(StoreError::RevisionConflict {
             expected: Some(0),
             found: Some(2),
@@ -140,13 +139,13 @@ pub async fn check_atomic_records_are_fenced_exact_and_replay_safe<
     );
     ensure_eq!(journal_all(store).await?, journal, "journal unchanged");
 
-    let replay = store
-        .put_service_snapshot_and_operation(
-            &principal,
-            write(&initial, 1, &first, 100, &records, 0),
-        )
-        .await
-        .ctx("replay")?;
+    let replay = commit_operation(
+        store,
+        &principal,
+        write(&initial, 1, &first, 100, &records, 0),
+    )
+    .await
+    .ctx("replay")?;
     ensure!(
         matches!(replay, AtomicServiceOperationOutcome::Existing { .. }),
         "replay beats stale fences: {replay:?}"
@@ -183,9 +182,12 @@ pub async fn check_atomic_records_are_fenced_exact_and_replay_safe<
 
     let mut conflict = first.clone();
     conflict.semantic_fingerprint_sha256 = super::support::digest('c');
-    let refused = store
-        .put_service_snapshot_and_operation(&principal, write(&candidate, 1, &conflict, 0, &[], 2))
-        .await;
+    let refused = commit_operation(
+        store,
+        &principal,
+        write(&candidate, 1, &conflict, 0, &[], 2),
+    )
+    .await;
     ensure!(
         matches!(refused, Err(StoreError::IdempotencyConflict { .. })),
         "different meaning under one key: {refused:?}"
@@ -203,13 +205,13 @@ pub async fn check_atomic_records_are_fenced_exact_and_replay_safe<
         record_bytes: b"claim-updated".to_vec(),
         ..records[0].clone()
     }];
-    let outcome = store
-        .put_service_snapshot_and_operation(
-            &principal,
-            write(&candidate, 2, &stale, 0, &updated, 2),
-        )
-        .await
-        .ctx("claim update")?;
+    let outcome = commit_operation(
+        store,
+        &principal,
+        write(&candidate, 2, &stale, 0, &updated, 2),
+    )
+    .await
+    .ctx("claim update")?;
     ensure!(committed(&outcome, 3), "claim update commits: {outcome:?}");
     let updated_rows = store
         .list_contribution_records(&principal)
@@ -232,8 +234,7 @@ pub async fn check_atomic_records_are_fenced_exact_and_replay_safe<
 pub async fn check_contribution_reads_select_scope_versions<S: Store>(store: &S) -> Outcome {
     let principal = operator("read-scopes")?;
     let snapshot = sealed(b"sealed");
-    store
-        .put_service_snapshot(&principal, &snapshot, None)
+    publish_head(store, &principal, &snapshot, None)
         .await
         .ctx("genesis")?;
     ensure!(
@@ -261,10 +262,13 @@ pub async fn check_contribution_reads_select_scope_versions<S: Store>(store: &S)
             b"beta",
         ),
     ];
-    store
-        .put_service_snapshot_and_operation(&principal, write(&snapshot, 1, &first, 0, &records, 0))
-        .await
-        .ctx("first commit")?;
+    commit_operation(
+        store,
+        &principal,
+        write(&snapshot, 1, &first, 0, &records, 0),
+    )
+    .await
+    .ctx("first commit")?;
     let second = operation("second", "second", 'b', 100);
     let update = [record(
         ContributionRecordKind::Claim,
@@ -272,10 +276,13 @@ pub async fn check_contribution_reads_select_scope_versions<S: Store>(store: &S)
         "subject",
         b"zeta-v2",
     )];
-    store
-        .put_service_snapshot_and_operation(&principal, write(&snapshot, 2, &second, 0, &update, 4))
-        .await
-        .ctx("second commit")?;
+    commit_operation(
+        store,
+        &principal,
+        write(&snapshot, 2, &second, 0, &update, 4),
+    )
+    .await
+    .ctx("second commit")?;
     let rows = store
         .list_contribution_records(&principal)
         .await
@@ -382,9 +389,12 @@ pub async fn check_contribution_reads_select_scope_versions<S: Store>(store: &S)
         "bad\nscope",
         b"bytes",
     )];
-    let refused = store
-        .put_service_snapshot_and_operation(&principal, write(&snapshot, 3, &third, 0, &invalid, 5))
-        .await;
+    let refused = commit_operation(
+        store,
+        &principal,
+        write(&snapshot, 3, &third, 0, &invalid, 5),
+    )
+    .await;
     ensure!(
         matches!(refused, Err(StoreError::RecordRefused { .. })),
         "a control character in a scope key refuses: {refused:?}"
@@ -402,25 +412,24 @@ pub async fn check_record_key_is_bound_to_one_scope<S: Store + EngineArtifactSto
     const OTHER: &str = "tenant\u{1f}application\u{1f}other-subject";
     let principal = operator("operator-record-scope")?;
     let snapshot = sealed(b"record-scope");
-    store
-        .put_service_snapshot(&principal, &snapshot, None)
+    publish_head(store, &principal, &snapshot, None)
         .await
         .ctx("genesis")?;
     let first = operation("scope-1", "scope-1", 'a', 100);
-    store
-        .put_service_snapshot_and_operation(
-            &principal,
-            write(
-                &snapshot,
-                1,
-                &first,
-                0,
-                &[record(ContributionRecordKind::Claim, KEY, SCOPE, b"v1")],
-                0,
-            ),
-        )
-        .await
-        .ctx("first version")?;
+    commit_operation(
+        store,
+        &principal,
+        write(
+            &snapshot,
+            1,
+            &first,
+            0,
+            &[record(ContributionRecordKind::Claim, KEY, SCOPE, b"v1")],
+            0,
+        ),
+    )
+    .await
+    .ctx("first version")?;
     let before = (
         store
             .get_service_snapshot(&principal)
@@ -433,19 +442,19 @@ pub async fn check_record_key_is_bound_to_one_scope<S: Store + EngineArtifactSto
         journal_all(store).await?,
     );
     let moved = operation("scope-2", "scope-2", 'b', 100);
-    let refused = store
-        .put_service_snapshot_and_operation(
-            &principal,
-            write(
-                &snapshot,
-                2,
-                &moved,
-                0,
-                &[record(ContributionRecordKind::Claim, KEY, OTHER, b"v2")],
-                1,
-            ),
-        )
-        .await;
+    let refused = commit_operation(
+        store,
+        &principal,
+        write(
+            &snapshot,
+            2,
+            &moved,
+            0,
+            &[record(ContributionRecordKind::Claim, KEY, OTHER, b"v2")],
+            1,
+        ),
+    )
+    .await;
     ensure!(
         matches!(refused, Err(StoreError::RecordRefused { .. })),
         "a stored claim key may not move to another scope: {refused:?}"
@@ -464,9 +473,8 @@ pub async fn check_record_key_is_bound_to_one_scope<S: Store + EngineArtifactSto
             b"right",
         ),
     ];
-    let refused = store
-        .put_service_snapshot_and_operation(&principal, write(&snapshot, 2, &moved, 0, &batch, 1))
-        .await;
+    let refused =
+        commit_operation(store, &principal, write(&snapshot, 2, &moved, 0, &batch, 1)).await;
     ensure!(
         matches!(refused, Err(StoreError::RecordRefused { .. })),
         "one batch may not bind a key to two scopes: {refused:?}"
@@ -498,13 +506,13 @@ pub async fn check_record_key_is_bound_to_one_scope<S: Store + EngineArtifactSto
         record(ContributionRecordKind::Claim, KEY, SCOPE, b"v2"),
         record(ContributionRecordKind::Event, KEY, KEY, b"event"),
     ];
-    let outcome = store
-        .put_service_snapshot_and_operation(
-            &principal,
-            write(&snapshot, 2, &moved, 0, &accepted, 1),
-        )
-        .await
-        .ctx("same-scope version and same-key event")?;
+    let outcome = commit_operation(
+        store,
+        &principal,
+        write(&snapshot, 2, &moved, 0, &accepted, 1),
+    )
+    .await
+    .ctx("same-scope version and same-key event")?;
     ensure!(
         committed(&outcome, 3),
         "a new version in the same scope, and an event under the same key, commit: {outcome:?}"
@@ -538,8 +546,7 @@ pub async fn check_operations_are_operator_partitioned_and_pruned<
     let initial = sealed(b"initial");
     for principal in [&operator_a, &operator_b] {
         ensure_eq!(
-            store
-                .put_service_snapshot(principal, &initial, None)
+            publish_head(store, principal, &initial, None)
                 .await
                 .ctx("genesis")?,
             SnapshotRevision(1),
@@ -555,20 +562,20 @@ pub async fn check_operations_are_operator_partitioned_and_pruned<
         ..operation("same-key", "operation.b", 'b', 20)
     };
     let candidate = sealed(b"candidate");
-    store
-        .put_service_snapshot_and_operation(
-            &operator_a,
-            write(&candidate, 1, &operation_a, 0, &[], 0),
-        )
-        .await
-        .ctx("operator a commit")?;
-    store
-        .put_service_snapshot_and_operation(
-            &operator_b,
-            write(&candidate, 1, &operation_b, 1_000, &[], 0),
-        )
-        .await
-        .ctx("operator b commit")?;
+    commit_operation(
+        store,
+        &operator_a,
+        write(&candidate, 1, &operation_a, 0, &[], 0),
+    )
+    .await
+    .ctx("operator a commit")?;
+    commit_operation(
+        store,
+        &operator_b,
+        write(&candidate, 1, &operation_b, 1_000, &[], 0),
+    )
+    .await
+    .ctx("operator b commit")?;
     ensure_eq!(
         store
             .get_operation(&operator_a, &operation_a.key)
@@ -623,12 +630,12 @@ pub async fn check_operations_are_operator_partitioned_and_pruned<
         .await
         .ctx("snapshot")?;
     let journal_before = journal_all(store).await?;
-    let refused = store
-        .put_service_snapshot_and_operation(
-            &operator_a,
-            write(&sealed(b"must-not-commit"), 2, &duplicate, 0, &[], 0),
-        )
-        .await;
+    let refused = commit_operation(
+        store,
+        &operator_a,
+        write(&sealed(b"must-not-commit"), 2, &duplicate, 0, &[], 0),
+    )
+    .await;
     ensure!(
         matches!(refused, Err(StoreError::RecordRefused { .. })),
         "an id may name only one retained key: {refused:?}"
@@ -666,13 +673,13 @@ pub async fn check_operations_are_operator_partitioned_and_pruned<
         result_bytes: b"result-new".to_vec(),
         ..operation("new-key", "operation.a.new", 'c', 200)
     };
-    store
-        .put_service_snapshot_and_operation(
-            &operator_a,
-            write(&sealed(b"candidate-2"), 2, &newer, 100, &[], 0),
-        )
-        .await
-        .ctx("newer commit")?;
+    commit_operation(
+        store,
+        &operator_a,
+        write(&sealed(b"candidate-2"), 2, &newer, 100, &[], 0),
+    )
+    .await
+    .ctx("newer commit")?;
     ensure!(
         store
             .get_operation(&operator_a, &operation_a.key)
@@ -715,8 +722,7 @@ pub async fn check_operation_purge_is_capped_oldest_first_and_releases_ids_eager
 ) -> Outcome {
     let principal = operator("operator-purge-cap")?;
     let candidate = sealed(b"candidate");
-    store
-        .put_service_snapshot(&principal, &candidate, None)
+    publish_head(store, &principal, &candidate, None)
         .await
         .ctx("genesis")?;
     let operation_at = |index: usize, created_at: u64| {
@@ -730,40 +736,40 @@ pub async fn check_operation_purge_is_capped_oldest_first_and_releases_ids_eager
     let backlog = MAX_OPERATION_PURGE_PER_COMMIT + 5;
     let mut revision = 1;
     for index in 0..backlog {
-        let outcome = store
-            .put_service_snapshot_and_operation(
-                &principal,
-                write(
-                    &candidate,
-                    revision,
-                    &operation_at(index, 100 + index as u64),
-                    0,
-                    &[],
-                    0,
-                ),
-            )
-            .await
-            .ctx("backlog commit")?;
+        let outcome = commit_operation(
+            store,
+            &principal,
+            write(
+                &candidate,
+                revision,
+                &operation_at(index, 100 + index as u64),
+                0,
+                &[],
+                0,
+            ),
+        )
+        .await
+        .ctx("backlog commit")?;
         ensure!(
             committed(&outcome, revision + 1),
             "fresh key committed: {outcome:?}"
         );
         revision += 1;
     }
-    store
-        .put_service_snapshot_and_operation(
-            &principal,
-            write(
-                &candidate,
-                revision,
-                &operation_at(backlog, 10_000),
-                5_000,
-                &[],
-                0,
-            ),
-        )
-        .await
-        .ctx("drain commit")?;
+    commit_operation(
+        store,
+        &principal,
+        write(
+            &candidate,
+            revision,
+            &operation_at(backlog, 10_000),
+            5_000,
+            &[],
+            0,
+        ),
+    )
+    .await
+    .ctx("drain commit")?;
     revision += 1;
     for index in 0..MAX_OPERATION_PURGE_PER_COMMIT {
         ensure!(
@@ -795,13 +801,13 @@ pub async fn check_operation_purge_is_capped_oldest_first_and_releases_ids_eager
             10_000,
         )
     };
-    store
-        .put_service_snapshot_and_operation(
-            &principal,
-            write(&candidate, revision, &rebound, 5_000, &[], 0),
-        )
-        .await
-        .ctx("rebind commit")?;
+    commit_operation(
+        store,
+        &principal,
+        write(&candidate, revision, &rebound, 5_000, &[], 0),
+    )
+    .await
+    .ctx("rebind commit")?;
     revision += 1;
     ensure!(
         store
@@ -820,13 +826,13 @@ pub async fn check_operation_purge_is_capped_oldest_first_and_releases_ids_eager
         "the id names the new key"
     );
     let last = operation_at(backlog + 1, 10_000);
-    store
-        .put_service_snapshot_and_operation(
-            &principal,
-            write(&candidate, revision, &last, 5_000, &[], 0),
-        )
-        .await
-        .ctx("final commit")?;
+    commit_operation(
+        store,
+        &principal,
+        write(&candidate, revision, &last, 5_000, &[], 0),
+    )
+    .await
+    .ctx("final commit")?;
     for index in MAX_OPERATION_PURGE_PER_COMMIT..lingering {
         ensure!(
             store
@@ -863,13 +869,11 @@ pub async fn check_expired_operation_key_neither_replays_nor_conflicts<S: Store>
 ) -> Outcome {
     let principal = operator("operator-expired-key")?;
     let snapshot = sealed(b"candidate");
-    store
-        .put_service_snapshot(&principal, &snapshot, None)
+    publish_head(store, &principal, &snapshot, None)
         .await
         .ctx("genesis")?;
     let original = operation("key-reused", "operation.original", 'a', 100);
-    store
-        .put_service_snapshot_and_operation(&principal, write(&snapshot, 1, &original, 0, &[], 0))
+    commit_operation(store, &principal, write(&snapshot, 1, &original, 0, &[], 0))
         .await
         .ctx("original commit")?;
     let reused = OperationRecord {
@@ -879,10 +883,13 @@ pub async fn check_expired_operation_key_neither_replays_nor_conflicts<S: Store>
         result_bytes: b"reused".to_vec(),
         ..original.clone()
     };
-    let outcome = store
-        .put_service_snapshot_and_operation(&principal, write(&snapshot, 2, &reused, 5_000, &[], 0))
-        .await
-        .ctx("reuse commit")?;
+    let outcome = commit_operation(
+        store,
+        &principal,
+        write(&snapshot, 2, &reused, 5_000, &[], 0),
+    )
+    .await
+    .ctx("reuse commit")?;
     ensure!(
         committed(&outcome, 3),
         "new meaning past the horizon commits fresh: {outcome:?}"
@@ -903,12 +910,12 @@ pub async fn check_expired_operation_key_neither_replays_nor_conflicts<S: Store>
             .is_none(),
         "the expired id is released"
     );
-    let replay = store
-        .put_service_snapshot_and_operation(
-            &principal,
-            write(&snapshot, 1, &reused, 20_000, &[], 0),
-        )
-        .await;
+    let replay = commit_operation(
+        store,
+        &principal,
+        write(&snapshot, 1, &reused, 20_000, &[], 0),
+    )
+    .await;
     ensure!(
         matches!(replay, Err(StoreError::RevisionConflict { .. })),
         "an expired exact repeat meets the fence: {replay:?}"
@@ -925,8 +932,7 @@ pub async fn check_replay_does_not_release_an_unrelated_expired_operation_id<
 ) -> Outcome {
     let principal = operator("operator-replay-retention")?;
     let snapshot = sealed(b"candidate");
-    store
-        .put_service_snapshot(&principal, &snapshot, None)
+    publish_head(store, &principal, &snapshot, None)
         .await
         .ctx("genesis")?;
     let expired = operation("idem-1", "operation.1", 'b', 100);
@@ -940,26 +946,26 @@ pub async fn check_replay_does_not_release_an_unrelated_expired_operation_id<
         ..expired.clone()
     };
     for (index, row) in [&expired, &active].into_iter().enumerate() {
-        store
-            .put_service_snapshot_and_operation(
-                &principal,
-                write(&snapshot, index as u64 + 1, row, 0, &[], 0),
-            )
-            .await
-            .ctx("seed commit")?;
+        commit_operation(
+            store,
+            &principal,
+            write(&snapshot, index as u64 + 1, row, 0, &[], 0),
+        )
+        .await
+        .ctx("seed commit")?;
     }
     let head_before = store.journal_head().await.ctx("journal head")?;
     let replay = OperationRecord {
         operation_id: expired.operation_id.clone(),
         ..active.clone()
     };
-    let outcome = store
-        .put_service_snapshot_and_operation(
-            &principal,
-            write(&snapshot, 99, &replay, 5_000, &[], 99),
-        )
-        .await
-        .ctx("replay")?;
+    let outcome = commit_operation(
+        store,
+        &principal,
+        write(&snapshot, 99, &replay, 5_000, &[], 99),
+    )
+    .await
+    .ctx("replay")?;
     ensure!(
         matches!(&outcome, AtomicServiceOperationOutcome::Existing { revision: SnapshotRevision(3), operation } if **operation == active),
         "exact replay returns the committed row: {outcome:?}"
@@ -985,10 +991,13 @@ pub async fn check_replay_does_not_release_an_unrelated_expired_operation_id<
         operation_id: expired.operation_id.clone(),
         ..active.clone()
     };
-    let outcome = store
-        .put_service_snapshot_and_operation(&principal, write(&snapshot, 3, &fresh, 5_000, &[], 0))
-        .await
-        .ctx("fresh commit")?;
+    let outcome = commit_operation(
+        store,
+        &principal,
+        write(&snapshot, 3, &fresh, 5_000, &[], 0),
+    )
+    .await
+    .ctx("fresh commit")?;
     ensure!(
         committed(&outcome, 4),
         "a fresh key reclaims the expired id: {outcome:?}"
@@ -1027,8 +1036,7 @@ pub async fn check_replay_precedes_history_and_archive_preflight<S: Store + Engi
 ) -> Outcome {
     let principal = operator("operator-replay-order")?;
     let snapshot = sealed(b"replay-order");
-    store
-        .put_service_snapshot(&principal, &snapshot, None)
+    publish_head(store, &principal, &snapshot, None)
         .await
         .ctx("genesis")?;
     let scope = workload("client.one", "application.one", "tenant.one");
@@ -1060,14 +1068,14 @@ pub async fn check_replay_precedes_history_and_archive_preflight<S: Store + Engi
         retention_before_unix_seconds: 0,
         registration_archive: None,
     };
-    let outcome = store
-        .put_service_snapshot_and_operation_with_history(
-            &principal,
-            write(&snapshot, 1, &with_history, 0, &[], 0),
-            &history,
-        )
-        .await
-        .ctx("history commit")?;
+    let outcome = commit_operation_with_history(
+        store,
+        &principal,
+        write(&snapshot, 1, &with_history, 0, &[], 0),
+        &history,
+    )
+    .await
+    .ctx("history commit")?;
     ensure!(committed(&outcome, 2), "history commit: {outcome:?}");
     let with_filing = operation("replay-filing", "replay-filing", 'b', 100);
     let filing_history = BusinessHistoryWrite {
@@ -1075,14 +1083,14 @@ pub async fn check_replay_precedes_history_and_archive_preflight<S: Store + Engi
         retention_before_unix_seconds: 0,
         registration_archive: Some(filing.clone()),
     };
-    let outcome = store
-        .put_service_snapshot_and_operation_with_history(
-            &principal,
-            write(&snapshot, 2, &with_filing, 0, &[], 0),
-            &filing_history,
-        )
-        .await
-        .ctx("filing commit")?;
+    let outcome = commit_operation_with_history(
+        store,
+        &principal,
+        write(&snapshot, 2, &with_filing, 0, &[], 0),
+        &filing_history,
+    )
+    .await
+    .ctx("filing commit")?;
     ensure!(committed(&outcome, 3), "filing commit: {outcome:?}");
     let snapshot_before = store
         .get_service_snapshot(&principal)
@@ -1095,14 +1103,14 @@ pub async fn check_replay_precedes_history_and_archive_preflight<S: Store + Engi
         ("replay with history", &with_history, &history, 3),
         ("replay with filing", &with_filing, &filing_history, 3),
     ] {
-        let outcome = store
-            .put_service_snapshot_and_operation_with_history(
-                &principal,
-                write(&snapshot, 1, operation, 0, &[], 7),
-                history,
-            )
-            .await
-            .ctx(label)?;
+        let outcome = commit_operation_with_history(
+            store,
+            &principal,
+            write(&snapshot, 1, operation, 0, &[], 7),
+            history,
+        )
+        .await
+        .ctx(label)?;
         ensure!(
             matches!(&outcome, AtomicServiceOperationOutcome::Existing { revision: found, operation: original } if found.0 == revision && **original == *operation),
             "{label} must be Existing before any preflight: {outcome:?}"
@@ -1165,8 +1173,7 @@ pub async fn check_operation_history_backfill_pages_in_stable_order<S: Store>(
     store: &S,
 ) -> Outcome {
     let principal = operator("operator-history-backfill")?;
-    store
-        .put_service_snapshot(&principal, &sealed(b"backfill-state-1"), None)
+    publish_head(store, &principal, &sealed(b"backfill-state-1"), None)
         .await
         .ctx("genesis")?;
     let operations = [
@@ -1175,20 +1182,20 @@ pub async fn check_operation_history_backfill_pages_in_stable_order<S: Store>(
         operation("idem-c", "operation-c", 'a', 101),
     ];
     for (index, row) in operations.iter().enumerate() {
-        store
-            .put_service_snapshot_and_operation(
-                &principal,
-                write(
-                    &sealed(format!("backfill-state-{}", index + 2).as_bytes()),
-                    index as u64 + 1,
-                    row,
-                    0,
-                    &[],
-                    0,
-                ),
-            )
-            .await
-            .ctx("backfill commit")?;
+        commit_operation(
+            store,
+            &principal,
+            write(
+                &sealed(format!("backfill-state-{}", index + 2).as_bytes()),
+                index as u64 + 1,
+                row,
+                0,
+                &[],
+                0,
+            ),
+        )
+        .await
+        .ctx("backfill commit")?;
     }
     let first = store
         .list_operations_for_history_backfill(&principal, None, None, 2)

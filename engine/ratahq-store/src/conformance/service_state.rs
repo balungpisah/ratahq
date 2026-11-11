@@ -2,7 +2,7 @@
 //!
 //! Every suite here expects a store with an empty journal.
 
-use super::support::{Ctx, Outcome, operator, sealed};
+use super::support::{Ctx, Outcome, operator, publish_head, sealed};
 use crate::{
     EngineArtifactStore, ServiceStateStore, SnapshotRevision, StoreError, StoreEvent, bytes_sha256,
 };
@@ -113,16 +113,14 @@ pub async fn check_service_snapshots_replace_whole_and_journal<
     Ok(())
 }
 
-/// Empty bytes refuse before storage: no row and no journal event.
+/// An empty head refuses before storage: no row and no journal event.
 pub async fn check_empty_service_snapshots_are_refused<
     S: ServiceStateStore + EngineArtifactStore,
 >(
     store: &S,
 ) -> Outcome {
     let principal = operator("operator-principal")?;
-    let refused = store
-        .put_service_snapshot(&principal, &sealed(b""), None)
-        .await;
+    let refused = publish_head(store, &principal, &sealed(b""), None).await;
     ensure!(
         matches!(refused, Err(StoreError::RecordRefused { .. })),
         "empty snapshot: {refused:?}"

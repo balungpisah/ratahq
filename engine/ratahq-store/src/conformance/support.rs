@@ -5,11 +5,12 @@ use std::fmt::Debug;
 use ratahq_engine::OperatorPrincipal;
 
 use crate::{
-    BusinessEventKind, BusinessEventSummary, BusinessHistoryEvent, BusinessHistoryWrite,
-    ContributionProjectionFields, ContributionProjectionQuery, ContributionProjectionState,
-    ContributionRecordKind, ContributionRecordWrite, EngineArtifactStore, HistoryScope,
-    HistoryTarget, MAX_JOURNAL_PAGE, OperationKey, OperationRecord, SealedServiceSnapshot,
-    ServiceOperationWrite, SnapshotRevision,
+    AtomicServiceOperationOutcome, AuthorityCommit, BusinessEventKind, BusinessEventSummary,
+    BusinessHistoryEvent, BusinessHistoryWrite, ContributionProjectionFields,
+    ContributionProjectionQuery, ContributionProjectionState, ContributionRecordKind,
+    ContributionRecordWrite, EngineArtifactStore, HistoryScope, HistoryTarget, MAX_JOURNAL_PAGE,
+    OperationCommit, OperationKey, OperationRecord, SealedServiceSnapshot, ServiceStateStore,
+    SnapshotRevision, StoreError,
 };
 
 pub type Outcome = Result<(), String>;
@@ -68,22 +69,93 @@ pub fn operation(
     }
 }
 
+/// One head publication fenced at `expected` that carries an operation receipt, its ledger
+/// rows and nothing else: what the suites commit through [`commit_operation`].
+#[derive(Clone, Copy, Debug)]
+pub struct OperationWrite<'a> {
+    pub head: &'a SealedServiceSnapshot,
+    pub expected: SnapshotRevision,
+    pub operation: &'a OperationRecord,
+    pub prune_before_unix_seconds: u64,
+    pub records: &'a [ContributionRecordWrite],
+    pub expected_record_count: u64,
+}
+
 pub fn write<'a>(
-    snapshot: &'a SealedServiceSnapshot,
+    head: &'a SealedServiceSnapshot,
     expected: u64,
     operation: &'a OperationRecord,
     prune_before_unix_seconds: u64,
     records: &'a [ContributionRecordWrite],
     expected_record_count: u64,
-) -> ServiceOperationWrite<'a> {
-    ServiceOperationWrite {
-        snapshot,
+) -> OperationWrite<'a> {
+    OperationWrite {
+        head,
         expected: SnapshotRevision(expected),
         operation,
         prune_before_unix_seconds,
         records,
         expected_record_count,
     }
+}
+
+/// Publish `head` alone through [`ServiceStateStore::commit_authority`]: no entity or token
+/// rows and no operation. Returns the revision the commit assigned.
+pub async fn publish_head<S: ServiceStateStore>(
+    store: &S,
+    operator: &OperatorPrincipal,
+    head: &SealedServiceSnapshot,
+    expected: Option<SnapshotRevision>,
+) -> Result<SnapshotRevision, StoreError> {
+    let commit = AuthorityCommit {
+        head,
+        expected,
+        entities: &[],
+        token_inserts: &[],
+        token_deletes: &[],
+        operation: None,
+    };
+    match store.commit_authority(operator, commit).await? {
+        AtomicServiceOperationOutcome::Committed { revision } => Ok(revision),
+        AtomicServiceOperationOutcome::Existing { .. } => Err(StoreError::Backend {
+            reason: "an authority commit without an operation cannot replay".to_owned(),
+        }),
+    }
+}
+
+/// Commit `write` through [`ServiceStateStore::commit_authority`] with no entity or token rows
+/// and no history.
+pub async fn commit_operation<S: ServiceStateStore>(
+    store: &S,
+    operator: &OperatorPrincipal,
+    write: OperationWrite<'_>,
+) -> Result<AtomicServiceOperationOutcome, StoreError> {
+    commit_operation_with_history(store, operator, write, &no_history()).await
+}
+
+/// Commit `write` and `history` through [`ServiceStateStore::commit_authority`] with no entity
+/// or token rows.
+pub async fn commit_operation_with_history<S: ServiceStateStore>(
+    store: &S,
+    operator: &OperatorPrincipal,
+    write: OperationWrite<'_>,
+    history: &BusinessHistoryWrite,
+) -> Result<AtomicServiceOperationOutcome, StoreError> {
+    let commit = AuthorityCommit {
+        head: write.head,
+        expected: Some(write.expected),
+        entities: &[],
+        token_inserts: &[],
+        token_deletes: &[],
+        operation: Some(OperationCommit {
+            operation: write.operation,
+            prune_before_unix_seconds: write.prune_before_unix_seconds,
+            records: write.records,
+            expected_record_count: write.expected_record_count,
+            history,
+        }),
+    };
+    store.commit_authority(operator, commit).await
 }
 
 pub fn no_history() -> BusinessHistoryWrite {

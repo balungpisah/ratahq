@@ -56,8 +56,8 @@ use crate::{
     ContributionRecordKind, ContributionRecordWrite, EngineArtifactStore, EvidenceV2Store,
     MAX_CONTRIBUTION_PROJECTION_PAGE_BYTES, MAX_CONTRIBUTION_RECORD_BYTES,
     MAX_PROJECTION_SCOPE_KEYS, OperationKey, OperationRecord, SealedContinuityRoster,
-    SealedServiceSnapshot, ServiceOperationWrite, SnapshotRevision, Store, StoreError,
-    bytes_sha256, check_continuity_roster, content_sha256, split_contribution_projection_page,
+    SealedServiceSnapshot, SnapshotRevision, Store, StoreError, bytes_sha256,
+    check_continuity_roster, content_sha256, split_contribution_projection_page,
 };
 
 /// One continuity-signature shape case every adapter must accept or refuse identically.
@@ -448,8 +448,7 @@ pub async fn check_contribution_projection_store_conformance<S: Store>(
             .map_err(|error| error.to_string())?
         {
             Some(stored) => stored.revision,
-            None => store
-                .put_service_snapshot(operator, &snapshot, None)
+            None => support::publish_head(store, operator, &snapshot, None)
                 .await
                 .map_err(|error| error.to_string())?,
         };
@@ -472,20 +471,20 @@ pub async fn check_contribution_projection_store_conformance<S: Store>(
             created_at_unix_seconds: 100,
             result_bytes: b"projection-result".to_vec(),
         };
-        match store
-            .put_service_snapshot_and_operation(
-                operator,
-                ServiceOperationWrite {
-                    snapshot: &snapshot,
-                    expected: revision,
-                    operation: &operation,
-                    prune_before_unix_seconds: 0,
-                    records,
-                    expected_record_count: count,
-                },
-            )
-            .await
-            .map_err(|error| error.to_string())?
+        match support::commit_operation(
+            store,
+            operator,
+            support::OperationWrite {
+                head: &snapshot,
+                expected: revision,
+                operation: &operation,
+                prune_before_unix_seconds: 0,
+                records,
+                expected_record_count: count,
+            },
+        )
+        .await
+        .map_err(|error| error.to_string())?
         {
             AtomicServiceOperationOutcome::Committed { .. } => Ok(()),
             other => Err(format!("conformance append was not committed: {other:?}")),
@@ -977,8 +976,7 @@ pub async fn check_contribution_scope_claims_conformance<S: Store>(
             .map_err(|error| error.to_string())?
         {
             Some(stored) => stored.revision,
-            None => store
-                .put_service_snapshot(operator, &snapshot, None)
+            None => support::publish_head(store, operator, &snapshot, None)
                 .await
                 .map_err(|error| error.to_string())?,
         };
@@ -1001,20 +999,20 @@ pub async fn check_contribution_scope_claims_conformance<S: Store>(
             created_at_unix_seconds: 100,
             result_bytes: b"scope-claims-result".to_vec(),
         };
-        match store
-            .put_service_snapshot_and_operation(
-                operator,
-                ServiceOperationWrite {
-                    snapshot: &snapshot,
-                    expected: revision,
-                    operation: &operation,
-                    prune_before_unix_seconds: 0,
-                    records,
-                    expected_record_count: count,
-                },
-            )
-            .await
-            .map_err(|error| error.to_string())?
+        match support::commit_operation(
+            store,
+            operator,
+            support::OperationWrite {
+                head: &snapshot,
+                expected: revision,
+                operation: &operation,
+                prune_before_unix_seconds: 0,
+                records,
+                expected_record_count: count,
+            },
+        )
+        .await
+        .map_err(|error| error.to_string())?
         {
             AtomicServiceOperationOutcome::Committed { .. } => Ok(()),
             other => Err(format!("conformance append was not committed: {other:?}")),
@@ -1207,8 +1205,7 @@ pub async fn check_contribution_projection_byte_budget_conformance<S: Store>(
     let snapshot = SealedServiceSnapshot {
         snapshot_bytes: b"projection-budget".to_vec(),
     };
-    let revision = store
-        .put_service_snapshot(&operator, &snapshot, None)
+    let revision = support::publish_head(store, &operator, &snapshot, None)
         .await
         .map_err(|error| error.to_string())?;
     let operation = OperationRecord {
@@ -1225,20 +1222,20 @@ pub async fn check_contribution_projection_byte_budget_conformance<S: Store>(
         created_at_unix_seconds: 100,
         result_bytes: b"projection-result".to_vec(),
     };
-    match store
-        .put_service_snapshot_and_operation(
-            &operator,
-            ServiceOperationWrite {
-                snapshot: &snapshot,
-                expected: revision,
-                operation: &operation,
-                prune_before_unix_seconds: 0,
-                records: &records,
-                expected_record_count: 0,
-            },
-        )
-        .await
-        .map_err(|error| error.to_string())?
+    match support::commit_operation(
+        store,
+        &operator,
+        support::OperationWrite {
+            head: &snapshot,
+            expected: revision,
+            operation: &operation,
+            prune_before_unix_seconds: 0,
+            records: &records,
+            expected_record_count: 0,
+        },
+    )
+    .await
+    .map_err(|error| error.to_string())?
     {
         AtomicServiceOperationOutcome::Committed { .. } => {}
         other => return Err(format!("budget append was not committed: {other:?}")),
