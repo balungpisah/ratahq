@@ -411,3 +411,108 @@ async fn a_token_naming_an_unregistered_client_refuses_start() {
         .unwrap();
     assert_token_count_refusal(error, "client-never-registered");
 }
+
+/// R8 phase 6 removed `max_tokens` and `max_assertion_replays` from the retention policy. A
+/// store whose policy row still names one, MACed, counted and head-tagged by the service's own
+/// custody (so every integrity check passes), refuses START by the loader (`loader`) instead
+/// of ignoring the field. The control commit of the unchanged row starts.
+#[tokio::test]
+async fn a_verified_policy_row_naming_a_retired_field_refuses_start_by_the_loader() {
+    use crate::authority_integrity::{BasePresence, CapturedRow};
+    use crate::client_auth::META_ROWS;
+
+    for retired in ["max_tokens", "max_assertion_replays"] {
+        let service = two_clients(4).await;
+        let (rows, _) = service.service().core.client_authority().row_set();
+        let meta = rows
+            .into_values()
+            .find(|row| row.collection == META_ROWS)
+            .unwrap();
+        let mut stale: serde_json::Value =
+            serde_json::from_slice(meta.value.as_deref().unwrap()).unwrap();
+        assert!(stale["retention_policy"].is_object(), "{stale}");
+        stale["retention_policy"][retired] = serde_json::json!(1_024);
+        let row = ratahq_state::RowChange {
+            value: Some(serde_json::to_vec(&stale).unwrap()),
+            ..meta
+        };
+        let store = commit_rows(service, vec![row]).await;
+        let error = PersistedService::start(config(), store)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("a policy naming {retired} must refuse start"));
+        match error {
+            ServiceError::AuthorityRowsRefused { check, detail } => {
+                assert_eq!(check, "loader", "{detail}");
+                assert!(detail.contains(retired), "{detail}");
+            }
+            other => panic!("expected the loader check, got {other:?}"),
+        }
+    }
+
+    // Control: the same signed commit path with the row unchanged starts.
+    let service = two_clients(4).await;
+    let (rows, _) = service.service().core.client_authority().row_set();
+    let meta = rows
+        .into_values()
+        .find(|row| row.collection == META_ROWS)
+        .unwrap();
+    let store = commit_rows(service, vec![meta]).await;
+    let started = PersistedService::start(config(), store).await.unwrap();
+    assert_eq!(started.revision(), Some(SnapshotRevision(6)));
+
+    /// One real commit at the next revision that replaces `rows` (each present in the base):
+    /// the head signed and tagged and the rows MACed by the service's own custody over its own
+    /// integrity state, written in one `commit_authority`. The writer is consumed.
+    async fn commit_rows(
+        service: PersistedService<InMemoryStore>,
+        rows: Vec<ratahq_state::RowChange>,
+    ) -> InMemoryStore {
+        let store = service.store_for_test().clone();
+        let current = service.revision().unwrap();
+        let staged = service
+            .authority_shadow()
+            .stage(
+                service.service().core.custody(),
+                &config().operator,
+                SnapshotRevision(current.0 + 1),
+                CommitInput {
+                    changes: Ok(AuthorityChanges {
+                        rows: rows
+                            .into_iter()
+                            .map(|change| CapturedRow {
+                                change,
+                                base: BasePresence::Present,
+                            })
+                            .collect(),
+                        tokens: Vec::new(),
+                    }),
+                    scalars: service.service().core.client_authority().head_scalars(),
+                },
+            )
+            .unwrap();
+        let entities = staged.durable().entity_writes();
+        let outcome = store
+            .commit_authority(
+                &config().operator,
+                ratahq_store::AuthorityCommit {
+                    head: &ratahq_store::SealedServiceSnapshot {
+                        snapshot_bytes: staged.head_bytes().to_vec(),
+                    },
+                    expected: Some(current),
+                    entities: &entities,
+                    token_inserts: staged.durable().token_rows(),
+                    token_deletes: staged.durable().token_deletes(),
+                    operation: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(outcome, AtomicServiceOperationOutcome::Committed { .. }),
+            "{outcome:?}"
+        );
+        drop(service);
+        store
+    }
+}

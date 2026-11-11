@@ -659,6 +659,11 @@ async fn load_refuses_a_stuffed_token_table_at_its_first_forged_row() {
     assert_presented_refusal(&store, stuffed, "token-mac").await;
     let served = store.fault.lock().unwrap().token_rows_served;
     assert!(served > 0 && served < 10_001, "{served} token rows read");
+    // Exactly one start-up page (1,024 rows) for the refused start, which stops at the first
+    // forged row, plus the true store's tokens read by the clean restart that
+    // `assert_presented_refusal` performs.
+    let truth = views.last().unwrap().tokens.len();
+    assert_eq!(served, 1_024 + truth, "{served} token rows read");
 }
 
 /// The two-step read: entity rows first, then token pages that must each report the verified
