@@ -23,7 +23,7 @@ use crate::{
 };
 
 /// An in-memory store that counts the token rows start-up's reads return, through the paged
-/// read and the whole-snapshot read alike.
+/// read and a bounded whole-snapshot read alike.
 #[derive(Clone)]
 struct CountingStore {
     inner: InMemoryStore,
@@ -103,7 +103,10 @@ impl ServiceStateStore for CountingStore {
         limits: AuthoritySnapshotLimits,
     ) -> Result<AuthoritySnapshotRead, StoreError> {
         let read = self.inner.authority_snapshot(operator, limits).await?;
-        if let AuthoritySnapshotRead::Complete(snapshot) = &read {
+        // The test-only oracle's unbounded read after a start is not start-up's.
+        if limits.max_token_rows != u64::MAX
+            && let AuthoritySnapshotRead::Complete(snapshot) = &read
+        {
             self.token_rows_served
                 .fetch_add(snapshot.tokens.len(), Ordering::SeqCst);
         }
@@ -323,6 +326,37 @@ fn assert_token_count_refusal(error: ServiceError, needle: &str) {
         }
         other => panic!("expected the token-count check, got {other:?}"),
     }
+}
+
+/// No global token cap: a store holding more than 10,000 valid token rows (the deleted
+/// `MAX_RETAINED_TOKENS`), spread over two registered clients each within its verified
+/// per-client bound, starts and loads every one of them.
+#[tokio::test]
+async fn more_than_ten_thousand_tokens_within_their_per_client_bounds_start() {
+    let service = two_clients(6_000).await;
+    let tokens = stored_tokens(service.store_for_test()).await;
+    assert_eq!(tokens.len(), 2);
+    let mut extra = copies(
+        &template_of(&tokens, MANAGEMENT_CLIENT),
+        MANAGEMENT_CLIENT,
+        0xa0,
+        5_999,
+    );
+    extra.extend(copies(
+        &template_of(&tokens, CONSUMER_CLIENT),
+        CONSUMER_CLIENT,
+        0xb0,
+        5_999,
+    ));
+    let store = commit_tokens(service, extra).await;
+    assert_eq!(stored_tokens(&store).await.len(), 12_000);
+
+    let counting = CountingStore::new(store);
+    let started = PersistedService::start(config(), counting.clone())
+        .await
+        .unwrap();
+    assert_eq!(started.revision(), Some(SnapshotRevision(6)));
+    assert_eq!(counting.served(), 12_000);
 }
 
 /// One client one token past its verified per-client bound refuses start at that row

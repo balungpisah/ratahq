@@ -126,10 +126,12 @@ boundaries:
   transaction so status proofs need no service lock. Client authority also keeps
   `registration_approved_clients`, because archives expire while an approval-created
   client's origin must stay provable. Per-client fairness bounds cap live tokens
-  (default 1,024) and live assertion-replay entries (default 512). One global cap remains:
-  the retention policy's `max_tokens` (at most `MAX_RETAINED_TOKENS`, 10,000) bounds all
-  clients' tokens together and the start-up token read, until a two-step token read replaces
-  it. The policy field `max_assertion_replays` must still be positive but limits nothing.
+  (default 1,024) and live assertion-replay entries (default 512); they are the only token
+  and replay bounds, with no global cap. Start-up reads the entity rows first and verifies
+  them, then reads the token rows in pages that must each report the verified head's
+  revision; each token must name a registered client within its verified per-client bound,
+  so only authenticated values bound the read. The retired policy fields `max_tokens` and
+  `max_assertion_replays` are unknown fields: a policy that names them is refused.
   Identity keeps its event journal as a bounded retained window (16,384 newest events,
   `MAX_RETAINED_IDENTITY_EVENTS`) stored as `identity/event` rows; no command decides from it.
   The owning service holds identity, registry, client authority and owner grants as four
