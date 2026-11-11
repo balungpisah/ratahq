@@ -1,0 +1,11 @@
+fmt exit=0
+clippy exit=0
+test-store exit=0
+test-service exit=0
+resume 2026-11-11T17:02:06Z: postgres-gate killed by SIGTERM at 23:56 (log r8-6b-w-postgres-gate-killed.log); rerun from postgres-gate
+postgres-gate exit=0
+layered exit=0
+process-journey exit=0
+verify exit=0
+falsify exit=0
+done

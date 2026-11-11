@@ -1,0 +1,12 @@
+{
+  "merge": "54adf758db9e6fc4fe32ee7edac38cd7c93bb7f6",
+  "tree": "15bb28cad17efeb6f322ab57cfd0605b12614999",
+  "command": "bash scripts/readiness/identity_lifecycle.sh",
+  "cwd": "/Users/laptopdp/Developer/sabrang/ratahq",
+  "exit": 0,
+  "marker": "IDENTITY_LIFECYCLE_OK",
+  "local_log": "/tmp/ratahq-r8-6-main-identity.log",
+  "sha256": "e3255c7ce500839c14189ee247c710c12932d6fd4aa93553712315b7d439d5b0",
+  "bytes": 18344,
+  "pinned_journey_names": 74
+}

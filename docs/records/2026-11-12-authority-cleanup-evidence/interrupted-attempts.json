@@ -1,0 +1,32 @@
+[
+  {
+    "local_log": "/tmp/r8-6b-layered.log",
+    "sha256": "5c195b030c6135bfbbbc6e380b9c757f79aae4722db09508f887c64074d9567a",
+    "bytes": 662415,
+    "accepted_as_pass": false
+  },
+  {
+    "local_log": "/tmp/r8-6b-layered-2.log",
+    "sha256": "8b3d0f8e7c7c026517e9ee9e2f800dccca44d4621729c3c0a5d518bc12ebd272",
+    "bytes": 422144,
+    "accepted_as_pass": false
+  },
+  {
+    "local_log": "/tmp/r8-6b-journey.log",
+    "sha256": "0ff2a0d2bdeabf1c16006869e9afd173f1cf07715b3dff2e1be6b1bbacac8eb9",
+    "bytes": 9966,
+    "accepted_as_pass": false
+  },
+  {
+    "local_log": "/tmp/r8-6b-w-postgres-gate-killed.log",
+    "sha256": "7290c0455bae63c9cbf4424d12a9aa75f82f49fed5b48171757ad0172c55f008",
+    "bytes": 15606,
+    "accepted_as_pass": false
+  },
+  {
+    "local_log": "/tmp/ratahq-r8-6-main-identity.sandbox-denied.log",
+    "sha256": "9d3ead1f2dc31e43b619118d90e7a2dcd4385d1028ed6b0912be9f920208568a",
+    "bytes": 337,
+    "accepted_as_pass": false
+  }
+]

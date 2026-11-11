@@ -1,0 +1,101 @@
+[
+  {
+    "step": "fmt",
+    "sha": "63c84b4fab497f93a01b6f47026abefd811c5662",
+    "local_log": "/tmp/r8-6b-w-fmt.log",
+    "sha256": "b2e51612da04ad4ce2e724b4bdcd97cabb978d7480cd664730466595512a29f3",
+    "bytes": 216,
+    "command": "cargo fmt --all -- --check",
+    "start": "2026-11-11T16:53:03Z",
+    "end": "2026-11-11T16:53:04Z",
+    "exit": 0
+  },
+  {
+    "step": "clippy",
+    "sha": "63c84b4fab497f93a01b6f47026abefd811c5662",
+    "local_log": "/tmp/r8-6b-w-clippy.log",
+    "sha256": "60c44768e8a492eac53e520b99643bc770f96b7232b3dc6c0cc16e937fc16da0",
+    "bytes": 339,
+    "command": "cargo clippy --workspace --all-targets --all-features --locked -- -D warnings",
+    "start": "2026-11-11T16:53:04Z",
+    "end": "2026-11-11T16:53:06Z",
+    "exit": 0
+  },
+  {
+    "step": "test-store",
+    "sha": "63c84b4fab497f93a01b6f47026abefd811c5662",
+    "local_log": "/tmp/r8-6b-w-test-store.log",
+    "sha256": "12fb00b13059268c9ad5e26ded8e4ad163b73060f1ba244ca65194c120d77347",
+    "bytes": 6986,
+    "command": "cargo test -p ratahq-store --all-features --locked",
+    "start": "2026-11-11T16:53:06Z",
+    "end": "2026-11-11T16:53:08Z",
+    "exit": 0
+  },
+  {
+    "step": "test-service",
+    "sha": "63c84b4fab497f93a01b6f47026abefd811c5662",
+    "local_log": "/tmp/r8-6b-w-test-service.log",
+    "sha256": "410d352d6c0bf6ffa8be00a127ec9a09349f8910cc3e8f613dd9b5d50cb13784",
+    "bytes": 61074,
+    "command": "cargo test -p ratahq-service --all-features --locked",
+    "start": "2026-11-11T16:53:08Z",
+    "end": "2026-11-11T16:54:26Z",
+    "exit": 0
+  },
+  {
+    "step": "postgres-gate",
+    "sha": "63c84b4fab497f93a01b6f47026abefd811c5662",
+    "local_log": "/tmp/r8-6b-w-postgres-gate.log",
+    "sha256": "75e61d552ea9487640278d712be09c10fd7ff8dacd852d1b812eee2eab5bff1e",
+    "bytes": 17553,
+    "command": "bash scripts/production-consumer/postgres-gate.sh",
+    "start": "2026-11-11T17:02:06Z",
+    "end": "2026-11-11T17:04:56Z",
+    "exit": 0
+  },
+  {
+    "step": "layered",
+    "sha": "63c84b4fab497f93a01b6f47026abefd811c5662",
+    "local_log": "/tmp/r8-6b-w-layered.log",
+    "sha256": "179f2349b659e12d52915d0d6eed9b0d835f0a7e6d8a773e91fe1633b3e441e2",
+    "bytes": 867058,
+    "command": "bash scripts/readiness/verification_layered.sh",
+    "start": "2026-11-11T17:04:56Z",
+    "end": "2026-11-11T17:16:28Z",
+    "exit": 0
+  },
+  {
+    "step": "process-journey",
+    "sha": "63c84b4fab497f93a01b6f47026abefd811c5662",
+    "local_log": "/tmp/r8-6b-w-process-journey.log",
+    "sha256": "a3d43983adbb913345492031ef60895e7a164f9c79e646d689882562eec03db5",
+    "bytes": 37131,
+    "command": "bash scripts/production-consumer/process-journey.sh",
+    "start": "2026-11-11T17:16:28Z",
+    "end": "2026-11-11T17:17:33Z",
+    "exit": 0
+  },
+  {
+    "step": "verify",
+    "sha": "63c84b4fab497f93a01b6f47026abefd811c5662",
+    "local_log": "/tmp/r8-6b-w-verify.log",
+    "sha256": "66d3a257780f296fe4d73097f481fb36b8b82a4cbeeb5d0b3ef0639e53bdbb61",
+    "bytes": 12950,
+    "command": "bash scripts/verify.sh",
+    "start": "2026-11-11T17:17:33Z",
+    "end": "2026-11-11T17:23:24Z",
+    "exit": 0
+  },
+  {
+    "step": "falsify",
+    "sha": "63c84b4fab497f93a01b6f47026abefd811c5662",
+    "local_log": "/tmp/r8-6b-w-falsify.log",
+    "sha256": "03ede8f266e5f4cbb0e6c9b8098c693c1b486c9ae38b127bc8457cf31b59311a",
+    "bytes": 3820,
+    "command": "python3 scripts/falsify_guards.py",
+    "start": "2026-11-11T17:23:24Z",
+    "end": "2026-11-11T17:35:15Z",
+    "exit": 0
+  }
+]

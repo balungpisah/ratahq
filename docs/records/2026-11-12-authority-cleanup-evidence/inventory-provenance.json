@@ -1,0 +1,44 @@
+[
+  {
+    "file": "phase6-initial-names.md",
+    "source": "/tmp/r8-6-testdiff/out-final.md",
+    "sha256": "4b9f61f810627775a9922d7436826553f8908e2765cd5d4fd6c291af90bebc32",
+    "bytes": 19309
+  },
+  {
+    "file": "phase6-token-receipt-delta-names.md",
+    "source": "/tmp/r8-6-testdiff/out-delta.md",
+    "sha256": "50d687c32de3a49d8c7e2c7d91b7ee2ac420e0fc9ad2d92c9613424ed5bd65b1",
+    "bytes": 3081
+  },
+  {
+    "file": "phase6-identity-tenancy-reasons.md",
+    "source": "/tmp/r8-6-testdiff/reasons-identity-tenancy.md",
+    "sha256": "d49c7a6c1c295aa4bcbbdc408b3e2d67c16e8be05fbfdd85260a74985a92288b",
+    "bytes": 51602
+  },
+  {
+    "file": "phase6-service-store-reasons.md",
+    "source": "/tmp/r8-6-testdiff/reasons-service-store.md",
+    "sha256": "b8508f1590b6757f2c500d3590c3bc5f93c5a5128556863f1e8af39d3185f1ac",
+    "bytes": 103556
+  },
+  {
+    "file": "phase6b-final-names.md",
+    "source": "/tmp/r8-6-testdiff/out-6b-63c.md",
+    "sha256": "e6a1601a4552467eb1e207f5824756b4f0a70fc9ac8e03ace5991dee34bb2d85",
+    "bytes": 11599
+  },
+  {
+    "file": "phase6b-reasons.md",
+    "source": "/tmp/r8-6-testdiff/reasons-6b.md",
+    "sha256": "135dfb80db77c68a94f8815f808fd4ea29b9c26b56ec6f7e8fb086db2244b687",
+    "bytes": 57052
+  },
+  {
+    "file": "builder-history-and-summary.md",
+    "source": "/tmp/ratahq-phase6-test-changes.md",
+    "sha256": "06fd844465f281e3bb301d52a7649155880019bf41f63a830334704878bc3f17",
+    "bytes": 22244
+  }
+]
