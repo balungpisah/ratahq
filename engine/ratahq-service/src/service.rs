@@ -1046,7 +1046,7 @@ impl RataHqService {
                 client_auth: dirty.client_auth.then_some(&mut self.core.client_auth),
                 owner_grants: dirty.owner_grants.then_some(&mut self.core.owner_grants),
             },
-        )?;
+        );
         Ok(crate::authority_rows::ShadowInput { changes, scalars })
     }
 

@@ -18,6 +18,26 @@ pub mod fixture;
 use fixture::*;
 
 #[tokio::test]
+async fn an_authority_row_mismatch_is_a_conflict_without_retry_and_poisons() {
+    let store = TestStore::default();
+    let mut service = PersistedService::start(config(), store.clone())
+        .await
+        .unwrap();
+    genesis_service(&mut service).await;
+    let calls_before = store.put_calls();
+    store.set_fault(Fault::AuthorityRecordRefused);
+    let error = service.commit(|_| Ok(())).await.unwrap_err();
+    assert!(
+        matches!(error, ServiceError::PersistenceConflict { .. }),
+        "{error:?}"
+    );
+    assert_eq!(store.put_calls(), calls_before + 1);
+    assert!(service.is_poisoned());
+    assert_eq!(service.revision(), Some(SnapshotRevision(1)));
+    assert_eq!(service.service().registry().tenant_count(), 1);
+}
+
+#[tokio::test]
 async fn a_registered_application_and_its_owning_tenant_survive_a_restart() {
     let store = TestStore::default();
 

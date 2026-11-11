@@ -507,6 +507,16 @@ impl ClientAuthAuthority {
         &mut self,
         base: &Self,
         mut emit_row: impl FnMut(RowChange),
+        emit_token: impl FnMut(TokenRowChange),
+    ) -> Result<(), AuthorityRowRefused> {
+        self.take_changes_with_base(base, |row, _| emit_row(row), emit_token)
+    }
+
+    /// [`Self::take_changes`], also reporting whether `base` held each emitted row's key.
+    pub(crate) fn take_changes_with_base(
+        &mut self,
+        base: &Self,
+        mut emit_row: impl FnMut(RowChange, bool),
         mut emit_token: impl FnMut(TokenRowChange),
     ) -> Result<(), AuthorityRowRefused> {
         let state = &mut self.state;
@@ -528,8 +538,8 @@ impl ClientAuthAuthority {
         let mut compare = |before: Option<Row<'_>>, after: Option<Row<'_>>| {
             match (before, after) {
                 (Some(before), Some(after)) if before.same_as(&after) => {}
-                (_, Some(after)) => emit_row(after.encode()?),
-                (Some(before), None) => emit_row(before.deletion()),
+                (before, Some(after)) => emit_row(after.encode()?, before.is_some()),
+                (Some(before), None) => emit_row(before.deletion(), true),
                 (None, None) => {}
             }
             Ok::<(), AuthorityRowRefused>(())

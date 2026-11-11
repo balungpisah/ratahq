@@ -3438,13 +3438,35 @@ async fn registration_file_approve_first_call() {
 
 #[tokio::test]
 async fn registration_management_is_scoped_before_decisions_and_receipt_replay() {
+    // This fixture deliberately injects a receipt through the historical composite-only
+    // write API. Keep that phase-4 mode explicit; configured dual writes reject such a
+    // legacy writer, as authority_dual_write proves separately. Phase 5 replaces this setup.
+    fn legacy_config() -> ServiceConfig {
+        let mut configuration = config();
+        configuration.custody.authority_integrity = None;
+        configuration
+    }
     let store = InMemoryStore::new_with_clock(NOW);
     let operator = OperatorPrincipal::new(OPERATOR).unwrap();
     let mut authority = initial_authority();
     let mut secondary = second_tenant_package();
     secondary.grant.scopes.push("management-onboard".to_owned());
     authority.approved_packages.push(secondary);
-    let mut service = initialized_with(store.clone(), authority).await;
+    let mut service = PersistedService::start(legacy_config(), store.clone())
+        .await
+        .unwrap();
+    service
+        .genesis(
+            plan(),
+            AttemptId::new("attempt-consumer-path").unwrap(),
+            UnixSeconds(NOW),
+        )
+        .await
+        .unwrap();
+    service
+        .commit(|owner| owner.install_initial_management_authority(authority))
+        .await
+        .unwrap();
     let manager = token(
         &mut service,
         MANAGEMENT_CLIENT,
@@ -3712,7 +3734,7 @@ async fn registration_management_is_scoped_before_decisions_and_receipt_replay()
             .await
             .unwrap();
         drop(service);
-        service = PersistedService::start(config(), store.clone())
+        service = PersistedService::start(legacy_config(), store.clone())
             .await
             .unwrap();
         let before = store.get_service_snapshot(&operator).await.unwrap();

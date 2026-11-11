@@ -17,6 +17,11 @@ pub enum ServiceError {
     #[error("service start refused: {detail}")]
     StartRefused { detail: String },
 
+    /// Startup refused because the durable authority rows do not prove the restored state
+    /// (R8 phase 4). `check` names the check that failed; there is no fallback and no repair.
+    #[error("authority rows refuse start ({check}): {detail}")]
+    AuthorityRowsRefused { check: &'static str, detail: String },
+
     /// Ordinary durable commands cannot create the registry's initial state. Genesis must be
     /// completed through the typed, plan-bound operation first.
     #[error("the durable registry has not completed typed genesis")]

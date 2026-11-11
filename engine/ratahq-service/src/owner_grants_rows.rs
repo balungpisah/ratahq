@@ -132,6 +132,15 @@ impl OwnerGrantAuthority {
         base: &Self,
         mut emit: impl FnMut(RowChange),
     ) -> Result<(), AuthorityRowRefused> {
+        self.take_changes_with_base(base, |row, _| emit(row))
+    }
+
+    /// [`Self::take_changes`], also reporting whether `base` held each emitted row's key.
+    pub(crate) fn take_changes_with_base(
+        &mut self,
+        base: &Self,
+        mut emit: impl FnMut(RowChange, bool),
+    ) -> Result<(), AuthorityRowRefused> {
         let grants = self.state.grants.take_dirty();
         let revisions = self.state.consent_revisions.take_dirty();
         self.memberships.take_dirty();
@@ -139,8 +148,8 @@ impl OwnerGrantAuthority {
         let mut compare = |before: Option<Row<'_>>, after: Option<Row<'_>>| {
             match (before, after) {
                 (Some(before), Some(after)) if before.same_as(&after) => {}
-                (_, Some(after)) => emit(after.encode()?),
-                (Some(before), None) => emit(before.deletion()),
+                (before, Some(after)) => emit(after.encode()?, before.is_some()),
+                (Some(before), None) => emit(before.deletion(), true),
                 (None, None) => {}
             }
             Ok::<(), AuthorityRowRefused>(())

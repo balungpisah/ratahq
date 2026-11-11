@@ -335,6 +335,13 @@ async fn serve(runtime: LoadedRuntime) -> Result<(), &'static str> {
                      cutover: regenerate bootstrap and re-onboard consumers"
                 );
             }
+            // Only the static name of the failed check: the detail can name stored keys.
+            if let ratahq_service::ServiceError::AuthorityRowsRefused { check, .. } = &error {
+                eprintln!(
+                    "ratahq-api authority rows refused start: check {check}; the stored rows \
+                     do not prove the restored service state"
+                );
+            }
             "durable service restore failed"
         })?;
     telemetry::log(Level::Info, "startup-service-restored", &[]);

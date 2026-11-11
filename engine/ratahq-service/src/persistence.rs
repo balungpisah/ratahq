@@ -116,8 +116,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use ratahq_store::{
-    AtomicServiceOperationOutcome, ContributionChainHead, ContributionRecordKind, OperationRecord,
-    SealedServiceSnapshot, ServiceOperationWrite, SnapshotRevision, Store, StoreError,
+    AtomicServiceOperationOutcome, AuthorityCommit, AuthoritySnapshotLimits, AuthoritySnapshotRead,
+    ContributionChainHead, ContributionRecordKind, EntityWrite, OperationCommit, OperationRecord,
+    SealedServiceSnapshot, SnapshotRevision, Store, StoreError, TokenRow,
 };
 use ratahq_tenancy::{
     GenesisOwnerReceipt, GenesisPlanDigest, GenesisPublicationRevision, GenesisRegistryPlan,
@@ -248,8 +249,9 @@ pub struct PersistedService<S: Store> {
     /// candidate after installation. With it, a command is staged without re-sealing and
     /// re-decoding the checkpoint; without it, staging uses the original checkpoint path.
     checkpoint: Option<crate::service::SealedServiceState>,
-    /// The authority-row shadow at `revision` (R8 phase 3): its integrity state, witness index
-    /// and head advance with every installed commit and with nothing else. Never persisted.
+    /// The authority rows at `revision` (R8 phases 3 and 4): their integrity state, witness
+    /// index and head advance with every installed commit and with nothing else. Durable, in
+    /// the same transaction as the composite, when the `authority_integrity` secret is set.
     authority: crate::authority_rows::AuthorityShadow,
     /// The configured handle-derivation key, which the shadow oracle's identity loader needs.
     #[cfg(any(test, feature = "authority-shadow-oracle"))]
@@ -2491,9 +2493,29 @@ impl<S: Store> PersistedService<S> {
     /// silently discard every registered application and free every tombstoned identifier for
     /// reuse, which is the one outcome the registry contract calls release-blocking.
     pub async fn start(config: ServiceConfig, store: S) -> Result<Self, ServiceError> {
+        Self::start_with_bootstrap_batch(config, store, ratahq_store::MAX_ENTITY_WRITES_PER_COMMIT)
+            .await
+    }
+
+    /// Exercise real interrupted bootstrap commits with small fixtures. This feature is
+    /// refused by the release graph gate; production always uses the store's full bound.
+    #[cfg(feature = "authority-shadow-oracle")]
+    #[doc(hidden)]
+    pub async fn start_with_bootstrap_batch_for_test(
+        config: ServiceConfig,
+        store: S,
+        max_writes: usize,
+    ) -> Result<Self, ServiceError> {
+        Self::start_with_bootstrap_batch(config, store, max_writes).await
+    }
+
+    async fn start_with_bootstrap_batch(
+        config: ServiceConfig,
+        store: S,
+        max_bootstrap_writes: usize,
+    ) -> Result<Self, ServiceError> {
         let operator = config.operator.clone();
         let genesis_approval = config.local_genesis_approval.clone();
-        #[cfg(any(test, feature = "authority-shadow-oracle"))]
         let handle_key = config.handle_key.clone();
 
         let complete = store
@@ -2518,12 +2540,18 @@ impl<S: Store> PersistedService<S> {
                 .seal(stored.revision)
                 .is_ok_and(|resealed| resealed == sealed)
                 .then_some(sealed);
-            let authority = crate::authority_rows::AuthorityShadow::bootstrap(
-                service.core.custody(),
+            let (revision, checkpoint, authority) = load_authority_rows(
+                &store,
+                &service,
                 &operator,
-                stored.revision,
-                &crate::authority_rows::ComponentBases::of(&service.core),
-            )?;
+                &handle_key,
+                stored,
+                checkpoint,
+                max_bootstrap_writes,
+            )
+            .await?;
+            #[cfg(not(any(test, feature = "authority-shadow-oracle")))]
+            let _ = handle_key;
             let store = Arc::new(store);
             let health = PersistenceHealth::new();
             let evidence = Arc::new(evidence_intake(&service, &store));
@@ -2531,7 +2559,7 @@ impl<S: Store> PersistedService<S> {
                 core: service.core.clone(),
                 store: Arc::clone(&store),
                 operator: operator.clone(),
-                revision: Some(stored.revision),
+                revision: Some(revision),
                 health: health.clone(),
                 projection_fetches: Arc::new(ProjectionFetchCoalescer::default()),
                 evidence: Arc::clone(&evidence),
@@ -2540,7 +2568,7 @@ impl<S: Store> PersistedService<S> {
                 service,
                 store,
                 operator,
-                revision: Some(stored.revision),
+                revision: Some(revision),
                 checkpoint,
                 authority,
                 #[cfg(any(test, feature = "authority-shadow-oracle"))]
@@ -2553,7 +2581,7 @@ impl<S: Store> PersistedService<S> {
                 reference_staging: false,
             };
             #[cfg(any(test, feature = "authority-shadow-oracle"))]
-            started.assert_authority_shadow();
+            started.assert_authority_shadow().await;
             return Ok(started);
         }
 
@@ -2565,8 +2593,18 @@ impl<S: Store> PersistedService<S> {
                 detail: "contribution records exist without a complete service snapshot".to_owned(),
             });
         }
+        if authority_rows_exist(&store, &operator).await? {
+            return Err(ServiceError::AuthorityRowsRefused {
+                check: "rows-without-snapshot",
+                detail: "authority entity or token rows exist without a service snapshot"
+                    .to_owned(),
+            });
+        }
 
         let service = RataHqService::start(config)?;
+        let authority = crate::authority_rows::AuthorityShadow::empty(service.core.custody());
+        #[cfg(not(any(test, feature = "authority-shadow-oracle")))]
+        let _ = handle_key;
         let store = Arc::new(store);
         let health = PersistenceHealth::new();
         let evidence = Arc::new(evidence_intake(&service, &store));
@@ -2586,7 +2624,7 @@ impl<S: Store> PersistedService<S> {
             operator,
             revision: None,
             checkpoint: None,
-            authority: crate::authority_rows::AuthorityShadow::empty(),
+            authority,
             #[cfg(any(test, feature = "authority-shadow-oracle"))]
             handle_key,
             genesis_approval,
@@ -2651,20 +2689,48 @@ impl<S: Store> PersistedService<S> {
         &self.authority
     }
 
-    /// The phase 3 shadow oracle against the installed live components; see
-    /// [`crate::authority_rows::AuthorityShadow::assert_matches_live`].
+    /// The shadow oracle against the installed live components and, for durable rows, the
+    /// store's own rows; see [`crate::authority_rows::AuthorityShadow::assert_matches_live`].
+    /// A store already moved past this writer's revision (another writer in a test) is not
+    /// this writer's divergence, and is not compared.
     #[cfg(any(test, feature = "authority-shadow-oracle"))]
-    fn assert_authority_shadow(&self) {
-        if let Some(revision) = self.revision {
-            self.authority.assert_matches_live(
-                self.service.core.custody(),
-                self.operator.as_str(),
-                &self.handle_key,
-                &crate::authority_rows::ComponentBases::of(&self.service.core),
-                revision,
-                || self.service.core.legacy_round_trip_refuses(revision),
-            );
-        }
+    async fn assert_authority_shadow(&self) {
+        let Some(revision) = self.revision else {
+            return;
+        };
+        let stored = if self.authority.oracle_reads_store_at(revision) {
+            match self
+                .store
+                .authority_snapshot(
+                    &self.operator,
+                    AuthoritySnapshotLimits {
+                        max_entity_rows: u64::MAX,
+                        max_token_rows: u64::MAX,
+                    },
+                )
+                .await
+            {
+                Ok(AuthoritySnapshotRead::Complete(snapshot)) => {
+                    match snapshot.head.as_ref().map(|head| head.revision) {
+                        Some(stored_revision) if stored_revision == revision => Some(snapshot),
+                        Some(stored_revision) if stored_revision > revision => None,
+                        _ => panic!("authority shadow: the store lost the installed revision"),
+                    }
+                }
+                other => panic!("authority shadow: the store's rows could not be read: {other:?}"),
+            }
+        } else {
+            None
+        };
+        self.authority.assert_matches_live(
+            self.service.core.custody(),
+            self.operator.as_str(),
+            &self.handle_key,
+            &crate::authority_rows::ComponentBases::of(&self.service.core),
+            revision,
+            stored,
+            || self.service.core.legacy_round_trip_refuses(revision),
+        );
     }
 
     /// Read-only access to the service. Available even when poisoned: reading state that is
@@ -2902,23 +2968,24 @@ impl<S: Store> PersistedService<S> {
                 registry: &candidate,
                 ..crate::authority_rows::ComponentBases::of(core)
             };
-            let changes = crate::authority_rows::full_changes(&components)?;
-            self.authority.stage(
-                core.custody(),
-                &self.operator,
-                publication_revision,
-                &core.client_authority().head_scalars(),
-                &changes,
-            )?
+            let input = crate::authority_rows::ShadowInput {
+                changes: crate::authority_rows::full_changes(&components),
+                scalars: core.client_authority().head_scalars(),
+            };
+            self.authority
+                .stage(core.custody(), &self.operator, publication_revision, input)?
         };
+        let rows = CommitRows::of(staged_authority.durable());
+        rows.preflight(&stored, self.revision)?;
 
         // Deliberately before the first await. Dropping this future at any persistence await
         // leaves the detached candidate uninstalled and this instance stopped.
         let _in_flight = self.begin_commit(publication_revision)?;
         let revision = self
-            .persist_exact_service_snapshot(&stored)
+            .persist_exact_service_snapshot(&stored, rows.view())
             .await
             .map_err(|error| self.settle_failed_write(error))?;
+        drop(rows);
         if revision != publication_revision {
             return Err(ServiceError::GenesisPublicationRevisionMismatch {
                 expected: publication_revision,
@@ -2932,7 +2999,7 @@ impl<S: Store> PersistedService<S> {
         self.revision = Some(revision);
         self.checkpoint = Some(sealed);
         #[cfg(any(test, feature = "authority-shadow-oracle"))]
-        self.assert_authority_shadow();
+        self.assert_authority_shadow().await;
         self.publish_read_authority();
         self.clear_poisoned();
         Ok(DurableGenesisReceipt {
@@ -3867,24 +3934,19 @@ impl<S: Store> PersistedService<S> {
                             client_auth: components.client_auth.as_mut(),
                             owner_grants: components.owner_grants.as_mut(),
                         },
-                    )?;
+                    );
                     crate::authority_rows::ShadowInput { changes, scalars }
                 }
                 Staging::Reference { shadow, .. } => std::mem::replace(
                     shadow,
                     crate::authority_rows::ShadowInput {
-                        changes: Default::default(),
+                        changes: Ok(Default::default()),
                         scalars: core.client_authority().head_scalars(),
                     },
                 ),
             };
-            self.authority.stage(
-                core.custody(),
-                &self.operator,
-                candidate_revision,
-                &shadow.scalars,
-                &shadow.changes,
-            )?
+            self.authority
+                .stage(core.custody(), &self.operator, candidate_revision, shadow)?
         };
 
         timing.mark("stage");
@@ -3913,6 +3975,9 @@ impl<S: Store> PersistedService<S> {
             }
         })?;
 
+        let rows = CommitRows::of(staged_authority.durable());
+        rows.preflight(&stored, Some(current_revision))?;
+
         timing.mark("serialize-preflight");
         if let Some(pending) = &pending_operation {
             ratahq_store::check_operation(&pending.record).map_err(|error| {
@@ -3940,16 +4005,19 @@ impl<S: Store> PersistedService<S> {
                 if let Some(pending) = &pending_operation {
                     self.persist_atomic_service_operation(
                         &stored,
+                        rows.view(),
                         pending,
                         current_revision,
                         candidate_revision,
                     )
                     .await
                 } else {
-                    self.persist_exact_service_snapshot(&stored).await
+                    self.persist_exact_service_snapshot(&stored, rows.view())
+                        .await
                 }
             })
             .await;
+        drop(rows);
         let revision = persisted.map_err(|error| self.settle_failed_write(error))?;
         let (outcome, staged) = match staged {
             Staging::OnCheckpoint {
@@ -3985,7 +4053,7 @@ impl<S: Store> PersistedService<S> {
         self.revision = Some(revision);
         self.checkpoint = Some(candidate);
         #[cfg(any(test, feature = "authority-shadow-oracle"))]
-        self.assert_authority_shadow();
+        self.assert_authority_shadow().await;
         self.publish_read_authority();
         self.clear_poisoned();
         Ok(outcome)
@@ -4026,6 +4094,7 @@ impl<S: Store> PersistedService<S> {
     async fn persist_atomic_service_operation(
         &mut self,
         stored: &SealedServiceSnapshot,
+        rows: CommitRowsView<'_>,
         pending: &crate::service::PendingOperation,
         current_revision: SnapshotRevision,
         candidate_revision: SnapshotRevision,
@@ -4045,17 +4114,19 @@ impl<S: Store> PersistedService<S> {
         for _ in 0..MAX_WRITE_ATTEMPTS {
             match self
                 .store
-                .put_service_snapshot_and_operation_with_history(
+                .commit_authority(
                     &self.operator,
-                    ServiceOperationWrite {
-                        snapshot: stored,
-                        expected: current_revision,
-                        operation,
-                        prune_before_unix_seconds: pending.prune_before_unix_seconds,
-                        records: &pending.records,
-                        expected_record_count: pending.expected_record_count,
-                    },
-                    &history,
+                    rows.commit(
+                        stored,
+                        Some(current_revision),
+                        Some(OperationCommit {
+                            operation,
+                            prune_before_unix_seconds: pending.prune_before_unix_seconds,
+                            records: &pending.records,
+                            expected_record_count: pending.expected_record_count,
+                            history: &history,
+                        }),
+                    ),
                 )
                 .await
             {
@@ -4083,7 +4154,10 @@ impl<S: Store> PersistedService<S> {
                         ),
                     });
                 }
-                Err(error @ StoreError::RevisionConflict { .. }) => {
+                Err(
+                    error
+                    @ (StoreError::RevisionConflict { .. } | StoreError::RecordRefused { .. }),
+                ) => {
                     return Err(ServiceError::PersistenceConflict {
                         detail: error.to_string(),
                     });
@@ -4213,6 +4287,7 @@ impl<S: Store> PersistedService<S> {
     async fn persist_exact_service_snapshot(
         &mut self,
         stored: &SealedServiceSnapshot,
+        rows: CommitRowsView<'_>,
     ) -> Result<SnapshotRevision, ServiceError> {
         let mut last_error = String::new();
         // Set once any attempt failed after it may have sent COMMIT.
@@ -4220,10 +4295,23 @@ impl<S: Store> PersistedService<S> {
         for _ in 0..MAX_WRITE_ATTEMPTS {
             match self
                 .store
-                .put_service_snapshot(&self.operator, stored, self.revision)
+                .commit_authority(&self.operator, rows.commit(stored, self.revision, None))
                 .await
             {
-                Ok(revision) => return Ok(revision),
+                Ok(AtomicServiceOperationOutcome::Committed { revision }) => return Ok(revision),
+                Ok(AtomicServiceOperationOutcome::Existing { revision, .. }) => {
+                    return Err(ServiceError::PersistenceConflict {
+                        detail: format!(
+                            "a commit without an operation was answered as a replay at revision \
+                             {revision}"
+                        ),
+                    });
+                }
+                Err(error @ StoreError::RecordRefused { .. }) => {
+                    return Err(ServiceError::PersistenceConflict {
+                        detail: error.to_string(),
+                    });
+                }
                 Err(error @ StoreError::RevisionConflict { .. }) => {
                     // The fence proves this call did not write, but another writer may have
                     // published the byte-identical candidate. Exact readback distinguishes that
@@ -4311,6 +4399,77 @@ impl<S: Store> PersistedService<S> {
     }
 }
 
+/// The authority rows one commit carries beside the composite (R8 phase 4), owned for the
+/// commit's lifetime. Empty when the shadow writes nothing.
+struct CommitRows<'a> {
+    entities: Vec<EntityWrite<'a>>,
+    token_inserts: &'a [TokenRow],
+    token_deletes: &'a [String],
+}
+
+#[derive(Clone, Copy)]
+struct CommitRowsView<'a> {
+    entities: &'a [EntityWrite<'a>],
+    token_inserts: &'a [TokenRow],
+    token_deletes: &'a [String],
+}
+
+impl<'a> CommitRows<'a> {
+    fn of(durable: Option<&'a crate::authority_integrity::DurableWrites>) -> Self {
+        match durable {
+            Some(durable) => Self {
+                entities: durable.entity_writes(),
+                token_inserts: durable.token_rows(),
+                token_deletes: durable.token_deletes(),
+            },
+            None => Self {
+                entities: Vec::new(),
+                token_inserts: &[],
+                token_deletes: &[],
+            },
+        }
+    }
+
+    fn view(&self) -> CommitRowsView<'_> {
+        CommitRowsView {
+            entities: &self.entities,
+            token_inserts: self.token_inserts,
+            token_deletes: self.token_deletes,
+        }
+    }
+
+    /// The store's input gate, before the commit window opens: an over-bound or malformed
+    /// commit is an ordinary refusal that leaves the service healthy.
+    fn preflight(
+        &self,
+        composite: &SealedServiceSnapshot,
+        expected: Option<SnapshotRevision>,
+    ) -> Result<(), ServiceError> {
+        ratahq_store::check_authority_commit(&self.view().commit(composite, expected, None))
+            .map_err(|error| ServiceError::PersistenceFailed {
+                detail: format!("the authority rows of this commit are not publishable: {error}"),
+            })
+    }
+}
+
+impl<'a> CommitRowsView<'a> {
+    fn commit(
+        self,
+        composite: &'a SealedServiceSnapshot,
+        expected: Option<SnapshotRevision>,
+        operation: Option<OperationCommit<'a>>,
+    ) -> AuthorityCommit<'a> {
+        AuthorityCommit {
+            head: composite,
+            expected,
+            entities: self.entities,
+            token_inserts: self.token_inserts,
+            token_deletes: self.token_deletes,
+            operation,
+        }
+    }
+}
+
 /// Poll two independent store reads concurrently and return both outcomes.
 ///
 /// This join uses `std::pin` and `std::future::poll_fn`: each inner future is polled
@@ -4349,6 +4508,250 @@ async fn join_reads<A, B>(
         }
     })
     .await
+}
+
+fn unreadable(error: StoreError) -> ServiceError {
+    ServiceError::DurableStateUnreadable {
+        detail: error.to_string(),
+    }
+}
+
+fn rows_refused(check: &'static str, detail: impl Into<String>) -> ServiceError {
+    ServiceError::AuthorityRowsRefused {
+        check,
+        detail: detail.into(),
+    }
+}
+
+/// Whether the store holds any authority entity or token row for `operator`.
+async fn authority_rows_exist(
+    store: &impl Store,
+    operator: &ratahq_engine::OperatorPrincipal,
+) -> Result<bool, ServiceError> {
+    let read = store
+        .authority_snapshot(
+            operator,
+            AuthoritySnapshotLimits {
+                max_entity_rows: 0,
+                max_token_rows: 0,
+            },
+        )
+        .await
+        .map_err(unreadable)?;
+    Ok(!matches!(read, AuthoritySnapshotRead::Complete(_)))
+}
+
+/// The rows of `operator` in one consistent read, bounded by the head's count when a head row
+/// leads the rows, else by the restored state's own row count. The snapshot's service row must
+/// be exactly the composite start-up restored: anything else means another writer is active.
+async fn read_authority_snapshot(
+    store: &impl Store,
+    operator: &ratahq_engine::OperatorPrincipal,
+    restored: &crate::authority_rows::ComponentBases<'_>,
+    stored: &ratahq_store::StoredServiceSnapshot,
+) -> Result<ratahq_store::AuthoritySnapshot, ServiceError> {
+    use crate::authority_integrity::{
+        AUTHORITY_HEAD_COLLECTION, AUTHORITY_HEAD_KEY, AuthorityHead,
+    };
+    let first = store
+        .authority_entities_page(operator, None, 1)
+        .await
+        .map_err(unreadable)?;
+    let head_count = first
+        .rows
+        .first()
+        .filter(|row| {
+            row.collection == AUTHORITY_HEAD_COLLECTION && row.entity_key == AUTHORITY_HEAD_KEY
+        })
+        .and_then(|row| AuthorityHead::parse(&row.value_bytes).ok())
+        .map(|head| head.entity_count);
+    let limits = crate::authority_rows::start_limits(restored, head_count)?;
+    let read = store
+        .authority_snapshot(
+            operator,
+            AuthoritySnapshotLimits {
+                max_entity_rows: limits.rows,
+                max_token_rows: limits.tokens,
+            },
+        )
+        .await
+        .map_err(unreadable)?;
+    let snapshot = match read {
+        AuthoritySnapshotRead::Complete(snapshot) => snapshot,
+        AuthoritySnapshotRead::EntityRowsExceedLimit => {
+            return Err(rows_refused(
+                if head_count.is_some() {
+                    "set-count"
+                } else {
+                    "row-ceiling"
+                },
+                format!(
+                    "more than {} authority entity rows are stored, more than the {} allows",
+                    limits.rows,
+                    if head_count.is_some() {
+                        "head counts"
+                    } else {
+                        "restored state holds"
+                    }
+                ),
+            ));
+        }
+        AuthoritySnapshotRead::TokenRowsExceedLimit => {
+            return Err(rows_refused(
+                "token-ceiling",
+                format!(
+                    "more than the restored state's {} token rows are stored",
+                    limits.tokens
+                ),
+            ));
+        }
+    };
+    if snapshot.head.as_ref() != Some(stored) {
+        return Err(rows_refused(
+            "store-moved",
+            "the service snapshot changed while start-up read the authority rows: another \
+             writer is active",
+        ));
+    }
+    Ok(snapshot)
+}
+
+/// Start-up of the authority rows over a restored composite (R8 phase 4, design section 5 as a
+/// cross-check). Returns the revision, checkpoint and shadow the service starts at.
+///
+/// - No `authority_integrity` secret: rows must be absent (a process-local key cannot verify
+///   rows), and the shadow runs in process only.
+/// - A head row is stored: the rows must verify and equal the restored composite exactly
+///   ([`crate::authority_rows::cross_check`]); any failure refuses start naming its check.
+/// - No head row (no rows at all after an upgrade, or the prefix an interrupted bootstrap
+///   left): the rows are bootstrapped from the composite in bounded commits, the head row
+///   last, and then cross-checked like any other start. These two are the only cases in which
+///   start-up writes or repairs anything.
+async fn load_authority_rows<S: Store>(
+    store: &S,
+    service: &RataHqService,
+    operator: &ratahq_engine::OperatorPrincipal,
+    handle_key: &ratahq_identity::domain::HandleDerivationKey,
+    stored: ratahq_store::StoredServiceSnapshot,
+    checkpoint: Option<crate::service::SealedServiceState>,
+    max_bootstrap_writes: usize,
+) -> Result<
+    (
+        SnapshotRevision,
+        Option<crate::service::SealedServiceState>,
+        crate::authority_rows::AuthorityShadow,
+    ),
+    ServiceError,
+> {
+    let custody = service.core.custody();
+    let bases = crate::authority_rows::ComponentBases::of(&service.core);
+    if custody.authority_integrity().is_ephemeral() {
+        if authority_rows_exist(store, operator).await? {
+            return Err(rows_refused(
+                "integrity-secret",
+                "durable authority rows exist but no authority_integrity custody secret is \
+                 configured; a process-local key cannot verify them, so configure the secret \
+                 they were written under",
+            ));
+        }
+        let shadow = crate::authority_rows::AuthorityShadow::in_process(
+            custody,
+            operator,
+            stored.revision,
+            &bases,
+        )?;
+        return Ok((stored.revision, checkpoint, shadow));
+    }
+    let (mut stored, mut checkpoint) = (stored, checkpoint);
+    let mut bootstrapped = false;
+    loop {
+        let snapshot = read_authority_snapshot(store, operator, &bases, &stored).await?;
+        let (head_row, entities) = crate::authority_rows::split_head_row(snapshot.entities);
+        if let Some(head_row) = head_row {
+            let shadow = crate::authority_rows::cross_check(
+                custody,
+                operator.as_str(),
+                handle_key.clone(),
+                stored.revision,
+                &bases,
+                head_row,
+                entities,
+                snapshot.tokens,
+            )?;
+            return Ok((stored.revision, checkpoint, shadow));
+        }
+        if bootstrapped {
+            return Err(rows_refused(
+                "bootstrap",
+                "the rows this start-up bootstrapped hold no head row",
+            ));
+        }
+        let plan = crate::authority_rows::bootstrap_plan(
+            custody,
+            operator,
+            stored.revision,
+            &bases,
+            &entities,
+            &snapshot.tokens,
+            max_bootstrap_writes,
+        )?;
+        let repairing_partial_rows = !entities.is_empty() || !snapshot.tokens.is_empty();
+        let commits = plan.len();
+        for commit in plan {
+            let sealed = service.seal(commit.revision)?;
+            let composite = SealedServiceSnapshot {
+                snapshot_bytes: sealed.to_bytes()?,
+            };
+            let entity_writes = commit.writes.entity_writes();
+            let authority_commit = AuthorityCommit {
+                head: &composite,
+                expected: Some(stored.revision),
+                entities: &entity_writes,
+                token_inserts: commit.writes.token_rows(),
+                token_deletes: commit.writes.token_deletes(),
+                operation: None,
+            };
+            ratahq_store::check_authority_commit(&authority_commit).map_err(|error| {
+                rows_refused(
+                    "bootstrap",
+                    format!("a bootstrap commit is not publishable: {error}"),
+                )
+            })?;
+            match store.commit_authority(operator, authority_commit).await {
+                Ok(AtomicServiceOperationOutcome::Committed { revision })
+                    if revision == commit.revision => {}
+                outcome => {
+                    return Err(rows_refused(
+                        "bootstrap",
+                        format!(
+                            "the bootstrap commit at revision {} did not commit ({:?}); the next \
+                             start resumes from the composite",
+                            commit.revision,
+                            outcome.map(|_| ())
+                        ),
+                    ));
+                }
+            }
+            stored = ratahq_store::StoredServiceSnapshot {
+                snapshot: composite,
+                revision: commit.revision,
+            };
+            checkpoint = Some(sealed);
+        }
+        ratahq_telemetry::log::log(
+            if repairing_partial_rows {
+                ratahq_telemetry::log::Level::Warn
+            } else {
+                ratahq_telemetry::log::Level::Info
+            },
+            "authority-rows-bootstrapped",
+            &[
+                ("commits", serde_json::Value::from(commits)),
+                ("revision", serde_json::Value::from(stored.revision.0)),
+            ],
+        );
+        bootstrapped = true;
+    }
 }
 
 async fn load_contribution_chain_head(
@@ -4582,7 +4985,7 @@ mod projection_flight_tests {
         fn put_service_snapshot_and_operation(
             &self,
             operator: &ratahq_engine::OperatorPrincipal,
-            write: ServiceOperationWrite<'_>,
+            write: ratahq_store::ServiceOperationWrite<'_>,
         ) -> impl Future<Output = Result<AtomicServiceOperationOutcome, StoreError>> + Send
         {
             self.inner

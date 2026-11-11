@@ -19,9 +19,8 @@ use crate::{
     MAX_AUTHORITY_COMMIT_VALUE_BYTES, MAX_AUTHORITY_IDENTIFIER_BYTES, MAX_AUTHORITY_PAGE_ROWS,
     MAX_BUSINESS_HISTORY_PAGE, MAX_ENTITY_KEY_BYTES, MAX_ENTITY_SCHEMA_VERSION,
     MAX_ENTITY_VALUE_BYTES, MAX_ENTITY_WRITES_PER_COMMIT, MAX_OPERATION_HISTORY_BACKFILL_PAGE,
-    MAX_TOKEN_PURGE_PER_COMMIT, MAX_TOKEN_VALUE_BYTES, OperationCommit, OperationRecord,
-    SealedServiceSnapshot, SnapshotRevision, Store, StoreError, StoredContributionRecord,
-    StoredServiceSnapshot, TokenRow,
+    MAX_TOKEN_VALUE_BYTES, OperationCommit, OperationRecord, SealedServiceSnapshot,
+    SnapshotRevision, Store, StoreError, StoredContributionRecord, StoredServiceSnapshot, TokenRow,
 };
 
 const FIXTURE_TENANT: &str = "tenant.one";
@@ -236,7 +235,7 @@ fn commit<'a>(
         expected: expected.map(SnapshotRevision),
         entities,
         token_inserts,
-        expire_tokens_through_unix_seconds: None,
+        token_deletes: &[],
         operation: None,
     }
 }
@@ -434,7 +433,7 @@ pub async fn check_authority_entity_writes_are_exact_or_refuse_whole<
 }
 
 /// A stale, absent or present-when-`None` head expectation, and a stale ledger count, each
-/// refuse with `RevisionConflict` and write no head, entity row, token row, token expiry,
+/// refuse with `RevisionConflict` and write no head, entity row, token insert or delete,
 /// operation, ledger row or history. A successful commit carries its operation, ledger rows,
 /// projection and history in the same effect and journals nothing.
 pub async fn check_authority_conflict_writes_no_rows_tokens_or_operation<
@@ -543,8 +542,9 @@ pub async fn check_authority_conflict_writes_no_rows_tokens_or_operation<
         history: &history2,
     };
     let refused_head = sealed(b"head-refused");
+    let delete_t1 = [t1.verifier.clone()];
     let full = |expected: Option<u64>, expected_record_count| AuthorityCommit {
-        expire_tokens_through_unix_seconds: Some(i64::MAX as u64),
+        token_deletes: &delete_t1,
         operation: Some(operation_two(expected_record_count)),
         ..commit(
             &refused_head,
@@ -631,7 +631,7 @@ pub async fn check_authority_conflict_writes_no_rows_tokens_or_operation<
 }
 
 /// An exact retained operation replays `Existing` with the current revision before the fence,
-/// whatever head, entity writes, token inserts, expiry and history the retry carries, and writes
+/// whatever head, entity writes, token inserts and deletes and history the retry carries, and writes
 /// none of them. A different meaning under the key is an idempotency conflict, also writing
 /// nothing.
 pub async fn check_authority_replay_writes_no_entity_rows<S: Store + EngineArtifactStore>(
@@ -702,6 +702,7 @@ pub async fn check_authority_replay_writes_no_entity_rows<S: Store + EngineArtif
         delete(&delete_a, &a3),
     ];
     let t9 = token(9, "client.one", 950, 2);
+    let delete_t1 = [t1.verifier.clone()];
     let other_records = [claim("replay-other")];
     for (name, expected, records) in [
         ("stale replay", Some(1), &records[..]),
@@ -716,7 +717,7 @@ pub async fn check_authority_replay_writes_no_entity_rows<S: Store + EngineArtif
             .commit_authority(
                 &principal,
                 AuthorityCommit {
-                    expire_tokens_through_unix_seconds: Some(i64::MAX as u64),
+                    token_deletes: &delete_t1,
                     operation: Some(OperationCommit {
                         records,
                         expected_record_count: 7,
@@ -972,11 +973,11 @@ pub async fn check_authority_pages_are_ordered_bounded_and_report_one_revision<
     Ok(())
 }
 
-/// Token rows round-trip; the expiry delete is inclusive, sees only rows stored before the
-/// commit, deletes at most `MAX_TOKEN_PURGE_PER_COMMIT` per commit oldest expiry first (then
-/// verifier), and drains the rest on the next commit; an insert of a stored verifier or at
-/// another revision refuses the whole commit.
-pub async fn check_authority_tokens_insert_expire_and_page<S: Store + EngineArtifactStore>(
+/// Token rows round-trip in verifier order. Deletes are exact: each named verifier removes
+/// exactly its stored row, before the commit's inserts; a delete of an absent verifier, an
+/// insert of a stored verifier or an insert at another revision refuses the whole commit, the
+/// other deletes and inserts included. A batch at the count bound deletes every row it names.
+pub async fn check_authority_tokens_insert_delete_and_page<S: Store + EngineArtifactStore>(
     store: &S,
 ) -> Outcome {
     let principal = operator("operator-authority-tokens")?;
@@ -1000,13 +1001,14 @@ pub async fn check_authority_tokens_insert_expire_and_page<S: Store + EngineArti
         sorted,
         "tokens round trip in verifier order"
     );
-    let late = token(5, "client.one", 100, 2);
+    let late = token(5, "client.one", 40, 2);
+    let first_deletes = [verifier(1), verifier(3)];
     committed(
         store
             .commit_authority(
                 &principal,
                 AuthorityCommit {
-                    expire_tokens_through_unix_seconds: Some(100),
+                    token_deletes: &first_deletes,
                     ..commit(
                         &sealed(b"head-2"),
                         Some(1),
@@ -1017,31 +1019,44 @@ pub async fn check_authority_tokens_insert_expire_and_page<S: Store + EngineArti
             )
             .await,
         2,
-        "inclusive expiry",
+        "exact deletes",
     )?;
     let before = observe_authority(store, &principal).await?;
     ensure_eq!(
         before.tokens,
-        vec![initial[2].clone(), late.clone()],
-        "expiry through 100 deletes 50, 50 and 100 but not the token this commit inserts"
+        vec![initial[3].clone(), initial[2].clone(), late.clone()],
+        "the named verifiers are deleted whatever their expiry; an earlier-expiring token that \
+         was not named survives"
     );
     let duplicate = TokenRow {
         value_bytes: b"other".to_vec(),
         ..token(4, "client.two", 300, 3)
     };
     let wrong_revision = token(6, "client.one", 300, 2);
-    for (name, inserts) in [
+    let absent_delete = [verifier(2), verifier(1)];
+    let present_delete = [verifier(2)];
+    for (name, inserts, deletes) in [
         (
             "a stored verifier",
             vec![token(7, "client.one", 300, 3), duplicate],
+            &present_delete[..],
         ),
-        ("a token issued at another revision", vec![wrong_revision]),
+        (
+            "a token issued at another revision",
+            vec![wrong_revision],
+            &present_delete[..],
+        ),
+        (
+            "a delete of a verifier no longer stored",
+            vec![token(8, "client.one", 300, 3)],
+            &absent_delete[..],
+        ),
     ] {
         let outcome = store
             .commit_authority(
                 &principal,
                 AuthorityCommit {
-                    expire_tokens_through_unix_seconds: Some(150),
+                    token_deletes: deletes,
                     ..commit(&sealed(b"head-refused"), Some(2), &[], &inserts)
                 },
             )
@@ -1050,20 +1065,13 @@ pub async fn check_authority_tokens_insert_expire_and_page<S: Store + EngineArti
         ensure_eq!(
             observe_authority(store, &principal).await?,
             before,
-            "{name} writes nothing, the expiry included"
+            "{name} writes nothing, the other deletes included"
         );
     }
 
-    let bulk_count = MAX_TOKEN_PURGE_PER_COMMIT as u64 + 5;
+    let bulk_count = MAX_ENTITY_WRITES_PER_COMMIT as u64 - 3;
     let bulk = (0..bulk_count)
-        .map(|index| {
-            token(
-                (index * 7_919) % 100_003 + 1_000,
-                "client.bulk",
-                1_000 + index / 3,
-                3,
-            )
-        })
+        .map(|index| token((index * 7_919) % 100_003 + 1_000, "client.bulk", 1_000, 3))
         .collect::<Vec<_>>();
     committed(
         store
@@ -1072,49 +1080,42 @@ pub async fn check_authority_tokens_insert_expire_and_page<S: Store + EngineArti
         3,
         "bulk insert",
     )?;
-    let mut oldest_first = before
+    let every = observe_authority(store, &principal)
+        .await?
         .tokens
         .iter()
-        .chain(&bulk)
-        .cloned()
+        .map(|row| row.verifier.clone())
         .collect::<Vec<_>>();
-    oldest_first.sort_by(|left, right| {
-        (left.expires_at_unix_seconds, &left.verifier)
-            .cmp(&(right.expires_at_unix_seconds, &right.verifier))
-    });
-    let mut survivors = oldest_first[MAX_TOKEN_PURGE_PER_COMMIT..].to_vec();
-    survivors.sort_by(|left, right| left.verifier.cmp(&right.verifier));
-    let expire_head = sealed(b"head-expire");
-    let expire_all = |expected| AuthorityCommit {
-        expire_tokens_through_unix_seconds: Some(i64::MAX as u64),
-        ..commit(&expire_head, Some(expected), &[], &[])
-    };
-    committed(
-        store.commit_authority(&principal, expire_all(3)).await,
-        4,
-        "bounded purge",
-    )?;
     ensure_eq!(
-        observe_authority(store, &principal).await?.tokens,
-        survivors,
-        "one commit deletes the oldest MAX_TOKEN_PURGE_PER_COMMIT, ties by verifier"
+        every.len(),
+        MAX_ENTITY_WRITES_PER_COMMIT,
+        "bulk tokens and survivors"
     );
+    let delete_head = sealed(b"head-delete");
     committed(
-        store.commit_authority(&principal, expire_all(4)).await,
-        5,
-        "drain",
+        store
+            .commit_authority(
+                &principal,
+                AuthorityCommit {
+                    token_deletes: &every,
+                    ..commit(&delete_head, Some(3), &[], &[])
+                },
+            )
+            .await,
+        4,
+        "a delete batch at the count bound",
     )?;
     ensure!(
         observe_authority(store, &principal)
             .await?
             .tokens
             .is_empty(),
-        "the next commit drains the backlog"
+        "one commit deletes every named row"
     );
     Ok(())
 }
 
-/// Two operators may hold the same entity key and token verifier. Writes, misses, expiry and
+/// Two operators may hold the same entity key and token verifier. Writes, misses, token deletes and
 /// revisions of one never touch, block or satisfy the other.
 pub async fn check_authority_rows_are_operator_partitioned<S: Store + EngineArtifactStore>(
     store: &S,
@@ -1173,15 +1174,16 @@ pub async fn check_authority_rows_are_operator_partitioned<S: Store + EngineArti
     ensure_eq!(right_before.tokens, right_tokens.to_vec(), "right tokens");
     let left_now = observe_authority(store, &left).await?;
     ensure_eq!(left_now.entities, vec![left_x.clone()], "left rows");
-    ensure_eq!(left_now.tokens, vec![left_token], "left tokens");
+    ensure_eq!(left_now.tokens, vec![left_token.clone()], "left tokens");
 
     let left_x2 = entity(COLLECTION, "x", 2, b"left-x2");
+    let delete_left_token = [left_token.verifier.clone()];
     committed(
         store
             .commit_authority(
                 &left,
                 AuthorityCommit {
-                    expire_tokens_through_unix_seconds: Some(100),
+                    token_deletes: &delete_left_token,
                     ..commit(
                         &sealed(b"left-2"),
                         Some(1),
@@ -1192,7 +1194,7 @@ pub async fn check_authority_rows_are_operator_partitioned<S: Store + EngineArti
             )
             .await,
         2,
-        "left replace and expiry",
+        "left replace and token delete",
     )?;
     let delete_y = entity_key(COLLECTION, "y");
     let left_before = observe_authority(store, &left).await?;
@@ -1265,7 +1267,7 @@ pub async fn check_authority_rows_are_operator_partitioned<S: Store + EngineArti
 }
 
 /// Over-bound and malformed commits refuse with `RecordRefused` before any write: count,
-/// total value bytes, per-field sizes, NUL, shapes, revisions and cutoffs. Commits exactly at
+/// total value bytes, per-field sizes, NUL, shapes, revisions and token deletes. Commits exactly at
 /// each bound are accepted.
 pub async fn check_authority_commit_bounds_are_refused<S: Store + EngineArtifactStore>(
     store: &S,
@@ -1398,6 +1400,9 @@ pub async fn check_authority_commit_bounds_are_refused<S: Store + EngineArtifact
     let malformed_delete = entity_key("", "k");
     let malformed_delete_writes = [delete(&malformed_delete, &seed)];
     let duplicate_tokens = [token(3, "client.one", 10, 2), token(3, "client.two", 20, 2)];
+    let malformed_token_delete = ["A".repeat(64)];
+    let twice_deleted = [verifier(8), verifier(8)];
+    let inserted_and_deleted = [one_token[0].verifier.clone()];
     let over_count_writes = over_count
         .iter()
         .map(EntityWrite::Insert)
@@ -1444,10 +1449,36 @@ pub async fn check_authority_commit_bounds_are_refused<S: Store + EngineArtifact
         ),
         ("an empty head", commit(&empty_head, Some(1), &[], &[])),
         (
-            "an expiry cutoff beyond BIGINT",
+            "a malformed token delete",
             AuthorityCommit {
-                expire_tokens_through_unix_seconds: Some(i64::MAX as u64 + 1),
+                token_deletes: &malformed_token_delete,
                 ..commit(&head, Some(1), &[], &[])
+            },
+        ),
+        (
+            "two deletes of one verifier",
+            AuthorityCommit {
+                token_deletes: &twice_deleted,
+                ..commit(&head, Some(1), &[], &[])
+            },
+        ),
+        (
+            "one verifier inserted and deleted",
+            AuthorityCommit {
+                token_deletes: &inserted_and_deleted,
+                ..commit(&head, Some(1), &[], &one_token)
+            },
+        ),
+        (
+            "token deletes over the count bound with entity writes",
+            AuthorityCommit {
+                token_deletes: &inserted_and_deleted,
+                ..commit(
+                    &head,
+                    Some(1),
+                    &over_count_writes[..MAX_ENTITY_WRITES_PER_COMMIT],
+                    &[],
+                )
             },
         ),
     ];
@@ -1516,7 +1547,7 @@ pub async fn check_authority_commit_bounds_are_refused<S: Store + EngineArtifact
             .commit_authority(
                 &principal,
                 AuthorityCommit {
-                    expire_tokens_through_unix_seconds: Some(i64::MAX as u64 - 1),
+                    token_deletes: &inserted_and_deleted,
                     ..commit(
                         &sealed(b"head-4"),
                         Some(3),
@@ -1542,7 +1573,7 @@ pub async fn check_authority_commit_bounds_are_refused<S: Store + EngineArtifact
     ensure_eq!(
         after.tokens.len(),
         1,
-        "the widest token survives an expiry below it while the earlier one is purged"
+        "the widest token is inserted while the earlier one is deleted"
     );
     Ok(())
 }

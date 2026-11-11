@@ -946,6 +946,7 @@ async fn seeded_without_adjudicator() -> PersistedService<InMemoryStore> {
 /// namespace even when reached directly.
 #[tokio::test]
 async fn the_shared_registration_tail_refuses_adjudication_authority_when_reached_directly() {
+    let agreed_before = crate::authority_rows::oracle::agreed_refusals();
     let mut service = seeded_without_adjudicator().await;
     let registration = |client_id: &str| RegisteredWorkloadClient {
         client_id: client_id.to_owned(),
@@ -1027,6 +1028,7 @@ async fn the_shared_registration_tail_refuses_adjudication_authority_when_reache
         })
         .await
         .unwrap();
+    assert!(crate::authority_rows::oracle::agreed_refusals() > agreed_before);
 }
 
 /// Defence in depth behind scope authorization: minting the adjudicator role re-checks that the

@@ -343,6 +343,72 @@ impl ServiceStateStore for SharedStore {
         Ok(outcome)
     }
 
+    /// The service's one commit path (R8 phase 4), with the same injection points as the
+    /// legacy write methods above: block, a proven pre-commit failure, a held acknowledgement
+    /// and a lost acknowledgement after the inner commit.
+    async fn commit_authority(
+        &self,
+        operator: &OperatorPrincipal,
+        commit: ratahq_store::AuthorityCommit<'_>,
+    ) -> Result<AtomicServiceOperationOutcome, StoreError> {
+        if self.block_service_put.load(Ordering::SeqCst) {
+            pending::<()>().await;
+        }
+        if self.fail_before_commit.swap(false, Ordering::SeqCst) {
+            return Err(StoreError::NotCommitted {
+                reason: "injected pre-commit authority failure".to_owned(),
+            });
+        }
+        let outcome = self.inner.commit_authority(operator, commit).await?;
+        self.hold_acknowledgement(matches!(
+            outcome,
+            AtomicServiceOperationOutcome::Committed { .. }
+        ))
+        .await;
+        if self.fail_after_service_put.swap(false, Ordering::SeqCst) {
+            if self
+                .fail_reads_after_service_put
+                .swap(false, Ordering::SeqCst)
+            {
+                self.fail_service_reads.store(true, Ordering::SeqCst);
+            }
+            return Err(StoreError::Backend {
+                reason: "injected lost authority acknowledgement".to_owned(),
+            });
+        }
+        Ok(outcome)
+    }
+
+    async fn authority_snapshot(
+        &self,
+        operator: &OperatorPrincipal,
+        limits: ratahq_store::AuthoritySnapshotLimits,
+    ) -> Result<ratahq_store::AuthoritySnapshotRead, StoreError> {
+        self.inner.authority_snapshot(operator, limits).await
+    }
+
+    async fn authority_entities_page(
+        &self,
+        operator: &OperatorPrincipal,
+        after: Option<&ratahq_store::EntityKey>,
+        limit: usize,
+    ) -> Result<ratahq_store::AuthorityEntityPage, StoreError> {
+        self.inner
+            .authority_entities_page(operator, after, limit)
+            .await
+    }
+
+    async fn authority_tokens_page(
+        &self,
+        operator: &OperatorPrincipal,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<ratahq_store::AuthorityTokenPage, StoreError> {
+        self.inner
+            .authority_tokens_page(operator, after, limit)
+            .await
+    }
+
     async fn get_operation(
         &self,
         operator: &OperatorPrincipal,
@@ -589,7 +655,7 @@ fn config() -> ServiceConfig {
             state_binding: [5; 32],
             registry_snapshot: [6; 32],
             evidence: ratahq_service::EvidenceCustodyMaterial::default(),
-            authority_integrity: None,
+            authority_integrity: Some([7; 32]),
         },
         contextual_evidence: ratahq_service::ContextualEvidenceCatalog::default(),
     }
@@ -1409,7 +1475,20 @@ async fn a_consumer_write_proven_not_committed_is_retryable_without_poisoning() 
         fixture.service.revision(),
         revision_before.map(|revision| SnapshotRevision(revision.0 + 1))
     );
-    assert!(store.inner.journal_high_water().await.unwrap() > journal_before);
+    assert_eq!(
+        store.inner.journal_high_water().await.unwrap(),
+        journal_before,
+        "authority commits do not append to the store-global journal"
+    );
+    assert_eq!(
+        store
+            .get_service_snapshot(&operator)
+            .await
+            .unwrap()
+            .unwrap()
+            .revision,
+        fixture.service.revision().unwrap()
+    );
     let replay = fixture
         .service
         .manage_client_lifecycle(&manager, disable_consumer(), NOW)

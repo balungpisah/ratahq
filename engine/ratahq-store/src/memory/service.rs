@@ -7,15 +7,15 @@ use crate::{
     BusinessHistoryPage, BusinessHistoryQuery, BusinessHistoryWrite, ContributionRecordKind,
     ContributionRecordWrite, EntityKey, EntityWrite, MAX_AUXILIARY_PURGE_PER_COMMIT,
     MAX_BUSINESS_HISTORY_SCAN_WINDOW, MAX_OPERATION_HISTORY_BACKFILL_PAGE,
-    MAX_OPERATION_PURGE_PER_COMMIT, MAX_STORE_KEY_BYTES, MAX_TOKEN_PURGE_PER_COMMIT,
-    OperationCommit, OperationKey, OperationRecord, RegistrationArchiveRecord,
-    SealedServiceSnapshot, ServiceOperationWrite, ServiceStateStore, SnapshotRevision,
-    StatusChallengeRecord, StoreError, StoreEvent, StoredContributionRecord, StoredServiceSnapshot,
-    SubjectSessionRecord, TokenRow, authority_write_miss, bytes_sha256, check_authority_commit,
-    check_authority_page_limit, check_authority_revisions, check_business_history_event,
-    check_business_history_query, check_contribution_batch, check_entity_key, check_history_scope,
-    check_operation, check_operation_key, check_registration_archive,
-    check_sealed_service_snapshot, check_status_challenge, check_store_key, check_subject_session,
+    MAX_OPERATION_PURGE_PER_COMMIT, MAX_STORE_KEY_BYTES, OperationCommit, OperationKey,
+    OperationRecord, RegistrationArchiveRecord, SealedServiceSnapshot, ServiceOperationWrite,
+    ServiceStateStore, SnapshotRevision, StatusChallengeRecord, StoreError, StoreEvent,
+    StoredContributionRecord, StoredServiceSnapshot, SubjectSessionRecord, TokenRow,
+    authority_write_miss, bytes_sha256, check_authority_commit, check_authority_page_limit,
+    check_authority_revisions, check_business_history_event, check_business_history_query,
+    check_contribution_batch, check_entity_key, check_history_scope, check_operation,
+    check_operation_key, check_registration_archive, check_sealed_service_snapshot,
+    check_status_challenge, check_store_key, check_subject_session,
     check_subject_session_revocation_reason, check_token_verifier,
     contribution_chain_genesis_sha256, contribution_chain_step_sha256, contribution_kind_tag,
     contribution_record_sha256, contribution_scope_moved, history_row_in_scope,
@@ -795,7 +795,7 @@ pub(super) fn commit_authority(
             &mut state,
             &operator,
             commit.token_inserts,
-            commit.expire_tokens_through_unix_seconds,
+            commit.token_deletes,
         )?;
         if let (Some(parts), Some(additions)) = (&commit.operation, additions) {
             apply_operation(&mut state, &operator, parts, additions, next, recorded_at)?;
@@ -1043,28 +1043,26 @@ fn apply_entity_writes(
     Ok(())
 }
 
-/// The bounded oldest-first expiry delete over rows stored before this commit, then inserts
-/// that must each create their row.
+/// Exact token deletes over rows stored before this commit, then inserts that must each create
+/// their row. Verifiers are distinct across both ([`check_authority_commit`]).
 fn apply_token_writes(
     state: &mut State,
     operator: &str,
     inserts: &[TokenRow],
-    expire_through_unix_seconds: Option<u64>,
+    deletes: &[String],
 ) -> Result<(), StoreError> {
-    if let Some(through) = expire_through_unix_seconds {
-        let expired = state
-            .authority_token_expiry
-            .range((operator.to_owned(), 0, String::new())..)
-            .take_while(|(owner, expires_at, _)| owner == operator && *expires_at <= through)
-            .take(MAX_TOKEN_PURGE_PER_COMMIT)
-            .cloned()
-            .collect::<Vec<_>>();
-        for entry in expired {
-            state
-                .authority_tokens
-                .remove(&(operator.to_owned(), entry.2.clone()));
-            state.authority_token_expiry.remove(&entry);
+    let mut deleted = 0_u64;
+    for verifier in deletes {
+        if state
+            .authority_tokens
+            .remove(&(operator.to_owned(), verifier.clone()))
+            .is_some()
+        {
+            deleted += 1;
         }
+    }
+    if deleted != deletes.len() as u64 {
+        return Err(authority_write_miss("token delete", deletes.len(), deleted));
     }
     let mut inserted = 0_u64;
     for token in inserts {
@@ -1073,11 +1071,6 @@ fn apply_token_writes(
             state.authority_tokens.entry(slot)
         {
             vacant.insert(token.clone());
-            state.authority_token_expiry.insert((
-                operator.to_owned(),
-                token.expires_at_unix_seconds,
-                token.verifier.clone(),
-            ));
             inserted += 1;
         }
     }

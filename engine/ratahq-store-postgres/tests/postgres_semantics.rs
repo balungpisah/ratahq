@@ -513,7 +513,7 @@ async fn runtime_readiness_requires_primary_writable_and_least_privilege_dml() {
                         ratahq_store::EntityWrite::Insert(&second_row),
                     ],
                     token_inserts: &readiness_tokens,
-                    expire_tokens_through_unix_seconds: None,
+                    token_deletes: &[],
                     operation: None,
                 },
             )
@@ -554,7 +554,7 @@ async fn runtime_readiness_requires_primary_writable_and_least_privilege_dml() {
                     },
                 ],
                 token_inserts: &[ratahq_store::conformance::token(2, "client.one", 20, 2)],
-                expire_tokens_through_unix_seconds: Some(15),
+                token_deletes: &[readiness_tokens[0].verifier.clone()],
                 operation: Some(ratahq_store::OperationCommit {
                     operation: &readiness_operation,
                     prune_before_unix_seconds: 0,
@@ -6413,9 +6413,9 @@ async fn authority_pages_are_ordered_bounded_and_report_one_revision() {
 }
 
 #[tokio::test]
-async fn authority_tokens_insert_expire_and_page() {
+async fn authority_tokens_insert_delete_and_page() {
     let harness = required_harness().await;
-    ratahq_store::conformance::check_authority_tokens_insert_expire_and_page(&harness.store)
+    ratahq_store::conformance::check_authority_tokens_insert_delete_and_page(&harness.store)
         .await
         .unwrap();
     harness.teardown().await;
@@ -6461,7 +6461,7 @@ fn authority_commit<'a>(
         expected: expected.map(SnapshotRevision),
         entities,
         token_inserts,
-        expire_tokens_through_unix_seconds: None,
+        token_deletes: &[],
         operation: None,
     }
 }
@@ -6700,7 +6700,7 @@ async fn authority_snapshot_holds_one_revision_while_a_commit_lands_mid_read() {
         .commit_authority(
             &operator,
             AuthorityCommit {
-                expire_tokens_through_unix_seconds: Some(150),
+                token_deletes: &[tokens[0].verifier.clone()],
                 ..authority_commit(
                     &service_snapshot(b"snapshot-head-2"),
                     Some(1),

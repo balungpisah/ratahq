@@ -274,15 +274,12 @@ fn a_present_but_empty_tenant_is_refused() {
             revision: SnapshotRevision(1),
             scalars: &scalars(0, 0, VECTOR_CHAIN_HEAD),
         },
-        &AuthorityChanges {
-            rows: vec![RowChange {
-                collection: "client/meta",
-                key: "-".to_owned(),
-                tenant: Some(String::new()),
-                value: Some(b"{}".to_vec()),
-            }],
-            tokens: Vec::new(),
-        },
+        &AuthorityChanges::unknown_base(vec![RowChange {
+            collection: "client/meta",
+            key: "-".to_owned(),
+            tenant: Some(String::new()),
+            value: Some(b"{}".to_vec()),
+        }]),
     );
     assert!(
         matches!(refused, Err(IntegrityError::EmptyTenant { .. })),
@@ -348,6 +345,40 @@ fn delete(collection: &'static str, key: &str) -> RowChange {
     }
 }
 
+fn inserted_row(advance: &AuthorityAdvance, index: usize) -> EntityRow {
+    match &advance.entity_writes[index] {
+        StagedEntityWrite::Insert(row) | StagedEntityWrite::Replace { row, .. } => row.clone(),
+        StagedEntityWrite::Delete { .. } => panic!("expected an inserted or replaced row"),
+    }
+}
+
+fn token(keys: &AuthorityIntegrityKeys, verifier: &str, client_id: &str) -> TokenRow {
+    let mut token = TokenRow {
+        verifier: verifier.to_owned(),
+        client_id: client_id.to_owned(),
+        expires_at_unix_seconds: 1_700_000_000,
+        issued_revision: SnapshotRevision(1),
+        value_bytes: format!("{{\"client_id\":\"{client_id}\",\"expires_at\":1700000000}}")
+            .into_bytes(),
+        row_mac: [0; AUTHORITY_ROW_MAC_BYTES],
+    };
+    token.row_mac = keys.token_mac(OPERATOR, &token);
+    token
+}
+
+fn empty_head_advance() -> AuthorityAdvance {
+    let keys = keys();
+    let signer = signer();
+    let scalars = scalars(0, 0, VECTOR_CHAIN_HEAD);
+    IntegrityState::default()
+        .advance(
+            &WitnessIndex::default(),
+            &context(&keys, &signer, 1, &scalars),
+            &AuthorityChanges::default(),
+        )
+        .unwrap()
+}
+
 /// Apply staged writes to an ordered row map, as the store would.
 fn apply(rows: &mut BTreeMap<EntityKey, EntityRow>, advance: &AuthorityAdvance) {
     for write in &advance.entity_writes {
@@ -397,10 +428,7 @@ fn advance_classifies_against_the_witness_and_tracks_the_recomputed_sum() {
             .advance(
                 &witness,
                 &context(&keys, &signer, revision, &scalars),
-                &AuthorityChanges {
-                    rows: changes.clone(),
-                    tokens: Vec::new(),
-                },
+                &AuthorityChanges::unknown_base(changes.clone()),
             )
             .unwrap();
         let found: Vec<&str> = advance
@@ -429,7 +457,7 @@ fn advance_classifies_against_the_witness_and_tracks_the_recomputed_sum() {
                 stored_revision: SnapshotRevision(revision),
             },
             &advance.head_bytes,
-            rows.values(),
+            rows.values().cloned(),
             std::iter::empty(),
             |_| Ok(()),
             |_| Ok(()),
@@ -448,10 +476,7 @@ fn a_replace_subtracts_the_witnessed_term_not_a_reencoded_one() {
         .advance(
             &WitnessIndex::default(),
             &context(&keys, &signer, 1, &scalars),
-            &AuthorityChanges {
-                rows: vec![upsert("a/x", "1", b"one")],
-                tokens: Vec::new(),
-            },
+            &AuthorityChanges::unknown_base(vec![upsert("a/x", "1", b"one")]),
         )
         .unwrap();
     let mut witness = WitnessIndex::default();
@@ -461,10 +486,7 @@ fn a_replace_subtracts_the_witnessed_term_not_a_reencoded_one() {
     let mut forged = witness.clone();
     let slot = keys.witness_slot("a/x", "1");
     forged.slots.insert(slot, [0x42; 32]);
-    let change = AuthorityChanges {
-        rows: vec![upsert("a/x", "1", b"two")],
-        tokens: Vec::new(),
-    };
+    let change = AuthorityChanges::unknown_base(vec![upsert("a/x", "1", b"two")]);
     let honest = first
         .integrity_after
         .advance(&witness, &context(&keys, &signer, 2, &scalars), &change)
@@ -490,10 +512,7 @@ fn advance_refuses_an_unwitnessed_delete_and_a_key_written_twice() {
     let missing = state.advance(
         &WitnessIndex::default(),
         &context(&keys, &signer, 1, &scalars),
-        &AuthorityChanges {
-            rows: vec![delete("a/x", "1")],
-            tokens: Vec::new(),
-        },
+        &AuthorityChanges::unknown_base(vec![delete("a/x", "1")]),
     );
     assert!(
         matches!(missing, Err(IntegrityError::DeleteWithoutWitness { .. })),
@@ -502,10 +521,10 @@ fn advance_refuses_an_unwitnessed_delete_and_a_key_written_twice() {
     let twice = state.advance(
         &WitnessIndex::default(),
         &context(&keys, &signer, 1, &scalars),
-        &AuthorityChanges {
-            rows: vec![upsert("a/x", "1", b"one"), upsert("a/x", "1", b"two")],
-            tokens: Vec::new(),
-        },
+        &AuthorityChanges::unknown_base(vec![
+            upsert("a/x", "1", b"one"),
+            upsert("a/x", "1", b"two"),
+        ]),
     );
     assert!(
         matches!(twice, Err(IntegrityError::DuplicateChange { .. })),
@@ -659,9 +678,15 @@ fn every_info_label_and_domain_is_distinct_from_every_other() {
         WITNESS_INDEX_DOMAIN.as_bytes(),
         HEAD_FORMAT_FIELD,
         // The custody derivations that already exist.
-        b"ratahq:subject-session-key:v1",
-        b"ratahq:custody-hkdf-salt:v1",
-        b"ratahq:consumer-history-cursor-mac:v1",
+        crate::custody::SUBJECT_SESSION_HKDF_INFO,
+        crate::custody::SUBJECT_SESSION_HKDF_SALT,
+        crate::custody::HISTORY_CURSOR_MAC_DOMAIN,
+        crate::custody::SUBJECT_SESSION_VERIFIER_LABEL,
+        crate::custody::SUBJECT_SESSION_CSRF_LABEL,
+        crate::custody::SUBJECT_BINDING_REF_LABEL,
+        crate::custody::EVIDENCE_HKDF_SALT,
+        crate::custody::EVIDENCE_ATTESTATION_INFO,
+        crate::custody::EVIDENCE_GOVERNOR_SEED_INFO,
         b"ratahq-identity/handle-key-commitment/v1",
         crate::state_binding::SERVICE_STATE_SIGNING_DOMAIN.as_bytes(),
     ];
@@ -670,4 +695,353 @@ fn every_info_label_and_domain_is_distinct_from_every_other() {
             assert_ne!(label, other);
         }
     }
+}
+
+#[test]
+fn verify_load_refuses_rows_out_of_order() {
+    let keys = keys();
+    let signer = signer();
+    let scalars = scalars(0, 0, VECTOR_CHAIN_HEAD);
+    let advance = IntegrityState::default()
+        .advance(
+            &WitnessIndex::default(),
+            &context(&keys, &signer, 1, &scalars),
+            &AuthorityChanges::unknown_base(vec![
+                upsert("a/x", "one", b"one"),
+                upsert("b/x", "two", b"two"),
+            ]),
+        )
+        .unwrap();
+    let mut rows = vec![inserted_row(&advance, 0), inserted_row(&advance, 1)];
+    rows.reverse();
+    let verifying_key = verifying_key();
+    let refused = verify_load(
+        &LoadContext {
+            keys: &keys,
+            verifying_key: &verifying_key,
+            operator: OPERATOR,
+            stored_revision: SnapshotRevision(1),
+        },
+        &advance.head_bytes,
+        rows,
+        std::iter::empty(),
+        |_| Ok(()),
+        |_| Ok(()),
+    );
+    assert!(matches!(
+        refused,
+        Err(IntegrityError::RowsOutOfOrder { ref collection, .. }) if collection == "a/x"
+    ));
+}
+
+#[test]
+fn verify_load_refuses_unsupported_schema_version_before_mac() {
+    let keys = keys();
+    let signer = signer();
+    let scalars = scalars(0, 0, VECTOR_CHAIN_HEAD);
+    let advance = IntegrityState::default()
+        .advance(
+            &WitnessIndex::default(),
+            &context(&keys, &signer, 1, &scalars),
+            &AuthorityChanges::unknown_base(vec![upsert("a/x", "one", b"one")]),
+        )
+        .unwrap();
+    let mut row = inserted_row(&advance, 0);
+    row.schema_version = ENTITY_SCHEMA_VERSION + 1;
+    let verifying_key = verifying_key();
+    let refused = verify_load(
+        &LoadContext {
+            keys: &keys,
+            verifying_key: &verifying_key,
+            operator: OPERATOR,
+            stored_revision: SnapshotRevision(1),
+        },
+        &advance.head_bytes,
+        vec![row],
+        std::iter::empty(),
+        |_| Ok(()),
+        |_| Ok(()),
+    );
+    assert!(matches!(
+        refused,
+        Err(IntegrityError::UnsupportedSchemaVersion { version, .. }) if version == ENTITY_SCHEMA_VERSION + 1
+    ));
+}
+
+#[test]
+fn verify_load_refuses_malformed_entity_shape_before_mac() {
+    let keys = keys();
+    let signer = signer();
+    let scalars = scalars(0, 0, VECTOR_CHAIN_HEAD);
+    let advance = IntegrityState::default()
+        .advance(
+            &WitnessIndex::default(),
+            &context(&keys, &signer, 1, &scalars),
+            &AuthorityChanges::unknown_base(vec![upsert("a/x", "one", b"one")]),
+        )
+        .unwrap();
+    let mut row = inserted_row(&advance, 0);
+    row.value_bytes.clear();
+    let verifying_key = verifying_key();
+    let refused = verify_load(
+        &LoadContext {
+            keys: &keys,
+            verifying_key: &verifying_key,
+            operator: OPERATOR,
+            stored_revision: SnapshotRevision(1),
+        },
+        &advance.head_bytes,
+        vec![row],
+        std::iter::empty(),
+        |_| Ok(()),
+        |_| Ok(()),
+    );
+    assert!(matches!(
+        refused,
+        Err(IntegrityError::RowShapeInvalid { .. })
+    ));
+}
+
+#[test]
+fn component_loader_refuses_an_unknown_collection() {
+    let keys = keys();
+    let signer = signer();
+    let scalars = scalars(0, 0, VECTOR_CHAIN_HEAD);
+    let advance = IntegrityState::default()
+        .advance(
+            &WitnessIndex::default(),
+            &context(&keys, &signer, 1, &scalars),
+            &AuthorityChanges::unknown_base(vec![upsert("unknown/component", "one", b"one")]),
+        )
+        .unwrap();
+    let row = inserted_row(&advance, 0);
+    let verifying_key = verifying_key();
+    let refused = crate::authority_rows::load_rows(
+        &LoadContext {
+            keys: &keys,
+            verifying_key: &verifying_key,
+            operator: OPERATOR,
+            stored_revision: SnapshotRevision(1),
+        },
+        ratahq_identity::domain::HandleDerivationKey::new("authority-integrity-test-key").unwrap(),
+        &advance.head_bytes,
+        vec![row],
+        std::iter::empty(),
+        |_| {},
+        |_| {},
+    );
+    assert!(matches!(
+        refused,
+        Err(IntegrityError::UnknownCollection { ref collection })
+            if collection == "unknown/component"
+    ));
+}
+
+#[test]
+fn verify_load_refuses_malformed_token_shape() {
+    let keys = keys();
+    let advance = empty_head_advance();
+    let mut malformed = token(&keys, &"ab".repeat(32), "client-one");
+    malformed.verifier = "not-a-verifier".to_owned();
+    let verifying_key = verifying_key();
+    let refused = verify_load(
+        &LoadContext {
+            keys: &keys,
+            verifying_key: &verifying_key,
+            operator: OPERATOR,
+            stored_revision: SnapshotRevision(1),
+        },
+        &advance.head_bytes,
+        std::iter::empty(),
+        vec![malformed],
+        |_| Ok(()),
+        |_| Ok(()),
+    );
+    assert!(matches!(
+        refused,
+        Err(IntegrityError::TokenShapeInvalid { .. })
+    ));
+}
+
+#[test]
+fn verify_load_refuses_tokens_out_of_order_and_duplicates() {
+    let keys = keys();
+    let advance = empty_head_advance();
+    let first = token(&keys, &"11".repeat(32), "client-one");
+    let second = token(&keys, &"22".repeat(32), "client-two");
+    let verifying_key = verifying_key();
+    let context = LoadContext {
+        keys: &keys,
+        verifying_key: &verifying_key,
+        operator: OPERATOR,
+        stored_revision: SnapshotRevision(1),
+    };
+    let reversed = verify_load(
+        &context,
+        &advance.head_bytes,
+        std::iter::empty(),
+        vec![second.clone(), first.clone()],
+        |_| Ok(()),
+        |_| Ok(()),
+    );
+    assert!(matches!(
+        reversed,
+        Err(IntegrityError::TokensOutOfOrder { ref client_id }) if client_id == "client-one"
+    ));
+    let duplicate = verify_load(
+        &context,
+        &advance.head_bytes,
+        std::iter::empty(),
+        vec![first.clone(), first],
+        |_| Ok(()),
+        |_| Ok(()),
+    );
+    assert!(matches!(
+        duplicate,
+        Err(IntegrityError::TokensOutOfOrder { ref client_id }) if client_id == "client-one"
+    ));
+}
+
+#[test]
+fn witness_collision_refusal_is_named_and_redacted() {
+    let mut witness = WitnessIndex::default();
+    assert!(
+        witness
+            .insert_unique(7, [0x41; 32], "identity/person", "person-1")
+            .is_ok()
+    );
+    let refused = witness
+        .insert_unique(7, [0x42; 32], "identity/person", "person-2")
+        .unwrap_err();
+    assert_eq!(witness.slots.get(&7), Some(&[0x41; 32]));
+    assert_eq!(refused.check(), "witness-collision");
+    let rendered = refused.to_string();
+    assert!(rendered.contains("identity/person/person-2"));
+    assert!(!rendered.contains("sum"));
+}
+
+#[test]
+fn witness_updates_and_authority_changes_debug_are_redacted_to_counts() {
+    let updates = WitnessUpdates(vec![(7, Some([0x42; 32]))]);
+    assert_eq!(format!("{updates:?}"), "WitnessUpdates { updates: 1 }");
+    let changes = AuthorityChanges::unknown_base(vec![upsert("a/x", "one", b"secret")]);
+    let rendered = format!("{changes:?}");
+    assert!(rendered.contains("rows: 1"));
+    assert!(rendered.contains("tokens: 0"));
+    assert!(!rendered.contains("secret"));
+    assert!(!rendered.contains("one"));
+
+    let advance = IntegrityState::default()
+        .advance(
+            &WitnessIndex::default(),
+            &context(&keys(), &signer(), 1, &scalars(0, 0, VECTOR_CHAIN_HEAD)),
+            &changes,
+        )
+        .unwrap();
+    let rendered = format!("{advance:?}");
+    assert!(rendered.contains("entity_writes: 1"));
+    assert!(!rendered.contains("secret"));
+    assert!(!rendered.contains("identity/person"));
+}
+
+#[test]
+fn head_signature_message_matches_an_external_vector() {
+    let keys = keys();
+    let signer = signer();
+    let scalars = scalars(1999, 2, VECTOR_CHAIN_HEAD);
+    let advance = IntegrityState::default()
+        .advance(
+            &WitnessIndex::default(),
+            &context(&keys, &signer, 7, &scalars),
+            &AuthorityChanges::default(),
+        )
+        .unwrap();
+    let head = AuthorityHead::parse(&advance.head_bytes).unwrap();
+    assert_eq!(
+        hex(&signature_message(
+            OPERATOR,
+            head.revision,
+            head.entity_count,
+            &head.head_tag,
+            &head.scalars,
+        )),
+        "00000000000000207261746168713a736572766963653a617574686f726974792d686561643a7631000000000000000f6f70657261746f722d766563746f720000000000000009666f726d61743a31310000000000000008000000000000000700000000000000080000000000000000000000000000002025587a9432f51f779ba1ed2a1b88ff6d578edb873d41cc80f0fabaa3422a9cfd000000000000000800000000000007cf0000000000000008000000000000000200000000000000477368613235363a39343134383836623165626630323564623036376134636264313361303930336662643937333361353337326262613162353862643732633136393962373938"
+    );
+}
+
+#[test]
+fn witness_presence_must_agree_with_the_captured_base_in_both_directions() {
+    let keys = keys();
+    let signer = signer();
+    let scalars = scalars(0, 0, VECTOR_CHAIN_HEAD);
+    let present_without_witness = AuthorityChanges {
+        rows: vec![CapturedRow {
+            change: upsert("a/x", "one", b"one"),
+            base: BasePresence::Present,
+        }],
+        tokens: Vec::new(),
+    };
+    let refused = IntegrityState::default().advance(
+        &WitnessIndex::default(),
+        &context(&keys, &signer, 1, &scalars),
+        &present_without_witness,
+    );
+    assert!(matches!(
+        refused,
+        Err(IntegrityError::WitnessDisagreesWithBase {
+            base_held: true,
+            ..
+        })
+    ));
+
+    let first = IntegrityState::default()
+        .advance(
+            &WitnessIndex::default(),
+            &context(&keys, &signer, 1, &scalars),
+            &AuthorityChanges::unknown_base(vec![upsert("a/x", "one", b"one")]),
+        )
+        .unwrap();
+    let mut witness = WitnessIndex::default();
+    witness.apply(first.witness_updates);
+    let absent_with_witness = AuthorityChanges {
+        rows: vec![CapturedRow {
+            change: upsert("a/x", "one", b"two"),
+            base: BasePresence::Absent,
+        }],
+        tokens: Vec::new(),
+    };
+    let refused = first.integrity_after.advance(
+        &witness,
+        &context(&keys, &signer, 2, &scalars),
+        &absent_with_witness,
+    );
+    assert!(matches!(
+        refused,
+        Err(IntegrityError::WitnessDisagreesWithBase {
+            base_held: false,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn an_ephemeral_advance_cannot_be_converted_to_durable_rows() {
+    let keys = AuthorityIntegrityKeys::process_local().unwrap();
+    let signer = signer();
+    let scalars = scalars(0, 0, VECTOR_CHAIN_HEAD);
+    let advance = IntegrityState::default()
+        .advance(
+            &WitnessIndex::default(),
+            &context(&keys, &signer, 1, &scalars),
+            &AuthorityChanges::unknown_base(vec![upsert("a/x", "one", b"one")]),
+        )
+        .unwrap();
+    assert!(matches!(
+        advance.durable_writes(&keys, OPERATOR, HeadRowWrite::Insert),
+        Err(IntegrityError::EphemeralKey)
+    ));
+    assert!(matches!(
+        head_row(&keys, OPERATOR, SnapshotRevision(1), &advance.head_bytes),
+        Err(IntegrityError::EphemeralKey)
+    ));
 }
