@@ -204,17 +204,15 @@ canonical_identifier!(
 /// Floor on operator-held handle-derivation material.
 ///
 /// This rejects accidental empty or tiny secrets. It is not a claim that 16 identifier
-/// bytes are high-entropy: operators must supply high-entropy custody material and encrypt
-/// sealed snapshots at rest. Snapshot signing proves integrity, not confidentiality.
+/// bytes are high-entropy: operators must supply high-entropy custody material.
 pub const MIN_HANDLE_DERIVATION_KEY_BYTES: usize = 16;
 
 /// Operator-held secret from which membership handles are derived.
 ///
 /// This is a dedicated secret type: `Debug` and `Display` redact the material, and the
-/// public type does not implement `Serialize` or `Deserialize`. The sealed register snapshot
-/// still carries the key inside the store adapter's custody envelope so restore can
-/// re-derive handles — that envelope is signed for integrity, not encrypted. Parent
-/// persistence owns at-rest encryption, transport, and backup exposure.
+/// public type does not implement `Serialize` or `Deserialize`. The register's rows carry only
+/// a keyed commitment to it; the loader takes the key from configuration and re-derives every
+/// handle with it.
 #[derive(Clone, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct HandleDerivationKey(String);
 
@@ -252,6 +250,8 @@ pub(crate) fn serialize_handle_derivation_key<S: serde::Serializer>(
     serializer.serialize_str(key.as_str())
 }
 
+/// Test-only: the register's serialized form is decoded only by the test restore harness.
+#[cfg(test)]
 pub(crate) fn deserialize_handle_derivation_key<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<HandleDerivationKey, D::Error> {

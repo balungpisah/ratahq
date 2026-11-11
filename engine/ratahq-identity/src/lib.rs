@@ -70,19 +70,18 @@
 //!   unrestorable `u64::MAX`, and is validated BEFORE the first mutation of its command.
 //!   Multi-record commands prove every refusal before their first write; merge and split, whose
 //!   chains of individually authorized transitions are not preflighted as a whole, run on a
-//!   working copy committed only on full success. Every successful seal restores.
+//!   working copy committed only on full success. Every committed state reloads from its rows.
 //! - **No decision reads the event journal.** It is a bounded recent window
 //!   ([`register::MAX_RETAINED_IDENTITY_EVENTS`]) for a store adapter; every fact a command
-//!   needs (who recorded a compromise, which bindings a departure fenced) is state. Restore
-//!   reads it once, for a snapshot written before those facts were state: each is taken
-//!   from the retained journal where it is still there, and a compromise whose recorder is
-//!   gone admits no recovery until it is recorded again.
+//!   needs (who recorded a compromise, which bindings a departure fenced) is state. A
+//!   compromised person whose recorder is not in state admits no recovery until the
+//!   compromise is recorded again.
 //!
 //! # What restore does and does not recheck
 //!
-//! [`register::IdentityRegister`] has no `Deserialize`. Public rehydration goes through
-//! [`register::IdentityRegister::restore_sealed`], which verifies a domain-separated ed25519
-//! signature and then maps a crate-private snapshot into the live aggregate and rechecks: that every keyed map is filed under the identity its own record
+//! [`register::IdentityRegister`] has no `Deserialize`. Rehydration goes through
+//! [`register::RegisterLoader`], which decodes the register's rows into the live aggregate
+//! and rechecks: that every keyed map is filed under the identity its own record
 //! carries (a person under its own subject, a membership under its own membership ID, a binding
 //! under its own binding ID, a merge under its own case), so a lookup can never answer with a
 //! record naming something other than what was asked for; every ordinal counter and every
@@ -96,23 +95,21 @@
 //! the retained journal is within its bound and strictly increasing; that the split set is
 //! exactly the set of repairs the merge records name, each named once; and that a recorded
 //! departure-fence cause sits only on a binding that fence revoked. The derived lookup
-//! indexes are rebuilt from the records, never read from the bytes.
-//! [`register::RegisterLoader`] runs the same checks over the register's rows, after
-//! deriving the reservation maps, the issued handles and the split set from the records.
+//! indexes are rebuilt from the records, never read from the bytes. The loader derives the
+//! reservation maps, the issued handles and the split set from the records before those
+//! checks, so a collision among records is refused.
 //!
 //! It is NOT a proof that the restored aggregate is semantically identical to the one that was
 //! written. It does not replay the event log against the state, does not verify that each
 //! record's epochs are consistent with the events that claim to have advanced them, and does
 //! not check predecessor/successor lineage, merge manifests beyond their repair link, or
-//! creation routes. Signature
-//! verification proves custody of the snapshot signing key and integrity of the bytes, not that
-//! the snapshot is historically true. This crate has no store, so none of that is exercised
-//! against a real one either.
+//! creation routes. The integrity of the rows is the owning service's authority head, not
+//! this crate's; this crate has no store.
 //!
 //! # THE IN-PROCESS TRUST BOUNDARY
 //!
 //! State this plainly, because two residual floors remain even after capability sealing and
-//! snapshot signing:
+//! authenticated row storage:
 //!
 //! - **Privileged commands require a minted [`capability::RoleCapability`], not a hand-built
 //!   [`event::IdentityActor`].** Sibling in-process callers can no longer forge
@@ -124,10 +121,9 @@
 //!   no human authentication protocol is implemented or claimed anywhere in this workspace.
 //!   Identity recovery methods are administrative ledger transitions: an adjudicator
 //!   capability is not evidence that a passkey or other authenticator was verified.
-//! - **Whoever holds the snapshot signing key is the trusted party for restore.** Public callers
-//!   must use [`register::IdentityRegister::restore_sealed`], which verifies a signature before
-//!   structural revalidation. A caller with the signing key can still seal any structurally
-//!   coherent past; verification proves custody and byte integrity, not historical truth.
+//! - **Whoever can write authenticated rows is the trusted party for load.**
+//!   [`register::RegisterLoader`] revalidates structure only; a party holding the service's
+//!   integrity key can still store any structurally coherent past.
 //!
 //! [`event::IdentityActor`] remains on the journal as an audit assertion recorded from a
 //! capability at command time, not as an input gate.
@@ -146,9 +142,8 @@
 //!   [`domain::HandleDerivationKey`]. A party holding that key can correlate handles across
 //!   applications. The operator already owns the canonical subject, so this adds no authority
 //!   the operator lacks. The type redacts `Debug`/`Display` and does not serialize on its
-//!   public API; sealed snapshots still carry the key under custody. Signing those bytes is
-//!   integrity, not encryption — at-rest encryption and backup exposure belong to the store
-//!   adapter. It is not held under a custody boundary *in this crate*;
+//!   public API; the register's rows carry only a keyed commitment to it, and the key itself
+//!   comes from configuration. It is not held under a custody boundary *in this crate*;
 //! - a provider-public or tenant-scoped external key can be reserved by a membership in
 //!   another application. Resolution reports that as `unbound` rather than disclosing the
 //!   other application, but the subsequent create then refuses with a conflict, so a
@@ -206,7 +201,6 @@ pub mod provider_route;
 pub mod provider_verify;
 pub mod recovery;
 pub mod register;
-pub mod snapshot;
 pub mod subject;
 
 pub use capability::{
@@ -244,9 +238,6 @@ pub use register::{
     MergeMembershipOutcome, MergeRecord, MergedBinding, MergedMembership, RegisterLoader,
     ResolutionOutcome, RetainedEvents, SplitAssignment, SplitAuthorization,
     required_membership_roles,
-};
-pub use snapshot::{
-    REGISTER_SNAPSHOT_SIGNING_DOMAIN, SealedRegisterSnapshot, SnapshotSigner, SnapshotVerifyingKey,
 };
 pub use subject::{
     STEP_UP_MAX_AGE_SECONDS, StepUp, StepUpAction, SubjectCapability, SubjectSessionAnchor,

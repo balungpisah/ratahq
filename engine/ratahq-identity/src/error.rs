@@ -188,17 +188,11 @@ pub enum IdentityError {
     /// allocate rather than wrapping to a reused value or panicking on overflow.
     #[error("the {counter} ordinal counter has reached its ceiling and cannot advance")]
     OrdinalCeilingReached { counter: &'static str },
-    /// A rehydrated aggregate failed an invariant recheck during `restore`. Deserialization is
-    /// not trusted to preserve the register's invariants, so a snapshot that violates one is
-    /// refused rather than installed as live state.
+    /// A rehydrated aggregate failed an invariant recheck on load. Decoding is not trusted to
+    /// preserve the register's invariants, so stored state that violates one is refused rather
+    /// than installed as live state.
     #[error("restored identity register is invalid: {detail}")]
     RestoreInvariantViolated { detail: String },
-    /// A configured snapshot verification key is malformed.
-    #[error("snapshot authority refused: {detail}")]
-    SnapshotAuthorityRefused { detail: String },
-    /// A sealed snapshot signature is missing or does not verify.
-    #[error("snapshot signature invalid: {detail}")]
-    SnapshotSignatureInvalid { detail: String },
     /// The constitutional bootstrap refused to mint a role it must never grant. The
     /// subject-controller role exists only inside a [`crate::subject::SubjectCapability`],
     /// minted from a verified login of that exact subject; no operator, adjudicator, or

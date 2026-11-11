@@ -304,18 +304,49 @@ impl std::ops::DerefMut for RegisterHarness {
     }
 }
 
-pub(super) fn test_snapshot_authority() -> (SnapshotSigner, SnapshotVerifyingKey) {
-    let secret = [0x22_u8; 32];
-    let signer = SnapshotSigner::from_custody_secret(secret);
-    let verifying =
-        SnapshotVerifyingKey::from_configured_hex(&signer.verification_key_hex()).unwrap();
-    (signer, verifying)
+/// Every row of the register, as the owning service stores them.
+pub(super) fn stored_rows(register: &IdentityRegister) -> Vec<ratahq_state::RowChange> {
+    let mut rows = Vec::new();
+    register.rows(&mut |row| rows.push(row)).unwrap();
+    rows
 }
 
-pub(super) fn restore_sealed_roundtrip(register: &IdentityRegister) -> IdentityRegister {
-    let (signer, verifying) = test_snapshot_authority();
-    let sealed = register.seal(&signer).unwrap();
-    IdentityRegister::restore_sealed(&sealed, &verifying).unwrap()
+/// Load `rows` the way production does: [`RegisterLoader`] under the register's configured
+/// handle-derivation key.
+pub(super) fn load_rows(
+    register: &IdentityRegister,
+    rows: Vec<ratahq_state::RowChange>,
+) -> Result<IdentityRegister, IdentityError> {
+    let mut loader = RegisterLoader::new(register.handle_key.clone());
+    for row in rows {
+        loader.accept(row)?;
+    }
+    loader.finish()
+}
+
+/// The register written to rows and loaded back, as a restart does.
+pub(super) fn rows_roundtrip(register: &IdentityRegister) -> IdentityRegister {
+    load_rows(register, stored_rows(register)).unwrap()
+}
+
+/// Load the register's rows after `patch` edits the decoded value and the tenant column of the
+/// one row filed under `collection` and `key`: a stored row tampered with in place.
+pub(super) fn load_patched_row(
+    register: &IdentityRegister,
+    collection: &str,
+    key: &str,
+    patch: impl FnOnce(&mut serde_json::Value, &mut Option<String>),
+) -> Result<IdentityRegister, IdentityError> {
+    let mut rows = stored_rows(register);
+    let row = rows
+        .iter_mut()
+        .find(|row| row.collection == collection && row.key == key)
+        .unwrap_or_else(|| panic!("no {collection} row {key}"));
+    let mut value: serde_json::Value =
+        serde_json::from_slice(row.value.as_deref().unwrap()).unwrap();
+    patch(&mut value, &mut row.tenant);
+    row.value = Some(serde_json::to_vec(&value).unwrap());
+    load_rows(register, rows)
 }
 
 pub(super) fn restore_patched(
@@ -769,21 +800,15 @@ pub(super) fn flood_journal(register: &mut IdentityRegister, count: usize) {
     }
 }
 
-/// A snapshot edited after sealing and then signed again with the custody key: valid
-/// signature, forged content. Only structural revalidation stands between it and a register.
-pub(super) fn restore_signed_forgery(
+/// The register's serialized form edited and rehydrated through the shared structural checks:
+/// forged content that only revalidation stands between and a register.
+pub(super) fn restore_forged(
     register: &IdentityRegister,
     patch: impl FnOnce(&mut serde_json::Value),
 ) -> Result<IdentityRegister, IdentityError> {
-    let (signer, verifying) = test_snapshot_authority();
     let mut snapshot = serde_json::to_value(register).unwrap();
     patch(&mut snapshot);
-    let snapshot = serde_json::to_vec(&snapshot).unwrap();
-    let sealed = SealedRegisterSnapshot {
-        signature_hex: signer.sign_snapshot(&snapshot),
-        snapshot,
-    };
-    IdentityRegister::restore_sealed(&sealed, &verifying)
+    IdentityRegister::restore(&serde_json::to_vec(&snapshot).unwrap())
 }
 
 /// Shown recovery codes with the membership they recover.
@@ -843,7 +868,7 @@ pub(super) fn generated_register() -> (RegisterHarness, ShownCodes) {
 pub(super) fn rich_register() -> RegisterHarness {
     let (mut register, shown_codes) = generated_register();
     // The Ed25519 key only: the test RSA key is generated per process, so its modulus would
-    // make the sealed bytes differ between runs.
+    // make the stored bytes differ between runs.
     let mut route = tokens::route_config(APP_A, "primary");
     route
         .keys

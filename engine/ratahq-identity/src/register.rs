@@ -7,7 +7,7 @@
 //! and the exact current participation epoch, applies an explicit state-machine edge, and
 //! appends one [`crate::event::IdentityEvent`]. Nothing here patches state directly: there is
 //! no setter and no administrative override, and the only rehydration is the revalidating
-//! [`IdentityRegister::restore_sealed`].
+//! [`RegisterLoader`].
 //!
 //! # Cardinality, enforced by construction
 //!
@@ -66,7 +66,6 @@ use crate::{
     },
     provider_route::{ProviderRoute, StoredProviderRoute},
     provider_verify::{LoginExpectation, VerifiedProviderLogin, verify_id_token},
-    snapshot::{SealedRegisterSnapshot, SnapshotSigner, SnapshotVerifyingKey},
     subject::{SubjectCapability, SubjectRelation, SubjectSessionAnchor, SubjectSessionClass},
 };
 
@@ -102,7 +101,7 @@ mod subject_commands;
 mod test_support;
 use subject_commands::login_actor_ref;
 
-/// How many of the newest identity events the register keeps, sealed with it, for a store
+/// How many of the newest identity events the register keeps, stored with it, for a store
 /// adapter to journal. Older events are dropped, so no command or read may decide anything
 /// from this journal: every fact a decision needs is state.
 pub const MAX_RETAINED_IDENTITY_EVENTS: usize = 16_384;
@@ -258,19 +257,16 @@ pub enum ResolutionOutcome {
 /// The Identity owner's aggregate.
 ///
 /// Serializing the register serializes operator-internal state, including the
-/// [`HandleDerivationKey`]. That payload is the custody envelope: snapshot signing proves
-/// integrity of the bytes, not confidentiality, and a store adapter must hold it under
-/// approved custody and must never expose the register's serialized form to an application;
-/// the application-facing forms are [`ApplicationMembershipView`] and [`ResolutionOutcome`].
-/// `Debug` of the key (and of a sealed snapshot) redacts the secret so logs cannot print it.
+/// [`HandleDerivationKey`]. A caller must never expose the register's serialized form to an
+/// application; the application-facing forms are [`ApplicationMembershipView`] and
+/// [`ResolutionOutcome`]. `Debug` of the key redacts the secret so logs cannot print it.
 ///
 /// It deliberately does not derive `Deserialize`. A derived deserializer would trust arbitrary
 /// bytes to reconstruct the live aggregate, letting a crafted snapshot install duplicate or
 /// dangling reservations, a `next_membership_ordinal` of `u64::MAX`, or a live binding carrying
-/// a forged external key. Rehydration goes through [`IdentityRegister::restore_sealed`] or
-/// [`RegisterLoader`], which rebuild the aggregate from the crate-private snapshot or from its
-/// rows and recheck the same STRUCTURAL invariants, listed on `restore_sealed`, before
-/// returning it. That is not a proof of historical truth — see `restore`.
+/// a forged external key. Rehydration goes through [`RegisterLoader`], which rebuilds the
+/// aggregate from its rows and rechecks every STRUCTURAL invariant (listed in the crate
+/// documentation) before returning it. That is not a proof of historical truth.
 /// It keeps `Serialize` so a store adapter can still journal the register.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct IdentityRegister {
@@ -397,43 +393,9 @@ impl IdentityRegister {
         (register, ConstitutionalBootstrap::new())
     }
 
-    /// Write the canonical snapshot without cloning the register or signing it.
+    /// Write the canonical serialized form without cloning the register.
     pub fn write_snapshot(&self, writer: impl std::io::Write) -> serde_json::Result<()> {
         serde_json::to_writer(writer, self)
-    }
-
-    /// Seal the register for persistence under a custody-held signing key.
-    ///
-    /// The sealed bytes include the handle-derivation key in plaintext. The signature proves
-    /// integrity, not confidentiality; the store adapter is the custody boundary.
-    pub fn seal(&self, signer: &SnapshotSigner) -> Result<SealedRegisterSnapshot, IdentityError> {
-        let snapshot =
-            serde_json::to_vec(self).map_err(|error| IdentityError::RecordSerialization {
-                reason: error.to_string(),
-            })?;
-        let signature_hex = signer.sign_snapshot(&snapshot);
-        Ok(SealedRegisterSnapshot {
-            snapshot,
-            signature_hex,
-        })
-    }
-
-    /// Rehydrate a register from a signed snapshot.
-    ///
-    /// Verifies the domain-separated ed25519 signature, then runs the same structural
-    /// revalidation as `Self::restore`. Public callers must use this path; unsealed bytes are
-    /// accepted only through the crate-private restore helper used in tests.
-    pub fn restore_sealed(
-        sealed: &SealedRegisterSnapshot,
-        verifying_key: &SnapshotVerifyingKey,
-    ) -> Result<Self, IdentityError> {
-        if sealed.signature_hex.is_empty() {
-            return Err(IdentityError::SnapshotSignatureInvalid {
-                detail: "signature is missing".to_owned(),
-            });
-        }
-        verifying_key.verify_snapshot(&sealed.snapshot, &sealed.signature_hex)?;
-        Self::restore(&sealed.snapshot)
     }
 
     pub fn operator(&self) -> &OperatorPrincipal {
@@ -3692,12 +3654,36 @@ mod tests {
     fn the_register_round_trips_through_serde_and_refuses_unknown_fields() {
         let (mut register, _a, _b, _c) = merge_fixture();
         merge(&mut register, BTreeSet::new());
-        let encoded = serde_json::to_vec(&*register).unwrap();
-        // The live aggregate no longer derives Deserialize: rehydration goes through `restore`,
-        // which revalidates every invariant before returning the register.
-        let decoded = restore_sealed_roundtrip(&register);
+        // The live aggregate does not derive Deserialize: rehydration goes through the row
+        // loader, which revalidates every invariant before returning the register.
+        let decoded = rows_roundtrip(&register);
         assert_eq!(register.register, decoded);
-        let tampered = String::from_utf8(encoded)
+        // Every stored row refuses a field its record does not have.
+        let rows = stored_rows(&register);
+        let mut objects = 0;
+        for index in 0..rows.len() {
+            let mut tampered = rows.clone();
+            let row = &mut tampered[index];
+            let mut value: serde_json::Value =
+                serde_json::from_slice(row.value.as_deref().unwrap()).unwrap();
+            let Some(fields) = value.as_object_mut() else {
+                continue;
+            };
+            fields.insert("smuggled".to_owned(), serde_json::json!(1));
+            row.value = Some(serde_json::to_vec(&value).unwrap());
+            let (collection, key) = (row.collection, row.key.clone());
+            objects += 1;
+            assert!(
+                matches!(
+                    load_rows(&register, tampered),
+                    Err(IdentityError::RecordSerialization { .. })
+                ),
+                "{collection} row {key} accepted an unknown field"
+            );
+        }
+        assert!(objects > 10);
+        // The serialized form the test harness decodes refuses one too.
+        let tampered = String::from_utf8(serde_json::to_vec(&*register).unwrap())
             .unwrap()
             .replace("{\"operator\"", "{\"smuggled\":1,\"operator\"");
         assert!(IdentityRegister::restore(tampered.as_bytes()).is_err());
@@ -3818,11 +3804,11 @@ mod tests {
     fn capability_and_authority_tokens_are_not_deserialize_forgeable() {
         assert!(
             !implements_deserialize!(PersonRecord),
-            "a person record is rehydrated only through sealed restore"
+            "a person record is rehydrated only through the row loader"
         );
         assert!(
             !implements_deserialize!(ParticipationEpochRecord),
-            "a participation epoch is rehydrated only through sealed restore"
+            "a participation epoch is rehydrated only through the row loader"
         );
         assert!(
             !implements_deserialize!(crate::domain::ExternalPrincipalRef),
@@ -3911,8 +3897,8 @@ mod tests {
         ));
         assert_eq!(register.events().len(), journalled);
 
-        // The journalled declaration survives a sealed restore unchanged.
-        let restored = restore_sealed_roundtrip(&register);
+        // The journalled declaration survives a reload from rows unchanged.
+        let restored = rows_roundtrip(&register);
         assert_eq!(restored.events(), register.events());
     }
 
@@ -4688,7 +4674,7 @@ mod tests {
                 .key_reservations
                 .contains_key(&original_key.canonical())
         );
-        let restored = restore_sealed_roundtrip(&register);
+        let restored = rows_roundtrip(&register);
         assert_whole_state_eq(&register.register, &restored);
     }
 
@@ -4700,7 +4686,7 @@ mod tests {
             .leave_as(&subject("alice"), &application(APP_A))
             .unwrap();
         register.close_departure_as(&first).unwrap();
-        let restored = restore_sealed_roundtrip(&register);
+        let restored = rows_roundtrip(&register);
         register.register = restored;
         let (successor, binding) = register.join_existing("alice", APP_A, "user-1").unwrap();
         assert_ne!(successor, first);
@@ -4708,7 +4694,7 @@ mod tests {
             register.binding(&binding).unwrap().key,
             account_key(APP_A, "user-1")
         );
-        let restarted = restore_sealed_roundtrip(&register);
+        let restarted = rows_roundtrip(&register);
         assert_whole_state_eq(&register.register, &restarted);
     }
 
@@ -4940,7 +4926,7 @@ mod tests {
                     .unwrap();
                 assert_eq!(register.register.next_sequence, u64::MAX - 1);
             }
-            let restarted = restore_sealed_roundtrip(&register);
+            let restarted = rows_roundtrip(&register);
             assert_whole_state_eq(&register.register, &restarted);
             refuse_next(&mut register, counter);
         }
@@ -4954,12 +4940,18 @@ mod tests {
         let rendered = format!("{:?}", register.register);
         assert!(rendered.contains("HandleDerivationKey(\"<redacted>\")"));
         assert!(!rendered.contains(secret));
-        let (signer, _) = test_snapshot_authority();
-        let sealed = register.seal(&signer).unwrap();
-        let sealed_debug = format!("{sealed:?}");
-        assert!(sealed_debug.contains("<redacted>"));
-        assert!(!sealed_debug.contains(secret));
-        assert!(!format!("{signer:?}").contains(secret));
+        // The sealed snapshot is gone; what is stored now is the register's rows, and neither
+        // a row's value nor its `Debug` carries the key.
+        for row in stored_rows(&register) {
+            let value = String::from_utf8(row.value.clone().unwrap()).unwrap();
+            assert!(
+                !value.contains(secret),
+                "{} row {}",
+                row.collection,
+                row.key
+            );
+            assert!(!format!("{row:?}").contains(secret));
+        }
     }
 
     #[test]
@@ -5033,8 +5025,8 @@ mod tests {
         flood_journal(&mut register, 1);
         assert_eq!(register.events().len(), MAX_RETAINED_IDENTITY_EVENTS);
         assert_eq!(register.events().first().unwrap().sequence, oldest + 1);
-        // The trimmed journal is an ordinary sealed state.
-        let restored = restore_sealed_roundtrip(&register);
+        // The trimmed journal is an ordinary stored state.
+        let restored = rows_roundtrip(&register);
         assert_whole_state_eq(&register, &restored);
     }
 }

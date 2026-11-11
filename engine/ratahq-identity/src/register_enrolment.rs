@@ -310,7 +310,7 @@ mod tests {
                 .account_membership(&application(APP_A), &user)
                 .is_some()
         );
-        let restored = restore_sealed_roundtrip(register);
+        let restored = rows_roundtrip(register);
         assert!(restored.membership_claim(&membership).is_some());
         assert!(matches!(
             register.enrol_application_account(
@@ -475,7 +475,7 @@ mod tests {
             .join_existing(name, APP_A, "operator-rejoin")
             .unwrap();
         assert!(harness.membership_claim(&next).is_some());
-        let restored = restore_sealed_roundtrip(&harness.register);
+        let restored = rows_roundtrip(&harness.register);
         assert!(restored.membership_claim(&next).is_some());
         assert_eq!(
             restored
@@ -565,7 +565,7 @@ mod tests {
                         let provenance = harness.membership_claim(&target).unwrap();
                         assert_eq!(provenance.proof_class, ProofClass::ApplicationDeclaration);
                         assert_eq!(provenance.key, harness.binding(&declaration).unwrap().key);
-                        let restored = restore_sealed_roundtrip(&harness.register);
+                        let restored = rows_roundtrip(&harness.register);
                         assert_whole_state_eq(&restored, &harness.register);
                         assert_eq!(restored.membership_claim(&target), Some(provenance));
                         let user = ApplicationUserId::new("declared-user").unwrap();
@@ -606,7 +606,7 @@ mod tests {
                                 },
                             )
                             .unwrap();
-                        let after = restore_sealed_roundtrip(&harness.register);
+                        let after = rows_roundtrip(&harness.register);
                         assert_whole_state_eq(&after, &harness.register);
                         if !ambiguous {
                             let member = after
@@ -743,7 +743,7 @@ mod tests {
             claim.is_none(),
             "alice inherited another human's declaration"
         );
-        let restored = restore_sealed_roundtrip(&harness.register);
+        let restored = rows_roundtrip(&harness.register);
         assert_whole_state_eq(&restored, &harness.register);
         assert!(restored.membership_claim(&alice_a).is_none());
     }
@@ -772,7 +772,7 @@ mod tests {
             found.is_none(),
             "declared-user resolved to another human's membership"
         );
-        let restored = restore_sealed_roundtrip(&harness.register);
+        let restored = rows_roundtrip(&harness.register);
         assert_whole_state_eq(&restored, &harness.register);
         assert!(
             restored
@@ -803,7 +803,7 @@ mod tests {
                 .membership_id,
             successor
         );
-        let restored = restore_sealed_roundtrip(&harness.register);
+        let restored = rows_roundtrip(&harness.register);
         assert!(restored.membership_claim(&successor).is_some());
         assert_eq!(
             restored
@@ -824,7 +824,7 @@ mod tests {
                 .account_membership(&application(APP_A), &user)
                 .is_none()
         );
-        let restored = restore_sealed_roundtrip(&harness.register);
+        let restored = rows_roundtrip(&harness.register);
         assert_whole_state_eq(&restored, &harness.register);
         assert!(restored.membership_claim(&alice_a).is_none());
         assert!(

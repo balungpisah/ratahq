@@ -3,7 +3,7 @@
 //! Events are filed under their journal position. Positions are contiguous, the newest is
 //! `next_sequence - 1` and the oldest `next_sequence - len`, so in every state the commands
 //! produce a position is the event's own sequence. They differ only for events restored from
-//! a sealed snapshot whose `next_sequence` runs ahead of its newest retained event: those take
+//! a counters row whose `next_sequence` runs ahead of its newest retained event: those take
 //! the positions just below `next_sequence`, not their own sequences.
 
 use ratahq_state::{CowMap, Depth};

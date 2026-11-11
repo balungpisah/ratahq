@@ -16,8 +16,6 @@ use crate::domain::{ApplicationId, MembershipId};
 
 /// Invitation lifetime.
 pub const INVITATION_TTL_SECONDS: u64 = 24 * 60 * 60;
-/// Upper bound on outstanding invitations held by one register.
-pub const MAX_OUTSTANDING_INVITATIONS: usize = 65_536;
 const INVITATION_PREFIX: &str = "inv1_";
 const INVITATION_VERIFIER_DOMAIN: &str = "ratahq:identity:invitation:v1";
 

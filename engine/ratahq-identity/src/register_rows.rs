@@ -1,10 +1,10 @@
 //! The register as authority rows (R8 phase 2a, `docs/plans/2026-11-10-authority-rows-design.md`
 //! sections 1 and 2): a full export, the change set of one command, and a loader.
 //!
-//! Every stored entity is one row whose value is the JSON the sealed snapshot carries for it,
-//! decoded on load through the same stored codecs restore uses. The reservation maps, the
+//! Every stored entity is one row whose value is the record's JSON, decoded on load through
+//! the crate's stored codecs. The reservation maps, the
 //! issued-handle set, the split set and the lookup indexes are derived and never written; the
-//! loader rebuilds them and then runs restore's checks through [`RegisterParts`].
+//! loader rebuilds them and then runs the structural checks through [`RegisterParts`].
 //!
 //! The handle-derivation key is never written (lead decision 5): the meta row carries an
 //! HMAC-SHA256 commitment to it, and the loader takes the key from configuration and refuses
@@ -1247,8 +1247,8 @@ mod tests {
         }
     }
 
-    /// A register restored with `next_sequence` ahead of its newest retained event, as a sealed
-    /// snapshot may carry, that has then journalled more: positions and sequences differ.
+    /// A register restored with `next_sequence` ahead of its newest retained event, as a counters
+    /// row may carry, that has then journalled more: positions and sequences differ.
     fn lagging_journal() -> RegisterHarness {
         let mut register = register();
         settled_person(&mut register, "alice", APP_A, "user-1");
@@ -1342,7 +1342,6 @@ mod tests {
 
     #[test]
     fn rows_then_loader_equals_restore() {
-        let (signer, _) = test_snapshot_authority();
         for (name, live) in [
             ("new", register()),
             ("generated", generated_register().0),
@@ -1354,13 +1353,14 @@ mod tests {
             assert!(!loaded.has_touches(), "{name}: a loaded register is a base");
             assert_eq!(loaded, *live, "{name}");
             assert_eq!(loaded.indexes(), live.indexes(), "{name}");
-            assert_eq!(loaded, restore_sealed_roundtrip(&live), "{name}");
-            assert_eq!(loaded.row_set(), live.row_set(), "{name}");
+            let serialized = serde_json::to_vec(&*live).unwrap();
             assert_eq!(
-                loaded.seal(&signer).unwrap().snapshot,
-                live.seal(&signer).unwrap().snapshot,
+                loaded,
+                IdentityRegister::restore(&serialized).unwrap(),
                 "{name}"
             );
+            assert_eq!(loaded.row_set(), live.row_set(), "{name}");
+            assert_eq!(serde_json::to_vec(&loaded).unwrap(), serialized, "{name}");
         }
     }
 
