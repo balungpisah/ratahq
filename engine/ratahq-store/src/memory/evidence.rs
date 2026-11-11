@@ -715,6 +715,8 @@ mod tests {
                 .len(),
             2
         );
+        // The whole journal, every tenant: the record and the winning transition only.
+        assert_eq!(store.journal_len_for_test().unwrap(), (2, 2));
         assert_eq!(
             store.get_evidence_delivery(loser_delivery).await.unwrap(),
             None
@@ -756,6 +758,8 @@ mod tests {
                 .len(),
             2
         );
+        // The whole journal, every tenant: the record and the winning transition only.
+        assert_eq!(store.journal_len_for_test().unwrap(), (2, 2));
 
         store
             .set_evidence_lifecycle_revision_for_test(
@@ -799,6 +803,8 @@ mod tests {
                 .len(),
             2
         );
+        // The whole journal, every tenant: the record and the winning transition only.
+        assert_eq!(store.journal_len_for_test().unwrap(), (2, 2));
     }
 
     /// A tenant journal page is clamped to `MAX_JOURNAL_PAGE` whatever the caller asks for,
@@ -930,6 +936,8 @@ mod tests {
         );
         let journal = store.tenant_journal("tenant-1", 0, 100).await.unwrap();
         assert_eq!(journal.len(), 2);
+        // No extra write anywhere: the whole journal is exactly tenant-1's two replacements.
+        assert_eq!(store.journal_len_for_test().unwrap(), (2, 2));
         assert!(matches!(
             &journal[1].record.event,
             StoreEvent::ContinuityRosterReplaced {

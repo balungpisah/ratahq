@@ -27,8 +27,8 @@ use std::{
 
 use ratahq_engine::OperatorPrincipal;
 use ratahq_store::conformance::support::{
-    JournalTotals, JournalWitness, WITNESS_TENANT, append_history, seed_witness_journal,
-    tenant_journal_all,
+    JournalTotals, JournalWitness, OperationRowForTest, ReceiptWitness, WITNESS_TENANT,
+    append_history, seed_witness_journal, tenant_journal_all,
 };
 use ratahq_store::{
     AtomicServiceOperationOutcome, BusinessEventKind, BusinessEventSummary, BusinessHistoryEvent,
@@ -176,6 +176,29 @@ async fn admin_journal_totals(admin: &PgPool, schema: &str) -> Result<JournalTot
     })
 }
 
+/// The whole journal of the harness schema holds exactly `tenant`'s stream of `rows` rows, read
+/// through the administrative connection: no row landed under any other tenant, and the newest
+/// row anywhere is that stream's newest.
+async fn assert_whole_journal_is_only(harness: &Harness, tenant: &str, rows: u64) {
+    let stream = tenant_journal_all(&harness.store, tenant).await.unwrap();
+    assert_eq!(stream.len() as u64, rows, "{tenant}'s stream");
+    let totals = admin_journal_totals(&harness.admin, &harness.schema)
+        .await
+        .unwrap();
+    assert_eq!(
+        totals,
+        JournalTotals {
+            rows,
+            max_sequence: stream
+                .iter()
+                .map(|row| row.record.sequence)
+                .max()
+                .unwrap_or(0),
+        },
+        "the whole journal is exactly {tenant}'s stream"
+    );
+}
+
 /// The store under test as the conformance suites see it: every store method forwards to the
 /// PostgreSQL adapter unchanged, and the whole-journal witness, which the store contract does
 /// not offer, is read from the same schema through the administrative connection.
@@ -200,6 +223,89 @@ impl JournalWitness for Witnessed {
     async fn journal_totals(&self) -> Result<JournalTotals, String> {
         admin_journal_totals(&self.admin, &self.schema).await
     }
+}
+
+impl ReceiptWitness for Witnessed {
+    async fn operation_rows(&self) -> Result<Vec<OperationRowForTest>, String> {
+        admin_operation_rows(&self.admin, &self.schema).await
+    }
+}
+
+/// The columns of `operations` the receipt witness reads. `SELECT *` must return exactly these,
+/// so a column added later is not silently left out of the comparison.
+const OPERATION_COLUMNS: [&str; 13] = [
+    "operator_principal",
+    "client_id",
+    "application_id",
+    "tenant_id",
+    "api_major",
+    "operation_kind",
+    "idempotency_key",
+    "operation_id",
+    "semantic_fingerprint_sha256",
+    "created_at_unix_seconds",
+    "result_bytes",
+    "result_sha256",
+    "service_revision",
+];
+
+/// Every stored operation receipt of `schema` with every column, through the administrative
+/// connection, in `(operator, key)` byte order: the PostgreSQL counterpart of
+/// `InMemoryStore::operations_for_test`.
+async fn admin_operation_rows(
+    admin: &PgPool,
+    schema: &str,
+) -> Result<Vec<OperationRowForTest>, String> {
+    let rows = sqlx::query(AssertSqlSafe(format!(
+        "SELECT * FROM \"{schema}\".operations ORDER BY \
+         operator_principal COLLATE \"C\", client_id COLLATE \"C\", \
+         application_id COLLATE \"C\", tenant_id COLLATE \"C\", api_major COLLATE \"C\", \
+         operation_kind COLLATE \"C\", idempotency_key COLLATE \"C\""
+    )))
+    .fetch_all(admin)
+    .await
+    .map_err(|error| error.to_string())?;
+    let text = |row: &sqlx::postgres::PgRow, column: &str| -> Result<String, String> {
+        row.try_get::<String, _>(column)
+            .map_err(|error| format!("{column}: {error}"))
+    };
+    let unsigned = |row: &sqlx::postgres::PgRow, column: &str| -> Result<u64, String> {
+        let value: i64 = row
+            .try_get(column)
+            .map_err(|error| format!("{column}: {error}"))?;
+        u64::try_from(value).map_err(|error| format!("{column}: {error}"))
+    };
+    rows.iter()
+        .map(|row| {
+            let columns: Vec<&str> = row.columns().iter().map(sqlx::Column::name).collect();
+            if columns != OPERATION_COLUMNS {
+                return Err(format!(
+                    "operations columns changed; extend the receipt witness: {columns:?}"
+                ));
+            }
+            Ok(OperationRowForTest {
+                operator_principal: text(row, "operator_principal")?,
+                record: OperationRecord {
+                    key: OperationKey {
+                        client_id: text(row, "client_id")?,
+                        application_id: text(row, "application_id")?,
+                        tenant_id: text(row, "tenant_id")?,
+                        api_major: text(row, "api_major")?,
+                        operation_kind: text(row, "operation_kind")?,
+                        idempotency_key: text(row, "idempotency_key")?,
+                    },
+                    operation_id: text(row, "operation_id")?,
+                    semantic_fingerprint_sha256: text(row, "semantic_fingerprint_sha256")?,
+                    created_at_unix_seconds: unsigned(row, "created_at_unix_seconds")?,
+                    result_bytes: row
+                        .try_get("result_bytes")
+                        .map_err(|error| format!("result_bytes: {error}"))?,
+                },
+                result_sha256: text(row, "result_sha256")?,
+                service_revision: unsigned(row, "service_revision")?,
+            })
+        })
+        .collect()
 }
 
 impl ServiceStateStore for Witnessed {
@@ -5260,6 +5366,7 @@ async fn remediation_persist_03_transition_cas_is_atomic_against_postgres() {
             .len(),
         2
     );
+    assert_whole_journal_is_only(&harness, "tenant-1", 2).await;
     assert_eq!(
         harness
             .store
@@ -5316,6 +5423,7 @@ async fn remediation_persist_03_transition_cas_is_atomic_against_postgres() {
             .len(),
         2
     );
+    assert_whole_journal_is_only(&harness, "tenant-1", 2).await;
 
     sqlx::query(AssertSqlSafe(format!(
         "UPDATE \"{}\".evidence_records SET lifecycle_revision = 9223372036854775807 \
@@ -5365,6 +5473,7 @@ async fn remediation_persist_03_transition_cas_is_atomic_against_postgres() {
             .len(),
         2
     );
+    assert_whole_journal_is_only(&harness, "tenant-1", 2).await;
 
     harness.teardown().await;
 }
@@ -5718,6 +5827,8 @@ async fn continuity_rosters_replace_whole_and_journal_against_postgres() {
             .unwrap()
             .is_empty()
     );
+    // Refusals write nothing under any tenant.
+    assert_whole_journal_is_only(&harness, "tenant-1", 0).await;
 
     let first = SealedContinuityRoster {
         roster_bytes: b"continuity-v1".to_vec(),
@@ -5793,6 +5904,8 @@ async fn continuity_rosters_replace_whole_and_journal_against_postgres() {
     );
     let journal = store.tenant_journal("tenant-1", 0, 100).await.unwrap();
     assert_eq!(journal.len(), 2);
+    // No extra write anywhere: the whole journal is exactly tenant-1's two replacements.
+    assert_whole_journal_is_only(&harness, "tenant-1", 2).await;
     assert!(matches!(
         &journal[1].record.event,
         StoreEvent::ContinuityRosterReplaced {

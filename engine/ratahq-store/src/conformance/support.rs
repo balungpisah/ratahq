@@ -4,6 +4,7 @@ use std::fmt::Debug;
 
 use ratahq_engine::OperatorPrincipal;
 
+pub use crate::memory::OperationRowForTest;
 use crate::{
     AtomicServiceOperationOutcome, AuthorityCommit, BusinessEventKind, BusinessEventSummary,
     BusinessHistoryEvent, BusinessHistoryWrite, ContributionLedgerStore,
@@ -273,10 +274,29 @@ pub trait JournalWitness: Send + Sync {
     ) -> impl std::future::Future<Output = Result<JournalTotals, String>> + Send;
 }
 
+/// The adapter's whole-receipt witness for the conformance suites. The store contract has no
+/// read of every operation receipt (readers look one up by key or identifier), so each
+/// adapter's tests supply one: the reference store through
+/// [`crate::InMemoryStore::operations_for_test`], PostgreSQL through `SELECT * FROM operations`
+/// on an administrative connection.
+pub trait ReceiptWitness: JournalWitness {
+    /// Every stored operation receipt of every operator, with every stored column, in
+    /// `(operator, key)` order. A refused or replayed write leaves it equal.
+    fn operation_rows(
+        &self,
+    ) -> impl std::future::Future<Output = Result<Vec<OperationRowForTest>, String>> + Send;
+}
+
 impl JournalWitness for crate::InMemoryStore {
     async fn journal_totals(&self) -> Result<JournalTotals, String> {
         let (rows, max_sequence) = self.journal_len_for_test().ctx("journal totals")?;
         Ok(JournalTotals { rows, max_sequence })
+    }
+}
+
+impl ReceiptWitness for crate::InMemoryStore {
+    async fn operation_rows(&self) -> Result<Vec<OperationRowForTest>, String> {
+        self.operations_for_test().ctx("operation rows")
     }
 }
 

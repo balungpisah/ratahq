@@ -395,6 +395,8 @@ mod persist_07_store_tests {
                 .unwrap()
                 .is_empty()
         );
+        // The whole journal, every tenant: still empty.
+        assert_eq!(store.journal_len_for_test().unwrap(), (0, 0));
 
         let at_budget = SealedServiceSnapshot {
             snapshot_bytes: vec![1; MAX_AUTHORITY_HEAD_BYTES],
@@ -417,5 +419,7 @@ mod persist_07_store_tests {
             .unwrap()
             .unwrap();
         assert_eq!(after, held);
+        // Head commits journal nothing, accepted or refused: the whole journal is still empty.
+        assert_eq!(store.journal_len_for_test().unwrap(), (0, 0));
     }
 }

@@ -256,7 +256,8 @@ async fn erasure_requires_its_stored_transition_and_tombstones_without_reconstru
 
 #[tokio::test]
 async fn remediation_persist_06_memory_adapter_shape_cas_and_conflict() {
-    conformance::check_continuity_signature_store_conformance(&InMemoryStore::new())
+    let store = InMemoryStore::new();
+    conformance::check_continuity_signature_store_conformance(&store, &store)
         .await
         .unwrap();
 }

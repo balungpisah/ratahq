@@ -1,16 +1,17 @@
 //! Authority rows: exact entity writes, token rows, pages, partitioning and per-commit bounds.
 //!
 //! Every refusal is proven by comparing a complete observation of the operator before and
-//! after: head bytes and revision, every entity and token page, operation receipts and the
-//! start probe, ledger rows, history and the fixture tenant's evidence journal.
+//! after: head bytes and revision, every entity and token page, every stored operation receipt
+//! of every operator (all fields) and the start probe, ledger rows, history, the fixture
+//! tenant's evidence journal and the whole journal's totals.
 
 use ratahq_engine::OperatorPrincipal;
 use sha2::{Digest, Sha256};
 
 use super::support::{
-    Ctx, JournalTotals, JournalWitness, Outcome, commit_operation, commit_operation_with_history,
-    history_event, journal_witness, operation, operator, projection_query, publish_head, record,
-    sealed, workload, write,
+    Ctx, JournalTotals, OperationRowForTest, Outcome, ReceiptWitness, commit_operation,
+    commit_operation_with_history, history_event, journal_witness, operation, operator,
+    projection_query, publish_head, record, sealed, workload, write,
 };
 use crate::{
     AtomicServiceOperationOutcome, AuthorityCommit, AuthoritySnapshot, AuthoritySnapshotLimits,
@@ -28,8 +29,9 @@ use crate::{
 const FIXTURE_TENANT: &str = "tenant.one";
 
 /// Every operation identifier the suites in this module commit. [`observe_authority`] reads
-/// each by identifier; the start probe in the observation covers any receipt outside the list,
-/// because a stray receipt moves its highest revision or its presence flag.
+/// each by identifier through the store contract, and separately carries every stored receipt
+/// of every operator with every field through the adapter's [`ReceiptWitness::operation_rows`],
+/// so a receipt outside this list is compared value for value too.
 const OBSERVED_OPERATION_IDS: &[&str] = &[
     "authority.conflict.1",
     "authority.conflict.2",
@@ -60,6 +62,10 @@ pub struct AuthorityObservation {
     pub token_page_revisions: Vec<Option<SnapshotRevision>>,
     /// The retained receipts among [`OBSERVED_OPERATION_IDS`], in that order.
     pub operations: Vec<OperationRecord>,
+    /// Every stored receipt of every operator with every stored field (the adapter's
+    /// [`ReceiptWitness::operation_rows`]): a stray, removed or rewritten receipt is seen
+    /// whatever its identifier, operator or revision.
+    pub all_operations: Vec<OperationRowForTest>,
     pub probe: AuthorityStartProbe,
     pub records: Vec<StoredContributionRecord>,
     pub history: Vec<BusinessHistoryEvent>,
@@ -67,7 +73,7 @@ pub struct AuthorityObservation {
     pub journal: (Vec<TenantJournalRecord>, JournalTotals),
 }
 
-pub async fn observe_authority<S: Store + JournalWitness>(
+pub async fn observe_authority<S: Store + ReceiptWitness>(
     store: &S,
     principal: &OperatorPrincipal,
 ) -> Result<AuthorityObservation, String> {
@@ -145,6 +151,7 @@ pub async fn observe_authority<S: Store + JournalWitness>(
         tokens,
         token_page_revisions,
         operations,
+        all_operations: store.operation_rows().await?,
         probe,
         records,
         history,
@@ -308,7 +315,7 @@ fn claim(key: &str) -> ContributionRecordWrite {
 /// the commit's revision. Any miss refuses the whole commit with `RecordRefused`: no other write
 /// of the batch, no head and no revision lands, and the next valid commit takes the revision
 /// the refused one would have.
-pub async fn check_authority_entity_writes_are_exact_or_refuse_whole<S: Store + JournalWitness>(
+pub async fn check_authority_entity_writes_are_exact_or_refuse_whole<S: Store + ReceiptWitness>(
     store: &S,
 ) -> Outcome {
     let principal = operator("operator-authority-exact")?;
@@ -458,7 +465,7 @@ pub async fn check_authority_entity_writes_are_exact_or_refuse_whole<S: Store + 
 /// operation, ledger row or history. A successful commit carries its operation, ledger rows,
 /// projection and history in the same effect and journals nothing.
 pub async fn check_authority_conflict_writes_no_rows_tokens_or_operation<
-    S: Store + JournalWitness,
+    S: Store + ReceiptWitness,
 >(
     store: &S,
 ) -> Outcome {
@@ -656,7 +663,7 @@ pub async fn check_authority_conflict_writes_no_rows_tokens_or_operation<
 /// whatever head, entity writes, token inserts and deletes and history the retry carries, and writes
 /// none of them. A different meaning under the key is an idempotency conflict, also writing
 /// nothing.
-pub async fn check_authority_replay_writes_no_entity_rows<S: Store + JournalWitness>(
+pub async fn check_authority_replay_writes_no_entity_rows<S: Store + ReceiptWitness>(
     store: &S,
 ) -> Outcome {
     let principal = operator("operator-authority-replay")?;
@@ -795,7 +802,7 @@ pub async fn check_authority_replay_writes_no_entity_rows<S: Store + JournalWitn
 /// order), token pages by verifier; every page reports the head revision; no row was written
 /// after it; page sizes outside 1..=`MAX_AUTHORITY_PAGE_ROWS` and malformed cursors refuse.
 pub async fn check_authority_pages_are_ordered_bounded_and_report_one_revision<
-    S: Store + JournalWitness,
+    S: Store + ReceiptWitness,
 >(
     store: &S,
 ) -> Outcome {
@@ -999,7 +1006,7 @@ pub async fn check_authority_pages_are_ordered_bounded_and_report_one_revision<
 /// exactly its stored row, before the commit's inserts; a delete of an absent verifier, an
 /// insert of a stored verifier or an insert at another revision refuses the whole commit, the
 /// other deletes and inserts included. A batch at the count bound deletes every row it names.
-pub async fn check_authority_tokens_insert_delete_and_page<S: Store + JournalWitness>(
+pub async fn check_authority_tokens_insert_delete_and_page<S: Store + ReceiptWitness>(
     store: &S,
 ) -> Outcome {
     let principal = operator("operator-authority-tokens")?;
@@ -1139,7 +1146,7 @@ pub async fn check_authority_tokens_insert_delete_and_page<S: Store + JournalWit
 
 /// Two operators may hold the same entity key and token verifier. Writes, misses, token deletes and
 /// revisions of one never touch, block or satisfy the other.
-pub async fn check_authority_rows_are_operator_partitioned<S: Store + JournalWitness>(
+pub async fn check_authority_rows_are_operator_partitioned<S: Store + ReceiptWitness>(
     store: &S,
 ) -> Outcome {
     let (left, right) = (
@@ -1291,7 +1298,7 @@ pub async fn check_authority_rows_are_operator_partitioned<S: Store + JournalWit
 /// Over-bound and malformed commits refuse with `RecordRefused` before any write: count,
 /// total value bytes, per-field sizes, NUL, shapes, revisions and token deletes. Commits exactly at
 /// each bound are accepted.
-pub async fn check_authority_commit_bounds_are_refused<S: Store + JournalWitness>(
+pub async fn check_authority_commit_bounds_are_refused<S: Store + ReceiptWitness>(
     store: &S,
 ) -> Outcome {
     let principal = operator("operator-authority-bounds")?;
@@ -1620,7 +1627,7 @@ pub async fn check_authority_commit_bounds_are_refused<S: Store + JournalWitness
 /// an absent operator reads as no head and no rows; a ceiling equal to the stored count is
 /// complete, one below it reports the exceeded kind without rows, entities judged first.
 pub async fn check_authority_snapshot_reads_one_revision_and_stops_early<
-    S: Store + JournalWitness,
+    S: Store + ReceiptWitness,
 >(
     store: &S,
 ) -> Outcome {
@@ -1805,7 +1812,7 @@ pub async fn check_authority_start_probe_reports_empty_and_pre_genesis_history<S
     append_without_head: F,
 ) -> Outcome
 where
-    S: Store + JournalWitness,
+    S: Store + ReceiptWitness,
     F: Fn(OperatorPrincipal, Vec<BusinessHistoryEvent>) -> Fut,
     Fut: std::future::Future<Output = Result<(), String>>,
 {
@@ -1843,7 +1850,7 @@ where
 /// maximum; with several rows over several revisions the report is the highest revision, not
 /// the first or a count.
 pub async fn check_authority_start_probe_reports_receipts_and_highest_history_revision<
-    S: Store + JournalWitness,
+    S: Store + ReceiptWitness,
 >(
     store: &S,
 ) -> Outcome {
@@ -1958,7 +1965,7 @@ pub async fn check_authority_start_probe_reports_receipts_and_highest_history_re
 
 /// Two operators' receipts and history are probed apart: one's rows never reach the other's
 /// report, and a write under one leaves the other's report unchanged.
-pub async fn check_authority_start_probe_is_operator_partitioned<S: Store + JournalWitness>(
+pub async fn check_authority_start_probe_is_operator_partitioned<S: Store + ReceiptWitness>(
     store: &S,
 ) -> Outcome {
     let (left, right) = (
@@ -2043,7 +2050,7 @@ pub async fn check_authority_start_probe_is_operator_partitioned<S: Store + Jour
 /// operator's receipts never reach the report. A pruning commit always adds its own receipt
 /// at the new highest revision, so the report never falls below a retained receipt.
 pub async fn check_authority_start_probe_reports_the_highest_retained_receipt_revision<
-    S: Store + JournalWitness,
+    S: Store + ReceiptWitness,
 >(
     store: &S,
 ) -> Outcome {
@@ -2173,7 +2180,7 @@ pub async fn check_oversized_stored_heads_are_refused_by_kind<S, F, Fut>(
     overwrite: F,
 ) -> Result<(), String>
 where
-    S: Store + JournalWitness,
+    S: Store + ReceiptWitness,
     F: Fn(OperatorPrincipal, Vec<u8>) -> Fut,
     Fut: std::future::Future<Output = Result<(), String>>,
 {
@@ -2260,7 +2267,7 @@ pub async fn check_authority_revision_ceiling_is_refused<S, F, Fut>(
     set_revision: F,
 ) -> Outcome
 where
-    S: Store + JournalWitness,
+    S: Store + ReceiptWitness,
     F: Fn(OperatorPrincipal, u64) -> Fut,
     Fut: std::future::Future<Output = Result<(), String>>,
 {

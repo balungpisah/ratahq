@@ -33,6 +33,18 @@ struct MemoryOperation {
     service_revision: u64,
 }
 
+/// One stored operation receipt with every stored field, as the test seam
+/// [`InMemoryStore::operations_for_test`] and the PostgreSQL tests' `SELECT * FROM operations`
+/// report it. Test-only; no production path reads or writes this type.
+#[doc(hidden)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OperationRowForTest {
+    pub operator_principal: String,
+    pub record: OperationRecord,
+    pub result_sha256: String,
+    pub service_revision: u64,
+}
+
 impl MemoryOperation {
     fn verified_record(&self) -> Result<OperationRecord, StoreError> {
         if bytes_sha256(&self.record.result_bytes) != self.result_sha256 {
@@ -187,6 +199,28 @@ impl InMemoryStore {
                 .max()
                 .unwrap_or(0);
             (rows, highest)
+        })
+    }
+
+    /// Test seam: every stored operation receipt of every operator, with every stored field
+    /// (the record, its result digest and the revision of the commit that wrote it), ordered by
+    /// `(operator, key)`. The PostgreSQL tests read the same columns with
+    /// `SELECT * FROM operations`. Suites compare it before and after a refused or replayed
+    /// write, so a stray receipt, a removed one or an in-place rewrite of any field is seen.
+    /// Read-only; the digest is not re-verified here, so a tampered row is reported as stored.
+    #[doc(hidden)]
+    pub fn operations_for_test(&self) -> Result<Vec<OperationRowForTest>, StoreError> {
+        self.with_state(|state| {
+            state
+                .operations
+                .iter()
+                .map(|((operator, _), stored)| OperationRowForTest {
+                    operator_principal: operator.clone(),
+                    record: stored.record.clone(),
+                    result_sha256: stored.result_sha256.clone(),
+                    service_revision: stored.service_revision,
+                })
+                .collect()
         })
     }
 

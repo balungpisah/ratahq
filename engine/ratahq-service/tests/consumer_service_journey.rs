@@ -3559,6 +3559,15 @@ async fn registration_management_is_scoped_before_decisions_and_receipt_replay()
         let before = store.get_service_snapshot(&operator).await.unwrap();
         // Any receipt a refused decision wrote would move the probe's receipt maximum.
         let receipts = store.authority_start_probe(&operator).await.unwrap();
+        // Every stored receipt of every operator, every field: a stray, removed or rewritten
+        // receipt is seen whatever its revision.
+        let all_receipts = store.operations_for_test().unwrap();
+        assert!(
+            all_receipts
+                .iter()
+                .any(|row| row.record.operation_id == own.result.operation_id),
+            "the witness holds the receipts written so far"
+        );
         let archive = store
             .get_registration_archive(&operator, request_id)
             .await
@@ -3633,6 +3642,7 @@ async fn registration_management_is_scoped_before_decisions_and_receipt_replay()
             store.authority_start_probe(&operator).await.unwrap(),
             receipts
         );
+        assert_eq!(store.operations_for_test().unwrap(), all_receipts);
         assert_eq!(
             store
                 .get_registration_archive(&operator, request_id)

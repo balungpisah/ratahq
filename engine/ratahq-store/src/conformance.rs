@@ -154,9 +154,16 @@ pub fn check_continuity_signature_shape_cases() -> Result<(), String> {
 /// Invalid signatures must be [`StoreError::RecordRefused`] (not [`StoreError::Backend`])
 /// and must leave the row, revision, and journal unchanged. Shape is judged before the
 /// fence: a malformed signature on an occupied tenant is still a record refusal, not a
-/// revision conflict.
-pub async fn check_continuity_signature_store_conformance<S: EvidenceV2Store>(
+/// revision conflict. `witness` reads the same store's whole journal (the reference store is
+/// its own witness; PostgreSQL reads through an administrative connection): at every
+/// observation the whole journal has grown by exactly the rows of the suite's own tenants, so
+/// a put journalled under any other tenant is seen.
+pub async fn check_continuity_signature_store_conformance<
+    S: EvidenceV2Store,
+    W: support::JournalWitness,
+>(
     store: &S,
+    witness: &W,
 ) -> Result<(), String> {
     const BYTES_V1: &[u8] = b"persist-06-roster-v1";
     const BYTES_V2: &[u8] = b"persist-06-roster-v2";
@@ -180,18 +187,33 @@ pub async fn check_continuity_signature_store_conformance<S: EvidenceV2Store>(
             .collect()
     }
 
-    async fn journal_len<S: EvidenceV2Store>(store: &S) -> Result<usize, String> {
+    /// The rows journalled under the suite's tenants, after checking that the whole journal
+    /// grew from `baseline` by exactly that many rows: none landed under any other tenant.
+    async fn journal_len<S: EvidenceV2Store, W: support::JournalWitness>(
+        store: &S,
+        witness: &W,
+        baseline: support::JournalTotals,
+    ) -> Result<usize, String> {
         let mut total = 0;
         for tenant in tenants() {
             total += support::tenant_journal_all(store, &tenant).await?.len();
         }
+        let whole = witness.journal_totals().await?;
+        if whole.rows != baseline.rows + total as u64 {
+            return Err(format!(
+                "the whole journal holds {} rows; expected {} before the suite plus {total} \
+                 under its own tenants",
+                whole.rows, baseline.rows
+            ));
+        }
         Ok(total)
     }
+    let baseline = witness.journal_totals().await?;
 
     for case in continuity_signature_shape_cases() {
         let tenant = format!("persist-06-shape-{}", case.name);
         let candidate = roster(BYTES_V1, &case.signature_hex);
-        let before = journal_len(store).await?;
+        let before = journal_len(store, witness, baseline).await?;
         match store.put_continuity_roster(&tenant, &candidate, None).await {
             Ok(revision) if case.accepted => {
                 if revision != SnapshotRevision(1) {
@@ -211,7 +233,7 @@ pub async fn check_continuity_signature_store_conformance<S: EvidenceV2Store>(
                         case.name
                     ));
                 }
-                if journal_len(store).await? != before + 1 {
+                if journal_len(store, witness, baseline).await? != before + 1 {
                     return Err(format!("{}: accepted put did not journal once", case.name));
                 }
             }
@@ -224,7 +246,7 @@ pub async fn check_continuity_signature_store_conformance<S: EvidenceV2Store>(
                 {
                     return Err(format!("{}: refused put stored a row", case.name));
                 }
-                if journal_len(store).await? != before {
+                if journal_len(store, witness, baseline).await? != before {
                     return Err(format!("{}: refused put journalled", case.name));
                 }
             }
@@ -252,7 +274,7 @@ pub async fn check_continuity_signature_store_conformance<S: EvidenceV2Store>(
             "seed write expected revision 1, got {seed_revision:?}"
         ));
     }
-    let after_seed = journal_len(store).await?;
+    let after_seed = journal_len(store, witness, baseline).await?;
 
     for case in continuity_signature_shape_cases() {
         if case.accepted {
@@ -296,7 +318,7 @@ pub async fn check_continuity_signature_store_conformance<S: EvidenceV2Store>(
                 case.name
             ));
         }
-        if journal_len(store).await? != after_seed {
+        if journal_len(store, witness, baseline).await? != after_seed {
             return Err(format!("seeded {}: journal changed", case.name));
         }
     }
@@ -312,7 +334,7 @@ pub async fn check_continuity_signature_store_conformance<S: EvidenceV2Store>(
             "CAS first write expected revision 1, got {first_revision:?}"
         ));
     }
-    let after_first = journal_len(store).await?;
+    let after_first = journal_len(store, witness, baseline).await?;
 
     match store.put_continuity_roster(TENANT_CAS, &second, None).await {
         Err(StoreError::RevisionConflict {
@@ -347,7 +369,7 @@ pub async fn check_continuity_signature_store_conformance<S: EvidenceV2Store>(
     if held.revision != SnapshotRevision(1) || held.roster != first {
         return Err("CAS conflicts must leave the first row and revision unchanged".to_owned());
     }
-    if journal_len(store).await? != after_first {
+    if journal_len(store, witness, baseline).await? != after_first {
         return Err("CAS conflicts must not journal".to_owned());
     }
 
@@ -382,7 +404,7 @@ pub async fn check_continuity_signature_store_conformance<S: EvidenceV2Store>(
     if held.revision != SnapshotRevision(2) || held.roster != second {
         return Err("CAS success must store the second roster at revision 2".to_owned());
     }
-    if journal_len(store).await? != after_first + 1 {
+    if journal_len(store, witness, baseline).await? != after_first + 1 {
         return Err("CAS success must journal exactly once".to_owned());
     }
     Ok(())

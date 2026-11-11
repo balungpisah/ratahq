@@ -94,6 +94,8 @@ async fn concurrent_store_handles_commit_one_lifecycle_transition_and_no_loser_e
             .len(),
         2
     );
+    // The whole journal, every tenant: the record and the winning transition only.
+    assert_eq!(store.journal_len_for_test().unwrap(), (2, 2));
     assert!(
         store
             .get_evidence_transition("tenant-concurrency", &loser.transition_id)
@@ -130,4 +132,6 @@ async fn concurrent_store_handles_commit_one_lifecycle_transition_and_no_loser_e
             .len(),
         2
     );
+    // The whole journal, every tenant: the record and the winning transition only.
+    assert_eq!(store.journal_len_for_test().unwrap(), (2, 2));
 }
