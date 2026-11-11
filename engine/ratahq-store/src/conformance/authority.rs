@@ -16,7 +16,7 @@ use crate::{
     AuthoritySnapshotRead, AuthorityStartProbe, BusinessEventKind, BusinessHistoryEvent,
     BusinessHistoryQuery, BusinessHistoryWrite, ContributionRecordKind, ContributionRecordWrite,
     EngineArtifactStore, EntityKey, EntityRow, EntityWrite, JournalRecord,
-    MAX_AUTHORITY_COLLECTION_BYTES, MAX_AUTHORITY_COMMIT_VALUE_BYTES,
+    MAX_AUTHORITY_COLLECTION_BYTES, MAX_AUTHORITY_COMMIT_VALUE_BYTES, MAX_AUTHORITY_HEAD_BYTES,
     MAX_AUTHORITY_IDENTIFIER_BYTES, MAX_AUTHORITY_PAGE_ROWS, MAX_BUSINESS_HISTORY_PAGE,
     MAX_ENTITY_KEY_BYTES, MAX_ENTITY_SCHEMA_VERSION, MAX_ENTITY_VALUE_BYTES,
     MAX_ENTITY_WRITES_PER_COMMIT, MAX_OPERATION_HISTORY_BACKFILL_PAGE, MAX_TOKEN_VALUE_BYTES,
@@ -1398,6 +1398,8 @@ pub async fn check_authority_commit_bounds_are_refused<S: Store + EngineArtifact
     ];
     let head = sealed(b"head-refused");
     let empty_head = sealed(b"");
+    let over_head = sealed(&vec![b'h'; MAX_AUTHORITY_HEAD_BYTES + 1]);
+    let widest_head = sealed(&vec![b'h'; MAX_AUTHORITY_HEAD_BYTES]);
     let malformed_delete = entity_key("", "k");
     let malformed_delete_writes = [delete(&malformed_delete, &seed)];
     let duplicate_tokens = [token(3, "client.one", 10, 2), token(3, "client.two", 20, 2)];
@@ -1449,6 +1451,10 @@ pub async fn check_authority_commit_bounds_are_refused<S: Store + EngineArtifact
             commit(&head, Some(1), &[], &duplicate_tokens),
         ),
         ("an empty head", commit(&empty_head, Some(1), &[], &[])),
+        (
+            "a head over MAX_AUTHORITY_HEAD_BYTES",
+            commit(&over_head, Some(1), &[], &[]),
+        ),
         (
             "a malformed token delete",
             AuthorityCommit {
@@ -1550,7 +1556,7 @@ pub async fn check_authority_commit_bounds_are_refused<S: Store + EngineArtifact
                 AuthorityCommit {
                     token_deletes: &inserted_and_deleted,
                     ..commit(
-                        &sealed(b"head-4"),
+                        &widest_head,
                         Some(3),
                         &[EntityWrite::Insert(&widest)],
                         std::slice::from_ref(&widest_token),
@@ -1570,6 +1576,16 @@ pub async fn check_authority_commit_bounds_are_refused<S: Store + EngineArtifact
     ensure!(
         after.entities.contains(&widest) && after.tokens.contains(&widest_token),
         "the widest row and token round trip"
+    );
+    ensure_eq!(
+        store
+            .get_service_snapshot(&principal)
+            .await
+            .ctx("widest head")?
+            .ctx("stored head")?
+            .snapshot,
+        widest_head,
+        "a head of exactly MAX_AUTHORITY_HEAD_BYTES round trips"
     );
     ensure_eq!(
         after.tokens.len(),

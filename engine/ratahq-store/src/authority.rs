@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 use crate::{
     BusinessHistoryWrite, ContributionRecordWrite, OperationRecord, SealedServiceSnapshot,
     SnapshotRevision, StoreError, check_business_history_event, check_contribution_batch,
-    check_operation, check_registration_archive, check_sealed_service_snapshot, refused,
+    check_operation, check_registration_archive, refused,
 };
 
 /// Entity writes, token inserts and token deletes one commit may carry. Bounds transaction and
@@ -30,6 +30,11 @@ pub const MAX_AUTHORITY_IDENTIFIER_BYTES: usize = 512;
 /// `schema_version` is a positive PostgreSQL `SMALLINT`.
 pub const MAX_ENTITY_SCHEMA_VERSION: u16 = i16::MAX as u16;
 pub const AUTHORITY_ROW_MAC_BYTES: usize = 32;
+/// Largest signed head a commit may write. The format-11 head is fixed-shape JSON: nine keys,
+/// an operator principal of at most 128 bytes, five integers and 256 hex characters, under
+/// 700 bytes in the worst case. The bound is the head's own and does not depend on the legacy
+/// composite budget.
+pub const MAX_AUTHORITY_HEAD_BYTES: usize = 4096;
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct EntityKey {
@@ -264,11 +269,22 @@ pub fn check_token_row(row: &TokenRow) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// The shape gate on the head a commit writes: nonempty and at most
+/// [`MAX_AUTHORITY_HEAD_BYTES`]. The bytes are opaque here; the service verifies them.
+pub fn check_authority_head(head: &SealedServiceSnapshot) -> Result<(), StoreError> {
+    if head.snapshot_bytes.is_empty() || head.snapshot_bytes.len() > MAX_AUTHORITY_HEAD_BYTES {
+        return refused(format!(
+            "an authority head must be 1..={MAX_AUTHORITY_HEAD_BYTES} bytes"
+        ));
+    }
+    Ok(())
+}
+
 /// The input gate both adapters apply before judging a commit: shapes, per-commit bounds,
 /// one write per key, one insert per verifier, and the operation's own gates. Over-bound or
 /// malformed commits refuse here, before replay, fence or any write.
 pub fn check_authority_commit(commit: &AuthorityCommit<'_>) -> Result<(), StoreError> {
-    check_sealed_service_snapshot(commit.head)?;
+    check_authority_head(commit.head)?;
     let writes = commit.entities.len() + commit.token_inserts.len() + commit.token_deletes.len();
     if writes > MAX_ENTITY_WRITES_PER_COMMIT {
         return refused(format!(
@@ -379,5 +395,50 @@ pub fn check_authority_page_limit(limit: usize) -> Result<(), StoreError> {
 pub fn authority_write_miss(kind: &str, expected: usize, affected: u64) -> StoreError {
     StoreError::RecordRefused {
         reason: format!("authority {kind} affected {affected} of {expected} rows"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn head(len: usize) -> SealedServiceSnapshot {
+        SealedServiceSnapshot {
+            snapshot_bytes: vec![b'h'; len],
+        }
+    }
+
+    fn bare(head: &SealedServiceSnapshot) -> AuthorityCommit<'_> {
+        AuthorityCommit {
+            head,
+            expected: None,
+            entities: &[],
+            token_inserts: &[],
+            token_deletes: &[],
+            operation: None,
+        }
+    }
+
+    /// The head bound is its own: a head one byte over it refuses even though the legacy
+    /// composite budget would accept it, and a head at the bound passes.
+    #[test]
+    fn the_authority_head_has_its_own_size_bound() {
+        assert!(MAX_AUTHORITY_HEAD_BYTES < crate::MAX_SERVICE_SNAPSHOT_BYTES);
+        for refused_len in [0, MAX_AUTHORITY_HEAD_BYTES + 1] {
+            let candidate = head(refused_len);
+            assert!(matches!(
+                check_authority_head(&candidate),
+                Err(StoreError::RecordRefused { .. })
+            ));
+            assert!(matches!(
+                check_authority_commit(&bare(&candidate)),
+                Err(StoreError::RecordRefused { .. })
+            ));
+        }
+        for accepted_len in [1, MAX_AUTHORITY_HEAD_BYTES] {
+            let candidate = head(accepted_len);
+            assert_eq!(check_authority_head(&candidate), Ok(()));
+            assert_eq!(check_authority_commit(&bare(&candidate)), Ok(()));
+        }
     }
 }
