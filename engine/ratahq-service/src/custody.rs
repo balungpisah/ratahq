@@ -563,9 +563,14 @@ mod tests {
     fn distinct_secrets_establish_custody() {
         let custody = ServiceCustody::establish(material()).unwrap();
         let published = custody.published_verification_keys();
-        for hex in [&published.state_binding_hex] {
-            assert_eq!(hex.len(), 64, "{hex}");
-        }
+        let hex = &published.state_binding_hex;
+        assert_eq!(hex.len(), 64, "{hex}");
+        assert!(
+            hex.bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')),
+            "{hex}"
+        );
+        assert!(custody.authority_integrity().is_some());
     }
 
     #[test]
