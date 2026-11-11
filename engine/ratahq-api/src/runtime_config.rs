@@ -178,8 +178,8 @@ pub(crate) struct CustodyBundle {
     /// Absent together with `evidence`, the served evidence boundary is disabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) evidence_master: Option<String>,
-    /// 64-hex authority-row integrity secret. `ratahq-api init` writes it; a bundle without it
-    /// predates R8 phase 3 and runs the in-process row shadow under a process-local key.
+    /// 64-hex authority-row integrity secret. `ratahq-api init` writes it. It is mandatory: the
+    /// service refuses to start without it (`integrity-secret`).
     #[serde(default)]
     pub(crate) authority_integrity: Option<String>,
 }

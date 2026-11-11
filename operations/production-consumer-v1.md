@@ -29,7 +29,9 @@ digest. `genesis_plan` also carries the canonical, bounded `AttemptId` string. T
 the domain signing keys for the three sealed components — `identity_snapshot`,
 `registry_snapshot`, and `state_binding` (the whole-state binding that replaces
 the retired per-directory and per-session snapshot keys) — plus the
-`history_cursor_secret` that MACs consumer history cursors and the separate
+`history_cursor_secret` that MACs consumer history cursors, the mandatory
+`authority_integrity` secret that keys the authority-row MACs and the signed head (changing it
+makes stored rows unverifiable), and the separate
 handle-derivation key defined by the owning service. Configured contextual evidence also requires its attestation secret and
 tenant governor signing seeds. The management bootstrap file contains the initial
 management-client authority and between one and 256 exact approved consumer onboarding packages. Each
