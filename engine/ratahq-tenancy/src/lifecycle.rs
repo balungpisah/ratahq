@@ -410,7 +410,7 @@ pub struct LifecycleHistoryWire {
 impl TryFrom<LifecycleHistoryWire> for LifecycleHistory {
     type Error = TenancyError;
 
-    /// Replays the transitions: [`LifecycleHistory::replay`], as the row loader does.
+    /// Replays the transitions: `LifecycleHistory::replay`, as the row loader does.
     fn try_from(wire: LifecycleHistoryWire) -> Result<Self, Self::Error> {
         Self::replay(wire)
     }

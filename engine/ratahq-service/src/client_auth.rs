@@ -575,7 +575,7 @@ pub struct RetentionPolicy {
     /// Must be nonzero. Each client's replay entries are bounded by
     /// `max_live_assertions_per_client`.
     pub max_assertion_replays: usize,
-    /// The tokens all clients may hold together, at most [`MAX_RETAINED_TOKENS`]; start-up
+    /// The tokens all clients may hold together, at most `MAX_RETAINED_TOKENS`; start-up
     /// bounds its token read by that ceiling. The per-client bound below is the fairness rule.
     pub max_tokens: usize,
     /// Retained assertion-replay entries one client may hold. Omitted from the seal at its
