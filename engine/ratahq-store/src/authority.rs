@@ -170,6 +170,18 @@ pub enum AuthoritySnapshotRead {
     TokenRowsExceedLimit,
 }
 
+/// What start-up compares with the signed head before it trusts the rows (design section 12,
+/// F4): the highest business-history revision and whether any operation receipt or history row
+/// exists, all for one operator.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct AuthorityStartProbe {
+    /// `service_revision` of the operator's newest business-history row, `None` without rows.
+    /// Revisions never decrease along event positions, so the newest row holds the maximum.
+    pub business_history_max_revision: Option<SnapshotRevision>,
+    pub has_operations: bool,
+    pub has_business_history: bool,
+}
+
 fn check_text(value: &str, maximum: usize, label: &str) -> Result<(), StoreError> {
     if value.is_empty() || value.len() > maximum || value.contains('\0') {
         return refused(format!(

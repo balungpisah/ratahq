@@ -15,16 +15,17 @@ use crate::transaction::AttemptError;
 use ratahq_engine::OperatorPrincipal;
 use ratahq_store::{
     AtomicServiceOperationOutcome, AuthorityCommit, AuthorityEntityPage, AuthoritySnapshotLimits,
-    AuthoritySnapshotRead, AuthorityTokenPage, BusinessHistoryEvent, BusinessHistoryPage,
-    BusinessHistoryQuery, BusinessHistoryWrite, ContributionRecordWrite, EntityKey, HistoryScope,
-    MAX_AUXILIARY_PURGE_PER_COMMIT, MAX_OPERATION_PURGE_PER_COMMIT, OperationKey, OperationRecord,
-    RegistrationArchiveRecord, SealedServiceSnapshot, ServiceOperationWrite, ServiceStateStore,
-    SnapshotRevision, StatusChallengeRecord, StoreError, StoreEvent, StoredServiceSnapshot,
-    SubjectSessionRecord, bytes_sha256, check_authority_commit, check_authority_revisions,
-    check_business_history_event, check_contribution_batch, check_operation, check_operation_key,
-    check_registration_archive, check_sealed_service_snapshot, check_store_key,
-    contribution_chain_genesis_sha256, contribution_chain_step_sha256, contribution_record_sha256,
-    contribution_scope_moved, next_authority_revision,
+    AuthoritySnapshotRead, AuthorityStartProbe, AuthorityTokenPage, BusinessHistoryEvent,
+    BusinessHistoryPage, BusinessHistoryQuery, BusinessHistoryWrite, ContributionRecordWrite,
+    EntityKey, HistoryScope, MAX_AUXILIARY_PURGE_PER_COMMIT, MAX_OPERATION_PURGE_PER_COMMIT,
+    OperationKey, OperationRecord, RegistrationArchiveRecord, SealedServiceSnapshot,
+    ServiceOperationWrite, ServiceStateStore, SnapshotRevision, StatusChallengeRecord, StoreError,
+    StoreEvent, StoredServiceSnapshot, SubjectSessionRecord, bytes_sha256, check_authority_commit,
+    check_authority_revisions, check_business_history_event, check_contribution_batch,
+    check_operation, check_operation_key, check_registration_archive,
+    check_sealed_service_snapshot, check_store_key, contribution_chain_genesis_sha256,
+    contribution_chain_step_sha256, contribution_record_sha256, contribution_scope_moved,
+    next_authority_revision,
 };
 use sqlx::PgConnection;
 use sqlx::Row;
@@ -1018,6 +1019,13 @@ impl ServiceStateStore for PostgresStore {
         limits: AuthoritySnapshotLimits,
     ) -> Result<AuthoritySnapshotRead, StoreError> {
         self.authority_snapshot_impl(operator, limits).await
+    }
+
+    async fn authority_start_probe(
+        &self,
+        operator: &OperatorPrincipal,
+    ) -> Result<AuthorityStartProbe, StoreError> {
+        self.authority_start_probe_impl(operator).await
     }
 
     async fn list_operations_for_history_backfill(

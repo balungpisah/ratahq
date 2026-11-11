@@ -6450,6 +6450,35 @@ async fn authority_snapshot_reads_one_revision_and_stops_early() {
     harness.teardown().await;
 }
 
+#[tokio::test]
+async fn authority_start_probe_reports_empty_and_pre_genesis_history() {
+    let harness = required_harness().await;
+    ratahq_store::conformance::check_authority_start_probe_reports_empty_and_pre_genesis_history(
+        &harness.store,
+    )
+    .await
+    .unwrap();
+    harness.teardown().await;
+}
+
+#[tokio::test]
+async fn authority_start_probe_reports_receipts_and_highest_history_revision() {
+    let harness = required_harness().await;
+    ratahq_store::conformance::check_authority_start_probe_reports_receipts_and_highest_history_revision(&harness.store)
+        .await
+        .unwrap();
+    harness.teardown().await;
+}
+
+#[tokio::test]
+async fn authority_start_probe_is_operator_partitioned() {
+    let harness = required_harness().await;
+    ratahq_store::conformance::check_authority_start_probe_is_operator_partitioned(&harness.store)
+        .await
+        .unwrap();
+    harness.teardown().await;
+}
+
 fn authority_commit<'a>(
     head: &'a SealedServiceSnapshot,
     expected: Option<u64>,

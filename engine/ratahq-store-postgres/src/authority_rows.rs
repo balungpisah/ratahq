@@ -8,10 +8,10 @@ use crate::transaction::AttemptError;
 use ratahq_engine::OperatorPrincipal;
 use ratahq_store::{
     AUTHORITY_ROW_MAC_BYTES, AuthorityCommit, AuthorityEntityPage, AuthoritySnapshot,
-    AuthoritySnapshotLimits, AuthoritySnapshotRead, AuthorityTokenPage, EntityKey, EntityRow,
-    EntityWrite, MAX_AUTHORITY_PAGE_ROWS, StoreError, TokenRow, authority_write_miss,
-    check_authority_page_limit, check_entity_key, check_entity_row, check_token_row,
-    check_token_verifier,
+    AuthoritySnapshotLimits, AuthoritySnapshotRead, AuthorityStartProbe, AuthorityTokenPage,
+    EntityKey, EntityRow, EntityWrite, MAX_AUTHORITY_PAGE_ROWS, StoreError, TokenRow,
+    authority_write_miss, check_authority_page_limit, check_entity_key, check_entity_row,
+    check_token_row, check_token_verifier,
 };
 use sqlx::PgConnection;
 use sqlx::Row;
@@ -440,6 +440,38 @@ impl PostgresStore {
         }
         let mut connection = self.writer.acquire().await.map_err(read_failed)?;
         token_page(&mut connection, operator.as_str(), after, limit).await
+    }
+
+    /// One statement, so one snapshot. The newest history row is read by primary key
+    /// `(operator_principal, event_position)`: every writer stamps the head revision it fenced
+    /// or read in the same serializable transaction, the head revision only grows, and
+    /// positions come from the operator's high-water row, so revisions never decrease along
+    /// positions. Receipts are probed through `operations_by_id`.
+    pub(crate) async fn authority_start_probe_impl(
+        &self,
+        operator: &OperatorPrincipal,
+    ) -> Result<AuthorityStartProbe, StoreError> {
+        let row = sqlx::query(
+            "SELECT (SELECT service_revision FROM business_history \
+                     WHERE operator_principal = $1 ORDER BY event_position DESC LIMIT 1) \
+                 AS history_revision, \
+                 EXISTS (SELECT 1 FROM operations WHERE operator_principal = $1 LIMIT 1) \
+                 AS has_operations",
+        )
+        .bind(operator.as_str())
+        .fetch_one(&self.writer)
+        .await
+        .map_err(read_failed)?;
+        let business_history_max_revision = row
+            .try_get::<Option<i64>, _>("history_revision")
+            .map_err(read_failed)?
+            .map(revision_from_row)
+            .transpose()?;
+        Ok(AuthorityStartProbe {
+            business_history_max_revision,
+            has_operations: row.try_get("has_operations").map_err(read_failed)?,
+            has_business_history: business_history_max_revision.is_some(),
+        })
     }
 
     /// Head, entity pages and token pages inside one `REPEATABLE READ READ ONLY`

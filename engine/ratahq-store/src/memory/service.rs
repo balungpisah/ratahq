@@ -3,19 +3,19 @@ use ratahq_engine::OperatorPrincipal;
 use super::{InMemoryStore, MemoryOperation, State, append};
 use crate::{
     AtomicServiceOperationOutcome, AuthorityCommit, AuthorityEntityPage, AuthoritySnapshot,
-    AuthoritySnapshotLimits, AuthoritySnapshotRead, AuthorityTokenPage, BusinessHistoryEvent,
-    BusinessHistoryPage, BusinessHistoryQuery, BusinessHistoryWrite, ContributionRecordKind,
-    ContributionRecordWrite, EntityKey, EntityWrite, MAX_AUXILIARY_PURGE_PER_COMMIT,
-    MAX_BUSINESS_HISTORY_SCAN_WINDOW, MAX_OPERATION_HISTORY_BACKFILL_PAGE,
-    MAX_OPERATION_PURGE_PER_COMMIT, MAX_STORE_KEY_BYTES, OperationCommit, OperationKey,
-    OperationRecord, RegistrationArchiveRecord, SealedServiceSnapshot, ServiceOperationWrite,
-    ServiceStateStore, SnapshotRevision, StatusChallengeRecord, StoreError, StoreEvent,
-    StoredContributionRecord, StoredServiceSnapshot, SubjectSessionRecord, TokenRow,
-    authority_write_miss, bytes_sha256, check_authority_commit, check_authority_page_limit,
-    check_authority_revisions, check_business_history_event, check_business_history_query,
-    check_contribution_batch, check_entity_key, check_history_scope, check_operation,
-    check_operation_key, check_registration_archive, check_sealed_service_snapshot,
-    check_status_challenge, check_store_key, check_subject_session,
+    AuthoritySnapshotLimits, AuthoritySnapshotRead, AuthorityStartProbe, AuthorityTokenPage,
+    BusinessHistoryEvent, BusinessHistoryPage, BusinessHistoryQuery, BusinessHistoryWrite,
+    ContributionRecordKind, ContributionRecordWrite, EntityKey, EntityWrite,
+    MAX_AUXILIARY_PURGE_PER_COMMIT, MAX_BUSINESS_HISTORY_SCAN_WINDOW,
+    MAX_OPERATION_HISTORY_BACKFILL_PAGE, MAX_OPERATION_PURGE_PER_COMMIT, MAX_STORE_KEY_BYTES,
+    OperationCommit, OperationKey, OperationRecord, RegistrationArchiveRecord,
+    SealedServiceSnapshot, ServiceOperationWrite, ServiceStateStore, SnapshotRevision,
+    StatusChallengeRecord, StoreError, StoreEvent, StoredContributionRecord, StoredServiceSnapshot,
+    SubjectSessionRecord, TokenRow, authority_write_miss, bytes_sha256, check_authority_commit,
+    check_authority_page_limit, check_authority_revisions, check_business_history_event,
+    check_business_history_query, check_contribution_batch, check_entity_key, check_history_scope,
+    check_operation, check_operation_key, check_registration_archive,
+    check_sealed_service_snapshot, check_status_challenge, check_store_key, check_subject_session,
     check_subject_session_revocation_reason, check_token_verifier,
     contribution_chain_genesis_sha256, contribution_chain_step_sha256, contribution_kind_tag,
     contribution_record_sha256, contribution_scope_moved, history_row_in_scope,
@@ -178,6 +178,29 @@ impl ServiceStateStore for InMemoryStore {
                 entities,
                 tokens,
             })
+        })
+    }
+
+    async fn authority_start_probe(
+        &self,
+        operator: &OperatorPrincipal,
+    ) -> Result<AuthorityStartProbe, StoreError> {
+        self.with_state(|state| {
+            let history = state
+                .business_history
+                .get(operator.as_str())
+                .map_or(&[][..], Vec::as_slice);
+            AuthorityStartProbe {
+                business_history_max_revision: history
+                    .iter()
+                    .map(|event| event.service_revision)
+                    .max()
+                    .map(SnapshotRevision),
+                has_operations: operator_range(&state.operation_ids, operator.as_str())
+                    .next()
+                    .is_some(),
+                has_business_history: !history.is_empty(),
+            }
         })
     }
 

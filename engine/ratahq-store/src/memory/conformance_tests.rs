@@ -383,3 +383,28 @@ async fn authority_snapshot_reads_one_revision_and_stops_early() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn authority_start_probe_reports_empty_and_pre_genesis_history() {
+    conformance::check_authority_start_probe_reports_empty_and_pre_genesis_history(
+        &InMemoryStore::new(),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn authority_start_probe_reports_receipts_and_highest_history_revision() {
+    conformance::check_authority_start_probe_reports_receipts_and_highest_history_revision(
+        &InMemoryStore::new(),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn authority_start_probe_is_operator_partitioned() {
+    conformance::check_authority_start_probe_is_operator_partitioned(&InMemoryStore::new())
+        .await
+        .unwrap();
+}

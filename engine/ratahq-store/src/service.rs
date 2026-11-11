@@ -7,9 +7,9 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     AuthorityCommit, AuthorityEntityPage, AuthoritySnapshotLimits, AuthoritySnapshotRead,
-    AuthorityTokenPage, BusinessEventKind, EntityKey, MAX_OPERATION_RESULT_BYTES,
-    MAX_SERVICE_SNAPSHOT_BYTES, MAX_STORE_KEY_BYTES, SnapshotRevision, StoreError, canonical_bytes,
-    capacity, check_key, check_opaque_bytes, check_sha256, refused,
+    AuthorityStartProbe, AuthorityTokenPage, BusinessEventKind, EntityKey,
+    MAX_OPERATION_RESULT_BYTES, MAX_SERVICE_SNAPSHOT_BYTES, MAX_STORE_KEY_BYTES, SnapshotRevision,
+    StoreError, canonical_bytes, capacity, check_key, check_opaque_bytes, check_sha256, refused,
 };
 use crate::contribution::ContributionRecordWrite;
 
@@ -531,6 +531,22 @@ pub trait ServiceStateStore: Send + Sync {
         // R8 phase 6 removes this default
         async move {
             let _ = (self, operator, limits);
+            Err(StoreError::Backend {
+                reason: "authority rows are not supported by this store implementation".to_owned(),
+            })
+        }
+    }
+
+    /// The start-up probe of design section 12, F4: the operator's highest business-history
+    /// revision and whether any operation receipt or history row exists. Bounded work: the
+    /// newest history row by position and two existence checks, never a table scan.
+    fn authority_start_probe(
+        &self,
+        operator: &OperatorPrincipal,
+    ) -> impl Future<Output = Result<AuthorityStartProbe, StoreError>> + Send {
+        // R8 phase 6 removes this default
+        async move {
+            let _ = (self, operator);
             Err(StoreError::Backend {
                 reason: "authority rows are not supported by this store implementation".to_owned(),
             })
