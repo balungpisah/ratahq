@@ -668,7 +668,13 @@ Must-fix before phase 3:
   `0011_operation_service_revision.sql`; receipts written before it take the maximum revision and
   refuse). Once the entity rows are read and before they verify, start-up refuses
   `history-revision` for history and `operation-revision` for a receipt above the head, so a
-  rollback whose newer history row was also deleted still refuses on the kept receipt.
+  rollback that left newer receipts untouched still refuses when its history rows were deleted
+  too. Like the history check, this narrows the class and does not close it: `service_revision`
+  and the receipt are not authenticated (`result_sha256` is a plain hash), so an adversary who
+  can write `operations` can lower a stamp or forge a receipt. Residual gap, possible later
+  hardening (not built): a MAC per receipt under a key derived from `authority_integrity`,
+  covering operator, key, operation id, fingerprint, `created_at`, `result_sha256` and
+  `service_revision`, checked on replay reads and on the probe row.
 - **F5. The sum never leaves the process.** `IntegrityState`'s `Debug` redacts it; no error, log line
   or panic carries `D` or a term; a test fails if `Debug` output contains the sum.
 - **F6. Token loading.** Refuse `issued_revision > head.revision`; the decoded value must agree with

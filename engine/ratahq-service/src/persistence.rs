@@ -2483,8 +2483,9 @@ impl<S: Store> PersistedService<S> {
         crate::authority_rows::integrity_keys(service.core.custody())?;
 
         // F4 probe first, head second. Every writer stamps a history row with the head revision
-        // it commits or reads in the same transaction, and writes a receipt only with a head;
-        // the head revision never decreases. So whatever the probe sees is at or below every
+        // it commits or reads in the same transaction, and writes a receipt only with a head,
+        // stamped by the store with the revision of the commit that writes it; the head
+        // revision never decreases. So whatever the probe sees is at or below every
         // head read after it, and a concurrent commit cannot turn into a false refusal; a row
         // above the head that existed before start is always seen.
         let probe = store
@@ -4475,7 +4476,15 @@ fn refuse_history_above_head(
 /// Design section 12, F4: no operation receipt may carry a revision above the verified head's.
 /// Such a receipt means the head and the authority rows were rolled back while the receipt
 /// stayed, and replaying it would answer for a commit the loaded state does not contain. Checked
-/// beside `history-revision`, so a rollback whose history row was also deleted still refuses.
+/// beside `history-revision`, so a rollback that left newer receipts untouched still refuses
+/// when its history rows were deleted too.
+///
+/// This narrows the rollback class; it is not proof against an attacker who can write the
+/// `operations` table. `service_revision` and the receipt carry no MAC (`result_sha256` is a
+/// plain hash), so such an attacker can lower a stamp or forge a receipt. The possible later
+/// hardening, not built: a MAC per receipt under a key derived from `authority_integrity`,
+/// covering operator, key, operation id, fingerprint, `created_at`, `result_sha256` and
+/// `service_revision`, checked on replay reads and on the probe row.
 /// `probe` was read before the first head read (see [`PersistedService::start`]).
 fn refuse_operations_above_head(
     probe: ratahq_store::AuthorityStartProbe,

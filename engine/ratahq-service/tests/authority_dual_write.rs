@@ -997,11 +997,17 @@ fn onboarding_command() -> ManagementOnboardingCommand {
 }
 
 /// Review F4 counterexample: the onboarding commits at revision 4 and writes its receipt and
-/// its history row there. An adversary with database write access restores the valid head,
-/// entity rows and token rows of revision 3 (the presented view), keeps the revision-4
-/// receipt and deletes the revision-4 history row. History alone no longer shows the
-/// rollback; the receipt above the head must refuse the start, or the successful onboarding
-/// would replay against the pre-onboarding client authority.
+/// its history row there. The head, entity rows and token rows of revision 3 are restored (the
+/// presented view), the revision-4 receipt is left untouched and the revision-4 history row is
+/// deleted. History alone no longer shows the rollback; the receipt's stamp above the head must
+/// refuse the start, or the successful onboarding would replay against the pre-onboarding
+/// client authority.
+///
+/// What this proves is narrower than "an attacker with database write access": the stamp and
+/// the receipt are not authenticated, so an attacker who also rewrites `operations` (lowers
+/// `service_revision`, forges a receipt) is not caught. The check catches a rollback that left
+/// newer receipts untouched (partial restore, or tampering that does not rewrite `operations`),
+/// the same strength as `history-revision`. A per-receipt MAC would close the gap; not built.
 #[tokio::test]
 async fn load_refuses_an_operation_receipt_above_the_head_revision() {
     let (store, pending, token) = pending_onboarding().await;
@@ -1015,6 +1021,11 @@ async fn load_refuses_an_operation_receipt_above_the_head_revision() {
         .unwrap();
     assert_eq!(service.revision(), Some(SnapshotRevision(4)));
     drop(service);
+    assert_eq!(
+        probe(&store.inner).await.business_history_max_revision,
+        Some(SnapshotRevision(4)),
+        "the onboarding wrote its history row at revision 4"
+    );
     store
         .inner
         .remove_business_history_above_for_test(&operator, 3)

@@ -249,7 +249,12 @@ operation in one serializable transaction under the revision fence. The head is 
 insert or update (existing rows are not scanned). Migration
 `0011_operation_service_revision.sql` stamps each operation receipt with the revision of the
 commit that wrote it; a receipt stored before it takes the maximum revision, so such a database
-refuses start-up (`operation-revision`) and needs re-initialisation. Commands no longer carry composite snapshot,
+refuses start-up (`operation-revision`) and needs re-initialisation. `history-revision` and
+`operation-revision` refuse a rollback of the head and its rows that left newer history or
+receipts untouched (a partial restore, or tampering that does not rewrite those tables). They
+do not stop an attacker who can write `operations` or `business_history`: receipt stamps and
+receipts carry no MAC, so such an attacker can lower a stamp or forge a receipt. A per-receipt
+MAC is the possible later hardening and is not built. Commands no longer carry composite snapshot,
 payload or owner-grant byte budgets, and authority commits no longer append to the
 store-global journal (it remains for rosters and tenant evidence streams).
 

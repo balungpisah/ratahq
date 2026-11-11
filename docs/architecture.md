@@ -201,9 +201,14 @@ boundaries:
   the head (format 11, operator, signature, revision), then the entity and token rows in one
   consistent bounded read; it verifies every row, the set count and digest, the tokens and
   their per-client bounds, refuses business history and operation receipts above the head
-  revision (a rolled-back head whose newer history row was also deleted still refuses on its
-  kept receipt), and checks the
+  revision, and checks the
   contribution chain head against the head's scalars. Only then does it install and publish.
+  The history and receipt checks (`history-revision`, `operation-revision`) refuse a
+  head-and-rows rollback that left newer history or receipts untouched (a partial restore, or
+  tampering that does not rewrite those tables). They are not proof against an attacker who
+  can write those tables: receipt stamps and receipts carry no MAC, so such an attacker can
+  lower a stamp or forge a receipt. A per-receipt MAC under a key derived from
+  `authority_integrity` is the possible later hardening; it is not built.
   Without a head, any entity row, token row, contribution record, operation receipt or
   history row refuses the start. A format-10 composite or an earlier row store refuses and
   names re-initialisation; nothing is migrated. Each refusal names its check (for example
