@@ -3508,6 +3508,61 @@ mod retention_tests {
         );
     }
 
+    /// R8 phase 5 load check (`token-count`): loaded tokens must name a registered client and
+    /// stay within the stored policy's per-client bound.
+    #[test]
+    fn loaded_tokens_must_name_registered_clients_within_their_per_client_bound() {
+        let token = |client: &str| TokenRecord {
+            client_id: client.to_owned(),
+            workload_id: "workload-one".to_owned(),
+            application_id: "application-one".to_owned(),
+            tenant_id: "tenant-one".to_owned(),
+            environment: "production".to_owned(),
+            audience: "consumer-api".to_owned(),
+            purpose: "submit".to_owned(),
+            scopes: vec!["trust-submit".to_owned()],
+            client_epoch: 1,
+            key_epoch: 1,
+            mandate_epoch: 1,
+            grant_epoch: 1,
+            policy_root_epoch: 1,
+            expires_at: 100,
+        };
+        let mut state = ClientAuthState::default();
+        state.retention_policy = Some(policy());
+        install_manager_shape(&mut state);
+        assert!(
+            ClientAuthAuthority::from_state_for_test(state.clone())
+                .check_loaded_token_bounds()
+                .is_ok()
+        );
+        for verifier in ["a", "b"] {
+            state
+                .tokens
+                .insert(verifier.repeat(64), token("client-one"));
+        }
+        assert!(
+            ClientAuthAuthority::from_state_for_test(state.clone())
+                .check_loaded_token_bounds()
+                .is_ok(),
+            "the bound itself is admitted"
+        );
+        let mut over = state.clone();
+        over.tokens.insert("c".repeat(64), token("client-one"));
+        let refusal = ClientAuthAuthority::from_state_for_test(over)
+            .check_loaded_token_bounds()
+            .unwrap_err();
+        assert!(refusal.contains("per-client bound of 2"), "{refusal}");
+        let mut foreign = state;
+        foreign
+            .tokens
+            .insert("d".repeat(64), token("client-unregistered"));
+        let refusal = ClientAuthAuthority::from_state_for_test(foreign)
+            .check_loaded_token_bounds()
+            .unwrap_err();
+        assert!(refusal.contains("not registered"), "{refusal}");
+    }
+
     #[test]
     fn register_refuses_a_second_client_on_an_occupied_tenant_application() {
         fn shape(

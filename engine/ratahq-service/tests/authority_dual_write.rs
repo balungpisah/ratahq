@@ -618,6 +618,23 @@ async fn a_format_10_snapshot_refuses_start_and_names_reinitialisation() {
     assert_eq!(view(&store.inner).await.entities, current.entities);
 }
 
+/// The token read is bounded from the verified head alone (the head carries no token count):
+/// at most `MAX_RETAINED_TOKENS` (10,000), the cap every stored retention policy validates
+/// under. A store holding more token rows refuses before any of them is loaded.
+#[tokio::test]
+async fn load_refuses_more_token_rows_than_its_read_bound() {
+    let (store, views) = persisted().await;
+    let mut stuffed = views.last().unwrap().clone();
+    let token = stuffed.tokens.first().unwrap().clone();
+    stuffed.tokens = (0..=10_000_u32)
+        .map(|index| ratahq_store::TokenRow {
+            verifier: format!("{index:064x}"),
+            ..token.clone()
+        })
+        .collect();
+    assert_presented_refusal(&store, stuffed, "token-ceiling").await;
+}
+
 /// A real format-10 envelope through the legacy codec (its components are only shape).
 fn format_10_composite() -> SealedServiceSnapshot {
     SealedServiceSnapshot {
