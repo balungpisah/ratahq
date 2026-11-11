@@ -128,10 +128,8 @@ pub(crate) fn config() -> ServiceConfig {
         ),
         handle_key: HandleDerivationKey::new("write-path-handle-key").unwrap(),
         custody: CustodyMaterial {
-            identity_snapshot: [1; 32],
             history_cursor_secret: [4; 32],
             state_binding: [5; 32],
-            registry_snapshot: [6; 32],
             evidence: crate::EvidenceCustodyMaterial::default(),
             authority_integrity: Some([0xa1; 32]),
         },

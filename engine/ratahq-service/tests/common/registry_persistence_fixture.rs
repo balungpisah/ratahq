@@ -60,22 +60,13 @@ pub fn config() -> ServiceConfig {
         ),
         handle_key: HandleDerivationKey::new("operator-handle-key").unwrap(),
         custody: CustodyMaterial {
-            identity_snapshot: [1u8; 32],
             history_cursor_secret: [4u8; 32],
             state_binding: [5u8; 32],
-            registry_snapshot: [6u8; 32],
             evidence: service_api::EvidenceCustodyMaterial::default(),
             authority_integrity: Some([0xa1; 32]),
         },
         contextual_evidence: service_api::ContextualEvidenceCatalog::default(),
     }
-}
-
-/// A config whose registry key differs, standing in for an operator that configured the wrong key.
-pub fn config_with_foreign_registry_key() -> ServiceConfig {
-    let mut config = config();
-    config.custody.registry_snapshot = [9u8; 32];
-    config
 }
 
 pub fn display() -> DisplayMetadata {

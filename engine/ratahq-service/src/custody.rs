@@ -12,8 +12,7 @@
 //! holds the keys, and no rotation ceremony. Closing that is deployment work, not library work:
 //! see the crate documentation's residual-floor section.
 
-use ratahq_identity::snapshot::SnapshotSigner as IdentitySnapshotSigner;
-use ratahq_tenancy::{domain::TenantId, snapshot::RegistrySnapshotSigner};
+use ratahq_tenancy::domain::TenantId;
 
 use ed25519_dalek::SigningKey;
 use sha2::{Digest, Sha256};
@@ -25,17 +24,15 @@ use crate::{
     state_binding::{StateBindingSigner, StateBindingVerifyingKey},
 };
 
-/// The four independent secrets the service needs, supplied by the operator at startup.
+/// The independent secrets the service needs, supplied by the operator at startup.
 ///
 /// They must differ from one another. Reusing one secret across two domains would let a
 /// signature minted for one purpose verify for another, which is the exact confusion the
 /// domain-separated signing in the wave-one crates exists to prevent — so this type refuses it
 /// rather than trusting the operator to notice.
 pub struct CustodyMaterial {
-    pub identity_snapshot: [u8; 32],
     pub history_cursor_secret: [u8; 32],
     pub state_binding: [u8; 32],
-    pub registry_snapshot: [u8; 32],
     /// Custody for the served contextual-evidence derivation boundary: the ledger
     /// attestation secret plus each tenant's continuity-governor signing seed.
     /// `EvidenceCustodyMaterial::default()` means the derivation routes are not
@@ -160,9 +157,7 @@ impl std::fmt::Debug for CustodyMaterial {
 
 /// The service's held signing keys.
 pub struct ServiceCustody {
-    identity_snapshot: IdentitySnapshotSigner,
     state_binding: StateBindingSigner,
-    registry_snapshot: RegistrySnapshotSigner,
     /// A deployment-stable MAC key derived from the custody-held history-cursor secret for
     /// the consumer history cursor domain. It is never serialized or returned directly by
     /// custody; the owning service exposes only the narrow API seam that needs to verify
@@ -251,10 +246,8 @@ impl ServiceCustody {
     /// refused at startup rather than diagnosed after a compromise.
     pub fn establish(material: CustodyMaterial) -> Result<Self, ServiceError> {
         let mut secrets: Vec<(&'static str, [u8; 32])> = vec![
-            ("identity-snapshot", material.identity_snapshot),
             ("history-cursor-secret", material.history_cursor_secret),
             ("state-binding", material.state_binding),
-            ("registry-snapshot", material.registry_snapshot),
         ];
         if let Some(attestation) = material.evidence.attestation_secret {
             secrets.push(("evidence-attestation", attestation));
@@ -312,11 +305,7 @@ impl ServiceCustody {
             }
         }
 
-        let identity_snapshot =
-            IdentitySnapshotSigner::from_custody_secret(material.identity_snapshot);
         let state_binding = StateBindingSigner::from_custody_secret(material.state_binding);
-        let registry_snapshot =
-            RegistrySnapshotSigner::from_custody_secret(material.registry_snapshot);
         let history_cursor_key = derive_history_cursor_key(material.history_cursor_secret);
         let subject_session_key = derive_subject_session_key(material.history_cursor_secret);
         let authority_integrity = material
@@ -325,9 +314,7 @@ impl ServiceCustody {
             .map(crate::authority_integrity::AuthorityIntegrityKeys::from_secret);
 
         Ok(Self {
-            identity_snapshot,
             state_binding,
-            registry_snapshot,
             history_cursor_key,
             subject_session_key,
             evidence_attestation: material.evidence.attestation_secret,
@@ -431,9 +418,7 @@ impl ServiceCustody {
     /// caller that can read a signing key can mint every artifact the service seals.
     pub fn published_verification_keys(&self) -> PublishedVerificationKeys {
         PublishedVerificationKeys {
-            identity_snapshot_hex: self.identity_snapshot.verification_key_hex(),
             state_binding_hex: self.state_binding.verification_key_hex(),
-            registry_snapshot_hex: self.registry_snapshot.verification_key_hex(),
         }
     }
 }
@@ -551,12 +536,12 @@ impl std::fmt::Debug for ServiceCustody {
     }
 }
 
-/// The public verification halves of the service's keys.
+/// The public verification halves of the service's keys. The state-binding key signs the
+/// authority head; the identity-snapshot and registry-snapshot keys retired with the sealed
+/// composite (R8 phase 6).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PublishedVerificationKeys {
-    pub identity_snapshot_hex: String,
     pub state_binding_hex: String,
-    pub registry_snapshot_hex: String,
 }
 
 #[cfg(test)]
@@ -567,10 +552,8 @@ mod tests {
 
     pub(crate) fn material() -> CustodyMaterial {
         CustodyMaterial {
-            identity_snapshot: [1u8; 32],
             history_cursor_secret: [4u8; 32],
             state_binding: [5u8; 32],
-            registry_snapshot: [6u8; 32],
             evidence: EvidenceCustodyMaterial::default(),
             authority_integrity: Some([0xa1; 32]),
         }
@@ -580,11 +563,7 @@ mod tests {
     fn distinct_secrets_establish_custody() {
         let custody = ServiceCustody::establish(material()).unwrap();
         let published = custody.published_verification_keys();
-        for hex in [
-            &published.identity_snapshot_hex,
-            &published.state_binding_hex,
-            &published.registry_snapshot_hex,
-        ] {
+        for hex in [&published.state_binding_hex] {
             assert_eq!(hex.len(), 64, "{hex}");
         }
     }
@@ -593,11 +572,7 @@ mod tests {
     fn every_published_key_differs_from_every_other() {
         let custody = ServiceCustody::establish(material()).unwrap();
         let published = custody.published_verification_keys();
-        let keys = [
-            published.identity_snapshot_hex,
-            published.state_binding_hex,
-            published.registry_snapshot_hex,
-        ];
+        let keys = [published.state_binding_hex];
         for (index, key) in keys.iter().enumerate() {
             for other in keys.iter().skip(index + 1) {
                 assert_ne!(key, other);
@@ -608,7 +583,7 @@ mod tests {
     #[test]
     fn a_secret_reused_across_two_domains_refuses() {
         let mut reused = material();
-        reused.state_binding = reused.identity_snapshot;
+        reused.state_binding = reused.history_cursor_secret;
         let error = ServiceCustody::establish(reused).unwrap_err();
         assert!(
             matches!(error, ServiceError::CustodyRefused { ref detail } if detail.contains("identical")),
@@ -618,13 +593,12 @@ mod tests {
 
     #[test]
     fn every_all_zero_secret_refuses_by_name() {
-        for domain in ["identity", "history-cursor", "state-binding", "registry"] {
+        for domain in ["history-cursor", "state-binding", "authority-integrity"] {
             let mut zeroed = material();
             match domain {
-                "identity" => zeroed.identity_snapshot = [0u8; 32],
                 "history-cursor" => zeroed.history_cursor_secret = [0u8; 32],
                 "state-binding" => zeroed.state_binding = [0u8; 32],
-                _ => zeroed.registry_snapshot = [0u8; 32],
+                _ => zeroed.authority_integrity = Some([0u8; 32]),
             }
             let error = ServiceCustody::establish(zeroed).unwrap_err();
             assert!(
@@ -819,6 +793,19 @@ mod tests {
         let material_rendered = format!("{:?}", material());
         assert!(!material_rendered.contains("0101010101"));
         assert!(!material_rendered.contains('['));
+        // Every configured secret, by its hex and its decimal byte rendering.
+        for rendered in [&rendered, &material_rendered] {
+            for secret in [
+                "0404040404",
+                "0505050505",
+                "a1a1a1a1a1",
+                "4, 4, 4",
+                "5, 5, 5",
+                "161, 161",
+            ] {
+                assert!(!rendered.contains(secret), "{rendered}");
+            }
+        }
     }
 }
 

@@ -517,10 +517,8 @@ mod tests {
             ),
             handle_key: HandleDerivationKey::new("10".repeat(32)).unwrap(),
             custody: CustodyMaterial {
-                identity_snapshot: [11; 32],
                 history_cursor_secret: [14; 32],
                 state_binding: [15; 32],
-                registry_snapshot: [16; 32],
                 evidence: ratahq_service::EvidenceCustodyMaterial::default(),
                 authority_integrity: Some([0xa1; 32]),
             },

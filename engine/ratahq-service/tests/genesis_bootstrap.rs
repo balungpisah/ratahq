@@ -54,10 +54,8 @@ fn config_approving(plan: &GenesisRegistryPlan, attempt: &AttemptId) -> ServiceC
         local_genesis_approval: Some(LocalGenesisApproval::new(attempt.clone(), plan).unwrap()),
         handle_key: HandleDerivationKey::new("genesis-handle-key").unwrap(),
         custody: CustodyMaterial {
-            identity_snapshot: [1; 32],
             history_cursor_secret: [4; 32],
             state_binding: [5; 32],
-            registry_snapshot: [6; 32],
             evidence: ratahq_service::EvidenceCustodyMaterial::default(),
             authority_integrity: Some([0xa1; 32]),
         },

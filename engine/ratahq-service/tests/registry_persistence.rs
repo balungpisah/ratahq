@@ -222,9 +222,9 @@ async fn durable_state_that_does_not_verify_refuses_at_start_rather_than_startin
         genesis_service(&mut service).await;
     }
 
-    // R8 phase 5: the rows are authenticated under the `authority_integrity` secret (the
-    // registry-snapshot secret no longer authenticates anything and retires in phase 6). A
-    // deployment configured with another integrity secret cannot verify them.
+    // The rows are authenticated under the `authority_integrity` secret (the registry-snapshot
+    // secret retired in R8 phase 6). A deployment configured with another integrity secret
+    // cannot verify them.
     let mut foreign = config();
     foreign.custody.authority_integrity = Some([0xb7; 32]);
     let error = PersistedService::start(foreign, store.clone())

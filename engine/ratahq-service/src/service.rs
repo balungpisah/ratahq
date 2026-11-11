@@ -1299,10 +1299,8 @@ mod tests {
             local_genesis_approval: None,
             handle_key: HandleDerivationKey::new("operator-handle-key").unwrap(),
             custody: CustodyMaterial {
-                identity_snapshot: [1u8; 32],
                 history_cursor_secret: [4u8; 32],
                 state_binding,
-                registry_snapshot: [6u8; 32],
                 evidence: crate::EvidenceCustodyMaterial::default(),
                 authority_integrity: Some([0xa1; 32]),
             },
