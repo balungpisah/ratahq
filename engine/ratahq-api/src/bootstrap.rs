@@ -362,14 +362,10 @@ pub(crate) fn initialize(options: InitOptions) -> Result<BootstrapSummary, Boots
             idempotency_max_age_seconds: 24 * 60 * 60,
             idempotency_max_future_skew_seconds: 60,
             replay_horizon_seconds: 24 * 60 * 60 + 60,
-            // Kept on the policy wire; bounds nothing since R8 phase 6.
-            max_assertion_replays: 10_000,
-            // The global token cap still bounds every client together (the start-up token
-            // read is bounded by it), so one client gets an eighth of it.
-            max_tokens: 1_024,
             max_live_assertions_per_client:
                 ratahq_service::client_auth::DEFAULT_MAX_LIVE_ASSERTIONS_PER_CLIENT,
-            max_live_tokens_per_client: 128,
+            max_live_tokens_per_client:
+                ratahq_service::client_auth::DEFAULT_MAX_LIVE_TOKENS_PER_CLIENT,
         },
     };
 
