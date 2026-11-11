@@ -187,14 +187,13 @@ pub struct RataHqService {
     pub(crate) core: ReadCore,
     bootstrap: ConstitutionalBootstrap,
     pending_operation: Option<PendingOperation>,
-    /// Which sealed authority components have been mutated since the last staging reset.
-    /// Checkpoint staging resets this before the command runs; every mutating seam sets
-    /// its flag so the candidate seal can reuse the checkpoint's bytes for untouched
-    /// components instead of re-serializing and re-signing them.
+    /// Which authority components have been mutated since the last staging reset.
+    /// [`Self::stage_command`] resets this before the command runs; every mutating seam sets
+    /// its flag, so only touched components become working copies and contribute rows.
     dirty: ComponentTracker,
-    /// Active checkpoint backup during [`Self::stage_command_on_checkpoint`]; `None` outside
-    /// staging. Each mutating seam snapshots its component into this backup before the first
-    /// mutation, so untouched components are neither cloned nor decoded from the checkpoint.
+    /// Active backup during [`Self::stage_command`]; `None` outside staging. Each mutating seam
+    /// snapshots its component into this backup before the first mutation, so untouched
+    /// components are never cloned.
     staging_backup: Option<Box<StagingBackup>>,
 }
 
@@ -207,12 +206,10 @@ pub(crate) struct PendingOperation {
     pub history: ratahq_store::BusinessHistoryWrite,
 }
 
-/// One flag per sealed authority component, set when a service method mutates it.
+/// One flag per authority component, set when a service method mutates it.
 ///
-/// Checkpoint staging resets the tracker before the command runs and reads it before the
-/// candidate is sealed: a `false` flag means the component still equals the checkpoint's
-/// verified decode, so its sealed bytes can be reused without serializing or signing the
-/// live component again.
+/// Staging resets the tracker before the command runs: a `false` flag means the component
+/// still equals the live one, so it has no working copy and contributes no rows.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct ComponentTracker {
     pub identity: bool,
@@ -317,7 +314,7 @@ impl RataHqService {
         self.touch_owner_grants()
     }
 
-    /// Mark one sealed component dirty, preserving its checkpoint value on the first touch
+    /// Mark one authority component dirty, preserving its pre-command value on the first touch
     /// during staging, then return its copy-on-write mutable value. Keeping this sequence in one
     /// helper is important: a mutating seam must capture the pre-command `Arc` before
     /// `Arc::make_mut` can clone it, and subsequent touches must not replace that original.
@@ -373,17 +370,6 @@ impl RataHqService {
             &mut self.dirty.owner_grants,
             backup,
         )
-    }
-
-    /// Snapshot and mark every component dirty before a test fixture reaches component fields
-    /// directly rather than through a tracked seam.
-    #[cfg(all(test, ratahq_write_path_profile))]
-    pub(crate) fn backup_all_for_test(&mut self) -> Result<(), ServiceError> {
-        self.touch_identity();
-        self.touch_registry();
-        self.touch_client_auth();
-        self.touch_owner_grants();
-        Ok(())
     }
 
     pub(crate) fn stage_pending_operation(
@@ -1811,13 +1797,9 @@ mod tests {
     }
 }
 
-// R8 phase 5: the composite capacity budgets no longer apply on the command path, so these
-// budget tests have no subject. They stay compiled only under the profile cfg until the lead
-// replaces them (design section 8: `command_cost_is_flat_in_population`, per-client and
-// per-membership fairness tests, `check_authority_commit_bounds_are_refused`).
-#[cfg(all(test, ratahq_write_path_profile))]
-#[path = "snapshot_capacity_tests.rs"]
-mod snapshot_capacity_tests;
+#[cfg(test)]
+#[path = "command_cost_tests.rs"]
+mod command_cost_tests;
 
 #[cfg(test)]
 #[path = "adjudication_tests.rs"]

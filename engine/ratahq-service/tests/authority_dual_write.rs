@@ -787,7 +787,7 @@ async fn a_pre_genesis_store_with_a_history_row_refuses() {
     let error = PersistedService::start(config(), store.clone())
         .await
         .err()
-        .expect("a pre-genesis store with history must refuse");
+        .unwrap_or_else(|| panic!("a pre-genesis store with history must refuse"));
     assert_rows_refusal(error, "history-without-snapshot");
     assert!(view(&store.inner).await.head.is_none());
 }

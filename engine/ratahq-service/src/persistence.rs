@@ -2587,6 +2587,12 @@ impl<S: Store> PersistedService<S> {
         drop(previous);
     }
 
+    /// Profiler accessor of the owned service, to time the staging steps in isolation.
+    #[cfg(all(test, ratahq_write_path_profile))]
+    pub(crate) fn service_mut_for_profile(&mut self) -> &mut RataHqService {
+        &mut self.service
+    }
+
     /// Test accessor of the durable store, for tests that tamper with it between runs.
     #[cfg(test)]
     pub(crate) fn store_for_test(&self) -> &S {
