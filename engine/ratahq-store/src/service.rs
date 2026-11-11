@@ -423,15 +423,7 @@ pub trait ServiceStateStore: Send + Sync {
         &self,
         operator: &OperatorPrincipal,
         commit: AuthorityCommit<'_>,
-    ) -> impl Future<Output = Result<AtomicServiceOperationOutcome, StoreError>> + Send {
-        // R8 phase 6 removes this default
-        async move {
-            let _ = (self, operator, commit);
-            Err(StoreError::Backend {
-                reason: "authority rows are not supported by this store implementation".to_owned(),
-            })
-        }
-    }
+    ) -> impl Future<Output = Result<AtomicServiceOperationOutcome, StoreError>> + Send;
 
     /// One page of the operator's entity rows after `after`, in `(collection, entity_key)`
     /// byte order, with the head revision read in the same snapshot. `limit` is
@@ -441,15 +433,7 @@ pub trait ServiceStateStore: Send + Sync {
         operator: &OperatorPrincipal,
         after: Option<&EntityKey>,
         limit: usize,
-    ) -> impl Future<Output = Result<AuthorityEntityPage, StoreError>> + Send {
-        // R8 phase 6 removes this default
-        async move {
-            let _ = (self, operator, after, limit);
-            Err(StoreError::Backend {
-                reason: "authority rows are not supported by this store implementation".to_owned(),
-            })
-        }
-    }
+    ) -> impl Future<Output = Result<AuthorityEntityPage, StoreError>> + Send;
 
     /// One page of the operator's token rows after `after`, in verifier byte order, with the
     /// head revision read in the same snapshot.
@@ -458,15 +442,7 @@ pub trait ServiceStateStore: Send + Sync {
         operator: &OperatorPrincipal,
         after: Option<&str>,
         limit: usize,
-    ) -> impl Future<Output = Result<AuthorityTokenPage, StoreError>> + Send {
-        // R8 phase 6 removes this default
-        async move {
-            let _ = (self, operator, after, limit);
-            Err(StoreError::Backend {
-                reason: "authority rows are not supported by this store implementation".to_owned(),
-            })
-        }
-    }
+    ) -> impl Future<Output = Result<AuthorityTokenPage, StoreError>> + Send;
 
     /// The head, every entity row and every token row from one consistent snapshot
     /// (PostgreSQL: one `REPEATABLE READ READ ONLY` transaction). Reading stops as soon as a
@@ -475,15 +451,7 @@ pub trait ServiceStateStore: Send + Sync {
         &self,
         operator: &OperatorPrincipal,
         limits: AuthoritySnapshotLimits,
-    ) -> impl Future<Output = Result<AuthoritySnapshotRead, StoreError>> + Send {
-        // R8 phase 6 removes this default
-        async move {
-            let _ = (self, operator, limits);
-            Err(StoreError::Backend {
-                reason: "authority rows are not supported by this store implementation".to_owned(),
-            })
-        }
-    }
+    ) -> impl Future<Output = Result<AuthoritySnapshotRead, StoreError>> + Send;
 
     /// The start-up probe of design section 12, F4: the operator's highest business-history
     /// revision and whether any operation receipt or history row exists. Bounded work: the
@@ -491,15 +459,7 @@ pub trait ServiceStateStore: Send + Sync {
     fn authority_start_probe(
         &self,
         operator: &OperatorPrincipal,
-    ) -> impl Future<Output = Result<AuthorityStartProbe, StoreError>> + Send {
-        // R8 phase 6 removes this default
-        async move {
-            let _ = (self, operator);
-            Err(StoreError::Backend {
-                reason: "authority rows are not supported by this store implementation".to_owned(),
-            })
-        }
-    }
+    ) -> impl Future<Output = Result<AuthorityStartProbe, StoreError>> + Send;
 
     /// Append history rows for maintenance/recovery writes that do not publish an operation.
     /// Normal consumer mutations must use the atomic method above.
