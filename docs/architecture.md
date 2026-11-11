@@ -104,7 +104,10 @@ boundaries:
   `conformance` feature. Migration `0009_authority_rows.sql` adds `authority_entities`
   and `authority_tokens`; `0010_authority_head_bound.sql` adds a `NOT VALID` CHECK that
   holds every later `service_snapshots` write to 4,096 bytes, the bound
-  (`MAX_AUTHORITY_HEAD_BYTES`) the store also checks before writing.
+  (`MAX_AUTHORITY_HEAD_BYTES`) the store also checks before writing;
+  `0011_operation_service_revision.sql` stamps every operation receipt with the revision of
+  the commit that wrote it (rows written before it take the maximum revision and refuse
+  start-up) and indexes `(operator_principal, service_revision)` for the start probe.
   `ServiceStateStore::commit_authority` applies exact entity inserts, replaces and deletes
   (replaces and deletes checked against the expected old row MAC), token rows and the head
   under the revision fence, in the operation's serializable transaction; it appends nothing
@@ -197,12 +200,15 @@ boundaries:
   refuses (`integrity-secret`) before reading the store. It reads the store's start probe, then
   the head (format 11, operator, signature, revision), then the entity and token rows in one
   consistent bounded read; it verifies every row, the set count and digest, the tokens and
-  their per-client bounds, refuses business history above the head revision, and checks the
+  their per-client bounds, refuses business history and operation receipts above the head
+  revision (a rolled-back head whose newer history row was also deleted still refuses on its
+  kept receipt), and checks the
   contribution chain head against the head's scalars. Only then does it install and publish.
   Without a head, any entity row, token row, contribution record, operation receipt or
   history row refuses the start. A format-10 composite or an earlier row store refuses and
   names re-initialisation; nothing is migrated. Each refusal names its check (for example
-  `head-format`, `head-signature`, `head-revision`, `row-mac`, `set-count`, `set-digest`).
+  `head-format`, `head-signature`, `head-revision`, `row-mac`, `set-count`, `set-digest`,
+  `history-revision`, `operation-revision`).
   Registration archives and business history are written atomically with each
   live operation, never reconstructed at boot.
   Business-history and registration-archive validators accept only

@@ -33,7 +33,9 @@ The composite-snapshot secrets `identity_snapshot` and `registry_snapshot` are r
 custody bundle that still names either is refused by name until the key is removed and the
 bundle's digest is repinned in `runtime.json` (the 2026-11-11 entry under "Stored-format
 cutovers start a fresh ledger" below gives the exact step). The head in `service_snapshots` is at most 4,096
-bytes (migration 0010).
+bytes (migration 0010). Migration 0011 stamps each operation receipt with its commit's
+revision; a receipt stored before it refuses start-up (`operation-revision`) until the
+database is initialised again.
 
 A database written before this change (a composite snapshot, or the dual-write rows of the
 previous build) does not start and names re-initialisation. Initialise the development

@@ -246,19 +246,22 @@ owner-grant entities) and `authority_tokens`, plus one signed head of format 11 
 operation in one serializable transaction under the revision fence. The head is at most
 4,096 bytes: the store refuses a larger head before writing, and migration
 `0010_authority_head_bound.sql` adds a `NOT VALID` CHECK with the same bound for every later
-insert or update (existing rows are not scanned). Commands no longer carry composite snapshot,
+insert or update (existing rows are not scanned). Migration
+`0011_operation_service_revision.sql` stamps each operation receipt with the revision of the
+commit that wrote it; a receipt stored before it takes the maximum revision, so such a database
+refuses start-up (`operation-revision`) and needs re-initialisation. Commands no longer carry composite snapshot,
 payload or owner-grant byte budgets, and authority commits no longer append to the
 store-global journal (it remains for rosters and tenant evidence streams).
 
 Startup verifies, in order, before it serves anything: the `authority_integrity` secret is
 configured; the start probe; the head (format, operator, signature, revision equal to the
 store's); the entity rows (shape, schema, MAC, written revision, order) and the set count and
-digest; no business history above the head revision; the tokens, read in pages after the
+digest; no business history and no operation receipt above the head revision; the tokens, read in pages after the
 entity rows verify, each page at the verified head's revision (a page at another revision
 restarts the load, at most three times), each token naming a registered client within its
 per-client bound; the contribution chain head. Any failure installs nothing and names its
 check (for example `head-format`, `head-signature`, `head-revision`, `row-mac`, `set-count`,
-`set-digest`, `history-revision`, `token-count`, `store-moved`). Without a head, any authority row, contribution record, operation
+`set-digest`, `history-revision`, `operation-revision`, `token-count`, `store-moved`). Without a head, any authority row, contribution record, operation
 receipt or business-history row refuses the start.
 
 Bounds that remain are fairness and request bounds:
