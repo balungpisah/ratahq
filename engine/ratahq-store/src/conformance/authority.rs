@@ -1976,3 +1976,93 @@ pub async fn check_authority_start_probe_is_operator_partitioned<S: Store + Engi
     );
     Ok(())
 }
+
+/// A stored head over [`MAX_AUTHORITY_HEAD_BYTES`] (a row an earlier build wrote) is refused on
+/// read by kind, from its length and a bounded prefix, and the read writes nothing. A realistic
+/// format-10 composite is [`StoreError::LegacyCompositeHead`] carrying its stored length; any
+/// other oversized value, including one that only resembles the composite's first bytes, is
+/// `RecordRefused`. A composite within the bound is returned verbatim: the store never judges
+/// a transferable head, the service's format check does.
+///
+/// Commits cannot write such a head, so `overwrite(operator, bytes)` is the adapter's own
+/// test seam: it replaces the stored head bytes in place, keeping the revision and journalling
+/// nothing.
+pub async fn check_oversized_stored_heads_are_refused_by_kind<S, F, Fut>(
+    store: &S,
+    overwrite: F,
+) -> Result<(), String>
+where
+    S: Store + EngineArtifactStore,
+    F: Fn(OperatorPrincipal, Vec<u8>) -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    let principal = operator("oversized-stored-head")?;
+    let revision = publish_head(store, &principal, &sealed(b"small"), None)
+        .await
+        .ctx("seed head")?;
+    let journal = journal_all(store).await?;
+
+    let composite = super::support::legacy_format_10_composite(16 * 1024);
+    ensure!(
+        composite.len() > 4 * MAX_AUTHORITY_HEAD_BYTES,
+        "the composite fixture must be realistic: {} bytes",
+        composite.len()
+    );
+    overwrite(principal.clone(), composite.clone()).await?;
+    let read = store.get_service_snapshot(&principal).await;
+    ensure_eq!(
+        read,
+        Err(StoreError::LegacyCompositeHead {
+            stored_bytes: composite.len() as u64
+        }),
+        "an oversized format-10 composite"
+    );
+
+    let mut resembling = composite.clone();
+    // `"format_version":11` in place of `10`: same length, same shape, not a composite.
+    resembling[19] = b'1';
+    let not_composite = [
+        (
+            "a value of 0xaa bytes",
+            vec![0xaa; MAX_AUTHORITY_HEAD_BYTES + 1],
+        ),
+        ("a format-11-looking value", resembling),
+        (
+            "the composite prefix alone, padded",
+            [
+                crate::LEGACY_COMPOSITE_PREFIX[..crate::LEGACY_COMPOSITE_PREFIX.len() - 1].to_vec(),
+                vec![b' '; MAX_AUTHORITY_HEAD_BYTES],
+            ]
+            .concat(),
+        ),
+    ];
+    for (name, bytes) in not_composite {
+        overwrite(principal.clone(), bytes).await?;
+        let read = store.get_service_snapshot(&principal).await;
+        ensure!(
+            matches!(read, Err(StoreError::RecordRefused { .. })),
+            "{name} over the head bound must be RecordRefused, got {read:?}"
+        );
+    }
+
+    let small = super::support::legacy_format_10_composite(3);
+    ensure!(
+        small.len() <= MAX_AUTHORITY_HEAD_BYTES,
+        "small composite fixture is {} bytes",
+        small.len()
+    );
+    overwrite(principal.clone(), small.clone()).await?;
+    let read = store
+        .get_service_snapshot(&principal)
+        .await
+        .ctx("a composite within the bound")?
+        .ok_or("a composite within the bound read as absent")?;
+    ensure_eq!(read.snapshot.snapshot_bytes, small, "small composite bytes");
+    ensure_eq!(read.revision, revision, "small composite revision");
+    ensure_eq!(
+        journal_all(store).await?,
+        journal,
+        "refused head reads journal nothing"
+    );
+    Ok(())
+}

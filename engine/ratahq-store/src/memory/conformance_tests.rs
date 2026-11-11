@@ -327,6 +327,19 @@ async fn journal_head_reports_the_last_sequence_without_gap_verification() {
 }
 
 #[tokio::test]
+async fn oversized_stored_heads_are_refused_by_kind() {
+    let store = InMemoryStore::new();
+    conformance::check_oversized_stored_heads_are_refused_by_kind(&store, |operator, bytes| {
+        let result = store
+            .overwrite_service_snapshot_bytes_for_test(&operator, bytes)
+            .map_err(|error| error.to_string());
+        async move { result }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn authority_entity_writes_are_exact_or_refuse_whole() {
     conformance::check_authority_entity_writes_are_exact_or_refuse_whole(&InMemoryStore::new())
         .await

@@ -5,20 +5,20 @@ use crate::{
     AtomicServiceOperationOutcome, AuthorityCommit, AuthorityEntityPage, AuthoritySnapshot,
     AuthoritySnapshotLimits, AuthoritySnapshotRead, AuthorityStartProbe, AuthorityTokenPage,
     BusinessHistoryEvent, BusinessHistoryPage, BusinessHistoryQuery, ContributionRecordKind,
-    ContributionRecordWrite, EntityKey, EntityWrite, MAX_AUXILIARY_PURGE_PER_COMMIT,
-    MAX_BUSINESS_HISTORY_SCAN_WINDOW, MAX_OPERATION_HISTORY_BACKFILL_PAGE,
-    MAX_OPERATION_PURGE_PER_COMMIT, MAX_STORE_KEY_BYTES, OperationCommit, OperationKey,
-    OperationRecord, RegistrationArchiveRecord, SealedServiceSnapshot, ServiceStateStore,
-    SnapshotRevision, StatusChallengeRecord, StoreError, StoredContributionRecord,
-    StoredServiceSnapshot, SubjectSessionRecord, TokenRow, authority_write_miss, bytes_sha256,
-    check_authority_commit, check_authority_head, check_authority_page_limit,
-    check_authority_revisions, check_business_history_event, check_business_history_query,
-    check_entity_key, check_history_scope, check_operation_key, check_registration_archive,
-    check_status_challenge, check_store_key, check_subject_session,
+    ContributionRecordWrite, EntityKey, EntityWrite, LEGACY_COMPOSITE_PREFIX,
+    MAX_AUTHORITY_HEAD_BYTES, MAX_AUXILIARY_PURGE_PER_COMMIT, MAX_BUSINESS_HISTORY_SCAN_WINDOW,
+    MAX_OPERATION_HISTORY_BACKFILL_PAGE, MAX_OPERATION_PURGE_PER_COMMIT, MAX_STORE_KEY_BYTES,
+    OperationCommit, OperationKey, OperationRecord, RegistrationArchiveRecord,
+    SealedServiceSnapshot, ServiceStateStore, SnapshotRevision, StatusChallengeRecord, StoreError,
+    StoredContributionRecord, StoredServiceSnapshot, SubjectSessionRecord, TokenRow,
+    authority_write_miss, bytes_sha256, check_authority_commit, check_authority_head,
+    check_authority_page_limit, check_authority_revisions, check_business_history_event,
+    check_business_history_query, check_entity_key, check_history_scope, check_operation_key,
+    check_registration_archive, check_status_challenge, check_store_key, check_subject_session,
     check_subject_session_revocation_reason, check_token_verifier,
     contribution_chain_genesis_sha256, contribution_chain_step_sha256, contribution_kind_tag,
     contribution_record_sha256, contribution_scope_moved, history_row_in_scope,
-    next_authority_revision,
+    next_authority_revision, refuse_oversized_stored_head,
 };
 use std::collections::BTreeMap;
 use std::ops::Bound;
@@ -31,6 +31,13 @@ impl ServiceStateStore for InMemoryStore {
         self.with_state(|state| {
             let stored = state.service_snapshots.get(operator.as_str());
             if let Some(stored) = stored {
+                let bytes = &stored.snapshot.snapshot_bytes;
+                // The PostgreSQL read never transfers an oversized head; judge it from the
+                // same length and bounded prefix so both backends refuse it identically.
+                if bytes.len() > MAX_AUTHORITY_HEAD_BYTES {
+                    let prefix = &bytes[..LEGACY_COMPOSITE_PREFIX.len()];
+                    return Err(refuse_oversized_stored_head(bytes.len() as u64, prefix));
+                }
                 check_authority_head(&stored.snapshot)?;
             }
             Ok(stored.cloned())

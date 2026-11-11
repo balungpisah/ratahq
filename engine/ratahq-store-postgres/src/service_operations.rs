@@ -743,18 +743,25 @@ impl PostgresStore {
 }
 
 /// The head row, verified against its digest witness. One MVCC statement that never transfers
-/// a row over [`MAX_AUTHORITY_HEAD_BYTES`](ratahq_store::MAX_AUTHORITY_HEAD_BYTES): an older
-/// deployment's composite or a corrupt row is refused before transfer.
+/// a row over [`MAX_AUTHORITY_HEAD_BYTES`](ratahq_store::MAX_AUTHORITY_HEAD_BYTES): for such a
+/// row it returns only the stored length and the first
+/// [`LEGACY_COMPOSITE_PREFIX`](ratahq_store::LEGACY_COMPOSITE_PREFIX)`.len()` bytes, so an
+/// earlier build's format-10 composite is refused as
+/// [`StoreError::LegacyCompositeHead`] and any other oversized row as `RecordRefused`
+/// ([`ratahq_store::refuse_oversized_stored_head`]), both before transfer.
 pub(crate) async fn read_service_snapshot<'e, E: sqlx::PgExecutor<'e>>(
     executor: E,
     operator: &str,
 ) -> Result<Option<StoredServiceSnapshot>, StoreError> {
     let row = sqlx::query(
         "SELECT CASE WHEN octet_length(snapshot_bytes) <= $2 THEN snapshot_bytes END AS snapshot_bytes, \
+         CASE WHEN octet_length(snapshot_bytes) > $2 THEN substring(snapshot_bytes FROM 1 FOR $3) END \
+         AS oversized_prefix, octet_length(snapshot_bytes)::bigint AS stored_bytes, \
          snapshot_sha256, revision FROM service_snapshots WHERE operator_principal = $1",
     )
     .bind(operator)
     .bind(ratahq_store::MAX_AUTHORITY_HEAD_BYTES as i64)
+    .bind(ratahq_store::LEGACY_COMPOSITE_PREFIX.len() as i32)
     .fetch_optional(executor)
     .await
     .map_err(read_failed)?;
@@ -762,12 +769,14 @@ pub(crate) async fn read_service_snapshot<'e, E: sqlx::PgExecutor<'e>>(
         return Ok(None);
     };
     let bytes: Option<Vec<u8>> = row.try_get("snapshot_bytes").map_err(read_failed)?;
-    let bytes = bytes.ok_or_else(|| StoreError::RecordRefused {
-        reason: format!(
-            "stored authority head exceeds {} bytes",
-            ratahq_store::MAX_AUTHORITY_HEAD_BYTES
-        ),
-    })?;
+    let Some(bytes) = bytes else {
+        let prefix: Option<Vec<u8>> = row.try_get("oversized_prefix").map_err(read_failed)?;
+        let stored_bytes: i64 = row.try_get("stored_bytes").map_err(read_failed)?;
+        return Err(ratahq_store::refuse_oversized_stored_head(
+            u64::try_from(stored_bytes).unwrap_or(0),
+            prefix.as_deref().unwrap_or_default(),
+        ));
+    };
     let digest: String = row.try_get("snapshot_sha256").map_err(read_failed)?;
     let revision: i64 = row.try_get("revision").map_err(read_failed)?;
     verify_bytes_digest(&bytes, &digest, "service snapshot")?;

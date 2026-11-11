@@ -19,6 +19,7 @@ mod service;
 
 use ratahq_engine::{
     ExecutionArtifact, FirstPartyControlRoster, MechanismManifest, ObservationSnapshot,
+    OperatorPrincipal,
 };
 
 use crate::{
@@ -144,6 +145,29 @@ impl InMemoryStore {
             .map_err(|_| StoreError::Backend {
                 reason: "in-memory store lock poisoned".to_owned(),
             })
+    }
+
+    /// Test seam: overwrite one operator's stored head bytes in place, keeping its revision,
+    /// with no journal entry and no bound check, as a row an earlier build wrote (for example a
+    /// format-10 composite far over [`crate::MAX_AUTHORITY_HEAD_BYTES`]). Commits can never
+    /// write such a head, so a read-side refusal test needs this narrow injection point; the
+    /// PostgreSQL tests reach the same state with raw SQL. Refuses when no head is stored.
+    #[doc(hidden)]
+    pub fn overwrite_service_snapshot_bytes_for_test(
+        &self,
+        operator: &OperatorPrincipal,
+        snapshot_bytes: Vec<u8>,
+    ) -> Result<(), StoreError> {
+        self.with_state(|state| {
+            let stored = state
+                .service_snapshots
+                .get_mut(operator.as_str())
+                .ok_or_else(|| StoreError::RecordRefused {
+                    reason: "no stored head to overwrite".to_owned(),
+                })?;
+            stored.snapshot.snapshot_bytes = snapshot_bytes;
+            Ok(())
+        })?
     }
 
     /// Test seam for rebuild-hardening: overwrite one stored evidence record's payload bytes and

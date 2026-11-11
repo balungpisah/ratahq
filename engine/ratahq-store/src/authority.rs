@@ -35,6 +35,13 @@ pub const AUTHORITY_ROW_MAC_BYTES: usize = 32;
 /// 700 bytes in the worst case. The bound is the head's own and does not depend on the legacy
 /// composite budget.
 pub const MAX_AUTHORITY_HEAD_BYTES: usize = 4096;
+/// The first bytes of every format-10 sealed composite an earlier build wrote to the head
+/// column. That codec (deleted in R8 phase 6) serialized one fixed wire struct with
+/// `serde_json::to_vec`: compact JSON in declaration order, `format_version` first and the
+/// identity component's `snapshot` first inside it, in every build that wrote format 10. A
+/// real composite is far larger than [`MAX_AUTHORITY_HEAD_BYTES`], so a read recognises it
+/// from these bytes alone, without transferring the value.
+pub const LEGACY_COMPOSITE_PREFIX: &[u8] = br#"{"format_version":10,"identity":{"snapshot":"#;
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct EntityKey {
@@ -277,6 +284,24 @@ pub fn check_authority_head(head: &SealedServiceSnapshot) -> Result<(), StoreErr
         ));
     }
     Ok(())
+}
+
+/// The refusal both adapters return for a stored head over [`MAX_AUTHORITY_HEAD_BYTES`],
+/// judged from its stored length and at most its first [`LEGACY_COMPOSITE_PREFIX`]`.len()`
+/// bytes: never the value itself. An earlier build's format-10 composite is
+/// [`StoreError::LegacyCompositeHead`], so start-up can name re-initialisation; any other
+/// oversized value is [`StoreError::RecordRefused`].
+pub fn refuse_oversized_stored_head(stored_bytes: u64, prefix: &[u8]) -> StoreError {
+    if prefix.starts_with(LEGACY_COMPOSITE_PREFIX) {
+        StoreError::LegacyCompositeHead { stored_bytes }
+    } else {
+        StoreError::RecordRefused {
+            reason: format!(
+                "stored authority head exceeds {MAX_AUTHORITY_HEAD_BYTES} bytes ({stored_bytes} \
+                 bytes stored)"
+            ),
+        }
+    }
 }
 
 /// The input gate both adapters apply before judging a commit: shapes, per-commit bounds,

@@ -5982,10 +5982,193 @@ async fn oversized_historical_service_snapshot_is_refused_before_transfer() {
     .await
     .unwrap();
     older.commit().await.unwrap();
-    assert!(matches!(
-        harness.store.get_service_snapshot(&operator).await,
-        Err(StoreError::RecordRefused { .. })
-    ));
+    let refused = harness.store.get_service_snapshot(&operator).await;
+    assert!(matches!(refused, Err(StoreError::RecordRefused { .. })));
+    // A value that is not an earlier build's composite gets the size refusal, naming the bound
+    // and the stored length the server measured.
+    let Err(StoreError::RecordRefused { reason }) = refused else {
+        unreachable!()
+    };
+    assert!(
+        reason.contains(&format!(
+            "exceeds {} bytes ({} bytes stored)",
+            ratahq_store::MAX_AUTHORITY_HEAD_BYTES,
+            ratahq_store::MAX_AUTHORITY_HEAD_BYTES + 1
+        )),
+        "{reason}"
+    );
+    harness.teardown().await;
+}
+
+/// Replace `operator`'s stored head bytes in place as an earlier build's row: lift migration
+/// 0010's NOT VALID head bound, write, and add it back exactly as 0010 does. The digest
+/// witness is rewritten to match, as the earlier build wrote it; the revision is kept.
+async fn overwrite_head_bytes_as_older_build(
+    admin: &PgPool,
+    schema: &str,
+    operator: &OperatorPrincipal,
+    bytes: Vec<u8>,
+) -> Result<(), String> {
+    let mut older = admin.begin().await.map_err(|error| error.to_string())?;
+    let statements = [
+        format!(
+            "ALTER TABLE \"{schema}\".service_snapshots \
+             DROP CONSTRAINT service_snapshots_authority_head_bytes"
+        ),
+        format!(
+            "UPDATE \"{schema}\".service_snapshots SET snapshot_bytes = $1, \
+             snapshot_sha256 = $3 WHERE operator_principal = $2"
+        ),
+        format!(
+            "ALTER TABLE \"{schema}\".service_snapshots ADD CONSTRAINT \
+             service_snapshots_authority_head_bytes \
+             CHECK (octet_length(snapshot_bytes) <= 4096) NOT VALID"
+        ),
+    ];
+    let [drop, update, add] = statements;
+    sqlx::query(AssertSqlSafe(drop))
+        .execute(&mut *older)
+        .await
+        .map_err(|error| error.to_string())?;
+    let digest = bytes_sha256(&bytes);
+    let updated = sqlx::query(AssertSqlSafe(update))
+        .bind(bytes)
+        .bind(operator.as_str())
+        .bind(digest)
+        .execute(&mut *older)
+        .await
+        .map_err(|error| error.to_string())?;
+    if updated.rows_affected() != 1 {
+        return Err(format!("overwrote {} head rows", updated.rows_affected()));
+    }
+    sqlx::query(AssertSqlSafe(add))
+        .execute(&mut *older)
+        .await
+        .map_err(|error| error.to_string())?;
+    older.commit().await.map_err(|error| error.to_string())
+}
+
+/// The shared conformance check: an oversized stored head is refused by kind (an earlier
+/// build's format-10 composite as `LegacyCompositeHead`, anything else `RecordRefused`) and a
+/// composite within the bound is returned verbatim, exactly as the in-memory reference does.
+#[tokio::test]
+async fn oversized_stored_heads_are_refused_by_kind() {
+    let harness = required_harness().await;
+    let (admin, schema) = (harness.admin.clone(), harness.schema.clone());
+    ratahq_store::conformance::check_oversized_stored_heads_are_refused_by_kind(
+        &harness.store,
+        |operator, bytes| {
+            let (admin, schema) = (admin.clone(), schema.clone());
+            async move { overwrite_head_bytes_as_older_build(&admin, &schema, &operator, bytes).await }
+        },
+    )
+    .await
+    .unwrap();
+    harness.teardown().await;
+}
+
+/// A loopback TCP relay to the test database that counts the bytes the server sends, so a test
+/// can observe what one read transferred.
+async fn counting_relay(
+    upstream: (String, u16),
+) -> (u16, std::sync::Arc<std::sync::atomic::AtomicU64>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let received = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let counter = std::sync::Arc::clone(&received);
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            let Ok(server) = tokio::net::TcpStream::connect(upstream.clone()).await else {
+                continue;
+            };
+            let (mut client_read, mut client_write) = client.into_split();
+            let (mut server_read, mut server_write) = server.into_split();
+            tokio::spawn(async move {
+                let _ = tokio::io::copy(&mut client_read, &mut server_write).await;
+                let _ = server_write.shutdown().await;
+            });
+            let counter = std::sync::Arc::clone(&counter);
+            tokio::spawn(async move {
+                let mut buffer = vec![0u8; 16 * 1024];
+                while let Ok(read) = server_read.read(&mut buffer).await {
+                    if read == 0 {
+                        break;
+                    }
+                    counter.fetch_add(read as u64, Ordering::SeqCst);
+                    if client_write.write_all(&buffer[..read]).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    (port, received)
+}
+
+/// Test (a) of the R8 phase 6 review: a real-size format-10 composite (as an earlier build
+/// wrote it, far over the head bound) is refused as `LegacyCompositeHead`, the outcome start-up
+/// maps to `head-format` and re-initialisation, and an oversized non-composite still gets the
+/// size refusal. Neither read transfers the value: every byte the server sends during the read
+/// is counted through a relay and stays far below the stored size.
+#[tokio::test]
+async fn a_real_size_format_10_composite_is_refused_as_legacy_without_transfer() {
+    let harness = required_harness().await;
+    let operator = OperatorPrincipal::new("legacy-composite-read").unwrap();
+    harness
+        .store
+        .publish_head(&operator, &service_snapshot(b"small"), None)
+        .await
+        .unwrap();
+    let url = env::var("RATAHQ_TEST_DATABASE_URL").unwrap();
+    let options = PgConnectOptions::from_str(&url)
+        .unwrap()
+        .options([("search_path", harness.schema.as_str())]);
+    let upstream = (options.get_host().to_owned(), options.get_port());
+    let (port, received) = counting_relay(upstream).await;
+    let relayed =
+        PostgresStore::connect_runtime_with_options(options.clone().host("127.0.0.1").port(port))
+            .await
+            .unwrap();
+    // Warm the writer connection on the small head, so the measured read pays no start-up.
+    assert!(
+        relayed
+            .get_service_snapshot(&operator)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    let composite = support::legacy_format_10_composite(256 * 1024);
+    assert!(composite.len() > 1024 * 1024, "{}", composite.len());
+    let other = vec![0xaa; composite.len()];
+    let cases = [(composite.clone(), true), (other, false)];
+    for (bytes, legacy) in cases {
+        let stored_bytes = bytes.len() as u64;
+        overwrite_head_bytes_as_older_build(&harness.admin, &harness.schema, &operator, bytes)
+            .await
+            .unwrap();
+        let before = received.load(Ordering::SeqCst);
+        let read = relayed.get_service_snapshot(&operator).await;
+        let transferred = received.load(Ordering::SeqCst) - before;
+        if legacy {
+            assert_eq!(read, Err(StoreError::LegacyCompositeHead { stored_bytes }));
+            let message = read.unwrap_err().to_string();
+            assert!(message.contains("re-initialise"), "{message}");
+        } else {
+            assert!(
+                matches!(read, Err(StoreError::RecordRefused { .. })),
+                "{read:?}"
+            );
+        }
+        assert!(
+            transferred < 16 * 1024,
+            "the read of a {stored_bytes}-byte head transferred {transferred} bytes"
+        );
+    }
+    relayed.close().await;
     harness.teardown().await;
 }
 

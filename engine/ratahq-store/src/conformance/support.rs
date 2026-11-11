@@ -275,3 +275,26 @@ pub async fn journal_all<S: EngineArtifactStore>(
         }
     }
 }
+
+/// A format-10 sealed composite exactly as an earlier build's codec serialized it (compact
+/// JSON, wire field order, base64 component bytes), with `component_bytes` zero bytes in each
+/// of its four components, all-zero signatures and revision 1. Real composites carried the
+/// whole sealed state, so `component_bytes` of a few kilobytes models a realistic one well over
+/// [`crate::MAX_AUTHORITY_HEAD_BYTES`].
+pub fn legacy_format_10_composite(component_bytes: usize) -> Vec<u8> {
+    // Three zero bytes are four base64 `A`s; round up so the length is whole groups.
+    let component = "AAAA".repeat(component_bytes.div_ceil(3));
+    let signature = "00".repeat(64);
+    format!(
+        concat!(
+            r#"{{"format_version":10,"#,
+            r#""identity":{{"snapshot":"{component}","signature_hex":"{signature}"}},"#,
+            r#""registry":{{"snapshot":"{component}","signature_hex":"{signature}"}},"#,
+            r#""client_authority":"{component}","owner_grants":"{component}","#,
+            r#""binding_signature_hex":"{signature}","revision":1}}"#
+        ),
+        component = component,
+        signature = signature
+    )
+    .into_bytes()
+}
