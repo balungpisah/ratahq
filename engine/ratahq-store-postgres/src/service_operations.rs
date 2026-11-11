@@ -743,7 +743,8 @@ impl PostgresStore {
 }
 
 /// The head row, verified against its digest witness. One MVCC statement that never transfers
-/// an oversized historical or corrupt row.
+/// a row over [`MAX_AUTHORITY_HEAD_BYTES`](ratahq_store::MAX_AUTHORITY_HEAD_BYTES): an older
+/// deployment's composite or a corrupt row is refused before transfer.
 pub(crate) async fn read_service_snapshot<'e, E: sqlx::PgExecutor<'e>>(
     executor: E,
     operator: &str,
@@ -753,7 +754,7 @@ pub(crate) async fn read_service_snapshot<'e, E: sqlx::PgExecutor<'e>>(
          snapshot_sha256, revision FROM service_snapshots WHERE operator_principal = $1",
     )
     .bind(operator)
-    .bind(ratahq_store::MAX_SERVICE_SNAPSHOT_BYTES as i64)
+    .bind(ratahq_store::MAX_AUTHORITY_HEAD_BYTES as i64)
     .fetch_optional(executor)
     .await
     .map_err(read_failed)?;
@@ -762,7 +763,10 @@ pub(crate) async fn read_service_snapshot<'e, E: sqlx::PgExecutor<'e>>(
     };
     let bytes: Option<Vec<u8>> = row.try_get("snapshot_bytes").map_err(read_failed)?;
     let bytes = bytes.ok_or_else(|| StoreError::RecordRefused {
-        reason: "service snapshot exceeds the runtime capacity budget".to_owned(),
+        reason: format!(
+            "stored authority head exceeds {} bytes",
+            ratahq_store::MAX_AUTHORITY_HEAD_BYTES
+        ),
     })?;
     let digest: String = row.try_get("snapshot_sha256").map_err(read_failed)?;
     let revision: i64 = row.try_get("revision").map_err(read_failed)?;

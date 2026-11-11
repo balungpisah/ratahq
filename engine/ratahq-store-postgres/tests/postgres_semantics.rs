@@ -5970,7 +5970,7 @@ async fn oversized_historical_service_snapshot_is_refused_before_transfer() {
         "UPDATE \"{}\".service_snapshots SET snapshot_bytes = decode(repeat('aa', $1), 'hex') WHERE operator_principal = $2",
         harness.schema
     )))
-    .bind((ratahq_store::MAX_SERVICE_SNAPSHOT_BYTES + 1) as i32)
+    .bind((ratahq_store::MAX_AUTHORITY_HEAD_BYTES + 1) as i32)
     .bind(operator.as_str())
     .execute(&mut *older).await.unwrap();
     sqlx::query(AssertSqlSafe(format!(

@@ -721,6 +721,9 @@ pub trait ServiceStateStore: Send + Sync {
     }
 }
 
+/// The retired composite budget gate ([`MAX_SERVICE_SNAPSHOT_BYTES`]). No store write or read
+/// uses it any more ([`check_authority_head`](crate::check_authority_head) bounds the head); it
+/// stays only while `ratahq-service` still imports it.
 pub fn check_sealed_service_snapshot(snapshot: &SealedServiceSnapshot) -> Result<(), StoreError> {
     capacity::check_encoded_len_against_budget(
         snapshot.snapshot_bytes.len(),
