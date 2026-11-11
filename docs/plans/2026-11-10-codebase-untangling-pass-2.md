@@ -361,3 +361,15 @@ hardening (3, 4, 7, 8, 9).
   evidence above remain applicable. The independent contract/client review of
   `1915f98..11633cc` found no blocker or major issue. Step A is ready for main merge;
   the remaining continuation steps B–G are not admitted by this result.
+
+- **R8 phase 5 admission (2026-11-11).** Candidate `265228f` passed independent
+  startup, readback, and test reviews without blocker or major findings, then
+  all six gates: verify, workspace, PostgreSQL, process journey, identity
+  lifecycle, and layered verification. Merge `a7a84c1` has the same tree and
+  passed the merged-main workspace gate. Authority rows and the signed
+  format-11 head now provide durable authority; startup refuses old/headless
+  state and requires the integrity secret. Token readback is confirmed before
+  publication. Exact commits, log hashes, review limits, and the sandbox-only
+  interrupted attempt are in
+  [the phase 5 gate record](../records/2026-11-11-authority-row-cutover-gates.md).
+  Phase 6 deletion and phase 7 measurement remain pending.
