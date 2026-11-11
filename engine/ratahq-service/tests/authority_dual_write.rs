@@ -635,6 +635,77 @@ async fn load_refuses_more_token_rows_than_its_read_bound() {
     assert_presented_refusal(&store, stuffed, "token-ceiling").await;
 }
 
+/// Review M1: token rows sit outside the set digest. Two writers at the same revision that
+/// exchange the same assertion in the same second stage byte-identical heads and entity rows
+/// with different random tokens. The fenced writer must not accept the other's head as its
+/// own: it gets a conflict, installs nothing, and only the stored token works anywhere.
+#[tokio::test]
+async fn two_writers_with_identical_heads_but_different_tokens_do_not_both_install() {
+    let (store, _) = persisted().await;
+    let mut first = PersistedService::start(config(), store.clone())
+        .await
+        .unwrap();
+    let mut second = PersistedService::start(config(), store.clone())
+        .await
+        .unwrap();
+    assert_eq!(first.revision(), second.revision());
+    let jti = "two-writers-same-assertion";
+    let winner = try_exchange(&mut first, jti, NOW, 41).await.unwrap();
+    let head = view(&store.inner).await.head.unwrap();
+    let loser_before = second.state_fingerprint_for_test().unwrap();
+    let loser = try_exchange(&mut second, jti, NOW, 42).await;
+    match loser {
+        Err(ServiceError::PersistenceConflict { detail }) => {
+            assert!(detail.contains("other token rows"), "{detail}")
+        }
+        other => panic!("the fenced writer must conflict, got {other:?}"),
+    }
+    // The heads were byte-identical: the case the token check exists for.
+    assert_eq!(view(&store.inner).await.head.unwrap(), head);
+    assert_eq!(second.revision(), Some(SnapshotRevision(3)));
+    assert!(second.is_poisoned());
+
+    let scope = "management-onboard";
+    assert!(first.service().authorize(&winner, scope, NOW).is_ok());
+    let restarted = PersistedService::start(config(), store.clone())
+        .await
+        .unwrap();
+    assert_eq!(restarted.revision(), Some(SnapshotRevision(4)));
+    assert!(restarted.service().authorize(&winner, scope, NOW).is_ok());
+    // No service holds a token the store lacks: the loser's live state is exactly what it was
+    // before the attempt (its token was never installed), and the store holds only the
+    // winner's new token beside the fixture's one.
+    assert_eq!(second.state_fingerprint_for_test().unwrap(), loser_before);
+    assert_eq!(view(&store.inner).await.tokens.len(), 2);
+    assert!(second.service().authorize(&winner, scope, NOW).is_err());
+}
+
+/// Review M1, single writer: the commit with a token insert lands but its acknowledgement is
+/// lost. The readback finds the same head and this commit's token row, so the write reconciles,
+/// installs, and the token works now and after a restart.
+#[tokio::test]
+async fn a_lost_acknowledgement_with_a_token_insert_reconciles() {
+    let (store, _) = persisted().await;
+    let mut service = PersistedService::start(config(), store.clone())
+        .await
+        .unwrap();
+    store.fault.lock().unwrap().lose_next_ack = true;
+    let token = try_exchange(&mut service, "lost-ack-assertion", NOW, 43)
+        .await
+        .unwrap();
+    assert!(
+        !store.fault.lock().unwrap().lose_next_ack,
+        "the fault fired"
+    );
+    assert_eq!(service.revision(), Some(SnapshotRevision(4)));
+    assert!(!service.is_poisoned());
+    let scope = "management-onboard";
+    assert!(service.service().authorize(&token, scope, NOW).is_ok());
+    let restarted = PersistedService::start(config(), store).await.unwrap();
+    assert_eq!(restarted.revision(), Some(SnapshotRevision(4)));
+    assert!(restarted.service().authorize(&token, scope, NOW).is_ok());
+}
+
 /// One business-history row as a maintenance writer appends it; the store stamps the head
 /// revision it holds at the time (0 before genesis).
 fn history_row(id: &str) -> BusinessHistoryEvent {
@@ -904,6 +975,8 @@ struct Fault {
     snapshot_reads: usize,
     /// The order of the F4 probe and the head reads, as start-up issued them.
     reads: Vec<&'static str>,
+    /// The next `commit_authority` lands and then reports an unknown outcome.
+    lose_next_ack: bool,
 }
 
 #[derive(Clone)]
@@ -1033,7 +1106,14 @@ impl ServiceStateStore for FaultStore {
         operator: &OperatorPrincipal,
         commit: AuthorityCommit<'_>,
     ) -> Result<AtomicServiceOperationOutcome, StoreError> {
-        self.inner.commit_authority(operator, commit).await
+        let lose = std::mem::take(&mut self.fault.lock().unwrap().lose_next_ack);
+        let outcome = self.inner.commit_authority(operator, commit).await;
+        if lose && outcome.is_ok() {
+            return Err(StoreError::Backend {
+                reason: "connection lost after COMMIT was sent".to_owned(),
+            });
+        }
+        outcome
     }
     async fn authority_entities_page(
         &self,
@@ -1109,6 +1189,16 @@ async fn seed_token(service: &mut PersistedService<FaultStore>) {
 
 /// One real token exchange by the management client, with `jti`, at `now`.
 async fn exchange(service: &mut PersistedService<FaultStore>, jti: &str, now: u64, entropy: u8) {
+    let token = try_exchange(service, jti, now, entropy).await.unwrap();
+    assert!(token.starts_with("rt1_"));
+}
+
+async fn try_exchange(
+    service: &mut PersistedService<FaultStore>,
+    jti: &str,
+    now: u64,
+    entropy: u8,
+) -> Result<String, ServiceError> {
     let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"EdDSA","kid":"manager-key","typ":"JWT"}"#);
     let claims = URL_SAFE_NO_PAD.encode(
         serde_json::to_vec(&serde_json::json!({
@@ -1120,7 +1210,7 @@ async fn exchange(service: &mut PersistedService<FaultStore>, jti: &str, now: u6
     let input = format!("{header}.{claims}");
     let signature = common::signing_key(11).sign(input.as_bytes());
     let assertion = format!("{input}.{}", URL_SAFE_NO_PAD.encode(signature.to_bytes()));
-    let token = service
+    service
         .commit(|owner| {
             owner.exchange_client_assertion(
                 ClientAssertionRequest {
@@ -1133,8 +1223,7 @@ async fn exchange(service: &mut PersistedService<FaultStore>, jti: &str, now: u6
             )
         })
         .await
-        .unwrap();
-    assert!(token.access_token.starts_with("rt1_"));
+        .map(|outcome| outcome.access_token)
 }
 
 async fn install_management(service: &mut PersistedService<FaultStore>) {

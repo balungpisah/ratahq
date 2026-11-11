@@ -3883,6 +3883,7 @@ impl<S: Store> PersistedService<S> {
                     return self
                         .reconcile_existing_operation(
                             stored,
+                            rows,
                             operation,
                             original.as_ref(),
                             current_revision,
@@ -3951,7 +3952,21 @@ impl<S: Store> PersistedService<S> {
                         && found.revision == candidate_revision
                         && found.snapshot.snapshot_bytes == stored.snapshot_bytes =>
                 {
-                    return Ok(candidate_revision);
+                    return match self.token_rows_confirmed(rows, candidate_revision).await {
+                        Ok(true) => Ok(candidate_revision),
+                        Ok(false) => Err(ServiceError::PersistenceUnobservable {
+                            detail: format!(
+                                "atomic write failed ({last_error}); the store shows this head \
+                                 but not this commit's token rows"
+                            ),
+                        }),
+                        Err(error) => Err(ServiceError::PersistenceUnobservable {
+                            detail: format!(
+                                "atomic write failed ({last_error}) and the token readback \
+                                 failed: {error}"
+                            ),
+                        }),
+                    };
                 }
                 (Ok(None), Ok(Some(found))) if found.revision == current_revision => continue,
                 (Ok(None), Ok(None)) if current_revision.0 == 0 => continue,
@@ -3985,6 +4000,7 @@ impl<S: Store> PersistedService<S> {
     async fn reconcile_existing_operation(
         &self,
         stored: &SealedServiceSnapshot,
+        rows: CommitRowsView<'_>,
         operation: &OperationRecord,
         original: &OperationRecord,
         current_revision: SnapshotRevision,
@@ -4013,7 +4029,11 @@ impl<S: Store> PersistedService<S> {
             if found.as_ref().is_some_and(|found| {
                 found.revision == candidate_revision
                     && found.snapshot.snapshot_bytes == stored.snapshot_bytes
-            }) {
+            }) && self
+                .token_rows_confirmed(rows, candidate_revision)
+                .await
+                .unwrap_or(false)
+            {
                 return Ok(candidate_revision);
             }
         }
@@ -4022,6 +4042,60 @@ impl<S: Store> PersistedService<S> {
                 "exact operation exists at service revision {revision}, outside the staged lineage {current_revision}->{candidate_revision}"
             ),
         })
+    }
+
+    /// Whether the store holds exactly this commit's token rows at `revision`: every inserted
+    /// row present with the same MAC, every deleted verifier absent, each read in the same
+    /// snapshot as a head at `revision`. Token rows sit outside the set digest (design section
+    /// 6), so equal head bytes alone do not prove which tokens a commit wrote: two writers that
+    /// exchange the same assertion in the same second stage byte-identical heads and entity rows
+    /// with different random tokens. One bounded page read per token.
+    async fn token_rows_confirmed(
+        &self,
+        rows: CommitRowsView<'_>,
+        revision: SnapshotRevision,
+    ) -> Result<bool, StoreError> {
+        for token in rows.token_inserts {
+            match self.first_token_from(&token.verifier, revision).await? {
+                Some(found)
+                    if found.verifier == token.verifier
+                        && crate::authority_integrity::tags_equal(
+                            &found.row_mac,
+                            &token.row_mac,
+                        ) => {}
+                _ => return Ok(false),
+            }
+        }
+        for verifier in rows.token_deletes {
+            match self.first_token_from(verifier, revision).await? {
+                Some(found) if found.verifier == *verifier => return Ok(false),
+                _ => {}
+            }
+        }
+        Ok(true)
+    }
+
+    /// The first stored token row at or after `verifier`, `Ok(None)` past the last one; a head
+    /// other than `revision` in the page's snapshot is an error, never a confirmation.
+    async fn first_token_from(
+        &self,
+        verifier: &str,
+        revision: SnapshotRevision,
+    ) -> Result<Option<TokenRow>, StoreError> {
+        let after = verifier_predecessor(verifier);
+        let page = self
+            .store
+            .authority_tokens_page(&self.operator, after.as_deref(), 1)
+            .await?;
+        if page.revision != Some(revision) {
+            return Err(StoreError::Backend {
+                reason: format!(
+                    "the token readback saw head revision {:?}, not {revision}",
+                    page.revision
+                ),
+            });
+        }
+        Ok(page.rows.into_iter().next())
     }
 
     /// Persist exact sealed bytes while resolving acknowledgement ambiguity conservatively.
@@ -4061,11 +4135,28 @@ impl<S: Store> PersistedService<S> {
                     // The fence proves this call did not write, but another writer may have
                     // published the byte-identical candidate. Exact readback distinguishes that
                     // idempotent overlap from a divergent writer without weakening the fence.
+                    // Token rows sit outside the set digest: equal heads with different random
+                    // tokens are possible, so the overlap is this commit only if its token
+                    // rows are the stored ones.
                     return match self.store.get_service_snapshot(&self.operator).await {
                         Ok(Some(found))
                             if found.snapshot.snapshot_bytes == stored.snapshot_bytes =>
                         {
-                            Ok(found.revision)
+                            match self.token_rows_confirmed(rows, found.revision).await {
+                                Ok(true) => Ok(found.revision),
+                                Ok(false) => Err(ServiceError::PersistenceConflict {
+                                    detail: format!(
+                                        "complete-state write was fenced ({error}); another \
+                                         writer published the same head with other token rows"
+                                    ),
+                                }),
+                                Err(read_error) => Err(ServiceError::PersistenceConflict {
+                                    detail: format!(
+                                        "complete-state write was fenced ({error}); token \
+                                         readback was unavailable: {read_error}"
+                                    ),
+                                }),
+                            }
                         }
                         Ok(_) => Err(ServiceError::PersistenceConflict {
                             detail: error.to_string(),
@@ -4102,7 +4193,21 @@ impl<S: Store> PersistedService<S> {
 
             match self.store.get_service_snapshot(&self.operator).await {
                 Ok(Some(found)) if found.snapshot.snapshot_bytes == stored.snapshot_bytes => {
-                    return Ok(found.revision);
+                    return match self.token_rows_confirmed(rows, found.revision).await {
+                        Ok(true) => Ok(found.revision),
+                        Ok(false) => Err(ServiceError::PersistenceUnobservable {
+                            detail: format!(
+                                "complete-state write failed ({last_error}); the store shows \
+                                 this head but not this commit's token rows"
+                            ),
+                        }),
+                        Err(error) => Err(ServiceError::PersistenceUnobservable {
+                            detail: format!(
+                                "complete-state write failed ({last_error}) and the token \
+                                 readback failed: {error}"
+                            ),
+                        }),
+                    };
                 }
                 Ok(Some(found)) if Some(found.revision) != self.revision => {
                     return Err(ServiceError::PersistenceConflict {
@@ -4252,6 +4357,26 @@ fn unreadable(error: StoreError) -> ServiceError {
     ServiceError::DurableStateUnreadable {
         detail: error.to_string(),
     }
+}
+
+/// The 64-hex verifier immediately before `verifier` in byte order, as the exclusive cursor of
+/// a page that starts at `verifier`; `None` for the all-zero verifier (start from the first).
+fn verifier_predecessor(verifier: &str) -> Option<String> {
+    let mut digits: Vec<u8> = verifier.bytes().collect();
+    for digit in digits.iter_mut().rev() {
+        match *digit {
+            b'0' => *digit = b'f',
+            b'a' => {
+                *digit = b'9';
+                return String::from_utf8(digits).ok();
+            }
+            _ => {
+                *digit -= 1;
+                return String::from_utf8(digits).ok();
+            }
+        }
+    }
+    None
 }
 
 fn rows_refused(check: &'static str, detail: impl Into<String>) -> ServiceError {
@@ -4496,6 +4621,25 @@ async fn load_contribution_chain_head(
 #[cfg(test)]
 #[path = "staging_oracle_tests.rs"]
 mod staging_oracle_tests;
+
+#[cfg(test)]
+mod verifier_predecessor_tests {
+    use super::verifier_predecessor;
+
+    #[test]
+    fn the_predecessor_is_the_previous_64_hex_verifier() {
+        let of = |tail: &str| format!("{}{tail}", "7".repeat(64 - tail.len()));
+        assert_eq!(verifier_predecessor(&of("b1")), Some(of("b0")));
+        assert_eq!(verifier_predecessor(&of("b0")), Some(of("af")));
+        assert_eq!(verifier_predecessor(&of("a0")), Some(of("9f")));
+        assert_eq!(verifier_predecessor(&of("100")), Some(of("0ff")));
+        assert_eq!(verifier_predecessor(&"0".repeat(64)), None);
+        assert_eq!(
+            verifier_predecessor(&format!("{}1", "0".repeat(63))),
+            Some("0".repeat(64))
+        );
+    }
+}
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
