@@ -2953,8 +2953,7 @@ fn map_token_error(error: ServiceError) -> ApiError {
         ServiceError::CustodyRefused { .. }
         | ServiceError::StartRefused { .. }
         | ServiceError::AuthorityRowsRefused { .. }
-        | ServiceError::StateBindingInvalid { .. }
-        | ServiceError::StaleSealedState { .. } => ApiError::DependencyUnavailable,
+        | ServiceError::StateBindingInvalid { .. } => ApiError::DependencyUnavailable,
     }
 }
 
@@ -3001,9 +3000,9 @@ fn map_protected_error(error: ServiceError) -> ApiError {
                 },
             }
         }
-        ServiceError::CustodyRefused { .. }
-        | ServiceError::StateBindingInvalid { .. }
-        | ServiceError::StaleSealedState { .. } => ApiError::DependencyUnavailable,
+        ServiceError::CustodyRefused { .. } | ServiceError::StateBindingInvalid { .. } => {
+            ApiError::DependencyUnavailable
+        }
         ServiceError::GenesisRequired
         | ServiceError::GenesisApprovalMissing
         | ServiceError::GenesisApprovalMismatch
@@ -3375,9 +3374,6 @@ mod tests {
                 detail: "x".to_owned(),
             },
             ServiceError::StateBindingInvalid {
-                detail: "x".to_owned(),
-            },
-            ServiceError::StaleSealedState {
                 detail: "x".to_owned(),
             },
         ] {

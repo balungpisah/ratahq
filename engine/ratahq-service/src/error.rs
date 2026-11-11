@@ -127,15 +127,6 @@ pub enum ServiceError {
     #[error("durable state could not be read at start-up: {detail}")]
     DurableStateUnreadable { detail: String },
 
-    /// A sealed service state's revision is not the store's current revision.
-    ///
-    /// No longer constructed since the sealed composite was retired (R8 phase 6): start-up
-    /// refuses a head whose signed revision is not the store's as
-    /// [`ServiceError::AuthorityRowsRefused`] with check `head-revision`. The variant stays
-    /// so existing error mappings keep compiling.
-    #[error("the sealed service state is stale: {detail}")]
-    StaleSealedState { detail: String },
-
     /// The tenant and application registry refused. Carried through unchanged.
     #[error("registry refused: {0}")]
     Tenancy(#[from] ratahq_tenancy::TenancyError),

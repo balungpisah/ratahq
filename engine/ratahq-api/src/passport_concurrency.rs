@@ -309,13 +309,6 @@ impl ServiceStateStore for GatedStore {
             .registration_archives(operator, application_id, key_id, verifying_key)
             .await
     }
-    async fn put_registration_archive(
-        &self,
-        operator: &OperatorPrincipal,
-        archive: &RegistrationArchiveRecord,
-    ) -> Result<(), StoreError> {
-        self.inner.put_registration_archive(operator, archive).await
-    }
     async fn put_status_challenge(
         &self,
         operator: &OperatorPrincipal,
@@ -340,6 +333,67 @@ impl ServiceStateStore for GatedStore {
     ) -> Result<Option<StatusChallengeRecord>, StoreError> {
         self.inner
             .get_status_challenge(operator, challenge_id)
+            .await
+    }
+
+    async fn put_subject_session(
+        &self,
+        operator: &ratahq_engine::OperatorPrincipal,
+        session: &ratahq_store::SubjectSessionRecord,
+    ) -> Result<(), ratahq_store::StoreError> {
+        self.inner.put_subject_session(operator, session).await
+    }
+
+    async fn get_subject_session(
+        &self,
+        operator: &ratahq_engine::OperatorPrincipal,
+        verifier: &str,
+    ) -> Result<Option<ratahq_store::SubjectSessionRecord>, ratahq_store::StoreError> {
+        self.inner.get_subject_session(operator, verifier).await
+    }
+
+    async fn touch_subject_session(
+        &self,
+        operator: &ratahq_engine::OperatorPrincipal,
+        verifier: &str,
+        last_used_at_unix_seconds: u64,
+    ) -> Result<bool, ratahq_store::StoreError> {
+        self.inner
+            .touch_subject_session(operator, verifier, last_used_at_unix_seconds)
+            .await
+    }
+
+    async fn revoke_subject_session(
+        &self,
+        operator: &ratahq_engine::OperatorPrincipal,
+        verifier: &str,
+        reason: &str,
+        now_unix_seconds: u64,
+    ) -> Result<bool, ratahq_store::StoreError> {
+        self.inner
+            .revoke_subject_session(operator, verifier, reason, now_unix_seconds)
+            .await
+    }
+
+    async fn revoke_subject_session_family(
+        &self,
+        operator: &ratahq_engine::OperatorPrincipal,
+        family: &str,
+        reason: &str,
+        now_unix_seconds: u64,
+    ) -> Result<u64, ratahq_store::StoreError> {
+        self.inner
+            .revoke_subject_session_family(operator, family, reason, now_unix_seconds)
+            .await
+    }
+
+    async fn purge_subject_sessions(
+        &self,
+        operator: &ratahq_engine::OperatorPrincipal,
+        before_unix_seconds: u64,
+    ) -> Result<u64, ratahq_store::StoreError> {
+        self.inner
+            .purge_subject_sessions(operator, before_unix_seconds)
             .await
     }
 }
@@ -412,6 +466,17 @@ impl ContributionLedgerStore for GatedStore {
             self.gate.release.acquire().await.unwrap().forget();
         }
         result
+    }
+
+    async fn contribution_scope_claims(
+        &self,
+        operator: &ratahq_engine::OperatorPrincipal,
+        scope_key: &str,
+        limit: u16,
+    ) -> Result<Vec<ratahq_store::StoredContributionRecord>, ratahq_store::StoreError> {
+        self.inner
+            .contribution_scope_claims(operator, scope_key, limit)
+            .await
     }
 }
 
