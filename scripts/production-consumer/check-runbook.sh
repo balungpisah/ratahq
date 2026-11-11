@@ -31,6 +31,10 @@ validate_runbook() {
         '/api/v1/management/clients/\{client_id\}/lifecycle' \
         'previously valid assertion and token refuse' \
         'positive `max_assertion_replays` and `max_tokens`' \
+        '`authority_integrity` secret that keys the authority-row MACs' \
+        '`identity_snapshot` and `registry_snapshot` are retired' \
+        'repin the custody bundle digest' \
+        're-initialisation, and no migration or compatibility decoder exists' \
         'Cleanup is part of the same atomic' \
         'Raw HTTP request inputs and submitted' \
         'pre-existing generic input, manifest, or' \

@@ -29,6 +29,11 @@ the start and names the failing check.
 
 The `authority_integrity` custody secret is mandatory: without it the service does not start.
 Do not change or remove it while the database holds rows; the rows would no longer verify.
+The composite-snapshot secrets `identity_snapshot` and `registry_snapshot` are retired; a
+custody bundle that still names either is refused by name until the key is removed and the
+bundle's digest is repinned in `runtime.json` (the 2026-11-11 entry under "Stored-format
+cutovers start a fresh ledger" below gives the exact step). The head in `service_snapshots` is at most 4,096
+bytes (migration 0010).
 
 A database written before this change (a composite snapshot, or the dual-write rows of the
 previous build) does not start and names re-initialisation. Initialise the development
@@ -615,6 +620,38 @@ A v9 database or snapshot cannot be upgraded in place: regenerate bootstrap with
 `ratahq-api init` and re-onboard consumers against a fresh ledger. Only client
 authority v12 and owner grants v1 restore; every other version is refused.
 No compatibility decoder or migration path is provided.
+
+2026-11-11: authority rows replace the sealed composite (R8 phases 5 and 6), a further
+fresh-ledger cutover. `service_snapshots` holds only the signed format-11 authority head, at
+most 4,096 bytes; migration `0010_authority_head_bound.sql`, applied by the `migrate` service on
+`up`, adds a `NOT VALID` CHECK with that bound. The custody secrets `identity_snapshot` and
+`registry_snapshot` are retired, and a custody bundle that still names either is refused by
+name; `authority_integrity` is mandatory. `ratahq-api init` writes seven secrets. A database
+written by an earlier build does not start and names re-initialisation. To roll while keeping
+`runtime/` (and with it the manager, demo and workload credentials and the approved packages),
+on the host in `deploy/development`, as the owner of `runtime/`:
+
+```sh
+python3 - <<'PY'
+import hashlib, json, pathlib, secrets
+custody = pathlib.Path("runtime/custody.json")
+runtime = pathlib.Path("runtime/runtime.json")
+bundle = json.loads(custody.read_text())
+for retired in ("identity_snapshot", "registry_snapshot"):
+    bundle.pop(retired, None)
+# Only for a database that is being reset: a fresh secret makes existing rows unverifiable.
+bundle.setdefault("authority_integrity", secrets.token_hex(32))
+custody.write_text(json.dumps(bundle, indent=2) + "\n")
+config = json.loads(runtime.read_text())
+config["custody_bundle"]["sha256"] = hashlib.sha256(custody.read_bytes()).hexdigest()
+runtime.write_text(json.dumps(config, indent=2) + "\n")
+print("custody bundle repinned")
+PY
+```
+
+It prints no secret value. Then reset the ledger with the backup, `down`, `volume rm` and `up`
+sequence below and re-onboard every package. Regenerating `runtime/` with `ratahq-api init`
+instead (see the end of this section) produces a bundle that is already correct.
 
 `scripts/development/rehearse-version-compatibility.sh`
 proves that both directions fail closed whenever the base revision (`RATAHQ_VERSION_BASE`, default

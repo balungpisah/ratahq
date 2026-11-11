@@ -220,11 +220,10 @@ jobs:
           echo "$PWD/.ci-python/bin" >> "$GITHUB_PATH"
       - name: Python dependency checker regressions
         run: python3 scripts/test_check_python_dependencies.py
-      - name: Snapshot upgrade preflight and benchmark helper checks
+      - name: Benchmark helper checks
         run: |
           python3 scripts/production-consumer/benchmark-concurrency.py --self-test
           python3 scripts/production-consumer/test_profile_concurrency.py
-          python3 scripts/production-consumer/test_snapshot_capacity_preflight.py
       - name: Exact named Rust test gate regressions
         run: python3 scripts/production-consumer/test_run_named_test.py
       - name: Complete production-consumer gate set
