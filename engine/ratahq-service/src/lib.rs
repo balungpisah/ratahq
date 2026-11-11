@@ -295,7 +295,5 @@ pub use room_moderation_projection::{
 };
 pub use service::{
     IdentityMembershipProvisioning, InstanceId, LocalGenesisApproval, ProvisionedInvitation,
-    ProvisionedMembership, RataHqService, SealedServiceState, ServiceConfig,
+    ProvisionedMembership, RataHqService, ServiceConfig,
 };
-
-pub mod snapshot_capacity;

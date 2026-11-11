@@ -573,14 +573,34 @@ mod tests {
         assert!(custody.authority_integrity().is_some());
     }
 
+    /// The five authority-integrity sub-keys are derived from one secret under distinct
+    /// labels, so each differs from every other, from the secret itself and from the published
+    /// state-binding key: a shared label would let a row MAC stand in for a head tag.
     #[test]
-    fn every_published_key_differs_from_every_other() {
-        let custody = ServiceCustody::establish(material()).unwrap();
-        let published = custody.published_verification_keys();
-        let keys = [published.state_binding_hex];
+    fn every_derived_authority_integrity_key_differs_from_every_other() {
+        use crate::authority_integrity::{
+            HEAD_KEY_INFO, ROW_KEY_INFO, TERM_KEY_INFO, TOKEN_KEY_INFO, WITNESS_KEY_INFO,
+        };
+        let material = material();
+        let secret = material.authority_integrity.unwrap();
+        let custody = ServiceCustody::establish(material).unwrap();
+        let state_binding =
+            hex::decode(custody.published_verification_keys().state_binding_hex).unwrap();
+        let mut keys: Vec<Vec<u8>> = [
+            ROW_KEY_INFO,
+            TERM_KEY_INFO,
+            HEAD_KEY_INFO,
+            TOKEN_KEY_INFO,
+            WITNESS_KEY_INFO,
+        ]
+        .into_iter()
+        .map(|info| hmac_sha256(&secret, info).to_vec())
+        .collect();
+        keys.push(secret.to_vec());
+        keys.push(state_binding);
         for (index, key) in keys.iter().enumerate() {
             for other in keys.iter().skip(index + 1) {
-                assert_ne!(key, other);
+                assert_ne!(key, other, "two custody keys coincide");
             }
         }
     }

@@ -25,12 +25,6 @@ pub(crate) mod bytes {
         ))
     }
 
-    pub(crate) fn deserialize_into<'de, D: Deserializer<'de>, B: From<Vec<u8>>>(
-        deserializer: D,
-    ) -> Result<B, D::Error> {
-        deserialize(deserializer).map(B::from)
-    }
-
     pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
     ) -> Result<Vec<u8>, D::Error> {

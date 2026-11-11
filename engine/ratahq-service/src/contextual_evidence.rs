@@ -109,8 +109,7 @@ impl ContextualEvidenceCatalog {
     }
 }
 
-/// The established serving configuration. Built once in `RataHqService::start` and again in
-/// `restore_sealed`; deliberately not serialized because it is operator config, not state.
+/// The established serving configuration. Built once in `RataHqService::start`; deliberately not serialized because it is operator config, not state.
 pub struct ContextualEvidence {
     /// Signer/governor/attestation material for opening an authenticated ledger view.
     keys: EvidenceKeyRegistry,

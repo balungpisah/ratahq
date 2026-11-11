@@ -6,9 +6,10 @@
 //! crates closed for their own state. So the whole state gets the same treatment: its own
 //! signing domain, its own key, and no public path that accepts unsigned bytes.
 //!
-//! The construction mirrors `ratahq_identity::snapshot` deliberately, including the
-//! length-prefixed canonical message and `verify_strict`. A second, subtly different
-//! implementation of the same thing is a place for the two to disagree.
+//! The format-11 authority head signs with this key under its own domain
+//! (`authority_integrity::HEAD_SIGNATURE_DOMAIN`). The legacy four-component binding message
+//! below is test-only: it is the attack input proving an old composite signature by the same
+//! key cannot authenticate a head.
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 
@@ -271,11 +272,14 @@ mod tests {
             ratahq_engine::admission::RECEIPT_AUDIT_DIGEST_DOMAIN.as_bytes(),
             ratahq_engine::roster::CONTROL_AUTHORITY_SIGNING_DOMAIN.as_bytes(),
             // ratahq-identity
-            ratahq_identity::snapshot::REGISTER_SNAPSHOT_SIGNING_DOMAIN.as_bytes(),
+            // The retired identity snapshot signing domain (R8 phase 6): signatures under it
+            // remain in old stores, so no live domain may reuse it.
+            b"ratahq:identity:register-snapshot:v1",
             ratahq_identity::provider_verify::PROVIDER_SUBJECT_DIGEST_DOMAIN.as_bytes(),
             b"ratahq-identity/handle-key-commitment/v1",
             // ratahq-tenancy
-            ratahq_tenancy::snapshot::REGISTRY_SNAPSHOT_SIGNING_DOMAIN.as_bytes(),
+            // The retired registry snapshot signing domain, kept distinct for the same reason.
+            b"ratahq:tenancy:registry-snapshot:v2",
             ratahq_tenancy::genesis::GENESIS_REGISTRY_PLAN_DIGEST_DOMAIN.as_bytes(),
         ];
         for (index, domain) in domains.iter().enumerate() {
