@@ -5925,17 +5925,121 @@ async fn oversized_historical_service_snapshot_is_refused_before_transfer() {
         .unwrap();
     // Model a row written by an older deployment. Create its bytes server-side;
     // the new adapter must return a capacity refusal, not transfer then hash them.
+    // Migration 0010's head bound is NOT VALID, so such a row survives it: lift the
+    // constraint, write the row, and add the constraint back exactly as 0010 does.
+    let mut older = harness.admin.begin().await.unwrap();
+    sqlx::query(AssertSqlSafe(format!(
+        "ALTER TABLE \"{}\".service_snapshots DROP CONSTRAINT service_snapshots_authority_head_bytes",
+        harness.schema
+    )))
+    .execute(&mut *older)
+    .await
+    .unwrap();
     sqlx::query(AssertSqlSafe(format!(
         "UPDATE \"{}\".service_snapshots SET snapshot_bytes = decode(repeat('aa', $1), 'hex') WHERE operator_principal = $2",
         harness.schema
     )))
     .bind((ratahq_store::MAX_SERVICE_SNAPSHOT_BYTES + 1) as i32)
     .bind(operator.as_str())
-    .execute(&harness.admin).await.unwrap();
+    .execute(&mut *older).await.unwrap();
+    sqlx::query(AssertSqlSafe(format!(
+        "ALTER TABLE \"{}\".service_snapshots ADD CONSTRAINT service_snapshots_authority_head_bytes \
+         CHECK (octet_length(snapshot_bytes) <= 4096) NOT VALID",
+        harness.schema
+    )))
+    .execute(&mut *older)
+    .await
+    .unwrap();
+    older.commit().await.unwrap();
     assert!(matches!(
         harness.store.get_service_snapshot(&operator).await,
         Err(StoreError::RecordRefused { .. })
     ));
+    harness.teardown().await;
+}
+
+/// The head row is bounded twice. Through the adapter the store's own bound
+/// (`ratahq_store::check_authority_head`) fires first: an oversized head is `RecordRefused`
+/// before any SQL runs and the stored head is untouched. A write that goes around the
+/// adapter meets migration 0010's CHECK (SQLSTATE 23514). The CHECK is `NOT VALID`, so the
+/// migration never scanned existing rows.
+#[tokio::test]
+async fn an_oversized_authority_head_is_refused_by_the_store_bound_and_the_database() {
+    let harness = required_harness().await;
+    let operator = OperatorPrincipal::new("authority-head-bound").unwrap();
+    let bound = ratahq_store::MAX_AUTHORITY_HEAD_BYTES;
+    let at_bound = service_snapshot(&vec![b'h'; bound]);
+    let over = service_snapshot(&vec![b'h'; bound + 1]);
+    assert_eq!(
+        harness
+            .store
+            .publish_head(&operator, &at_bound, None)
+            .await
+            .unwrap(),
+        SnapshotRevision(1)
+    );
+    let stored = harness.store.get_service_snapshot(&operator).await.unwrap();
+    assert!(matches!(
+        harness
+            .store
+            .publish_head(&operator, &over, Some(SnapshotRevision(1)))
+            .await,
+        Err(StoreError::RecordRefused { .. })
+    ));
+    assert_eq!(
+        harness.store.get_service_snapshot(&operator).await.unwrap(),
+        stored
+    );
+
+    let schema = &harness.schema;
+    for statement in [
+        format!(
+            "UPDATE \"{schema}\".service_snapshots SET snapshot_bytes = $1 \
+             WHERE operator_principal = $2"
+        ),
+        format!(
+            "INSERT INTO \"{schema}\".service_snapshots \
+             (snapshot_bytes, operator_principal, snapshot_sha256, revision) \
+             VALUES ($1, $2 || '-other', 'sha256:' || repeat('a', 64), 1)"
+        ),
+    ] {
+        let error = sqlx::query(AssertSqlSafe(statement.clone()))
+            .bind(&over.snapshot_bytes)
+            .bind(operator.as_str())
+            .execute(&harness.admin)
+            .await
+            .unwrap_err();
+        let database = error.as_database_error().unwrap();
+        assert_eq!(database.code().as_deref(), Some("23514"), "{statement}");
+        assert_eq!(
+            database.constraint(),
+            Some("service_snapshots_authority_head_bytes"),
+            "{statement}"
+        );
+    }
+    // A head at the bound passes the database too.
+    sqlx::query(AssertSqlSafe(format!(
+        "UPDATE \"{schema}\".service_snapshots SET snapshot_bytes = $1 WHERE operator_principal = $2"
+    )))
+    .bind(&at_bound.snapshot_bytes)
+    .bind(operator.as_str())
+    .execute(&harness.admin)
+    .await
+    .unwrap();
+    assert_eq!(
+        harness.store.get_service_snapshot(&operator).await.unwrap(),
+        stored
+    );
+    let validated: bool = sqlx::query_scalar(
+        "SELECT convalidated FROM pg_constraint \
+         WHERE conname = 'service_snapshots_authority_head_bytes' \
+         AND conrelid = format('%I.service_snapshots', $1::text)::regclass",
+    )
+    .bind(schema)
+    .fetch_one(&harness.admin)
+    .await
+    .unwrap();
+    assert!(!validated, "migration 0010 must add the bound NOT VALID");
     harness.teardown().await;
 }
 
