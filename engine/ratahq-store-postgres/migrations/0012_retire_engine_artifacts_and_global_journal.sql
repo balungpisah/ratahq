@@ -22,3 +22,14 @@ DELETE FROM journal WHERE tenant_id IS NULL;
 ALTER TABLE journal
     ALTER COLUMN tenant_id SET NOT NULL,
     ALTER COLUMN tenant_sequence SET NOT NULL;
+
+COMMENT ON COLUMN journal.tenant_id IS
+    'Partition of the event, mirroring event->>''tenant_id''. Every journal event belongs to '
+    'one tenant; written with tenant_sequence in the same statement as the journal append.';
+COMMENT ON COLUMN journal.tenant_sequence IS
+    'Gapless per-tenant position of the event in commit order, assigned transactionally as '
+    'COALESCE(MAX(tenant_sequence), 0) + 1 over the same tenant_id. Two equal high waters for '
+    'one tenant attest to the identical tenant history.';
+COMMENT ON COLUMN journal."sequence" IS
+    'Store-wide append order, assigned as MAX + 1 in the appending transaction. Not gapless '
+    'since migration 0012 deleted the tenant-less rows; no reader verifies it as a coordinate.';

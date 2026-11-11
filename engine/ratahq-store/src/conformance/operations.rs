@@ -4,9 +4,9 @@
 use ratahq_engine::OperatorPrincipal;
 
 use super::support::{
-    Ctx, Outcome, WITNESS_TENANT, commit_operation, commit_operation_with_history, history_event,
-    operation, operator, projection_query, publish_head, record, sealed, tenant_journal_all,
-    workload, write,
+    Ctx, JournalTotals, JournalWitness, Outcome, WITNESS_TENANT, commit_operation,
+    commit_operation_with_history, history_event, journal_witness, operation, operator,
+    projection_query, publish_head, record, sealed, workload, write,
 };
 use crate::{
     AtomicServiceOperationOutcome, AuthorityStartProbe, BusinessEventKind, BusinessHistoryWrite,
@@ -17,14 +17,20 @@ use crate::{
 };
 
 /// What a refused or replayed commit must leave alone besides the head and the ledger: the
-/// witness tenant's evidence stream (authority commits journal nothing) and the operator's
-/// start probe (no receipt and no history row lands).
-async fn untouched<S: Store>(
+/// witness tenant's evidence stream and the whole journal's totals (authority commits journal
+/// nothing) and the operator's start probe (no receipt and no history row lands).
+async fn untouched<S: Store + JournalWitness>(
     store: &S,
     principal: &OperatorPrincipal,
-) -> Result<(Vec<TenantJournalRecord>, AuthorityStartProbe), String> {
+) -> Result<
+    (
+        (Vec<TenantJournalRecord>, JournalTotals),
+        AuthorityStartProbe,
+    ),
+    String,
+> {
     Ok((
-        tenant_journal_all(store, WITNESS_TENANT).await?,
+        journal_witness(store).await?,
         store
             .authority_start_probe(principal)
             .await
@@ -40,7 +46,9 @@ fn committed(outcome: &AtomicServiceOperationOutcome, revision: u64) -> bool {
 /// the original revision and writes nothing; a stale ledger count refuses without effect; a
 /// different meaning under the key is an idempotency conflict; repeated claim keys append a
 /// new version rather than replacing the old one.
-pub async fn check_atomic_records_are_fenced_exact_and_replay_safe<S: Store>(store: &S) -> Outcome {
+pub async fn check_atomic_records_are_fenced_exact_and_replay_safe<S: Store + JournalWitness>(
+    store: &S,
+) -> Outcome {
     let principal = operator("operator-principal")?;
     let initial = sealed(b"complete-service-state");
     ensure_eq!(
@@ -423,7 +431,9 @@ pub async fn check_contribution_reads_select_scope_versions<S: Store>(store: &S)
 
 /// The contract binds a `(kind, record_key)` to the scope of its first version: a later
 /// version, in a later commit or the same batch, under another scope refuses the whole commit.
-pub async fn check_record_key_is_bound_to_one_scope<S: Store>(store: &S) -> Outcome {
+pub async fn check_record_key_is_bound_to_one_scope<S: Store + JournalWitness>(
+    store: &S,
+) -> Outcome {
     const KEY: &str = "tenant\u{1f}application\u{1f}claim";
     const SCOPE: &str = "tenant\u{1f}application\u{1f}subject";
     const OTHER: &str = "tenant\u{1f}application\u{1f}other-subject";
@@ -553,7 +563,9 @@ pub async fn check_record_key_is_bound_to_one_scope<S: Store>(store: &S) -> Outc
 
 /// Operation keys and identifiers are operator-partitioned, exact (opaque result bytes,
 /// NUL included) and unique per operator; expiry releases both on a later commit.
-pub async fn check_operations_are_operator_partitioned_and_pruned<S: Store>(store: &S) -> Outcome {
+pub async fn check_operations_are_operator_partitioned_and_pruned<S: Store + JournalWitness>(
+    store: &S,
+) -> Outcome {
     let operator_a = operator("operator-a")?;
     let operator_b = operator("operator-b")?;
     let initial = sealed(b"initial");
@@ -938,7 +950,9 @@ pub async fn check_expired_operation_key_neither_replays_nor_conflicts<S: Store>
 
 /// Exact replay is resolved from the committed key and fingerprint alone: the incoming
 /// operation id and stale fences cannot change it, and it releases no unrelated expired id.
-pub async fn check_replay_does_not_release_an_unrelated_expired_operation_id<S: Store>(
+pub async fn check_replay_does_not_release_an_unrelated_expired_operation_id<
+    S: Store + JournalWitness,
+>(
     store: &S,
 ) -> Outcome {
     let principal = operator("operator-replay-retention")?;
@@ -965,10 +979,13 @@ pub async fn check_replay_does_not_release_an_unrelated_expired_operation_id<S: 
         .await
         .ctx("seed commit")?;
     }
-    let head_before = store
-        .tenant_journal_head(WITNESS_TENANT)
-        .await
-        .ctx("journal head")?;
+    let head_before = (
+        store
+            .tenant_journal_head(WITNESS_TENANT)
+            .await
+            .ctx("journal head")?,
+        store.journal_totals().await?,
+    );
     // Authority commits do not journal, so the journal head alone cannot witness "no write":
     // the stored head (bytes and revision) and the start probe (receipt and history
     // revisions) are read before and after as well.
@@ -1004,10 +1021,13 @@ pub async fn check_replay_does_not_release_an_unrelated_expired_operation_id<S: 
         "replay releases no unrelated expired id"
     );
     ensure_eq!(
-        store
-            .tenant_journal_head(WITNESS_TENANT)
-            .await
-            .ctx("journal head")?,
+        (
+            store
+                .tenant_journal_head(WITNESS_TENANT)
+                .await
+                .ctx("journal head")?,
+            store.journal_totals().await?,
+        ),
         head_before,
         "replay journals nothing"
     );
@@ -1075,7 +1095,9 @@ pub async fn check_replay_does_not_release_an_unrelated_expired_operation_id<S: 
 
 /// Replay is decided before any history or archive preflight: an exact repeat that carries the
 /// already committed history event and filing archive is `Existing` and writes nothing.
-pub async fn check_replay_precedes_history_and_archive_preflight<S: Store>(store: &S) -> Outcome {
+pub async fn check_replay_precedes_history_and_archive_preflight<S: Store + JournalWitness>(
+    store: &S,
+) -> Outcome {
     let principal = operator("operator-replay-order")?;
     let snapshot = sealed(b"replay-order");
     publish_head(store, &principal, &snapshot, None)

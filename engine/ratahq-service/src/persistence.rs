@@ -4687,9 +4687,11 @@ async fn read_authority_rows<S: Store>(
 /// 4. the set's count and head tag verify before any token is admitted; tokens verify and stay
 ///    within their verified per-client bounds; only then do the loaders finish;
 /// 5. the token bounds of the loaded policy hold;
-/// 6. after the last page, the contribution chain head is read and must match the head's
-///    scalars, and then the deciding probe is read, the last read of the attempt: no history
-///    row and no receipt present then may be above the verified head (F4). A failure of step 6
+/// 6. after the last page, the contribution chain head is read, then the deciding probe, the
+///    last read of the attempt. They are judged in this order: no history row above the
+///    verified head (`history-revision`), no receipt above it (`operation-revision`), then the
+///    chain head matches the head's scalars; so a store with both a newer receipt and a chain
+///    mismatch reports the receipt. Any failure of step 6, the chain mismatch included,
 ///    re-reads the head: a head that moved is a commit that landed after the pages, and the
 ///    load restarts from it; an unmoved head makes the failure a refusal.
 ///
@@ -4759,7 +4761,8 @@ async fn load_authority<S: Store>(
 }
 
 /// Step 6 of [`load_authority`] over a verified load at `head`: the contribution chain head,
-/// then the deciding F4 probe, read in that order as the attempt's last two reads.
+/// then the deciding F4 probe, read in that order as the attempt's last two reads, and judged
+/// history first, receipts second, the chain third.
 async fn final_refusal<S: Store>(
     store: &S,
     operator: &ratahq_engine::OperatorPrincipal,
@@ -4806,6 +4809,44 @@ mod staging_oracle_tests;
 #[cfg(test)]
 mod receipt_revision_tests {
     use super::*;
+
+    /// The service refuses to stage past `MAX_AUTHORITY_REVISION` before it stages anything:
+    /// at the ceiling the next command is `PersistenceFailed` and the store is untouched. The
+    /// installed revision is set directly (no sequence of commits climbs that far in a test).
+    #[tokio::test]
+    #[allow(clippy::unwrap_used)]
+    async fn the_service_refuses_to_stage_past_the_revision_ceiling() {
+        use crate::test_fixtures::{ATTEMPT, NOW, config, initial_management_authority, plan};
+        use ratahq_store::ServiceStateStore;
+        let store = ratahq_store::InMemoryStore::new_with_clock(NOW);
+        let mut service = PersistedService::start(config(), store.clone())
+            .await
+            .unwrap();
+        service
+            .genesis(
+                plan(),
+                ratahq_tenancy::domain::AttemptId::new(ATTEMPT).unwrap(),
+                ratahq_tenancy::domain::UnixSeconds(NOW),
+            )
+            .await
+            .unwrap();
+        let operator = ratahq_engine::OperatorPrincipal::new(config().operator.as_str()).unwrap();
+        let durable = store.get_service_snapshot(&operator).await.unwrap();
+        service.revision = Some(SnapshotRevision(ratahq_store::MAX_AUTHORITY_REVISION));
+        let refused = service
+            .commit(|owner| {
+                owner.install_initial_management_authority(initial_management_authority())
+            })
+            .await;
+        assert!(
+            matches!(&refused, Err(ServiceError::PersistenceFailed { detail }) if detail.contains("cannot be advanced")),
+            "{refused:?}"
+        );
+        assert_eq!(
+            store.get_service_snapshot(&operator).await.unwrap(),
+            durable
+        );
+    }
 
     fn receipts_at(revision: u64) -> ratahq_store::AuthorityStartProbe {
         ratahq_store::AuthorityStartProbe {

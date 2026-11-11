@@ -5994,8 +5994,12 @@ mod tests {
         let manifest = ledger.seal_state_manifest(&sign).await.unwrap();
 
         // A service authority commit between seal and verify: the kind of commit that, as the
-        // retired composite service write, used to advance the manifest's bound coordinate.
+        // retired composite service write, used to advance the manifest's bound coordinate. It
+        // now journals nothing at all.
+        let journal_at_seal = store.journal_len_for_test().unwrap();
+        assert_eq!(journal_at_seal, (1, 1));
         commit_service_head(&store).await;
+        assert_eq!(store.journal_len_for_test().unwrap(), journal_at_seal);
 
         // A foreign tenant's evidence commit: same journal, different partition.
         let mut envelope_b = envelope("actor-1", "idem-foreign");
@@ -6015,16 +6019,18 @@ mod tests {
             .await
             .unwrap();
 
-        // Two commits landed after the seal; tenant-1's evidence revision did not move.
+        // Two commits landed after the seal and the shared journal really advanced (the foreign
+        // record took the next store-wide sequence); tenant-1's evidence revision did not move.
         let sealed: EvidenceStateManifest = serde_json::from_slice(&manifest).unwrap();
         assert_eq!(sealed.tenant_evidence_revision, 1);
+        assert_eq!(store.journal_len_for_test().unwrap(), (2, 2));
         assert_eq!(store.tenant_journal_head("tenant-1").await.unwrap(), 1);
         assert_eq!(store.tenant_journal_head("tenant-2").await.unwrap(), 1);
 
         ledger
             .verify_state_manifest(&manifest)
             .await
-            .expect("foreign and store-global commits must not stale the manifest");
+            .expect("foreign and authority commits must not stale the manifest");
 
         // Resealing now yields the identical manifest: the sealed identity is stable under
         // unrelated commits, which is what lets a derivation-time snapshot survive to the
@@ -6093,13 +6099,16 @@ mod tests {
                 .unwrap();
         }
         commit_service_head(&store).await;
+        // The shared journal grew by the three foreign rows (the authority commit added none);
+        // tenant-1's stream did not move.
+        assert_eq!(store.journal_len_for_test().unwrap(), (4, 4));
         assert_eq!(store.tenant_journal_head("tenant-2").await.unwrap(), 3);
         assert_eq!(store.tenant_journal_head("tenant-1").await.unwrap(), 1);
 
         // Reopen over the grown journal: tenant-1 sees exactly its own history.
         let reopened = DurableEvidenceLedger::open(store.clone(), keys, tenant(), clock_at(NOW))
             .await
-            .expect("foreign and store-global commits must not fail tenant-1's rebuild");
+            .expect("foreign and authority commits must not fail tenant-1's rebuild");
         assert_eq!(reopened.view().record_count(), 1);
         assert!(reopened.view().status(&event_ref("event-1")).is_some());
         assert!(

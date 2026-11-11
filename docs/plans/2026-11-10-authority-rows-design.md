@@ -389,7 +389,8 @@ On any mismatch nothing is installed or published, and there is no fallback to a
 
 - `AuthorityRowInvalid { collection, key }`
 - `AuthoritySetMismatch { expected_count, found_count }`
-- `StaleSealedState`
+- `StaleSealedState` (deleted in R8 phase 6b, never constructed: a head at another revision
+  refuses as `AuthorityRowsRefused` with check `head-revision`)
 - `StateBindingInvalid`
 
 ## 5. Start-up, restore, genesis
@@ -675,7 +676,10 @@ Must-fix before phase 3:
   deciding probe is now the last read of an accepted attempt, after the last page and the
   contribution chain head (and, without a head, after the emptiness reads); a failure there
   re-reads the head, and a moved head restarts the load within the three attempts while an
-  unmoved one refuses. The guarantee: every receipt or history row present when that final
+  unmoved one refuses. The contribution-chain check moved with it: it is read just before
+  the final probe and judged after it, so the final checks report `history-revision`, then
+  `operation-revision`, then a chain mismatch, and a chain mismatch also re-reads the head
+  and may restart instead of refusing at once. The guarantee: every receipt or history row present when that final
   probe runs, which is after the last page read, is at or below the verified head; a change
   after the final probe is outside the start-up check. The first probe still refuses early. Like the history check, this narrows the class and does not close it: `service_revision`
   and the receipt are not authenticated (`result_sha256` is a plain hash), so an adversary who

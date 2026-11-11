@@ -1190,6 +1190,108 @@ async fn a_receipt_that_appears_after_the_first_probe_refuses_a_headless_start()
     assert_presented_refusal(&store, headless, "receipts-without-snapshot").await;
 }
 
+/// No false refusal on the absent-head path: start-up reads no head (the store is empty when
+/// it starts), then genesis and an onboarding commit before the deciding probe. That probe
+/// sees their receipt and history, the re-read finds a head, and start-up loads that head
+/// instead of refusing; nothing is installed from the empty read.
+#[tokio::test]
+async fn a_head_that_appears_before_the_deciding_probe_is_loaded_not_refused() {
+    let (store, _, token) = pending_onboarding().await;
+    let mut service = PersistedService::start(config(), store.clone())
+        .await
+        .unwrap();
+    service
+        .onboard_workload(&token, onboarding_command(), NOW)
+        .await
+        .unwrap();
+    drop(service);
+    let probed = probe(&store.inner).await;
+    assert!(probed.has_operations && probed.has_business_history);
+    {
+        let mut fault = store.fault.lock().unwrap();
+        fault.reads.clear();
+        fault.load_attempts = 0;
+        fault.current = Some(AuthoritySnapshot {
+            head: None,
+            entities: Vec::new(),
+            tokens: Vec::new(),
+        });
+        fault
+            .scripted_probes
+            .push_back(ratahq_store::AuthorityStartProbe::default());
+        fault.release_view_at_probe = Some(2);
+    }
+    let started = PersistedService::start(config(), store.clone())
+        .await
+        .unwrap();
+    assert_eq!(started.revision(), Some(SnapshotRevision(4)));
+    let fault = store.fault.lock().unwrap();
+    // The empty read, the deciding probe, the re-read that found the head, then one load of it
+    // (its second attempt of the three) ending with its own deciding probe.
+    assert_eq!(
+        fault.reads[..4],
+        ["probe", "head", "probe", "head"],
+        "{:?}",
+        fault.reads
+    );
+    assert_eq!(fault.reads.last(), Some(&"probe"), "{:?}", fault.reads);
+    assert_eq!(
+        fault.load_attempts, 1,
+        "one load, of the head that appeared"
+    );
+}
+
+/// The attempt budget holds on the final-check path: every attempt's deciding probe finds a
+/// receipt above the head its pages verified, and every re-read finds that the head moved
+/// (revisions 1, 2, 3, then the store's 4). Three attempts, then `store-moved`.
+#[tokio::test]
+async fn a_head_that_moves_before_every_deciding_probe_refuses_store_moved() {
+    let (store, views) = persisted().await;
+    let mut service = PersistedService::start(config(), store.clone())
+        .await
+        .unwrap();
+    service
+        .commit_operation_receipt_for_test(OperationRecord {
+            key: OperationKey {
+                client_id: "manager".to_owned(),
+                application_id: APPLICATION.to_owned(),
+                tenant_id: TENANT.to_owned(),
+                api_major: "v1".to_owned(),
+                operation_kind: "consumer-submission".to_owned(),
+                idempotency_key: "f4-moving-receipt".to_owned(),
+            },
+            operation_id: "f4-moving-receipt-operation".to_owned(),
+            semantic_fingerprint_sha256: format!("sha256:{}", "ab".repeat(32)),
+            created_at_unix_seconds: NOW,
+            result_bytes: b"{}".to_vec(),
+        })
+        .await
+        .unwrap();
+    drop(service);
+    assert_eq!(
+        probe(&store.inner).await.operation_max_revision,
+        Some(SnapshotRevision(4))
+    );
+    {
+        let mut fault = store.fault.lock().unwrap();
+        fault.reads.clear();
+        fault.load_attempts = 0;
+        fault.current = Some(views[0].clone());
+        fault
+            .scripted_probes
+            .push_back(ratahq_store::AuthorityStartProbe::default());
+        fault
+            .views_at_probe
+            .extend([Some(views[1].clone()), Some(views[2].clone()), None]);
+    }
+    let error = PersistedService::start(config(), store.clone())
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("a head that moves before every deciding probe must refuse"));
+    assert_rows_refusal(error, "store-moved");
+    assert_eq!(store.fault.lock().unwrap().load_attempts, 3);
+}
+
 /// Controls for the receipt check: a receipt at the head revision is the ordinary state after
 /// a commit and starts; once a later commit moves the head past it, it is below the head and
 /// still starts.
@@ -1410,6 +1512,10 @@ struct Fault {
     /// At this probe call (1-based), first drop `current`: a commit lands between the last page
     /// read and this probe, and every later read sees the store's own state.
     release_view_at_probe: Option<usize>,
+    /// From the second probe call on, each call first moves `current` to the next entry
+    /// (`None`: the store's own state): a commit that lands between the last read of an
+    /// attempt and its deciding probe.
+    views_at_probe: VecDeque<Option<AuthoritySnapshot>>,
 }
 
 #[derive(Clone)]
@@ -1602,6 +1708,11 @@ impl ServiceStateStore for FaultStore {
             let calls = fault.reads.iter().filter(|read| **read == "probe").count();
             if fault.release_view_at_probe == Some(calls) {
                 fault.current = None;
+            }
+            if calls > 1
+                && let Some(next) = fault.views_at_probe.pop_front()
+            {
+                fault.current = next;
             }
             if let Some(scripted) = fault.scripted_probes.pop_front() {
                 return Ok(scripted);

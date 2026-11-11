@@ -166,6 +166,30 @@ impl InMemoryStore {
         })?
     }
 
+    /// Test seam: the whole journal across every tenant, as `(rows, highest store-wide
+    /// sequence)` (`(0, 0)` when empty), the same two numbers the PostgreSQL tests read with
+    /// `SELECT count(*), max("sequence") FROM journal`. Conformance suites compare it before and
+    /// after commits that must journal nothing, so a row appended to or removed from any
+    /// tenant's stream is seen. Read-only.
+    #[doc(hidden)]
+    pub fn journal_len_for_test(&self) -> Result<(u64, u64), StoreError> {
+        self.with_state(|state| {
+            let rows = state
+                .tenant_journal
+                .values()
+                .map(|stream| stream.len() as u64)
+                .sum();
+            let highest = state
+                .tenant_journal
+                .values()
+                .flat_map(|stream| stream.values())
+                .map(|record| record.sequence)
+                .max()
+                .unwrap_or(0);
+            (rows, highest)
+        })
+    }
+
     /// Test seam for the revision ceiling: move one operator's stored head to `revision` in place,
     /// keeping its bytes, as no sequence of commits can in a test. Refuses when no head is
     /// stored. The PostgreSQL tests reach the same state with raw SQL.

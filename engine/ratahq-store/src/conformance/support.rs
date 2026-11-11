@@ -255,6 +255,42 @@ pub fn record(
     }
 }
 
+/// The whole journal across every tenant: its row count and highest store-wide sequence. A
+/// commit that must journal nothing leaves both unchanged; an append moves both, and a removal
+/// moves the count.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct JournalTotals {
+    pub rows: u64,
+    pub max_sequence: u64,
+}
+
+/// The adapter's whole-journal witness for the conformance suites. The store contract has no
+/// whole-journal read (readers page one tenant's stream), so each adapter's tests supply one:
+/// the reference store through its test seam, PostgreSQL through an administrative connection.
+pub trait JournalWitness: Send + Sync {
+    fn journal_totals(
+        &self,
+    ) -> impl std::future::Future<Output = Result<JournalTotals, String>> + Send;
+}
+
+impl JournalWitness for crate::InMemoryStore {
+    async fn journal_totals(&self) -> Result<JournalTotals, String> {
+        let (rows, max_sequence) = self.journal_len_for_test().ctx("journal totals")?;
+        Ok(JournalTotals { rows, max_sequence })
+    }
+}
+
+/// What a commit that journals nothing must leave alone: the witness tenant's stream, row for
+/// row, and the whole journal's totals.
+pub async fn journal_witness<S: EvidenceV2Store + JournalWitness>(
+    store: &S,
+) -> Result<(Vec<TenantJournalRecord>, JournalTotals), String> {
+    Ok((
+        tenant_journal_all(store, WITNESS_TENANT).await?,
+        store.journal_totals().await?,
+    ))
+}
+
 /// The tenant whose evidence stream the service-state, operation and authority suites watch:
 /// the tenant of every fixture operation key. Authority commits journal nothing, so this stream
 /// must never change under them.

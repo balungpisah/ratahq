@@ -27,7 +27,8 @@ use std::{
 
 use ratahq_engine::OperatorPrincipal;
 use ratahq_store::conformance::support::{
-    WITNESS_TENANT, append_history, seed_witness_journal, tenant_journal_all,
+    JournalTotals, JournalWitness, WITNESS_TENANT, append_history, seed_witness_journal,
+    tenant_journal_all,
 };
 use ratahq_store::{
     AtomicServiceOperationOutcome, BusinessEventKind, BusinessEventSummary, BusinessHistoryEvent,
@@ -160,6 +161,438 @@ fn unique_schema_name() -> String {
 /// is never turned into a green result. Without `RATAHQ_TEST_DATABASE_URL` every test fails by
 /// name with the required variable in its message. Once the variable is set, a broken database
 /// is a failure too.
+/// The whole journal of `schema` through the administrative connection: row count and highest
+/// store-wide sequence, `(0, 0)` when empty.
+async fn admin_journal_totals(admin: &PgPool, schema: &str) -> Result<JournalTotals, String> {
+    let (rows, highest): (i64, i64) = sqlx::query_as(AssertSqlSafe(format!(
+        "SELECT count(*), COALESCE(max(\"sequence\"), 0) FROM \"{schema}\".journal"
+    )))
+    .fetch_one(admin)
+    .await
+    .map_err(|error| error.to_string())?;
+    Ok(JournalTotals {
+        rows: u64::try_from(rows).map_err(|error| error.to_string())?,
+        max_sequence: u64::try_from(highest).map_err(|error| error.to_string())?,
+    })
+}
+
+/// The store under test as the conformance suites see it: every store method forwards to the
+/// PostgreSQL adapter unchanged, and the whole-journal witness, which the store contract does
+/// not offer, is read from the same schema through the administrative connection.
+#[derive(Clone)]
+struct Witnessed {
+    store: PostgresStore,
+    admin: PgPool,
+    schema: String,
+}
+
+impl Harness {
+    fn witnessed(&self) -> Witnessed {
+        Witnessed {
+            store: self.store.clone(),
+            admin: self.admin.clone(),
+            schema: self.schema.clone(),
+        }
+    }
+}
+
+impl JournalWitness for Witnessed {
+    async fn journal_totals(&self) -> Result<JournalTotals, String> {
+        admin_journal_totals(&self.admin, &self.schema).await
+    }
+}
+
+impl ServiceStateStore for Witnessed {
+    async fn get_service_snapshot(
+        &self,
+        operator: &ratahq_engine::OperatorPrincipal,
+    ) -> Result<Option<ratahq_store::StoredServiceSnapshot>, ratahq_store::StoreError> {
+        self.store.get_service_snapshot(operator).await
+    }
+
+    async fn get_operation(
+        &self,
+        operator: &ratahq_engine::OperatorPrincipal,
+        key: &ratahq_store::OperationKey,
+    ) -> Result<Option<ratahq_store::OperationRecord>, ratahq_store::StoreError> {
+        self.store.get_operation(operator, key).await
+    }
+
+    async fn get_operation_by_id(
+        &self,
+        operator: &ratahq_engine::OperatorPrincipal,
+        operation_id: &str,
+    ) -> Result<Option<ratahq_store::OperationRecord>, ratahq_store::StoreError> {
+        self.store.get_operation_by_id(operator, operation_id).await
+    }
+
+    async fn commit_authority(
+        &self,
+        operator: &ratahq_engine::OperatorPrincipal,
+        commit: ratahq_store::AuthorityCommit<'_>,
+    ) -> Result<ratahq_store::AtomicServiceOperationOutcome, ratahq_store::StoreError> {
+        self.store.commit_authority(operator, commit).await
+    }
+
+    async fn authority_entities_page(
+        &self,
+        operator: &ratahq_engine::OperatorPrincipal,
+        after: Option<&ratahq_store::EntityKey>,
+        limit: usize,
+    ) -> Result<ratahq_store::AuthorityEntityPage, ratahq_store::StoreError> {
+        self.store
+            .authority_entities_page(operator, after, limit)
+            .await
+    }
+
+    async fn authority_tokens_page(
+        &self,
+        operator: &ratahq_engine::OperatorPrincipal,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<ratahq_store::AuthorityTokenPage, ratahq_store::StoreError> {
+        self.store
+            .authority_tokens_page(operator, after, limit)
+            .await
+    }
+
+    async fn authority_snapshot(
+        &self,
+        operator: &ratahq_engine::OperatorPrincipal,
+        limits: ratahq_store::AuthoritySnapshotLimits,
+    ) -> Result<ratahq_store::AuthoritySnapshotRead, ratahq_store::StoreError> {
+        self.store.authority_snapshot(operator, limits).await
+    }
+
+    async fn authority_start_probe(
+        &self,
+        operator: &ratahq_engine::OperatorPrincipal,
+    ) -> Result<ratahq_store::AuthorityStartProbe, ratahq_store::StoreError> {
+        self.store.authority_start_probe(operator).await
+    }
+
+    async fn business_history(
+        &self,
+        operator: &ratahq_engine::OperatorPrincipal,
+        query: &ratahq_store::BusinessHistoryQuery,
+    ) -> Result<ratahq_store::BusinessHistoryPage, ratahq_store::StoreError> {
+        self.store.business_history(operator, query).await
+    }
+
+    async fn business_history_detail(
+        &self,
+        operator: &ratahq_engine::OperatorPrincipal,
+        scope: &ratahq_store::HistoryScope,
+        event_id: &str,
+        retention_before_unix_seconds: u64,
+    ) -> Result<Option<ratahq_store::BusinessHistoryEvent>, ratahq_store::StoreError> {
+        self.store
+            .business_history_detail(operator, scope, event_id, retention_before_unix_seconds)
+            .await
+    }
+
+    async fn get_registration_archive(
+        &self,
+        operator: &ratahq_engine::OperatorPrincipal,
+        request_id: &str,
+    ) -> Result<Option<ratahq_store::RegistrationArchiveRecord>, ratahq_store::StoreError> {
+        self.store
+            .get_registration_archive(operator, request_id)
+            .await
+    }
+
+    async fn registration_archives(
+        &self,
+        operator: &ratahq_engine::OperatorPrincipal,
+        application_id: &str,
+        key_id: &str,
+        verifying_key: &[u8; 32],
+    ) -> Result<Vec<ratahq_store::RegistrationArchiveRecord>, ratahq_store::StoreError> {
+        self.store
+            .registration_archives(operator, application_id, key_id, verifying_key)
+            .await
+    }
+
+    async fn put_status_challenge(
+        &self,
+        operator: &ratahq_engine::OperatorPrincipal,
+        challenge: &ratahq_store::StatusChallengeRecord,
+    ) -> Result<(), ratahq_store::StoreError> {
+        self.store.put_status_challenge(operator, challenge).await
+    }
+
+    async fn consume_status_challenge(
+        &self,
+        operator: &ratahq_engine::OperatorPrincipal,
+        challenge_id: &str,
+        now_unix_seconds: u64,
+    ) -> Result<Option<ratahq_store::StatusChallengeRecord>, ratahq_store::StoreError> {
+        self.store
+            .consume_status_challenge(operator, challenge_id, now_unix_seconds)
+            .await
+    }
+
+    async fn get_status_challenge(
+        &self,
+        operator: &ratahq_engine::OperatorPrincipal,
+        challenge_id: &str,
+    ) -> Result<Option<ratahq_store::StatusChallengeRecord>, ratahq_store::StoreError> {
+        self.store
+            .get_status_challenge(operator, challenge_id)
+            .await
+    }
+
+    async fn put_subject_session(
+        &self,
+        operator: &ratahq_engine::OperatorPrincipal,
+        session: &ratahq_store::SubjectSessionRecord,
+    ) -> Result<(), ratahq_store::StoreError> {
+        self.store.put_subject_session(operator, session).await
+    }
+
+    async fn get_subject_session(
+        &self,
+        operator: &ratahq_engine::OperatorPrincipal,
+        verifier: &str,
+    ) -> Result<Option<ratahq_store::SubjectSessionRecord>, ratahq_store::StoreError> {
+        self.store.get_subject_session(operator, verifier).await
+    }
+
+    async fn touch_subject_session(
+        &self,
+        operator: &ratahq_engine::OperatorPrincipal,
+        verifier: &str,
+        last_used_at_unix_seconds: u64,
+    ) -> Result<bool, ratahq_store::StoreError> {
+        self.store
+            .touch_subject_session(operator, verifier, last_used_at_unix_seconds)
+            .await
+    }
+
+    async fn revoke_subject_session(
+        &self,
+        operator: &ratahq_engine::OperatorPrincipal,
+        verifier: &str,
+        reason: &str,
+        now_unix_seconds: u64,
+    ) -> Result<bool, ratahq_store::StoreError> {
+        self.store
+            .revoke_subject_session(operator, verifier, reason, now_unix_seconds)
+            .await
+    }
+
+    async fn revoke_subject_session_family(
+        &self,
+        operator: &ratahq_engine::OperatorPrincipal,
+        family: &str,
+        reason: &str,
+        now_unix_seconds: u64,
+    ) -> Result<u64, ratahq_store::StoreError> {
+        self.store
+            .revoke_subject_session_family(operator, family, reason, now_unix_seconds)
+            .await
+    }
+
+    async fn purge_subject_sessions(
+        &self,
+        operator: &ratahq_engine::OperatorPrincipal,
+        before_unix_seconds: u64,
+    ) -> Result<u64, ratahq_store::StoreError> {
+        self.store
+            .purge_subject_sessions(operator, before_unix_seconds)
+            .await
+    }
+}
+
+impl ratahq_store::ContributionLedgerStore for Witnessed {
+    async fn list_contribution_records(
+        &self,
+        operator: &ratahq_engine::OperatorPrincipal,
+    ) -> Result<Vec<ratahq_store::StoredContributionRecord>, ratahq_store::StoreError> {
+        self.store.list_contribution_records(operator).await
+    }
+
+    async fn contribution_chain_head(
+        &self,
+        operator: &ratahq_engine::OperatorPrincipal,
+    ) -> Result<Option<ratahq_store::ContributionChainHead>, ratahq_store::StoreError> {
+        self.store.contribution_chain_head(operator).await
+    }
+
+    async fn latest_contribution_record(
+        &self,
+        operator: &ratahq_engine::OperatorPrincipal,
+        kind: ratahq_store::ContributionRecordKind,
+        record_key: &str,
+    ) -> Result<Option<ratahq_store::StoredContributionRecord>, ratahq_store::StoreError> {
+        self.store
+            .latest_contribution_record(operator, kind, record_key)
+            .await
+    }
+
+    async fn first_contribution_record_in_scope(
+        &self,
+        operator: &ratahq_engine::OperatorPrincipal,
+        kind: ratahq_store::ContributionRecordKind,
+        scope_key: &str,
+    ) -> Result<Option<ratahq_store::StoredContributionRecord>, ratahq_store::StoreError> {
+        self.store
+            .first_contribution_record_in_scope(operator, kind, scope_key)
+            .await
+    }
+
+    async fn contribution_scope_claims(
+        &self,
+        operator: &ratahq_engine::OperatorPrincipal,
+        scope_key: &str,
+        limit: u16,
+    ) -> Result<Vec<ratahq_store::StoredContributionRecord>, ratahq_store::StoreError> {
+        self.store
+            .contribution_scope_claims(operator, scope_key, limit)
+            .await
+    }
+
+    async fn contribution_projection(
+        &self,
+        operator: &ratahq_engine::OperatorPrincipal,
+        query: &ratahq_store::ContributionProjectionQuery,
+    ) -> Result<ratahq_store::ContributionProjectionPage, ratahq_store::StoreError> {
+        self.store.contribution_projection(operator, query).await
+    }
+}
+
+impl EvidenceV2Store for Witnessed {
+    async fn put_evidence_record(
+        &self,
+        envelope: &ratahq_store::EvidenceRecordEnvelope,
+    ) -> Result<ratahq_store::EvidencePutOutcome, ratahq_store::StoreError> {
+        self.store.put_evidence_record(envelope).await
+    }
+
+    async fn get_evidence_record(
+        &self,
+        tenant_id: &str,
+        record_kind: &str,
+        record_id: &str,
+    ) -> Result<Option<ratahq_store::StoredEvidenceRecord>, ratahq_store::StoreError> {
+        self.store
+            .get_evidence_record(tenant_id, record_kind, record_id)
+            .await
+    }
+
+    async fn list_evidence_records(
+        &self,
+        tenant_id: &str,
+    ) -> Result<Vec<ratahq_store::StoredEvidenceRecord>, ratahq_store::StoreError> {
+        self.store.list_evidence_records(tenant_id).await
+    }
+
+    async fn list_evidence_record_coordinates(
+        &self,
+        tenant_id: &str,
+    ) -> Result<Vec<ratahq_store::StoredEvidenceRecordCoordinate>, ratahq_store::StoreError> {
+        self.store.list_evidence_record_coordinates(tenant_id).await
+    }
+
+    async fn put_evidence_transition(
+        &self,
+        envelope: &ratahq_store::EvidenceTransitionEnvelope,
+    ) -> Result<ratahq_store::EvidencePutOutcome, ratahq_store::StoreError> {
+        self.store.put_evidence_transition(envelope).await
+    }
+
+    async fn get_evidence_transition(
+        &self,
+        tenant_id: &str,
+        transition_id: &str,
+    ) -> Result<Option<ratahq_store::StoredEvidenceTransition>, ratahq_store::StoreError> {
+        self.store
+            .get_evidence_transition(tenant_id, transition_id)
+            .await
+    }
+
+    async fn list_evidence_transitions(
+        &self,
+        tenant_id: &str,
+    ) -> Result<Vec<ratahq_store::StoredEvidenceTransition>, ratahq_store::StoreError> {
+        self.store.list_evidence_transitions(tenant_id).await
+    }
+
+    async fn list_evidence_transition_coordinates(
+        &self,
+        tenant_id: &str,
+    ) -> Result<Vec<ratahq_store::StoredEvidenceTransitionCoordinate>, ratahq_store::StoreError>
+    {
+        self.store
+            .list_evidence_transition_coordinates(tenant_id)
+            .await
+    }
+
+    async fn erase_evidence_record(
+        &self,
+        request: &ratahq_store::EvidenceErasureRequest,
+    ) -> Result<(), ratahq_store::StoreError> {
+        self.store.erase_evidence_record(request).await
+    }
+
+    async fn get_evidence_delivery(
+        &self,
+        delivery: &ratahq_store::EvidenceDeliveryKey,
+    ) -> Result<Option<String>, ratahq_store::StoreError> {
+        self.store.get_evidence_delivery(delivery).await
+    }
+
+    async fn list_evidence_deliveries(
+        &self,
+        tenant_id: &str,
+    ) -> Result<
+        std::collections::BTreeMap<ratahq_store::EvidenceDeliveryKey, String>,
+        ratahq_store::StoreError,
+    > {
+        self.store.list_evidence_deliveries(tenant_id).await
+    }
+
+    async fn put_continuity_roster(
+        &self,
+        tenant_id: &str,
+        roster: &ratahq_store::SealedContinuityRoster,
+        expected: Option<ratahq_store::SnapshotRevision>,
+    ) -> Result<ratahq_store::SnapshotRevision, ratahq_store::StoreError> {
+        self.store
+            .put_continuity_roster(tenant_id, roster, expected)
+            .await
+    }
+
+    async fn get_continuity_roster(
+        &self,
+        tenant_id: &str,
+    ) -> Result<Option<ratahq_store::StoredContinuityRoster>, ratahq_store::StoreError> {
+        self.store.get_continuity_roster(tenant_id).await
+    }
+
+    async fn tenant_journal(
+        &self,
+        tenant_id: &str,
+        after_tenant_sequence: u64,
+        limit: usize,
+    ) -> Result<Vec<ratahq_store::TenantJournalRecord>, ratahq_store::StoreError> {
+        self.store
+            .tenant_journal(tenant_id, after_tenant_sequence, limit)
+            .await
+    }
+
+    async fn tenant_journal_high_water(
+        &self,
+        tenant_id: &str,
+    ) -> Result<u64, ratahq_store::StoreError> {
+        self.store.tenant_journal_high_water(tenant_id).await
+    }
+
+    async fn tenant_journal_head(&self, tenant_id: &str) -> Result<u64, ratahq_store::StoreError> {
+        self.store.tenant_journal_head(tenant_id).await
+    }
+}
+
 async fn required_harness() -> Harness {
     let Ok(url) = env::var("RATAHQ_TEST_DATABASE_URL") else {
         panic!("RATAHQ_TEST_DATABASE_URL is required for production-consumer PostgreSQL evidence");
@@ -1264,18 +1697,24 @@ fn service_snapshot(bytes: &[u8]) -> SealedServiceSnapshot {
 }
 
 /// What an authority commit must leave alone besides its head and ledger: the witness tenant's
-/// evidence stream (authority commits journal nothing) and the operator's start probe (no
-/// receipt and no history row lands).
+/// evidence stream and the whole journal's row count and highest sequence (authority commits
+/// journal nothing), and the operator's start probe (no receipt and no history row lands).
 async fn untouched(
-    store: &PostgresStore,
+    harness: &Harness,
     operator: &OperatorPrincipal,
 ) -> (
     Vec<ratahq_store::TenantJournalRecord>,
+    JournalTotals,
     ratahq_store::AuthorityStartProbe,
 ) {
     (
-        tenant_journal_all(store, WITNESS_TENANT).await.unwrap(),
-        store.authority_start_probe(operator).await.unwrap(),
+        tenant_journal_all(&harness.store, WITNESS_TENANT)
+            .await
+            .unwrap(),
+        admin_journal_totals(&harness.admin, &harness.schema)
+            .await
+            .unwrap(),
+        harness.store.authority_start_probe(operator).await.unwrap(),
     )
 }
 
@@ -1855,7 +2294,7 @@ async fn business_history_identifier_search_is_literal_across_adapters_and_pages
 async fn business_history_selective_filters_page_through_bounded_scan_windows() {
     let harness = required_harness().await;
     ratahq_store::conformance::check_business_history_selective_filters_scan_bounded_windows(
-        &harness.store,
+        &harness.witnessed(),
     )
     .await
     .unwrap();
@@ -1865,16 +2304,18 @@ async fn business_history_selective_filters_page_through_bounded_scan_windows() 
 #[tokio::test]
 async fn business_history_reads_apply_retention_cutoff_against_postgres() {
     let harness = required_harness().await;
-    ratahq_store::conformance::check_business_history_reads_apply_retention_cutoff(&harness.store)
-        .await
-        .unwrap();
+    ratahq_store::conformance::check_business_history_reads_apply_retention_cutoff(
+        &harness.witnessed(),
+    )
+    .await
+    .unwrap();
     harness.teardown().await;
 }
 
 #[tokio::test]
 async fn history_batch_conflict_rolls_back_events_and_cursor_reservation() {
     let harness = required_harness().await;
-    ratahq_store::conformance::check_history_batch_conflict_appends_nothing(&harness.store)
+    ratahq_store::conformance::check_history_batch_conflict_appends_nothing(&harness.witnessed())
         .await
         .unwrap();
     harness.teardown().await;
@@ -2355,7 +2796,7 @@ async fn service_snapshot_is_the_only_revision_authority() {
             .unwrap(),
         SnapshotRevision(2)
     );
-    let journal = untouched(store, &operator).await;
+    let journal = untouched(&harness, &operator).await;
     assert_eq!(
         store
             .publish_head(&operator, &first, Some(SnapshotRevision(1)))
@@ -2379,7 +2820,7 @@ async fn service_snapshot_is_the_only_revision_authority() {
         .unwrap();
     assert_eq!(stored.snapshot, second);
     assert_eq!(stored.revision, SnapshotRevision(2));
-    assert_eq!(untouched(store, &operator).await, journal);
+    assert_eq!(untouched(&harness, &operator).await, journal);
     harness.teardown().await;
 }
 
@@ -2545,7 +2986,7 @@ async fn fresh_projection_path_matches_reference_without_general_update() {
         .list_contribution_records(&operator)
         .await
         .unwrap();
-    let journal = untouched(&harness.store, &operator).await;
+    let journal = untouched(&harness, &operator).await;
     install_sentinel().await;
     // Existing keys and missing partitions must reach the sentinel and roll back.
     for record in [
@@ -2592,7 +3033,7 @@ async fn fresh_projection_path_matches_reference_without_general_update() {
                 .unwrap(),
             ledger
         );
-        assert_eq!(untouched(&harness.store, &operator).await, journal);
+        assert_eq!(untouched(&harness, &operator).await, journal);
     }
     harness.teardown().await;
 }
@@ -2630,7 +3071,7 @@ async fn fresh_projection_guard_detects_counts_members_and_journal_drift() {
             .list_contribution_records(&operator)
             .await
             .unwrap();
-        let journal = untouched(&harness.store, &operator).await;
+        let journal = untouched(&harness, &operator).await;
         let projection = harness
             .store
             .contribution_projection(&operator, &projection_query("scope"))
@@ -2692,7 +3133,7 @@ async fn fresh_projection_guard_detects_counts_members_and_journal_drift() {
                 .unwrap(),
             ledger
         );
-        assert_eq!(untouched(&harness.store, &operator).await, journal);
+        assert_eq!(untouched(&harness, &operator).await, journal);
         assert_eq!(
             harness
                 .store
@@ -2750,7 +3191,7 @@ async fn fresh_projection_failure_rolls_back_counts_members_receipt_and_journal(
         .list_contribution_records(&operator)
         .await
         .unwrap();
-    let journal = untouched(&harness.store, &operator).await;
+    let journal = untouched(&harness, &operator).await;
     sqlx::query(AssertSqlSafe(format!(
         "ALTER TABLE \"{}\".contribution_projection_current ADD CONSTRAINT reject_fresh \
          CHECK (record_key <> 'rejected')",
@@ -2797,7 +3238,7 @@ async fn fresh_projection_failure_rolls_back_counts_members_receipt_and_journal(
             .unwrap(),
         ledger
     );
-    assert_eq!(untouched(&harness.store, &operator).await, journal);
+    assert_eq!(untouched(&harness, &operator).await, journal);
     assert_eq!(
         harness
             .store
@@ -3702,16 +4143,18 @@ async fn projection_revision_counts_and_payload_share_one_snapshot_under_writes(
 #[tokio::test]
 async fn contribution_projection_matches_reference_contract() {
     let harness = required_harness().await;
-    ratahq_store::conformance::check_contribution_projection_store_conformance(&harness.store)
-        .await
-        .unwrap();
+    ratahq_store::conformance::check_contribution_projection_store_conformance(
+        &harness.witnessed(),
+    )
+    .await
+    .unwrap();
     harness.teardown().await;
 }
 
 #[tokio::test]
 async fn contribution_scope_claims_match_reference_contract() {
     let harness = required_harness().await;
-    ratahq_store::conformance::check_contribution_scope_claims_conformance(&harness.store)
+    ratahq_store::conformance::check_contribution_scope_claims_conformance(&harness.witnessed())
         .await
         .unwrap();
     harness.teardown().await;
@@ -3721,7 +4164,7 @@ async fn contribution_scope_claims_match_reference_contract() {
 async fn contribution_projection_pages_are_bounded_by_stored_bytes() {
     let harness = required_harness().await;
     ratahq_store::conformance::check_contribution_projection_byte_budget_conformance(
-        &harness.store,
+        &harness.witnessed(),
     )
     .await
     .unwrap();
@@ -3732,9 +4175,11 @@ async fn contribution_projection_pages_are_bounded_by_stored_bytes() {
 async fn contribution_records_are_atomic_fenced_replay_safe_and_digest_checked() {
     let harness = required_harness().await;
     let store = &harness.store;
-    ratahq_store::conformance::check_atomic_records_are_fenced_exact_and_replay_safe(store)
-        .await
-        .unwrap();
+    ratahq_store::conformance::check_atomic_records_are_fenced_exact_and_replay_safe(
+        &harness.witnessed(),
+    )
+    .await
+    .unwrap();
     // A later row's database failure must also roll back an earlier current-index update.
     let operator = OperatorPrincipal::new("operator-principal").unwrap();
     let updated_rows = store.list_contribution_records(&operator).await.unwrap();
@@ -4171,9 +4616,11 @@ async fn contribution_projection_count_and_page_share_snapshot_during_lifecycle_
 async fn operation_id_lookup_is_exact_partitioned_pruned_and_unique() {
     let harness = required_harness().await;
     let store = &harness.store;
-    ratahq_store::conformance::check_operations_are_operator_partitioned_and_pruned(store)
-        .await
-        .unwrap();
+    ratahq_store::conformance::check_operations_are_operator_partitioned_and_pruned(
+        &harness.witnessed(),
+    )
+    .await
+    .unwrap();
     let operator_a = OperatorPrincipal::new("operator-a").unwrap();
     let newer =
         ratahq_store::conformance::support::operation("new-key", "operation.a.new", 'c', 200);
@@ -4203,7 +4650,7 @@ async fn operation_id_lookup_is_exact_partitioned_pruned_and_unique() {
 #[tokio::test]
 async fn operation_purge_is_capped_oldest_first_and_releases_ids_eagerly() {
     let harness = required_harness().await;
-    ratahq_store::conformance::check_operation_purge_is_capped_oldest_first_and_releases_ids_eagerly(&harness.store)
+    ratahq_store::conformance::check_operation_purge_is_capped_oldest_first_and_releases_ids_eagerly(&harness.witnessed())
         .await
         .unwrap();
     harness.teardown().await;
@@ -4417,16 +4864,18 @@ async fn atomic_service_operation_is_concurrent_partitioned_and_restart_durable(
 #[tokio::test]
 async fn service_snapshots_replace_whole_and_journal() {
     let harness = required_harness().await;
-    ratahq_store::conformance::check_service_snapshots_replace_whole_and_journal(&harness.store)
-        .await
-        .unwrap();
+    ratahq_store::conformance::check_service_snapshots_replace_whole_and_journal(
+        &harness.witnessed(),
+    )
+    .await
+    .unwrap();
     harness.teardown().await;
 }
 
 #[tokio::test]
 async fn empty_service_snapshots_are_refused_before_storage() {
     let harness = required_harness().await;
-    ratahq_store::conformance::check_empty_service_snapshots_are_refused(&harness.store)
+    ratahq_store::conformance::check_empty_service_snapshots_are_refused(&harness.witnessed())
         .await
         .unwrap();
     harness.teardown().await;
@@ -4444,7 +4893,7 @@ async fn empty_service_snapshots_are_refused_before_storage() {
 async fn service_snapshot_revisions_start_at_one_and_advance() {
     let harness = required_harness().await;
     ratahq_store::conformance::check_service_snapshot_revisions_start_at_one_and_advance(
-        &harness.store,
+        &harness.witnessed(),
     )
     .await
     .unwrap();
@@ -4454,25 +4903,29 @@ async fn service_snapshot_revisions_start_at_one_and_advance() {
 #[tokio::test]
 async fn identical_service_snapshot_bytes_still_advance_the_revision() {
     let harness = required_harness().await;
-    ratahq_store::conformance::check_identical_bytes_still_advance_the_revision(&harness.store)
-        .await
-        .unwrap();
+    ratahq_store::conformance::check_identical_bytes_still_advance_the_revision(
+        &harness.witnessed(),
+    )
+    .await
+    .unwrap();
     harness.teardown().await;
 }
 
 #[tokio::test]
 async fn a_stale_expectation_refuses_and_writes_nothing() {
     let harness = required_harness().await;
-    ratahq_store::conformance::check_stale_expectation_refuses_and_writes_nothing(&harness.store)
-        .await
-        .unwrap();
+    ratahq_store::conformance::check_stale_expectation_refuses_and_writes_nothing(
+        &harness.witnessed(),
+    )
+    .await
+    .unwrap();
     harness.teardown().await;
 }
 
 #[tokio::test]
 async fn expectations_that_disagree_about_the_row_existing_refuse() {
     let harness = required_harness().await;
-    ratahq_store::conformance::check_existence_expectations_refuse(&harness.store)
+    ratahq_store::conformance::check_existence_expectations_refuse(&harness.witnessed())
         .await
         .unwrap();
     harness.teardown().await;
@@ -4501,8 +4954,9 @@ async fn concurrent_service_snapshot_writers_leave_exactly_one_winner() {
     // Authority commits journal nothing: seed the witness tenant's stream with one row so
     // "unchanged" is observed against a non-empty journal, together with the start probe.
     seed_witness_journal(&harness.store).await.unwrap();
-    let journal = untouched(&harness.store, &operator).await;
+    let journal = untouched(&harness, &operator).await;
     assert_eq!(journal.0.len(), 1);
+    assert_eq!(journal.1.rows, 1, "the seed is the journal's only row");
 
     for round in 1..=ROUNDS {
         let expected = Some(SnapshotRevision(round));
@@ -4563,7 +5017,7 @@ async fn concurrent_service_snapshot_writers_leave_exactly_one_winner() {
             service_snapshot(format!("sealed-round-{round}-writer-{winner}").as_bytes()),
             "round {round}: the head holds the bytes of the writer whose commit returned Ok"
         );
-        assert_eq!(untouched(&harness.store, &operator).await, journal);
+        assert_eq!(untouched(&harness, &operator).await, journal);
     }
 
     harness.teardown().await;
@@ -4573,7 +5027,7 @@ async fn concurrent_service_snapshot_writers_leave_exactly_one_winner() {
 async fn expired_operation_key_neither_replays_nor_conflicts() {
     let harness = required_harness().await;
     ratahq_store::conformance::check_expired_operation_key_neither_replays_nor_conflicts(
-        &harness.store,
+        &harness.witnessed(),
     )
     .await
     .unwrap();
@@ -4584,10 +5038,61 @@ async fn expired_operation_key_neither_replays_nor_conflicts() {
 async fn replay_does_not_release_an_unrelated_expired_operation_id() {
     let harness = required_harness().await;
     ratahq_store::conformance::check_replay_does_not_release_an_unrelated_expired_operation_id(
-        &harness.store,
+        &harness.witnessed(),
     )
     .await
     .unwrap();
+    harness.teardown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_appends_keep_the_sequence_gapless() {
+    let harness = required_harness().await;
+
+    // A tenant's gapless sequence is the one property a database cannot give for free: it is
+    // produced by `MAX(tenant_sequence) + 1` under SERIALIZABLE plus the adapter's bounded
+    // retry, beside the store-wide `MAX("sequence") + 1`. This drives real contention through
+    // that path rather than trusting the reasoning: concurrent evidence records of one tenant.
+    const CONCURRENT_APPENDS: usize = 4;
+    let mut tasks = Vec::new();
+    for index in 0..CONCURRENT_APPENDS {
+        let store = harness.store.clone();
+        tasks.push(tokio::spawn(async move {
+            store
+                .put_evidence_record(&evidence_envelope_in(
+                    "tenant-1",
+                    &format!("event-concurrent-{index}"),
+                    &format!("idem-concurrent-{index}"),
+                    format!("wire-concurrent-{index}").as_bytes(),
+                ))
+                .await
+        }));
+    }
+    for task in tasks {
+        task.await.unwrap().unwrap();
+    }
+
+    let stream = harness
+        .store
+        .tenant_journal("tenant-1", 0, 100)
+        .await
+        .unwrap();
+    let tenant_sequences: Vec<u64> = stream.iter().map(|row| row.tenant_sequence).collect();
+    let expected: Vec<u64> = (1..=CONCURRENT_APPENDS as u64).collect();
+    // No duplicates, no holes, and every append landed exactly once.
+    assert_eq!(tenant_sequences, expected);
+    assert_eq!(
+        harness
+            .store
+            .tenant_journal_high_water("tenant-1")
+            .await
+            .unwrap(),
+        CONCURRENT_APPENDS as u64
+    );
+    // The store-wide order is unique too: with one tenant writing, it equals the tenant order.
+    let sequences: Vec<u64> = stream.iter().map(|row| row.record.sequence).collect();
+    assert_eq!(sequences, expected);
+
     harness.teardown().await;
 }
 
@@ -4663,7 +5168,7 @@ fn evidence_transition_envelope(
 async fn evidence_records_are_immutable_and_deliveries_are_idempotent_against_postgres() {
     let harness = required_harness().await;
     ratahq_store::conformance::check_evidence_records_are_immutable_and_deliveries_are_idempotent(
-        &harness.store,
+        &harness.witnessed(),
     )
     .await
     .unwrap();
@@ -4674,7 +5179,7 @@ async fn evidence_records_are_immutable_and_deliveries_are_idempotent_against_po
 async fn evidence_gates_refuse_invalid_input_before_storage_against_postgres() {
     let harness = required_harness().await;
     ratahq_store::conformance::check_evidence_gates_refuse_invalid_input_before_storage(
-        &harness.store,
+        &harness.witnessed(),
     )
     .await
     .unwrap();
@@ -4685,7 +5190,7 @@ async fn evidence_gates_refuse_invalid_input_before_storage_against_postgres() {
 async fn transitions_require_their_stored_target_and_are_immutable_against_postgres() {
     let harness = required_harness().await;
     ratahq_store::conformance::check_transitions_require_their_stored_target_and_are_immutable(
-        &harness.store,
+        &harness.witnessed(),
     )
     .await
     .unwrap();
@@ -4983,7 +5488,7 @@ async fn evidence_coordinate_listings_match_full_listings_and_fail_closed_agains
 async fn erasure_requires_its_stored_transition_and_tombstones_against_postgres() {
     let harness = required_harness().await;
     ratahq_store::conformance::check_erasure_requires_its_stored_transition_and_tombstones(
-        &harness.store,
+        &harness.witnessed(),
     )
     .await
     .unwrap();
@@ -5515,7 +6020,7 @@ async fn terminated_writer_sessions_never_acknowledge_an_uncommitted_snapshot() 
             .await
             .unwrap();
         assert!(killed);
-        let head = untouched(&harness.store, &operator).await;
+        let head = untouched(&harness, &operator).await;
         let snapshot = service_snapshot(b"after-session-termination");
         let outcome = tokio::time::timeout(
             std::time::Duration::from_secs(10),
@@ -5532,7 +6037,7 @@ async fn terminated_writer_sessions_never_acknowledge_an_uncommitted_snapshot() 
                     harness.store.get_service_snapshot(&operator).await.unwrap(),
                     None
                 );
-                assert_eq!(untouched(&harness.store, &operator).await, head);
+                assert_eq!(untouched(&harness, &operator).await, head);
                 assert_eq!(
                     store
                         .publish_head(&operator, &snapshot, None)
@@ -5553,7 +6058,7 @@ async fn terminated_writer_sessions_never_acknowledge_an_uncommitted_snapshot() 
         assert_eq!(persisted.snapshot, snapshot);
         // The acknowledged commit is the authority commit itself; it journals nothing and
         // writes no receipt or history.
-        assert_eq!(untouched(&harness.store, &operator).await, head);
+        assert_eq!(untouched(&harness, &operator).await, head);
         store.close().await;
     }
     harness.teardown().await;
@@ -5968,7 +6473,7 @@ async fn oversized_stored_heads_are_refused_by_kind() {
     let harness = required_harness().await;
     let (admin, schema) = (harness.admin.clone(), harness.schema.clone());
     ratahq_store::conformance::check_oversized_stored_heads_are_refused_by_kind(
-        &harness.store,
+        &harness.witnessed(),
         |operator, bytes| {
             let (admin, schema) = (admin.clone(), schema.clone());
             async move { overwrite_head_bytes_as_older_build(&admin, &schema, &operator, bytes).await }
@@ -6526,9 +7031,11 @@ async fn migration_0004_backfills_and_partitions_populated_legacy_evidence() {
 #[tokio::test]
 async fn subject_sessions_persist_revoke_and_purge_like_memory() {
     let harness = required_harness().await;
-    ratahq_store::conformance::check_subject_sessions_persist_revoke_and_purge(&harness.store)
-        .await
-        .unwrap();
+    ratahq_store::conformance::check_subject_sessions_persist_revoke_and_purge(
+        &harness.witnessed(),
+    )
+    .await
+    .unwrap();
     harness.teardown().await;
 }
 
@@ -6539,7 +7046,7 @@ async fn subject_sessions_persist_revoke_and_purge_like_memory() {
 #[tokio::test]
 async fn record_keys_are_bound_to_one_scope() {
     let harness = required_harness().await;
-    ratahq_store::conformance::check_record_key_is_bound_to_one_scope(&harness.store)
+    ratahq_store::conformance::check_record_key_is_bound_to_one_scope(&harness.witnessed())
         .await
         .unwrap();
     harness.teardown().await;
@@ -6548,16 +7055,18 @@ async fn record_keys_are_bound_to_one_scope() {
 #[tokio::test]
 async fn replay_precedes_history_and_archive_preflight() {
     let harness = required_harness().await;
-    ratahq_store::conformance::check_replay_precedes_history_and_archive_preflight(&harness.store)
-        .await
-        .unwrap();
+    ratahq_store::conformance::check_replay_precedes_history_and_archive_preflight(
+        &harness.witnessed(),
+    )
+    .await
+    .unwrap();
     harness.teardown().await;
 }
 
 #[tokio::test]
 async fn history_rows_are_workload_scoped() {
     let harness = required_harness().await;
-    ratahq_store::conformance::check_history_rows_are_workload_scoped(&harness.store)
+    ratahq_store::conformance::check_history_rows_are_workload_scoped(&harness.witnessed())
         .await
         .unwrap();
     harness.teardown().await;
@@ -6567,7 +7076,7 @@ async fn history_rows_are_workload_scoped() {
 async fn business_history_scopes_tenant_rows_and_uses_last_returned_cursor() {
     let harness = required_harness().await;
     ratahq_store::conformance::check_business_history_tenant_reads_use_the_last_returned_cursor(
-        &harness.store,
+        &harness.witnessed(),
     )
     .await
     .unwrap();
@@ -6578,7 +7087,7 @@ async fn business_history_scopes_tenant_rows_and_uses_last_returned_cursor() {
 async fn business_history_append_preserves_explicit_coverage_revision() {
     let harness = required_harness().await;
     ratahq_store::conformance::check_business_history_append_preserves_explicit_coverage_revision(
-        &harness.store,
+        &harness.witnessed(),
     )
     .await
     .unwrap();
@@ -6589,7 +7098,7 @@ async fn business_history_append_preserves_explicit_coverage_revision() {
 async fn atomic_history_preflight_keeps_snapshot_operation_and_rows_unchanged() {
     let harness = required_harness().await;
     ratahq_store::conformance::check_atomic_history_conflict_keeps_snapshot_operation_and_rows(
-        &harness.store,
+        &harness.witnessed(),
     )
     .await
     .unwrap();
@@ -6599,7 +7108,7 @@ async fn atomic_history_preflight_keeps_snapshot_operation_and_rows_unchanged() 
 #[tokio::test]
 async fn registration_redecision_outcomes() {
     let harness = required_harness().await;
-    ratahq_store::conformance::check_registration_redecision_outcomes(&harness.store)
+    ratahq_store::conformance::check_registration_redecision_outcomes(&harness.witnessed())
         .await
         .unwrap();
     harness.teardown().await;
@@ -6609,7 +7118,7 @@ async fn registration_redecision_outcomes() {
 async fn commit_purges_only_its_own_operators_expired_archives() {
     let harness = required_harness().await;
     ratahq_store::conformance::check_commit_purges_only_its_own_operators_expired_archives(
-        &harness.store,
+        &harness.witnessed(),
     )
     .await
     .unwrap();
@@ -6620,7 +7129,7 @@ async fn commit_purges_only_its_own_operators_expired_archives() {
 async fn status_challenge_insert_purges_expired_challenges() {
     let harness = required_harness().await;
     ratahq_store::conformance::check_status_challenge_insert_purges_expired_challenges(
-        &harness.store,
+        &harness.witnessed(),
     )
     .await
     .unwrap();
@@ -6630,7 +7139,7 @@ async fn status_challenge_insert_purges_expired_challenges() {
 #[tokio::test]
 async fn subject_session_bounds_are_refused() {
     let harness = required_harness().await;
-    ratahq_store::conformance::check_subject_session_bounds_are_refused(&harness.store)
+    ratahq_store::conformance::check_subject_session_bounds_are_refused(&harness.witnessed())
         .await
         .unwrap();
     harness.teardown().await;
@@ -6639,9 +7148,11 @@ async fn subject_session_bounds_are_refused() {
 #[tokio::test]
 async fn subject_session_purge_is_capped_oldest_first() {
     let harness = required_harness().await;
-    ratahq_store::conformance::check_subject_session_purge_is_capped_oldest_first(&harness.store)
-        .await
-        .unwrap();
+    ratahq_store::conformance::check_subject_session_purge_is_capped_oldest_first(
+        &harness.witnessed(),
+    )
+    .await
+    .unwrap();
     harness.teardown().await;
 }
 
@@ -6649,7 +7160,7 @@ async fn subject_session_purge_is_capped_oldest_first() {
 async fn authority_entity_writes_are_exact_or_refuse_whole() {
     let harness = required_harness().await;
     ratahq_store::conformance::check_authority_entity_writes_are_exact_or_refuse_whole(
-        &harness.store,
+        &harness.witnessed(),
     )
     .await
     .unwrap();
@@ -6660,7 +7171,7 @@ async fn authority_entity_writes_are_exact_or_refuse_whole() {
 async fn authority_conflict_writes_no_rows_tokens_or_operation() {
     let harness = required_harness().await;
     ratahq_store::conformance::check_authority_conflict_writes_no_rows_tokens_or_operation(
-        &harness.store,
+        &harness.witnessed(),
     )
     .await
     .unwrap();
@@ -6670,7 +7181,7 @@ async fn authority_conflict_writes_no_rows_tokens_or_operation() {
 #[tokio::test]
 async fn authority_replay_writes_no_entity_rows() {
     let harness = required_harness().await;
-    ratahq_store::conformance::check_authority_replay_writes_no_entity_rows(&harness.store)
+    ratahq_store::conformance::check_authority_replay_writes_no_entity_rows(&harness.witnessed())
         .await
         .unwrap();
     harness.teardown().await;
@@ -6680,7 +7191,7 @@ async fn authority_replay_writes_no_entity_rows() {
 async fn authority_pages_are_ordered_bounded_and_report_one_revision() {
     let harness = required_harness().await;
     ratahq_store::conformance::check_authority_pages_are_ordered_bounded_and_report_one_revision(
-        &harness.store,
+        &harness.witnessed(),
     )
     .await
     .unwrap();
@@ -6690,7 +7201,7 @@ async fn authority_pages_are_ordered_bounded_and_report_one_revision() {
 #[tokio::test]
 async fn authority_tokens_insert_delete_and_page() {
     let harness = required_harness().await;
-    ratahq_store::conformance::check_authority_tokens_insert_delete_and_page(&harness.store)
+    ratahq_store::conformance::check_authority_tokens_insert_delete_and_page(&harness.witnessed())
         .await
         .unwrap();
     harness.teardown().await;
@@ -6699,7 +7210,7 @@ async fn authority_tokens_insert_delete_and_page() {
 #[tokio::test]
 async fn authority_rows_are_operator_partitioned() {
     let harness = required_harness().await;
-    ratahq_store::conformance::check_authority_rows_are_operator_partitioned(&harness.store)
+    ratahq_store::conformance::check_authority_rows_are_operator_partitioned(&harness.witnessed())
         .await
         .unwrap();
     harness.teardown().await;
@@ -6708,7 +7219,7 @@ async fn authority_rows_are_operator_partitioned() {
 #[tokio::test]
 async fn authority_commit_bounds_are_refused() {
     let harness = required_harness().await;
-    ratahq_store::conformance::check_authority_commit_bounds_are_refused(&harness.store)
+    ratahq_store::conformance::check_authority_commit_bounds_are_refused(&harness.witnessed())
         .await
         .unwrap();
     harness.teardown().await;
@@ -6718,7 +7229,7 @@ async fn authority_commit_bounds_are_refused() {
 async fn authority_snapshot_reads_one_revision_and_stops_early() {
     let harness = required_harness().await;
     ratahq_store::conformance::check_authority_snapshot_reads_one_revision_and_stops_early(
-        &harness.store,
+        &harness.witnessed(),
     )
     .await
     .unwrap();
@@ -6730,7 +7241,7 @@ async fn authority_start_probe_reports_empty_and_pre_genesis_history() {
     let harness = required_harness().await;
     let (admin, schema) = (harness.admin.clone(), harness.schema.clone());
     ratahq_store::conformance::check_authority_start_probe_reports_empty_and_pre_genesis_history(
-        &harness.store,
+        &harness.witnessed(),
         |operator, events| {
             let (admin, schema) = (admin.clone(), schema.clone());
             async move { insert_history_without_head(&admin, &schema, &operator, events).await }
@@ -6801,7 +7312,7 @@ async fn insert_history_without_head(
 #[tokio::test]
 async fn authority_start_probe_reports_receipts_and_highest_history_revision() {
     let harness = required_harness().await;
-    ratahq_store::conformance::check_authority_start_probe_reports_receipts_and_highest_history_revision(&harness.store)
+    ratahq_store::conformance::check_authority_start_probe_reports_receipts_and_highest_history_revision(&harness.witnessed())
         .await
         .unwrap();
     harness.teardown().await;
@@ -6810,16 +7321,18 @@ async fn authority_start_probe_reports_receipts_and_highest_history_revision() {
 #[tokio::test]
 async fn authority_start_probe_is_operator_partitioned() {
     let harness = required_harness().await;
-    ratahq_store::conformance::check_authority_start_probe_is_operator_partitioned(&harness.store)
-        .await
-        .unwrap();
+    ratahq_store::conformance::check_authority_start_probe_is_operator_partitioned(
+        &harness.witnessed(),
+    )
+    .await
+    .unwrap();
     harness.teardown().await;
 }
 
 #[tokio::test]
 async fn authority_start_probe_reports_the_highest_retained_receipt_revision() {
     let harness = required_harness().await;
-    ratahq_store::conformance::check_authority_start_probe_reports_the_highest_retained_receipt_revision(&harness.store)
+    ratahq_store::conformance::check_authority_start_probe_reports_the_highest_retained_receipt_revision(&harness.witnessed())
         .await
         .unwrap();
     harness.teardown().await;
@@ -7395,7 +7908,7 @@ async fn authority_revision_ceiling_is_refused() {
     let harness = required_harness().await;
     let (admin, schema) = (harness.admin.clone(), harness.schema.clone());
     ratahq_store::conformance::check_authority_revision_ceiling_is_refused(
-        &harness.store,
+        &harness.witnessed(),
         |operator, revision| {
             let (admin, schema) = (admin.clone(), schema.clone());
             async move {

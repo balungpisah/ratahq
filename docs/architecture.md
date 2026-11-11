@@ -209,8 +209,9 @@ boundaries:
   `store-moved`. It verifies every row, the set count and digest, the tokens and their
   per-client bounds, then reads the contribution chain head and, as the attempt's last read,
   the start probe again: the chain head must match the head's scalars and no business
-  history or operation receipt may be above the head revision. A failure of these last
-  checks re-reads the head; a head that moved restarts the load (same three attempts), an
+  history or operation receipt may be above the head revision (judged history, then
+  receipts, then the chain). A failure of these last checks, a chain mismatch included,
+  re-reads the head; a head that moved restarts the load (same three attempts), an
   unmoved head refuses. The guarantee is exactly: every receipt or history row present when
   that final probe runs, which is after the last page read, is at or below the verified head;
   a change after the final probe is outside the start-up check. The probe read before the head
