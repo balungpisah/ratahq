@@ -1,31 +1,31 @@
 //! The authority head: whole replacement, opaque bytes and the revision fence, all through
 //! [`ServiceStateStore::commit_authority`].
 //!
-//! Every suite here expects an empty store. Authority commits do not append to the
-//! store-global journal (design decision 6), so each suite first seeds that journal with one
-//! roster replacement and then proves every commit, accepted or refused, leaves it exactly as
-//! seeded: nothing appended and nothing removed.
+//! Every suite here expects an empty store. Authority commits journal nothing (design
+//! decision 6), so each suite first seeds the witness tenant's evidence stream with one
+//! continuity-roster replacement and then proves every commit, accepted or refused, leaves it
+//! exactly as seeded: nothing appended and nothing removed.
 
-use super::engine::roster;
-use super::support::{Ctx, Outcome, journal_all, operator, publish_head, sealed};
-use crate::{EngineArtifactStore, JournalRecord, ServiceStateStore, SnapshotRevision, StoreError};
+use super::support::{
+    Ctx, Outcome, WITNESS_TENANT, operator, publish_head, sealed, seed_witness_journal,
+    tenant_journal_all,
+};
+use crate::{EvidenceV2Store, ServiceStateStore, SnapshotRevision, StoreError};
 
-/// Seed the store-global journal with one roster replacement and return it.
-async fn seed_journal<S: EngineArtifactStore>(store: &S) -> Result<Vec<JournalRecord>, String> {
-    store.put_roster(&roster()?).await.ctx("seed roster")?;
-    let seeded = journal_all(store).await?;
-    ensure_eq!(seeded.len(), 1, "the roster seeds exactly one journal row");
-    Ok(seeded)
+async fn journal_all<S: EvidenceV2Store>(
+    store: &S,
+) -> Result<Vec<crate::TenantJournalRecord>, String> {
+    tenant_journal_all(store, WITNESS_TENANT).await
 }
 
 /// Opaque bytes (NUL and high bytes included) survive exactly, each commit replaces the head
-/// whole without touching the store-global journal, and operators never see each other's head.
+/// whole without touching the witness journal, and operators never see each other's head.
 pub async fn check_service_snapshots_replace_whole_and_journal<
-    S: ServiceStateStore + EngineArtifactStore,
+    S: ServiceStateStore + EvidenceV2Store,
 >(
     store: &S,
 ) -> Outcome {
-    let seeded = seed_journal(store).await?;
+    let seeded = seed_witness_journal(store).await?;
     let principal = operator("operator-principal")?;
     ensure!(
         store
@@ -68,7 +68,7 @@ pub async fn check_service_snapshots_replace_whole_and_journal<
     ensure_eq!(
         journal_all(store).await?,
         seeded,
-        "authority commits leave the store-global journal unchanged"
+        "authority commits leave the witness journal unchanged"
     );
     let other = operator("other-operator")?;
     ensure!(
@@ -115,11 +115,10 @@ pub async fn check_service_snapshots_replace_whole_and_journal<
 }
 
 /// An empty head refuses before storage: no row and no journal event.
-pub async fn check_empty_service_snapshots_are_refused<
-    S: ServiceStateStore + EngineArtifactStore,
->(
+pub async fn check_empty_service_snapshots_are_refused<S: ServiceStateStore + EvidenceV2Store>(
     store: &S,
 ) -> Outcome {
+    let seeded = seed_witness_journal(store).await?;
     let principal = operator("operator-principal")?;
     let refused = publish_head(store, &principal, &sealed(b""), None).await;
     ensure!(
@@ -134,21 +133,22 @@ pub async fn check_empty_service_snapshots_are_refused<
             .is_none(),
         "a refused snapshot stores no row"
     );
-    ensure!(
-        store.journal(0, 10).await.ctx("journal")?.is_empty(),
+    ensure_eq!(
+        journal_all(store).await?,
+        seeded,
         "a refused snapshot journals nothing"
     );
     Ok(())
 }
 
 /// A correct expectation advances the revision by exactly one, and no accepted commit touches
-/// the store-global journal.
+/// the witness journal.
 pub async fn check_service_snapshot_revisions_start_at_one_and_advance<
-    S: ServiceStateStore + EngineArtifactStore,
+    S: ServiceStateStore + EvidenceV2Store,
 >(
     store: &S,
 ) -> Outcome {
-    let seeded = seed_journal(store).await?;
+    let seeded = seed_witness_journal(store).await?;
     let principal = operator("operator-principal")?;
     let mut expected = None;
     for (index, bytes) in [b"sealed-v1", b"sealed-v2", b"sealed-v3"]
@@ -184,11 +184,11 @@ pub async fn check_service_snapshot_revisions_start_at_one_and_advance<
 /// The fence tracks writes, not content: identical bytes still advance the revision and leave
 /// the earlier revision stale, with the journal untouched throughout.
 pub async fn check_identical_bytes_still_advance_the_revision<
-    S: ServiceStateStore + EngineArtifactStore,
+    S: ServiceStateStore + EvidenceV2Store,
 >(
     store: &S,
 ) -> Outcome {
-    let seeded = seed_journal(store).await?;
+    let seeded = seed_witness_journal(store).await?;
     let principal = operator("operator-principal")?;
     let same = sealed(b"sealed-identical");
     ensure_eq!(
@@ -246,11 +246,11 @@ pub async fn check_identical_bytes_still_advance_the_revision<
 /// A stale expectation refuses, names both revisions, and changes neither bytes, revision nor
 /// journal.
 pub async fn check_stale_expectation_refuses_and_writes_nothing<
-    S: ServiceStateStore + EngineArtifactStore,
+    S: ServiceStateStore + EvidenceV2Store,
 >(
     store: &S,
 ) -> Outcome {
-    let seeded = seed_journal(store).await?;
+    let seeded = seed_witness_journal(store).await?;
     let principal = operator("operator-principal")?;
     publish_head(store, &principal, &sealed(b"sealed-v1"), None)
         .await
@@ -295,10 +295,10 @@ pub async fn check_stale_expectation_refuses_and_writes_nothing<
 }
 
 /// `Some(r)` against an absent row and `None` against a present row both refuse without effect.
-pub async fn check_existence_expectations_refuse<S: ServiceStateStore + EngineArtifactStore>(
+pub async fn check_existence_expectations_refuse<S: ServiceStateStore + EvidenceV2Store>(
     store: &S,
 ) -> Outcome {
-    let seeded = seed_journal(store).await?;
+    let seeded = seed_witness_journal(store).await?;
     let principal = operator("operator-principal")?;
     ensure_eq!(
         publish_head(

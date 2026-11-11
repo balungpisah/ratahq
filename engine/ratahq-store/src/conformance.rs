@@ -163,9 +163,7 @@ pub fn check_continuity_signature_shape_cases() -> Result<(), String> {
 /// and must leave the row, revision, and journal unchanged. Shape is judged before the
 /// fence: a malformed signature on an occupied tenant is still a record refusal, not a
 /// revision conflict.
-pub async fn check_continuity_signature_store_conformance<
-    S: EngineArtifactStore + EvidenceV2Store,
->(
+pub async fn check_continuity_signature_store_conformance<S: EvidenceV2Store>(
     store: &S,
 ) -> Result<(), String> {
     const BYTES_V1: &[u8] = b"persist-06-roster-v1";
@@ -180,22 +178,20 @@ pub async fn check_continuity_signature_store_conformance<
         }
     }
 
-    async fn journal_len<S: EngineArtifactStore>(store: &S) -> Result<usize, String> {
+    /// Every tenant this check writes under: a put that journals into any of them, not only
+    /// its own, moves the total.
+    fn tenants() -> Vec<String> {
+        continuity_signature_shape_cases()
+            .iter()
+            .map(|case| format!("persist-06-shape-{}", case.name))
+            .chain([TENANT_SEEDED.to_owned(), TENANT_CAS.to_owned()])
+            .collect()
+    }
+
+    async fn journal_len<S: EvidenceV2Store>(store: &S) -> Result<usize, String> {
         let mut total = 0;
-        let mut after = 0;
-        loop {
-            let page = store
-                .journal(after, 10_000)
-                .await
-                .map_err(|error| error.to_string())?;
-            let short = page.len() < 10_000;
-            if let Some(last) = page.last() {
-                after = last.sequence;
-            }
-            total += page.len();
-            if short {
-                break;
-            }
+        for tenant in tenants() {
+            total += support::tenant_journal_all(store, &tenant).await?.len();
         }
         Ok(total)
     }

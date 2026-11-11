@@ -1,12 +1,12 @@
 //! Contextual Passport v2 evidence: delivery identity first, digest-keyed immutability,
 //! grounded transitions and tombstoning erasure.
 //!
-//! Every suite here expects a store with an empty journal.
+//! Every suite here expects a store whose tenant `tenant-1` has an empty evidence journal.
 
 use super::support::{Ctx, Outcome};
 use crate::{
-    EngineArtifactStore, EvidenceDeliveryKey, EvidenceErasureRequest, EvidencePayload,
-    EvidencePutOutcome, EvidenceRecordEnvelope, EvidenceTransitionEnvelope, EvidenceV2Store,
+    EvidenceDeliveryKey, EvidenceErasureRequest, EvidencePayload, EvidencePutOutcome,
+    EvidenceRecordEnvelope, EvidenceTransitionEnvelope, EvidenceV2Store,
     MAX_EVIDENCE_LIFECYCLE_REVISION, StoreError, StoreEvent, bytes_sha256,
 };
 
@@ -51,7 +51,7 @@ fn transition(
 /// content conflicts; a record identity is admitted once with immutable bytes; refusals write
 /// and journal nothing.
 pub async fn check_evidence_records_are_immutable_and_deliveries_are_idempotent<
-    S: EvidenceV2Store + EngineArtifactStore,
+    S: EvidenceV2Store,
 >(
     store: &S,
 ) -> Outcome {
@@ -102,7 +102,11 @@ pub async fn check_evidence_records_are_immutable_and_deliveries_are_idempotent<
         "refusals store nothing"
     );
     ensure_eq!(
-        store.journal(0, 100).await.ctx("journal")?.len(),
+        store
+            .tenant_journal(TENANT, 0, 100)
+            .await
+            .ctx("journal")?
+            .len(),
         1,
         "refusals journal nothing"
     );
@@ -132,9 +136,7 @@ pub async fn check_evidence_records_are_immutable_and_deliveries_are_idempotent<
 
 /// Empty bytes, an empty identity and a lifecycle revision past the shared ceiling refuse
 /// before storage.
-pub async fn check_evidence_gates_refuse_invalid_input_before_storage<
-    S: EvidenceV2Store + EngineArtifactStore,
->(
+pub async fn check_evidence_gates_refuse_invalid_input_before_storage<S: EvidenceV2Store>(
     store: &S,
 ) -> Outcome {
     for (label, candidate) in [
@@ -169,7 +171,11 @@ pub async fn check_evidence_gates_refuse_invalid_input_before_storage<
         "nothing stored"
     );
     ensure!(
-        store.journal(0, 100).await.ctx("journal")?.is_empty(),
+        store
+            .tenant_journal(TENANT, 0, 100)
+            .await
+            .ctx("journal")?
+            .is_empty(),
         "nothing journalled"
     );
     Ok(())
@@ -177,9 +183,7 @@ pub async fn check_evidence_gates_refuse_invalid_input_before_storage<
 
 /// A transition needs its stored target; delivery and identity rules mirror records; a stored
 /// transition advances the target's lifecycle revision once and journals once.
-pub async fn check_transitions_require_their_stored_target_and_are_immutable<
-    S: EvidenceV2Store + EngineArtifactStore,
->(
+pub async fn check_transitions_require_their_stored_target_and_are_immutable<S: EvidenceV2Store>(
     store: &S,
 ) -> Outcome {
     let refused = store
@@ -284,7 +288,11 @@ pub async fn check_transitions_require_their_stored_target_and_are_immutable<
         "the target advanced once"
     );
     ensure_eq!(
-        store.journal(0, 100).await.ctx("journal")?.len(),
+        store
+            .tenant_journal(TENANT, 0, 100)
+            .await
+            .ctx("journal")?
+            .len(),
         2,
         "record and transition journalled once each"
     );
@@ -294,9 +302,7 @@ pub async fn check_transitions_require_their_stored_target_and_are_immutable<
 /// Erasure needs a stored transition targeting exactly the record; it is terminal and
 /// idempotent, keeps identity, delivery binding and content witness, never re-admits, and
 /// journals once.
-pub async fn check_erasure_requires_its_stored_transition_and_tombstones<
-    S: EvidenceV2Store + EngineArtifactStore,
->(
+pub async fn check_erasure_requires_its_stored_transition_and_tombstones<S: EvidenceV2Store>(
     store: &S,
 ) -> Outcome {
     store
@@ -403,11 +409,11 @@ pub async fn check_erasure_requires_its_stored_transition_and_tombstones<
         "the original bytes under a new key may not re-admit: {refused:?}"
     );
     let erasures = store
-        .journal(0, 100)
+        .tenant_journal(TENANT, 0, 100)
         .await
         .ctx("journal")?
         .iter()
-        .filter(|row| matches!(row.event, StoreEvent::EvidenceRecordErased { .. }))
+        .filter(|row| matches!(row.record.event, StoreEvent::EvidenceRecordErased { .. }))
         .count();
     ensure_eq!(erasures, 1, "erasure journalled once");
     Ok(())

@@ -6814,12 +6814,74 @@ async fn authority_snapshot_reads_one_revision_and_stops_early() {
 #[tokio::test]
 async fn authority_start_probe_reports_empty_and_pre_genesis_history() {
     let harness = required_harness().await;
+    let (admin, schema) = (harness.admin.clone(), harness.schema.clone());
     ratahq_store::conformance::check_authority_start_probe_reports_empty_and_pre_genesis_history(
         &harness.store,
+        |operator, events| {
+            let (admin, schema) = (admin.clone(), schema.clone());
+            async move { insert_history_without_head(&admin, &schema, &operator, events).await }
+        },
     )
     .await
     .unwrap();
     harness.teardown().await;
+}
+
+/// Raw-SQL seam: store `events` as `operator`'s business history at revision 0, positions from
+/// 1, with no head and no receipt, the way a tamperer or an earlier build could leave them. No
+/// commit reaches this state: every commit that carries history publishes a head.
+async fn insert_history_without_head(
+    admin: &PgPool,
+    schema: &str,
+    operator: &OperatorPrincipal,
+    events: Vec<ratahq_store::BusinessHistoryEvent>,
+) -> Result<(), String> {
+    let mut transaction = admin.begin().await.map_err(|error| error.to_string())?;
+    let mut position = 0_i64;
+    for mut event in events {
+        position += 1;
+        event.event_position = position as u64;
+        event.service_revision = 0;
+        let (client, application) = event
+            .scope
+            .workload_coordinates()
+            .map(|(client, application, _)| (client.to_owned(), application.to_owned()))
+            .ok_or("history rows are written under a workload scope")?;
+        let json = serde_json::to_value(&event).map_err(|error| error.to_string())?;
+        sqlx::query(AssertSqlSafe(format!(
+            "INSERT INTO \"{schema}\".business_history \
+             (operator_principal, event_position, event_id, schema_version, scope_kind, \
+              scope_client_id, scope_application_id, scope_tenant_id, actor_client_id, \
+              event_kind, target_type, target_id, target_secondary_id, operation_id, \
+              recorded_at_unix_seconds, result_state, summary, service_revision, event) \
+             SELECT $1, $2, $3->>'event_id', 1, 'workload', $4, $5, $3#>>'{{scope,tenant_id}}', \
+              $3->>'actor_client_id', $3->>'kind', $3#>>'{{target,resource_type}}', \
+              $3#>>'{{target,resource_id}}', $3#>>'{{target,secondary_id}}', \
+              $3->>'operation_id', ($3->>'recorded_at_unix_seconds')::bigint, \
+              $3->>'result_state', $3->'summary', 0, $3"
+        )))
+        .bind(operator.as_str())
+        .bind(position)
+        .bind(json)
+        .bind(client)
+        .bind(application)
+        .execute(&mut *transaction)
+        .await
+        .map_err(|error| error.to_string())?;
+    }
+    sqlx::query(AssertSqlSafe(format!(
+        "INSERT INTO \"{schema}\".business_history_high_water \
+         (operator_principal, event_position) VALUES ($1, $2)"
+    )))
+    .bind(operator.as_str())
+    .bind(position)
+    .execute(&mut *transaction)
+    .await
+    .map_err(|error| error.to_string())?;
+    transaction
+        .commit()
+        .await
+        .map_err(|error| error.to_string())
 }
 
 #[tokio::test]

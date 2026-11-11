@@ -7177,7 +7177,9 @@ mod tests {
             .await
             .unwrap();
 
-        store.remove_journal_record_for_test(2).unwrap();
+        store
+            .remove_journal_record_for_test(tenant().as_str(), 2)
+            .unwrap();
         assert!(matches!(
             DurableEvidenceLedger::open(store.clone(), keys, tenant(), clock_at(NOW)).await,
             Err(EvidencePersistenceError::CorruptLedger { reason })
@@ -9498,7 +9500,7 @@ mod tests {
             .unwrap();
         assert!(first_journal.len() > 1);
         inner
-            .remove_journal_record_for_test(first_journal[0].record.sequence)
+            .remove_journal_record_for_test(tenant().as_str(), first_journal[0].tenant_sequence)
             .unwrap();
         let list_calls = store.list_calls.load(Ordering::SeqCst);
         let cold = DerivationCutCache::default();

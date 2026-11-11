@@ -316,17 +316,6 @@ async fn remediation_persist_06_memory_adapter_shape_cas_and_conflict() {
         .await
         .unwrap();
 }
-#[tokio::test]
-async fn journal_head_reports_the_last_sequence_without_gap_verification() {
-    let store = InMemoryStore::new();
-    conformance::check_journal_probes_before_hole(&store)
-        .await
-        .unwrap();
-    store.remove_journal_record_for_test(2).unwrap();
-    conformance::check_journal_probes_after_hole(&store)
-        .await
-        .unwrap();
-}
 
 #[tokio::test]
 async fn oversized_stored_heads_are_refused_by_kind() {
@@ -401,8 +390,15 @@ async fn authority_snapshot_reads_one_revision_and_stops_early() {
 
 #[tokio::test]
 async fn authority_start_probe_reports_empty_and_pre_genesis_history() {
+    let store = InMemoryStore::new();
     conformance::check_authority_start_probe_reports_empty_and_pre_genesis_history(
-        &InMemoryStore::new(),
+        &store,
+        |operator, events| {
+            let result = store
+                .append_business_history_for_test(&operator, &events)
+                .map_err(|error| error.to_string());
+            async move { result }
+        },
     )
     .await
     .unwrap();

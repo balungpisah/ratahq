@@ -1,17 +1,36 @@
 //! Atomic service operations: replay, fences, operation identifiers, retention and the
 //! contribution ledger that rides with each commit.
 
+use ratahq_engine::OperatorPrincipal;
+
 use super::support::{
-    Ctx, Outcome, commit_operation, commit_operation_with_history, history_event, journal_all,
-    operation, operator, projection_query, publish_head, record, sealed, workload, write,
+    Ctx, Outcome, WITNESS_TENANT, commit_operation, commit_operation_with_history, history_event,
+    operation, operator, projection_query, publish_head, record, sealed, tenant_journal_all,
+    workload, write,
 };
 use crate::{
-    AtomicServiceOperationOutcome, BusinessEventKind, BusinessHistoryWrite, ContributionChainHead,
-    ContributionRecordKind, EngineArtifactStore, MAX_OPERATION_HISTORY_BACKFILL_PAGE,
+    AtomicServiceOperationOutcome, AuthorityStartProbe, BusinessEventKind, BusinessHistoryWrite,
+    ContributionChainHead, ContributionRecordKind, MAX_OPERATION_HISTORY_BACKFILL_PAGE,
     MAX_OPERATION_PURGE_PER_COMMIT, MAX_STORE_KEY_BYTES, OperationRecord,
-    RegistrationArchiveRecord, SnapshotRevision, Store, StoreError,
+    RegistrationArchiveRecord, SnapshotRevision, Store, StoreError, TenantJournalRecord,
     contribution_chain_genesis_sha256, contribution_chain_step_sha256, contribution_record_sha256,
 };
+
+/// What a refused or replayed commit must leave alone besides the head and the ledger: the
+/// witness tenant's evidence stream (authority commits journal nothing) and the operator's
+/// start probe (no receipt and no history row lands).
+async fn untouched<S: Store>(
+    store: &S,
+    principal: &OperatorPrincipal,
+) -> Result<(Vec<TenantJournalRecord>, AuthorityStartProbe), String> {
+    Ok((
+        tenant_journal_all(store, WITNESS_TENANT).await?,
+        store
+            .authority_start_probe(principal)
+            .await
+            .ctx("start probe")?,
+    ))
+}
 
 fn committed(outcome: &AtomicServiceOperationOutcome, revision: u64) -> bool {
     matches!(outcome, AtomicServiceOperationOutcome::Committed { revision: found } if found.0 == revision)
@@ -21,11 +40,7 @@ fn committed(outcome: &AtomicServiceOperationOutcome, revision: u64) -> bool {
 /// the original revision and writes nothing; a stale ledger count refuses without effect; a
 /// different meaning under the key is an idempotency conflict; repeated claim keys append a
 /// new version rather than replacing the old one.
-pub async fn check_atomic_records_are_fenced_exact_and_replay_safe<
-    S: Store + EngineArtifactStore,
->(
-    store: &S,
-) -> Outcome {
+pub async fn check_atomic_records_are_fenced_exact_and_replay_safe<S: Store>(store: &S) -> Outcome {
     let principal = operator("operator-principal")?;
     let initial = sealed(b"complete-service-state");
     ensure_eq!(
@@ -95,7 +110,7 @@ pub async fn check_atomic_records_are_fenced_exact_and_replay_safe<
         .get_service_snapshot(&principal)
         .await
         .ctx("snapshot")?;
-    let journal = journal_all(store).await?;
+    let journal = untouched(store, &principal).await?;
 
     let mut stale = first.clone();
     stale.key.idempotency_key = "stale-count".to_owned();
@@ -137,7 +152,11 @@ pub async fn check_atomic_records_are_fenced_exact_and_replay_safe<
         rows,
         "ledger unchanged"
     );
-    ensure_eq!(journal_all(store).await?, journal, "journal unchanged");
+    ensure_eq!(
+        untouched(store, &principal).await?,
+        journal,
+        "journal and probe unchanged"
+    );
 
     let replay = commit_operation(
         store,
@@ -175,7 +194,7 @@ pub async fn check_atomic_records_are_fenced_exact_and_replay_safe<
         "replay writes no ledger rows"
     );
     ensure_eq!(
-        journal_all(store).await?,
+        untouched(store, &principal).await?,
         journal,
         "replay journals nothing"
     );
@@ -404,9 +423,7 @@ pub async fn check_contribution_reads_select_scope_versions<S: Store>(store: &S)
 
 /// The contract binds a `(kind, record_key)` to the scope of its first version: a later
 /// version, in a later commit or the same batch, under another scope refuses the whole commit.
-pub async fn check_record_key_is_bound_to_one_scope<S: Store + EngineArtifactStore>(
-    store: &S,
-) -> Outcome {
+pub async fn check_record_key_is_bound_to_one_scope<S: Store>(store: &S) -> Outcome {
     const KEY: &str = "tenant\u{1f}application\u{1f}claim";
     const SCOPE: &str = "tenant\u{1f}application\u{1f}subject";
     const OTHER: &str = "tenant\u{1f}application\u{1f}other-subject";
@@ -439,7 +456,7 @@ pub async fn check_record_key_is_bound_to_one_scope<S: Store + EngineArtifactSto
             .list_contribution_records(&principal)
             .await
             .ctx("ledger")?,
-        journal_all(store).await?,
+        untouched(store, &principal).await?,
     );
     let moved = operation("scope-2", "scope-2", 'b', 100);
     let refused = commit_operation(
@@ -497,7 +514,7 @@ pub async fn check_record_key_is_bound_to_one_scope<S: Store + EngineArtifactSto
                 .list_contribution_records(&principal)
                 .await
                 .ctx("ledger")?,
-            journal_all(store).await?,
+            untouched(store, &principal).await?,
         ),
         before,
         "refused commits write nothing"
@@ -536,11 +553,7 @@ pub async fn check_record_key_is_bound_to_one_scope<S: Store + EngineArtifactSto
 
 /// Operation keys and identifiers are operator-partitioned, exact (opaque result bytes,
 /// NUL included) and unique per operator; expiry releases both on a later commit.
-pub async fn check_operations_are_operator_partitioned_and_pruned<
-    S: Store + EngineArtifactStore,
->(
-    store: &S,
-) -> Outcome {
+pub async fn check_operations_are_operator_partitioned_and_pruned<S: Store>(store: &S) -> Outcome {
     let operator_a = operator("operator-a")?;
     let operator_b = operator("operator-b")?;
     let initial = sealed(b"initial");
@@ -629,7 +642,7 @@ pub async fn check_operations_are_operator_partitioned_and_pruned<
         .get_service_snapshot(&operator_a)
         .await
         .ctx("snapshot")?;
-    let journal_before = journal_all(store).await?;
+    let journal_before = untouched(store, &operator_a).await?;
     let refused = commit_operation(
         store,
         &operator_a,
@@ -665,7 +678,7 @@ pub async fn check_operations_are_operator_partitioned_and_pruned<
         "the original binding stays"
     );
     ensure_eq!(
-        journal_all(store).await?,
+        untouched(store, &operator_a).await?,
         journal_before,
         "refusal journals nothing"
     );
@@ -925,9 +938,7 @@ pub async fn check_expired_operation_key_neither_replays_nor_conflicts<S: Store>
 
 /// Exact replay is resolved from the committed key and fingerprint alone: the incoming
 /// operation id and stale fences cannot change it, and it releases no unrelated expired id.
-pub async fn check_replay_does_not_release_an_unrelated_expired_operation_id<
-    S: Store + EngineArtifactStore,
->(
+pub async fn check_replay_does_not_release_an_unrelated_expired_operation_id<S: Store>(
     store: &S,
 ) -> Outcome {
     let principal = operator("operator-replay-retention")?;
@@ -954,7 +965,10 @@ pub async fn check_replay_does_not_release_an_unrelated_expired_operation_id<
         .await
         .ctx("seed commit")?;
     }
-    let head_before = store.journal_head().await.ctx("journal head")?;
+    let head_before = store
+        .tenant_journal_head(WITNESS_TENANT)
+        .await
+        .ctx("journal head")?;
     // Authority commits do not journal, so the journal head alone cannot witness "no write":
     // the stored head (bytes and revision) and the start probe (receipt and history
     // revisions) are read before and after as well.
@@ -990,7 +1004,10 @@ pub async fn check_replay_does_not_release_an_unrelated_expired_operation_id<
         "replay releases no unrelated expired id"
     );
     ensure_eq!(
-        store.journal_head().await.ctx("journal head")?,
+        store
+            .tenant_journal_head(WITNESS_TENANT)
+            .await
+            .ctx("journal head")?,
         head_before,
         "replay journals nothing"
     );
@@ -1058,9 +1075,7 @@ pub async fn check_replay_does_not_release_an_unrelated_expired_operation_id<
 
 /// Replay is decided before any history or archive preflight: an exact repeat that carries the
 /// already committed history event and filing archive is `Existing` and writes nothing.
-pub async fn check_replay_precedes_history_and_archive_preflight<S: Store + EngineArtifactStore>(
-    store: &S,
-) -> Outcome {
+pub async fn check_replay_precedes_history_and_archive_preflight<S: Store>(store: &S) -> Outcome {
     let principal = operator("operator-replay-order")?;
     let snapshot = sealed(b"replay-order");
     publish_head(store, &principal, &snapshot, None)
@@ -1123,7 +1138,7 @@ pub async fn check_replay_precedes_history_and_archive_preflight<S: Store + Engi
         .get_service_snapshot(&principal)
         .await
         .ctx("snapshot")?;
-    let journal_before = journal_all(store).await?;
+    let journal_before = untouched(store, &principal).await?;
 
     // `Existing` reports the operator's current revision, not the replayed commit's.
     for (label, operation, history, revision) in [
@@ -1152,7 +1167,7 @@ pub async fn check_replay_precedes_history_and_archive_preflight<S: Store + Engi
         "replay writes no snapshot"
     );
     ensure_eq!(
-        journal_all(store).await?,
+        untouched(store, &principal).await?,
         journal_before,
         "replay journals nothing"
     );

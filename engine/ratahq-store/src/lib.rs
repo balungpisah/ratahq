@@ -527,8 +527,9 @@ mod persist_07_store_tests {
     }
 
     /// The persistence budget is now the authority head bound: a head one byte over
-    /// [`MAX_AUTHORITY_HEAD_BYTES`] is refused before storage (no row, no journal), a head at
-    /// the bound round trips exactly, and an over-bound head never replaces it.
+    /// [`MAX_AUTHORITY_HEAD_BYTES`] is refused before storage (no row, no receipt or history,
+    /// no journal row), a head at the bound round trips exactly, and an over-bound head never
+    /// replaces it.
     #[tokio::test]
     async fn remediation_persist_07_accepted_put_round_trips_and_over_budget_predicate_refuses() {
         use crate::conformance::support::publish_head;
@@ -548,7 +549,17 @@ mod persist_07_store_tests {
                 .unwrap(),
             None
         );
-        assert!(store.journal(0, 10).await.unwrap().is_empty());
+        assert_eq!(
+            store.authority_start_probe(&principal).await.unwrap(),
+            AuthorityStartProbe::default()
+        );
+        assert!(
+            store
+                .tenant_journal(crate::conformance::support::WITNESS_TENANT, 0, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
 
         let at_budget = SealedServiceSnapshot {
             snapshot_bytes: vec![1; MAX_AUTHORITY_HEAD_BYTES],

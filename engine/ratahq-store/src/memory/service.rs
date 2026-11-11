@@ -1251,7 +1251,7 @@ fn purge_expired_challenges(state: &mut State, operator: &str, now_unix_seconds:
 /// Append an ordered batch under fresh positions and purge, oldest first and bounded, the
 /// operator's rows recorded before `retention_before_unix_seconds`. A repeated event id
 /// refuses before anything changes.
-fn append_business_history_rows(
+pub(super) fn append_business_history_rows(
     state: &mut State,
     operator: &str,
     events: &[BusinessHistoryEvent],

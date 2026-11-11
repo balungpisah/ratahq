@@ -6,11 +6,11 @@ use ratahq_engine::OperatorPrincipal;
 
 use crate::{
     AtomicServiceOperationOutcome, AuthorityCommit, BusinessEventKind, BusinessEventSummary,
-    BusinessHistoryEvent, BusinessHistoryWrite, ContributionProjectionFields,
-    ContributionProjectionQuery, ContributionProjectionState, ContributionRecordKind,
-    ContributionRecordWrite, EngineArtifactStore, HistoryScope, HistoryTarget, MAX_JOURNAL_PAGE,
-    OperationCommit, OperationKey, OperationRecord, SealedServiceSnapshot, ServiceStateStore,
-    SnapshotRevision, StoreError,
+    BusinessHistoryEvent, BusinessHistoryWrite, ContributionLedgerStore,
+    ContributionProjectionFields, ContributionProjectionQuery, ContributionProjectionState,
+    ContributionRecordKind, ContributionRecordWrite, EvidenceV2Store, HistoryScope, HistoryTarget,
+    MAX_JOURNAL_PAGE, OperationCommit, OperationKey, OperationRecord, SealedContinuityRoster,
+    SealedServiceSnapshot, ServiceStateStore, SnapshotRevision, StoreError, TenantJournalRecord,
 };
 
 pub type Outcome = Result<(), String>;
@@ -255,24 +255,103 @@ pub fn record(
     }
 }
 
-/// Every journal row, paged through the adapter's own clamp.
-pub async fn journal_all<S: EngineArtifactStore>(
+/// The tenant whose evidence stream the service-state, operation and authority suites watch:
+/// the tenant of every fixture operation key. Authority commits journal nothing, so this stream
+/// must never change under them.
+pub const WITNESS_TENANT: &str = "tenant.one";
+
+/// Every row of `tenant`'s evidence stream, paged through the adapter's own clamp.
+pub async fn tenant_journal_all<S: EvidenceV2Store>(
     store: &S,
-) -> Result<Vec<crate::JournalRecord>, String> {
-    let mut rows = Vec::new();
+    tenant: &str,
+) -> Result<Vec<TenantJournalRecord>, String> {
+    let mut rows: Vec<TenantJournalRecord> = Vec::new();
     loop {
-        let after = rows
-            .last()
-            .map_or(0, |row: &crate::JournalRecord| row.sequence);
+        let after = rows.last().map_or(0, |row| row.tenant_sequence);
         let page = store
-            .journal(after, MAX_JOURNAL_PAGE)
+            .tenant_journal(tenant, after, MAX_JOURNAL_PAGE)
             .await
-            .ctx("journal page")?;
+            .ctx("tenant journal page")?;
         let short = page.len() < MAX_JOURNAL_PAGE;
         rows.extend(page);
         if short {
             return Ok(rows);
         }
+    }
+}
+
+/// Seed [`WITNESS_TENANT`]'s evidence stream with one continuity-roster replacement and return
+/// the stream, so a later comparison proves nothing was appended to it and nothing removed.
+pub async fn seed_witness_journal<S: EvidenceV2Store>(
+    store: &S,
+) -> Result<Vec<TenantJournalRecord>, String> {
+    let roster = SealedContinuityRoster {
+        roster_bytes: b"journal-witness-roster".to_vec(),
+        signature_hex: "a".repeat(crate::CONTINUITY_SIGNATURE_HEX_LEN),
+    };
+    store
+        .put_continuity_roster(WITNESS_TENANT, &roster, None)
+        .await
+        .ctx("seed witness roster")?;
+    let seeded = tenant_journal_all(store, WITNESS_TENANT).await?;
+    ensure_eq!(
+        seeded.len(),
+        1,
+        "the roster seeds exactly one witness journal row"
+    );
+    Ok(seeded)
+}
+
+/// Append `events` to `operator`'s business history through the only write path history has:
+/// one authority commit that advances the head (genesis when the operator has none) and binds
+/// a fresh receipt, purging history recorded before `retention_before_unix_seconds`. Returns
+/// the revision the commit assigned, which every appended row carries.
+pub async fn append_history<S: ServiceStateStore + ContributionLedgerStore>(
+    store: &S,
+    operator: &OperatorPrincipal,
+    events: &[BusinessHistoryEvent],
+    retention_before_unix_seconds: u64,
+) -> Result<SnapshotRevision, StoreError> {
+    let expected = store
+        .get_service_snapshot(operator)
+        .await?
+        .map(|head| head.revision);
+    let next = expected.map_or(1, |revision| revision.0 + 1);
+    let receipt = operation(
+        &format!("history-append-{next}"),
+        &format!("history.append.{next}"),
+        'f',
+        1,
+    );
+    let head = sealed(format!("history-append-head-{next}").as_bytes());
+    let history = BusinessHistoryWrite {
+        events: events.to_vec(),
+        retention_before_unix_seconds,
+        registration_archive: None,
+    };
+    let expected_record_count = store
+        .contribution_chain_head(operator)
+        .await?
+        .map_or(0, |chain| chain.sequence);
+    let commit = AuthorityCommit {
+        head: &head,
+        expected,
+        entities: &[],
+        token_inserts: &[],
+        token_deletes: &[],
+        operation: Some(OperationCommit {
+            operation: &receipt,
+            prune_before_unix_seconds: 0,
+            records: &[],
+            expected_record_count,
+            history: &history,
+        }),
+    };
+    match store.commit_authority(operator, commit).await? {
+        AtomicServiceOperationOutcome::Committed { revision } => Ok(revision),
+        AtomicServiceOperationOutcome::Existing { .. } => Err(StoreError::Backend {
+            reason: "a fresh history receipt cannot replay".to_owned(),
+        }),
     }
 }
 

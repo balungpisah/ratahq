@@ -9,8 +9,27 @@ use ratahq_engine::{
     SourceHopReceipt, SubjectId, TraceAtom,
 };
 
-use super::support::{Ctx, Outcome, journal_all, operator};
-use crate::{EngineArtifactStore, StoreError, StoreEvent};
+use super::support::{Ctx, Outcome, operator};
+use crate::{EngineArtifactStore, MAX_JOURNAL_PAGE, StoreError, StoreEvent};
+
+/// Every store-global journal row, paged through the adapter's own clamp.
+async fn journal_all<S: EngineArtifactStore>(
+    store: &S,
+) -> Result<Vec<crate::JournalRecord>, String> {
+    let mut rows: Vec<crate::JournalRecord> = Vec::new();
+    loop {
+        let after = rows.last().map_or(0, |row| row.sequence);
+        let page = store
+            .journal(after, MAX_JOURNAL_PAGE)
+            .await
+            .ctx("journal page")?;
+        let short = page.len() < MAX_JOURNAL_PAGE;
+        rows.extend(page);
+        if short {
+            return Ok(rows);
+        }
+    }
+}
 
 fn subject(value: &str) -> Result<SubjectId, String> {
     SubjectId::new(value).ctx("subject id")

@@ -232,25 +232,46 @@ impl InMemoryStore {
         })
     }
 
-    /// Test seam for rebuild-hardening: excise one journal record by sequence, leaving the
-    /// remaining sequences untouched so the journal — and the tenant stream mirroring it —
-    /// develops a gap. The rebuild's gapless-sequence check must refuse a history with a
-    /// hole rather than read past it. Not a production capability; the journal is
-    /// otherwise append-only.
+    /// Test seam for rebuild-hardening: excise one record from `tenant_id`'s evidence stream by
+    /// its `tenant_sequence`, leaving the remaining sequences untouched so the stream develops a
+    /// gap. The rebuild's gapless-sequence check must refuse a history with a hole rather than
+    /// read past it. Not a production capability; the journal is otherwise append-only.
     #[doc(hidden)]
-    pub fn remove_journal_record_for_test(&self, sequence: u64) -> Result<(), StoreError> {
+    pub fn remove_journal_record_for_test(
+        &self,
+        tenant_id: &str,
+        tenant_sequence: u64,
+    ) -> Result<(), StoreError> {
         self.with_state(|state| {
-            if let Some(record) = state
-                .journal
-                .iter()
-                .find(|record| record.sequence == sequence)
-                && let Some(tenant_id) = record.event.tenant_id()
-                && let Some(stream) = state.tenant_journal.get_mut(tenant_id)
-            {
-                stream.retain(|_, stored| stored.sequence != sequence);
+            if let Some(stream) = state.tenant_journal.get_mut(tenant_id) {
+                stream.remove(&tenant_sequence);
             }
-            state.journal.retain(|record| record.sequence != sequence);
         })
+    }
+
+    /// Test seam for the F4 freshness checks (design section 12): store `events` as business
+    /// history of `operator` stamped with the operator's current head revision, or revision 0
+    /// when it has no head, with no commit, no receipt, no head change and no retention purge.
+    /// Commits always advance the head they stamp, so history at a head that did not move, or
+    /// before any head, is reachable only as a tamperer or an earlier build would leave it;
+    /// start-up must refuse what lies above the head it verifies. Positions and the duplicate-id
+    /// refusal follow the commit path exactly.
+    #[doc(hidden)]
+    pub fn append_business_history_for_test(
+        &self,
+        operator: &OperatorPrincipal,
+        events: &[BusinessHistoryEvent],
+    ) -> Result<(), StoreError> {
+        for event in events {
+            crate::check_business_history_event(event)?;
+        }
+        self.with_state(|state| {
+            let revision = state
+                .service_snapshots
+                .get(operator.as_str())
+                .map_or(0, |snapshot| snapshot.revision.0);
+            service::append_business_history_rows(state, operator.as_str(), events, 0, revision)
+        })?
     }
 
     /// Test seam for the F4 rollback tamper (design section 12): delete every business-history

@@ -707,7 +707,14 @@ mod tests {
                 .len(),
             1
         );
-        assert_eq!(store.journal(0, 100).await.unwrap().len(), 2);
+        assert_eq!(
+            store
+                .tenant_journal("tenant-1", 0, 100)
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
         assert_eq!(
             store.get_evidence_delivery(loser_delivery).await.unwrap(),
             None
@@ -741,7 +748,14 @@ mod tests {
                 .len(),
             1
         );
-        assert_eq!(store.journal(0, 100).await.unwrap().len(), 2);
+        assert_eq!(
+            store
+                .tenant_journal("tenant-1", 0, 100)
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
 
         store
             .set_evidence_lifecycle_revision_for_test(
@@ -777,7 +791,14 @@ mod tests {
                 .len(),
             1
         );
-        assert_eq!(store.journal(0, 100).await.unwrap().len(), 2);
+        assert_eq!(
+            store
+                .tenant_journal("tenant-1", 0, 100)
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
     }
 
     #[tokio::test]
@@ -874,10 +895,10 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        let journal = store.journal(0, 100).await.unwrap();
+        let journal = store.tenant_journal("tenant-1", 0, 100).await.unwrap();
         assert_eq!(journal.len(), 2);
         assert!(matches!(
-            &journal[1].event,
+            &journal[1].record.event,
             StoreEvent::ContinuityRosterReplaced {
                 tenant_id,
                 roster_sha256,

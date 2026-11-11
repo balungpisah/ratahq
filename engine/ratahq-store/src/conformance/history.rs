@@ -1,8 +1,11 @@
 //! Business history: scope visibility, cursors, bounded scan windows, retention and atomicity.
+//!
+//! History has one write path, an authority commit that carries an operation; the suites append
+//! through [`append_history`], which commits the rows with a fresh receipt and advances the head.
 
 use super::support::{
-    Ctx, Outcome, commit_operation_with_history, history_event, operation, operator, publish_head,
-    sealed, tenant, workload, write,
+    Ctx, Outcome, append_history, commit_operation_with_history, history_event, operation,
+    operator, publish_head, sealed, tenant, workload, write,
 };
 use crate::{
     BusinessEventKind, BusinessHistoryEvent, BusinessHistoryQuery, BusinessHistoryWrite,
@@ -69,13 +72,6 @@ pub async fn check_history_rows_are_workload_scoped<S: Store>(store: &S) -> Outc
         100,
         BusinessEventKind::ClaimSubmitted,
     );
-    let refused = store
-        .append_business_history(&principal, std::slice::from_ref(&tenant_row), 0)
-        .await;
-    ensure!(
-        matches!(refused, Err(StoreError::RecordRefused { .. })),
-        "a tenant-scoped row is refused on append: {refused:?}"
-    );
     let op = operation("history-scope", "history-scope", 'a', 100);
     let refused = commit_operation_with_history(
         store,
@@ -114,8 +110,7 @@ pub async fn check_history_rows_are_workload_scoped<S: Store>(store: &S) -> Outc
         100,
         BusinessEventKind::ClaimSubmitted,
     );
-    store
-        .append_business_history(&principal, std::slice::from_ref(&row), 0)
+    append_history(store, &principal, std::slice::from_ref(&row), 0)
         .await
         .ctx("workload row")?;
     for (scope, visible) in [
@@ -151,27 +146,27 @@ pub async fn check_business_history_tenant_reads_use_the_last_returned_cursor<S:
     store: &S,
 ) -> Outcome {
     let principal = operator("operator-history")?;
-    store
-        .append_business_history(
-            &principal,
-            &[
-                history_event(
-                    "event-history-1",
-                    workload("client-history", "application-history", "tenant-history"),
-                    100,
-                    BusinessEventKind::ClaimSubmitted,
-                ),
-                history_event(
-                    "event-history-2",
-                    workload("client-other", "application-other", "tenant-history"),
-                    101,
-                    BusinessEventKind::ClaimSubmitted,
-                ),
-            ],
-            0,
-        )
-        .await
-        .ctx("append")?;
+    append_history(
+        store,
+        &principal,
+        &[
+            history_event(
+                "event-history-1",
+                workload("client-history", "application-history", "tenant-history"),
+                100,
+                BusinessEventKind::ClaimSubmitted,
+            ),
+            history_event(
+                "event-history-2",
+                workload("client-other", "application-other", "tenant-history"),
+                101,
+                BusinessEventKind::ClaimSubmitted,
+            ),
+        ],
+        0,
+    )
+    .await
+    .ctx("append")?;
     let first = store
         .business_history(&principal, &query(tenant("tenant-history"), 1))
         .await
@@ -250,8 +245,7 @@ pub async fn check_business_history_selective_filters_scan_bounded_windows<S: St
         events.push(event);
     }
     for chunk in events.chunks(400) {
-        store
-            .append_business_history(&principal, chunk, 0)
+        append_history(store, &principal, chunk, 0)
             .await
             .ctx("append")?;
     }
@@ -353,7 +347,7 @@ pub async fn check_business_history_selective_filters_scan_bounded_windows<S: St
 }
 
 /// Reads apply the server-derived retention cutoff to list and detail alike, the page reports
-/// it, a later append physically purges rows past its own cutoff, and positions never repeat.
+/// it, a later commit physically purges rows past its own cutoff, and positions never repeat.
 pub async fn check_business_history_reads_apply_retention_cutoff<S: Store>(store: &S) -> Outcome {
     let principal = operator("operator-history-retention")?;
     let scope = workload("client.one", "application.one", "tenant-history-retention");
@@ -380,18 +374,21 @@ pub async fn check_business_history_reads_apply_retention_cutoff<S: Store>(store
     )
     .await
     .ctx("second snapshot")?;
-    store
-        .append_business_history(&principal, &[old.clone(), current.clone()], 0)
-        .await
-        .ctx("append")?;
+    ensure_eq!(
+        append_history(store, &principal, &[old.clone(), current.clone()], 0)
+            .await
+            .ctx("append")?,
+        SnapshotRevision(3),
+        "the history commit"
+    );
     publish_head(
         store,
         &principal,
-        &sealed(b"retention-state-3"),
-        Some(SnapshotRevision(2)),
+        &sealed(b"retention-state-4"),
+        Some(SnapshotRevision(3)),
     )
     .await
-    .ctx("third snapshot")?;
+    .ctx("fourth snapshot")?;
     let retained = BusinessHistoryQuery {
         retention_before_unix_seconds: 150,
         ..query(tenant("tenant-history-retention"), 50)
@@ -401,7 +398,7 @@ pub async fn check_business_history_reads_apply_retention_cutoff<S: Store>(store
         .await
         .ctx("page")?;
     ensure_eq!(page.retention_before_unix_seconds, 150, "reported cutoff");
-    ensure_eq!(page.upper_revision, 3, "upper revision defaults to current");
+    ensure_eq!(page.upper_revision, 4, "upper revision defaults to current");
     ensure_eq!(page.events.len(), 1, "one retained event");
     ensure_eq!(page.events[0].event_id, current.event_id, "retained event");
     ensure_eq!(page.events[0].event_position, 2, "retained position");
@@ -412,8 +409,8 @@ pub async fn check_business_history_reads_apply_retention_cutoff<S: Store>(store
     );
     ensure_eq!(
         page.events[0].coverage_revision,
-        2,
-        "coverage defaults to the revision at append"
+        3,
+        "coverage defaults to the revision of the commit that appended it"
     );
     ensure!(
         store
@@ -435,8 +432,7 @@ pub async fn check_business_history_reads_apply_retention_cutoff<S: Store>(store
         300,
         BusinessEventKind::LifecycleChanged,
     );
-    store
-        .append_business_history(&principal, std::slice::from_ref(&purging), 250)
+    append_history(store, &principal, std::slice::from_ref(&purging), 250)
         .await
         .ctx("purging append")?;
     ensure!(
@@ -445,7 +441,7 @@ pub async fn check_business_history_reads_apply_retention_cutoff<S: Store>(store
             .await
             .ctx("purged detail")?
             .is_none(),
-        "an append with a cutoff purges older rows physically"
+        "a commit with a cutoff purges older rows physically"
     );
     let after_purge = history_event(
         "event-history-after-purge",
@@ -453,8 +449,7 @@ pub async fn check_business_history_reads_apply_retention_cutoff<S: Store>(store
         400,
         BusinessEventKind::LifecycleChanged,
     );
-    store
-        .append_business_history(&principal, std::slice::from_ref(&after_purge), 0)
+    append_history(store, &principal, std::slice::from_ref(&after_purge), 0)
         .await
         .ctx("after-purge append")?;
     let resumed = store
@@ -480,6 +475,8 @@ pub async fn check_business_history_reads_apply_retention_cutoff<S: Store>(store
     Ok(())
 }
 
+/// A row that carries its own coverage revision keeps it; only a zero coverage takes the
+/// revision of the commit that appends it.
 pub async fn check_business_history_append_preserves_explicit_coverage_revision<S: Store>(
     store: &S,
 ) -> Outcome {
@@ -492,8 +489,13 @@ pub async fn check_business_history_append_preserves_explicit_coverage_revision<
         BusinessEventKind::ClaimSubmitted,
     );
     event.coverage_revision = 77;
-    store
-        .append_business_history(&principal, std::slice::from_ref(&event), 0)
+    let defaulted = history_event(
+        "event-history-coverage-default",
+        scope.clone(),
+        200,
+        BusinessEventKind::ClaimSubmitted,
+    );
+    let revision = append_history(store, &principal, &[event.clone(), defaulted.clone()], 0)
         .await
         .ctx("append")?;
     let stored = store
@@ -502,11 +504,26 @@ pub async fn check_business_history_append_preserves_explicit_coverage_revision<
         .ctx("detail")?
         .ctx("stored row")?;
     ensure_eq!(stored.coverage_revision, 77, "explicit coverage kept");
+    ensure_eq!(
+        stored.service_revision,
+        revision.0,
+        "the row carries its commit's revision"
+    );
+    let stored = store
+        .business_history_detail(&principal, &scope, &defaulted.event_id, 0)
+        .await
+        .ctx("detail")?
+        .ctx("stored row")?;
+    ensure_eq!(
+        stored.coverage_revision,
+        revision.0,
+        "zero coverage takes the commit's revision"
+    );
     Ok(())
 }
 
-/// A batch whose event id repeats (inside the batch or against a stored row) refuses whole:
-/// no row of it is stored and it consumes no positions.
+/// A batch whose event id repeats (inside the batch or against a stored row) refuses its whole
+/// commit: no row of it is stored and it consumes no positions.
 pub async fn check_history_batch_conflict_appends_nothing<S: Store>(store: &S) -> Outcome {
     let principal = operator("history-reservation-rollback")?;
     let scope = workload(
@@ -520,9 +537,7 @@ pub async fn check_history_batch_conflict_appends_nothing<S: Store>(store: &S) -
         100,
         BusinessEventKind::ClaimSubmitted,
     );
-    let refused = store
-        .append_business_history(&principal, &[event.clone(), event.clone()], 0)
-        .await;
+    let refused = append_history(store, &principal, &[event.clone(), event.clone()], 0).await;
     ensure!(
         matches!(&refused, Err(StoreError::IdempotencyConflict { key }) if *key == event.event_id),
         "a repeated id inside one batch: {refused:?}"
@@ -535,8 +550,7 @@ pub async fn check_history_batch_conflict_appends_nothing<S: Store>(store: &S) -
             .is_none(),
         "nothing of the refused batch is stored"
     );
-    store
-        .append_business_history(&principal, std::slice::from_ref(&event), 0)
+    append_history(store, &principal, std::slice::from_ref(&event), 0)
         .await
         .ctx("append")?;
     let stored = store
@@ -557,13 +571,13 @@ pub async fn check_history_batch_conflict_appends_nothing<S: Store>(store: &S) -
         rename("fresh-around-conflict"),
         rename("later-around-conflict"),
     );
-    let refused = store
-        .append_business_history(
-            &principal,
-            &[fresh.clone(), event.clone(), later.clone()],
-            0,
-        )
-        .await;
+    let refused = append_history(
+        store,
+        &principal,
+        &[fresh.clone(), event.clone(), later.clone()],
+        0,
+    )
+    .await;
     ensure!(
         matches!(&refused, Err(StoreError::IdempotencyConflict { key }) if *key == event.event_id),
         "a batch repeating a stored id: {refused:?}"
@@ -579,8 +593,7 @@ pub async fn check_history_batch_conflict_appends_nothing<S: Store>(store: &S) -
             item.event_id
         );
     }
-    store
-        .append_business_history(&principal, &[fresh.clone(), later.clone()], 0)
+    append_history(store, &principal, &[fresh.clone(), later.clone()], 0)
         .await
         .ctx("append")?;
     for (item, position) in [(&fresh, 2), (&later, 3)] {
