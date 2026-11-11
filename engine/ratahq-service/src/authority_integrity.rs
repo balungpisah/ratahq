@@ -6,14 +6,11 @@
 //! serializes them, [`IntegrityState`]'s `Debug` redacts the sum, and no error variant carries a
 //! sum, a term or a key. The head publishes only a PRF tag over `D`.
 //!
-//! While the legacy composite still occupies `service_snapshots.snapshot_bytes` (R8 phase 4),
-//! the signed head travels as one reserved entity row, [`AUTHORITY_HEAD_COLLECTION`]. That row
-//! is outside the set: it never enters the change sets [`IntegrityState::advance`] classifies,
-//! the witness index, `n` or `D`, and [`verify_load`] never sees it. It is authenticated on its
-//! own: its row MAC under `K_row`, and the head it carries by its head tag and signature.
+//! The signed head (format 11) is what `service_snapshots.snapshot_bytes` holds (R8 phase 5):
+//! the store's revision compare-and-set fences it, and start-up verifies it before it reads a
+//! single entity row.
 
 use std::collections::BTreeMap;
-use std::sync::Once;
 
 use ratahq_canonical::signing_message;
 use ratahq_state::RowChange;
@@ -52,10 +49,9 @@ const LEGACY_COMPOSITE_FORMAT_VERSION: u32 = 10;
 const HEAD_FORMAT_FIELD: &[u8] = b"format:11";
 /// Every row this service writes is schema version 1 (JSON through the stored codecs).
 pub(crate) const ENTITY_SCHEMA_VERSION: u16 = 1;
-/// The reserved collection of the temporary head row (phase 4). It sorts before every
-/// component collection (`client/`, `grants/`, `identity/`, `tenancy/`).
+/// The reserved collection of the phase-4 head row. Phase 5 no longer writes it; a store that
+/// still holds it is a phase-4 store, which start-up refuses and names re-initialisation.
 pub(crate) const AUTHORITY_HEAD_COLLECTION: &str = "authority/head";
-pub(crate) const AUTHORITY_HEAD_KEY: &str = "-";
 
 type Mac = [u8; AUTHORITY_ROW_MAC_BYTES];
 
@@ -101,6 +97,8 @@ pub(crate) struct AuthorityIntegrityKeys {
     head: PrecomputedHmac,
     token: PrecomputedHmac,
     witness: PrecomputedHmac,
+    /// Only [`Self::process_local`], a unit-test constructor, sets this: production keys always
+    /// come from the configured custody secret.
     ephemeral: bool,
 }
 
@@ -113,8 +111,6 @@ impl std::fmt::Debug for AuthorityIntegrityKeys {
             .finish()
     }
 }
-
-static EPHEMERAL_KEY_LOGGED: Once = Once::new();
 
 impl AuthorityIntegrityKeys {
     pub(crate) fn from_secret(secret: &[u8; 32]) -> Self {
@@ -129,37 +125,18 @@ impl AuthorityIntegrityKeys {
         }
     }
 
-    /// A process-local random key for a configuration that predates `authority_integrity`.
-    ///
-    /// Sound only while the rows are an in-process shadow that is never persisted (R8 phase 3,
-    /// design section 7). Phase 4 makes the secret required: a key that dies with the process
-    /// cannot verify rows written by an earlier process.
+    /// Unit tests only: a process-local random key. Rows MACed under it can never be written
+    /// ([`AuthorityAdvance::durable_writes`] refuses them). Production has no such key: the
+    /// `authority_integrity` custody secret is mandatory (R8 phase 5).
+    #[cfg(test)]
     pub(crate) fn process_local() -> Result<Self, ServiceError> {
         let mut secret = [0_u8; 32];
         getrandom::fill(&mut secret).map_err(|_| ServiceError::CustodyRefused {
             detail: "no randomness for the process-local authority integrity key".to_owned(),
         })?;
-        EPHEMERAL_KEY_LOGGED.call_once(|| {
-            ratahq_telemetry::log::log(
-                ratahq_telemetry::log::Level::Warn,
-                "authority-integrity-key-ephemeral",
-                &[(
-                    "detail",
-                    serde_json::Value::from(
-                        "no authority_integrity custody secret is configured; the authority \
-                         row shadow uses a process-local key",
-                    ),
-                )],
-            );
-        });
         let mut keys = Self::from_secret(&secret);
         keys.ephemeral = true;
         Ok(keys)
-    }
-
-    /// Whether these keys die with the process. Rows MACed under them must never be written.
-    pub(crate) fn is_ephemeral(&self) -> bool {
-        self.ephemeral
     }
 
     /// `M_row` (section 4, F3): the tag input of one row version.
@@ -537,26 +514,14 @@ impl std::fmt::Debug for AuthorityAdvance {
     }
 }
 
-/// Every row one durable commit writes: the set's entity writes, then the head row; token
-/// inserts and deletes. Built only by [`AuthorityAdvance::durable_writes`], which refuses an
-/// advance keyed with process-local keys, so a durable commit cannot carry rows nothing can
-/// verify after a restart.
+/// Every row one durable commit writes: the set's entity writes, token inserts and deletes.
+/// Built only by [`AuthorityAdvance::durable_writes`], which refuses an advance keyed with
+/// process-local keys (a unit-test construct), so a durable commit cannot carry rows nothing can
+/// verify after a restart. The head itself travels as the commit's `snapshot_bytes`.
 pub(crate) struct DurableWrites {
     entity_writes: Vec<StagedEntityWrite>,
     token_rows: Vec<TokenRow>,
     token_deletes: Vec<String>,
-    head_row_mac: Option<Mac>,
-}
-
-/// What a durable commit does with the head row.
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum HeadRowWrite {
-    /// An intermediate bootstrap commit: no head yet.
-    Omit,
-    /// The first durable head.
-    Insert,
-    /// Replace the stored head row, whose MAC this is.
-    Replace(Mac),
 }
 
 impl std::fmt::Debug for DurableWrites {
@@ -585,72 +550,21 @@ impl DurableWrites {
     pub(crate) fn token_deletes(&self) -> &[String] {
         &self.token_deletes
     }
-
-    /// The MAC of the head row this commit writes, which the next commit replaces exactly;
-    /// `None` when it writes none.
-    pub(crate) fn head_row_mac(&self) -> Option<Mac> {
-        self.head_row_mac
-    }
-}
-
-/// The reserved head row carrying `head_bytes` at `revision`, MACed under `K_row`. Refuses
-/// process-local keys.
-pub(crate) fn head_row(
-    keys: &AuthorityIntegrityKeys,
-    operator: &str,
-    revision: SnapshotRevision,
-    head_bytes: &[u8],
-) -> Result<EntityRow, IntegrityError> {
-    if keys.ephemeral {
-        return Err(IntegrityError::EphemeralKey);
-    }
-    let mut row = EntityRow {
-        collection: AUTHORITY_HEAD_COLLECTION.to_owned(),
-        entity_key: AUTHORITY_HEAD_KEY.to_owned(),
-        tenant_id: None,
-        schema_version: ENTITY_SCHEMA_VERSION,
-        written_revision: revision,
-        value_bytes: head_bytes.to_vec(),
-        row_mac: [0; AUTHORITY_ROW_MAC_BYTES],
-    };
-    row.row_mac = keys
-        .row_mac(operator, &row)
-        .ok_or(IntegrityError::EphemeralKey)?;
-    Ok(row)
 }
 
 impl AuthorityAdvance {
-    /// The rows of this advance as one durable commit, with the head row as `head` says.
+    /// The rows of this advance as one durable commit. Refuses process-local keys.
     pub(crate) fn durable_writes(
         &self,
         keys: &AuthorityIntegrityKeys,
-        operator: &str,
-        head: HeadRowWrite,
     ) -> Result<DurableWrites, IntegrityError> {
         if self.ephemeral || keys.ephemeral {
             return Err(IntegrityError::EphemeralKey);
         }
-        let mut entity_writes = self.entity_writes.clone();
-        let head_row_mac = match head {
-            HeadRowWrite::Omit => None,
-            HeadRowWrite::Insert | HeadRowWrite::Replace(_) => {
-                let row = head_row(keys, operator, self.head.revision, &self.head_bytes)?;
-                let mac = row.row_mac;
-                entity_writes.push(match head {
-                    HeadRowWrite::Replace(expected_row_mac) => StagedEntityWrite::Replace {
-                        row,
-                        expected_row_mac,
-                    },
-                    _ => StagedEntityWrite::Insert(row),
-                });
-                Some(mac)
-            }
-        };
         Ok(DurableWrites {
-            entity_writes,
+            entity_writes: self.entity_writes.clone(),
             token_rows: self.token_rows.clone(),
             token_deletes: self.token_deletes.clone(),
-            head_row_mac,
         })
     }
 }
@@ -1319,66 +1233,6 @@ pub(crate) fn verify_load(
         integrity,
         witness,
     })
-}
-
-/// The temporary head row (phase 4): exactly the reserved key, no tenant, schema 1, a valid
-/// row MAC, written at the store's revision. Returns the head bytes it carries, which
-/// [`verify_load`] then authenticates by tag and signature.
-pub(crate) fn verify_head_row(
-    context: &LoadContext<'_>,
-    row: &EntityRow,
-) -> Result<Vec<u8>, IntegrityError> {
-    let invalid = |detail: &str| IntegrityError::HeadRowInvalid {
-        detail: detail.to_owned(),
-    };
-    if row.collection != AUTHORITY_HEAD_COLLECTION || row.entity_key != AUTHORITY_HEAD_KEY {
-        return Err(invalid("the row is not at the reserved key"));
-    }
-    ratahq_store::check_entity_row(row).map_err(|error| IntegrityError::HeadRowInvalid {
-        detail: error.to_string(),
-    })?;
-    if row.tenant_id.is_some() || row.schema_version != ENTITY_SCHEMA_VERSION {
-        return Err(invalid(
-            "the row carries a tenant or another schema version",
-        ));
-    }
-    let mac = context
-        .keys
-        .row_mac(context.operator, row)
-        .ok_or_else(|| invalid("the row does not encode"))?;
-    if !tags_equal(&mac, &row.row_mac) {
-        return Err(invalid("the row fails its MAC"));
-    }
-    if row.written_revision != context.stored_revision {
-        return Err(IntegrityError::StaleHead {
-            head: row.written_revision.0,
-            store: context.stored_revision.0,
-        });
-    }
-    Ok(row.value_bytes.clone())
-}
-
-impl IntegrityState {
-    /// The sum, count and witness of stored rows that no head authenticates yet, each taken at
-    /// its stored MAC: the starting point of a re-bootstrap, which replaces or deletes every
-    /// row whose MAC or content it cannot keep and then seals a head over the result.
-    pub(crate) fn adopt_unverified<'a>(
-        keys: &AuthorityIntegrityKeys,
-        rows: impl IntoIterator<Item = &'a EntityRow>,
-    ) -> Result<(Self, WitnessIndex), IntegrityError> {
-        let mut state = Self::default();
-        let mut witness = WitnessIndex::default();
-        for row in rows {
-            let slot = keys.witness_slot(&row.collection, &row.entity_key);
-            witness.insert_unique(slot, row.row_mac, &row.collection, &row.entity_key)?;
-            state.sum.add(&keys.term(&row.row_mac));
-            state.entity_count = state
-                .entity_count
-                .checked_add(1)
-                .ok_or(IntegrityError::EntityCountExhausted)?;
-        }
-        Ok((state, witness))
-    }
 }
 
 impl IntegrityError {

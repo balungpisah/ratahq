@@ -9,23 +9,26 @@
 //!
 //! # The write ordering, and what it costs
 //!
-//! A command is staged synchronously as a complete sealed candidate, the live checkpoint is
-//! restored, and only then is the candidate written. The ordering has one honest consequence
-//! and one hazard, and both are stated rather than designed around:
+//! A command is staged synchronously: it runs against tracked copy-on-write working copies of
+//! the components it touches, live memory returns to the pre-command state, the command's
+//! change set is taken from the working copies against the live components, and the integrity
+//! state stages the rows and the signed head (R8 phase 5, module `authority_rows`). Only then
+//! is the commit written. The ordering has one honest consequence and one hazard, and both are
+//! stated rather than designed around:
 //!
 //! - **A crash between the two loses the command.** On restart the service reloads the last
-//!   durable snapshot, which does not contain it. The change is gone, not half-applied.
+//!   durable head and rows, which do not contain it. The change is gone, not half-applied.
 //!   `Ok` is returned only after the write succeeds, so no caller is ever told a lost command
 //!   succeeded: a crash in this window means the caller was told nothing at all, because the
 //!   process is dead. That is the safe direction to fail.
 //!
 //! - **A reported write failure is not proof the write failed.** A timeout, or a failure after
 //!   the backend committed, is indistinguishable from a real failure *in the error alone*. So
-//!   the error is not trusted on its own: on failure the store is read back and compared to the
-//!   sealed bytes. If the store holds them, the write committed and the command returns `Ok` —
-//!   refusing there would tell a caller that a durable change had failed. This is possible
-//!   because the sealed snapshot is a receipt: the exact bytes that were meant to land can be
-//!   compared to the bytes that are there.
+//!   the error is not trusted on its own: on failure the store is read back and its head is
+//!   compared to the staged head bytes. If the store holds them, the write committed and the
+//!   command returns `Ok` — refusing there would tell a caller that a durable change had
+//!   failed. This is possible because the head is deterministic for a given state and revision:
+//!   the exact bytes that were meant to land can be compared to the bytes that are there.
 //!
 //! - **What remains genuinely unresolvable is narrower than "dual writes are ambiguous".** If
 //!   the read-back *itself* fails, nothing here can tell whether the change landed, and
@@ -35,27 +38,21 @@
 //!   fixable by ordering two operations, and it is not claimed to be.
 //!
 //! - **Poisoning is the last resort, not the first response.** The write is retried
-//!   ([`MAX_WRITE_ATTEMPTS`], safe because it is replace-whole over identical bytes with one
-//!   writer) and the store is observed between attempts. A write that is PROVEN absent — the
-//!   store reported [`StoreError::NotCommitted`] (it failed before its commit was sent), or
-//!   exact readback still shows the pre-command revision after every attempt — does not
-//!   poison: the candidate was never installed, live memory is the pre-command checkpoint, and
-//!   the caller receives the retryable [`ServiceError::PersistenceRetryable`]. Only an outcome
-//!   this instance cannot decide (readback unavailable after an ambiguous failure), a divergent
-//!   durable state, or cancellation while a store future is pending, poisons.
+//!   ([`MAX_WRITE_ATTEMPTS`], safe because the commit is fenced by the revision and carries the
+//!   identical head and rows, with one writer) and the store is observed between attempts. A
+//!   write that is PROVEN absent — the store reported [`StoreError::NotCommitted`] (it failed
+//!   before its commit was sent), or exact readback still shows the pre-command revision after
+//!   every attempt — does not poison: the staged commit was never installed, live memory is the
+//!   pre-command state, and the caller receives the retryable
+//!   [`ServiceError::PersistenceRetryable`]. Only an outcome this instance cannot decide
+//!   (readback unavailable after an ambiguous failure), a divergent durable state, or
+//!   cancellation while a store future is pending, poisons.
 //!
-//! - **Refusal and cancellation expose only the prior complete state.** Staging checkpoints and
-//!   restores identity, registry and client authority together. The candidate is
-//!   installed only after durable acknowledgement or exact-byte readback; cancellation while a
-//!   store future is pending leaves the wrapper poisoned and the live service at its checkpoint.
-//!
-//! - **The checkpoint is the durable seal, not a fresh one.** The wrapper keeps the sealed
-//!   state live memory was decoded from. Tracked mutation saves component Arcs and uses
-//!   copy-on-write only for touched components. Staging seals once, then restores the original
-//!   Arcs before awaiting persistence; acknowledgement installs the changed working components.
-//!   This preserves the full seal → reinstall → install result without another seal or full
-//!   decode. A restored snapshot is reused only if it reseals byte-identically; otherwise,
-//!   and before genesis, staging takes the original path.
+//! - **Refusal and cancellation expose only the prior complete state.** Staging backs up the
+//!   pre-command component of each touched component and swaps it back before any await. The
+//!   working components and the integrity advance are installed only after durable
+//!   acknowledgement or exact head readback; cancellation while a store future is pending
+//!   leaves the wrapper poisoned and the live service at the pre-command state.
 //!
 //! Ordinary reads clone the last acknowledged, installed [`ReadAuthority`] without taking the
 //! owning service mutex. Publication follows installation and revision/checkpoint updates;
@@ -68,22 +65,13 @@
 //! derivation-cache synchronization remain; this is not a claim that reads are
 //! synchronization-free. Writes and token exchanges retain their serialized owner.
 //!
-//! - **The singleton seal gate can poison a service whose memory is legally ahead.** A commit
-//!   whose effect leaves a system-created singleton tenant awaiting its application succeeds in
-//!   memory — that transient is legal there — but the seal that follows refuses, and a failed
-//!   seal poisons the [`PersistedService`]: every later write refuses until an operator restart
-//!   reloads the last durable state and discards the awaiting singleton. A singleton tenant and
-//!   its application must therefore be created in ONE command. The mirror image at start-up: a
-//!   snapshot written before the seal gate existed that holds an awaiting singleton still
-//!   loads — restore has no such check — and then poisons on the next commit, for exactly the
-//!   same reason.
-//!
 //! # What is durable, and what is not
 //!
-//! Complete service snapshots are the sole durable revision authority. Contribution claims and
-//! lifecycle events are append-only rows, atomically published with the snapshot and witnessed by
-//! its sealed length/head chain. Startup compares the current stored head and sequence with that
-//! witness in O(1); it does not replay historical bytes. Queries verify returned row digests, and
+//! The signed authority head (the service snapshot row) is the sole durable revision authority;
+//! the authority rows it seals are the persisted authority. Contribution claims and lifecycle
+//! events are append-only rows, atomically published with the head and witnessed by its
+//! length/head chain scalars. Startup compares the current stored chain head and sequence with
+//! that witness in O(1); it does not replay historical bytes. Queries verify returned row digests, and
 //! a full audit read verifies the historical chain. No contribution index is retained in memory.
 //! Typed genesis publishes revision 1. Without a snapshot or contribution rows, startup requires
 //! genesis.
@@ -103,11 +91,12 @@
 //!   have existed, and a direct SQL writer that does not advance the revision defeats it. The stack
 //!   around this is concurrent (pooled connections, async I/O, SERIALIZABLE retries on the
 //!   journal); the fence does not govern direct SQL writers.
-//! - **Sealing covers authority, not the contribution ledger, on every change.** Each command
-//!   writes only its new contribution rows and a constant-size chain witness. Other authoritative
-//!   state (including tokens and assertion replay metadata) remains sealed. Subject participation
-//!   epochs are derived from the first admitted claim row in each subject scope.
-//! - **No external commit oracle.** Exact-byte readback resolves outcomes the configured store
+//! - **The head covers authority, not the contribution ledger, on every change.** Each command
+//!   writes only its changed authority rows, its new contribution rows and a constant-size chain
+//!   witness in the head. Token rows sit outside the set digest (each is MACed and checked
+//!   against the digest-covered registrations); assertion-replay rows are inside it. Subject
+//!   participation epochs are derived from the first admitted claim row in each subject scope.
+//! - **No external commit oracle.** Exact head readback resolves outcomes the configured store
 //!   can observe, including a retry conflict after a lost acknowledgement. If both write and
 //!   observation are unavailable, the instance still poisons and only restart settles truth;
 //!   "poisoned" therefore does not by itself prove either committed or absent.
@@ -242,18 +231,11 @@ pub struct PersistedService<S: Store> {
     /// The revision this service last saw. `None` until it has read or written one, which is
     /// also what fences its first write against a row appearing underneath it.
     revision: Option<SnapshotRevision>,
-    /// The sealed state at `revision` whose verified decode every live component equals.
-    ///
-    /// It is set only where that holds by construction: a snapshot restored at start that
-    /// reseals byte-identically, the genesis state installed by full decode, and each staged
-    /// candidate after installation. With it, a command is staged without re-sealing and
-    /// re-decoding the checkpoint; without it, staging uses the original checkpoint path.
-    checkpoint: Option<crate::service::SealedServiceState>,
-    /// The authority rows at `revision` (R8 phases 3 and 4): their integrity state, witness
-    /// index and head advance with every installed commit and with nothing else. Durable, in
-    /// the same transaction as the composite, when the `authority_integrity` secret is set.
-    authority: crate::authority_rows::AuthorityShadow,
-    /// The configured handle-derivation key, which the shadow oracle's identity loader needs.
+    /// The authority rows' integrity state at `revision` (R8 phase 5): the running set sum and
+    /// count, the witness index and the signed head. It advances with every installed commit
+    /// and with nothing else; start-up builds it from a verified load.
+    authority: crate::authority_rows::AuthorityState,
+    /// The configured handle-derivation key, which the oracle's identity loader needs.
     #[cfg(any(test, feature = "authority-shadow-oracle"))]
     handle_key: ratahq_identity::domain::HandleDerivationKey,
     /// Exact local operator intent fixed before this persisted service was started.
@@ -261,10 +243,6 @@ pub struct PersistedService<S: Store> {
     health: PersistenceHealth,
     reads: ReadAuthorityHandle<S>,
     evidence: Arc<crate::evidence_intake::EvidenceIntake<S>>,
-    /// Test-only: stage every command through the original checkpoint path, as the reference
-    /// the staging oracle compares the checkpoint-reusing path against.
-    #[cfg(test)]
-    reference_staging: bool,
 }
 
 /// Immutable authority from the last acknowledged, installed durable snapshot.
@@ -2486,123 +2464,39 @@ fn evidence_intake<S: Store>(
 }
 
 impl<S: Store> PersistedService<S> {
-    /// Start a service, restoring its complete sealed state if one was written before.
+    /// Start a service, loading its authority rows if a head was written before.
     ///
-    /// An absent snapshot starts a fresh service requiring genesis. A snapshot that fails to
-    /// verify or revalidate refuses: starting empty because durable state looked wrong would
-    /// silently discard every registered application and free every tombstoned identifier for
-    /// reuse, which is the one outcome the registry contract calls release-blocking.
+    /// The `authority_integrity` custody secret is mandatory (`integrity-secret`). An absent
+    /// head with no entity row, token row or contribution record starts a fresh service that
+    /// requires genesis; an absent head with any of them refuses. A stored head is verified
+    /// before the bounded row read, then every row, the set, the tokens and the contribution
+    /// chain head (`load_authority`). Any refusal installs and publishes nothing: starting
+    /// empty because durable state looked wrong would silently discard every registered
+    /// application and free every tombstoned identifier for reuse, which is the one outcome the
+    /// registry contract calls release-blocking.
     pub async fn start(config: ServiceConfig, store: S) -> Result<Self, ServiceError> {
-        Self::start_with_bootstrap_batch(config, store, ratahq_store::MAX_ENTITY_WRITES_PER_COMMIT)
-            .await
-    }
-
-    /// Exercise real interrupted bootstrap commits with small fixtures. This feature is
-    /// refused by the release graph gate; production always uses the store's full bound.
-    #[cfg(feature = "authority-shadow-oracle")]
-    #[doc(hidden)]
-    pub async fn start_with_bootstrap_batch_for_test(
-        config: ServiceConfig,
-        store: S,
-        max_writes: usize,
-    ) -> Result<Self, ServiceError> {
-        Self::start_with_bootstrap_batch(config, store, max_writes).await
-    }
-
-    async fn start_with_bootstrap_batch(
-        config: ServiceConfig,
-        store: S,
-        max_bootstrap_writes: usize,
-    ) -> Result<Self, ServiceError> {
         let operator = config.operator.clone();
         let genesis_approval = config.local_genesis_approval.clone();
         let handle_key = config.handle_key.clone();
+        let mut service = RataHqService::start(config)?;
+        crate::authority_rows::integrity_keys(service.core.custody())?;
 
-        let complete = store
+        let stored = store
             .get_service_snapshot(&operator)
             .await
-            .map_err(|error| ServiceError::DurableStateUnreadable {
-                detail: error.to_string(),
-            })?;
-        if let Some(stored) = complete {
-            let sealed =
-                crate::service::SealedServiceState::from_bytes(&stored.snapshot.snapshot_bytes)?;
-            let service = RataHqService::restore_sealed(config, &sealed, stored.revision)?;
-            service.core.verify_contribution_chain_head(
-                load_contribution_chain_head(&store, &operator)
-                    .await?
-                    .as_ref(),
-            )?;
-            // Live memory is the decode of the stored state. Reuse it as the staging checkpoint
-            // only if resealing that decode reproduces it exactly, which is what staging from
-            // a fresh checkpoint seal would otherwise have produced.
-            let checkpoint = service
-                .seal(stored.revision)
-                .is_ok_and(|resealed| resealed == sealed)
-                .then_some(sealed);
-            let (revision, checkpoint, authority) = load_authority_rows(
-                &store,
-                &service,
-                &operator,
-                &handle_key,
-                stored,
-                checkpoint,
-                max_bootstrap_writes,
-            )
-            .await?;
-            #[cfg(not(any(test, feature = "authority-shadow-oracle")))]
-            let _ = handle_key;
-            let store = Arc::new(store);
-            let health = PersistenceHealth::new();
-            let evidence = Arc::new(evidence_intake(&service, &store));
-            let reads = ReadAuthorityHandle::new(Arc::new(ReadAuthority {
-                core: service.core.clone(),
-                store: Arc::clone(&store),
-                operator: operator.clone(),
-                revision: Some(revision),
-                health: health.clone(),
-                projection_fetches: Arc::new(ProjectionFetchCoalescer::default()),
-                evidence: Arc::clone(&evidence),
-            }));
-            let started = Self {
-                service,
-                store,
-                operator,
-                revision: Some(revision),
-                checkpoint,
-                authority,
-                #[cfg(any(test, feature = "authority-shadow-oracle"))]
-                handle_key,
-                genesis_approval,
-                health,
-                reads,
-                evidence,
-                #[cfg(test)]
-                reference_staging: false,
-            };
-            #[cfg(any(test, feature = "authority-shadow-oracle"))]
-            started.assert_authority_shadow().await;
-            return Ok(started);
-        }
-
-        if load_contribution_chain_head(&store, &operator)
-            .await?
-            .is_some()
-        {
-            return Err(ServiceError::StartRefused {
-                detail: "contribution records exist without a complete service snapshot".to_owned(),
-            });
-        }
-        if authority_rows_exist(&store, &operator).await? {
-            return Err(ServiceError::AuthorityRowsRefused {
-                check: "rows-without-snapshot",
-                detail: "authority entity or token rows exist without a service snapshot"
-                    .to_owned(),
-            });
-        }
-
-        let service = RataHqService::start(config)?;
-        let authority = crate::authority_rows::AuthorityShadow::empty(service.core.custody());
+            .map_err(unreadable)?;
+        let (revision, authority) = match stored {
+            Some(stored) => {
+                let loaded =
+                    load_authority(&store, &service, &operator, &handle_key, stored).await?;
+                service.install_loaded_components(loaded.components);
+                (Some(loaded.revision), loaded.state)
+            }
+            None => {
+                refuse_headless_durable_state(&store, &operator).await?;
+                (None, crate::authority_rows::AuthorityState::empty())
+            }
+        };
         #[cfg(not(any(test, feature = "authority-shadow-oracle")))]
         let _ = handle_key;
         let store = Arc::new(store);
@@ -2612,18 +2506,16 @@ impl<S: Store> PersistedService<S> {
             core: service.core.clone(),
             store: Arc::clone(&store),
             operator: operator.clone(),
-            revision: None,
+            revision,
             health: health.clone(),
             projection_fetches: Arc::new(ProjectionFetchCoalescer::default()),
             evidence: Arc::clone(&evidence),
         }));
-
-        Ok(Self {
+        let started = Self {
             service,
             store,
             operator,
-            revision: None,
-            checkpoint: None,
+            revision,
             authority,
             #[cfg(any(test, feature = "authority-shadow-oracle"))]
             handle_key,
@@ -2631,9 +2523,10 @@ impl<S: Store> PersistedService<S> {
             health,
             reads,
             evidence,
-            #[cfg(test)]
-            reference_staging: false,
-        })
+        };
+        #[cfg(any(test, feature = "authority-shadow-oracle"))]
+        started.assert_authority_shadow().await;
+        Ok(started)
     }
 
     /// Load the last durably installed authority without the owning service mutex.
@@ -2684,15 +2577,101 @@ impl<S: Store> PersistedService<S> {
         drop(previous);
     }
 
+    /// Test accessor of the durable store, for tests that tamper with it between runs.
     #[cfg(test)]
-    pub(crate) fn authority_shadow(&self) -> &crate::authority_rows::AuthorityShadow {
+    pub(crate) fn store_for_test(&self) -> &S {
+        &self.store
+    }
+
+    /// Test accessor of the authority's integrity state and the rows it wrote.
+    #[cfg(test)]
+    pub(crate) fn authority_shadow(&self) -> &crate::authority_rows::AuthorityState {
         &self.authority
     }
 
-    /// The shadow oracle against the installed live components and, for durable rows, the
-    /// store's own rows; see [`crate::authority_rows::AuthorityShadow::assert_matches_live`].
-    /// A store already moved past this writer's revision (another writer in a test) is not
-    /// this writer's divergence, and is not compared.
+    /// Test hook: a digest of the complete live authority (every row and token a full export of
+    /// the four live components writes, and the head scalars) bound to the durable revision.
+    /// Equal fingerprints mean equal live state at the same revision; it is how tests prove a
+    /// refused, cancelled or replayed command left live memory exactly as it was.
+    #[cfg(any(test, feature = "authority-shadow-oracle"))]
+    #[doc(hidden)]
+    pub fn state_fingerprint_for_test(&self) -> Result<Vec<u8>, ServiceError> {
+        use sha2::{Digest, Sha256};
+        let core = &self.service.core;
+        let changes =
+            crate::authority_rows::full_changes(&crate::authority_rows::ComponentBases::of(core))?;
+        let mut rows: Vec<_> = changes
+            .rows
+            .into_iter()
+            .map(|captured| captured.change)
+            .collect();
+        rows.sort_by(|left, right| {
+            (left.collection, &left.key).cmp(&(right.collection, &right.key))
+        });
+        let mut tokens = changes.tokens;
+        tokens.sort_by(|left, right| left.verifier.cmp(&right.verifier));
+        let mut digest = Sha256::new();
+        for row in rows {
+            digest.update(ratahq_canonical::length_prefixed([
+                row.collection.as_bytes(),
+                row.key.as_bytes(),
+                row.tenant.as_deref().unwrap_or("\0").as_bytes(),
+                row.value.as_deref().unwrap_or_default(),
+            ]));
+        }
+        for token in tokens {
+            digest.update(ratahq_canonical::length_prefixed([
+                token.verifier.as_bytes(),
+                token.client_id.as_bytes(),
+                &token.expires_at_unix_seconds.to_be_bytes(),
+                token.value.as_deref().unwrap_or_default(),
+            ]));
+        }
+        let scalars = core.client_authority().head_scalars();
+        digest.update(ratahq_canonical::length_prefixed([
+            &scalars.clock_high_water_unix_seconds.to_be_bytes(),
+            &scalars.contribution_chain_length.to_be_bytes(),
+            scalars.contribution_chain_head_sha256.as_bytes(),
+        ]));
+        let mut fingerprint = self
+            .revision
+            .map_or(0, |revision| revision.0)
+            .to_be_bytes()
+            .to_vec();
+        fingerprint.extend_from_slice(&digest.finalize());
+        Ok(fingerprint)
+    }
+
+    /// Test hook: commit `record` as an operation receipt through the ordinary staged path,
+    /// with no state change. The head advances by one valid revision, so a test can plant a
+    /// receipt (for example one retained from a former defect) without a legacy writer.
+    #[cfg(any(test, feature = "authority-shadow-oracle"))]
+    #[doc(hidden)]
+    pub async fn commit_operation_receipt_for_test(
+        &mut self,
+        record: OperationRecord,
+    ) -> Result<(), ServiceError> {
+        self.ensure_command_ready()?;
+        self.run(move |owner| {
+            owner.stage_pending_operation(crate::service::PendingOperation {
+                record,
+                prune_before_unix_seconds: 0,
+                records: Vec::new(),
+                expected_record_count: 0,
+                history: ratahq_store::BusinessHistoryWrite {
+                    events: Vec::new(),
+                    retention_before_unix_seconds: 0,
+                    registration_archive: None,
+                },
+            })
+        })
+        .await
+    }
+
+    /// The oracle against the installed live components and the store's own rows; see
+    /// [`crate::authority_rows::AuthorityState::assert_matches_live`]. A store already moved
+    /// past this writer's revision (another writer in a test) is not this writer's divergence,
+    /// and is not compared.
     #[cfg(any(test, feature = "authority-shadow-oracle"))]
     async fn assert_authority_shadow(&self) {
         let Some(revision) = self.revision else {
@@ -2714,10 +2693,10 @@ impl<S: Store> PersistedService<S> {
                     match snapshot.head.as_ref().map(|head| head.revision) {
                         Some(stored_revision) if stored_revision == revision => Some(snapshot),
                         Some(stored_revision) if stored_revision > revision => None,
-                        _ => panic!("authority shadow: the store lost the installed revision"),
+                        _ => panic!("authority oracle: the store lost the installed revision"),
                     }
                 }
-                other => panic!("authority shadow: the store's rows could not be read: {other:?}"),
+                other => panic!("authority oracle: the store's rows could not be read: {other:?}"),
             }
         } else {
             None
@@ -2729,7 +2708,6 @@ impl<S: Store> PersistedService<S> {
             &crate::authority_rows::ComponentBases::of(&self.service.core),
             revision,
             stored,
-            || self.service.core.legacy_round_trip_refuses(revision),
         );
     }
 
@@ -2783,12 +2761,6 @@ impl<S: Store> PersistedService<S> {
         }
     }
 
-    fn mark_poisoned(&self) {
-        self.health
-            .0
-            .store(PersistenceStatus::Poisoned as u8, Ordering::SeqCst);
-    }
-
     fn clear_poisoned(&self) {
         self.health
             .0
@@ -2816,83 +2788,9 @@ impl<S: Store> PersistedService<S> {
         error
     }
 
-    /// Profile-only: force every command through the original checkpoint staging path.
-    #[cfg(all(test, ratahq_write_path_profile))]
-    pub(crate) fn set_reference_staging(&mut self, reference: bool) {
-        self.reference_staging = reference;
-    }
-
     /// The durable revision this service last saw.
     pub fn revision(&self) -> Option<SnapshotRevision> {
         self.revision
-    }
-
-    /// Seal the whole service state, anchored to the durable revision this service last saw.
-    ///
-    /// Refuses before any durable write has happened: a seal with no revision would be a
-    /// freshness anchor that does not exist, and restoring it could never be checked against a
-    /// current store revision. There is no revision-less seal.
-    pub fn seal_state(&self) -> Result<crate::service::SealedServiceState, ServiceError> {
-        let revision = self.revision.ok_or_else(|| ServiceError::StartRefused {
-            detail: "no durable revision has been read or written yet, so the seal has no \
-                     freshness anchor to bind"
-                .to_owned(),
-        })?;
-        self.service.seal(revision)
-    }
-
-    /// Restore a whole sealed service state, checking it against the store's OWN current
-    /// revision.
-    ///
-    /// Restores are fresh when the store is reachable and the revision is current. This is the
-    /// caller that reads the revision: it asks the store for the operator's current snapshot
-    /// and hands that revision to [`crate::service::RataHqService::restore_sealed_with_chain_head`]. An
-    /// unreachable store fails that read and refuses with
-    /// [`ServiceError::DurableStateUnreadable`] — it never falls back to skipping the
-    /// comparison. A store that holds no snapshot has no current revision for the sealed state
-    /// to match, and refuses as [`ServiceError::StaleSealedState`].
-    ///
-    /// The returned service is the restored one; nothing is written to the store here.
-    pub async fn restore_sealed_state(
-        config: ServiceConfig,
-        store: &S,
-        sealed: &crate::service::SealedServiceState,
-    ) -> Result<RataHqService, ServiceError> {
-        let operator = config.operator.clone();
-        let stored = store
-            .get_service_snapshot(&operator)
-            .await
-            .map_err(|error| ServiceError::DurableStateUnreadable {
-                detail: format!(
-                    "the store could not be reached to establish the current revision for a \
-                     sealed-state restore: {error}"
-                ),
-            })?;
-        if stored.is_none()
-            && load_contribution_chain_head(store, &operator)
-                .await?
-                .is_some()
-        {
-            return Err(ServiceError::StartRefused {
-                detail: "contribution records exist without a complete service snapshot".to_owned(),
-            });
-        }
-        let current_revision = stored
-            .ok_or_else(|| ServiceError::StaleSealedState {
-                detail: format!(
-                    "sealed at revision {} but the store holds no complete snapshot for this \
-                     operator, so no revision is current",
-                    sealed.revision
-                ),
-            })?
-            .revision;
-        let service = RataHqService::restore_sealed(config, sealed, current_revision)?;
-        service.core.verify_contribution_chain_head(
-            load_contribution_chain_head(store, &operator)
-                .await?
-                .as_ref(),
-        )?;
-        Ok(service)
     }
 
     /// Publish the exact locally approved epoch-one registry plan and return its durable receipt.
@@ -2906,8 +2804,9 @@ impl<S: Store> PersistedService<S> {
     /// credential boundaries. This local service samples no wall clock and does not claim that
     /// the supplied value is trusted; deployment must provide that trust.
     ///
-    /// The registry transition is staged on a detached clone and sealed with every other service
-    /// component at revision 1. The write or exact readback must return that same revision.
+    /// The registry transition is staged on a detached clone and written with every other
+    /// service component's rows at revision 1 under a signed head. The write or exact head
+    /// readback must return that same revision.
     /// The original receipt remains stable across later writes and restart.
     ///
     /// The live service is
@@ -2935,45 +2834,23 @@ impl<S: Store> PersistedService<S> {
             });
         }
 
-        let sealed = match self
-            .service
-            .core
-            .seal_with_registry(&candidate, publication_revision)
-        {
-            Ok(sealed) => sealed,
-            Err(error) => {
-                // Checked genesis plans are bounded/serializable and the current in-process
-                // Ed25519 signer is infallible, so this is a defensive boundary rather than a
-                // runtime-reachable fault today. Keep the safe disposition if either changes.
-                self.mark_poisoned();
-                return Err(ServiceError::PersistenceFailed {
-                    detail: format!(
-                        "the staged complete genesis state could not be sealed: {error}"
-                    ),
-                });
-            }
-        };
-        let stored = SealedServiceSnapshot {
-            snapshot_bytes: sealed.to_bytes()?,
-        };
-        ratahq_store::check_sealed_service_snapshot(&stored).map_err(|error| {
-            ServiceError::PersistenceFailed {
-                detail: format!("complete genesis state exceeds the publication budget: {error}"),
-            }
-        })?;
-        // Genesis is the shadow's first commit: every row of the staged state is an insert.
+        // Genesis is the first staged commit, with no expected revision: every row of the
+        // staged state is an insert at revision 1.
         let staged_authority = {
             let core = &self.service.core;
             let components = crate::authority_rows::ComponentBases {
                 registry: &candidate,
                 ..crate::authority_rows::ComponentBases::of(core)
             };
-            let input = crate::authority_rows::ShadowInput {
+            let input = crate::authority_rows::CommitInput {
                 changes: crate::authority_rows::full_changes(&components),
                 scalars: core.client_authority().head_scalars(),
             };
             self.authority
                 .stage(core.custody(), &self.operator, publication_revision, input)?
+        };
+        let stored = SealedServiceSnapshot {
+            snapshot_bytes: staged_authority.head_bytes().to_vec(),
         };
         let rows = CommitRows::of(staged_authority.durable());
         rows.preflight(&stored, self.revision)?;
@@ -2993,11 +2870,9 @@ impl<S: Store> PersistedService<S> {
             });
         }
 
-        self.service
-            .install_sealed_candidate(&sealed, publication_revision)?;
+        self.service.install_genesis_registry(candidate);
         self.authority.install(staged_authority);
         self.revision = Some(revision);
-        self.checkpoint = Some(sealed);
         #[cfg(any(test, feature = "authority-shadow-oracle"))]
         self.assert_authority_shadow().await;
         self.publish_read_authority();
@@ -3087,9 +2962,7 @@ impl<S: Store> PersistedService<S> {
         self.service.preverify_client_assertion(request, now)
     }
 
-    /// Token issuance repeats authentication inside the durable command. Only a
-    /// configured management grant may use the recovery reserve, so a full ordinary
-    /// budget cannot prevent an operator from obtaining a token to revoke authority.
+    /// Token issuance repeats authentication inside the durable command.
     pub async fn exchange_client_assertion(
         &mut self,
         request: crate::client_auth::ClientAssertionRequest<'_>,
@@ -3097,26 +2970,8 @@ impl<S: Store> PersistedService<S> {
         now: u64,
     ) -> Result<crate::client_auth::TokenOutcome, ServiceError> {
         self.preverify_client_assertion(request.clone(), now)?;
-        let management = self
-            .service
-            .core
-            .client_authority()
-            .grant(request.client_id)
-            .is_some_and(|grant| {
-                grant
-                    .scopes
-                    .iter()
-                    .any(|scope| scope == crate::consumer::MANAGEMENT_SCOPE)
-            });
-        let limit = if management {
-            crate::snapshot_capacity::MAX_AUTHORITY_BYTES
-        } else {
-            crate::snapshot_capacity::NORMAL_AUTHORITY_BYTES
-        };
-        self.run_with_capacity(limit, |owner| {
-            owner.exchange_client_assertion(request, entropy, now)
-        })
-        .await
+        self.run(|owner| owner.exchange_client_assertion(request, entropy, now))
+            .await
     }
 
     pub async fn commit<Outcome>(
@@ -3127,15 +2982,15 @@ impl<S: Store> PersistedService<S> {
         self.run(command).await
     }
 
-    /// Trusted in-process recovery/revocation only. This reserve is not available to
-    /// normal HTTP admission; all authority checks inside the command still apply.
+    /// Trusted in-process recovery/revocation. Since the composite budgets stopped applying
+    /// (R8 phase 5) there is no separate reserve: this is [`Self::commit`], and all authority
+    /// checks inside the command still apply.
     pub async fn commit_recovery<Outcome>(
         &mut self,
         command: impl FnOnce(&mut RataHqService) -> Result<Outcome, ServiceError>,
     ) -> Result<Outcome, ServiceError> {
         self.ensure_command_ready()?;
-        self.run_with_capacity(crate::snapshot_capacity::MAX_AUTHORITY_BYTES, command)
-            .await
+        self.run(command).await
     }
 
     fn ensure_command_ready(&self) -> Result<(), ServiceError> {
@@ -3796,25 +3651,16 @@ impl<S: Store> PersistedService<S> {
         &mut self,
         command: impl FnOnce(&mut RataHqService) -> Result<Outcome, ServiceError>,
     ) -> Result<Outcome, ServiceError> {
-        self.run_with_capacity(crate::snapshot_capacity::NORMAL_AUTHORITY_BYTES, command)
-            .await
-    }
-
-    async fn run_with_capacity<Outcome>(
-        &mut self,
-        limit: usize,
-        command: impl FnOnce(&mut RataHqService) -> Result<Outcome, ServiceError>,
-    ) -> Result<Outcome, ServiceError> {
         #[cfg(any(test, feature = "authority-shadow-oracle"))]
         let before = (self.revision, self.authority.fingerprint());
-        let result = self.stage_and_commit(limit, command).await;
+        let result = self.stage_and_commit(command).await;
         // A command that installed nothing (refused, rolled back, failed or an exact replay)
-        // must leave the shadow exactly as it was.
+        // must leave the integrity state and the written rows exactly as they were.
         #[cfg(any(test, feature = "authority-shadow-oracle"))]
         if self.revision == before.0 {
             assert!(
                 self.authority.fingerprint() == before.1,
-                "authority shadow moved on a command that installed nothing: {:?}",
+                "authority state moved on a command that installed nothing: {:?}",
                 result.as_ref().err()
             );
         }
@@ -3823,36 +3669,10 @@ impl<S: Store> PersistedService<S> {
 
     async fn stage_and_commit<Outcome>(
         &mut self,
-        limit: usize,
         command: impl FnOnce(&mut RataHqService) -> Result<Outcome, ServiceError>,
     ) -> Result<Outcome, ServiceError> {
         let mut timing = ratahq_telemetry::Timing::start("persist-command");
         self.ensure_not_poisoned()?;
-
-        // The checkpoint-reusing path is taken only with a checkpoint live memory is proven to
-        // be the decode of; otherwise the original path seals and reinstalls a fresh one.
-        // Live memory is back at the checkpoint on every staging return, so it stays valid
-        // until a candidate is installed.
-        #[cfg(test)]
-        if self.reference_staging {
-            self.checkpoint = None;
-        }
-
-        // Capacity short-circuit before staging clones. `limit` bounds the ordinary components
-        // (identity, registry, client authority); the owner-grant component keeps its own bound
-        // and all four stay under the hard publication cap. A cached checkpoint already holds the
-        // exact serialized bytes of every component at the current durable state, so summing
-        // their lengths answers the same budget question the live serializer would — in O(1),
-        // without a full serialization pass. The staged candidate's own capacity check covers
-        // post-command growth. Only when no checkpoint exists does this borrow live authority.
-        match &self.checkpoint {
-            Some(checkpoint) => checkpoint.check_capacity(limit)?,
-            None => {
-                self.service
-                    .core
-                    .check_snapshot_capacity(self.service.registry(), limit)?;
-            }
-        }
 
         let current_revision = self.revision.ok_or_else(|| ServiceError::StartRefused {
             detail: "a complete service command cannot be staged without a durable revision"
@@ -3865,116 +3685,43 @@ impl<S: Store> PersistedService<S> {
             .ok_or_else(|| ServiceError::PersistenceFailed {
                 detail: format!("durable revision {current_revision} cannot be advanced"),
             })?;
-        enum Staging<Outcome> {
-            OnCheckpoint {
-                outcome: Outcome,
-                staged: crate::service::StagedCandidate,
-                pending_operation: Option<crate::service::PendingOperation>,
-            },
-            Reference {
-                outcome: Outcome,
-                candidate: crate::service::SealedServiceState,
-                pending_operation: Option<crate::service::PendingOperation>,
-                shadow: crate::authority_rows::ShadowInput,
-            },
-        }
 
         timing.mark("capacity");
-        let staged = match &mut self.checkpoint {
-            Some(checkpoint) => self
-                .service
-                .stage_command_on_checkpoint(checkpoint, candidate_revision, command)
-                .map(
-                    |(outcome, staged, pending_operation)| Staging::OnCheckpoint {
-                        outcome,
-                        staged,
-                        pending_operation,
-                    },
-                ),
-            None => self
-                .service
-                .stage_command(current_revision, candidate_revision, command)
-                .map(
-                    |(outcome, candidate, pending_operation, shadow)| Staging::Reference {
-                        outcome,
-                        candidate,
-                        pending_operation,
-                        shadow,
-                    },
-                ),
-        };
-        let mut staged = match staged {
-            Ok(staged) => staged,
-            Err(error) => {
-                // A checkpoint that could not be reinstalled leaves live memory uncertain
-                // relative to durable state: poison so nothing serves it.
-                if matches!(error, ServiceError::CheckpointReinstallFailed { .. }) {
-                    self.mark_poisoned();
-                }
-                return Err(error);
-            }
-        };
-        // Live memory is at the checkpoint on both paths, so a refusal here is an ordinary
-        // error: the staged candidate drops with its working copies (design section 12, F2).
+        let (outcome, mut components, pending_operation) = self.service.stage_command(command)?;
+        // Live memory is back at the pre-command state, so a refusal from here on is an
+        // ordinary error: the working components and the staged advance drop together
+        // (design section 12, F2).
         let staged_authority = {
             let core = &self.service.core;
-            let shadow = match &mut staged {
-                Staging::OnCheckpoint { staged, .. } => {
-                    let components = &mut staged.components;
-                    let scalars = components
-                        .client_auth
-                        .as_deref()
-                        .unwrap_or(core.client_authority())
-                        .head_scalars();
-                    let changes = crate::authority_rows::take_changes(
-                        &crate::authority_rows::ComponentBases::of(core),
-                        crate::authority_rows::WorkingComponents {
-                            identity: components.identity.as_mut(),
-                            registry: components.registry.as_mut(),
-                            client_auth: components.client_auth.as_mut(),
-                            owner_grants: components.owner_grants.as_mut(),
-                        },
-                    );
-                    crate::authority_rows::ShadowInput { changes, scalars }
-                }
-                Staging::Reference { shadow, .. } => std::mem::replace(
-                    shadow,
-                    crate::authority_rows::ShadowInput {
-                        changes: Ok(Default::default()),
-                        scalars: core.client_authority().head_scalars(),
-                    },
-                ),
-            };
-            self.authority
-                .stage(core.custody(), &self.operator, candidate_revision, shadow)?
+            let scalars = components
+                .client_auth
+                .as_deref()
+                .unwrap_or(core.client_authority())
+                .head_scalars();
+            let changes = crate::authority_rows::take_changes(
+                &crate::authority_rows::ComponentBases::of(core),
+                crate::authority_rows::WorkingComponents {
+                    identity: components.identity.as_mut(),
+                    registry: components.registry.as_mut(),
+                    client_auth: components.client_auth.as_mut(),
+                    owner_grants: components.owner_grants.as_mut(),
+                },
+            );
+            self.authority.stage(
+                core.custody(),
+                &self.operator,
+                candidate_revision,
+                crate::authority_rows::CommitInput { changes, scalars },
+            )?
         };
 
         timing.mark("stage");
-        let (candidate, pending_operation) = match &staged {
-            Staging::OnCheckpoint {
-                staged,
-                pending_operation,
-                ..
-            } => (&staged.candidate, pending_operation),
-            Staging::Reference {
-                candidate,
-                pending_operation,
-                ..
-            } => (candidate, pending_operation),
-        };
-        candidate.check_capacity(limit)?;
         let stored = SealedServiceSnapshot {
-            snapshot_bytes: candidate.to_bytes()?,
+            snapshot_bytes: staged_authority.head_bytes().to_vec(),
         };
-        // Capacity preflight before any poison: a command whose complete state cannot be
-        // published is refused as an ordinary error, the live checkpoint stays installed, and
-        // the next healthy command proceeds. Only an attempted durable write may poison.
-        ratahq_store::check_sealed_service_snapshot(&stored).map_err(|error| {
-            ServiceError::PersistenceFailed {
-                detail: format!("complete service state exceeds the publication budget: {error}"),
-            }
-        })?;
-
+        // The store's input gate before any poison: a commit it would refuse is an ordinary
+        // error, live memory stays at the pre-command state, and the next command proceeds.
+        // Only an attempted durable write may poison.
         let rows = CommitRows::of(staged_authority.durable());
         rows.preflight(&stored, Some(current_revision))?;
 
@@ -3995,8 +3742,8 @@ impl<S: Store> PersistedService<S> {
             self.reject_existing_history_identity(pending).await?;
         }
 
-        // Deliberately before the first await. Cancellation leaves the live checkpoint in place
-        // and this wrapper poisoned until restart settles the durable outcome.
+        // Deliberately before the first await. Cancellation leaves live memory at the
+        // pre-command state and this wrapper poisoned until restart settles the durable outcome.
 
         timing.mark("history-probe");
         let _in_flight = self.begin_commit(candidate_revision)?;
@@ -4019,14 +3766,6 @@ impl<S: Store> PersistedService<S> {
             .await;
         drop(rows);
         let revision = persisted.map_err(|error| self.settle_failed_write(error))?;
-        let (outcome, staged) = match staged {
-            Staging::OnCheckpoint {
-                outcome, staged, ..
-            } => (outcome, Ok(staged)),
-            Staging::Reference {
-                outcome, candidate, ..
-            } => (outcome, Err(candidate)),
-        };
         if revision == current_revision {
             self.clear_poisoned();
             return Ok(outcome);
@@ -4034,24 +3773,14 @@ impl<S: Store> PersistedService<S> {
         if revision != candidate_revision {
             return Err(ServiceError::PersistenceConflict {
                 detail: format!(
-                    "the complete state was sealed for revision {candidate_revision} but the \
+                    "the authority head was staged for revision {candidate_revision} but the \
                      store returned revision {revision}"
                 ),
             });
         }
-        let candidate = match staged {
-            Ok(staged) => self
-                .service
-                .install_staged_candidate(staged, candidate_revision)?,
-            Err(candidate) => {
-                self.service
-                    .install_sealed_candidate(&candidate, candidate_revision)?;
-                candidate
-            }
-        };
+        self.service.install_staged_components(*components);
         self.authority.install(staged_authority);
         self.revision = Some(revision);
-        self.checkpoint = Some(candidate);
         #[cfg(any(test, feature = "authority-shadow-oracle"))]
         self.assert_authority_shadow().await;
         self.publish_read_authority();
@@ -4399,8 +4128,7 @@ impl<S: Store> PersistedService<S> {
     }
 }
 
-/// The authority rows one commit carries beside the composite (R8 phase 4), owned for the
-/// commit's lifetime. Empty when the shadow writes nothing.
+/// The authority rows one commit carries beside its head, owned for the commit's lifetime.
 struct CommitRows<'a> {
     entities: Vec<EntityWrite<'a>>,
     token_inserts: &'a [TokenRow],
@@ -4415,18 +4143,11 @@ struct CommitRowsView<'a> {
 }
 
 impl<'a> CommitRows<'a> {
-    fn of(durable: Option<&'a crate::authority_integrity::DurableWrites>) -> Self {
-        match durable {
-            Some(durable) => Self {
-                entities: durable.entity_writes(),
-                token_inserts: durable.token_rows(),
-                token_deletes: durable.token_deletes(),
-            },
-            None => Self {
-                entities: Vec::new(),
-                token_inserts: &[],
-                token_deletes: &[],
-            },
+    fn of(durable: &'a crate::authority_integrity::DurableWrites) -> Self {
+        Self {
+            entities: durable.entity_writes(),
+            token_inserts: durable.token_rows(),
+            token_deletes: durable.token_deletes(),
         }
     }
 
@@ -4442,25 +4163,26 @@ impl<'a> CommitRows<'a> {
     /// commit is an ordinary refusal that leaves the service healthy.
     fn preflight(
         &self,
-        composite: &SealedServiceSnapshot,
+        head: &SealedServiceSnapshot,
         expected: Option<SnapshotRevision>,
     ) -> Result<(), ServiceError> {
-        ratahq_store::check_authority_commit(&self.view().commit(composite, expected, None))
-            .map_err(|error| ServiceError::PersistenceFailed {
+        ratahq_store::check_authority_commit(&self.view().commit(head, expected, None)).map_err(
+            |error| ServiceError::PersistenceFailed {
                 detail: format!("the authority rows of this commit are not publishable: {error}"),
-            })
+            },
+        )
     }
 }
 
 impl<'a> CommitRowsView<'a> {
     fn commit(
         self,
-        composite: &'a SealedServiceSnapshot,
+        head: &'a SealedServiceSnapshot,
         expected: Option<SnapshotRevision>,
         operation: Option<OperationCommit<'a>>,
     ) -> AuthorityCommit<'a> {
         AuthorityCommit {
-            head: composite,
+            head,
             expected,
             entities: self.entities,
             token_inserts: self.token_inserts,
@@ -4541,217 +4263,173 @@ async fn authority_rows_exist(
     Ok(!matches!(read, AuthoritySnapshotRead::Complete(_)))
 }
 
-/// The rows of `operator` in one consistent read, bounded by the head's count when a head row
-/// leads the rows, else by the restored state's own row count. The snapshot's service row must
-/// be exactly the composite start-up restored: anything else means another writer is active.
-async fn read_authority_snapshot(
+/// The fresh-store rule of design section 5, step 1 (absent head): no entity row, token row
+/// or contribution record may exist without a head.
+async fn refuse_headless_durable_state(
     store: &impl Store,
     operator: &ratahq_engine::OperatorPrincipal,
-    restored: &crate::authority_rows::ComponentBases<'_>,
-    stored: &ratahq_store::StoredServiceSnapshot,
-) -> Result<ratahq_store::AuthoritySnapshot, ServiceError> {
-    use crate::authority_integrity::{
-        AUTHORITY_HEAD_COLLECTION, AUTHORITY_HEAD_KEY, AuthorityHead,
-    };
-    let first = store
-        .authority_entities_page(operator, None, 1)
-        .await
-        .map_err(unreadable)?;
-    let head_count = first
-        .rows
-        .first()
-        .filter(|row| {
-            row.collection == AUTHORITY_HEAD_COLLECTION && row.entity_key == AUTHORITY_HEAD_KEY
-        })
-        .and_then(|row| AuthorityHead::parse(&row.value_bytes).ok())
-        .map(|head| head.entity_count);
-    let limits = crate::authority_rows::start_limits(restored, head_count)?;
-    let read = store
-        .authority_snapshot(
-            operator,
-            AuthoritySnapshotLimits {
-                max_entity_rows: limits.rows,
-                max_token_rows: limits.tokens,
-            },
-        )
-        .await
-        .map_err(unreadable)?;
-    let snapshot = match read {
-        AuthoritySnapshotRead::Complete(snapshot) => snapshot,
-        AuthoritySnapshotRead::EntityRowsExceedLimit => {
-            return Err(rows_refused(
-                if head_count.is_some() {
-                    "set-count"
-                } else {
-                    "row-ceiling"
-                },
-                format!(
-                    "more than {} authority entity rows are stored, more than the {} allows",
-                    limits.rows,
-                    if head_count.is_some() {
-                        "head counts"
-                    } else {
-                        "restored state holds"
-                    }
-                ),
-            ));
-        }
-        AuthoritySnapshotRead::TokenRowsExceedLimit => {
-            return Err(rows_refused(
-                "token-ceiling",
-                format!(
-                    "more than the restored state's {} token rows are stored",
-                    limits.tokens
-                ),
-            ));
-        }
-    };
-    if snapshot.head.as_ref() != Some(stored) {
+) -> Result<(), ServiceError> {
+    if load_contribution_chain_head(store, operator)
+        .await?
+        .is_some()
+    {
+        return Err(ServiceError::StartRefused {
+            detail: "contribution records exist without a complete service snapshot".to_owned(),
+        });
+    }
+    if authority_rows_exist(store, operator).await? {
         return Err(rows_refused(
-            "store-moved",
-            "the service snapshot changed while start-up read the authority rows: another \
-             writer is active",
+            "rows-without-snapshot",
+            "authority entity or token rows exist without a service snapshot",
         ));
     }
-    Ok(snapshot)
+    // F4: the pre-genesis path also refuses when operation receipts or business history exist
+    // for this operator; that needs the store read being added on branch r8-5-store.
+    Ok(())
 }
 
-/// Start-up of the authority rows over a restored composite (R8 phase 4, design section 5 as a
-/// cross-check). Returns the revision, checkpoint and shadow the service starts at.
+/// How many times start-up restarts its load when the consistent row read reports a head
+/// other than the one it verified (a commit landed between the two reads). The set digest
+/// makes this an availability rule, not a security one (design section 5, step 3).
+const MAX_AUTHORITY_LOAD_ATTEMPTS: usize = 3;
+
+/// The token read bound of a start-up load, from the verified head alone (the head carries no
+/// token count). A token row needs a registered client, so a set with no rows holds no token.
+/// Otherwise every stored retention policy that validates caps the live tokens of all clients
+/// at `max_tokens <= MAX_RETAINED_TOKENS`, which live admission enforces and the client loader
+/// re-checks, and each client's share at its per-client bound, which the load checks once the
+/// policy row is verified (`token-count`). The read stops one row past this bound.
+fn token_read_bound(head: &crate::authority_integrity::AuthorityHead) -> u64 {
+    if head.entity_count == 0 {
+        0
+    } else {
+        crate::client_auth::MAX_RETAINED_TOKENS as u64
+    }
+}
+
+/// A verified start-up load: the revision, the integrity state and the components to install.
+struct LoadedAuthority {
+    revision: SnapshotRevision,
+    state: crate::authority_rows::AuthorityState,
+    components: crate::authority_rows::LoadedComponents,
+}
+
+/// Design section 5, steps 2–6, from the stored head `first`:
 ///
-/// - No `authority_integrity` secret: rows must be absent (a process-local key cannot verify
-///   rows), and the shadow runs in process only.
-/// - A head row is stored: the rows must verify and equal the restored composite exactly
-///   ([`crate::authority_rows::cross_check`]); any failure refuses start naming its check.
-/// - No head row (no rows at all after an upgrade, or the prefix an interrupted bootstrap
-///   left): the rows are bootstrapped from the composite in bounded commits, the head row
-///   last, and then cross-checked like any other start. These two are the only cases in which
-///   start-up writes or repairs anything.
-async fn load_authority_rows<S: Store>(
+/// 2. the head parses (format 11 only; a format-10 composite names re-initialisation), names
+///    this operator, carries a valid signature and is at the store's revision — all before a
+///    single entity row is read, so only an authenticated count bounds the read;
+/// 3. one consistent read of the head, the entity rows (stopping at `n + 1`) and the token rows;
+///    its head must be the verified one, else the load restarts from the head it saw, at most
+///    [`MAX_AUTHORITY_LOAD_ATTEMPTS`] times; then every row verifies and goes to its loader;
+/// 4. the set's count and head tag verify; tokens verify; only then do the loaders finish;
+/// 5. the token bounds of the loaded policy hold;
+/// 6. the contribution chain head matches the head's scalars.
+///
+/// Nothing is installed or published on any refusal: the caller installs the result.
+async fn load_authority<S: Store>(
     store: &S,
     service: &RataHqService,
     operator: &ratahq_engine::OperatorPrincipal,
     handle_key: &ratahq_identity::domain::HandleDerivationKey,
-    stored: ratahq_store::StoredServiceSnapshot,
-    checkpoint: Option<crate::service::SealedServiceState>,
-    max_bootstrap_writes: usize,
-) -> Result<
-    (
-        SnapshotRevision,
-        Option<crate::service::SealedServiceState>,
-        crate::authority_rows::AuthorityShadow,
-    ),
-    ServiceError,
-> {
+    first: ratahq_store::StoredServiceSnapshot,
+) -> Result<LoadedAuthority, ServiceError> {
     let custody = service.core.custody();
-    let bases = crate::authority_rows::ComponentBases::of(&service.core);
-    if custody.authority_integrity().is_ephemeral() {
-        if authority_rows_exist(store, operator).await? {
-            return Err(rows_refused(
-                "integrity-secret",
-                "durable authority rows exist but no authority_integrity custody secret is \
-                 configured; a process-local key cannot verify them, so configure the secret \
-                 they were written under",
-            ));
-        }
-        let shadow = crate::authority_rows::AuthorityShadow::in_process(
-            custody,
-            operator,
-            stored.revision,
-            &bases,
-        )?;
-        return Ok((stored.revision, checkpoint, shadow));
-    }
-    let (mut stored, mut checkpoint) = (stored, checkpoint);
-    let mut bootstrapped = false;
-    loop {
-        let snapshot = read_authority_snapshot(store, operator, &bases, &stored).await?;
-        let (head_row, entities) = crate::authority_rows::split_head_row(snapshot.entities);
-        if let Some(head_row) = head_row {
-            let shadow = crate::authority_rows::cross_check(
-                custody,
-                operator.as_str(),
-                handle_key.clone(),
-                stored.revision,
-                &bases,
-                head_row,
-                entities,
-                snapshot.tokens,
-            )?;
-            return Ok((stored.revision, checkpoint, shadow));
-        }
-        if bootstrapped {
-            return Err(rows_refused(
-                "bootstrap",
-                "the rows this start-up bootstrapped hold no head row",
-            ));
-        }
-        let plan = crate::authority_rows::bootstrap_plan(
-            custody,
-            operator,
-            stored.revision,
-            &bases,
-            &entities,
-            &snapshot.tokens,
-            max_bootstrap_writes,
-        )?;
-        let repairing_partial_rows = !entities.is_empty() || !snapshot.tokens.is_empty();
-        let commits = plan.len();
-        for commit in plan {
-            let sealed = service.seal(commit.revision)?;
-            let composite = SealedServiceSnapshot {
-                snapshot_bytes: sealed.to_bytes()?,
-            };
-            let entity_writes = commit.writes.entity_writes();
-            let authority_commit = AuthorityCommit {
-                head: &composite,
-                expected: Some(stored.revision),
-                entities: &entity_writes,
-                token_inserts: commit.writes.token_rows(),
-                token_deletes: commit.writes.token_deletes(),
-                operation: None,
-            };
-            ratahq_store::check_authority_commit(&authority_commit).map_err(|error| {
-                rows_refused(
-                    "bootstrap",
-                    format!("a bootstrap commit is not publishable: {error}"),
-                )
-            })?;
-            match store.commit_authority(operator, authority_commit).await {
-                Ok(AtomicServiceOperationOutcome::Committed { revision })
-                    if revision == commit.revision => {}
-                outcome => {
-                    return Err(rows_refused(
-                        "bootstrap",
-                        format!(
-                            "the bootstrap commit at revision {} did not commit ({:?}); the next \
-                             start resumes from the composite",
-                            commit.revision,
-                            outcome.map(|_| ())
-                        ),
-                    ));
+    let mut stored = first;
+    let mut attempt = 1;
+    let snapshot = loop {
+        let head = crate::authority_rows::verify_stored_head(custody, operator.as_str(), &stored)?;
+        let limits = AuthoritySnapshotLimits {
+            max_entity_rows: head.entity_count,
+            max_token_rows: token_read_bound(&head),
+        };
+        let read = store
+            .authority_snapshot(operator, limits)
+            .await
+            .map_err(unreadable)?;
+        let (observed, exceeded) = match read {
+            AuthoritySnapshotRead::Complete(snapshot)
+                if snapshot.head.as_ref() == Some(&stored) =>
+            {
+                break snapshot;
+            }
+            AuthoritySnapshotRead::Complete(snapshot) => (snapshot.head, None),
+            // An exceeded read returns no head: only a head that still equals the verified one
+            // makes the excess this head's. A moved head is a concurrent commit, and retries.
+            AuthoritySnapshotRead::EntityRowsExceedLimit => (
+                store
+                    .get_service_snapshot(operator)
+                    .await
+                    .map_err(unreadable)?,
+                Some(rows_refused(
+                    "set-count",
+                    format!(
+                        "more authority entity rows are stored than the verified head's {}",
+                        limits.max_entity_rows
+                    ),
+                )),
+            ),
+            AuthoritySnapshotRead::TokenRowsExceedLimit => (
+                store
+                    .get_service_snapshot(operator)
+                    .await
+                    .map_err(unreadable)?,
+                Some(rows_refused(
+                    "token-ceiling",
+                    format!(
+                        "more than {} authority token rows are stored",
+                        limits.max_token_rows
+                    ),
+                )),
+            ),
+        };
+        match observed {
+            Some(moved) if moved != stored && attempt < MAX_AUTHORITY_LOAD_ATTEMPTS => {
+                attempt += 1;
+                stored = moved;
+            }
+            Some(unmoved) if unmoved == stored => {
+                if let Some(refusal) = exceeded {
+                    return Err(refusal);
                 }
             }
-            stored = ratahq_store::StoredServiceSnapshot {
-                snapshot: composite,
-                revision: commit.revision,
-            };
-            checkpoint = Some(sealed);
+            _ => {
+                return Err(rows_refused(
+                    "store-moved",
+                    format!(
+                        "the service snapshot changed while start-up read the authority rows, \
+                         {attempt} times: another writer is active"
+                    ),
+                ));
+            }
         }
-        ratahq_telemetry::log::log(
-            if repairing_partial_rows {
-                ratahq_telemetry::log::Level::Warn
-            } else {
-                ratahq_telemetry::log::Level::Info
-            },
-            "authority-rows-bootstrapped",
-            &[
-                ("commits", serde_json::Value::from(commits)),
-                ("revision", serde_json::Value::from(stored.revision.0)),
-            ],
-        );
-        bootstrapped = true;
-    }
+    };
+    // F4: refuse here when any operation receipt or business-history row was written at a
+    // revision above `stored.revision`; that needs the store read being added on branch
+    // r8-5-store. Token rows are covered already (`token-revision`).
+    let verified = crate::authority_rows::verify_and_load(
+        custody,
+        operator.as_str(),
+        handle_key.clone(),
+        &stored,
+        snapshot,
+    )?;
+    verified
+        .components
+        .client_auth
+        .verify_contribution_chain_head(
+            load_contribution_chain_head(store, operator)
+                .await?
+                .as_ref(),
+        )
+        .map_err(|error| ServiceError::StartRefused {
+            detail: format!("the contribution ledger does not match its sealed authority: {error}"),
+        })?;
+    Ok(LoadedAuthority {
+        revision: stored.revision,
+        state: verified.state,
+        components: verified.components,
+    })
 }
 
 async fn load_contribution_chain_head(

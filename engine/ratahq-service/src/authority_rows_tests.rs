@@ -33,32 +33,64 @@ const GRANT_TENANT: &str = "tenant-management";
 const GRANT: &str = "tamper-grant-zero-00001";
 const KEPT_GRANT: &str = "tamper-grant-one-000001";
 
+/// R8 phase 5: the in-process, failure-tolerant shadow mode is gone. The rows are the
+/// authority, so every failure of change capture or of the revision sequence refuses the
+/// command and leaves the installed state untouched; nothing is ever tolerated.
 #[test]
 fn only_the_production_in_process_shadow_tolerates_failure() {
-    use super::{AuthorityShadow, ShadowMode};
-    for (mode, oracle, tolerates) in [
-        (ShadowMode::InProcess, false, true),
-        (ShadowMode::InProcess, true, false),
-        (ShadowMode::Durable, false, false),
-        (ShadowMode::Durable, true, false),
-    ] {
-        let mut shadow = AuthorityShadow::with_mode(mode);
-        let result = shadow.tolerate_with_policy(
-            crate::ServiceError::PersistenceFailed {
-                detail: "injected shadow failure".to_owned(),
+    use super::{AuthorityState, CommitInput};
+    let custody = crate::custody::ServiceCustody::establish(config().custody).unwrap();
+    let operator = ratahq_engine::OperatorPrincipal::new(OPERATOR).unwrap();
+    let scalars = crate::client_auth::ClientAuthAuthority::new().head_scalars();
+    let state = AuthorityState::empty();
+    let before = state.fingerprint();
+    let refused = state.stage(
+        &custody,
+        &operator,
+        SnapshotRevision(1),
+        CommitInput {
+            changes: Err(crate::ServiceError::PersistenceFailed {
+                detail: "injected capture failure".to_owned(),
+            }),
+            scalars: scalars.clone(),
+        },
+    );
+    assert!(matches!(
+        refused,
+        Err(crate::ServiceError::PersistenceFailed { ref detail }) if detail == "injected capture failure"
+    ));
+    let out_of_sequence = state.stage(
+        &custody,
+        &operator,
+        SnapshotRevision(2),
+        CommitInput {
+            changes: Ok(Default::default()),
+            scalars: scalars.clone(),
+        },
+    );
+    assert!(matches!(
+        out_of_sequence,
+        Err(crate::ServiceError::PersistenceFailed { .. })
+    ));
+    let mut absent = config().custody;
+    absent.authority_integrity = None;
+    let without_secret = crate::custody::ServiceCustody::establish(absent).unwrap();
+    assert!(matches!(
+        state.stage(
+            &without_secret,
+            &operator,
+            SnapshotRevision(1),
+            CommitInput {
+                changes: Ok(Default::default()),
+                scalars,
             },
-            oracle,
-        );
-        assert_eq!(result.is_ok(), tolerates);
-        if tolerates {
-            assert!(shadow.mode == ShadowMode::Disabled);
-            let staged = result.unwrap();
-            assert!(staged.advance.is_none());
-            assert!(staged.durable.is_none());
-        } else {
-            assert!(shadow.mode == mode);
-        }
-    }
+        ),
+        Err(crate::ServiceError::AuthorityRowsRefused {
+            check: "integrity-secret",
+            ..
+        })
+    ));
+    assert!(state.fingerprint() == before);
 }
 
 #[tokio::test]
@@ -87,15 +119,57 @@ async fn the_strided_oracle_loads_large_states_without_agreed_refusals() {
     assert_eq!(super::oracle::agreed_refusals(), refusals);
 }
 
+/// The start-up read is bounded by the head's entity count, so the head is verified before the
+/// read: a stored head whose count was raised (here to `u64::MAX`, over the real rows of a
+/// populated store) refuses at its signature, before any row read could use the count.
 #[tokio::test]
 async fn an_unverified_head_count_cannot_expand_the_startup_read_budget() {
+    use ratahq_store::ServiceStateStore;
     let scenario = populated().await;
-    let bases = super::ComponentBases::of(&scenario.service.service().core);
-    let restored = super::start_limits(&bases, None).unwrap();
-    let forged = super::start_limits(&bases, Some(u64::MAX)).unwrap();
-    assert_eq!(forged.rows, restored.rows);
-    assert_eq!(forged.tokens, restored.tokens);
-    assert_eq!(super::start_limits(&bases, Some(0)).unwrap().rows, 1);
+    let store = scenario.service.store_for_test().clone();
+    let operator = ratahq_engine::OperatorPrincipal::new(OPERATOR).unwrap();
+    let stored = store
+        .get_service_snapshot(&operator)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut wire: serde_json::Value =
+        serde_json::from_slice(&stored.snapshot.snapshot_bytes).unwrap();
+    assert!(wire["entity_count"].as_u64().unwrap() > 0);
+    wire["entity_count"] = serde_json::json!(u64::MAX);
+    let mut wire = serde_json::to_vec(&wire).unwrap();
+    // A forged count re-tagged at the store's next revision, so only the signature can refuse.
+    let next = SnapshotRevision(stored.revision.0 + 1);
+    wire = String::from_utf8(wire)
+        .unwrap()
+        .replacen(
+            &format!("\"revision\":{}", stored.revision.0),
+            &format!("\"revision\":{}", next.0),
+            1,
+        )
+        .into_bytes();
+    store
+        .put_service_snapshot(
+            &operator,
+            &ratahq_store::SealedServiceSnapshot {
+                snapshot_bytes: wire,
+            },
+            Some(stored.revision),
+        )
+        .await
+        .unwrap();
+    drop(scenario);
+    let refused = PersistedService::start(config(), store).await.unwrap_err();
+    assert!(
+        matches!(
+            refused,
+            crate::ServiceError::AuthorityRowsRefused {
+                check: "head-signature",
+                ..
+            }
+        ),
+        "{refused:?}"
+    );
 }
 
 #[tokio::test]
@@ -152,7 +226,7 @@ async fn real_identity_and_tenancy_capture_prove_base_presence_in_both_direction
         .client_authority()
         .head_scalars();
     let context = AdvanceContext {
-        keys: custody.authority_integrity(),
+        keys: custody.authority_integrity().unwrap(),
         signer: custody.state_binding_signer(),
         operator: OPERATOR,
         revision: SnapshotRevision(1),
@@ -208,7 +282,12 @@ impl Scenario {
 
     fn load(&self, snapshot: &ShadowSnapshot, revision: u64) -> Result<(), IntegrityError> {
         self.load_with(
-            self.service.service().core.custody().authority_integrity(),
+            self.service
+                .service()
+                .core
+                .custody()
+                .authority_integrity()
+                .unwrap(),
             OPERATOR,
             snapshot,
             revision,
@@ -238,7 +317,12 @@ impl Scenario {
     }
 
     fn keys(&self) -> &AuthorityIntegrityKeys {
-        self.service.service().core.custody().authority_integrity()
+        self.service
+            .service()
+            .core
+            .custody()
+            .authority_integrity()
+            .unwrap()
     }
 }
 
@@ -469,7 +553,7 @@ async fn the_populated_shadow_loads_to_the_live_state() {
     let verifying_key = custody.state_binding_verifying_key().unwrap();
     let (_, loaded) = load_snapshot(
         &LoadContext {
-            keys: custody.authority_integrity(),
+            keys: custody.authority_integrity().unwrap(),
             verifying_key: &verifying_key,
             operator: OPERATOR,
             stored_revision: SnapshotRevision(revision),
@@ -879,7 +963,7 @@ async fn the_loader_stops_reading_once_the_rows_exceed_the_head_count() {
         });
     let outcome = verify_load(
         &LoadContext {
-            keys: custody.authority_integrity(),
+            keys: custody.authority_integrity().unwrap(),
             verifying_key: &verifying_key,
             operator: OPERATOR,
             stored_revision: SnapshotRevision(revision),

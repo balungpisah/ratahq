@@ -206,6 +206,7 @@ pub struct TestStore {
     inner: Arc<InMemoryStore>,
     fault: Arc<Mutex<Fault>>,
     put_calls: Arc<Mutex<usize>>,
+    presented: Arc<Mutex<Option<ratahq_store::AuthoritySnapshot>>>,
 }
 
 impl TestStore {
@@ -219,6 +220,35 @@ impl TestStore {
 
     pub fn put_calls(&self) -> usize {
         *self.put_calls.lock().unwrap()
+    }
+
+    /// The operator's complete durable authority view: head, entity rows and token rows.
+    pub async fn authority_view(
+        &self,
+        operator: &OperatorPrincipal,
+    ) -> ratahq_store::AuthoritySnapshot {
+        match self
+            .inner
+            .authority_snapshot(
+                operator,
+                ratahq_store::AuthoritySnapshotLimits {
+                    max_entity_rows: u64::MAX,
+                    max_token_rows: u64::MAX,
+                },
+            )
+            .await
+            .unwrap()
+        {
+            ratahq_store::AuthoritySnapshotRead::Complete(view) => view,
+            other => panic!("unbounded authority read: {other:?}"),
+        }
+    }
+
+    /// Present `view` as the durable head and authority rows to every later read, as an
+    /// adversary who rewrote those tables between processes would; `None` restores the truth.
+    /// Writes still reach the real store.
+    pub fn present(&self, view: Option<ratahq_store::AuthoritySnapshot>) {
+        *self.presented.lock().unwrap() = view;
     }
 }
 
@@ -297,6 +327,9 @@ impl ServiceStateStore for TestStore {
                 reason: "injected read failure".to_owned(),
             });
         }
+        if let Some(view) = self.presented.lock().unwrap().as_ref() {
+            return Ok(view.head.clone());
+        }
         self.inner.get_service_snapshot(operator).await
     }
 
@@ -310,7 +343,7 @@ impl ServiceStateStore for TestStore {
             .await
     }
 
-    /// The service's one commit path (R8 phase 4). A commit without an operation (genesis and
+    /// The service's one commit path (R8 phases 4 and 5). A commit without an operation (genesis and
     /// plain state commits) takes exactly the faults `put_service_snapshot` takes; one with an
     /// operation passes through, as `put_service_snapshot_and_operation` does.
     async fn commit_authority(
@@ -361,6 +394,15 @@ impl ServiceStateStore for TestStore {
         operator: &OperatorPrincipal,
         limits: ratahq_store::AuthoritySnapshotLimits,
     ) -> Result<ratahq_store::AuthoritySnapshotRead, StoreError> {
+        if let Some(view) = self.presented.lock().unwrap().as_ref() {
+            return Ok(if view.entities.len() as u64 > limits.max_entity_rows {
+                ratahq_store::AuthoritySnapshotRead::EntityRowsExceedLimit
+            } else if view.tokens.len() as u64 > limits.max_token_rows {
+                ratahq_store::AuthoritySnapshotRead::TokenRowsExceedLimit
+            } else {
+                ratahq_store::AuthoritySnapshotRead::Complete(view.clone())
+            });
+        }
         self.inner.authority_snapshot(operator, limits).await
     }
 

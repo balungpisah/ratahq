@@ -222,50 +222,55 @@ async fn durable_state_that_does_not_verify_refuses_at_start_rather_than_startin
         genesis_service(&mut service).await;
     }
 
-    let error = PersistedService::start(config_with_foreign_registry_key(), store.clone())
+    // R8 phase 5: the rows are authenticated under the `authority_integrity` secret (the
+    // registry-snapshot secret no longer authenticates anything and retires in phase 6). A
+    // deployment configured with another integrity secret cannot verify them.
+    let mut foreign = config();
+    foreign.custody.authority_integrity = Some([0xb7; 32]);
+    let error = PersistedService::start(foreign, store.clone())
         .await
         .unwrap_err();
     assert!(
         matches!(
             error,
-            ServiceError::Tenancy(ratahq_tenancy::TenancyError::SnapshotSignatureInvalid { .. })
+            ServiceError::AuthorityRowsRefused {
+                check: "row-mac",
+                ..
+            }
         ),
         "{error:?}"
     );
 
-    // And a tampered snapshot, which is the same refusal from the other direction.
+    // And a tampered registry row, which is the same refusal from the other direction.
     let operator = OperatorPrincipal::new(OPERATOR).unwrap();
-    let mut stored = store
-        .get_service_snapshot(&operator)
-        .await
-        .unwrap()
+    let mut tampered = store.authority_view(&operator).await;
+    let row = tampered
+        .entities
+        .iter_mut()
+        .find(|row| row.collection.starts_with("tenancy/"))
         .unwrap();
-    let mut sealed =
-        ratahq_service::service::SealedServiceState::from_bytes(&stored.snapshot.snapshot_bytes)
-            .unwrap();
-    sealed.registry.snapshot[10] ^= 0x01;
-    sealed.revision = SnapshotRevision(stored.revision.0 + 1);
-    stored.snapshot.snapshot_bytes = sealed.to_bytes().unwrap();
-    store
-        .put_service_snapshot(&operator, &stored.snapshot, Some(stored.revision))
-        .await
-        .unwrap();
+    row.value_bytes[0] ^= 0x01;
+    store.present(Some(tampered));
 
-    let error = PersistedService::start(config(), store).await.unwrap_err();
+    let error = PersistedService::start(config(), store.clone())
+        .await
+        .unwrap_err();
     assert!(
-        matches!(error, ServiceError::StateBindingInvalid { .. }),
+        matches!(
+            error,
+            ServiceError::AuthorityRowsRefused {
+                check: "row-mac",
+                ..
+            }
+        ),
         "{error:?}"
     );
+    // Refusing installed nothing: the untouched rows still start.
+    store.present(None);
+    let restarted = PersistedService::start(config(), store).await.unwrap();
+    assert_eq!(restarted.service().registry().tenant_count(), 1);
 }
 
-// ---------------------------------------------------------------------------
-// A reported write failure is not proof the write failed.
-// ---------------------------------------------------------------------------
-
-/// The sharp edge in production: the backend commits, then the acknowledgement is lost.
-///
-/// Trusting the error would refuse a command that is durably applied, and poison a healthy
-/// service. Reading the store back settles it.
 #[tokio::test]
 async fn a_write_that_commits_and_then_reports_failure_is_recognised_as_success() {
     let store = TestStore::default();
@@ -523,82 +528,103 @@ async fn genesis_is_open_on_empty_durable_state() {
 // store refuses, and a seal taken before any revision exists refuses.
 // ---------------------------------------------------------------------------
 
+/// R8 phase 5: start-up is the restore. The stored head is fresh when its revision is the
+/// store's current one, and the rows it seals load.
 #[tokio::test]
 async fn a_sealed_state_restores_when_its_revision_is_the_stores_current_one() {
     let store = TestStore::default();
-    let sealed = {
+    {
         let mut service = PersistedService::start(config(), store.clone())
             .await
             .unwrap();
         genesis_service(&mut service).await;
-        service.seal_state().unwrap()
-    };
+    }
 
-    let restored = PersistedService::restore_sealed_state(config(), &store, &sealed)
-        .await
-        .unwrap();
-    assert_eq!(restored.registry().tenant_count(), 1);
-    assert_eq!(restored.registry().application_count(), 1);
+    let restored = PersistedService::start(config(), store).await.unwrap();
+    assert_eq!(restored.revision(), Some(SnapshotRevision(1)));
+    assert_eq!(restored.service().registry().tenant_count(), 1);
+    assert_eq!(restored.service().registry().application_count(), 1);
 }
 
-/// An unreachable store cannot supply a current revision, so the restore refuses instead of
+/// An unreachable store cannot supply a current revision, so start-up refuses instead of
 /// skipping the comparison. "Could not check" is never reported as "checked".
 #[tokio::test]
 async fn a_sealed_state_restore_refuses_when_the_store_cannot_be_read() {
     let store = TestStore::default();
-    let sealed = {
+    {
         let mut service = PersistedService::start(config(), store.clone())
             .await
             .unwrap();
         genesis_service(&mut service).await;
-        service.seal_state().unwrap()
-    };
+    }
 
     store.set_fault(Fault::FailAndBlindObservation);
-    let error = PersistedService::restore_sealed_state(config(), &store, &sealed)
-        .await
-        .unwrap_err();
+    let error = PersistedService::start(config(), store).await.unwrap_err();
     assert!(
         matches!(error, ServiceError::DurableStateUnreadable { .. }),
-        "an unreachable store must refuse the restore, not skip the revision check: {error:?}"
+        "an unreachable store must refuse the start, not skip the revision check: {error:?}"
     );
 }
 
-/// A store with no snapshot has no current revision for a sealed state to match.
+/// A store with no head has no current revision for any rows to match: authority rows from
+/// another, seeded store presented without a head refuse the start.
 #[tokio::test]
 async fn a_sealed_state_restore_refuses_against_a_store_that_holds_nothing() {
     let store = TestStore::default();
-    // A sealed state from another, seeded store — same operator, so the restore is attempted
-    // against the empty one.
-    let sealed = {
-        let mut service = PersistedService::start(config(), TestStore::default())
+    let operator = OperatorPrincipal::new(OPERATOR).unwrap();
+    // Rows from another, seeded store — same operator, so the load is attempted against the
+    // head-less one.
+    let seeded = TestStore::default();
+    {
+        let mut service = PersistedService::start(config(), seeded.clone())
             .await
             .unwrap();
         genesis_service(&mut service).await;
-        service.seal_state().unwrap()
-    };
+    }
+    let mut rows = seeded.authority_view(&operator).await;
+    rows.head = None;
+    store.present(Some(rows));
 
-    let error = PersistedService::restore_sealed_state(config(), &store, &sealed)
+    let error = PersistedService::start(config(), store.clone())
         .await
         .unwrap_err();
     assert!(
-        matches!(error, ServiceError::StaleSealedState { .. }),
+        matches!(
+            error,
+            ServiceError::AuthorityRowsRefused {
+                check: "rows-without-snapshot",
+                ..
+            }
+        ),
         "{error:?}"
+    );
+    store.present(None);
+    assert!(
+        store
+            .get_service_snapshot(&operator)
+            .await
+            .unwrap()
+            .is_none()
     );
 }
 
-/// No revision, no seal: a service that has neither read nor written a durable revision has
-/// nothing to anchor the freshness check to, and refuses rather than minting an anchor-less
-/// sealed state.
+/// No revision, no commit: a service that has neither read nor written a durable revision has
+/// nothing to stage a revision after, and refuses rather than writing an anchor-less head.
 #[tokio::test]
 async fn a_seal_before_any_durable_revision_refuses_for_lack_of_an_anchor() {
-    let service = PersistedService::start(config(), TestStore::default())
+    let store = TestStore::default();
+    let mut service = PersistedService::start(config(), store.clone())
         .await
         .unwrap();
-    let error = service.seal_state().unwrap_err();
+    assert_eq!(service.revision(), None);
+    let error = service.commit(|_| Ok(())).await.unwrap_err();
+    assert!(matches!(error, ServiceError::GenesisRequired), "{error:?}");
     assert!(
-        matches!(error, ServiceError::StartRefused { .. }),
-        "{error:?}"
+        store
+            .get_service_snapshot(&OperatorPrincipal::new(OPERATOR).unwrap())
+            .await
+            .unwrap()
+            .is_none()
     );
 }
 

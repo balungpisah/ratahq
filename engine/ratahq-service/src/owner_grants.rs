@@ -265,12 +265,15 @@ impl OwnerGrantAuthority {
         }
     }
 
-    /// The canonical sealed component bytes.
+    /// The canonical sealed component bytes of the legacy composite (tests only until R8
+    /// phase 6 deletes the byte ledger).
+    #[cfg(test)]
     pub(crate) fn write_snapshot(&self, writer: impl std::io::Write) -> serde_json::Result<()> {
         serde_json::to_writer(writer, &self.state)
     }
 
     /// Exact length of [`Self::write_snapshot`]'s output, in O(1) from the ledger.
+    #[cfg(test)]
     pub(crate) fn serialized_len(&self) -> usize {
         self.ledger.total_bytes
     }

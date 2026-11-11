@@ -37,7 +37,7 @@ use ratahq_service::{
 };
 use ratahq_store::{
     BusinessEventKind, ContributionLedgerStore, ContributionRecordKind, InMemoryStore,
-    ServiceOperationWrite, ServiceStateStore,
+    ServiceStateStore,
 };
 use ratahq_tenancy::{
     GenesisDeploymentId, GenesisIdentity, GenesisRegistryPlan,
@@ -2697,7 +2697,7 @@ async fn remediation_persist_01_restart_preserves_finality_disposition() {
             .state,
         ContributionClaimState::Final
     );
-    let checkpoint = restarted.seal_state().unwrap().to_bytes().unwrap();
+    let checkpoint = restarted.state_fingerprint_for_test().unwrap();
     assert_eq!(
         apply_lifecycle(
             &mut restarted,
@@ -2714,10 +2714,7 @@ async fn remediation_persist_01_restart_preserves_finality_disposition() {
         store.list_contribution_records(&operator).await.unwrap(),
         durable_rows
     );
-    assert_eq!(
-        restarted.seal_state().unwrap().to_bytes().unwrap(),
-        checkpoint
-    );
+    assert_eq!(restarted.state_fingerprint_for_test().unwrap(), checkpoint);
 }
 
 async fn try_lifecycle(
@@ -3232,7 +3229,7 @@ async fn token_exchange_preverification_is_read_only_and_matches_commit_refusals
     let valid = &jwt(MANAGEMENT_CLIENT, "management-key", 11, "preverify-valid");
     let forged = &jwt(MANAGEMENT_CLIENT, "management-key", 99, "preverify-forged");
     let wrong_kid = &jwt(MANAGEMENT_CLIENT, "other-key", 11, "preverify-kid");
-    let checkpoint = service.seal_state().unwrap().to_bytes().unwrap();
+    let checkpoint = service.state_fingerprint_for_test().unwrap();
     for (label, candidate, at) in [
         ("forged", request(MANAGEMENT_CLIENT, forged), NOW),
         ("wrong-kid", request(MANAGEMENT_CLIENT, wrong_kid), NOW),
@@ -3255,10 +3252,7 @@ async fn token_exchange_preverification_is_read_only_and_matches_commit_refusals
         .unwrap();
     // Pre-verification consumed nothing: the sealed state is byte-identical and the same
     // assertion still exchanges exactly once.
-    assert_eq!(
-        service.seal_state().unwrap().to_bytes().unwrap(),
-        checkpoint
-    );
+    assert_eq!(service.state_fingerprint_for_test().unwrap(), checkpoint);
     service
         .commit(|owner| {
             owner.exchange_client_assertion(
@@ -3438,21 +3432,15 @@ async fn registration_file_approve_first_call() {
 
 #[tokio::test]
 async fn registration_management_is_scoped_before_decisions_and_receipt_replay() {
-    // This fixture deliberately injects a receipt through the historical composite-only
-    // write API. Keep that phase-4 mode explicit; configured dual writes reject such a
-    // legacy writer, as authority_dual_write proves separately. Phase 5 replaces this setup.
-    fn legacy_config() -> ServiceConfig {
-        let mut configuration = config();
-        configuration.custody.authority_integrity = None;
-        configuration
-    }
+    // R8 phase 5: the receipt is planted through a real staged commit that carries only the
+    // operation (the head advances by one valid revision), with the integrity secret set.
     let store = InMemoryStore::new_with_clock(NOW);
     let operator = OperatorPrincipal::new(OPERATOR).unwrap();
     let mut authority = initial_authority();
     let mut secondary = second_tenant_package();
     secondary.grant.scopes.push("management-onboard".to_owned());
     authority.approved_packages.push(secondary);
-    let mut service = PersistedService::start(legacy_config(), store.clone())
+    let mut service = PersistedService::start(config(), store.clone())
         .await
         .unwrap();
     service
@@ -3706,35 +3694,17 @@ async fn registration_management_is_scoped_before_decisions_and_receipt_replay()
             "sha256:{:x}",
             Sha256::digest(serde_json::to_vec(&fingerprint_command).unwrap())
         );
-        let snapshot = store
-            .get_service_snapshot(&operator)
-            .await
-            .unwrap()
-            .unwrap();
-        let legacy_snapshot = ratahq_store::SealedServiceSnapshot {
-            snapshot_bytes: service
-                .service()
-                .seal(ratahq_store::SnapshotRevision(snapshot.revision.0 + 1))
-                .unwrap()
-                .to_bytes()
-                .unwrap(),
-        };
-        store
-            .put_service_snapshot_and_operation(
-                &operator,
-                ServiceOperationWrite {
-                    snapshot: &legacy_snapshot,
-                    expected: snapshot.revision,
-                    operation: &legacy,
-                    prune_before_unix_seconds: 0,
-                    records: &[],
-                    expected_record_count: 0,
-                },
-            )
+        let planted_at = service.revision().unwrap();
+        service
+            .commit_operation_receipt_for_test(legacy.clone())
             .await
             .unwrap();
+        assert_eq!(
+            service.revision(),
+            Some(ratahq_store::SnapshotRevision(planted_at.0 + 1))
+        );
         drop(service);
-        service = PersistedService::start(legacy_config(), store.clone())
+        service = PersistedService::start(config(), store.clone())
             .await
             .unwrap();
         let before = store.get_service_snapshot(&operator).await.unwrap();
@@ -5736,14 +5706,19 @@ async fn retained_grants_stay_inside_their_partition_through_seal_and_restart() 
             .await
             .unwrap();
     }
-    // Seal at the publication bound: ordinary bytes, the grant partition, and their sum
-    // all fit — the committed composite is persistable.
-    let sealed = service.service().seal(service.revision().unwrap()).unwrap();
-    let composite = sealed.to_bytes().unwrap();
-    assert!(composite.len() <= ratahq_store::MAX_SERVICE_SNAPSHOT_BYTES);
-    // Restart replays the snapshot through restore validation: the same quotas, byte
-    // ledgers, and composite keys are re-proven before authority is usable again.
+    // R8 phase 5: the committed head is within the publication bound and every grant is a
+    // durable row under it.
+    let fingerprint = service.state_fingerprint_for_test().unwrap();
+    let head = store
+        .get_service_snapshot(&OperatorPrincipal::new(OPERATOR).unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(head.snapshot.snapshot_bytes.len() <= ratahq_store::MAX_SERVICE_SNAPSHOT_BYTES);
+    // Restart loads the rows through the component loaders: the same quotas, ledgers and
+    // keys are re-proven before authority is usable again, and the live state is identical.
     let mut restarted = PersistedService::start(config(), store).await.unwrap();
+    assert_eq!(restarted.state_fingerprint_for_test().unwrap(), fingerprint);
     let mut request = projection_request();
     request.owner_presentation_grant_id = "grant-sealed-0000000000000000".to_owned();
     request.recipient = "recipient-0".to_owned();

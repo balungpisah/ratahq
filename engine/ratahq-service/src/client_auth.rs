@@ -39,7 +39,7 @@ const MAX_REPLAY_HORIZON_SECONDS: u64 =
     MAX_IDEMPOTENCY_AGE_SECONDS + MAX_IDEMPOTENCY_FUTURE_SKEW_SECONDS;
 // R8 phase 6 removes this guard: the ceiling on the configured global replay and token caps.
 const MAX_RETAINED_ASSERTIONS: usize = 10_000;
-const MAX_RETAINED_TOKENS: usize = 10_000;
+pub(crate) const MAX_RETAINED_TOKENS: usize = 10_000;
 /// The only sealed client-authority version restore accepts. Version 12 carried the
 /// `eligible_clients` set and a per-token `revoked` flag; it is refused, not migrated.
 pub(crate) const CLIENT_AUTH_STATE_VERSION: u8 = 13;
@@ -950,8 +950,11 @@ impl ClientAuthAuthority {
         })
     }
 
-    /// Decode sealed client-authority bytes. Another version is refused by name before the
-    /// strict decode, which would otherwise fail on the first field that version carried.
+    /// Decode legacy sealed client-authority bytes (the format-10 composite's component, which
+    /// R8 phase 5 no longer restores; tests only until phase 6). Another version is refused by
+    /// name before the strict decode, which would otherwise fail on the first field that
+    /// version carried.
+    #[cfg(test)]
     pub(crate) fn decode_sealed_state(bytes: &[u8]) -> Result<ClientAuthState, String> {
         #[derive(Deserialize)]
         struct Version {
@@ -980,7 +983,8 @@ impl ClientAuthAuthority {
         }
     }
 
-    /// The canonical seal.
+    /// The legacy composite's canonical component seal (tests only until R8 phase 6).
+    #[cfg(test)]
     pub(crate) fn write_snapshot(&self, writer: impl std::io::Write) -> serde_json::Result<()> {
         serde_json::to_writer(writer, &self.state)
     }
@@ -1888,6 +1892,33 @@ impl ClientAuthAuthority {
     /// store purges below it only in amortized batches, so reads filter with it too.
     pub(crate) fn operation_replay_cutoff(&self, now: u64) -> Result<u64, ClientAuthError> {
         Ok(now.saturating_sub(self.retention_policy()?.replay_horizon_seconds))
+    }
+
+    /// The token check of a start-up load (R8 phase 5, F6): every loaded token names a
+    /// registered client, and no client holds more live tokens than the stored retention
+    /// policy's per-client bound, which live admission enforces and which is installed once.
+    pub(crate) fn check_loaded_token_bounds(&self) -> Result<(), String> {
+        if self.state.tokens.is_empty() {
+            return Ok(());
+        }
+        let policy = self
+            .retention_policy()
+            .map_err(|_| "tokens are stored but no retention policy is".to_owned())?;
+        for (client_id, count) in self.indexes.tokens_by_client.sorted_iter() {
+            if self.state.registrations.get(client_id).is_none() {
+                return Err(format!(
+                    "{count} stored tokens name client {client_id}, which is not registered"
+                ));
+            }
+            if *count > policy.max_live_tokens_per_client {
+                return Err(format!(
+                    "client {client_id} holds {count} stored tokens, more than its per-client \
+                     bound of {}",
+                    policy.max_live_tokens_per_client
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn retention_policy(&self) -> Result<&RetentionPolicy, ClientAuthError> {

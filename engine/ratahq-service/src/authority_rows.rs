@@ -1,38 +1,36 @@
-//! The authority rows beside the legacy composite (R8 phases 3 and 4,
-//! `docs/plans/2026-11-10-authority-rows-design.md` section 7): every commit collects its change
-//! set from the components it touched, advances the integrity state
-//! ([`crate::authority_integrity`]) and seals a head. With a configured `authority_integrity`
-//! secret the rows and the head ride in the same store transaction as the composite, which
-//! stays the authority; start-up loads them back and refuses unless they equal the restored
-//! composite exactly. Without the secret the shadow runs in process only, under a key that dies
-//! with the process, and no row is ever written.
+//! The authority rows: the persisted authority (R8 phase 5,
+//! `docs/plans/2026-11-10-authority-rows-design.md` sections 2, 4 and 5). Every commit collects
+//! its change set from the components it touched, advances the integrity state
+//! ([`crate::authority_integrity`]) and seals a head; the head is the commit's
+//! `service_snapshots.snapshot_bytes` and the entity and token rows ride in the same store
+//! transaction. Start-up verifies the head, loads the rows through the four component loaders
+//! and installs nothing unless every check passes. The `authority_integrity` custody secret is
+//! mandatory.
 //!
-//! The shadow follows the components' staging exactly: a staged advance rides with the staged
-//! candidate and installs only where the candidate installs; a refusal, rollback or ambiguous
-//! write drops it with the candidate.
+//! The integrity state follows the components' staging exactly: a staged advance rides with
+//! the staged working components and installs only where they install; a refusal, rollback or
+//! ambiguous write drops it with them.
 //!
-//! With `cfg(test)` or the `authority-shadow-oracle` feature the shadow also keeps the rows it
-//! wrote ([`ShadowRows`]) and checks, after every installed commit, that the rows the store
-//! holds equal them and load back through the four component loaders and [`verify_load`] to the
-//! live components and the running integrity state. Release builds compile none of that.
+//! With `cfg(test)` or the `authority-shadow-oracle` feature the state also keeps a copy of the
+//! rows it wrote ([`ShadowRows`]) and checks, after every installed commit, that the rows the
+//! store holds equal them and load back through the four component loaders and [`verify_load`]
+//! to the live components and the running integrity state. Release builds compile none of that.
 
-use std::sync::{Arc, Once};
+use std::sync::Arc;
 
 use ratahq_engine::OperatorPrincipal;
 use ratahq_identity::{domain::HandleDerivationKey, register::IdentityRegister};
 use ratahq_state::RowChange;
 use ratahq_store::{
-    AUTHORITY_ROW_MAC_BYTES, EntityKey, EntityRow, MAX_AUTHORITY_COMMIT_VALUE_BYTES,
-    MAX_ENTITY_WRITES_PER_COMMIT, SnapshotRevision, TokenRow,
+    AuthoritySnapshot, EntityRow, SnapshotRevision, StoredServiceSnapshot, TokenRow,
 };
 use ratahq_tenancy::registry::ApplicationRegistry;
 
 use crate::{
     authority_integrity::{
-        AUTHORITY_HEAD_COLLECTION, AUTHORITY_HEAD_KEY, AdvanceContext, AuthorityAdvance,
-        AuthorityChanges, AuthorityHead, BasePresence, CapturedRow, DurableWrites, HeadRowWrite,
-        IntegrityError, IntegrityState, LoadContext, VerifiedAuthority, WitnessIndex,
-        verify_head_row, verify_load,
+        AUTHORITY_HEAD_COLLECTION, AdvanceContext, AuthorityAdvance, AuthorityChanges,
+        AuthorityHead, AuthorityIntegrityKeys, BasePresence, CapturedRow, DurableWrites,
+        IntegrityError, IntegrityState, LoadContext, VerifiedAuthority, WitnessIndex, verify_load,
     },
     client_auth::{
         self, ClientAuthAuthority, ClientAuthHeadScalars, ClientAuthLoader, TokenRowChange,
@@ -41,8 +39,6 @@ use crate::{
     error::ServiceError,
     owner_grants::{self, OwnerGrantAuthority, OwnerGrantLoader},
 };
-
-type Mac = [u8; AUTHORITY_ROW_MAC_BYTES];
 
 /// The pre-command components a change set is taken against.
 pub(crate) struct ComponentBases<'a> {
@@ -64,10 +60,9 @@ impl<'a> ComponentBases<'a> {
 }
 
 /// One command's change set, or why it could not be captured, and the head scalars of the
-/// state it leaves. A capture failure is the shadow's to judge ([`AuthorityShadow::stage`]):
-/// fatal for durable rows, tolerated for an in-process shadow.
+/// state it leaves. A capture failure refuses the command ([`AuthorityState::stage`]).
 #[derive(Debug)]
-pub(crate) struct ShadowInput {
+pub(crate) struct CommitInput {
     pub(crate) changes: Result<AuthorityChanges, ServiceError>,
     pub(crate) scalars: ClientAuthHeadScalars,
 }
@@ -148,8 +143,8 @@ pub(crate) fn take_changes(
     Ok(changes)
 }
 
-/// Every row and token of the four components, as inserts over an empty base: genesis, the
-/// bootstrap and the start-up comparison.
+/// Every row and token of the four components, as inserts over an empty base: genesis, whose
+/// commit writes the whole state at revision 1.
 pub(crate) fn full_changes(
     components: &ComponentBases<'_>,
 ) -> Result<AuthorityChanges, ServiceError> {
@@ -176,51 +171,41 @@ pub(crate) fn full_changes(
     Ok(changes)
 }
 
-/// One staged commit's advance and, for a durable shadow, the rows the commit writes. Installs
-/// with its candidate.
+/// One staged commit: its integrity advance (head, rows, integrity-after, witness updates) and
+/// the rows the store writes. Installs with the staged working components.
 #[derive(Debug)]
 pub(crate) struct StagedAuthority {
-    advance: Option<AuthorityAdvance>,
-    durable: Option<DurableWrites>,
+    advance: AuthorityAdvance,
+    durable: DurableWrites,
 }
 
 impl StagedAuthority {
-    /// The rows the durable commit carries; `None` when no row is written.
-    pub(crate) fn durable(&self) -> Option<&DurableWrites> {
-        self.durable.as_ref()
+    /// The signed head this commit publishes as `service_snapshots.snapshot_bytes`.
+    pub(crate) fn head_bytes(&self) -> &[u8] {
+        &self.advance.head_bytes
+    }
+
+    /// The entity and token rows the durable commit carries.
+    pub(crate) fn durable(&self) -> &DurableWrites {
+        &self.durable
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ShadowMode {
-    /// Rows and head are written with every commit and verified at every start.
-    Durable,
-    /// No secret is configured: the shadow runs under a process-local key, writes nothing and
-    /// never decides whether a command or a start succeeds.
-    InProcess,
-    /// An in-process shadow that failed once; nothing is captured for the rest of the process.
-    Disabled,
-}
-
-static SHADOW_DISABLED_LOGGED: Once = Once::new();
-
-/// The writer's integrity state, witness index and last head, held beside the checkpoint.
-pub(crate) struct AuthorityShadow {
+/// The authority's integrity state at the installed revision: the running set sum and count,
+/// the witness index and the last head. Present from start-up on; `head` is `None` only before
+/// genesis.
+pub(crate) struct AuthorityState {
     integrity: IntegrityState,
     witness: WitnessIndex,
     head: Option<AuthorityHead>,
-    /// The MAC of the head row the store holds, which the next durable commit replaces.
-    head_row_mac: Option<Mac>,
-    mode: ShadowMode,
     #[cfg(any(test, feature = "authority-shadow-oracle"))]
     rows: ShadowRows,
 }
 
-impl std::fmt::Debug for AuthorityShadow {
+impl std::fmt::Debug for AuthorityState {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
-            .debug_struct("AuthorityShadow")
-            .field("mode", &self.mode)
+            .debug_struct("AuthorityState")
             .field("integrity", &self.integrity)
             .field("witness", &self.witness)
             .field("revision", &self.head.as_ref().map(|head| head.revision))
@@ -228,136 +213,68 @@ impl std::fmt::Debug for AuthorityShadow {
     }
 }
 
-/// Whether a shadow failure is fatal even for an in-process shadow: every test build keeps it
-/// fatal so a capture or codec defect cannot hide behind the availability rule.
-const SHADOW_FAILURES_ARE_FATAL: bool = cfg!(any(test, feature = "authority-shadow-oracle"));
+/// The configured integrity keys, or the start-up refusal that names the missing secret.
+pub(crate) fn integrity_keys(
+    custody: &ServiceCustody,
+) -> Result<&AuthorityIntegrityKeys, ServiceError> {
+    custody
+        .authority_integrity()
+        .ok_or_else(|| ServiceError::AuthorityRowsRefused {
+            check: "integrity-secret",
+            detail: "no authority_integrity custody secret is configured; the authority rows \
+                     are the persisted authority and cannot be written or verified without it"
+                .to_owned(),
+        })
+}
 
-impl AuthorityShadow {
-    fn with_mode(mode: ShadowMode) -> Self {
+impl AuthorityState {
+    /// The state of a store with no head and no rows: before genesis.
+    pub(crate) fn empty() -> Self {
         Self {
             integrity: IntegrityState::default(),
             witness: WitnessIndex::default(),
             head: None,
-            head_row_mac: None,
-            mode,
             #[cfg(any(test, feature = "authority-shadow-oracle"))]
             rows: ShadowRows::default(),
         }
     }
 
-    /// The shadow of a store with no head and no rows: durable exactly when the configured
-    /// keys are not process-local.
-    pub(crate) fn empty(custody: &ServiceCustody) -> Self {
-        Self::with_mode(if custody.authority_integrity().is_ephemeral() {
-            ShadowMode::InProcess
-        } else {
-            ShadowMode::Durable
-        })
-    }
-
-    /// The in-process shadow of a state restored from the legacy composite at `revision`, for
-    /// a deployment without the secret: every row written at that revision, nothing stored. A
-    /// failure disables the shadow (logged once) instead of refusing start.
-    pub(crate) fn in_process(
-        custody: &ServiceCustody,
-        operator: &OperatorPrincipal,
-        revision: SnapshotRevision,
-        components: &ComponentBases<'_>,
-    ) -> Result<Self, ServiceError> {
-        let mut shadow = Self::with_mode(ShadowMode::InProcess);
-        let input = ShadowInput {
-            changes: full_changes(components),
-            scalars: components.client_auth.head_scalars(),
-        };
-        let staged = shadow.stage(custody, operator, revision, input)?;
-        shadow.install(staged);
-        Ok(shadow)
-    }
-
-    /// The durable shadow continued from a verified start-up load.
-    fn from_verified(verified: VerifiedAuthority, head_row_mac: Mac) -> Self {
+    /// The state continued from a verified start-up load.
+    fn from_verified(verified: VerifiedAuthority) -> Self {
         Self {
             integrity: verified.integrity,
             witness: verified.witness,
             head: Some(verified.head),
-            head_row_mac: Some(head_row_mac),
-            mode: ShadowMode::Durable,
             #[cfg(any(test, feature = "authority-shadow-oracle"))]
             rows: ShadowRows::default(),
         }
     }
 
-    #[cfg(any(test, feature = "authority-shadow-oracle"))]
-    pub(crate) fn is_durable(&self) -> bool {
-        self.mode == ShadowMode::Durable
-    }
-
-    /// An in-process shadow survives its own failure by switching off (design review R3);
-    /// a durable one refuses.
-    fn tolerate(&mut self, error: ServiceError) -> Result<StagedAuthority, ServiceError> {
-        self.tolerate_with_policy(error, SHADOW_FAILURES_ARE_FATAL)
-    }
-
-    fn tolerate_with_policy(
-        &mut self,
-        error: ServiceError,
-        oracle: bool,
-    ) -> Result<StagedAuthority, ServiceError> {
-        if self.mode != ShadowMode::InProcess || oracle {
-            return Err(error);
-        }
-        self.mode = ShadowMode::Disabled;
-        SHADOW_DISABLED_LOGGED.call_once(|| {
-            ratahq_telemetry::log::log(
-                ratahq_telemetry::log::Level::Error,
-                "authority-shadow-disabled",
-                &[(
-                    "detail",
-                    serde_json::Value::from(
-                        "the in-process authority row shadow failed and is off until restart; \
-                         the sealed composite is unaffected",
-                    ),
-                )],
-            );
-        });
-        Ok(StagedAuthority {
-            advance: None,
-            durable: None,
-        })
-    }
-
-    /// Stage one commit at `revision`, the next after the shadow's head (any revision when
-    /// there is no head yet: genesis or bootstrap). A durable shadow also builds the commit's
-    /// rows, which refuses process-local keys.
+    /// Stage one commit at `revision`, the next after the installed head (revision 1 when
+    /// there is no head yet: genesis). Every failure refuses the command; nothing in `self`
+    /// changes until [`Self::install`].
     pub(crate) fn stage(
-        &mut self,
+        &self,
         custody: &ServiceCustody,
         operator: &OperatorPrincipal,
         revision: SnapshotRevision,
-        input: ShadowInput,
+        input: CommitInput,
     ) -> Result<StagedAuthority, ServiceError> {
-        if self.mode == ShadowMode::Disabled {
-            return Ok(StagedAuthority {
-                advance: None,
-                durable: None,
-            });
-        }
-        let changes = match input.changes {
-            Ok(changes) => changes,
-            Err(error) => return self.tolerate(error),
+        let changes = input.changes?;
+        let expected = match &self.head {
+            Some(head) => head.revision.0.checked_add(1),
+            None => Some(1),
         };
-        if let Some(head) = &self.head
-            && head.revision.0.checked_add(1) != Some(revision.0)
-        {
-            return self.tolerate(ServiceError::PersistenceFailed {
+        if expected != Some(revision.0) {
+            return Err(ServiceError::PersistenceFailed {
                 detail: format!(
-                    "the authority shadow is at revision {} and cannot stage revision {revision}",
-                    head.revision
+                    "the authority state is at revision {:?} and cannot stage revision {revision}",
+                    self.head.as_ref().map(|head| head.revision.0)
                 ),
             });
         }
-        let keys = custody.authority_integrity();
-        let advance = match self.integrity.advance(
+        let keys = integrity_keys(custody)?;
+        let advance = self.integrity.advance(
             &self.witness,
             &AdvanceContext {
                 keys,
@@ -367,33 +284,14 @@ impl AuthorityShadow {
                 scalars: &input.scalars,
             },
             &changes,
-        ) {
-            Ok(advance) => advance,
-            Err(error) => return self.tolerate(error.into()),
-        };
-        let durable = match self.mode {
-            ShadowMode::Durable => Some(advance.durable_writes(
-                keys,
-                operator.as_str(),
-                match self.head_row_mac {
-                    None => HeadRowWrite::Insert,
-                    Some(previous) => HeadRowWrite::Replace(previous),
-                },
-            )?),
-            ShadowMode::InProcess | ShadowMode::Disabled => None,
-        };
-        Ok(StagedAuthority {
-            advance: Some(advance),
-            durable,
-        })
+        )?;
+        let durable = advance.durable_writes(keys)?;
+        Ok(StagedAuthority { advance, durable })
     }
 
-    /// Install a staged commit after its candidate installed.
+    /// Install a staged commit after its working components installed.
     pub(crate) fn install(&mut self, staged: StagedAuthority) {
-        let StagedAuthority { advance, durable } = staged;
-        let Some(advance) = advance else {
-            return;
-        };
+        let StagedAuthority { advance, .. } = staged;
         #[cfg(any(test, feature = "authority-shadow-oracle"))]
         self.rows.apply(
             &advance.head_bytes,
@@ -401,9 +299,6 @@ impl AuthorityShadow {
             &advance.token_rows,
             &advance.token_deletes,
         );
-        if let Some(mac) = durable.as_ref().and_then(DurableWrites::head_row_mac) {
-            self.head_row_mac = Some(mac);
-        }
         self.integrity = advance.integrity_after;
         self.witness.apply(advance.witness_updates);
         self.head = Some(advance.head);
@@ -580,27 +475,6 @@ pub(crate) struct LoadedComponents {
     pub(crate) owner_grants: OwnerGrantAuthority,
 }
 
-impl LoadedComponents {
-    /// The first component that differs from `live`, by name. Registry equality is its
-    /// complete `Debug` rendering, as in the phase 2 row oracles: the type has no `PartialEq`
-    /// outside tests.
-    pub(crate) fn first_difference(&self, live: &ComponentBases<'_>) -> Option<&'static str> {
-        if self.identity != *live.identity {
-            return Some("identity");
-        }
-        if format!("{:?}", self.registry) != format!("{:?}", live.registry) {
-            return Some("registry");
-        }
-        if self.client_auth != *live.client_auth {
-            return Some("client-authority");
-        }
-        if self.owner_grants != *live.owner_grants {
-            return Some("owner-grants");
-        }
-        None
-    }
-}
-
 /// Verify a head and its rows and load them through the four loaders: the start-up path of
 /// design section 5, steps 2–5.
 pub(crate) fn load_rows(
@@ -664,111 +538,77 @@ impl From<StartRefusal> for ServiceError {
     }
 }
 
-/// Split the reserved head row out of a snapshot's entity rows.
-pub(crate) fn split_head_row(mut entities: Vec<EntityRow>) -> (Option<EntityRow>, Vec<EntityRow>) {
-    let key = EntityKey {
-        collection: AUTHORITY_HEAD_COLLECTION.to_owned(),
-        entity_key: AUTHORITY_HEAD_KEY.to_owned(),
-    };
-    match entities.binary_search_by(|row| row.key().cmp(&key)) {
-        Ok(at) => {
-            let head = entities.remove(at);
-            (Some(head), entities)
-        }
-        Err(_) => (None, entities),
-    }
-}
-
-/// One row as the export of a state writes it: what a stored row must equal exactly.
-struct ExportedRow {
-    collection: &'static str,
-    key: String,
-    tenant: Option<String>,
-    value: Vec<u8>,
-}
-
-struct Export {
-    rows: Vec<ExportedRow>,
-    tokens: Vec<TokenRowChange>,
-}
-
-fn export(components: &ComponentBases<'_>) -> Result<Export, StartRefusal> {
-    let changes = full_changes(components).map_err(|error| StartRefusal {
-        check: "export",
-        detail: error.to_string(),
+/// The verification context of a start-up load against the stored head row of `stored`.
+fn load_context<'a>(
+    custody: &'a ServiceCustody,
+    verifying_key: &'a crate::state_binding::StateBindingVerifyingKey,
+    operator: &'a str,
+    stored: &StoredServiceSnapshot,
+) -> Result<LoadContext<'a>, StartRefusal> {
+    let keys = integrity_keys(custody).map_err(|_| StartRefusal {
+        check: "integrity-secret",
+        detail: "no authority_integrity custody secret is configured".to_owned(),
     })?;
-    let mut rows = Vec::with_capacity(changes.rows.len());
-    for captured in changes.rows {
-        let change = captured.change;
-        let Some(value) = change.value else {
-            return Err(StartRefusal {
-                check: "export",
-                detail: "a full export emitted a deletion".to_owned(),
-            });
-        };
-        rows.push(ExportedRow {
-            collection: change.collection,
-            key: change.key,
-            tenant: change.tenant,
-            value,
-        });
-    }
-    rows.sort_by(|left, right| (left.collection, &left.key).cmp(&(right.collection, &right.key)));
-    let mut tokens = changes.tokens;
-    tokens.sort_by(|left, right| left.verifier.cmp(&right.verifier));
-    Ok(Export { rows, tokens })
-}
-
-/// The startup read cannot exceed the restored state's row and token counts. A smaller head
-/// count tightens that bound, but an unverified head cannot enlarge it. The reserved head row
-/// is counted separately.
-pub(crate) struct StartLimits {
-    pub(crate) rows: u64,
-    pub(crate) tokens: u64,
-}
-
-pub(crate) fn start_limits(
-    components: &ComponentBases<'_>,
-    head_entity_count: Option<u64>,
-) -> Result<StartLimits, StartRefusal> {
-    let export = export(components)?;
-    Ok(StartLimits {
-        rows: head_entity_count
-            .map_or(export.rows.len() as u64, |count| {
-                count.min(export.rows.len() as u64)
-            })
-            .saturating_add(1),
-        tokens: export.tokens.len() as u64,
+    Ok(LoadContext {
+        keys,
+        verifying_key,
+        operator,
+        stored_revision: stored.revision,
     })
 }
 
-/// The start-up cross-check (phase 4): the stored head row and rows verify, load through the
-/// four loaders to components equal to the ones the composite restored, hold exactly the rows
-/// and tokens a fresh export of the restored state would write, and carry its head scalars.
-/// The shadow then continues from the verified load. Every failure names its check.
-///
-/// The running sum cannot equal a fresh bootstrap's: every MAC binds the revision that wrote
-/// its row. What a fresh bootstrap fixes is checked instead: the same keys (so the same witness
-/// slots), the same count and the same bytes in every row.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn cross_check(
+/// Design section 5, step 2, before any entity row is read: the stored head parses strictly
+/// (format first: a format-10 composite names re-initialisation), names this operator, carries
+/// a valid attribution signature and is at the store's revision. Only a head that passes may
+/// bound the row read with its entity count.
+pub(crate) fn verify_stored_head(
+    custody: &ServiceCustody,
+    operator: &str,
+    stored: &StoredServiceSnapshot,
+) -> Result<AuthorityHead, StartRefusal> {
+    let verifying_key = custody
+        .state_binding_verifying_key()
+        .map_err(|error| StartRefusal {
+            check: "head-signature",
+            detail: error.to_string(),
+        })?;
+    let context = load_context(custody, &verifying_key, operator, stored)?;
+    Ok(crate::authority_integrity::verify_head(
+        &context,
+        &stored.snapshot.snapshot_bytes,
+    )?)
+}
+
+/// What a verified start-up load installs: the integrity state and the four components.
+pub(crate) struct VerifiedLoad {
+    pub(crate) state: AuthorityState,
+    pub(crate) components: LoadedComponents,
+}
+
+/// Design section 5, steps 3 and 4 over one consistent snapshot whose head is `stored` (already
+/// verified by [`verify_stored_head`]): every row verifies (shape, schema, MAC, revision,
+/// order, witness slot) and goes to its loader; the set's count and head tag verify; tokens
+/// verify (shape, MAC, `issued_revision <= revision`, value agreeing with the columns); only
+/// then do the loaders finish. A reserved phase-4 head row refuses and names
+/// re-initialisation. Every failure names its check; nothing is returned to install.
+pub(crate) fn verify_and_load(
     custody: &ServiceCustody,
     operator: &str,
     handle_key: HandleDerivationKey,
-    stored_revision: SnapshotRevision,
-    restored: &ComponentBases<'_>,
-    head_row: EntityRow,
-    entities: Vec<EntityRow>,
-    tokens: Vec<TokenRow>,
-) -> Result<AuthorityShadow, StartRefusal> {
-    let keys = custody.authority_integrity();
-    if keys.is_ephemeral() {
-        return Err(StartRefusal {
-            check: "integrity-secret",
-            detail: "durable authority rows exist but no authority_integrity custody secret is \
-                     configured; a process-local key cannot verify them"
+    stored: &StoredServiceSnapshot,
+    snapshot: AuthoritySnapshot,
+) -> Result<VerifiedLoad, StartRefusal> {
+    if snapshot
+        .entities
+        .iter()
+        .any(|row| row.collection == AUTHORITY_HEAD_COLLECTION)
+    {
+        return Err(IntegrityError::HeadRowInvalid {
+            detail: "a reserved authority/head entity row is stored: this store was written by \
+                     the phase-4 dual write; re-initialise the deployment to adopt authority rows"
                 .to_owned(),
-        });
+        }
+        .into());
     }
     let verifying_key = custody
         .state_binding_verifying_key()
@@ -776,325 +616,36 @@ pub(crate) fn cross_check(
             check: "head-signature",
             detail: error.to_string(),
         })?;
-    let context = LoadContext {
-        keys,
-        verifying_key: &verifying_key,
-        operator,
-        stored_revision,
-    };
-    let head_bytes = verify_head_row(&context, &head_row)?;
-    let export = export(restored)?;
+    let context = load_context(custody, &verifying_key, operator, stored)?;
     #[cfg(any(test, feature = "authority-shadow-oracle"))]
-    let seeded = ShadowRows::seeded(&head_bytes, &entities, &tokens);
-
-    let mut expected_rows = export.rows.iter();
-    let mut row_mismatch: Option<String> = None;
-    let mut expected_tokens = export.tokens.iter();
-    let mut token_mismatch: Option<String> = None;
-    let (verified, loaded) = load_rows(
+    let seeded = ShadowRows::seeded(
+        &stored.snapshot.snapshot_bytes,
+        &snapshot.entities,
+        &snapshot.tokens,
+    );
+    let (verified, components) = load_rows(
         &context,
         handle_key,
-        &head_bytes,
-        entities,
-        tokens,
-        |row| {
-            if row_mismatch.is_some() {
-                return;
-            }
-            let equal = expected_rows.next().is_some_and(|expected| {
-                expected.collection == row.collection
-                    && expected.key == row.entity_key
-                    && expected.tenant == row.tenant_id
-                    && expected.value == row.value_bytes
-            });
-            if !equal {
-                row_mismatch = Some(format!(
-                    "stored row {}/{} is not the restored state's row at that position",
-                    row.collection, row.entity_key
-                ));
-            }
-        },
-        |token| {
-            if token_mismatch.is_some() {
-                return;
-            }
-            let equal = expected_tokens.next().is_some_and(|expected| {
-                expected.verifier == token.verifier
-                    && expected.client_id == token.client_id
-                    && expected.expires_at_unix_seconds == token.expires_at_unix_seconds
-                    && expected.value.as_deref() == Some(token.value_bytes.as_slice())
-            });
-            if !equal {
-                token_mismatch = Some(format!(
-                    "a stored token of client {} is not the restored state's token at that \
-                     position",
-                    token.client_id
-                ));
-            }
-        },
+        &stored.snapshot.snapshot_bytes,
+        snapshot.entities,
+        snapshot.tokens,
+        |_| {},
+        |_| {},
     )?;
-    if let Some(detail) = row_mismatch {
-        return Err(StartRefusal {
-            check: "row-content",
+    components
+        .client_auth
+        .check_loaded_token_bounds()
+        .map_err(|detail| StartRefusal {
+            check: "token-count",
             detail,
-        });
-    }
-    if expected_rows.next().is_some() {
-        return Err(StartRefusal {
-            check: "row-content",
-            detail: "the restored state has rows the store does not hold".to_owned(),
-        });
-    }
-    if let Some(detail) = token_mismatch {
-        return Err(StartRefusal {
-            check: "token-content",
-            detail,
-        });
-    }
-    if expected_tokens.next().is_some() {
-        return Err(StartRefusal {
-            check: "token-content",
-            detail: "the restored state has tokens the store does not hold".to_owned(),
-        });
-    }
-    if let Some(component) = loaded.first_difference(restored) {
-        return Err(StartRefusal {
-            check: "component",
-            detail: format!(
-                "the {component} component loaded from rows differs from the restored composite"
-            ),
-        });
-    }
-    if verified.head.scalars != restored.client_auth.head_scalars() {
-        return Err(StartRefusal {
-            check: "head-scalars",
-            detail: "the head's clock and contribution chain scalars differ from the restored \
-                     composite's"
-                .to_owned(),
-        });
-    }
+        })?;
     #[allow(unused_mut)]
-    let mut shadow = AuthorityShadow::from_verified(verified, head_row.row_mac);
+    let mut state = AuthorityState::from_verified(verified);
     #[cfg(any(test, feature = "authority-shadow-oracle"))]
     {
-        shadow.rows = seeded;
+        state.rows = seeded;
     }
-    Ok(shadow)
-}
-
-/// One commit of a bootstrap: its revision and the rows it writes. Only the last writes the
-/// head row.
-pub(crate) struct BootstrapCommit {
-    pub(crate) revision: SnapshotRevision,
-    pub(crate) writes: DurableWrites,
-}
-
-/// Room left in every bootstrap commit for the head row.
-const HEAD_ROW_RESERVE_BYTES: usize = 64 * 1024;
-
-enum BootstrapOp {
-    TokenDelete(String),
-    Row(CapturedRow),
-    TokenInsert(TokenRowChange),
-}
-
-impl BootstrapOp {
-    fn value_bytes(&self) -> usize {
-        match self {
-            Self::TokenDelete(_) => 0,
-            Self::Row(captured) => captured.change.value.as_ref().map_or(0, Vec::len),
-            Self::TokenInsert(token) => token.value.as_ref().map_or(0, Vec::len),
-        }
-    }
-}
-
-/// The commits that make the stored rows the export of `restored` (phase 4 bootstrap rule).
-///
-/// `stored_entities` and `stored_tokens` are whatever a headless store holds: nothing after an
-/// upgrade, or the prefix an interrupted bootstrap left. A stored row is kept only when its MAC
-/// verifies and its bytes are exactly the export's; every other row is replaced or deleted, and
-/// missing rows are inserted, so the result is the export whatever the prefix was. The commits
-/// run at `stored_revision + 1 ..= stored_revision + k`, each within the store's per-commit
-/// bounds; only the last writes the head row, so a crash between two of them leaves rows
-/// without a head, which the next start bootstraps again from the composite.
-pub(crate) fn bootstrap_plan(
-    custody: &ServiceCustody,
-    operator: &OperatorPrincipal,
-    stored_revision: SnapshotRevision,
-    restored: &ComponentBases<'_>,
-    stored_entities: &[EntityRow],
-    stored_tokens: &[TokenRow],
-    max_writes: usize,
-) -> Result<Vec<BootstrapCommit>, ServiceError> {
-    let max_writes = max_writes.clamp(2, MAX_ENTITY_WRITES_PER_COMMIT);
-    let keys = custody.authority_integrity();
-    if keys.is_ephemeral() {
-        return Err(IntegrityError::EphemeralKey.into());
-    }
-    let target = full_changes(restored)?;
-    let scalars = restored.client_auth.head_scalars();
-    let (mut integrity, mut witness) = IntegrityState::adopt_unverified(keys, stored_entities)?;
-    let stored: std::collections::BTreeMap<(&str, &str), &EntityRow> = stored_entities
-        .iter()
-        .map(|row| ((row.collection.as_str(), row.entity_key.as_str()), row))
-        .collect();
-    let mut targeted = std::collections::BTreeSet::new();
-    let mut ops = Vec::new();
-    let mut row_ops = Vec::new();
-    for captured in target.rows {
-        let change = captured.change;
-        targeted.insert((change.collection, change.key.clone()));
-        let held = stored
-            .get(&(change.collection, change.key.as_str()))
-            .copied();
-        let keep = held.is_some_and(|row| {
-            row.schema_version == crate::authority_integrity::ENTITY_SCHEMA_VERSION
-                && row.written_revision <= stored_revision
-                && row.tenant_id == change.tenant
-                && change.value.as_deref() == Some(row.value_bytes.as_slice())
-                && keys
-                    .row_mac(operator.as_str(), row)
-                    .is_some_and(|mac| crate::authority_integrity::tags_equal(&mac, &row.row_mac))
-        });
-        if !keep {
-            row_ops.push(BootstrapOp::Row(CapturedRow {
-                change,
-                base: presence(held.is_some()),
-            }));
-        }
-    }
-    for row in stored_entities {
-        let Some(collection) = known_collection(&row.collection) else {
-            return Err(StartRefusal {
-                check: "row-collection",
-                detail: format!(
-                    "a headless store holds a row of unknown collection {}",
-                    row.collection
-                ),
-            }
-            .into());
-        };
-        if !targeted.contains(&(collection, row.entity_key.clone())) {
-            row_ops.push(BootstrapOp::Row(CapturedRow {
-                change: RowChange {
-                    collection,
-                    key: row.entity_key.clone(),
-                    tenant: row.tenant_id.clone(),
-                    value: None,
-                },
-                base: BasePresence::Present,
-            }));
-        }
-    }
-    let stored_by_verifier: std::collections::BTreeMap<&str, &TokenRow> = stored_tokens
-        .iter()
-        .map(|token| (token.verifier.as_str(), token))
-        .collect();
-    let mut kept_tokens = std::collections::BTreeSet::new();
-    let mut insert_ops = Vec::new();
-    for token in target.tokens {
-        let keep = stored_by_verifier
-            .get(token.verifier.as_str())
-            .is_some_and(|row| {
-                row.client_id == token.client_id
-                    && row.expires_at_unix_seconds == token.expires_at_unix_seconds
-                    && row.issued_revision <= stored_revision
-                    && token.value.as_deref() == Some(row.value_bytes.as_slice())
-                    && crate::authority_integrity::tags_equal(
-                        &keys.token_mac(operator.as_str(), row),
-                        &row.row_mac,
-                    )
-            });
-        if keep {
-            kept_tokens.insert(token.verifier.clone());
-        } else {
-            insert_ops.push(BootstrapOp::TokenInsert(token));
-        }
-    }
-    for token in stored_tokens {
-        if !kept_tokens.contains(&token.verifier) {
-            ops.push(BootstrapOp::TokenDelete(token.verifier.clone()));
-        }
-    }
-    ops.extend(row_ops);
-    ops.extend(insert_ops);
-
-    let mut chunks: Vec<Vec<BootstrapOp>> = vec![Vec::new()];
-    let (mut count, mut bytes) = (0_usize, 0_usize);
-    let mut deleted_here = std::collections::BTreeSet::new();
-    for op in ops {
-        let size = op.value_bytes();
-        let clashes = matches!(&op, BootstrapOp::TokenInsert(token)
-            if deleted_here.contains(&token.verifier));
-        if count + 1 > max_writes - 1
-            || bytes + size > MAX_AUTHORITY_COMMIT_VALUE_BYTES - HEAD_ROW_RESERVE_BYTES
-            || clashes
-        {
-            chunks.push(Vec::new());
-            (count, bytes) = (0, 0);
-            deleted_here.clear();
-        }
-        if let BootstrapOp::TokenDelete(verifier) = &op {
-            deleted_here.insert(verifier.clone());
-        }
-        count += 1;
-        bytes += size;
-        if let Some(chunk) = chunks.last_mut() {
-            chunk.push(op);
-        }
-    }
-
-    let last = chunks.len();
-    let mut commits = Vec::with_capacity(last);
-    for (index, chunk) in chunks.into_iter().enumerate() {
-        let revision = stored_revision
-            .0
-            .checked_add(index as u64 + 1)
-            .map(SnapshotRevision)
-            .ok_or_else(|| ServiceError::PersistenceFailed {
-                detail: "the bootstrap would exhaust the revision numbering".to_owned(),
-            })?;
-        let mut changes = AuthorityChanges::default();
-        for op in chunk {
-            match op {
-                BootstrapOp::Row(captured) => changes.rows.push(captured),
-                BootstrapOp::TokenInsert(token) => changes.tokens.push(token),
-                BootstrapOp::TokenDelete(verifier) => {
-                    let client_id = stored_by_verifier
-                        .get(verifier.as_str())
-                        .map(|token| token.client_id.clone())
-                        .unwrap_or_default();
-                    changes.tokens.push(TokenRowChange {
-                        verifier,
-                        client_id,
-                        expires_at_unix_seconds: 0,
-                        value: None,
-                    });
-                }
-            }
-        }
-        let advance = integrity.advance(
-            &witness,
-            &AdvanceContext {
-                keys,
-                signer: custody.state_binding_signer(),
-                operator: operator.as_str(),
-                revision,
-                scalars: &scalars,
-            },
-            &changes,
-        )?;
-        let head = if index + 1 == last {
-            HeadRowWrite::Insert
-        } else {
-            HeadRowWrite::Omit
-        };
-        let writes = advance.durable_writes(keys, operator.as_str(), head)?;
-        integrity = advance.integrity_after;
-        witness.apply(advance.witness_updates);
-        commits.push(BootstrapCommit { revision, writes });
-    }
-    Ok(commits)
+    Ok(VerifiedLoad { state, components })
 }
 
 #[cfg(any(test, feature = "authority-shadow-oracle"))]
@@ -1112,7 +663,7 @@ pub(crate) mod oracle {
     use ratahq_store::{AuthoritySnapshot, EntityKey, EntityRow, SnapshotRevision, TokenRow};
     use sha2::{Digest, Sha256};
 
-    use super::{AuthorityShadow, ComponentBases, load_rows, split_head_row};
+    use super::{AuthorityState, ComponentBases, load_rows};
     use crate::{
         authority_integrity::{IntegrityError, IntegrityState, LoadContext, StagedEntityWrite},
         custody::ServiceCustody,
@@ -1131,7 +682,8 @@ pub(crate) mod oracle {
     const DIGEST_ROWS_UP_TO: usize = 512;
 
     /// The tests that build, through a seam that bypasses a command's guards, a live state the
-    /// sealed restore itself refuses. Only they may take the "both refuse" escape below.
+    /// component loaders refuse (and the phase-4 composite restore refused too). Only they may
+    /// take the "rows refuse" escape below.
     const KNOWN_UNRESTORABLE_STATE_TESTS: &[&str] = &[
         "service::adjudication_tests::the_shared_registration_tail_refuses_adjudication_authority_when_reached_directly",
         "service::proposal_tests::no_client_may_take_a_key_an_adjudicator_currently_holds",
@@ -1142,7 +694,8 @@ pub(crate) mod oracle {
         static STRIDED_FULL_LOADS: Cell<u64> = const { Cell::new(0) };
     }
 
-    /// How often the "rows refuse and the legacy restore refuses too" escape was taken.
+    /// How often the "rows refuse a state only a guard-bypassing test seam builds" escape was
+    /// taken.
     #[cfg(test)]
     pub(crate) fn agreed_refusals() -> u64 {
         AGREED_REFUSALS.get()
@@ -1154,8 +707,8 @@ pub(crate) mod oracle {
         STRIDED_FULL_LOADS.get()
     }
 
-    /// The rows the shadow wrote: the stand-in for `authority_entities` (without the head
-    /// row), `authority_tokens` and the head.
+    /// The rows the writer wrote: the stand-in for `authority_entities`, `authority_tokens` and
+    /// the head.
     #[derive(Clone, Debug, Default)]
     pub(crate) struct ShadowRows {
         entities: BTreeMap<EntityKey, EntityRow>,
@@ -1203,7 +756,7 @@ pub(crate) mod oracle {
                         let previous = self.entities.insert(row.key(), row.clone());
                         assert!(
                             previous.is_none(),
-                            "authority shadow: insert of {}/{} found a stored row",
+                            "authority oracle: insert of {}/{} found a stored row",
                             row.collection,
                             row.entity_key
                         );
@@ -1215,7 +768,7 @@ pub(crate) mod oracle {
                         let previous = self.entities.insert(row.key(), row.clone());
                         assert!(
                             previous.is_some_and(|previous| previous.row_mac == *expected_row_mac),
-                            "authority shadow: replace of {}/{} found no row with the expected MAC",
+                            "authority oracle: replace of {}/{} found no row with the expected MAC",
                             row.collection,
                             row.entity_key
                         );
@@ -1227,7 +780,7 @@ pub(crate) mod oracle {
                         let previous = self.entities.remove(key);
                         assert!(
                             previous.is_some_and(|previous| previous.row_mac == *expected_row_mac),
-                            "authority shadow: delete of {}/{} found no row with the expected MAC",
+                            "authority oracle: delete of {}/{} found no row with the expected MAC",
                             key.collection,
                             key.entity_key
                         );
@@ -1237,14 +790,14 @@ pub(crate) mod oracle {
             for verifier in token_deletes {
                 assert!(
                     self.tokens.remove(verifier).is_some(),
-                    "authority shadow: a token delete found no token row"
+                    "authority oracle: a token delete found no token row"
                 );
             }
             for token in token_rows {
                 let previous = self.tokens.insert(token.verifier.clone(), token.clone());
                 assert!(
                     previous.is_none(),
-                    "authority shadow: a token insert found a stored token row"
+                    "authority oracle: a token insert found a stored token row"
                 );
             }
             self.head_bytes = Some(head_bytes.to_vec());
@@ -1271,7 +824,7 @@ pub(crate) mod oracle {
             };
             let revision = match crate::authority_integrity::AuthorityHead::parse(head_bytes) {
                 Ok(head) => head.revision,
-                Err(error) => panic!("authority shadow: a staged head does not parse: {error}"),
+                Err(error) => panic!("authority oracle: a staged head does not parse: {error}"),
             };
             let expected =
                 (self.generation > 0).then(|| SnapshotRevision(revision.0.saturating_sub(1)));
@@ -1305,12 +858,12 @@ pub(crate) mod oracle {
             if let Err(error) =
                 checked.and_then(|()| ratahq_store::check_authority_revisions(&commit, revision))
             {
-                panic!("authority shadow: the store contract refuses revision {revision}: {error}");
+                panic!("authority oracle: the store contract refuses revision {revision}: {error}");
             }
         }
     }
 
-    /// A copy of the shadow's rows, in store page order, without the head row.
+    /// A copy of the written rows, in store page order, and the head bytes.
     #[cfg(test)]
     #[derive(Clone, Debug, Eq, PartialEq)]
     pub(crate) struct ShadowSnapshot {
@@ -1328,7 +881,6 @@ pub(crate) mod oracle {
         tokens: usize,
         witness: usize,
         head_bytes: Option<Vec<u8>>,
-        head_row_mac: Option<[u8; 32]>,
         integrity: IntegrityState,
         rows_digest: Option<[u8; 32]>,
     }
@@ -1373,7 +925,7 @@ pub(crate) mod oracle {
         }
     }
 
-    impl AuthorityShadow {
+    impl AuthorityState {
         #[cfg(test)]
         pub(crate) fn snapshot(&self) -> ShadowSnapshot {
             ShadowSnapshot {
@@ -1415,7 +967,6 @@ pub(crate) mod oracle {
                 tokens: self.rows.tokens.len(),
                 witness: self.witness.len(),
                 head_bytes: self.rows.head_bytes.clone(),
-                head_row_mac: self.head_row_mac,
                 integrity: self.integrity.clone(),
                 rows_digest,
             }
@@ -1425,25 +976,23 @@ pub(crate) mod oracle {
         /// either sampled check below runs.
         pub(crate) fn oracle_reads_store_at(&self, revision: SnapshotRevision) -> bool {
             let size = self.rows.entities.len();
-            self.is_durable()
-                && (size <= RECOMPUTE_EVERY_COMMIT_UP_TO
-                    || revision.0.is_multiple_of(RECOMPUTE_STRIDE)
-                    || revision.0.is_multiple_of(FULL_LOAD_STRIDE))
+            size <= RECOMPUTE_EVERY_COMMIT_UP_TO
+                || revision.0.is_multiple_of(RECOMPUTE_STRIDE)
+                || revision.0.is_multiple_of(FULL_LOAD_STRIDE)
         }
 
-        /// The phase 3 proof, after every installed commit, extended to the durable rows:
+        /// The oracle, after every installed commit:
         ///
-        /// - (d) for a durable shadow, the rows the store holds at `revision` (`stored`, when
-        ///   the oracle read them) are exactly the shadow's, head row included;
+        /// - (d) the rows the store holds at `revision` (`stored`, when the oracle read them)
+        ///   are exactly the written rows, and the stored head is the written head;
         /// - (c) the head parses strictly and verifies (operator, signature, revision), always;
         /// - (b) the sum recomputed from every row's fields equals the running sum — every
         ///   commit up to [`RECOMPUTE_EVERY_COMMIT_UP_TO`] rows, then every
         ///   [`RECOMPUTE_STRIDE`]th revision;
-        /// - (a) the rows (the store's when read, else the shadow's) load through
+        /// - (a) the rows (the store's when read, else the written copy) load through
         ///   [`super::verify_load`] and the four component loaders to components equal to the
         ///   live ones, with the running integrity state and witness index — every commit up to
         ///   [`FULL_LOAD_EVERY_COMMIT_UP_TO`] rows, then every [`FULL_LOAD_STRIDE`]th revision.
-        #[allow(clippy::too_many_arguments)]
         pub(crate) fn assert_matches_live(
             &self,
             custody: &ServiceCustody,
@@ -1452,22 +1001,20 @@ pub(crate) mod oracle {
             live: &ComponentBases<'_>,
             revision: SnapshotRevision,
             stored: Option<AuthoritySnapshot>,
-            legacy_restore_refuses: impl FnOnce() -> bool,
         ) {
-            if self.mode == super::ShadowMode::Disabled {
-                return;
-            }
             let Some(head) = &self.head else {
-                panic!("authority shadow: no head after a commit at revision {revision}");
+                panic!("authority oracle: no head after a commit at revision {revision}");
             };
             assert_eq!(
                 head.revision, revision,
-                "authority shadow: head revision differs from the durable revision"
+                "authority oracle: head revision differs from the durable revision"
             );
-            let keys = custody.authority_integrity();
+            let Some(keys) = custody.authority_integrity() else {
+                panic!("authority oracle: no authority_integrity keys");
+            };
             let verifying_key = match custody.state_binding_verifying_key() {
                 Ok(key) => key,
-                Err(error) => panic!("authority shadow: no verifying key: {error}"),
+                Err(error) => panic!("authority oracle: no verifying key: {error}"),
             };
             let context = LoadContext {
                 keys,
@@ -1479,54 +1026,50 @@ pub(crate) mod oracle {
             let mut entities: Vec<EntityRow> = self.rows.entities.values().cloned().collect();
             let mut tokens: Vec<TokenRow> = self.rows.tokens.values().cloned().collect();
             if let Some(stored) = stored {
-                let (head_row, stored_entities) = split_head_row(stored.entities);
-                let Some(head_row) = head_row else {
-                    panic!("authority shadow: the store holds no head row at revision {revision}");
+                let Some(stored_head) = stored.head else {
+                    panic!("authority oracle: the store holds no head at revision {revision}");
                 };
-                assert!(
-                    Some(head_row.row_mac) == self.head_row_mac,
-                    "authority shadow: the stored head row is not the one the shadow wrote"
+                assert_eq!(
+                    stored_head.revision, revision,
+                    "authority oracle: the stored head is at another revision"
                 );
-                match crate::authority_integrity::verify_head_row(&context, &head_row) {
-                    Ok(bytes) => assert!(
-                        bytes == head_bytes,
-                        "authority shadow: the stored head row carries another head"
-                    ),
-                    Err(error) => panic!("authority shadow: stored head row refused: {error}"),
-                }
                 assert!(
-                    stored_entities == entities,
-                    "authority shadow: the store's rows at revision {revision} are not the \
-                     shadow's ({} stored, {} written)",
-                    stored_entities.len(),
+                    stored_head.snapshot.snapshot_bytes == head_bytes,
+                    "authority oracle: the stored head is not the one the writer wrote"
+                );
+                assert!(
+                    stored.entities == entities,
+                    "authority oracle: the store's rows at revision {revision} are not the \
+                     written rows ({} stored, {} written)",
+                    stored.entities.len(),
                     entities.len()
                 );
                 assert!(
                     stored.tokens == tokens,
-                    "authority shadow: the store's tokens at revision {revision} are not the \
-                     shadow's"
+                    "authority oracle: the store's tokens at revision {revision} are not the \
+                     written tokens"
                 );
                 // The checks below run over the store's own rows.
-                head_bytes = head_row.value_bytes;
-                entities = stored_entities;
+                head_bytes = stored_head.snapshot.snapshot_bytes;
+                entities = stored.entities;
                 tokens = stored.tokens;
             }
             match crate::authority_integrity::verify_head(&context, &head_bytes) {
                 Ok(parsed) => assert!(
                     parsed == *head,
-                    "authority shadow: the stored head bytes are not the running head"
+                    "authority oracle: the stored head bytes are not the running head"
                 ),
-                Err(error) => panic!("authority shadow: head refused at {revision}: {error}"),
+                Err(error) => panic!("authority oracle: head refused at {revision}: {error}"),
             }
             let size = entities.len();
             if size <= RECOMPUTE_EVERY_COMMIT_UP_TO || revision.0.is_multiple_of(RECOMPUTE_STRIDE) {
                 match IntegrityState::recompute(keys, operator, entities.iter()) {
                     Ok(recomputed) => assert!(
                         recomputed == self.integrity,
-                        "authority shadow: the running sum differs from the sum recomputed \
+                        "authority oracle: the running sum differs from the sum recomputed \
                          over {size} rows at revision {revision}"
                     ),
-                    Err(error) => panic!("authority shadow: recompute refused: {error}"),
+                    Err(error) => panic!("authority oracle: recompute refused: {error}"),
                 }
             }
             if size > FULL_LOAD_EVERY_COMMIT_UP_TO {
@@ -1546,41 +1089,39 @@ pub(crate) mod oracle {
             );
             let (verified, loaded) = match loaded {
                 Ok(loaded) => loaded,
-                // A component loader runs the sealed restore's own checks. A live state those
-                // checks refuse (reached through a test seam that bypasses a command's
-                // guards) refuses the legacy restart too; agreement in refusal is the
-                // property, as in the phase 2 row oracles. Only the tests that build such a
-                // state may take this path.
-                Err(IntegrityError::RowRefusedByLoader { .. }) if legacy_restore_refuses() => {
+                // A component loader runs the restore's own checks. A live state those checks
+                // refuse is reachable only through a test seam that bypasses a command's
+                // guards; only the tests that build such a state may take this path.
+                Err(IntegrityError::RowRefusedByLoader { .. }) => {
                     AGREED_REFUSALS.set(AGREED_REFUSALS.get() + 1);
                     let thread = std::thread::current();
                     let name = thread.name().unwrap_or("<unnamed>");
                     assert!(
                         KNOWN_UNRESTORABLE_STATE_TESTS.contains(&name),
-                        "authority shadow: {name} reached a state both the rows and the legacy \
-                         restore refuse; only {KNOWN_UNRESTORABLE_STATE_TESTS:?} may"
+                        "authority oracle: {name} reached a state the rows refuse to load; only \
+                         {KNOWN_UNRESTORABLE_STATE_TESTS:?} may"
                     );
                     return;
                 }
                 Err(error) => {
-                    panic!("authority shadow: rows refused at revision {revision}: {error}")
+                    panic!("authority oracle: rows refused at revision {revision}: {error}")
                 }
             };
             assert!(
                 verified.integrity == self.integrity,
-                "authority shadow: the loaded integrity state differs from the running one"
+                "authority oracle: the loaded integrity state differs from the running one"
             );
             assert!(
                 verified.witness == self.witness,
-                "authority shadow: the loaded witness index differs from the running one"
+                "authority oracle: the loaded witness index differs from the running one"
             );
             assert!(
                 verified.head == *head,
-                "authority shadow: the loaded head differs from the running head"
+                "authority oracle: the loaded head differs from the running head"
             );
             if loaded.identity != *live.identity {
                 panic!(
-                    "authority shadow at revision {revision}: {}",
+                    "authority oracle at revision {revision}: {}",
                     first_difference(
                         "identity",
                         &format!("{:?}", live.identity),
@@ -1594,13 +1135,13 @@ pub(crate) mod oracle {
             );
             if live_registry != loaded_registry {
                 panic!(
-                    "authority shadow at revision {revision}: {}",
+                    "authority oracle at revision {revision}: {}",
                     first_difference("registry", &live_registry, &loaded_registry)
                 );
             }
             if loaded.client_auth != *live.client_auth {
                 panic!(
-                    "authority shadow at revision {revision}: {}",
+                    "authority oracle at revision {revision}: {}",
                     first_difference(
                         "client authority",
                         &format!("{:?}", live.client_auth),
@@ -1610,7 +1151,7 @@ pub(crate) mod oracle {
             }
             if loaded.owner_grants != *live.owner_grants {
                 panic!(
-                    "authority shadow at revision {revision}: {}",
+                    "authority oracle at revision {revision}: {}",
                     first_difference(
                         "owner grants",
                         &format!("{:?}", live.owner_grants),

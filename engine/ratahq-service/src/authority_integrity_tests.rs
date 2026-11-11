@@ -1037,11 +1037,16 @@ fn an_ephemeral_advance_cannot_be_converted_to_durable_rows() {
         )
         .unwrap();
     assert!(matches!(
-        advance.durable_writes(&keys, OPERATOR, HeadRowWrite::Insert),
+        advance.durable_writes(&keys),
         Err(IntegrityError::EphemeralKey)
     ));
-    assert!(matches!(
-        head_row(&keys, OPERATOR, SnapshotRevision(1), &advance.head_bytes),
-        Err(IntegrityError::EphemeralKey)
-    ));
+    // The configured keys convert the same change set: only the process-local key refuses.
+    let durable = IntegrityState::default()
+        .advance(
+            &WitnessIndex::default(),
+            &context(&self::keys(), &signer, 1, &scalars),
+            &AuthorityChanges::unknown_base(vec![upsert("a/x", "one", b"one")]),
+        )
+        .unwrap();
+    assert!(durable.durable_writes(&self::keys()).is_ok());
 }

@@ -11,7 +11,6 @@
 //! implementation of the same thing is a place for the two to disagree.
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
-use sha2::{Digest, Sha256};
 
 use crate::error::ServiceError;
 
@@ -111,13 +110,14 @@ pub const SERVICE_STATE_SIGNING_DOMAIN: &str = "ratahq:service:sealed-state-bind
 /// sealing time, and restore recomputes the same message from the sealed state's own revision.
 /// A revision outside the binding could be stripped while every signature still verified, and
 /// a complete OLDER state would restore.
+#[cfg(test)]
 pub(crate) fn state_binding_message(
     components: [&[u8]; 4],
     revision: ratahq_store::SnapshotRevision,
 ) -> Vec<u8> {
     let mut fields: Vec<String> = components
         .iter()
-        .map(|bytes| format!("sha256:{:x}", Sha256::digest(bytes)))
+        .map(|bytes| format!("sha256:{:x}", <sha2::Sha256 as sha2::Digest>::digest(bytes)))
         .collect();
     fields.push(format!("revision:{}", revision.0));
     canonical_message(
@@ -126,6 +126,7 @@ pub(crate) fn state_binding_message(
     )
 }
 
+#[cfg(test)]
 fn canonical_message<'a>(domain: &'a str, fields: impl IntoIterator<Item = &'a str>) -> Vec<u8> {
     let mut message = Vec::new();
     for field in std::iter::once(domain).chain(fields) {

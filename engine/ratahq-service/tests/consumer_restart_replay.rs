@@ -95,6 +95,9 @@ struct SharedStore {
     gate_acks: Arc<AtomicBool>,
     writes_committed: Arc<tokio::sync::Semaphore>,
     ack_release: Arc<tokio::sync::Semaphore>,
+    /// When set, every read of the head and the authority rows returns this view, as an
+    /// adversary who rewrote those tables between processes would leave them.
+    presented: Arc<Mutex<Option<ratahq_store::AuthoritySnapshot>>>,
 }
 
 impl Default for SharedStore {
@@ -118,11 +121,37 @@ impl Default for SharedStore {
             gate_acks: Arc::new(AtomicBool::new(false)),
             writes_committed: Arc::new(tokio::sync::Semaphore::new(0)),
             ack_release: Arc::new(tokio::sync::Semaphore::new(0)),
+            presented: Arc::new(Mutex::new(None)),
         }
     }
 }
 
 impl SharedStore {
+    /// Present `view` to every later read of the head and the authority rows; `None`
+    /// restores the truth. Writes still reach the real store.
+    fn present(&self, view: Option<ratahq_store::AuthoritySnapshot>) {
+        *self.presented.lock() = view;
+    }
+
+    /// The operator's complete durable authority view: head, entity rows and token rows.
+    async fn authority_view(&self) -> ratahq_store::AuthoritySnapshot {
+        match self
+            .inner
+            .authority_snapshot(
+                &OperatorPrincipal::new(OPERATOR).unwrap(),
+                ratahq_store::AuthoritySnapshotLimits {
+                    max_entity_rows: u64::MAX,
+                    max_token_rows: u64::MAX,
+                },
+            )
+            .await
+            .unwrap()
+        {
+            ratahq_store::AuthoritySnapshotRead::Complete(view) => view,
+            other => panic!("unbounded authority read: {other:?}"),
+        }
+    }
+
     async fn hold_acknowledgement(&self, committed: bool) {
         if committed && self.gate_acks.load(Ordering::SeqCst) {
             self.writes_committed.add_permits(1);
@@ -268,6 +297,9 @@ impl ServiceStateStore for SharedStore {
                 reason: "injected unobservable complete-state read".to_owned(),
             });
         }
+        if let Some(view) = self.presented.lock().as_ref() {
+            return Ok(view.head.clone());
+        }
         self.inner.get_service_snapshot(operator).await
     }
     async fn put_service_snapshot_and_operation(
@@ -343,7 +375,7 @@ impl ServiceStateStore for SharedStore {
         Ok(outcome)
     }
 
-    /// The service's one commit path (R8 phase 4), with the same injection points as the
+    /// The service's one commit path (R8 phases 4 and 5), with the same injection points as the
     /// legacy write methods above: block, a proven pre-commit failure, a held acknowledgement
     /// and a lost acknowledgement after the inner commit.
     async fn commit_authority(
@@ -384,6 +416,15 @@ impl ServiceStateStore for SharedStore {
         operator: &OperatorPrincipal,
         limits: ratahq_store::AuthoritySnapshotLimits,
     ) -> Result<ratahq_store::AuthoritySnapshotRead, StoreError> {
+        if let Some(view) = self.presented.lock().as_ref() {
+            return Ok(if view.entities.len() as u64 > limits.max_entity_rows {
+                ratahq_store::AuthoritySnapshotRead::EntityRowsExceedLimit
+            } else if view.tokens.len() as u64 > limits.max_token_rows {
+                ratahq_store::AuthoritySnapshotRead::TokenRowsExceedLimit
+            } else {
+                ratahq_store::AuthoritySnapshotRead::Complete(view.clone())
+            });
+        }
         self.inner.authority_snapshot(operator, limits).await
     }
 
@@ -1260,7 +1301,7 @@ async fn overlapping_operation_retry_preserves_its_live_checkpoint() {
         .await
         .unwrap();
     let revision = overlapping.revision();
-    let checkpoint = overlapping.seal_state().unwrap().to_bytes().unwrap();
+    let checkpoint = overlapping.state_fingerprint_for_test().unwrap();
     let command = ManagementOnboardingCommand {
         idempotency_key: "concurrent-onboard-0001".to_owned(),
         created_at_unix_seconds: 2_000,
@@ -1277,7 +1318,7 @@ async fn overlapping_operation_retry_preserves_its_live_checkpoint() {
     assert_eq!(original.result_bytes, replay.result_bytes);
     assert_eq!(overlapping.revision(), revision);
     assert_eq!(
-        overlapping.seal_state().unwrap().to_bytes().unwrap(),
+        overlapping.state_fingerprint_for_test().unwrap(),
         checkpoint
     );
     let restarted = PersistedService::start(config(), store).await.unwrap();
@@ -1286,53 +1327,118 @@ async fn overlapping_operation_retry_preserves_its_live_checkpoint() {
     assert!(!overlapping.is_poisoned());
 }
 
+/// R8 phase 5: the composite is gone, so the tamper table runs against the stored head and
+/// authority rows. Each alteration an adversary who rewrites the tables (but holds no key) can
+/// make refuses the restart by the check it breaks, and a clean restart afterwards still loads
+/// the untouched durable state.
 #[tokio::test]
 async fn restart_revalidates_complete_authority_and_refuses_bad_composites() {
     let store = SharedStore::default();
     let mut service = initialized(store.clone()).await;
     service.commit(|_| Ok(())).await.unwrap();
-    let before_client_authority = service.seal_state().unwrap();
+    let before_client_authority = store.authority_view().await;
     service
         .commit(|service| {
             service.install_initial_management_authority(initial_management_authority())
         })
         .await
         .unwrap();
-    let sealed = service.seal_state().unwrap();
+    let sealed = store.authority_view().await;
+    let revision = service.revision();
+    let fingerprint = service.state_fingerprint_for_test().unwrap();
     assert!(
-        PersistedService::restore_sealed_state(config(), &store, &sealed)
+        PersistedService::start(config(), store.clone())
             .await
             .is_ok()
     );
 
+    let refusal = |result: Result<PersistedService<SharedStore>, ServiceError>| match result {
+        Err(ServiceError::AuthorityRowsRefused { check, .. }) => check,
+        other => panic!(
+            "expected an authority-row refusal, got {:?}",
+            other.map(|_| ())
+        ),
+    };
+    let client_rows = |view: &ratahq_store::AuthoritySnapshot| {
+        view.entities
+            .iter()
+            .filter(|row| row.collection.starts_with("client/"))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+
+    // The stale head: the previous revision's head over the store's current revision.
     let mut stale = sealed.clone();
-    stale.revision = SnapshotRevision(2);
-    assert!(matches!(
-        PersistedService::restore_sealed_state(config(), &store, &stale).await,
-        Err(ServiceError::StaleSealedState { .. })
-    ));
-
-    let mut spliced = sealed.clone();
-    spliced.client_authority = before_client_authority.client_authority;
-    assert!(matches!(
-        PersistedService::restore_sealed_state(config(), &store, &spliced).await,
-        Err(ServiceError::StateBindingInvalid { .. })
-    ));
-
-    let mut corrupted_client = sealed.clone();
-    corrupted_client.client_authority[0] ^= 1;
-    assert!(matches!(
-        PersistedService::restore_sealed_state(config(), &store, &corrupted_client).await,
-        Err(ServiceError::StateBindingInvalid { .. })
-    ));
-
-    let mut corrupted = sealed;
-    corrupted.registry.snapshot[0] ^= 1;
-    assert!(
-        PersistedService::restore_sealed_state(config(), &store, &corrupted)
-            .await
-            .is_err()
+    stale.head = Some(StoredServiceSnapshot {
+        snapshot: before_client_authority.head.clone().unwrap().snapshot,
+        revision: sealed.head.as_ref().unwrap().revision,
+    });
+    store.present(Some(stale));
+    assert_eq!(
+        refusal(PersistedService::start(config(), store.clone()).await),
+        "head-revision"
     );
+
+    // The previous revision's client-authority rows spliced under the current head.
+    let mut spliced = sealed.clone();
+    spliced
+        .entities
+        .retain(|row| !row.collection.starts_with("client/"));
+    spliced
+        .entities
+        .extend(client_rows(&before_client_authority));
+    spliced.entities.sort_by_key(ratahq_store::EntityRow::key);
+    assert_ne!(client_rows(&sealed), client_rows(&before_client_authority));
+    store.present(Some(spliced));
+    assert!(matches!(
+        refusal(PersistedService::start(config(), store.clone()).await),
+        "set-count" | "set-digest"
+    ));
+
+    // One flipped byte in a client-authority row, and in a registry row.
+    for collection in ["client/", "tenancy/"] {
+        let mut corrupted = sealed.clone();
+        let row = corrupted
+            .entities
+            .iter_mut()
+            .find(|row| row.collection.starts_with(collection))
+            .unwrap();
+        row.value_bytes[0] ^= 1;
+        store.present(Some(corrupted));
+        assert_eq!(
+            refusal(PersistedService::start(config(), store.clone()).await),
+            "row-mac",
+            "a corrupted {collection} row must refuse"
+        );
+    }
+
+    // A dropped row, and a flipped head byte.
+    let mut dropped = sealed.clone();
+    dropped.entities.pop();
+    store.present(Some(dropped));
+    assert_eq!(
+        refusal(PersistedService::start(config(), store.clone()).await),
+        "set-count"
+    );
+    let mut forged = sealed.clone();
+    let head = forged.head.as_mut().unwrap();
+    let mut wire: serde_json::Value =
+        serde_json::from_slice(&head.snapshot.snapshot_bytes).unwrap();
+    wire["clock_high_water_unix_seconds"] =
+        serde_json::json!(wire["clock_high_water_unix_seconds"].as_u64().unwrap() + 1);
+    head.snapshot.snapshot_bytes = serde_json::to_vec(&wire).unwrap();
+    store.present(Some(forged));
+    assert_eq!(
+        refusal(PersistedService::start(config(), store.clone()).await),
+        "head-signature"
+    );
+
+    // Nothing was written or installed: the untouched store restarts to the same state.
+    store.present(None);
+    assert_eq!(store.authority_view().await, sealed);
+    let restarted = PersistedService::start(config(), store).await.unwrap();
+    assert_eq!(restarted.revision(), revision);
+    assert_eq!(restarted.state_fingerprint_for_test().unwrap(), fingerprint);
 }
 
 #[tokio::test]
@@ -1782,18 +1888,11 @@ async fn contribution_chain_refuses_changed_head_missing_or_extra_rows_without_w
     let store = SharedStore::default();
     let fixture = poisoned_consumer_fixture(store.clone()).await;
     let operator = OperatorPrincipal::new(OPERATOR).unwrap();
-    let sealed = fixture.service.seal_state().unwrap();
     let snapshot = store.get_service_snapshot(&operator).await.unwrap();
     let rows = store.list_contribution_records(&operator).await.unwrap();
     assert_eq!(rows.len(), 1);
-    let head = store.contribution_chain_head(&operator).await.unwrap();
-    ratahq_service::RataHqService::restore_sealed_with_chain_head(
-        config(),
-        &sealed,
-        sealed.revision,
-        head,
-    )
-    .unwrap();
+    // R8 phase 5: start-up is the only restore; it checks the durable chain head against the
+    // verified head's scalars.
     let restored = PersistedService::start(config(), store.clone())
         .await
         .unwrap();
@@ -1845,25 +1944,6 @@ async fn contribution_chain_refuses_changed_head_missing_or_extra_rows_without_w
             ),
             "{name} rows must refuse startup"
         );
-        assert!(
-            matches!(
-                PersistedService::restore_sealed_state(config(), &store, &sealed).await,
-                Err(ServiceError::StartRefused { .. })
-            ),
-            "{name} rows must refuse explicit restore"
-        );
-        assert!(
-            matches!(
-                ratahq_service::RataHqService::restore_sealed_with_chain_head(
-                    config(),
-                    &sealed,
-                    sealed.revision,
-                    store.contribution_chain_head(&operator).await.unwrap(),
-                ),
-                Err(ServiceError::StartRefused { .. })
-            ),
-            "{name} rows must refuse direct restore"
-        );
         assert_eq!(
             store.get_service_snapshot(&operator).await.unwrap(),
             snapshot
@@ -1905,8 +1985,7 @@ async fn corrupted_contribution_rows_refuse_reads_and_write_preflights_without_h
         )
         .await
         .unwrap();
-    let sealed = fixture.service.seal_state().unwrap();
-    let checkpoint = sealed.to_bytes().unwrap();
+    let checkpoint = fixture.service.state_fingerprint_for_test().unwrap();
     let snapshot = store.get_service_snapshot(&operator).await.unwrap();
     let rows = store.list_contribution_records(&operator).await.unwrap();
     let mut corrupted = rows.clone();
@@ -1914,9 +1993,6 @@ async fn corrupted_contribution_rows_refuse_reads_and_write_preflights_without_h
     corrupted[0].record_bytes.push(b' ');
     *store.contribution_records_override.lock() = Some(corrupted);
     let restarted = PersistedService::start(config(), store.clone())
-        .await
-        .unwrap();
-    PersistedService::restore_sealed_state(config(), &store, &sealed)
         .await
         .unwrap();
 
@@ -1996,7 +2072,7 @@ async fn corrupted_contribution_rows_refuse_reads_and_write_preflights_without_h
     ));
     assert!(!fixture.service.is_poisoned());
     assert_eq!(
-        fixture.service.seal_state().unwrap().to_bytes().unwrap(),
+        fixture.service.state_fingerprint_for_test().unwrap(),
         checkpoint
     );
     assert_eq!(
@@ -2353,7 +2429,6 @@ async fn passport_preserves_count_width_boundaries_without_wrapping() {
 async fn unavailable_contribution_reads_refuse_queries_and_startup_without_mutation() {
     let store = SharedStore::default();
     let fixture = poisoned_consumer_fixture(store.clone()).await;
-    let sealed = fixture.service.seal_state().unwrap();
     let operator = OperatorPrincipal::new(OPERATOR).unwrap();
     let snapshot = store.get_service_snapshot(&operator).await.unwrap();
     let rows = store.list_contribution_records(&operator).await.unwrap();
@@ -2378,10 +2453,6 @@ async fn unavailable_contribution_reads_refuse_queries_and_startup_without_mutat
         PersistedService::start(config(), store.clone()).await,
         Err(ServiceError::DurableStateUnreadable { .. })
     ));
-    assert!(matches!(
-        PersistedService::restore_sealed_state(config(), &store, &sealed).await,
-        Err(ServiceError::DurableStateUnreadable { .. })
-    ));
     assert!(!fixture.service.is_poisoned());
     assert_eq!(
         store.get_service_snapshot(&operator).await.unwrap(),
@@ -2400,18 +2471,13 @@ async fn unavailable_contribution_reads_refuse_queries_and_startup_without_mutat
 #[tokio::test]
 async fn contribution_rows_without_a_complete_snapshot_refuse_start_and_restore() {
     let source = SharedStore::default();
-    let fixture = poisoned_consumer_fixture(source.clone()).await;
+    let _fixture = poisoned_consumer_fixture(source.clone()).await;
     let operator = OperatorPrincipal::new(OPERATOR).unwrap();
-    let sealed = fixture.service.seal_state().unwrap();
     let rows = source.list_contribution_records(&operator).await.unwrap();
     let orphaned = SharedStore::default();
     *orphaned.contribution_records_override.lock() = Some(rows.clone());
     assert!(matches!(
         PersistedService::start(config(), orphaned.clone()).await,
-        Err(ServiceError::StartRefused { .. })
-    ));
-    assert!(matches!(
-        PersistedService::restore_sealed_state(config(), &orphaned, &sealed).await,
         Err(ServiceError::StartRefused { .. })
     ));
     assert_eq!(
@@ -2443,7 +2509,7 @@ async fn ambiguous_contribution_success_preserves_replay_but_fences_stale_passpo
         .await
         .unwrap();
     let overlapping_revision = overlapping.revision();
-    let overlapping_checkpoint = overlapping.seal_state().unwrap().to_bytes().unwrap();
+    let overlapping_checkpoint = overlapping.state_fingerprint_for_test().unwrap();
     // Exact readback after a lost acknowledgement must install the committed chain seal.
     store.fail_after_service_put.store(true, Ordering::SeqCst);
     let original = fixture
@@ -2459,7 +2525,7 @@ async fn ambiguous_contribution_success_preserves_replay_but_fences_stale_passpo
     assert_eq!(replay.result_bytes, original.result_bytes);
     assert_eq!(overlapping.revision(), overlapping_revision);
     assert_eq!(
-        overlapping.seal_state().unwrap().to_bytes().unwrap(),
+        overlapping.state_fingerprint_for_test().unwrap(),
         overlapping_checkpoint
     );
     assert!(matches!(
@@ -2549,7 +2615,7 @@ async fn ambiguous_contribution_success_preserves_replay_but_fences_stale_passpo
     );
     assert_eq!(overlapping.revision(), overlapping_revision);
     assert_eq!(
-        overlapping.seal_state().unwrap().to_bytes().unwrap(),
+        overlapping.state_fingerprint_for_test().unwrap(),
         overlapping_checkpoint
     );
 }
@@ -2573,7 +2639,7 @@ async fn subject_epochs_derive_from_first_admission_and_survive_withdrawal_and_r
             claim,
         }
     };
-    let initial_seal = service.seal_state().unwrap().to_bytes().unwrap();
+    let initial_seal = service.state_fingerprint_for_test().unwrap();
     assert!(matches!(
         service
             .submit_typed_claim(&consumer, command("claim-zero-epoch", 0), NOW)
@@ -2583,10 +2649,7 @@ async fn subject_epochs_derive_from_first_admission_and_survive_withdrawal_and_r
             ..
         })
     ));
-    assert_eq!(
-        service.seal_state().unwrap().to_bytes().unwrap(),
-        initial_seal
-    );
+    assert_eq!(service.state_fingerprint_for_test().unwrap(), initial_seal);
     let first = service
         .submit_typed_claim(&consumer, command("claim-first-derived-epoch", 7), NOW)
         .await
@@ -2620,7 +2683,7 @@ async fn subject_epochs_derive_from_first_admission_and_survive_withdrawal_and_r
                 .await
                 .unwrap();
         }
-        let checkpoint = service.seal_state().unwrap().to_bytes().unwrap();
+        let checkpoint = service.state_fingerprint_for_test().unwrap();
         let snapshot = store.get_service_snapshot(&operator).await.unwrap();
         let rows = store.list_contribution_records(&operator).await.unwrap();
         assert!(matches!(
@@ -2645,10 +2708,7 @@ async fn subject_epochs_derive_from_first_admission_and_survive_withdrawal_and_r
                 ..
             })
         ));
-        assert_eq!(
-            service.seal_state().unwrap().to_bytes().unwrap(),
-            checkpoint
-        );
+        assert_eq!(service.state_fingerprint_for_test().unwrap(), checkpoint);
         assert_eq!(
             store.get_service_snapshot(&operator).await.unwrap(),
             snapshot
@@ -2733,7 +2793,7 @@ async fn corrupt_event_preflight_refuses_without_hiding_a_committed_operation_re
         .record_bytes
         .push(b' ');
     *store.contribution_records_override.lock() = Some(corrupted);
-    let checkpoint = fixture.service.seal_state().unwrap().to_bytes().unwrap();
+    let checkpoint = fixture.service.state_fingerprint_for_test().unwrap();
     let snapshot = store.get_service_snapshot(&operator).await.unwrap();
     let replay = fixture
         .service
@@ -2762,7 +2822,7 @@ async fn corrupt_event_preflight_refuses_without_hiding_a_committed_operation_re
     );
     assert!(!fixture.service.is_poisoned());
     assert_eq!(
-        fixture.service.seal_state().unwrap().to_bytes().unwrap(),
+        fixture.service.state_fingerprint_for_test().unwrap(),
         checkpoint
     );
     assert_eq!(
