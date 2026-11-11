@@ -26,13 +26,16 @@ there is no assurance catalog, authentication-fact age, or provider route list �
 workload EdDSA assertions and `rt1_` bearer tokens are the only authentication
 contract. Each file reference is an absolute path plus a lowercase SHA-256
 digest. `genesis_plan` also carries the canonical, bounded `AttemptId` string. The custody bundle contains
-the domain signing keys for the three sealed components — `identity_snapshot`,
-`registry_snapshot`, and `state_binding` (the whole-state binding that replaces
-the retired per-directory and per-session snapshot keys) — plus the
+`state_binding` (the Ed25519 seed that signs the authority head), the
 `history_cursor_secret` that MACs consumer history cursors, the mandatory
-`authority_integrity` secret that keys the authority-row MACs and the signed head (changing it
-makes stored rows unverifiable), and the separate
-handle-derivation key defined by the owning service. Configured contextual evidence also requires its attestation secret and
+`authority_integrity` secret that keys the authority-row MACs and the head tag (without it
+startup refuses as `integrity-secret`; changing it makes stored rows unverifiable), and the
+separate handle-derivation key defined by the owning service. The composite-snapshot keys
+`identity_snapshot` and `registry_snapshot` are retired: a bundle that still names either is
+refused by name ("custody bundle names the retired identity_snapshot secret; remove it and
+repin the custody bundle digest"), never by value. `ratahq-api init` writes seven distinct
+secrets: those four, the evidence attestation secret, one tenant continuity-governor seed and
+the evidence master secret. Configured contextual evidence also requires its attestation secret and
 tenant governor signing seeds. The management bootstrap file contains the initial
 management-client authority and between one and 256 exact approved consumer onboarding packages. Each
 package seals its tenant/application templates, client registration and grant, roster and
@@ -166,7 +169,7 @@ refused.
 
 `membership transition` takes `{"transition", "reason_class"}` plus exactly one addressing
 shape — `{"membership": "..."}` directly, or `{"application": "...", "subject": "..."}`
-resolved through the pair reservation — and applies the transition through the sealed
+resolved through the pair reservation — and applies the transition through the ordinary
 commit path. Address the membership directly once it is terminal. `leave` and `close-termination` are refused: departure is the subject's own act and
 needs that subject's capability, which the operator channel cannot hold
 (`docs/plans/end-person-authentication.md`, decision 2).
@@ -234,57 +237,52 @@ unprovisioned memberships. Its generated credentials and processes are
 temporary; run it and record the result — this document does not claim it
 has already passed.
 
-## Authority capacity and upgrades
+## Authority storage and upgrades
 
-The 512 MiB Kubernetes process has an **8 MiB encoded snapshot** limit. Ordinary
-commands may publish **4 MiB of canonical authority payloads**, counted across
-identity + registry + the complete client authority. The **owner grants v1
-component** holds standalone owner-presentation grants and consent revisions in a
-separate **1 MiB global** budget, bounded further to **512 KiB per tenant** and
-**256 KiB per tenant/application pair**. Its global budget counts the complete
-canonical component, including framing and separators; scope and tenant budgets
-count their grant and revision entries. Capacity exhaustion returns
-`owner-presentation-capacity` before mutation; it never evicts a live grant.
-Exact grant replay remains admissible.
+The authority is stored as rows: `authority_entities` (identity, tenancy, client-authority and
+owner-grant entities) and `authority_tokens`, plus one signed head of format 11 in
+`service_snapshots.snapshot_bytes`. Each commit writes its changed rows, the head and the
+operation in one serializable transaction under the revision fence. The head is at most
+4,096 bytes: the store refuses a larger head before writing, and migration
+`0010_authority_head_bound.sql` adds a `NOT VALID` CHECK with the same bound for every later
+insert or update (existing rows are not scanned). Commands no longer carry composite snapshot,
+payload or owner-grant byte budgets, and authority commits no longer append to the
+store-global journal (it remains for rosters and tenant evidence streams).
 
-The combined hard payload ceiling is 6,288,381 bytes (the encoded budget minus its
-base64/envelope reserve). Full ordinary and owner-grant budgets leave recovery space.
-Management token issuance and client revocation/key rotation can use that remaining
-space; normal registration and consumer issuance cannot. The trusted in-process
-`commit_recovery` seam raises the ordinary-component ceiling, not the owner-grant
-budget, and all four components must still fit the combined hard limit. This reserve
-is finite.
+Startup verifies, in order, before it serves anything: the `authority_integrity` secret is
+configured; the start probe; the head (format, operator, signature, revision equal to the
+store's); the entity rows (shape, schema, MAC, written revision, order) and the set count and
+digest; the tokens and their per-client bounds; no business history above the head revision;
+the contribution chain head. Any failure installs nothing and names its check (for example
+`head-format`, `head-signature`, `head-revision`, `row-mac`, `set-count`, `set-digest`,
+`history-revision`). Without a head, any authority row, contribution record, operation
+receipt or business-history row refuses the start.
 
-Capacity is checked before staging copies and before allocating candidate JSON or
-signing buffers. Refused growth keeps the prior revision and remains readable;
-it does not poison the service. Contribution records and operation receipts remain
-outside the authority snapshot. The API admits at most 64 requests (32 reads and
-32 writes), with a separate 16-page Passport limit, to leave room for authority.
+Bounds that remain are fairness and request bounds:
 
-Before upgrading an existing database, run
-`psql -X -v ON_ERROR_STOP=1 -f scripts/production-consumer/snapshot-capacity-preflight.sql`
-through the environment's approved database access path. It uses a read-only transaction
-with bounded statement/lock waits and emits aggregate sizes and refusal counts, without
-authority bytes or identifiers. It measures grant bytes separately from ordinary authority.
-Any SQL error, format refusal, encoded/payload refusal, ordinary-write refusal, or global
-grant-partition refusal needs investigation before rollout. An empty database is not evidence
-about an existing installation. This is a size/format prerequisite; startup must still verify
-signatures, bindings, schema, configuration, and tenant/application grant quotas.
-Rows above 8 MiB are refused **before transfer to the process**.
-The composite snapshot wire format is version 10: it seals `identity`, `registry`,
-`client_authority`, and `owner_grants` under one `state_binding` signature plus the
-durable `revision`. Identity and registry retain their component signatures; raw
-client-authority and owner-grant bytes are authenticated by the composite binding.
-Every owner grant requires a nonzero membership/binding-epoch identity binding.
-Restore accepts client authority v12 and owner grants v1 only; every other version
-is refused. Composite v10 is a **fresh-ledger cutover**, with no in-place migration
-or compatibility decoder: retire the old ledger, regenerate bootstrap and re-onboard
-consumers rather than attempting an upgrade in place.
-Do not upgrade an oversized installation without a governed capacity/migration plan;
-merely raising a storage constant does not establish a safe memory envelope.
-Review token/replay retention and approved package sizes before admitting growth.
-Irreversible identity history cannot safely be trimmed to regain space; sustained
-growth needs a separately reviewed persistence change.
+- live tokens per client (`max_live_tokens_per_client`, default 1,024; `init` writes 128) and
+  live assertion-replay entries per client (`max_live_assertions_per_client`, default and
+  `init` value 512); a full client receives 429 `access-token-capacity-exhausted` or
+  `assertion-replay-capacity-exhausted`;
+- the global token cap `max_tokens` (at most 10,000), which still bounds all clients' tokens
+  together and the startup token read until a two-step token read replaces it;
+- at most 64 live owner-presentation grants per membership in one application; a further grant
+  is refused as `owner-presentation-capacity` before mutation and never evicts a live grant;
+- `max_assertion_replays` remains a required positive policy field but limits nothing.
+
+The global replay guard, the retired-adjudicator-key ceiling and the owner-grant byte budgets
+are gone. The API admits at most 64 requests (32 reads and 32 writes), with a separate
+16-page Passport limit.
+
+The row cutover is a **clean cut**. A store written before it — a format-10 composite head,
+or the reserved head row of the earlier dual-write build — does not start; the refusal names
+re-initialisation, and no migration or compatibility decoder exists. Re-initialise: retire the
+old database (keep its final backup as the record), regenerate bootstrap with `ratahq-api
+init`, start against an empty database and re-onboard consumers. For an existing deployment
+that already runs on rows, remove `identity_snapshot` and `registry_snapshot` from the custody
+bundle, compute the new file's SHA-256, and set it as the custody bundle's digest in the
+runtime configuration before starting the new image; the remaining secrets must not change.
+Startup time and memory now grow with the number of rows; measure them before admitting growth.
 
 The sealed evidence-state manifest is `ratahq-evidence-state-manifest/3`: its
 coordinates are tenant-scoped (`tenant_evidence_revision`, record/transition/
@@ -294,11 +292,9 @@ malformed rather than re-interpreted, so an upgrade across this cutover cannot
 reuse old sealed manifests — operators must re-derive them from current durable
 evidence after the new version seals its first state.
 
-Local fixture measurements and reproduction commands live in
-[`snapshot-capacity.md`](../audit/2026-09-28/system-sweep/snapshot-capacity.md).
-They exercise the real staging/restore code under a 512 MiB container limit, with
-reserved background memory. They do not replace the deployed PostgreSQL/HTTP
-load and recovery admission gates.
+The 2026-09-28 composite measurements in
+[`snapshot-capacity.md`](../audit/2026-09-28/system-sweep/snapshot-capacity.md) describe the
+retired composite snapshot and do not apply to authority rows.
 
 For an isolated full HTTP/PostgreSQL regression run, build `ratahq-api` in release
 mode and run `scripts/production-consumer/benchmark-concurrency.py --candidate
@@ -306,7 +302,7 @@ mode and run `scripts/production-consumer/benchmark-concurrency.py --candidate
 The harness creates synthetic credentials and disposable databases, checks reads,
 writes and mixed traffic, and holds 520 incomplete writers to prove admission shedding
 and reserved read capacity. Every trial checks exact replay, conflicting retry,
-pagination totals, snapshot capacity and the same outcomes after a graceful API
+pagination totals, the single format-11 head within 4,096 bytes and the same outcomes after a graceful API
 restart with the previously issued token. This loopback run measures local regression
 behavior; deployed TLS, proxy behavior, container limits and host SLOs need their own
 observations.
@@ -377,7 +373,7 @@ Immutable contribution rows remain SELECT/INSERT-only. The current projection po
 UPDATE but not DELETE; partitions permit SELECT/INSERT; exact temporal counts and eligible-page
 memberships permit SELECT/INSERT/UPDATE/DELETE. Grant EXECUTE on the two invoker functions named
 in the privilege example, with PUBLIC execution revoked. Their updates are inseparable from
-the fenced ledger append, sealed snapshot and durable operation publication.
+the fenced ledger append, authority rows and head, and durable operation publication.
 
 Do not let multiple replicas race first genesis. The supplied manifest starts one replica
 with `Recreate`; change that only after process-level concurrency and deployment evidence
@@ -472,7 +468,7 @@ observe the `ratahq-migrate` Job to successful completion before creating the De
    deterministically fixed from that plan and attempt; do not create a separate approval
    file or bypass token.
 3. Run the migration-only step, then start `ratahq-api` with the runtime role. Startup
-   must either atomically publish/recover durable genesis and sealed service state, or exit
+   must either atomically publish/recover durable genesis and verified authority rows, or exit
    with a typed refusal. Never repair startup by editing PostgreSQL rows.
 4. Confirm `/healthz` reports only process liveness. Confirm `/readyz` remains non-success
    until config/custody digests validate, PostgreSQL is reachable and migration-compatible,
@@ -579,10 +575,10 @@ old private key can no longer authenticate. Do not extend a token to bridge rota
 direct database intervention.
 
 Management-bootstrap and custody rotation require a reviewed ceremony and an
-implementation-supported sealed-state transition. AI review may approve the ceremony under
+implementation-supported authority transition. AI review may approve the ceremony under
 the production admission policy; actual operational custody is still required. If no repository-supported transition is
 available, stop the release; do not replace mounted signing material underneath a running
-process and do not edit sealed rows.
+process and do not edit authority rows.
 
 For urgent containment while management authority or the lifecycle endpoint itself is
 unavailable, withdraw ingress and let bounded tokens expire; record this as containment, not a
@@ -597,7 +593,7 @@ after each supported authority transition.
   the caller. Never delete the prior operation to make the request pass.
 - For stale authority, unauthorized or cross-tenant requests, preserve the typed refusal and
   examine onboarding/epoch history. Never substitute a maintenance token.
-- For corrupt, unverifiable, ambiguous or revision-conflicting sealed state, remove the
+- For corrupt, unverifiable, ambiguous or revision-conflicting authority state, remove the
   instance from readiness and quarantine the database copy. Do not auto-heal, select a
   convenient revision, or deserialize unverified state into authority.
 - For PostgreSQL commit ambiguity, retry only through the supported idempotent operation
@@ -609,11 +605,11 @@ after each supported authority transition.
 ## Backup, restore and restart rehearsal
 
 Take PostgreSQL backups with a mechanism that yields one transactionally consistent database
-state and includes the SQLx migration table, sealed complete-service snapshot, assertions'
-replay records, opaque token verifiers, current authority epochs, exact operations, immutable
+state and includes the SQLx migration table, the authority head, entity and token rows
+(assertions' replay records among them), opaque token verifiers, current authority epochs, exact operations, immutable
 contribution rows, and every transactionally maintained projection table (current metadata,
 partitions, counts and eligible memberships). For the consumer path, the authoritative record is
-the sealed complete-service state plus each exact durable operation result and the durable
+the verified authority rows and head plus each exact durable operation result and the durable
 typed-claim and lifecycle records it committed.
 Raw HTTP request inputs and submitted HTTP envelopes are not archived separately; admitted
 typed-claim payloads and lifecycle records are retained.
@@ -634,7 +630,7 @@ Re-apply `deploy/sql/least-privilege.sql.example` to the restored database befor
 runtime: a database made with `createdb` grants PUBLIC `CONNECT` and `TEMPORARY`, which the
 deployment grants revoke (`scripts/development/rehearse-restore.sh` already does this). Start
 the exact compatible image with ingress disabled and references whose digests match the
-restored authority. The instance must verify migrations and sealed state before readiness.
+restored authority. The instance must verify migrations and authority rows before readiness.
 Run deterministic read/retry/conflict/isolation checks, stop it gracefully, restart it, and
 repeat the reads. Any digest, signature, revision, provenance, replay, or authority mismatch
 keeps the restore quarantined.
@@ -654,7 +650,7 @@ The same gate rehearses this section's restore procedure end to end
 (`process_proves_backup_restore_into_isolated_database`): it takes one custom-format `pg_dump`
 of the live database while the source instance keeps serving, restores it into a new isolated
 database, starts the exact same binary against it with references whose digests equal the
-source authority, and admits readiness only after migration and sealed-state verification. It
+source authority, and admits readiness only after migration and authority-row verification. It
 then proves the restored instance refuses a previously consumed assertion (replay records
 survived), returns the byte-identical durable result for a read and for an identical retry,
 refuses the same key with a changed body, returns the non-enumerating `operation-not-found` for
@@ -666,7 +662,7 @@ backup's encryption, custody, retention, or timing. Those remain deployment evid
 ## Rollback
 
 An image rollback is permitted only when the older binary explicitly accepts the installed
-schema/config version and sealed-state revision. Migrations and published genesis are
+schema/config version and authority head format. Migrations and published genesis are
 forward-moving; an old image is not automatically a rollback. Never down-migrate or restore
 an old backup over a live database. If compatibility is unproven, keep the deployment out of
 readiness, preserve the failed database for evidence, restore the last verified backup into a
@@ -697,7 +693,7 @@ a new concealed campaign, and a passing package before external review can begin
 
 ## Readiness truth and release dependencies
 
-Locally engineered candidate scope consists of durable genesis, sealed service-state
+Locally engineered candidate scope consists of durable genesis, authority-row
 recovery, strict client authentication and replay protection, full-scoped durable operation
 idempotency, PostgreSQL persistence, bounded `/api/v1` transport, typed refusal/abstention,
 process restart tests, and these packaging controls. Each item is only closed when its
