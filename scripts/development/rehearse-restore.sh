@@ -220,14 +220,14 @@ step graceful-stop "exit 0 with shutdown-complete"
 
 docker start "$app" >/dev/null
 wait_ready || fail_step restart "process did not admit readiness after restart"
-# Startup reconciliation appends to the journal and service snapshots; that is the process doing
-# its job, not data loss. Every other table must be untouched and no table may shrink.
+# Start-up only reads: it writes no head, row, receipt or journal row. Every table must be
+# exactly as it was.
 restarted_counts=$(row_counts)
 count_drift=$(jq -n --argjson a "$expected_counts" --argjson b "$restarted_counts" \
     '[$a | keys[] | select($a[.] != $b[.]) | {table: ., before: $a[.], after: $b[.]}]')
-jq -e 'all(.after >= .before) and all(.table | IN("journal", "service_snapshots"))' <<<"$count_drift" >/dev/null \
+jq -e 'length == 0' <<<"$count_drift" >/dev/null \
     || fail_step restart "unexpected row-count drift: $(jq -c . <<<"$count_drift")"
-step restart "ready again; durable tables unchanged, startup appended $(jq -c . <<<"$count_drift")"
+step restart "ready again; every durable table unchanged"
 
 finished_at=$(now)
 write_record() {

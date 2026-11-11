@@ -19,8 +19,8 @@
 //!
 //! [`PersonRecord`]'s authority-bearing fields are `pub(crate)`, it has no public constructor,
 //! and it does not derive `Deserialize` — store rehydration goes through the crate-private
-//! `StoredPersonRecord`, which only [`crate::register::IdentityRegister::restore_sealed`] can
-//! reach and which is revalidated there.
+//! `StoredPersonRecord`, which only [`crate::register::RegisterLoader`] can reach and which
+//! is revalidated there.
 
 use ratahq_engine::SubjectId;
 use serde::{Deserialize, Serialize};
@@ -176,8 +176,7 @@ impl ParticipationEpochRecord {
 ///
 /// Every field is `pub(crate)` and there is no public constructor, so only the register's own
 /// commands shape a person. It does not derive `Deserialize` for the same reason; store rehydration goes through the crate-private `StoredPersonRecord`, reachable
-/// only from [`crate::register::IdentityRegister::restore_sealed`] (via its crate-private
-/// unsealed path), which revalidates it. `Serialize`
+/// only from [`crate::register::RegisterLoader`], which revalidates it. `Serialize`
 /// is retained so a store adapter can journal what this crate wrote — a one-way projection,
 /// never a construction path back in.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -195,8 +194,7 @@ pub struct PersonRecord {
     /// The actor that recorded this person's most recent compromise. A recovery that answers
     /// it may not be completed by that actor (no investigate-and-approve), so the fact lives
     /// in state rather than in the bounded event journal. Absent on a compromised person only
-    /// when a snapshot from before the recorder was kept is restored and its journal no longer
-    /// holds the compromise: see [`PersonRecord::compromise_recorder`].
+    /// when a stored record lacks it: see [`PersonRecord::compromise_recorder`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) compromise_recorded_by: Option<ActorRef>,
 }
@@ -205,7 +203,7 @@ pub struct PersonRecord {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum CompromiseRecorder<'a> {
     Known(&'a ActorRef),
-    /// Nothing in state or in the retained journal names the recorder, so no adjudicator can
+    /// Nothing in state names the recorder, so no adjudicator can
     /// be shown not to be it: recovery cannot begin until the compromise is recorded again.
     Unknown,
 }
@@ -221,8 +219,7 @@ pub(crate) struct StoredParticipationEpochRecord {
 
 /// Crate-private deserialization mirror of [`PersonRecord`], used only when a store adapter
 /// rehydrates an [`crate::register::IdentityRegister`] this crate previously wrote. It is
-/// `pub(crate)`, so it is not a caller-facing construction path, and the register's sealed
-/// restore path
+/// `pub(crate)`, so it is not a caller-facing construction path, and the register's loader
 /// revalidates every rehydrated person against the memberships and counters that reference it.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -357,14 +354,14 @@ mod tests {
         );
         let encoded = serde_json::to_string(&record).unwrap();
         // A person record is journalled one way. It is NOT publicly parseable: rehydration goes
-        // through the crate-private mirror, which only sealed restore can reach.
+        // through the crate-private mirror, which only the register's loader can reach.
         let decoded = serde_json::from_str::<StoredPersonRecord>(&encoded)
             .unwrap()
             .into_record();
         assert_eq!(record, decoded);
         let tampered = encoded.replace("{\"subject\"", "{\"smuggled\":1,\"subject\"");
         assert!(serde_json::from_str::<StoredPersonRecord>(&tampered).is_err());
-        // An unknown field inside the nested participation record is refused too, so a snapshot
+        // An unknown field inside the nested participation record is refused too, so a stored row
         // cannot smuggle state past the mirror at any depth.
         let nested = encoded.replace("{\"epoch\"", "{\"smuggled\":1,\"epoch\"");
         assert_ne!(nested, encoded);

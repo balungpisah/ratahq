@@ -16,7 +16,7 @@ tokio = { workspace = true, features = ["time"] }
 
 [dev-dependencies]
 ratahq-store = { workspace = true, features = ["conformance"] }
-tokio.workspace = true
+tokio = { workspace = true, features = ["io-util", "net"] }
 
 [lints]
 workspace = true

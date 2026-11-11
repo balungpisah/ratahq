@@ -5,54 +5,7 @@
 use super::InMemoryStore;
 use crate::conformance;
 
-#[tokio::test]
-async fn rosters_replace_and_journal() {
-    conformance::check_rosters_replace_and_journal(&InMemoryStore::new())
-        .await
-        .unwrap();
-}
-
-#[tokio::test]
-async fn immutable_records_are_idempotent_and_conflict_refused() {
-    conformance::check_immutable_records_are_idempotent_and_conflict_refused(&InMemoryStore::new())
-        .await
-        .unwrap();
-}
-
-#[tokio::test]
-async fn artifacts_require_their_stored_manifest_and_nul_content_refuses() {
-    conformance::check_artifact_admission(&InMemoryStore::new())
-        .await
-        .unwrap();
-}
-
-#[tokio::test]
-async fn invalid_records_are_refused_before_storage() {
-    conformance::check_invalid_records_are_refused_before_storage(&InMemoryStore::new())
-        .await
-        .unwrap();
-}
-
-#[tokio::test]
-async fn absent_records_read_as_none() {
-    conformance::check_absent_records_read_as_none(&InMemoryStore::new())
-        .await
-        .unwrap();
-}
-
-#[tokio::test]
-async fn journal_pages_by_sequence() {
-    conformance::check_journal_pages_by_sequence(&InMemoryStore::new())
-        .await
-        .unwrap();
-}
-
-#[tokio::test]
-async fn remediation_math_01_memory_adapter_put_artifact_matrix() {
-    conformance::check_artifact_binding_store_conformance(&InMemoryStore::new())
-        .await
-        .unwrap();
-}
+use std::collections::BTreeSet;
 
 #[tokio::test]
 async fn service_snapshots_replace_whole_and_journal() {
@@ -145,13 +98,6 @@ async fn replay_does_not_release_an_unrelated_expired_operation_id() {
 #[tokio::test]
 async fn replay_precedes_history_and_archive_preflight() {
     conformance::check_replay_precedes_history_and_archive_preflight(&InMemoryStore::new())
-        .await
-        .unwrap();
-}
-
-#[tokio::test]
-async fn operation_history_backfill_pages_in_stable_order() {
-    conformance::check_operation_history_backfill_pages_in_stable_order(&InMemoryStore::new())
         .await
         .unwrap();
 }
@@ -310,20 +256,23 @@ async fn erasure_requires_its_stored_transition_and_tombstones_without_reconstru
 
 #[tokio::test]
 async fn remediation_persist_06_memory_adapter_shape_cas_and_conflict() {
-    conformance::check_continuity_signature_store_conformance(&InMemoryStore::new())
+    let store = InMemoryStore::new();
+    conformance::check_continuity_signature_store_conformance(&store, &store)
         .await
         .unwrap();
 }
+
 #[tokio::test]
-async fn journal_head_reports_the_last_sequence_without_gap_verification() {
+async fn oversized_stored_heads_are_refused_by_kind() {
     let store = InMemoryStore::new();
-    conformance::check_journal_probes_before_hole(&store)
-        .await
-        .unwrap();
-    store.remove_journal_record_for_test(2).unwrap();
-    conformance::check_journal_probes_after_hole(&store)
-        .await
-        .unwrap();
+    conformance::check_oversized_stored_heads_are_refused_by_kind(&store, |operator, bytes| {
+        let result = store
+            .overwrite_service_snapshot_bytes_for_test(&operator, bytes)
+            .map_err(|error| error.to_string());
+        async move { result }
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -386,8 +335,15 @@ async fn authority_snapshot_reads_one_revision_and_stops_early() {
 
 #[tokio::test]
 async fn authority_start_probe_reports_empty_and_pre_genesis_history() {
+    let store = InMemoryStore::new();
     conformance::check_authority_start_probe_reports_empty_and_pre_genesis_history(
-        &InMemoryStore::new(),
+        &store,
+        |operator, events| {
+            let result = store
+                .append_business_history_for_test(&operator, &events)
+                .map_err(|error| error.to_string());
+            async move { result }
+        },
     )
     .await
     .unwrap();
@@ -407,4 +363,48 @@ async fn authority_start_probe_is_operator_partitioned() {
     conformance::check_authority_start_probe_is_operator_partitioned(&InMemoryStore::new())
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn authority_start_probe_reports_the_highest_retained_receipt_revision() {
+    conformance::check_authority_start_probe_reports_the_highest_retained_receipt_revision(
+        &InMemoryStore::new(),
+    )
+    .await
+    .unwrap();
+}
+
+/// The memory store's receipt-revision index holds exactly the retained receipts: pruning and
+/// re-binding remove their entries, so no stale revision can survive into the probe.
+#[tokio::test]
+async fn operation_revision_index_matches_the_retained_receipts() {
+    let store = InMemoryStore::new();
+    conformance::check_authority_start_probe_reports_the_highest_retained_receipt_revision(&store)
+        .await
+        .unwrap();
+    store
+        .with_state(|state| {
+            let indexed: BTreeSet<_> = state.operation_revisions.iter().cloned().collect();
+            let stored: BTreeSet<_> = state
+                .operations
+                .iter()
+                .map(|((owner, key), stored)| (owner.clone(), stored.service_revision, key.clone()))
+                .collect();
+            assert_eq!(indexed, stored);
+            assert_eq!(indexed.len(), 2, "one retained receipt per operator");
+        })
+        .unwrap();
+}
+
+#[tokio::test]
+async fn authority_revision_ceiling_is_refused() {
+    let store = InMemoryStore::new();
+    conformance::check_authority_revision_ceiling_is_refused(&store, |operator, revision| {
+        let result = store
+            .set_service_snapshot_revision_for_test(&operator, revision)
+            .map_err(|error| error.to_string());
+        async move { result }
+    })
+    .await
+    .unwrap();
 }

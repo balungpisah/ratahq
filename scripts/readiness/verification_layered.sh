@@ -8,7 +8,8 @@
 #   3. every test-function name written in requirement-test-map.md still exists
 #      in the source tree, so the map cannot silently rot away from the code.
 #      Names in the map's `## Retired test names` section must instead be
-#      absent, and every successor they name must exist.
+#      absent, and every successor they name must exist, or be retired itself
+#      and resolve through its own retirement entry.
 #
 # It does NOT re-run static analysis (cargo fmt / clippy / doc): scripts/verify.sh
 # owns those, and duplicating them here would let two gates disagree about the
@@ -84,9 +85,14 @@ cargo test --locked --manifest-path "$experiment_manifest" \
 #
 # A strict parser rejects duplicated headings, entries outside the section,
 # malformed dates, empty reasons, names retired without any other reference in
-# the map, retired names that still exist in the tree, and successors that do
-# not. There is no other way to keep a dead name in the map: no allowlist, no
-# silent skip.
+# the map (a mention in the body or as another entry's successor), retired names
+# that still exist in the tree, and successors that do not. A successor that was itself retired later is resolved through its own
+# dated entry, transitively: each successor along the chain must exist in the
+# tree or be retired with an entry of its own, and a chain that returns to a
+# name already on it (a cycle, including a name that succeeds itself) refuses.
+# A chain may end in an entry whose successors are `none`; that entry states
+# the gap. There is no other way to keep a dead name in the map: no allowlist,
+# no silent skip.
 #
 # Only real source directories are searched, never target/, so a stale build
 # artifact can never satisfy the check.
@@ -184,6 +190,7 @@ awk -v output="$map_dir/names" '
             refuse("map line " NR " names successor `" target "` that is not a snake_case test name")
           }
           print "S\t" name "\t" target >> output
+          named_as_successor[target] = 1
         }
       }
       next
@@ -209,7 +216,7 @@ awk -v output="$map_dir/names" '
       print "A\t" token >> output
     }
     for (name in retired) {
-      if (!(name in active)) {
+      if (!(name in active) && !(name in named_as_successor)) {
         refuse("map retires `" name "` which is not referenced anywhere else in the map")
       }
     }
@@ -258,16 +265,54 @@ for name in $retired_names; do
 done
 
 for name in $successor_names; do
+  # A retired successor is checked as a retired name above (it must be absent)
+  # and resolved through its own entry below.
+  if printf '%s\n' "$retired_names" | grep -qxF "$name"; then
+    continue
+  fi
   # shellcheck disable=SC2086
   if ! grep -rqE "fn ${name}\(" --include='*.rs' $source_trees; then
     echo "VERIFICATION_LAYERED_REFUSED: retired entry names successor '$name' but no 'fn $name(' exists in the tree" >&2
     missing=$((missing + 1))
   fi
-  if printf '%s\n' "$retired_names" | grep -qxF "$name"; then
-    echo "VERIFICATION_LAYERED_REFUSED: retired entry names retired test '$name' as a successor" >&2
-    missing=$((missing + 1))
-  fi
 done
+
+# Successor chains through retired successors: depth-first from every retired
+# entry along its successor edges. Reaching a name already on the current path
+# is a cycle. Every name reached is either retired (checked absent above, and
+# followed further) or a live successor (checked present above), so no chain
+# can end in a name that is neither.
+chain_refusals=$(awk -F '\t' '
+  function walk(node, path,    i, next_node) {
+    if (node in on_path) {
+      printf "VERIFICATION_LAYERED_REFUSED: successor chain %s -> %s returns to %s (a cycle)\n", path, node, node
+      cycles++
+      return
+    }
+    if (!(node in retired) || (node in done)) {
+      return
+    }
+    on_path[node] = 1
+    for (i = 1; i <= degree[node]; i++) {
+      next_node = edge[node, i]
+      walk(next_node, path " -> " node)
+    }
+    delete on_path[node]
+    done[node] = 1
+  }
+  $1 == "R" { retired[$2] = 1 }
+  $1 == "S" { degree[$2]++; edge[$2, degree[$2]] = $3 }
+  END {
+    cycles = 0
+    for (name in retired) {
+      walk(name, "map")
+    }
+    exit (cycles > 0)
+  }
+' "$map_dir/names" 2>&1) || {
+  printf '%s\n' "$chain_refusals" >&2
+  missing=$((missing + 1))
+}
 
 if [ "$missing" -ne 0 ]; then
   echo "VERIFICATION_LAYERED_REFUSED: $missing mapped test function reference(s) failed existence checks" >&2

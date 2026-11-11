@@ -133,8 +133,8 @@ pub(super) fn check_reactivation_epoch_chronology(
     }
     // Suspension revokes the live credential epoch (see `transition`), so a suspended
     // application with an active epoch describes a state live publication never produces. A
-    // validly signed snapshot that flips a revoked epoch back to active while the lifecycle
-    // stays suspended is refused here rather than trusted (IDTEN-05, independent review).
+    // stored state that flips a revoked epoch back to active while the lifecycle stays
+    // suspended is refused here rather than trusted (IDTEN-05, independent review).
     if history.current_state() == ApplicationLifecycleState::Suspended
         && let Some(active) = credentials.active_epoch(application)
     {

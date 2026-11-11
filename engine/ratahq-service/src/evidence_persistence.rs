@@ -3186,7 +3186,7 @@ fn decode_tombstone(
 /// start at 1 and increment by exactly 1 with no gap and no repeat: an excised or
 /// reordered middle row means the partition's history was truncated or tampered with,
 /// and is refused rather than read past, so a rebuild or manifest derivation can never
-/// silently accept a hole. Foreign-tenant and non-evidence events can never legitimately
+/// silently accept a hole. A foreign tenant's event can never legitimately
 /// occupy this stream — a row that claims one is store corruption and is refused.
 /// Everything rebuild derives from the journal, collected while paging so the full
 /// event list is never retained. Only identities and witness digests accumulate; the
@@ -3226,11 +3226,9 @@ async fn read_journal_witnesses<S: EvidenceV2Store>(
             }
             expected += 1;
             // The tenant stream holds exactly this tenant's evidence events: a row that
-            // carries no tenant identity or another tenant's identity means the store
-            // partitioned a foreign commit into this stream, and the read refuses.
-            let event_tenant = wrapped.record.event.tenant_id().ok_or_else(|| {
-                corrupt("tenant journal stream holds an event with no tenant identity".to_owned())
-            })?;
+            // carries another tenant's identity means the store partitioned a foreign commit
+            // into this stream, and the read refuses.
+            let event_tenant = wrapped.record.event.tenant_id();
             if event_tenant != tenant_id.as_str() {
                 return Err(corrupt(format!(
                     "tenant journal stream holds an event for tenant {event_tenant}"
@@ -3290,11 +3288,6 @@ async fn read_journal_witnesses<S: EvidenceV2Store>(
                 // Roster replacements live in the tenant stream but carry no evidence
                 // witness the rebuild cross-checks.
                 StoreEvent::ContinuityRosterReplaced { .. } => {}
-                _ => {
-                    return Err(corrupt(
-                        "tenant journal stream holds a non-evidence event".to_owned(),
-                    ));
-                }
             }
         }
         if let Some(last) = page.last() {
@@ -4217,9 +4210,8 @@ mod tests {
     use ed25519_dalek::{Signer, SigningKey};
     use ratahq_engine::OperatorPrincipal;
     use ratahq_store::{
-        EngineArtifactStore, InMemoryStore, JournalRecord, SealedServiceSnapshot,
-        ServiceStateStore, SnapshotRevision, StoredEvidenceRecord, StoredEvidenceTransition,
-        TenantJournalRecord,
+        InMemoryStore, JournalRecord, SnapshotRevision, StoredEvidenceRecord,
+        StoredEvidenceTransition, TenantJournalRecord,
     };
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -4230,6 +4222,34 @@ mod tests {
             Ok(value) => value,
             Err(error) => panic!("unexpected error: {error:?}"),
         }
+    }
+
+    /// One store commit outside every tenant's evidence stream: a service authority commit
+    /// (every service command, token exchange included, is one). It journals nothing.
+    async fn commit_service_head(store: &InMemoryStore) {
+        use ratahq_store::ServiceStateStore;
+        let operator = OperatorPrincipal::new("operator-principal").unwrap();
+        let expected = store
+            .get_service_snapshot(&operator)
+            .await
+            .unwrap()
+            .map(|head| head.revision);
+        store
+            .commit_authority(
+                &operator,
+                ratahq_store::AuthorityCommit {
+                    head: &ratahq_store::SealedServiceSnapshot {
+                        snapshot_bytes: b"service-head".to_vec(),
+                    },
+                    expected,
+                    entities: &[],
+                    token_inserts: &[],
+                    token_deletes: &[],
+                    operation: None,
+                },
+            )
+            .await
+            .unwrap();
     }
 
     fn id<T, E: fmt::Debug>(value: &str, constructor: impl FnOnce(String) -> Result<T, E>) -> T {
@@ -5944,8 +5964,8 @@ mod tests {
     }
 
     /// F2/F3/F5: manifest coordinates fence on the tenant's evidence stream, so commits
-    /// outside that stream — a store-global `ServiceSnapshotReplaced` (every service
-    /// command, including token exchange) or another tenant's evidence write — can
+    /// outside that stream — a service authority commit (every service command, including
+    /// token exchange) or another tenant's evidence write — can
     /// neither invalidate a sealed manifest nor advance this tenant's sealed revision.
     /// A same-tenant commit still moves the revision and stales the manifest.
     #[tokio::test]
@@ -5973,19 +5993,13 @@ mod tests {
         let sign = |bytes: &[u8]| encode_hex(&governor.sign(bytes).to_bytes());
         let manifest = ledger.seal_state_manifest(&sign).await.unwrap();
 
-        // A store-global service commit between seal and verify: the kind of commit every
-        // token exchange performs, which used to advance the manifest's bound coordinate.
-        let operator = OperatorPrincipal::new("operator-principal").unwrap();
-        store
-            .put_service_snapshot(
-                &operator,
-                &SealedServiceSnapshot {
-                    snapshot_bytes: b"sealed-service-v1".to_vec(),
-                },
-                None,
-            )
-            .await
-            .unwrap();
+        // A service authority commit between seal and verify: the kind of commit that, as the
+        // retired composite service write, used to advance the manifest's bound coordinate. It
+        // now journals nothing at all.
+        let journal_at_seal = store.journal_len_for_test().unwrap();
+        assert_eq!(journal_at_seal, (1, 1));
+        commit_service_head(&store).await;
+        assert_eq!(store.journal_len_for_test().unwrap(), journal_at_seal);
 
         // A foreign tenant's evidence commit: same journal, different partition.
         let mut envelope_b = envelope("actor-1", "idem-foreign");
@@ -6005,17 +6019,18 @@ mod tests {
             .await
             .unwrap();
 
-        // The global journal advanced by two commits; tenant-1's evidence revision did not.
+        // Two commits landed after the seal and the shared journal really advanced (the foreign
+        // record took the next store-wide sequence); tenant-1's evidence revision did not move.
         let sealed: EvidenceStateManifest = serde_json::from_slice(&manifest).unwrap();
         assert_eq!(sealed.tenant_evidence_revision, 1);
+        assert_eq!(store.journal_len_for_test().unwrap(), (2, 2));
         assert_eq!(store.tenant_journal_head("tenant-1").await.unwrap(), 1);
         assert_eq!(store.tenant_journal_head("tenant-2").await.unwrap(), 1);
-        assert_eq!(store.journal_head().await.unwrap(), 3);
 
         ledger
             .verify_state_manifest(&manifest)
             .await
-            .expect("foreign and store-global commits must not stale the manifest");
+            .expect("foreign and authority commits must not stale the manifest");
 
         // Resealing now yields the identical manifest: the sealed identity is stable under
         // unrelated commits, which is what lets a derivation-time snapshot survive to the
@@ -6058,9 +6073,9 @@ mod tests {
         let (wire, sig) = signed_event_wire("event-1", "actor-1", "idem-1", "fact-1", &signing);
         ledger.admit(default_submission(wire, sig)).await.unwrap();
 
-        // Grow the global journal past tenant-1's cached view without touching tenant-1's
-        // stream: three foreign evidence commits plus a service commit exceed the three
-        // rebuild windows the old global fence would have refused through.
+        // Grow the shared journal past tenant-1's cached view without touching tenant-1's
+        // stream: three foreign evidence commits plus a service authority commit exceed the
+        // three rebuild windows the old global fence would have refused through.
         let mut ledger_b = DurableEvidenceLedger::open(
             store.clone(),
             keys.clone(),
@@ -6083,23 +6098,17 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let operator = OperatorPrincipal::new("operator-principal").unwrap();
-        store
-            .put_service_snapshot(
-                &operator,
-                &SealedServiceSnapshot {
-                    snapshot_bytes: b"sealed-service-v1".to_vec(),
-                },
-                None,
-            )
-            .await
-            .unwrap();
-        assert_eq!(store.journal_head().await.unwrap(), 5);
+        commit_service_head(&store).await;
+        // The shared journal grew by the three foreign rows (the authority commit added none);
+        // tenant-1's stream did not move.
+        assert_eq!(store.journal_len_for_test().unwrap(), (4, 4));
+        assert_eq!(store.tenant_journal_head("tenant-2").await.unwrap(), 3);
+        assert_eq!(store.tenant_journal_head("tenant-1").await.unwrap(), 1);
 
         // Reopen over the grown journal: tenant-1 sees exactly its own history.
         let reopened = DurableEvidenceLedger::open(store.clone(), keys, tenant(), clock_at(NOW))
             .await
-            .expect("foreign and store-global commits must not fail tenant-1's rebuild");
+            .expect("foreign and authority commits must not fail tenant-1's rebuild");
         assert_eq!(reopened.view().record_count(), 1);
         assert!(reopened.view().status(&event_ref("event-1")).is_some());
         assert!(
@@ -6478,11 +6487,11 @@ mod tests {
         }
         // The journal records the live order, which is not the identifier order.
         let journaled: Vec<String> = store
-            .journal(0, 100)
+            .tenant_journal(tenant().as_str(), 0, 100)
             .await
             .unwrap()
             .into_iter()
-            .filter_map(|record| match record.event {
+            .filter_map(|record| match record.record.event {
                 StoreEvent::EvidenceTransitionStored { transition_id, .. } => Some(transition_id),
                 _ => None,
             })
@@ -7179,13 +7188,22 @@ mod tests {
             let (wire, sig) = signed_event_wire(event, "actor-1", key, fact, &signing);
             ledger.admit(default_submission(wire, sig)).await.unwrap();
         }
-        assert_eq!(store.journal(0, 100).await.unwrap().len(), 3);
+        assert_eq!(
+            store
+                .tenant_journal(tenant().as_str(), 0, 100)
+                .await
+                .unwrap()
+                .len(),
+            3
+        );
         // Before the excision the store reopens and seals cleanly.
         DurableEvidenceLedger::open(store.clone(), keys.clone(), tenant(), clock_at(NOW))
             .await
             .unwrap();
 
-        store.remove_journal_record_for_test(2).unwrap();
+        store
+            .remove_journal_record_for_test(tenant().as_str(), 2)
+            .unwrap();
         assert!(matches!(
             DurableEvidenceLedger::open(store.clone(), keys, tenant(), clock_at(NOW)).await,
             Err(EvidencePersistenceError::CorruptLedger { reason })
@@ -7419,18 +7437,22 @@ mod tests {
         }
     }
 
+    /// Journal rows across every tenant these tests write under (`tenant-1` and `tenant-2`):
+    /// a write that journals into the wrong tenant still moves the total.
     async fn journal_len(store: &InMemoryStore) -> usize {
         let mut total = 0;
-        let mut after = 0;
-        loop {
-            let page = store.journal(after, 10_000).await.unwrap();
-            let short = page.len() < 10_000;
-            if let Some(last) = page.last() {
-                after = last.sequence;
-            }
-            total += page.len();
-            if short {
-                break;
+        for tenant in ["tenant-1", "tenant-2"] {
+            let mut after = 0;
+            loop {
+                let page = store.tenant_journal(tenant, after, 10_000).await.unwrap();
+                let short = page.len() < 10_000;
+                if let Some(last) = page.last() {
+                    after = last.tenant_sequence;
+                }
+                total += page.len();
+                if short {
+                    break;
+                }
             }
         }
         total
@@ -8406,7 +8428,7 @@ mod tests {
         let manifest_a = ledger_a.seal_state_manifest(&sign).await.unwrap();
 
         // A tenant-2 ledger opened over the same store rebuilds to an empty partition: the
-        // tenant-1 journal events are counted for global gaplessness but never witnessed.
+        // tenant-1 journal events are never witnessed.
         let tenant_b = must(TenantId::new("tenant-2"));
         let mut ledger_b = DurableEvidenceLedger::open(
             store.clone(),
@@ -9506,7 +9528,7 @@ mod tests {
             .unwrap();
         assert!(first_journal.len() > 1);
         inner
-            .remove_journal_record_for_test(first_journal[0].record.sequence)
+            .remove_journal_record_for_test(tenant().as_str(), first_journal[0].tenant_sequence)
             .unwrap();
         let list_calls = store.list_calls.load(Ordering::SeqCst);
         let cold = DerivationCutCache::default();

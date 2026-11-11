@@ -1889,7 +1889,6 @@ dependencies = [
  "hex",
  "pretty_assertions",
  "rand 0.8.8",
- "ratahq-canonical",
  "ratahq-engine",
  "ratahq-identifiers",
  "ratahq-state",
@@ -1970,7 +1969,6 @@ dependencies = [
 name = "ratahq-store"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
  "ratahq-contract",
  "ratahq-engine",
  "serde",
@@ -2004,8 +2002,6 @@ dependencies = [
 name = "ratahq-tenancy"
 version = "0.1.0"
 dependencies = [
- "ed25519-dalek 3.0.0",
- "hex",
  "pretty_assertions",
  "ratahq-canonical",
  "ratahq-identifiers",

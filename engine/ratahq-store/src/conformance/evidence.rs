@@ -1,17 +1,47 @@
 //! Contextual Passport v2 evidence: delivery identity first, digest-keyed immutability,
 //! grounded transitions and tombstoning erasure.
 //!
-//! Every suite here expects a store with an empty journal.
+//! Every suite here expects a store whose tenant `tenant-1` has an empty evidence journal.
+//! Each also proves, through the adapter's whole-journal witness, that the whole journal grew
+//! by exactly `tenant-1`'s rows: nothing was journalled under any other tenant.
 
-use super::support::{Ctx, Outcome};
+use super::support::{Ctx, JournalTotals, JournalWitness, Outcome, tenant_journal_all};
 use crate::{
-    EngineArtifactStore, EvidenceDeliveryKey, EvidenceErasureRequest, EvidencePayload,
-    EvidencePutOutcome, EvidenceRecordEnvelope, EvidenceTransitionEnvelope, EvidenceV2Store,
+    EvidenceDeliveryKey, EvidenceErasureRequest, EvidencePayload, EvidencePutOutcome,
+    EvidenceRecordEnvelope, EvidenceTransitionEnvelope, EvidenceV2Store,
     MAX_EVIDENCE_LIFECYCLE_REVISION, StoreError, StoreEvent, bytes_sha256,
 };
 
 const TENANT: &str = "tenant-1";
 const KIND: &str = "typed-interaction-event";
+
+/// The whole journal grew from `baseline` by exactly [`TENANT`]'s stream (which was empty at
+/// `baseline`), and its newest row is that stream's newest: no row landed in any other tenant.
+async fn ensure_only_tenant_journalled<S: EvidenceV2Store + JournalWitness>(
+    store: &S,
+    baseline: JournalTotals,
+    label: &str,
+) -> Outcome {
+    let stream = tenant_journal_all(store, TENANT).await?;
+    let totals = store.journal_totals().await?;
+    ensure_eq!(
+        totals.rows,
+        baseline.rows + stream.len() as u64,
+        "{label}: the whole journal grew by exactly {TENANT}'s rows"
+    );
+    let newest = stream
+        .iter()
+        .map(|row| row.record.sequence)
+        .max()
+        .unwrap_or(0)
+        .max(baseline.max_sequence);
+    ensure_eq!(
+        totals.max_sequence,
+        newest,
+        "{label}: the newest row anywhere is {TENANT}'s newest"
+    );
+    Ok(())
+}
 
 fn delivery(key: &str) -> EvidenceDeliveryKey {
     EvidenceDeliveryKey {
@@ -51,10 +81,11 @@ fn transition(
 /// content conflicts; a record identity is admitted once with immutable bytes; refusals write
 /// and journal nothing.
 pub async fn check_evidence_records_are_immutable_and_deliveries_are_idempotent<
-    S: EvidenceV2Store + EngineArtifactStore,
+    S: EvidenceV2Store + JournalWitness,
 >(
     store: &S,
 ) -> Outcome {
+    let baseline = store.journal_totals().await?;
     let first = store
         .put_evidence_record(&envelope("event-1", "idem-1", b"wire-bytes"))
         .await
@@ -102,10 +133,15 @@ pub async fn check_evidence_records_are_immutable_and_deliveries_are_idempotent<
         "refusals store nothing"
     );
     ensure_eq!(
-        store.journal(0, 100).await.ctx("journal")?.len(),
+        store
+            .tenant_journal(TENANT, 0, 100)
+            .await
+            .ctx("journal")?
+            .len(),
         1,
         "refusals journal nothing"
     );
+    ensure_only_tenant_journalled(store, baseline, "refusals journal nothing").await?;
     let read = store
         .get_evidence_record(TENANT, KIND, "event-1")
         .await
@@ -133,10 +169,11 @@ pub async fn check_evidence_records_are_immutable_and_deliveries_are_idempotent<
 /// Empty bytes, an empty identity and a lifecycle revision past the shared ceiling refuse
 /// before storage.
 pub async fn check_evidence_gates_refuse_invalid_input_before_storage<
-    S: EvidenceV2Store + EngineArtifactStore,
+    S: EvidenceV2Store + JournalWitness,
 >(
     store: &S,
 ) -> Outcome {
+    let baseline = store.journal_totals().await?;
     for (label, candidate) in [
         ("empty bytes", envelope("event-1", "idem-1", b"")),
         ("empty identity", envelope("", "idem-1", b"wire-bytes")),
@@ -169,8 +206,17 @@ pub async fn check_evidence_gates_refuse_invalid_input_before_storage<
         "nothing stored"
     );
     ensure!(
-        store.journal(0, 100).await.ctx("journal")?.is_empty(),
+        store
+            .tenant_journal(TENANT, 0, 100)
+            .await
+            .ctx("journal")?
+            .is_empty(),
         "nothing journalled"
+    );
+    ensure_eq!(
+        store.journal_totals().await?,
+        baseline,
+        "nothing journalled under any tenant"
     );
     Ok(())
 }
@@ -178,10 +224,11 @@ pub async fn check_evidence_gates_refuse_invalid_input_before_storage<
 /// A transition needs its stored target; delivery and identity rules mirror records; a stored
 /// transition advances the target's lifecycle revision once and journals once.
 pub async fn check_transitions_require_their_stored_target_and_are_immutable<
-    S: EvidenceV2Store + EngineArtifactStore,
+    S: EvidenceV2Store + JournalWitness,
 >(
     store: &S,
 ) -> Outcome {
+    let baseline = store.journal_totals().await?;
     let refused = store
         .put_evidence_transition(&transition(
             "transition-1",
@@ -284,10 +331,15 @@ pub async fn check_transitions_require_their_stored_target_and_are_immutable<
         "the target advanced once"
     );
     ensure_eq!(
-        store.journal(0, 100).await.ctx("journal")?.len(),
+        store
+            .tenant_journal(TENANT, 0, 100)
+            .await
+            .ctx("journal")?
+            .len(),
         2,
         "record and transition journalled once each"
     );
+    ensure_only_tenant_journalled(store, baseline, "record and transition").await?;
     Ok(())
 }
 
@@ -295,10 +347,11 @@ pub async fn check_transitions_require_their_stored_target_and_are_immutable<
 /// idempotent, keeps identity, delivery binding and content witness, never re-admits, and
 /// journals once.
 pub async fn check_erasure_requires_its_stored_transition_and_tombstones<
-    S: EvidenceV2Store + EngineArtifactStore,
+    S: EvidenceV2Store + JournalWitness,
 >(
     store: &S,
 ) -> Outcome {
+    let baseline = store.journal_totals().await?;
     store
         .put_evidence_record(&envelope("event-1", "idem-1", b"wire-bytes"))
         .await
@@ -403,12 +456,13 @@ pub async fn check_erasure_requires_its_stored_transition_and_tombstones<
         "the original bytes under a new key may not re-admit: {refused:?}"
     );
     let erasures = store
-        .journal(0, 100)
+        .tenant_journal(TENANT, 0, 100)
         .await
         .ctx("journal")?
         .iter()
-        .filter(|row| matches!(row.event, StoreEvent::EvidenceRecordErased { .. }))
+        .filter(|row| matches!(row.record.event, StoreEvent::EvidenceRecordErased { .. }))
         .count();
     ensure_eq!(erasures, 1, "erasure journalled once");
+    ensure_only_tenant_journalled(store, baseline, "erasure").await?;
     Ok(())
 }

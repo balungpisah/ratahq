@@ -253,7 +253,7 @@ pub(crate) async fn seed(
 }
 
 /// Provision all declared memberships in a single `PersistedService::commit` so seeding `K`
-/// memberships seals and persists one snapshot instead of `K`.
+/// memberships persists one commit instead of `K`.
 pub(crate) async fn provision_memberships<S: ratahq_store::Store>(
     service: &mut ratahq_service::PersistedService<S>,
     memberships: &[SeedMembership],
@@ -517,10 +517,8 @@ mod tests {
             ),
             handle_key: HandleDerivationKey::new("10".repeat(32)).unwrap(),
             custody: CustodyMaterial {
-                identity_snapshot: [11; 32],
                 history_cursor_secret: [14; 32],
                 state_binding: [15; 32],
-                registry_snapshot: [16; 32],
                 evidence: ratahq_service::EvidenceCustodyMaterial::default(),
                 authority_integrity: Some([0xa1; 32]),
             },

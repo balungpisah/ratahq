@@ -16,21 +16,21 @@
 //! store holds equal them and load back through the four component loaders and [`verify_load`]
 //! to the live components and the running integrity state. Release builds compile none of that.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use ratahq_engine::OperatorPrincipal;
 use ratahq_identity::{domain::HandleDerivationKey, register::IdentityRegister};
 use ratahq_state::RowChange;
-use ratahq_store::{
-    AuthoritySnapshot, EntityRow, SnapshotRevision, StoredServiceSnapshot, TokenRow,
-};
+use ratahq_store::{EntityRow, SnapshotRevision, StoredServiceSnapshot, TokenRow};
 use ratahq_tenancy::registry::ApplicationRegistry;
 
 use crate::{
     authority_integrity::{
         AUTHORITY_HEAD_COLLECTION, AdvanceContext, AuthorityAdvance, AuthorityChanges,
         AuthorityHead, AuthorityIntegrityKeys, BasePresence, CapturedRow, DurableWrites,
-        IntegrityError, IntegrityState, LoadContext, VerifiedAuthority, WitnessIndex, verify_load,
+        IntegrityError, IntegrityState, LoadContext, TokenChecker, VerifiedAuthority, WitnessIndex,
+        verify_entities as verify_entities_rows,
     },
     client_auth::{
         self, ClientAuthAuthority, ClientAuthHeadScalars, ClientAuthLoader, TokenRowChange,
@@ -477,6 +477,7 @@ pub(crate) struct LoadedComponents {
 
 /// Verify a head and its rows and load them through the four loaders: the start-up path of
 /// design section 5, steps 2–5.
+#[cfg(any(test, feature = "authority-shadow-oracle"))]
 pub(crate) fn load_rows(
     context: &LoadContext<'_>,
     handle_key: HandleDerivationKey,
@@ -490,7 +491,7 @@ pub(crate) fn load_rows(
     let scalars = head.scalars.clone();
     let mut loaders = ComponentLoaders::new(handle_key);
     let mut tokens_seen = Vec::new();
-    let verified = verify_load(
+    let verified = crate::authority_integrity::verify_load(
         context,
         head_bytes,
         entities,
@@ -527,6 +528,12 @@ impl From<IntegrityError> for StartRefusal {
             detail: error.to_string(),
         }
     }
+}
+
+/// The start-up refusal of a stored format-10 composite the store refused before transfer
+/// (`StoreError::LegacyCompositeHead`): identical to the head format check's own.
+pub(crate) fn legacy_composite_head_refusal() -> ServiceError {
+    StartRefusal::from(IntegrityError::HeadIsLegacyComposite).into()
 }
 
 impl From<StartRefusal> for ServiceError {
@@ -586,20 +593,34 @@ pub(crate) struct VerifiedLoad {
 }
 
 /// Design section 5, steps 3 and 4 over one consistent snapshot whose head is `stored` (already
-/// verified by [`verify_stored_head`]): every row verifies (shape, schema, MAC, revision,
-/// order, witness slot) and goes to its loader; the set's count and head tag verify; tokens
-/// verify (shape, MAC, `issued_revision <= revision`, value agreeing with the columns); only
-/// then do the loaders finish. A reserved phase-4 head row refuses and names
-/// re-initialisation. Every failure names its check; nothing is returned to install.
+/// verified by [`verify_stored_head`]): the composition of [`verify_entities`],
+/// [`EntityLoad::accept_tokens`] and [`EntityLoad::finish`] over rows held in memory.
+#[cfg(test)]
 pub(crate) fn verify_and_load(
     custody: &ServiceCustody,
     operator: &str,
     handle_key: HandleDerivationKey,
     stored: &StoredServiceSnapshot,
-    snapshot: AuthoritySnapshot,
+    snapshot: ratahq_store::AuthoritySnapshot,
 ) -> Result<VerifiedLoad, StartRefusal> {
-    if snapshot
-        .entities
+    let mut load = verify_entities(custody, operator, handle_key, stored, snapshot.entities)?;
+    load.accept_tokens(custody, operator, snapshot.tokens)?;
+    load.finish()
+}
+
+/// Step one of the two-step start-up load (design section 5, steps 3 and 4): the entity rows of
+/// the verified head `stored`, verified (shape, schema, MAC, revision, order, witness slot) and
+/// handed to their loaders, then the set's count and head tag. A reserved phase-4 head row
+/// refuses and names re-initialisation. Only the result may admit token rows: the retention
+/// policy and the registered clients that bound the token read are now authenticated.
+pub(crate) fn verify_entities(
+    custody: &ServiceCustody,
+    operator: &str,
+    handle_key: HandleDerivationKey,
+    stored: &StoredServiceSnapshot,
+    entities: Vec<EntityRow>,
+) -> Result<EntityLoad, StartRefusal> {
+    if entities
         .iter()
         .any(|row| row.collection == AUTHORITY_HEAD_COLLECTION)
     {
@@ -617,35 +638,140 @@ pub(crate) fn verify_and_load(
             detail: error.to_string(),
         })?;
     let context = load_context(custody, &verifying_key, operator, stored)?;
+    let head = AuthorityHead::parse(&stored.snapshot.snapshot_bytes)?;
+    let scalars = head.scalars.clone();
     #[cfg(any(test, feature = "authority-shadow-oracle"))]
-    let seeded = ShadowRows::seeded(
-        &stored.snapshot.snapshot_bytes,
-        &snapshot.entities,
-        &snapshot.tokens,
-    );
-    let (verified, components) = load_rows(
-        &context,
-        handle_key,
-        &stored.snapshot.snapshot_bytes,
-        snapshot.entities,
-        snapshot.tokens,
-        |_| {},
-        |_| {},
-    )?;
-    components
-        .client_auth
-        .check_loaded_token_bounds()
-        .map_err(|detail| StartRefusal {
-            check: "token-count",
-            detail,
+    let shadow_entities = entities.clone();
+    let mut loaders = ComponentLoaders::new(handle_key);
+    let verified =
+        verify_entities_rows(&context, &stored.snapshot.snapshot_bytes, entities, |row| {
+            loaders.accept(&scalars, row)
         })?;
-    #[allow(unused_mut)]
-    let mut state = AuthorityState::from_verified(verified);
+    let checker = TokenChecker::new(&verified.head);
+    let token_budget = loaders.client_auth(&scalars).token_budget();
+    Ok(EntityLoad {
+        stored: stored.clone(),
+        scalars,
+        loaders,
+        verified,
+        checker,
+        token_budget,
+        tokens_by_client: BTreeMap::new(),
+        tokens_read: 0,
+        #[cfg(any(test, feature = "authority-shadow-oracle"))]
+        shadow_entities,
+        #[cfg(any(test, feature = "authority-shadow-oracle"))]
+        shadow_tokens: Vec::new(),
+    })
+}
+
+/// A start-up load whose head and entity rows verified, admitting token rows (step two).
+pub(crate) struct EntityLoad {
+    stored: StoredServiceSnapshot,
+    scalars: ClientAuthHeadScalars,
+    loaders: ComponentLoaders,
+    verified: VerifiedAuthority,
+    checker: TokenChecker,
+    /// Every registered client at its per-client bound, from the verified rows.
+    token_budget: u64,
+    /// Tokens admitted per client. Only registered clients are keys.
+    tokens_by_client: BTreeMap<String, usize>,
+    tokens_read: u64,
     #[cfg(any(test, feature = "authority-shadow-oracle"))]
-    {
-        state.rows = seeded;
+    shadow_entities: Vec<EntityRow>,
+    #[cfg(any(test, feature = "authority-shadow-oracle"))]
+    shadow_tokens: Vec<TokenRow>,
+}
+
+impl EntityLoad {
+    /// The revision of the verified head: every token page must report it.
+    pub(crate) fn revision(&self) -> SnapshotRevision {
+        self.stored.revision
     }
-    Ok(VerifiedLoad { state, components })
+
+    /// How many token rows the next page may ask for: one past what the verified rows still
+    /// admit, at most `page`. Never zero, so a store with one row too many is always seen.
+    pub(crate) fn token_page_limit(&self, page: usize) -> usize {
+        let remaining = self.token_budget.saturating_sub(self.tokens_read);
+        usize::try_from(remaining.saturating_add(1))
+            .unwrap_or(usize::MAX)
+            .min(page)
+            .max(1)
+    }
+
+    /// Step two, one page of token rows in verifier order: each row verifies (shape, MAC,
+    /// `issued_revision <= revision`, order, value agreeing with the columns), must name a
+    /// registered client, and may not take that client past its per-client bound
+    /// (`token-count`); the first row that would refuses before any later row is looked at.
+    pub(crate) fn accept_tokens(
+        &mut self,
+        custody: &ServiceCustody,
+        operator: &str,
+        tokens: Vec<TokenRow>,
+    ) -> Result<(), StartRefusal> {
+        let verifying_key =
+            custody
+                .state_binding_verifying_key()
+                .map_err(|error| StartRefusal {
+                    check: "head-signature",
+                    detail: error.to_string(),
+                })?;
+        let context = load_context(custody, &verifying_key, operator, &self.stored)?;
+        for token in tokens {
+            self.checker.check(&context, &token)?;
+            let bound = self
+                .loaders
+                .client_auth(&self.scalars)
+                .token_bound_of(&token.client_id)
+                .map_err(|detail| StartRefusal {
+                    check: "token-count",
+                    detail,
+                })?;
+            let held = self
+                .tokens_by_client
+                .entry(token.client_id.clone())
+                .or_insert(0);
+            if *held >= bound {
+                return Err(StartRefusal {
+                    check: "token-count",
+                    detail: format!(
+                        "client {} holds more stored tokens than its per-client bound of {bound}",
+                        token.client_id
+                    ),
+                });
+            }
+            *held += 1;
+            self.tokens_read += 1;
+            #[cfg(any(test, feature = "authority-shadow-oracle"))]
+            self.shadow_tokens.push(token.clone());
+            self.loaders.accept_token(&self.scalars, token)?;
+        }
+        Ok(())
+    }
+
+    /// The loaders finish (every check the sealed restore runs) and the loaded token bounds
+    /// hold; nothing is installed here.
+    pub(crate) fn finish(self) -> Result<VerifiedLoad, StartRefusal> {
+        let components = self.loaders.finish(&self.scalars)?;
+        components
+            .client_auth
+            .check_loaded_token_bounds()
+            .map_err(|detail| StartRefusal {
+                check: "token-count",
+                detail,
+            })?;
+        #[allow(unused_mut)]
+        let mut state = AuthorityState::from_verified(self.verified);
+        #[cfg(any(test, feature = "authority-shadow-oracle"))]
+        {
+            state.rows = ShadowRows::seeded(
+                &self.stored.snapshot.snapshot_bytes,
+                &self.shadow_entities,
+                &self.shadow_tokens,
+            );
+        }
+        Ok(VerifiedLoad { state, components })
+    }
 }
 
 #[cfg(any(test, feature = "authority-shadow-oracle"))]
@@ -1166,3 +1292,7 @@ pub(crate) mod oracle {
 #[cfg(test)]
 #[path = "authority_rows_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "authority_rows_start_tests.rs"]
+mod start_tests;

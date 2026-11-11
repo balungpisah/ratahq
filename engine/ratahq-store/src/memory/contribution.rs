@@ -245,7 +245,9 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::super::InMemoryStore;
-    use crate::conformance::support::{operation, projection_query, record, sealed, write};
+    use crate::conformance::support::{
+        commit_operation, operation, projection_query, publish_head, record, sealed, write,
+    };
     use crate::*;
     use ratahq_engine::OperatorPrincipal;
 
@@ -327,24 +329,23 @@ mod tests {
             "subject",
             b"zeta-v2",
         )];
-        store
-            .put_service_snapshot(&damaged, &snapshot, None)
+        publish_head(&store, &damaged, &snapshot, None)
             .await
             .unwrap();
-        store
-            .put_service_snapshot_and_operation(
-                &damaged,
-                write(
-                    &snapshot,
-                    1,
-                    &operation("second", "second", 'b', 100),
-                    0,
-                    &update,
-                    0,
-                ),
-            )
-            .await
-            .unwrap();
+        commit_operation(
+            &store,
+            &damaged,
+            write(
+                &snapshot,
+                1,
+                &operation("second", "second", 'b', 100),
+                0,
+                &update,
+                0,
+            ),
+        )
+        .await
+        .unwrap();
         store
             .with_state(|state| {
                 state

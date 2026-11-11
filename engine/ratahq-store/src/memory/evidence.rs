@@ -707,7 +707,16 @@ mod tests {
                 .len(),
             1
         );
-        assert_eq!(store.journal(0, 100).await.unwrap().len(), 2);
+        assert_eq!(
+            store
+                .tenant_journal("tenant-1", 0, 100)
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+        // The whole journal, every tenant: the record and the winning transition only.
+        assert_eq!(store.journal_len_for_test().unwrap(), (2, 2));
         assert_eq!(
             store.get_evidence_delivery(loser_delivery).await.unwrap(),
             None
@@ -741,7 +750,16 @@ mod tests {
                 .len(),
             1
         );
-        assert_eq!(store.journal(0, 100).await.unwrap().len(), 2);
+        assert_eq!(
+            store
+                .tenant_journal("tenant-1", 0, 100)
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+        // The whole journal, every tenant: the record and the winning transition only.
+        assert_eq!(store.journal_len_for_test().unwrap(), (2, 2));
 
         store
             .set_evidence_lifecycle_revision_for_test(
@@ -777,7 +795,49 @@ mod tests {
                 .len(),
             1
         );
-        assert_eq!(store.journal(0, 100).await.unwrap().len(), 2);
+        assert_eq!(
+            store
+                .tenant_journal("tenant-1", 0, 100)
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+        // The whole journal, every tenant: the record and the winning transition only.
+        assert_eq!(store.journal_len_for_test().unwrap(), (2, 2));
+    }
+
+    /// A tenant journal page is clamped to `MAX_JOURNAL_PAGE` whatever the caller asks for,
+    /// and the remainder pages on from the last returned tenant sequence.
+    #[tokio::test]
+    async fn tenant_journal_clamps_limit_to_max_page() {
+        let store = InMemoryStore::new();
+        let signature = "ab".repeat(64);
+        let mut expected = None;
+        for index in 0..MAX_JOURNAL_PAGE + 5 {
+            let roster = SealedContinuityRoster {
+                roster_bytes: format!("roster-{index}").into_bytes(),
+                signature_hex: signature.clone(),
+            };
+            expected = Some(
+                store
+                    .put_continuity_roster("tenant-1", &roster, expected)
+                    .await
+                    .unwrap(),
+            );
+        }
+        let page = store
+            .tenant_journal("tenant-1", 0, usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(page.len(), MAX_JOURNAL_PAGE);
+        assert_eq!(page[0].tenant_sequence, 1);
+        let rest = store
+            .tenant_journal("tenant-1", page.last().unwrap().tenant_sequence, usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(rest.len(), 5);
+        assert_eq!(rest[0].tenant_sequence, MAX_JOURNAL_PAGE as u64 + 1);
     }
 
     #[tokio::test]
@@ -874,10 +934,12 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        let journal = store.journal(0, 100).await.unwrap();
+        let journal = store.tenant_journal("tenant-1", 0, 100).await.unwrap();
         assert_eq!(journal.len(), 2);
+        // No extra write anywhere: the whole journal is exactly tenant-1's two replacements.
+        assert_eq!(store.journal_len_for_test().unwrap(), (2, 2));
         assert!(matches!(
-            &journal[1].event,
+            &journal[1].record.event,
             StoreEvent::ContinuityRosterReplaced {
                 tenant_id,
                 roster_sha256,

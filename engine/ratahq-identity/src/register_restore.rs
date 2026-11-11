@@ -1,16 +1,15 @@
-//! Rehydration of a register from its serialized form: the crate-private snapshot shape and
-//! the structural checks every restored snapshot must pass before a register exists.
+//! The structural checks every rehydrated register must pass before it exists, and the
+//! test-only harness that rehydrates one from its serialized form.
 
 use std::collections::BTreeMap;
 
 use super::*;
 
-/// The serialized form of an [`IdentityRegister`]. Deserializing goes through
-/// [`IdentityRegister::restore_sealed`], which maps the signed snapshot into the live aggregate and rechecks
-/// its structural invariants, so a structurally invalid register cannot be parsed into
-/// existence. Its `persons` carry [`StoredPersonRecord`] and its `bindings`
-/// [`StoredBindingRecord`], the only rehydration paths for the gated [`PersonRecord`] and
-/// [`BindingKey`].
+/// The serialized form of an [`IdentityRegister`], decoded only by the test harness
+/// [`IdentityRegister::restore`] so a test can tamper with any collection, including the
+/// derived ones the loader rebuilds, and see the shared checks refuse it. Production rehydrates
+/// through [`super::RegisterLoader`].
+#[cfg(test)]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RegisterSnapshot {
@@ -19,16 +18,9 @@ struct RegisterSnapshot {
     handle_key: HandleDerivationKey,
     applications: BTreeMap<ApplicationId, TenantId>,
     provider_adapters: BTreeMap<String, StoredProviderAdapter>,
-    /// Absent in snapshots written before provider routes existed.
-    #[serde(default)]
     provider_routes: BTreeMap<String, StoredProviderRoute>,
-    /// Absent in snapshots written before invitations existed.
-    #[serde(default)]
     invitations: BTreeMap<String, InvitationRecord>,
-    /// Absent in snapshots written before recovery codes existed.
-    #[serde(default)]
     recovery_codes: BTreeMap<MembershipId, crate::recovery::RecoveryCodeSet>,
-    #[serde(default)]
     recovery_attempts: BTreeMap<SubjectId, crate::recovery::RecoveryAttempt>,
     persons: BTreeMap<SubjectId, StoredPersonRecord>,
     memberships: BTreeMap<MembershipId, MembershipRecord>,
@@ -44,7 +36,7 @@ struct RegisterSnapshot {
     events: Vec<IdentityEvent>,
 }
 
-/// A borrowed view over a decoded register snapshot, carrying the structural invariant checks
+/// A borrowed view over a decoded register, carrying the structural invariant checks
 /// that must pass before an `IdentityRegister` may be constructed.
 struct RestoredRegisterView<'a> {
     applications: &'a BTreeMap<ApplicationId, TenantId>,
@@ -69,9 +61,8 @@ struct RestoredRegisterView<'a> {
 }
 
 impl RestoredRegisterView<'_> {
-    /// Recheck every structural invariant a live register maintains. Called by
-    /// [`IdentityRegister::restore`] so that no rehydrated snapshot can smuggle in state the
-    /// command methods would never produce.
+    /// Recheck every structural invariant a live register maintains, so that no rehydrated
+    /// register can smuggle in state the command methods would never produce.
     fn validate_invariants(&self) -> Result<(), IdentityError> {
         self.check_keyed_map_identities()?;
         self.check_ordinal_counters()?;
@@ -158,12 +149,17 @@ impl RestoredRegisterView<'_> {
     }
 
     /// Every invitation names an existing membership of its own application, is filed under a
-    /// verifier-shaped key, and has a bounded lifetime.
+    /// verifier-shaped key, and has a bounded lifetime, and no membership holds two: issuing
+    /// replaces a membership's previous invitation, which bounds invitations by population.
     fn check_invitations(&self) -> Result<(), IdentityError> {
-        if self.invitations.len() > crate::invitation::MAX_OUTSTANDING_INVITATIONS {
-            return Self::refuse_restore("too many outstanding invitations".to_owned());
-        }
+        let mut invited = BTreeSet::new();
         for (verifier, invitation) in self.invitations {
+            if !invited.insert(&invitation.membership) {
+                return Self::refuse_restore(format!(
+                    "membership {} holds more than one invitation",
+                    invitation.membership
+                ));
+            }
             let shaped = verifier.len() == 64
                 && verifier
                     .bytes()
@@ -583,10 +579,10 @@ impl RestoredRegisterView<'_> {
     }
 }
 
-/// Every collection a register is built from, decoded but not yet checked. Both rehydration
-/// paths produce it, a sealed snapshot through [`IdentityRegister::restore`] and a row set
-/// through [`super::RegisterLoader`], so both run exactly the same checks, backfills and index
-/// rebuild in [`Self::into_register`].
+/// Every collection a register is built from, decoded but not yet checked. The row set
+/// through [`super::RegisterLoader`] produces it, as does the test harness
+/// [`IdentityRegister::restore`], so both run exactly the same checks and index rebuild in
+/// [`Self::into_register`].
 pub(super) struct RegisterParts {
     pub(super) operator: OperatorPrincipal,
     pub(super) handle_key: HandleDerivationKey,
@@ -612,7 +608,7 @@ pub(super) struct RegisterParts {
 }
 
 impl RegisterParts {
-    pub(super) fn into_register(mut self) -> Result<IdentityRegister, IdentityError> {
+    pub(super) fn into_register(self) -> Result<IdentityRegister, IdentityError> {
         // A borrowed view runs every structural check before the register exists: input that
         // violates an invariant can never produce even a transiently invalid register.
         RestoredRegisterView {
@@ -637,8 +633,6 @@ impl RegisterParts {
             handle_key: &self.handle_key,
         }
         .validate_invariants()?;
-        backfill_compromise_recorders(&mut self.persons, &self.events);
-        backfill_departure_fences(&mut self.bindings, &self.memberships, &self.events);
         let indexes = RegisterIndexes::rebuild(
             self.memberships.values(),
             self.bindings.values(),
@@ -672,7 +666,9 @@ impl RegisterParts {
 }
 
 impl IdentityRegister {
-    /// Rehydrate a register from unsealed bytes. Crate-private: tests and [`Self::restore_sealed`].
+    /// Rehydrate a register from its serialized form. Test-only: a harness for tampering with
+    /// any collection; production loads rows through [`super::RegisterLoader`].
+    #[cfg(test)]
     pub(crate) fn restore(serialized: &[u8]) -> Result<Self, IdentityError> {
         let snapshot: RegisterSnapshot = serde_json::from_slice(serialized).map_err(|error| {
             IdentityError::RecordSerialization {
@@ -722,73 +718,6 @@ impl IdentityRegister {
             events: snapshot.events,
         }
         .into_register()
-    }
-}
-
-// A snapshot written before the compromise recorder and the fence cause were kept in state
-// carries neither. The decisions that need them used to read the retained journal; restore
-// recovers each fact from that journal once, where it is still retained, so the restored
-// register decides as the register that wrote the snapshot did. A fact no retained event
-// proves stays absent: see `PersonRecord::compromise_recorder` for the refusal that follows.
-
-/// The newest retained `-> compromised` control change of each compromised person without a
-/// recorder. Only the roles `record_compromise` admits count: a contested recovery journals a
-/// control change back to `compromised` under the subject's own session, and that subject is
-/// not the recorder.
-fn backfill_compromise_recorders(
-    persons: &mut BTreeMap<SubjectId, PersonRecord>,
-    events: &[IdentityEvent],
-) {
-    for person in persons.values_mut() {
-        if person.control != ControlState::Compromised || person.compromise_recorded_by.is_some() {
-            continue;
-        }
-        person.compromise_recorded_by = events
-            .iter()
-            .rev()
-            .find(|event| {
-                event.subject.as_ref() == Some(&person.subject)
-                    && matches!(
-                        &event.kind,
-                        IdentityEventKind::PersonControlChanged { after, .. }
-                            if after == ControlState::Compromised.as_token()
-                    )
-                    && matches!(
-                        event.actor.role,
-                        IdentityActorRole::IdentityAdjudicator
-                            | IdentityActorRole::ConstitutionalPolicyAuthority
-                    )
-            })
-            .map(|event| event.actor.actor_ref.clone());
-    }
-}
-
-/// The departure fence of each revoked binding of a `leaving` membership that a retained
-/// `departure-fence` event names — the only bindings a departure sign-in ever looks at.
-fn backfill_departure_fences(
-    bindings: &mut BTreeMap<BindingId, BindingRecord>,
-    memberships: &BTreeMap<MembershipId, MembershipRecord>,
-    events: &[IdentityEvent],
-) {
-    for binding in bindings.values_mut() {
-        let leaving = memberships
-            .get(&binding.membership_id)
-            .is_some_and(|membership| membership.state == MembershipState::Leaving);
-        if binding.fenced_by.is_some()
-            || !leaving
-            || !matches!(
-                binding.state,
-                BindingState::Revoked | BindingState::Tombstoned
-            )
-        {
-            continue;
-        }
-        if events.iter().any(|event| {
-            event.binding.as_ref() == Some(&binding.binding_id)
-                && event.reason_class == BindingFence::Departure.reason_class()
-        }) {
-            binding.fenced_by = Some(BindingFence::Departure);
-        }
     }
 }
 
@@ -963,85 +892,53 @@ mod tests {
     }
 
     #[test]
-    fn sealed_restore_round_trips_a_signed_register_snapshot() {
-        let (mut register, _a, _b, _c) = merge_fixture();
-        merge(&mut register, BTreeSet::new());
-        let restored = restore_sealed_roundtrip(&register);
-        assert_eq!(register.register, restored);
-    }
-
-    #[test]
-    fn sealed_restore_refuses_a_structurally_coherent_snapshot_with_a_bad_signature() {
-        let mut register = register();
-        settled_person(&mut register, "alice", APP_A, "user-1");
-        let (signer, verifying) = test_snapshot_authority();
-        let mut sealed = register.seal(&signer).unwrap();
-        sealed.signature_hex = "0".repeat(128);
-        assert!(matches!(
-            IdentityRegister::restore_sealed(&sealed, &verifying).unwrap_err(),
-            IdentityError::SnapshotSignatureInvalid { .. }
-        ));
-    }
-
-    #[test]
-    fn sealed_restore_refuses_a_structurally_coherent_snapshot_with_a_missing_signature() {
-        let mut register = register();
-        settled_person(&mut register, "alice", APP_A, "user-1");
-        let (signer, verifying) = test_snapshot_authority();
-        let mut sealed = register.seal(&signer).unwrap();
-        sealed.signature_hex.clear();
-        assert!(matches!(
-            IdentityRegister::restore_sealed(&sealed, &verifying).unwrap_err(),
-            IdentityError::SnapshotSignatureInvalid { .. }
-        ));
-    }
-
-    #[test]
-    fn sealed_restore_refuses_a_valid_signature_from_the_wrong_key() {
-        let mut register = register();
-        settled_person(&mut register, "alice", APP_A, "user-1");
-        let (signer, _verifying) = test_snapshot_authority();
-        let sealed = register.seal(&signer).unwrap();
-        let wrong = SnapshotVerifyingKey::from_configured_hex(&{
-            let other = SnapshotSigner::from_custody_secret([0x33_u8; 32]);
-            other.verification_key_hex()
-        })
-        .unwrap();
-        assert!(matches!(
-            IdentityRegister::restore_sealed(&sealed, &wrong).unwrap_err(),
-            IdentityError::SnapshotSignatureInvalid { .. }
-        ));
-    }
-
-    #[test]
     fn remediation_idten_05_restore_refuses_membership_tenant_mismatch() {
         let mut register = register();
         let membership = settled_person(&mut register, "alice", APP_A, "user-1");
-        let (signer, verifying) = test_snapshot_authority();
-        let mut snapshot = serde_json::to_value(&*register).unwrap();
-        snapshot["memberships"][membership.as_str()]["tenant"] = serde_json::json!("tenant-two");
-        let bytes = serde_json::to_vec(&snapshot).unwrap();
-        let sealed = SealedRegisterSnapshot {
-            snapshot: bytes.clone(),
-            signature_hex: signer.sign_snapshot(&bytes),
-        };
-        let error = IdentityRegister::restore_sealed(&sealed, &verifying).unwrap_err();
+        // The membership row moved to another tenant, with every row whose tenant follows the
+        // membership moved with it, so only the application's owning tenant disagrees.
+        let mut rows = stored_rows(&register);
+        let binding_keys: Vec<String> = register
+            .bindings
+            .sorted_iter()
+            .filter(|(_, binding)| binding.membership_id == membership)
+            .map(|(id, _)| id.to_string())
+            .collect();
+        for row in &mut rows {
+            let follows = (row.collection == "identity/membership"
+                || row.collection == "identity/recovery-codes")
+                && row.key == membership.as_str()
+                || row.collection == "identity/binding" && binding_keys.contains(&row.key);
+            if !follows {
+                continue;
+            }
+            row.tenant = Some("tenant-two".to_owned());
+            if row.collection == "identity/membership" {
+                let mut value: serde_json::Value =
+                    serde_json::from_slice(row.value.as_deref().unwrap()).unwrap();
+                value["tenant"] = serde_json::json!("tenant-two");
+                row.value = Some(serde_json::to_vec(&value).unwrap());
+            }
+        }
+        let error = load_rows(&register, rows).unwrap_err();
         assert!(
             matches!(error, IdentityError::RestoreInvariantViolated { .. }),
             "{error:?}"
         );
         assert!(
-            error.to_string().contains("tenant"),
+            error
+                .to_string()
+                .contains("tenant does not match the registered application"),
             "tenant mismatch must be named: {error}"
         );
-        let ordinary = restore_sealed_roundtrip(&register);
+        let ordinary = rows_roundtrip(&register);
         assert_whole_state_eq(&register.register, &ordinary);
     }
 
     #[test]
     fn a_restored_register_answers_every_indexed_lookup_like_the_live_one() {
         let (register, shown_codes) = generated_register();
-        let restored = restore_sealed_roundtrip(&register);
+        let restored = rows_roundtrip(&register);
         assert_eq!(restored.indexes(), register.indexes());
         for membership in register
             .memberships
@@ -1090,7 +987,7 @@ mod tests {
         assert!(register.events().len() > 3);
         // Out of order.
         refused_with(
-            restore_signed_forgery(&register, |snapshot| {
+            restore_forged(&register, |snapshot| {
                 let events = snapshot["events"].as_array_mut().unwrap();
                 events.swap(1, 2);
             }),
@@ -1098,7 +995,7 @@ mod tests {
         );
         // A repeated sequence.
         refused_with(
-            restore_signed_forgery(&register, |snapshot| {
+            restore_forged(&register, |snapshot| {
                 let events = snapshot["events"].as_array_mut().unwrap();
                 let repeated = events[1]["sequence"].clone();
                 events[2]["sequence"] = repeated;
@@ -1107,7 +1004,7 @@ mod tests {
         );
         // More than the retention bound.
         refused_with(
-            restore_signed_forgery(&register, |snapshot| {
+            restore_forged(&register, |snapshot| {
                 let template = snapshot["events"][0].clone();
                 let events: Vec<serde_json::Value> = (1..=MAX_RETAINED_IDENTITY_EVENTS as u64 + 1)
                     .map(|sequence| {
@@ -1123,7 +1020,7 @@ mod tests {
             "beyond the bound",
         );
         // The untouched snapshot still restores.
-        restore_signed_forgery(&register, |_| {}).unwrap();
+        restore_forged(&register, |_| {}).unwrap();
     }
 
     #[test]
@@ -1153,31 +1050,31 @@ mod tests {
                 },
             )
             .unwrap();
-        restore_signed_forgery(&register, |_| {}).unwrap();
+        restore_forged(&register, |_| {}).unwrap();
         // The merge forgets its repair: a second split could then run.
         refused_with(
-            restore_signed_forgery(&register, |snapshot| {
+            restore_forged(&register, |snapshot| {
                 snapshot["merges"]["case-merge"]["split_repaired_by"] = serde_json::Value::Null;
             }),
             "split set",
         );
         // The split set forgets the case.
         refused_with(
-            restore_signed_forgery(&register, |snapshot| {
+            restore_forged(&register, |snapshot| {
                 snapshot["splits"] = serde_json::json!([]);
             }),
             "split set",
         );
         // A split case no merge names.
         refused_with(
-            restore_signed_forgery(&register, |snapshot| {
+            restore_forged(&register, |snapshot| {
                 snapshot["splits"] = serde_json::json!(["case-split", "case-stray"]);
             }),
             "split set",
         );
         // Two merges naming one repair.
         refused_with(
-            restore_signed_forgery(&register, |snapshot| {
+            restore_forged(&register, |snapshot| {
                 let mut copy = snapshot["merges"]["case-merge"].clone();
                 copy["case"] = serde_json::json!("case-merge-copy");
                 snapshot["merges"]["case-merge-copy"] = copy;
@@ -1192,7 +1089,7 @@ mod tests {
         let membership = settled_person(&mut register, "alice", APP_A, "user-1");
         let binding = register.live_bindings_of(&membership)[0].clone();
         refused_with(
-            restore_signed_forgery(&register, |snapshot| {
+            restore_forged(&register, |snapshot| {
                 snapshot["bindings"][binding.as_str()]["fenced_by"] =
                     serde_json::json!("departure");
             }),
@@ -1205,109 +1102,7 @@ mod tests {
             register.binding(&binding).unwrap().fenced_by,
             Some(BindingFence::Departure)
         );
-        restore_signed_forgery(&register, |_| {}).unwrap();
-    }
-
-    /// A snapshot as written before the compromise recorder and the fence cause were kept in
-    /// state: neither field exists anywhere.
-    fn strip_legacy_facts(snapshot: &mut serde_json::Value) {
-        for person in snapshot["persons"].as_object_mut().unwrap().values_mut() {
-            person
-                .as_object_mut()
-                .unwrap()
-                .remove("compromise_recorded_by");
-        }
-        for binding in snapshot["bindings"].as_object_mut().unwrap().values_mut() {
-            binding.as_object_mut().unwrap().remove("fenced_by");
-        }
-    }
-
-    fn compromise_sequence(register: &IdentityRegister) -> u64 {
-        register
-            .events()
-            .iter()
-            .rev()
-            .find(|event| {
-                matches!(
-                    &event.kind,
-                    IdentityEventKind::PersonControlChanged { after, .. } if after == "compromised"
-                )
-            })
-            .unwrap()
-            .sequence
-    }
-
-    #[test]
-    fn a_legacy_compromise_restores_with_its_recorder_conflicted() {
-        let mut register = register();
-        login_settled_alice(&mut register);
-        let shown = alice_enrols(&mut register, 1);
-        register
-            .record_compromise(&adjudicator(), &subject("alice"), "account-takeover")
-            .unwrap();
-        let mut restored = restore_signed_forgery(&register, strip_legacy_facts).unwrap();
-        assert_whole_state_eq(&register, &restored);
-        restored
-            .begin_recovery_with_code(&shown[0], RECOVERY_BEGUN_AT)
-            .unwrap();
-        assert_eq!(
-            restored
-                .complete_recovery(&adjudicator(), &subject("alice"), AFTER_QUARANTINE)
-                .unwrap_err(),
-            IdentityError::RecoveryAdjudicatorConflict
-        );
-        restored
-            .complete_recovery(&other_adjudicator(), &subject("alice"), AFTER_QUARANTINE)
-            .unwrap();
-    }
-
-    /// A contest journals a change back to `compromised` under the subject's own session,
-    /// after the compromise it answers. The recorder is still the adjudicator.
-    #[test]
-    fn a_legacy_compromise_recorder_is_not_the_subject_that_contested_its_recovery() {
-        let mut register = register();
-        let membership = login_settled_alice(&mut register);
-        let binding = alice_binding(&register, &membership);
-        let shown = alice_enrols(&mut register, 1);
-        register
-            .record_compromise(&adjudicator(), &subject("alice"), "account-takeover")
-            .unwrap();
-        register
-            .begin_recovery_with_code(&shown[0], RECOVERY_BEGUN_AT)
-            .unwrap();
-        register
-            .transition_binding(
-                &adjudicator(),
-                &binding,
-                BindingTransition::Restore,
-                "provider-account-verified",
-            )
-            .unwrap();
-        let login = register
-            .login_session_capability(fresh_login(&register, APP_A, "sub-alice"), tokens::NOW)
-            .unwrap();
-        register
-            .contest_recovery(&login, RECOVERY_BEGUN_AT + 60)
-            .unwrap();
-        let contest = register.events().iter().rev().find(|event| {
-            matches!(
-                &event.kind,
-                IdentityEventKind::PersonControlChanged { after, .. } if after == "compromised"
-            )
-        });
-        assert_eq!(
-            contest.unwrap().actor.role,
-            IdentityActorRole::SubjectController
-        );
-        let restored = restore_signed_forgery(&register, strip_legacy_facts).unwrap();
-        assert_whole_state_eq(&register, &restored);
-        assert_eq!(
-            restored
-                .person(&subject("alice"))
-                .unwrap()
-                .compromise_recorded_by,
-            Some(adjudicator().actor().actor_ref)
-        );
+        restore_forged(&register, |_| {}).unwrap();
     }
 
     #[test]
@@ -1318,13 +1113,14 @@ mod tests {
         register
             .record_compromise(&adjudicator(), &subject("alice"), "account-takeover")
             .unwrap();
-        let recorded_at = compromise_sequence(&register);
-        let mut restored = restore_signed_forgery(&register, |snapshot| {
-            strip_legacy_facts(snapshot);
-            snapshot["events"]
-                .as_array_mut()
+        // A stored person row that names no recorder for its compromise. Nothing else holds
+        // the fact (no decision reads the journal), so the loaded person's recorder is unknown.
+        let mut restored = load_patched_row(&register, "identity/person", "alice", |person, _| {
+            person
+                .as_object_mut()
                 .unwrap()
-                .retain(|event| event["sequence"].as_u64().unwrap() > recorded_at);
+                .remove("compromise_recorded_by")
+                .unwrap();
         })
         .unwrap();
         assert_eq!(
@@ -1334,7 +1130,7 @@ mod tests {
                 .compromise_recorder(),
             Some(crate::person::CompromiseRecorder::Unknown)
         );
-        assert_eq!(restore_sealed_roundtrip(&restored), restored);
+        assert_eq!(rows_roundtrip(&restored), restored);
         // No recovery begins, so no adjudicator can complete one, and no code is consumed.
         let before = restored.clone();
         assert_eq!(
@@ -1372,79 +1168,5 @@ mod tests {
         restored
             .complete_recovery(&adjudicator(), &subject("alice"), AFTER_QUARANTINE)
             .unwrap();
-    }
-
-    #[test]
-    fn a_legacy_departure_restores_its_fence_and_the_departure_sign_in_works() {
-        let mut register = register();
-        let membership = login_settled_alice(&mut register);
-        let second = alice_links_second(&mut register);
-        let unlink = alice_stepped_up(&register, StepUpAction::Unlink);
-        register.unlink_binding(&unlink, &second).unwrap();
-        let leave = alice_stepped_up(&register, StepUpAction::Leave);
-        register
-            .leave_application(&leave, &subject("alice"), &application(APP_A))
-            .unwrap();
-        let restored = restore_signed_forgery(&register, strip_legacy_facts).unwrap();
-        assert_whole_state_eq(&register, &restored);
-        let departure = restored
-            .login_session_capability(fresh_login(&restored, APP_A, "sub-alice"), tokens::NOW)
-            .unwrap();
-        assert_eq!(departure.class(), SubjectSessionClass::Departure);
-        assert_eq!(departure.membership(), Some(&membership));
-        // The account unlinked before the leave was not fenced by it and earns nothing.
-        assert!(
-            restored
-                .login_session_capability(
-                    fresh_login(&restored, APP_A, "sub-alice-second"),
-                    tokens::NOW
-                )
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn restoring_a_current_snapshot_reseals_to_the_same_bytes() {
-        let (signer, verifying) = test_snapshot_authority();
-        let mut register = register();
-        login_settled_alice(&mut register);
-        settled_person(&mut register, "bob", APP_A, "user-bob");
-        settled_person(&mut register, "carol", APP_B, "user-carol");
-        let quiet = register.seal(&signer).unwrap();
-        register
-            .record_compromise(&adjudicator(), &subject("alice"), "account-takeover")
-            .unwrap();
-        register
-            .leave_as(&subject("bob"), &application(APP_A))
-            .unwrap();
-        let eventful = register.seal(&signer).unwrap();
-        for sealed in [quiet, eventful] {
-            let restored = IdentityRegister::restore_sealed(&sealed, &verifying).unwrap();
-            assert_eq!(restored.seal(&signer).unwrap().snapshot, sealed.snapshot);
-        }
-        assert_whole_state_eq(&register, &restore_sealed_roundtrip(&register));
-    }
-
-    /// R8 phase 2a keeps the legacy sealed snapshot byte-identical. The digest, length and
-    /// signature were captured from this generator with the `BTreeMap`/`VecDeque` register
-    /// (commit `c9c5711`), before the collections became copy-on-write.
-    #[test]
-    fn legacy_seal_bytes_are_those_of_the_ordered_collections() {
-        use sha2::{Digest, Sha256};
-        let register = rich_register();
-        let (signer, verifying) = test_snapshot_authority();
-        let sealed = register.seal(&signer).unwrap();
-        assert_eq!(sealed.snapshot.len(), 199_910);
-        assert_eq!(
-            hex::encode(Sha256::digest(&sealed.snapshot)),
-            "dda8814298927eab465dcc4d67d1dab3f99d39b6951bd22e485df28e7f954996"
-        );
-        assert_eq!(
-            sealed.signature_hex,
-            "e5fe505a8b8ac68705fe703449dc1033890733f4e17c3b93bffd74ad6d22e37a\
-             4cdd446f3420f5cc255d0d36e49c996798d3a12057c4f869fdf039cb0b070d02"
-        );
-        let restored = IdentityRegister::restore_sealed(&sealed, &verifying).unwrap();
-        assert_eq!(restored.seal(&signer).unwrap().snapshot, sealed.snapshot);
     }
 }

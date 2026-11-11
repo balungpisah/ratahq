@@ -87,9 +87,12 @@ boundaries:
   covers the entity rows, and token rows carry their own MAC. The `authority_integrity`
   custody secret is mandatory.
   `Store` composes `ServiceStateStore`, `ContributionLedgerStore`,
-  and `EvidenceV2Store`; engine artifacts and the global journal are the separate
-  `EngineArtifactStore` capability, bounded explicitly where needed. Both adapters
-  implement all four. Each method belongs to one domain trait; concrete adapter
+  and `EvidenceV2Store`; both adapters implement all three, and every method is required
+  (no trait answers "unsupported" on an adapter's behalf). The engine-artifact store
+  (rosters, observation snapshots, manifests, artifacts) and the store-global journal were
+  deleted in R8 phase 6; migration `0012_retire_engine_artifacts_and_global_journal.sql`
+  drops their tables, deletes tenant-less journal rows and makes `journal.tenant_id` and
+  `tenant_sequence` NOT NULL. Each method belongs to one domain trait; concrete adapter
   callers import the trait they use. Contribution, service-state/history and
   evidence contracts have matching private modules in the reference adapter,
   behind the existing root exports and one shared state, mutex and journal.
@@ -101,33 +104,44 @@ boundaries:
   setup; database and schema access policy remains with each environment.
   Shared adapter conformance suites live in
   `ratahq_store::conformance`, compiled only under `cfg(test)` or the non-default
-  `conformance` feature. The sealed service state is one composite (format 10)
-  of four raw components bound by a single length-prefixed signature over their
-  SHA-256 digests and the durable revision: identity, registry, client authority
-  (version 12) and owner grants (version 1). Identity and registry also carry
-  component signatures; client-authority and owner-grant bytes are authenticated
-  by that binding alone. Every owner-presentation grant carries a required
-  identity binding (membership and binding epochs), and owner grants plus their
-  consent revisions live only in the owner-grant component, budgeted apart from
-  the ordinary components. The sealed registration queue in client authority is
-  authoritative (at most 100 pending requests, a seven-day pending lifetime, 200
-  retained decisions); `registration_archives` is the durable applicant-facing
-  record of the same command, written atomically in the same serializable
+  `conformance` feature. Migration `0009_authority_rows.sql` adds `authority_entities`
+  and `authority_tokens`; `0010_authority_head_bound.sql` adds a `NOT VALID` CHECK that
+  holds every later `service_snapshots` write to 4,096 bytes, the bound
+  (`MAX_AUTHORITY_HEAD_BYTES`) the store also checks before writing;
+  `0011_operation_service_revision.sql` stamps every operation receipt with the revision of
+  the commit that wrote it (rows written before it take the maximum `BIGINT`, a value reserved
+  for them: commits stop one revision below it, and start-up refuses such a receipt whatever
+  the head) and indexes `(operator_principal, service_revision)` for the start probe.
+  `ServiceStateStore::commit_authority` applies exact entity inserts, replaces and deletes
+  (replaces and deletes checked against the expected old row MAC), token rows and the head
+  under the revision fence, in the operation's serializable transaction; it journals
+  nothing. The `journal` table is the tenant evidence stream only (its store-wide
+  `"sequence"` column remains as an order, verified by no reader).
+  `authority_snapshot` reads the head and rows from one snapshot. A row is keyed by
+  collection (`identity/…`, `tenancy/…`, `client/…`, `grants/…`) and entity key and
+  carries a schema version, the revision it was written at and its MAC. The head carries the
+  entity count, a keyed tag over the row set and the contribution-chain scalars, plus an
+  Ed25519 attribution signature under `state_binding`
+  ([design](plans/2026-11-10-authority-rows-design.md)).
+  The identity register, the tenancy registry, client authority and owner grants hold their
+  collections in `ratahq-state` `CowMap`/`CowSet`, hand each command's changed rows to the
+  commit and load from rows at start-up; none of them has a sealed snapshot of its own.
+  Every owner-presentation grant carries a required identity binding (membership and binding
+  epochs); a membership holds at most 64 live grants in one application. The registration
+  queue in client authority is authoritative (at most 100 pending requests, a seven-day
+  pending lifetime, 200 retained decisions); `registration_archives` is the durable
+  applicant-facing record of the same command, written atomically in the same serializable
   transaction so status proofs need no service lock. Client authority also keeps
-  `registration_approved_clients`, because archives expire while an
-  approval-created client's origin must stay provable.
-  Authority as rows is in progress ([design](plans/2026-11-10-authority-rows-design.md)).
-  Migration `0009_authority_rows.sql` adds `authority_entities` and `authority_tokens`;
-  `ServiceStateStore::commit_authority` (head row, exact entity inserts/replaces/deletes
-  checked against the expected old row MAC, token rows, in the operation's serializable
-  transaction, no store-global journal append) and `authority_snapshot` (head and rows
-  from one snapshot) exist in both adapters with shared conformance suites, but nothing in
-  `ratahq-service` calls them: the sealed composite above is still the persisted authority.
-  The identity register and the tenancy registry hold their collections in `ratahq-state`
-  `CowMap`/`CowSet` and export rows (`rows`, `take_changes`, a loader), while their sealed
-  snapshots stay byte-identical; client authority and owner grants are not converted yet.
+  `registration_approved_clients`, because archives expire while an approval-created
+  client's origin must stay provable. Per-client fairness bounds cap live tokens
+  (default 1,024) and live assertion-replay entries (default 512); they are the only token
+  and replay bounds, with no global cap. Start-up reads the entity rows first and verifies
+  them, then reads the token rows in pages that must each report the verified head's
+  revision; each token must name a registered client within its verified per-client bound,
+  so only authenticated values bound the read. The retired policy fields `max_tokens` and
+  `max_assertion_replays` are unknown fields: a policy that names them is refused.
   Identity keeps its event journal as a bounded retained window (16,384 newest events,
-  `MAX_RETAINED_IDENTITY_EVENTS`) sealed with the register; no command decides from it.
+  `MAX_RETAINED_IDENTITY_EVENTS`) stored as `identity/event` rows; no command decides from it.
   The owning service holds identity, registry, client authority and owner grants as four
   copy-on-write `Arc` components. Writes and token exchanges remain serialized through the
   owned mutation path. Ordinary reads clone an immutable publication of the last
@@ -187,14 +201,33 @@ boundaries:
   cannot apply; both cases retain snapshot locking and whole-transaction rollback.
   Dispute and operation single-row reads retain no store-revision fence; their fetched row
   may precede or follow an overlapping write, with current authority checked at release.
-- **Startup**: start-up is the only restore. It reads the store's start probe, then the
-  head (format 11, operator, signature, revision), then the entity and token rows in one
-  consistent bounded read; it verifies every row, the set count and digest, the tokens and
-  their per-client bounds, refuses business history above the head revision, and checks the
-  contribution chain head against the head's scalars. Only then does it install and publish.
+- **Startup**: start-up is the only restore. Without the `authority_integrity` secret it
+  refuses (`integrity-secret`) before reading the store. It reads the store's start probe, then
+  the head (format 11, operator, signature, revision), then the entity and token rows in
+  pages: every page must report the verified head's revision; a page at another revision
+  restarts the load from the head the store then holds, three attempts in all, then
+  `store-moved`. It verifies every row, the set count and digest, the tokens and their
+  per-client bounds, then reads the contribution chain head and, as the attempt's last read,
+  the start probe again: the chain head must match the head's scalars and no business
+  history or operation receipt may be above the head revision (judged history, then
+  receipts, then the chain). A failure of these last checks, a chain mismatch included,
+  re-reads the head; a head that moved restarts the load (same three attempts), an
+  unmoved head refuses. The guarantee is exactly: every receipt or history row present when
+  that final probe runs, which is after the last page read, is at or below the verified head;
+  a change after the final probe is outside the start-up check. The probe read before the head
+  refuses as well. Only then does it install and publish.
+  The history and receipt checks (`history-revision`, `operation-revision`) refuse a
+  head-and-rows rollback that left newer history or receipts untouched (a partial restore, or
+  tampering that does not rewrite those tables). They are not proof against an attacker who
+  can write those tables: receipt stamps and receipts carry no MAC, so such an attacker can
+  lower a stamp or forge a receipt. A per-receipt MAC under a key derived from
+  `authority_integrity` is the possible later hardening; it is not built.
   Without a head, any entity row, token row, contribution record, operation receipt or
-  history row refuses the start. A format-10 composite or an earlier row store refuses and
-  names re-initialisation; nothing is migrated.
+  history row refuses the start; there too the deciding probe is read last, after the
+  emptiness reads, and a refusal re-reads the head (a head that appeared is loaded instead). A format-10 composite or an earlier row store refuses and
+  names re-initialisation; nothing is migrated. Each refusal names its check (for example
+  `head-format`, `head-signature`, `head-revision`, `row-mac`, `set-count`, `set-digest`,
+  `history-revision`, `operation-revision`).
   Registration archives and business history are written atomically with each
   live operation, never reconstructed at boot.
   Business-history and registration-archive validators accept only
@@ -216,7 +249,7 @@ boundaries:
   stream, [`journal.rs`](../engine/ratahq-store-postgres/src/journal.rs)) is equal
   before and after. An older concurrent completion cannot replace a newer cached
   revision. Admission and finalize authorization still run per request.
-  Startup and sealed restore establish an empty cache; ordinary authority commits
+  Startup establishes an empty cache; ordinary authority commits
   retain it. Entries have no TTL or eviction and remain until configuration
   replacement, while in-flight requests may retain older Arcs. Cooperative writes
   must advance the journal: same-revision out-of-band payload or key tampering is
@@ -226,7 +259,7 @@ boundaries:
   operator's `ratahq-api evidence admit|transition` all go through `EvidenceIntake`
   ([`evidence_intake.rs`](../engine/ratahq-service/src/evidence_intake.rs)).
   Authorization reads the published read authority; the write takes no service writer
-  lock and is not a sealed-state commit. Each tenant has one in-process
+  lock and is not an authority commit. Each tenant has one in-process
   `DurableEvidenceLedger` handle behind an async mutex, opened lazily by a supervised task
   that a departing request does not cancel; a handle poisoned by an uncertain store commit
   is dropped and reopened from durable truth. A workload submission must be signed over

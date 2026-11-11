@@ -57,8 +57,8 @@
 //! time. A restored history therefore satisfies what a built one does — permitted edges,
 //! continuation from the previous state, strictly increasing effective time, competence and
 //! approvals — and the recorded `current` and `last_effective_at` must be the ones the replay
-//! arrives at rather than whatever the bytes claimed. The declared bound is checked on the legacy
-//! sealed snapshot only; authority rows carry one transition per row and have none.
+//! arrives at rather than whatever the bytes claimed. A history has no length bound: authority
+//! rows carry one transition per row.
 //!
 //! What that does NOT establish is the same thing the live path cannot establish: a named
 //! [`CredentialEpochSignal::NewEpochMinted`] in a snapshot is still only a claim. Replay proves
@@ -130,7 +130,8 @@ impl CredentialEpochSignal {
 /// It exists so that no path into the signal is a derived `Deserialize`. The unit token
 /// `"new-epoch-minted"` is the previous incomplete schema and is refused: a minted signal must
 /// name the epoch. The claim that the named epoch actually exists is checked where the evidence
-/// is, on [`crate::registry::ApplicationRegistry::restore_sealed`].
+/// is, on [`crate::registry::RegistryLoader::finish`] and
+/// [`crate::registry::ApplicationRegistry::check_committable`].
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum CredentialEpochSignalWire {
@@ -409,23 +410,15 @@ pub struct LifecycleHistoryWire {
 impl TryFrom<LifecycleHistoryWire> for LifecycleHistory {
     type Error = TenancyError;
 
-    /// The legacy sealed snapshot's path: the declared bound, then `LifecycleHistory::replay`.
+    /// Replays the transitions: `LifecycleHistory::replay`, as the row loader does.
     fn try_from(wire: LifecycleHistoryWire) -> Result<Self, Self::Error> {
-        if wire.transitions.len() > LifecycleHistory::MAX_TRANSITIONS {
-            return Err(revalidation(format!(
-                "the lifecycle history of {} holds {} transitions, beyond the bound of {}",
-                wire.application,
-                wire.transitions.len(),
-                LifecycleHistory::MAX_TRANSITIONS
-            )));
-        }
         Self::replay(wire)
     }
 }
 
 impl LifecycleHistory {
-    /// Re-establish a history by replaying it. The one validation path for both the legacy
-    /// sealed snapshot and the row loader; the declared bound is the legacy path's alone.
+    /// Re-establish a history by replaying it. The one validation path for both the wire form
+    /// and the row loader.
     ///
     /// The replay is the check. Every transition goes back through the gates of
     /// [`LifecycleHistory::record`] from a fresh `proposed` history, so a restored chain
@@ -452,7 +445,7 @@ impl LifecycleHistory {
             let from = transition.from;
             let to = transition.to;
             let at = transition.effective_at;
-            history.admit(transition).map_err(|error| {
+            history.record(transition).map_err(|error| {
                 revalidation(format!(
                     "the lifecycle history of {application} cannot replay {from} -> {to} at {at}: \
                      {error}"
@@ -475,9 +468,6 @@ impl LifecycleHistory {
         }
         Ok(history)
     }
-    /// The most transitions one application's history may hold.
-    pub const MAX_TRANSITIONS: usize = 1024;
-
     pub fn new(application: ApplicationId) -> Self {
         Self {
             application,
@@ -511,18 +501,7 @@ impl LifecycleHistory {
     /// then the only fallible step left, and a refusal cannot leave the other mutation behind.
     /// `record` still re-applies every one of these: this is a pre-check, not a substitute.
     pub fn check(&self, transition: &LifecycleTransition) -> Result<(), TenancyError> {
-        self.check_bound()?;
         self.check_continuation(transition)
-    }
-
-    fn check_bound(&self) -> Result<(), TenancyError> {
-        if self.transitions.len() >= Self::MAX_TRANSITIONS {
-            return Err(TenancyError::RegistryCapacityExhausted {
-                what: "lifecycle transitions in one application history",
-                limit: Self::MAX_TRANSITIONS,
-            });
-        }
-        Ok(())
     }
 
     fn check_continuation(&self, transition: &LifecycleTransition) -> Result<(), TenancyError> {
@@ -556,26 +535,11 @@ impl LifecycleHistory {
     }
 
     pub fn record(&mut self, transition: LifecycleTransition) -> Result<(), TenancyError> {
-        self.check_bound()?;
-        self.admit(transition)
-    }
-
-    /// Every gate of [`Self::record`] except the declared bound.
-    fn admit(&mut self, transition: LifecycleTransition) -> Result<(), TenancyError> {
         self.check_continuation(&transition)?;
         self.current = transition.to;
         self.last_effective_at = Some(transition.effective_at);
         self.transitions.push(transition);
         Ok(())
-    }
-
-    /// Lets a test build a history beyond the declared bound, to show the row path has none.
-    #[cfg(test)]
-    pub(crate) fn record_beyond_the_bound(
-        &mut self,
-        transition: LifecycleTransition,
-    ) -> Result<(), TenancyError> {
-        self.admit(transition)
     }
 }
 
@@ -968,50 +932,6 @@ mod tests {
                 what: "approvals on one lifecycle transition",
                 limit: RecordedApprovals::MAX,
             })
-        );
-    }
-
-    #[test]
-    fn a_history_refuses_to_grow_past_its_bound() {
-        let mut history = LifecycleHistory::new(application());
-        let mut at = 1u64;
-        // active <-> restricted is the only edge pair that can be walked indefinitely.
-        assert_eq!(
-            history.record(well_formed(State::Proposed, State::InReview, at)),
-            Ok(())
-        );
-        at += 1;
-        assert_eq!(
-            history.record(well_formed(State::InReview, State::Active, at)),
-            Ok(())
-        );
-        while history.transitions().len() < LifecycleHistory::MAX_TRANSITIONS {
-            at += 1;
-            let from = history.current_state();
-            let to = if from == State::Active {
-                State::Restricted
-            } else {
-                State::Active
-            };
-            assert_eq!(history.record(well_formed(from, to, at)), Ok(()));
-        }
-        at += 1;
-        let from = history.current_state();
-        let to = if from == State::Active {
-            State::Restricted
-        } else {
-            State::Active
-        };
-        assert_eq!(
-            history.record(well_formed(from, to, at)),
-            Err(TenancyError::RegistryCapacityExhausted {
-                what: "lifecycle transitions in one application history",
-                limit: LifecycleHistory::MAX_TRANSITIONS,
-            })
-        );
-        assert_eq!(
-            history.transitions().len(),
-            LifecycleHistory::MAX_TRANSITIONS
         );
     }
 

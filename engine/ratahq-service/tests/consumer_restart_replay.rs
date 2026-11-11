@@ -38,9 +38,9 @@ use ratahq_service::{
 };
 use ratahq_store::{
     AtomicServiceOperationOutcome, ContributionChainHead, ContributionLedgerStore,
-    ContributionRecordKind, EngineArtifactStore, EvidenceV2Store, InMemoryStore, OperationKey,
-    OperationRecord, SealedServiceSnapshot, ServiceOperationWrite, ServiceStateStore,
-    SnapshotRevision, StoreError, StoredContributionRecord, StoredServiceSnapshot,
+    ContributionRecordKind, EvidenceV2Store, InMemoryStore, OperationKey, OperationRecord,
+    ServiceStateStore, SnapshotRevision, StoreError, StoredContributionRecord,
+    StoredServiceSnapshot,
 };
 use ratahq_tenancy::{
     GenesisDeploymentId, GenesisIdentity, GenesisRegistryPlan,
@@ -98,6 +98,7 @@ struct SharedStore {
     /// When set, every read of the head and the authority rows returns this view, as an
     /// adversary who rewrote those tables between processes would leave them.
     presented: Arc<Mutex<Option<ratahq_store::AuthoritySnapshot>>>,
+    presented_pages: Arc<Mutex<common::PresentedPages>>,
 }
 
 impl Default for SharedStore {
@@ -122,6 +123,7 @@ impl Default for SharedStore {
             writes_committed: Arc::new(tokio::sync::Semaphore::new(0)),
             ack_release: Arc::new(tokio::sync::Semaphore::new(0)),
             presented: Arc::new(Mutex::new(None)),
+            presented_pages: Arc::new(Mutex::new(common::PresentedPages::default())),
         }
     }
 }
@@ -256,38 +258,6 @@ impl ServiceStateStore for SharedStore {
             .await
     }
 
-    async fn put_service_snapshot(
-        &self,
-        operator: &OperatorPrincipal,
-        snapshot: &SealedServiceSnapshot,
-        expected: Option<SnapshotRevision>,
-    ) -> Result<SnapshotRevision, StoreError> {
-        if self.block_service_put.load(Ordering::SeqCst) {
-            pending::<()>().await;
-        }
-        if self.fail_before_commit.swap(false, Ordering::SeqCst) {
-            return Err(StoreError::NotCommitted {
-                reason: "injected pre-commit complete-state failure".to_owned(),
-            });
-        }
-        let revision = self
-            .inner
-            .put_service_snapshot(operator, snapshot, expected)
-            .await?;
-        self.hold_acknowledgement(true).await;
-        if self.fail_after_service_put.swap(false, Ordering::SeqCst) {
-            if self
-                .fail_reads_after_service_put
-                .swap(false, Ordering::SeqCst)
-            {
-                self.fail_service_reads.store(true, Ordering::SeqCst);
-            }
-            return Err(StoreError::Backend {
-                reason: "injected lost complete-state acknowledgement".to_owned(),
-            });
-        }
-        Ok(revision)
-    }
     async fn get_service_snapshot(
         &self,
         operator: &OperatorPrincipal,
@@ -302,82 +272,8 @@ impl ServiceStateStore for SharedStore {
         }
         self.inner.get_service_snapshot(operator).await
     }
-    async fn put_service_snapshot_and_operation(
-        &self,
-        operator: &OperatorPrincipal,
-        write: ServiceOperationWrite<'_>,
-    ) -> Result<AtomicServiceOperationOutcome, StoreError> {
-        if self.block_service_put.load(Ordering::SeqCst) {
-            pending::<()>().await;
-        }
-        if self.fail_before_commit.swap(false, Ordering::SeqCst) {
-            return Err(StoreError::NotCommitted {
-                reason: "injected pre-commit atomic failure".to_owned(),
-            });
-        }
-        let outcome = self
-            .inner
-            .put_service_snapshot_and_operation(operator, write)
-            .await?;
-        self.hold_acknowledgement(matches!(
-            outcome,
-            AtomicServiceOperationOutcome::Committed { .. }
-        ))
-        .await;
-        if self.fail_after_service_put.swap(false, Ordering::SeqCst) {
-            if self
-                .fail_reads_after_service_put
-                .swap(false, Ordering::SeqCst)
-            {
-                self.fail_service_reads.store(true, Ordering::SeqCst);
-            }
-            return Err(StoreError::Backend {
-                reason: "injected lost atomic acknowledgement".to_owned(),
-            });
-        }
-        Ok(outcome)
-    }
-
-    async fn put_service_snapshot_and_operation_with_history(
-        &self,
-        operator: &OperatorPrincipal,
-        write: ServiceOperationWrite<'_>,
-        history: &ratahq_store::BusinessHistoryWrite,
-    ) -> Result<AtomicServiceOperationOutcome, StoreError> {
-        if self.block_service_put.load(Ordering::SeqCst) {
-            pending::<()>().await;
-        }
-        if self.fail_before_commit.swap(false, Ordering::SeqCst) {
-            return Err(StoreError::NotCommitted {
-                reason: "injected pre-commit atomic failure".to_owned(),
-            });
-        }
-        let outcome = self
-            .inner
-            .put_service_snapshot_and_operation_with_history(operator, write, history)
-            .await?;
-        self.hold_acknowledgement(matches!(
-            outcome,
-            AtomicServiceOperationOutcome::Committed { .. }
-        ))
-        .await;
-        if self.fail_after_service_put.swap(false, Ordering::SeqCst) {
-            if self
-                .fail_reads_after_service_put
-                .swap(false, Ordering::SeqCst)
-            {
-                self.fail_service_reads.store(true, Ordering::SeqCst);
-            }
-            return Err(StoreError::Backend {
-                reason: "injected lost atomic acknowledgement".to_owned(),
-            });
-        }
-        Ok(outcome)
-    }
-
-    /// The service's one commit path (R8 phases 4 and 5), with the same injection points as the
-    /// legacy write methods above: block, a proven pre-commit failure, a held acknowledgement
-    /// and a lost acknowledgement after the inner commit.
+    /// The service's one commit path, with every injection point: block, a proven pre-commit
+    /// failure, a held acknowledgement and a lost acknowledgement after the inner commit.
     async fn commit_authority(
         &self,
         operator: &OperatorPrincipal,
@@ -440,6 +336,12 @@ impl ServiceStateStore for SharedStore {
         after: Option<&ratahq_store::EntityKey>,
         limit: usize,
     ) -> Result<ratahq_store::AuthorityEntityPage, StoreError> {
+        if let Some(view) = self.presented.lock().as_ref() {
+            return Ok(self
+                .presented_pages
+                .lock()
+                .entities(view, after.is_none(), limit));
+        }
         self.inner
             .authority_entities_page(operator, after, limit)
             .await
@@ -451,6 +353,12 @@ impl ServiceStateStore for SharedStore {
         after: Option<&str>,
         limit: usize,
     ) -> Result<ratahq_store::AuthorityTokenPage, StoreError> {
+        if let Some(view) = self.presented.lock().as_ref() {
+            return Ok(self
+                .presented_pages
+                .lock()
+                .tokens(view, after.is_none(), limit));
+        }
         self.inner
             .authority_tokens_page(operator, after, limit)
             .await
@@ -513,13 +421,102 @@ impl ServiceStateStore for SharedStore {
             .registration_archives(operator, application_id, key_id, verifying_key)
             .await
     }
-    async fn put_registration_archive(
+    async fn business_history(
         &self,
-        operator: &OperatorPrincipal,
-        archive: &ratahq_store::RegistrationArchiveRecord,
-    ) -> Result<(), StoreError> {
-        self.archive_scan()?;
-        self.inner.put_registration_archive(operator, archive).await
+        operator: &ratahq_engine::OperatorPrincipal,
+        query: &ratahq_store::BusinessHistoryQuery,
+    ) -> Result<ratahq_store::BusinessHistoryPage, ratahq_store::StoreError> {
+        self.inner.business_history(operator, query).await
+    }
+
+    async fn put_status_challenge(
+        &self,
+        operator: &ratahq_engine::OperatorPrincipal,
+        challenge: &ratahq_store::StatusChallengeRecord,
+    ) -> Result<(), ratahq_store::StoreError> {
+        self.inner.put_status_challenge(operator, challenge).await
+    }
+
+    async fn consume_status_challenge(
+        &self,
+        operator: &ratahq_engine::OperatorPrincipal,
+        challenge_id: &str,
+        now_unix_seconds: u64,
+    ) -> Result<Option<ratahq_store::StatusChallengeRecord>, ratahq_store::StoreError> {
+        self.inner
+            .consume_status_challenge(operator, challenge_id, now_unix_seconds)
+            .await
+    }
+
+    async fn get_status_challenge(
+        &self,
+        operator: &ratahq_engine::OperatorPrincipal,
+        challenge_id: &str,
+    ) -> Result<Option<ratahq_store::StatusChallengeRecord>, ratahq_store::StoreError> {
+        self.inner
+            .get_status_challenge(operator, challenge_id)
+            .await
+    }
+
+    async fn put_subject_session(
+        &self,
+        operator: &ratahq_engine::OperatorPrincipal,
+        session: &ratahq_store::SubjectSessionRecord,
+    ) -> Result<(), ratahq_store::StoreError> {
+        self.inner.put_subject_session(operator, session).await
+    }
+
+    async fn get_subject_session(
+        &self,
+        operator: &ratahq_engine::OperatorPrincipal,
+        verifier: &str,
+    ) -> Result<Option<ratahq_store::SubjectSessionRecord>, ratahq_store::StoreError> {
+        self.inner.get_subject_session(operator, verifier).await
+    }
+
+    async fn touch_subject_session(
+        &self,
+        operator: &ratahq_engine::OperatorPrincipal,
+        verifier: &str,
+        last_used_at_unix_seconds: u64,
+    ) -> Result<bool, ratahq_store::StoreError> {
+        self.inner
+            .touch_subject_session(operator, verifier, last_used_at_unix_seconds)
+            .await
+    }
+
+    async fn revoke_subject_session(
+        &self,
+        operator: &ratahq_engine::OperatorPrincipal,
+        verifier: &str,
+        reason: &str,
+        now_unix_seconds: u64,
+    ) -> Result<bool, ratahq_store::StoreError> {
+        self.inner
+            .revoke_subject_session(operator, verifier, reason, now_unix_seconds)
+            .await
+    }
+
+    async fn revoke_subject_session_family(
+        &self,
+        operator: &ratahq_engine::OperatorPrincipal,
+        family: &str,
+        reason: &str,
+        now_unix_seconds: u64,
+    ) -> Result<u64, ratahq_store::StoreError> {
+        self.inner
+            .revoke_subject_session_family(operator, family, reason, now_unix_seconds)
+            .await
+    }
+
+    async fn purge_subject_sessions(
+        &self,
+        operator: &ratahq_engine::OperatorPrincipal,
+        before_unix_seconds: u64,
+    ) -> Result<u64, ratahq_store::StoreError> {
+        self.inner
+            .purge_subject_sessions(operator, before_unix_seconds)
+            .await
     }
 }
 
@@ -632,9 +629,150 @@ impl ContributionLedgerStore for SharedStore {
         }
         result
     }
+
+    async fn contribution_scope_claims(
+        &self,
+        operator: &ratahq_engine::OperatorPrincipal,
+        scope_key: &str,
+        limit: u16,
+    ) -> Result<Vec<ratahq_store::StoredContributionRecord>, ratahq_store::StoreError> {
+        self.inner
+            .contribution_scope_claims(operator, scope_key, limit)
+            .await
+    }
 }
 
-impl EvidenceV2Store for SharedStore {}
+impl EvidenceV2Store for SharedStore {
+    async fn put_evidence_record(
+        &self,
+        envelope: &ratahq_store::EvidenceRecordEnvelope,
+    ) -> Result<ratahq_store::EvidencePutOutcome, ratahq_store::StoreError> {
+        self.inner.put_evidence_record(envelope).await
+    }
+
+    async fn get_evidence_record(
+        &self,
+        tenant_id: &str,
+        record_kind: &str,
+        record_id: &str,
+    ) -> Result<Option<ratahq_store::StoredEvidenceRecord>, ratahq_store::StoreError> {
+        self.inner
+            .get_evidence_record(tenant_id, record_kind, record_id)
+            .await
+    }
+
+    async fn list_evidence_records(
+        &self,
+        tenant_id: &str,
+    ) -> Result<Vec<ratahq_store::StoredEvidenceRecord>, ratahq_store::StoreError> {
+        self.inner.list_evidence_records(tenant_id).await
+    }
+
+    async fn list_evidence_record_coordinates(
+        &self,
+        tenant_id: &str,
+    ) -> Result<Vec<ratahq_store::StoredEvidenceRecordCoordinate>, ratahq_store::StoreError> {
+        self.inner.list_evidence_record_coordinates(tenant_id).await
+    }
+
+    async fn put_evidence_transition(
+        &self,
+        envelope: &ratahq_store::EvidenceTransitionEnvelope,
+    ) -> Result<ratahq_store::EvidencePutOutcome, ratahq_store::StoreError> {
+        self.inner.put_evidence_transition(envelope).await
+    }
+
+    async fn get_evidence_transition(
+        &self,
+        tenant_id: &str,
+        transition_id: &str,
+    ) -> Result<Option<ratahq_store::StoredEvidenceTransition>, ratahq_store::StoreError> {
+        self.inner
+            .get_evidence_transition(tenant_id, transition_id)
+            .await
+    }
+
+    async fn list_evidence_transitions(
+        &self,
+        tenant_id: &str,
+    ) -> Result<Vec<ratahq_store::StoredEvidenceTransition>, ratahq_store::StoreError> {
+        self.inner.list_evidence_transitions(tenant_id).await
+    }
+
+    async fn list_evidence_transition_coordinates(
+        &self,
+        tenant_id: &str,
+    ) -> Result<Vec<ratahq_store::StoredEvidenceTransitionCoordinate>, ratahq_store::StoreError>
+    {
+        self.inner
+            .list_evidence_transition_coordinates(tenant_id)
+            .await
+    }
+
+    async fn erase_evidence_record(
+        &self,
+        request: &ratahq_store::EvidenceErasureRequest,
+    ) -> Result<(), ratahq_store::StoreError> {
+        self.inner.erase_evidence_record(request).await
+    }
+
+    async fn get_evidence_delivery(
+        &self,
+        delivery: &ratahq_store::EvidenceDeliveryKey,
+    ) -> Result<Option<String>, ratahq_store::StoreError> {
+        self.inner.get_evidence_delivery(delivery).await
+    }
+
+    async fn list_evidence_deliveries(
+        &self,
+        tenant_id: &str,
+    ) -> Result<
+        std::collections::BTreeMap<ratahq_store::EvidenceDeliveryKey, String>,
+        ratahq_store::StoreError,
+    > {
+        self.inner.list_evidence_deliveries(tenant_id).await
+    }
+
+    async fn put_continuity_roster(
+        &self,
+        tenant_id: &str,
+        roster: &ratahq_store::SealedContinuityRoster,
+        expected: Option<ratahq_store::SnapshotRevision>,
+    ) -> Result<ratahq_store::SnapshotRevision, ratahq_store::StoreError> {
+        self.inner
+            .put_continuity_roster(tenant_id, roster, expected)
+            .await
+    }
+
+    async fn get_continuity_roster(
+        &self,
+        tenant_id: &str,
+    ) -> Result<Option<ratahq_store::StoredContinuityRoster>, ratahq_store::StoreError> {
+        self.inner.get_continuity_roster(tenant_id).await
+    }
+
+    async fn tenant_journal(
+        &self,
+        tenant_id: &str,
+        after_tenant_sequence: u64,
+        limit: usize,
+    ) -> Result<Vec<ratahq_store::TenantJournalRecord>, ratahq_store::StoreError> {
+        self.inner
+            .tenant_journal(tenant_id, after_tenant_sequence, limit)
+            .await
+    }
+
+    async fn tenant_journal_high_water(
+        &self,
+        tenant_id: &str,
+    ) -> Result<u64, ratahq_store::StoreError> {
+        self.inner.tenant_journal_high_water(tenant_id).await
+    }
+
+    async fn tenant_journal_head(&self, tenant_id: &str) -> Result<u64, ratahq_store::StoreError> {
+        self.inner.tenant_journal_head(tenant_id).await
+    }
+}
 
 fn plan() -> GenesisRegistryPlan {
     let credential = CredentialReference::new("credential-management-v1").unwrap();
@@ -697,10 +835,8 @@ fn config() -> ServiceConfig {
         ),
         handle_key: HandleDerivationKey::new("complete-state-handle-key").unwrap(),
         custody: CustodyMaterial {
-            identity_snapshot: [1; 32],
             history_cursor_secret: [4; 32],
             state_binding: [5; 32],
-            registry_snapshot: [6; 32],
             evidence: ratahq_service::EvidenceCustodyMaterial::default(),
             authority_integrity: Some([7; 32]),
         },
@@ -866,8 +1002,6 @@ fn initial_management_authority() -> InitialManagementAuthority {
             idempotency_max_age_seconds: 600,
             idempotency_max_future_skew_seconds: 10,
             replay_horizon_seconds: 610,
-            max_assertion_replays: 128,
-            max_tokens: 128,
             max_live_assertions_per_client:
                 ratahq_service::client_auth::DEFAULT_MAX_LIVE_ASSERTIONS_PER_CLIENT,
             max_live_tokens_per_client:
@@ -1534,7 +1668,8 @@ async fn a_consumer_write_proven_not_committed_is_retryable_without_poisoning() 
         .unwrap()
         .unwrap();
     let revision_before = fixture.service.revision();
-    let journal_before = store.inner.journal_high_water().await.unwrap();
+    // Receipts and history are what a committed write adds besides the head.
+    let probe_before = store.inner.authority_start_probe(&operator).await.unwrap();
 
     store.fail_before_commit.store(true, Ordering::SeqCst);
     let manager = fixture.manager.clone();
@@ -1559,9 +1694,9 @@ async fn a_consumer_write_proven_not_committed_is_retryable_without_poisoning() 
         "a write proven not committed leaves durable state untouched"
     );
     assert_eq!(
-        store.inner.journal_high_water().await.unwrap(),
-        journal_before,
-        "a write proven not committed appends nothing"
+        store.inner.authority_start_probe(&operator).await.unwrap(),
+        probe_before,
+        "a write proven not committed appends no receipt and no history"
     );
     // The checkpoint is what serves: the disable did not take effect, so the consumer's token
     // still authorizes its receipt read.
@@ -1589,10 +1724,17 @@ async fn a_consumer_write_proven_not_committed_is_retryable_without_poisoning() 
         fixture.service.revision(),
         revision_before.map(|revision| SnapshotRevision(revision.0 + 1))
     );
+    let probe_after = store.inner.authority_start_probe(&operator).await.unwrap();
     assert_eq!(
-        store.inner.journal_high_water().await.unwrap(),
-        journal_before,
-        "authority commits do not append to the store-global journal"
+        probe_after.operation_max_revision,
+        fixture.service.revision(),
+        "the retried write commits exactly once, its receipt at the new revision"
+    );
+    assert!(
+        probe_before
+            .operation_max_revision
+            .is_none_or(|before| Some(before) < probe_after.operation_max_revision),
+        "the refused attempt left no receipt at the retried revision"
     );
     assert_eq!(
         store

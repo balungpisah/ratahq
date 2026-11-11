@@ -143,10 +143,8 @@ fn config() -> ServiceConfig {
         ),
         handle_key: HandleDerivationKey::new("consumer-path-handle-key").unwrap(),
         custody: CustodyMaterial {
-            identity_snapshot: [1; 32],
             history_cursor_secret: [4; 32],
             state_binding: [5; 32],
-            registry_snapshot: [6; 32],
             evidence: ratahq_service::EvidenceCustodyMaterial::default(),
             authority_integrity: Some([0xa1; 32]),
         },
@@ -297,8 +295,6 @@ fn initial_authority() -> InitialManagementAuthority {
             idempotency_max_age_seconds: 600,
             idempotency_max_future_skew_seconds: 10,
             replay_horizon_seconds: 610,
-            max_assertion_replays: 128,
-            max_tokens: 128,
             max_live_assertions_per_client:
                 ratahq_service::client_auth::DEFAULT_MAX_LIVE_ASSERTIONS_PER_CLIENT,
             max_live_tokens_per_client:
@@ -1392,8 +1388,6 @@ fn share_policy(
         idempotency_max_age_seconds: 600,
         idempotency_max_future_skew_seconds: 10,
         replay_horizon_seconds: 610,
-        max_assertion_replays: 128,
-        max_tokens: 128,
         max_live_assertions_per_client,
         max_live_tokens_per_client,
     }
@@ -3563,10 +3557,17 @@ async fn registration_management_is_scoped_before_decisions_and_receipt_replay()
             .unwrap();
         let request_id = &filed.result.request_id;
         let before = store.get_service_snapshot(&operator).await.unwrap();
-        let receipts = store
-            .list_operations_for_history_backfill(&operator, None, None, 100)
-            .await
-            .unwrap();
+        // Any receipt a refused decision wrote would move the probe's receipt maximum.
+        let receipts = store.authority_start_probe(&operator).await.unwrap();
+        // Every stored receipt of every operator, every field: a stray, removed or rewritten
+        // receipt is seen whatever its revision.
+        let all_receipts = store.operations_for_test().unwrap();
+        assert!(
+            all_receipts
+                .iter()
+                .any(|row| row.record.operation_id == own.result.operation_id),
+            "the witness holds the receipts written so far"
+        );
         let archive = store
             .get_registration_archive(&operator, request_id)
             .await
@@ -3638,12 +3639,10 @@ async fn registration_management_is_scoped_before_decisions_and_receipt_replay()
         }
         assert_eq!(store.get_service_snapshot(&operator).await.unwrap(), before);
         assert_eq!(
-            store
-                .list_operations_for_history_backfill(&operator, None, None, 100)
-                .await
-                .unwrap(),
+            store.authority_start_probe(&operator).await.unwrap(),
             receipts
         );
+        assert_eq!(store.operations_for_test().unwrap(), all_receipts);
         assert_eq!(
             store
                 .get_registration_archive(&operator, request_id)
@@ -5752,7 +5751,7 @@ async fn retained_grants_stay_inside_their_partition_through_seal_and_restart() 
         .await
         .unwrap()
         .unwrap();
-    assert!(head.snapshot.snapshot_bytes.len() <= ratahq_store::MAX_SERVICE_SNAPSHOT_BYTES);
+    assert!(head.snapshot.snapshot_bytes.len() <= ratahq_store::MAX_AUTHORITY_HEAD_BYTES);
     // Restart loads the rows through the component loaders: the same quotas, ledgers and
     // keys are re-proven before authority is usable again, and the live state is identical.
     let mut restarted = PersistedService::start(config(), store).await.unwrap();

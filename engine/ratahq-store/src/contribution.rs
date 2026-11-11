@@ -400,31 +400,19 @@ pub fn contribution_chain_step_sha256(
 }
 
 /// Domain sub-trait for append-only contribution records and Passport projection reads.
-/// Every method defaults to a fail-closed refusal, so a store that does not implement the
-/// contribution ledger refuses reads rather than reporting an empty ledger.
 pub trait ContributionLedgerStore: Send + Sync {
     /// Read the operator's complete append-only contribution ledger in sequence order,
     /// refusing byte-digest, sequence-continuity or per-row chain-head mismatches.
     fn list_contribution_records(
         &self,
         operator: &OperatorPrincipal,
-    ) -> impl Future<Output = Result<Vec<StoredContributionRecord>, StoreError>> + Send {
-        async move {
-            let _ = (self, operator);
-            Err(contribution_ledger_unsupported())
-        }
-    }
+    ) -> impl Future<Output = Result<Vec<StoredContributionRecord>, StoreError>> + Send;
 
     /// Read the last contribution row's head after verifying its byte digest.
     fn contribution_chain_head(
         &self,
         operator: &OperatorPrincipal,
-    ) -> impl Future<Output = Result<Option<ContributionChainHead>, StoreError>> + Send {
-        async move {
-            let _ = (self, operator);
-            Err(contribution_ledger_unsupported())
-        }
-    }
+    ) -> impl Future<Output = Result<Option<ContributionChainHead>, StoreError>> + Send;
 
     /// Read the highest-sequence row for this identity, verifying its byte digest.
     fn latest_contribution_record(
@@ -432,12 +420,7 @@ pub trait ContributionLedgerStore: Send + Sync {
         operator: &OperatorPrincipal,
         kind: ContributionRecordKind,
         record_key: &str,
-    ) -> impl Future<Output = Result<Option<StoredContributionRecord>, StoreError>> + Send {
-        async move {
-            let _ = (self, operator, kind, record_key);
-            Err(contribution_ledger_unsupported())
-        }
-    }
+    ) -> impl Future<Output = Result<Option<StoredContributionRecord>, StoreError>> + Send;
 
     /// Read the lowest-sequence row in this scope, verifying its byte digest.
     fn first_contribution_record_in_scope(
@@ -445,12 +428,7 @@ pub trait ContributionLedgerStore: Send + Sync {
         operator: &OperatorPrincipal,
         kind: ContributionRecordKind,
         scope_key: &str,
-    ) -> impl Future<Output = Result<Option<StoredContributionRecord>, StoreError>> + Send {
-        async move {
-            let _ = (self, operator, kind, scope_key);
-            Err(contribution_ledger_unsupported())
-        }
-    }
+    ) -> impl Future<Output = Result<Option<StoredContributionRecord>, StoreError>> + Send;
 
     /// The person's own self-view read (`docs/plans/end-person-authentication.md`, Self-view):
     /// the latest version of every claim in exactly one scope, whatever its grant, purpose,
@@ -464,12 +442,7 @@ pub trait ContributionLedgerStore: Send + Sync {
         operator: &OperatorPrincipal,
         scope_key: &str,
         limit: u16,
-    ) -> impl Future<Output = Result<Vec<StoredContributionRecord>, StoreError>> + Send {
-        async move {
-            let _ = (self, operator, scope_key, limit);
-            Err(contribution_ledger_unsupported())
-        }
-    }
+    ) -> impl Future<Output = Result<Vec<StoredContributionRecord>, StoreError>> + Send;
 
     /// Select latest claim versions in one coherent snapshot. Match scope, grant, purpose,
     /// recipient and overlapping consent period before checking eligibility. Confidential
@@ -483,20 +456,7 @@ pub trait ContributionLedgerStore: Send + Sync {
         &self,
         operator: &OperatorPrincipal,
         query: &ContributionProjectionQuery,
-    ) -> impl Future<Output = Result<ContributionProjectionPage, StoreError>> + Send {
-        async move {
-            let _ = (self, operator, query);
-            Err(contribution_ledger_unsupported())
-        }
-    }
-}
-
-/// The fail-closed default for stores that do not implement the contribution ledger:
-/// refusing, never reporting an empty ledger.
-fn contribution_ledger_unsupported() -> StoreError {
-    StoreError::Backend {
-        reason: "contribution ledger is not supported by this store implementation".to_owned(),
-    }
+    ) -> impl Future<Output = Result<ContributionProjectionPage, StoreError>> + Send;
 }
 
 #[cfg(test)]

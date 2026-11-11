@@ -16,8 +16,8 @@
 //!   registry remembers that the tenant held its application, and refuses a second one forever,
 //!   not only while the first lives. The lower bound is enforced at the persistence boundary:
 //!   between tenant creation and application registration the tenant necessarily lacks its
-//!   application, and that transient state is legal in memory — but `seal` refuses to produce
-//!   a snapshot while any singleton tenant still awaits its application, so such a state is
+//!   application, and that transient state is legal in memory — but a commit's rows are refused
+//!   while any singleton tenant still awaits its application, so such a state is
 //!   never persisted.
 //! - **A successor inherits nothing.** Not credentials, not attempt coordinates. The
 //!   predecessor link is provenance and confers no authority.
@@ -38,8 +38,8 @@
 //! - **Only this owner's genesis transition is here.** [`ApplicationRegistry::stage_genesis_registry`] installs
 //!   and dispositions the exact tenancy plan. The owning service still owes private capability
 //!   validation, cross-owner quarantine/visibility, handoff, and durable persistence.
-//! - **No store, no revision race, no concurrency.** Sealing serialises one process's memory;
-//!   the owning service persists it and fences revisions. The contract's strong-consistency
+//! - **No store, no revision race, no concurrency.** The rows describe one process's memory;
+//!   the owning service persists them and fences revisions. The contract's strong-consistency
 //!   promise is a property of that store.
 //! - **No quota enforcement.** Ceilings are recorded and readable; nothing meters against them.
 
@@ -63,23 +63,7 @@ use crate::{
         is_reactivation,
     },
     record::{ApplicationRecord, QuotaProfile, TenantRecord},
-    snapshot::{
-        RegistrySnapshotDocument, RegistrySnapshotSigner, RegistrySnapshotVerifyingKey,
-        SealedRegistrySnapshot, decode_document,
-    },
 };
-
-/// The most tenants one registry holds.
-pub const MAX_TENANTS: usize = 10_000;
-/// The most application identifiers one registry ever holds: live applications and tombstones
-/// together. It is the registry's one application capacity.
-///
-/// A tombstoned identifier keeps its reservation and its credential history for the registry's
-/// whole lifetime — its credential references are never reusable, and a successor's
-/// inheritance check reads them — so this bounds registrations over the registry's lifetime,
-/// not only the live count. Each registration records exactly one replay attempt and each
-/// identifier exactly one credential-ledger entry, so neither can outgrow it.
-pub const MAX_APPLICATION_IDENTIFIERS: usize = 4_096;
 
 /// What resolving a credential reference found: one outcome per lifecycle state family.
 ///
@@ -419,9 +403,9 @@ impl ApplicationRegistry {
     ///
     /// The contract says such a tenant owns *exactly* one application. The lower bound cannot
     /// be enforced at tenant registration — the tenant necessarily exists for a moment before
-    /// its application does — so that window remains real, but only in memory: [`Self::seal`]
-    /// refuses to produce a snapshot while this list is non-empty, so a state lacking the
-    /// application is never persisted. A tenant whose application was tombstoned is NOT
+    /// its application does — so that window remains real, but only in memory:
+    /// [`Self::check_committable`] refuses the commit's rows while this list is non-empty, so a
+    /// state lacking the application is never persisted. A tenant whose application was tombstoned is NOT
     /// waiting: it held its one application, and the lifetime upper bound in
     /// [`Self::register_application`] refuses it a second.
     pub fn singleton_tenants_without_an_application(&self) -> Vec<TenantId> {
@@ -443,12 +427,6 @@ impl ApplicationRegistry {
             if registry.tenants.contains_key(record.tenant()) {
                 return Err(TenancyError::TenantAlreadyExists {
                     tenant: record.tenant().clone(),
-                });
-            }
-            if registry.tenants.len() >= MAX_TENANTS {
-                return Err(TenancyError::RegistryCapacityExhausted {
-                    what: "tenants",
-                    limit: MAX_TENANTS,
                 });
             }
             registry.tenants.insert(record.tenant().clone(), record);
@@ -575,15 +553,6 @@ impl ApplicationRegistry {
             return Err(TenancyError::SingletonTenantAlreadyHeldItsApplication {
                 tenant: tenant.tenant().clone(),
                 held: held.clone(),
-            });
-        }
-
-        // The one capacity, proved before installation. Attempts and ledger entries are one
-        // per identifier, so this also proves their room.
-        if self.applications.len() + self.tombstones.len() >= MAX_APPLICATION_IDENTIFIERS {
-            return Err(TenancyError::RegistryCapacityExhausted {
-                what: "application identifiers",
-                limit: MAX_APPLICATION_IDENTIFIERS,
             });
         }
 
@@ -752,8 +721,8 @@ impl ApplicationRegistry {
             }
             self.tombstones.insert(application.clone());
             // A singleton tenant's ownership entry must go with its application, or the
-            // registry seals a snapshot recording an owner for an application it no longer
-            // holds — which its own restore refuses to load.
+            // registry commits a singleton row recording an owner for an application it no
+            // longer holds — which its own loader refuses.
             self.singleton_owner
                 .retain(|_, owned| owned != &application);
         }
@@ -934,23 +903,24 @@ impl ApplicationRegistry {
         })
     }
 
-    /// Write the canonical snapshot without cloning the registry or signing it.
+    /// Write the canonical serialized form without cloning the registry.
     pub fn write_snapshot(&self, writer: impl std::io::Write) -> serde_json::Result<()> {
         serde_json::to_writer(writer, self)
     }
 
-    // -- sealing -------------------------------------------------------------------------
+    // -- committing ----------------------------------------------------------------------
 
-    /// Seal the whole registry under a custody-held key.
+    /// The checks a registry must pass before its rows are committed. [`Self::rows`] and
+    /// [`Self::take_changes_with_base`] (the export and the change capture a commit writes) run
+    /// them first, so no commit captures a state the loader would refuse.
     ///
     /// The singleton lower bound is enforced here, at the persistence boundary: a tenant
     /// necessarily exists for a moment before its application does, and that window is legal in
-    /// memory — but a snapshot is the contract's durable state, so sealing refuses while any
-    /// singleton tenant still awaits its one application.
-    pub fn seal(
-        &self,
-        signer: &RegistrySnapshotSigner,
-    ) -> Result<SealedRegistrySnapshot, TenancyError> {
+    /// memory — but the rows are the contract's durable state, so a commit is refused while any
+    /// singleton tenant still awaits its one application. A pre-genesis registry may commit only
+    /// while it is completely empty, and every recorded reactivation must name the epoch it
+    /// minted.
+    pub fn check_committable(&self) -> Result<(), TenancyError> {
         if let Some(awaiting) = self.singleton_tenants_without_an_application().first() {
             return Err(TenancyError::SingletonTenantAwaitingApplication {
                 tenant: awaiting.clone(),
@@ -959,83 +929,11 @@ impl ApplicationRegistry {
         if self.requires_genesis() && !self.is_completely_empty() {
             return Err(TenancyError::GenesisRequired);
         }
-        self.view().check_reactivation_chronology()?;
-        let bytes =
-            serde_json::to_vec(self).map_err(|error| TenancyError::RecordSerialization {
-                reason: error.to_string(),
-            })?;
-        let signature_hex = signer.sign_snapshot(&bytes);
-        Ok(SealedRegistrySnapshot {
-            snapshot: bytes,
-            signature_hex,
-        })
+        self.view().check_reactivation_chronology()
     }
 
-    /// Rehydrate a registry from a sealed snapshot.
-    ///
-    /// Three gates, in this order, and none of them is skippable:
-    ///
-    /// 1. the domain-separated signature verifies under the configured key;
-    /// 2. every record revalidates as it decodes — each nested `TryFrom` runs, so a history
-    ///    whose transitions do not chain, or a ledger with two active epochs, refuses here;
-    /// 3. the cross-record invariants below, which no single record can see.
-    ///
-    /// A correctly signed but internally inconsistent snapshot is the real threat: whoever holds
-    /// the signing key could otherwise install a registry that no sequence of operations could
-    /// have produced. Step 3 exists for exactly that.
-    pub fn restore_sealed(
-        sealed: &SealedRegistrySnapshot,
-        verifying_key: &RegistrySnapshotVerifyingKey,
-    ) -> Result<Self, TenancyError> {
-        if sealed.signature_hex.is_empty() {
-            return Err(TenancyError::SnapshotSignatureInvalid {
-                detail: "signature is missing".to_owned(),
-            });
-        }
-        verifying_key.verify_snapshot(&sealed.snapshot, &sealed.signature_hex)?;
-
-        let document = decode_document(&sealed.snapshot)?;
-        let RegistrySnapshotDocument {
-            tenants,
-            applications,
-            histories,
-            credentials,
-            tombstones,
-            attempts,
-            singleton_owner,
-            singleton_ever_owned,
-            tombstoned_tenant,
-            genesis,
-        } = document;
-
-        // The declared bounds size the legacy sealed blob; the row path has none.
-        if tenants.len() > MAX_TENANTS
-            || applications.len() + tombstones.len() > MAX_APPLICATION_IDENTIFIERS
-            || attempts.len() > MAX_APPLICATION_IDENTIFIERS
-        {
-            return Err(TenancyError::RestoreRevalidationFailed {
-                detail: "a collection in the snapshot exceeds the registry's declared bounds"
-                    .to_owned(),
-            });
-        }
-
-        Self::validated(Self {
-            tenants: cow_map(tenants),
-            applications: cow_map(applications),
-            histories: cow_map(histories),
-            credentials,
-            tombstones: cow_set(tombstones),
-            attempts: cow_map(attempts),
-            singleton_owner: cow_map(singleton_owner),
-            singleton_ever_owned: cow_map(singleton_ever_owned),
-            tombstoned_tenant: cow_map(tombstoned_tenant),
-            genesis,
-        })
-    }
-
-    /// The cross-record checks shared by the sealed-snapshot restore and the row loader. The
-    /// candidate is dropped on refusal, so bytes or rows that violate an invariant never become
-    /// a registry anyone can hold. The candidate is returned as a base: no touched keys.
+    /// The cross-record checks the row loader runs. The candidate is dropped on refusal, so rows
+    /// that violate an invariant never become a registry anyone can hold. The candidate is returned as a base: no touched keys.
     fn validated(mut candidate: Self) -> Result<Self, TenancyError> {
         let view = candidate.view();
         view.check_genesis_disposition()?;
@@ -1074,6 +972,8 @@ fn cow_map<K: Ord + std::hash::Hash + Clone, V: Clone>(from: BTreeMap<K, V>) -> 
     map
 }
 
+/// Test-only: the forgery harness rebuilds a registry from its serialized document.
+#[cfg(test)]
 fn cow_set<K: Ord + std::hash::Hash + Clone>(from: BTreeSet<K>) -> CowSet<K> {
     let mut set = CowSet::with_depth(Depth::Two);
     for key in from {

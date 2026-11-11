@@ -7,8 +7,7 @@ use super::*;
 use crate::{
     domain::ActorRef,
     invitation::{
-        INVITATION_TTL_SECONDS, InvitationRedemption, InvitationSecret,
-        MAX_OUTSTANDING_INVITATIONS, presented_verifier,
+        INVITATION_TTL_SECONDS, InvitationRedemption, InvitationSecret, presented_verifier,
     },
 };
 
@@ -53,16 +52,6 @@ impl IdentityRegister {
             let kept = |invitation: &InvitationRecord| {
                 invitation.expires_at > now && &invitation.membership != membership_id
             };
-            // Order-insensitive count.
-            if register
-                .invitations
-                .unordered_iter()
-                .filter(|(_, invitation)| kept(invitation))
-                .count()
-                >= MAX_OUTSTANDING_INVITATIONS
-            {
-                return Err(refused("too many outstanding invitations"));
-            }
             register
                 .invitations
                 .retain(|_, invitation| kept(invitation));
@@ -357,19 +346,50 @@ mod tests {
         register
             .issue_invitation(&provisioner(), &membership, &secret(7), tokens::NOW)
             .unwrap();
-        let restored = restore_sealed_roundtrip(&register);
+        // The sealed snapshot is gone: the invitation survives the rows a restart loads.
+        let restored = rows_roundtrip(&register);
         assert_whole_state_eq(&register, &restored);
         assert!(restored.has_outstanding_invitation(&membership, tokens::NOW));
-        let mut snapshot = serde_json::to_value(&*register).unwrap();
-        let invitations = snapshot["invitations"].as_object_mut().unwrap();
-        let (verifier, record) = invitations
-            .iter()
-            .next()
-            .map(|(k, v)| (k.clone(), v.clone()))
+        let verifier = secret(7).verifier();
+        let error = load_patched_row(&register, "identity/invitation", &verifier, |record, _| {
+            record["membership"] = serde_json::json!("membership-nowhere");
+        })
+        .unwrap_err();
+        assert_eq!(
+            error,
+            IdentityError::RestoreInvariantViolated {
+                detail: "an invitation fails revalidation".to_owned()
+            }
+        );
+    }
+
+    /// Issuing replaces a membership's previous invitation, so a membership never holds two;
+    /// that is what bounds invitations by population now the register-wide ceiling is gone.
+    #[test]
+    fn two_invitations_for_one_membership_are_refused_on_load() {
+        let mut register = register();
+        let membership = provisioned_bob(&mut register);
+        register
+            .issue_invitation(&provisioner(), &membership, &secret(7), tokens::NOW)
             .unwrap();
-        let mut dangling = record.clone();
-        dangling["membership"] = serde_json::json!("membership-nowhere");
-        invitations.insert(verifier, dangling);
-        assert!(IdentityRegister::restore(&serde_json::to_vec(&snapshot).unwrap()).is_err());
+        register
+            .issue_invitation(&provisioner(), &membership, &secret(8), tokens::NOW)
+            .unwrap();
+        let mut rows = stored_rows(&register);
+        let invitations: Vec<_> = rows
+            .iter()
+            .filter(|row| row.collection == "identity/invitation")
+            .cloned()
+            .collect();
+        assert_eq!(invitations.len(), 1, "issuing again replaced the first");
+        let mut second = invitations[0].clone();
+        second.key = secret(7).verifier();
+        assert_ne!(second.key, invitations[0].key);
+        rows.push(second);
+        let error = load_rows(&register, rows).unwrap_err();
+        assert!(
+            error.to_string().contains("holds more than one invitation"),
+            "{error}"
+        );
     }
 }

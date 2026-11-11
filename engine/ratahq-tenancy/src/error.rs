@@ -273,22 +273,16 @@ pub enum TenancyError {
     #[error("the registry already holds its maximum of {limit} {what}")]
     RegistryCapacityExhausted { what: &'static str, limit: usize },
 
-    // -- snapshots -----------------------------------------------------------------------
-    /// The singleton lower bound, enforced at the persistence boundary. A snapshot is the
-    /// contract's durable state, and a system-created singleton tenant necessarily exists for a
-    /// moment before its application does; that window is legal in memory, but nothing in it
-    /// may be sealed.
+    // -- persistence ---------------------------------------------------------------------
+    /// The singleton lower bound, enforced at the persistence boundary. The committed rows are
+    /// the contract's durable state, and a system-created singleton tenant necessarily exists
+    /// for a moment before its application does; that window is legal in memory, but nothing in
+    /// it may be committed.
     #[error(
         "the registry cannot be sealed while system-created singleton tenant {tenant} holds \
          no application"
     )]
     SingletonTenantAwaitingApplication { tenant: TenantId },
-
-    #[error("snapshot authority refused: {detail}")]
-    SnapshotAuthorityRefused { detail: String },
-
-    #[error("snapshot signature invalid: {detail}")]
-    SnapshotSignatureInvalid { detail: String },
 
     #[error("a registry record did not serialize: {reason}")]
     RecordSerialization { reason: String },

@@ -928,8 +928,11 @@ localhost operator shell as a public API and does not promote any quarantined ex
   not externally visible before the operation result is durable. Ambiguous acknowledgement is
   reconciled by exact readback, never treated as absence.
 - **Durability boundary:** complete authoritative service state (registry, identity, sessions,
-  principal directory, policy, client/token/replay state) is sealed as one revision-bound
-  composite and restored only after signature, binding and PostgreSQL revision checks. The exact
+  principal directory, policy, client/token/replay state) is persisted as per-entity authority
+  rows plus one signed, revision-bound format-11 head (at most 4,096 bytes), written in one
+  `commit_authority` transaction (R8; the sealed composite was retired in phase 6), and
+  restored only after head signature, row MAC, set count/digest and PostgreSQL revision
+  checks. The exact
   operation result, including its derived manifest and complete bounded admission provenance,
   survives process and PostgreSQL restart. This v1 consumer path does not separately retain raw
   HTTP request inputs or evidence. Cooperative writers are fenced; direct SQL remains outside the

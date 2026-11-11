@@ -5,7 +5,6 @@
 use std::collections::BTreeMap;
 
 use ratahq_state::RowChange;
-use sha2::{Digest, Sha256};
 
 use super::*;
 use crate::client_auth::AuthorityRowRefused;
@@ -39,23 +38,6 @@ fn grant(subject: &str, grant_id: &str) -> StoredOwnerPresentationGrant {
 
 fn grant_id(index: usize) -> String {
     format!("grant-{index:017}")
-}
-
-/// R8 phase 2c leaves the sealed owner-grant bytes unchanged. Captured from this generator at
-/// `e2db5cc`, with the ordered maps, before the collections became copy-on-write.
-#[tokio::test]
-async fn legacy_owner_grant_bytes_are_unchanged() {
-    let grants = rich_grants().await;
-    let mut sealed = Vec::new();
-    grants.write_snapshot(&mut sealed).unwrap();
-    assert_eq!(sealed.len(), 1_643);
-    assert_eq!(grants.serialized_len(), 1_643);
-    assert_eq!(
-        hex::encode(Sha256::digest(&sealed)),
-        "5f91f29c896c4b61332630fd6fd8b05251fabe4e3c016e8edd1913fb1aa36efc"
-    );
-    let restored = OwnerGrantAuthority::restore(serde_json::from_slice(&sealed).unwrap()).unwrap();
-    assert_eq!(restored, grants);
 }
 
 #[tokio::test]

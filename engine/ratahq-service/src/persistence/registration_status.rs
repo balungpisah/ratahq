@@ -602,7 +602,9 @@ mod tests {
         let signing_key = SigningKey::from_bytes(&[3_u8; 32]);
         let verifying_key = signing_key.verifying_key().to_bytes();
         let operator = OperatorPrincipal::new("operator-one").expect("valid operator principal");
-        let store = Arc::new(InMemoryStore::new());
+        // The commit below purges expired archives at the store's clock; the fixture clock
+        // keeps the filing (retained until 1,000) live.
+        let store = Arc::new(InMemoryStore::new_with_clock(105));
         let health_state = Arc::new(AtomicU8::new(super::super::PersistenceStatus::Ready as u8));
         let health = super::super::PersistenceHealth(Arc::clone(&health_state));
         let authority =
@@ -624,10 +626,55 @@ mod tests {
             coverage_revision: 1,
             decision: None,
         };
+        // A filing reaches the store only inside the authority commit of its operation.
+        let filing = ratahq_store::OperationRecord {
+            key: ratahq_store::OperationKey {
+                client_id: "applicant".to_owned(),
+                application_id: "application-one".to_owned(),
+                tenant_id: "tenant-one".to_owned(),
+                api_major: "v1".to_owned(),
+                operation_kind: "registration-filing".to_owned(),
+                idempotency_key: "filing-one".to_owned(),
+            },
+            operation_id: "operation-filing-one".to_owned(),
+            semantic_fingerprint_sha256: format!("sha256:{}", "ab".repeat(32)),
+            created_at_unix_seconds: 100,
+            result_bytes: b"{}".to_vec(),
+        };
+        let history = ratahq_store::BusinessHistoryWrite {
+            events: Vec::new(),
+            retention_before_unix_seconds: 0,
+            registration_archive: Some(archive.clone()),
+        };
         store
-            .put_registration_archive(&operator, &archive)
+            .commit_authority(
+                &operator,
+                ratahq_store::AuthorityCommit {
+                    head: &ratahq_store::SealedServiceSnapshot {
+                        snapshot_bytes: b"head-1".to_vec(),
+                    },
+                    expected: None,
+                    entities: &[],
+                    token_inserts: &[],
+                    token_deletes: &[],
+                    operation: Some(ratahq_store::OperationCommit {
+                        operation: &filing,
+                        prune_before_unix_seconds: 0,
+                        records: &[],
+                        expected_record_count: 0,
+                        history: &history,
+                    }),
+                },
+            )
             .await
             .expect("archive persists");
+        assert_eq!(
+            store
+                .get_registration_archive(&operator, "request-one")
+                .await
+                .expect("archive read"),
+            Some(archive.clone())
+        );
 
         let issued = authority
             .issue_challenge("application-one", "key-one", verifying_key, 110)

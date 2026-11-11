@@ -1988,7 +1988,7 @@ mod tests {
                 .iter()
                 .all(|event| event.reason_class != BindingFence::Departure.reason_class())
         );
-        let restored = restore_sealed_roundtrip(&register);
+        let restored = rows_roundtrip(&register);
         for register in [&register.register, &restored] {
             let departure = register
                 .login_session_capability(fresh_login(register, APP_A, "sub-alice"), tokens::NOW)

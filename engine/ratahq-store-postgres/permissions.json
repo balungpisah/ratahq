@@ -2,10 +2,6 @@
   "version": 1,
   "tables": [
     {"name": "journal", "privileges": ["SELECT", "INSERT"]},
-    {"name": "rosters", "privileges": ["SELECT", "INSERT", "DELETE"]},
-    {"name": "snapshots", "privileges": ["SELECT", "INSERT"]},
-    {"name": "manifests", "privileges": ["SELECT", "INSERT"]},
-    {"name": "artifacts", "privileges": ["SELECT", "INSERT"]},
     {"name": "service_snapshots", "privileges": ["SELECT", "INSERT", "UPDATE"]},
     {"name": "operations", "privileges": ["SELECT", "INSERT", "UPDATE", "DELETE"]},
     {"name": "contribution_records", "privileges": ["SELECT", "INSERT"]},

@@ -1,32 +1,58 @@
 //! Authority rows: exact entity writes, token rows, pages, partitioning and per-commit bounds.
 //!
 //! Every refusal is proven by comparing a complete observation of the operator before and
-//! after: head bytes and revision, every entity and token page, operation receipts, ledger
-//! rows, history and the global journal.
+//! after: head bytes and revision, every entity and token page, every stored operation receipt
+//! of every operator (all fields) and the start probe, ledger rows, history, the fixture
+//! tenant's evidence journal and the whole journal's totals.
 
 use ratahq_engine::OperatorPrincipal;
 use sha2::{Digest, Sha256};
 
 use super::support::{
-    Ctx, Outcome, history_event, journal_all, operation, operator, projection_query, record,
-    sealed, workload, write,
+    Ctx, JournalTotals, OperationRowForTest, Outcome, ReceiptWitness, commit_operation,
+    commit_operation_with_history, history_event, journal_witness, operation, operator,
+    projection_query, publish_head, record, sealed, workload, write,
 };
 use crate::{
     AtomicServiceOperationOutcome, AuthorityCommit, AuthoritySnapshot, AuthoritySnapshotLimits,
     AuthoritySnapshotRead, AuthorityStartProbe, BusinessEventKind, BusinessHistoryEvent,
     BusinessHistoryQuery, BusinessHistoryWrite, ContributionRecordKind, ContributionRecordWrite,
-    EngineArtifactStore, EntityKey, EntityRow, EntityWrite, JournalRecord,
-    MAX_AUTHORITY_COLLECTION_BYTES, MAX_AUTHORITY_COMMIT_VALUE_BYTES,
-    MAX_AUTHORITY_IDENTIFIER_BYTES, MAX_AUTHORITY_PAGE_ROWS, MAX_BUSINESS_HISTORY_PAGE,
-    MAX_ENTITY_KEY_BYTES, MAX_ENTITY_SCHEMA_VERSION, MAX_ENTITY_VALUE_BYTES,
-    MAX_ENTITY_WRITES_PER_COMMIT, MAX_OPERATION_HISTORY_BACKFILL_PAGE, MAX_TOKEN_VALUE_BYTES,
-    OperationCommit, OperationRecord, SealedServiceSnapshot, SnapshotRevision, Store, StoreError,
-    StoredContributionRecord, StoredServiceSnapshot, TokenRow,
+    EntityKey, EntityRow, EntityWrite, MAX_AUTHORITY_COLLECTION_BYTES,
+    MAX_AUTHORITY_COMMIT_VALUE_BYTES, MAX_AUTHORITY_HEAD_BYTES, MAX_AUTHORITY_IDENTIFIER_BYTES,
+    MAX_AUTHORITY_PAGE_ROWS, MAX_BUSINESS_HISTORY_PAGE, MAX_ENTITY_KEY_BYTES,
+    MAX_ENTITY_SCHEMA_VERSION, MAX_ENTITY_VALUE_BYTES, MAX_ENTITY_WRITES_PER_COMMIT,
+    MAX_TOKEN_VALUE_BYTES, OperationCommit, OperationRecord, SealedServiceSnapshot,
+    SnapshotRevision, Store, StoreError, StoredContributionRecord, StoredServiceSnapshot,
+    TenantJournalRecord, TokenRow,
 };
 
 const FIXTURE_TENANT: &str = "tenant.one";
 
-/// Everything one operator's commits can change, plus the global journal.
+/// Every operation identifier the suites in this module commit. [`observe_authority`] reads
+/// each by identifier through the store contract, and separately carries every stored receipt
+/// of every operator with every field through the adapter's [`ReceiptWitness::operation_rows`],
+/// so a receipt outside this list is compared value for value too.
+const OBSERVED_OPERATION_IDS: &[&str] = &[
+    "authority.conflict.1",
+    "authority.conflict.2",
+    "authority.replay.1",
+    "probe.op.1",
+    "probe.op.2",
+    "probe.op.3",
+    "probe.op.4",
+    "probe.op.5",
+    "probe.left.op",
+    "probe.left.op.2",
+    "probe.right.op",
+    "receipt.op.1",
+    "receipt.op.2",
+    "receipt.op.3",
+    "receipt.op.3b",
+    "receipt.other.op",
+];
+
+/// Everything one operator's commits can change, plus the journal: the fixture tenant's stream
+/// and the whole journal's totals.
 #[derive(Debug, PartialEq)]
 pub struct AuthorityObservation {
     pub head: Option<StoredServiceSnapshot>,
@@ -34,13 +60,20 @@ pub struct AuthorityObservation {
     pub entity_page_revisions: Vec<Option<SnapshotRevision>>,
     pub tokens: Vec<TokenRow>,
     pub token_page_revisions: Vec<Option<SnapshotRevision>>,
+    /// The retained receipts among [`OBSERVED_OPERATION_IDS`], in that order.
     pub operations: Vec<OperationRecord>,
+    /// Every stored receipt of every operator with every stored field (the adapter's
+    /// [`ReceiptWitness::operation_rows`]): a stray, removed or rewritten receipt is seen
+    /// whatever its identifier, operator or revision.
+    pub all_operations: Vec<OperationRowForTest>,
+    pub probe: AuthorityStartProbe,
     pub records: Vec<StoredContributionRecord>,
     pub history: Vec<BusinessHistoryEvent>,
-    pub journal: Vec<JournalRecord>,
+    /// The fixture tenant's stream and the whole journal's totals.
+    pub journal: (Vec<TenantJournalRecord>, JournalTotals),
 }
 
-pub async fn observe_authority<S: Store + EngineArtifactStore>(
+pub async fn observe_authority<S: Store + ReceiptWitness>(
     store: &S,
     principal: &OperatorPrincipal,
 ) -> Result<AuthorityObservation, String> {
@@ -50,25 +83,19 @@ pub async fn observe_authority<S: Store + EngineArtifactStore>(
     let (tokens, token_page_revisions) =
         all_tokens(store, principal, MAX_AUTHORITY_PAGE_ROWS).await?;
     let mut operations = Vec::new();
-    loop {
-        let cursor = operations.last().map(|last: &OperationRecord| {
-            (last.created_at_unix_seconds, last.operation_id.clone())
-        });
-        let page = store
-            .list_operations_for_history_backfill(
-                principal,
-                cursor.as_ref().map(|(created_at, _)| *created_at),
-                cursor.as_ref().map(|(_, id)| id.as_str()),
-                MAX_OPERATION_HISTORY_BACKFILL_PAGE,
-            )
+    for operation_id in OBSERVED_OPERATION_IDS {
+        if let Some(found) = store
+            .get_operation_by_id(principal, operation_id)
             .await
-            .ctx("operations page")?;
-        let short = page.len() < usize::from(MAX_OPERATION_HISTORY_BACKFILL_PAGE);
-        operations.extend(page);
-        if short {
-            break;
+            .ctx("operation by id")?
+        {
+            operations.push(found);
         }
     }
+    let probe = store
+        .authority_start_probe(principal)
+        .await
+        .ctx("start probe")?;
     let records = store
         .list_contribution_records(principal)
         .await
@@ -124,9 +151,11 @@ pub async fn observe_authority<S: Store + EngineArtifactStore>(
         tokens,
         token_page_revisions,
         operations,
+        all_operations: store.operation_rows().await?,
+        probe,
         records,
         history,
-        journal: journal_all(store).await?,
+        journal: journal_witness(store).await?,
     })
 }
 
@@ -286,15 +315,13 @@ fn claim(key: &str) -> ContributionRecordWrite {
 /// the commit's revision. Any miss refuses the whole commit with `RecordRefused`: no other write
 /// of the batch, no head and no revision lands, and the next valid commit takes the revision
 /// the refused one would have.
-pub async fn check_authority_entity_writes_are_exact_or_refuse_whole<
-    S: Store + EngineArtifactStore,
->(
+pub async fn check_authority_entity_writes_are_exact_or_refuse_whole<S: Store + ReceiptWitness>(
     store: &S,
 ) -> Outcome {
     let principal = operator("operator-authority-exact")?;
     const PERSON: &str = "identity/person";
     let (a1, b1) = (entity(PERSON, "a", 1, b"a1"), entity(PERSON, "b", 1, b"b1"));
-    let journal = journal_all(store).await?;
+    let journal = journal_witness(store).await?;
     committed(
         store
             .commit_authority(
@@ -438,7 +465,7 @@ pub async fn check_authority_entity_writes_are_exact_or_refuse_whole<
 /// operation, ledger row or history. A successful commit carries its operation, ledger rows,
 /// projection and history in the same effect and journals nothing.
 pub async fn check_authority_conflict_writes_no_rows_tokens_or_operation<
-    S: Store + EngineArtifactStore,
+    S: Store + ReceiptWitness,
 >(
     store: &S,
 ) -> Outcome {
@@ -460,7 +487,7 @@ pub async fn check_authority_conflict_writes_no_rows_tokens_or_operation<
         1,
         "genesis",
     )?;
-    let journal = journal_all(store).await?;
+    let journal = journal_witness(store).await?;
     let first = operation("authority-conflict-1", "authority.conflict.1", 'a', 100);
     let records = [claim("claim-1")];
     let history = history_for("authority-conflict-event-1");
@@ -618,6 +645,7 @@ pub async fn check_authority_conflict_writes_no_rows_tokens_or_operation<
             && absent.entities.is_empty()
             && absent.tokens.is_empty()
             && absent.operations.is_empty()
+            && absent.probe == AuthorityStartProbe::default()
             && absent.records.is_empty()
             && absent.history.is_empty(),
         "nothing was invented for the absent operator: {absent:?}"
@@ -635,7 +663,7 @@ pub async fn check_authority_conflict_writes_no_rows_tokens_or_operation<
 /// whatever head, entity writes, token inserts and deletes and history the retry carries, and writes
 /// none of them. A different meaning under the key is an idempotency conflict, also writing
 /// nothing.
-pub async fn check_authority_replay_writes_no_entity_rows<S: Store + EngineArtifactStore>(
+pub async fn check_authority_replay_writes_no_entity_rows<S: Store + ReceiptWitness>(
     store: &S,
 ) -> Outcome {
     let principal = operator("operator-authority-replay")?;
@@ -774,7 +802,7 @@ pub async fn check_authority_replay_writes_no_entity_rows<S: Store + EngineArtif
 /// order), token pages by verifier; every page reports the head revision; no row was written
 /// after it; page sizes outside 1..=`MAX_AUTHORITY_PAGE_ROWS` and malformed cursors refuse.
 pub async fn check_authority_pages_are_ordered_bounded_and_report_one_revision<
-    S: Store + EngineArtifactStore,
+    S: Store + ReceiptWitness,
 >(
     store: &S,
 ) -> Outcome {
@@ -978,7 +1006,7 @@ pub async fn check_authority_pages_are_ordered_bounded_and_report_one_revision<
 /// exactly its stored row, before the commit's inserts; a delete of an absent verifier, an
 /// insert of a stored verifier or an insert at another revision refuses the whole commit, the
 /// other deletes and inserts included. A batch at the count bound deletes every row it names.
-pub async fn check_authority_tokens_insert_delete_and_page<S: Store + EngineArtifactStore>(
+pub async fn check_authority_tokens_insert_delete_and_page<S: Store + ReceiptWitness>(
     store: &S,
 ) -> Outcome {
     let principal = operator("operator-authority-tokens")?;
@@ -1118,7 +1146,7 @@ pub async fn check_authority_tokens_insert_delete_and_page<S: Store + EngineArti
 
 /// Two operators may hold the same entity key and token verifier. Writes, misses, token deletes and
 /// revisions of one never touch, block or satisfy the other.
-pub async fn check_authority_rows_are_operator_partitioned<S: Store + EngineArtifactStore>(
+pub async fn check_authority_rows_are_operator_partitioned<S: Store + ReceiptWitness>(
     store: &S,
 ) -> Outcome {
     let (left, right) = (
@@ -1270,7 +1298,7 @@ pub async fn check_authority_rows_are_operator_partitioned<S: Store + EngineArti
 /// Over-bound and malformed commits refuse with `RecordRefused` before any write: count,
 /// total value bytes, per-field sizes, NUL, shapes, revisions and token deletes. Commits exactly at
 /// each bound are accepted.
-pub async fn check_authority_commit_bounds_are_refused<S: Store + EngineArtifactStore>(
+pub async fn check_authority_commit_bounds_are_refused<S: Store + ReceiptWitness>(
     store: &S,
 ) -> Outcome {
     let principal = operator("operator-authority-bounds")?;
@@ -1398,6 +1426,8 @@ pub async fn check_authority_commit_bounds_are_refused<S: Store + EngineArtifact
     ];
     let head = sealed(b"head-refused");
     let empty_head = sealed(b"");
+    let over_head = sealed(&vec![b'h'; MAX_AUTHORITY_HEAD_BYTES + 1]);
+    let widest_head = sealed(&vec![b'h'; MAX_AUTHORITY_HEAD_BYTES]);
     let malformed_delete = entity_key("", "k");
     let malformed_delete_writes = [delete(&malformed_delete, &seed)];
     let duplicate_tokens = [token(3, "client.one", 10, 2), token(3, "client.two", 20, 2)];
@@ -1449,6 +1479,10 @@ pub async fn check_authority_commit_bounds_are_refused<S: Store + EngineArtifact
             commit(&head, Some(1), &[], &duplicate_tokens),
         ),
         ("an empty head", commit(&empty_head, Some(1), &[], &[])),
+        (
+            "a head over MAX_AUTHORITY_HEAD_BYTES",
+            commit(&over_head, Some(1), &[], &[]),
+        ),
         (
             "a malformed token delete",
             AuthorityCommit {
@@ -1550,7 +1584,7 @@ pub async fn check_authority_commit_bounds_are_refused<S: Store + EngineArtifact
                 AuthorityCommit {
                     token_deletes: &inserted_and_deleted,
                     ..commit(
-                        &sealed(b"head-4"),
+                        &widest_head,
                         Some(3),
                         &[EntityWrite::Insert(&widest)],
                         std::slice::from_ref(&widest_token),
@@ -1572,6 +1606,16 @@ pub async fn check_authority_commit_bounds_are_refused<S: Store + EngineArtifact
         "the widest row and token round trip"
     );
     ensure_eq!(
+        store
+            .get_service_snapshot(&principal)
+            .await
+            .ctx("widest head")?
+            .ctx("stored head")?
+            .snapshot,
+        widest_head,
+        "a head of exactly MAX_AUTHORITY_HEAD_BYTES round trips"
+    );
+    ensure_eq!(
         after.tokens.len(),
         1,
         "the widest token is inserted while the earlier one is deleted"
@@ -1583,7 +1627,7 @@ pub async fn check_authority_commit_bounds_are_refused<S: Store + EngineArtifact
 /// an absent operator reads as no head and no rows; a ceiling equal to the stored count is
 /// complete, one below it reports the exceeded kind without rows, entities judged first.
 pub async fn check_authority_snapshot_reads_one_revision_and_stops_early<
-    S: Store + EngineArtifactStore,
+    S: Store + ReceiptWitness,
 >(
     store: &S,
 ) -> Outcome {
@@ -1727,10 +1771,12 @@ async fn start_probe<S: Store>(
     store.authority_start_probe(principal).await.ctx(what)
 }
 
-fn probe(max_revision: Option<u64>, has_operations: bool) -> AuthorityStartProbe {
+/// The expected probe from the highest history revision and the highest receipt revision.
+fn probe(max_revision: Option<u64>, operation_revision: Option<u64>) -> AuthorityStartProbe {
     AuthorityStartProbe {
         business_history_max_revision: max_revision.map(SnapshotRevision),
-        has_operations,
+        operation_max_revision: operation_revision.map(SnapshotRevision),
+        has_operations: operation_revision.is_some(),
         has_business_history: max_revision.is_some(),
     }
 }
@@ -1754,24 +1800,30 @@ fn probe_history(event_ids: &[&str]) -> BusinessHistoryWrite {
 }
 
 /// An operator the store has never seen probes as no history revision, no receipt and no
-/// history row. History appended before genesis (no head) is stamped revision 0 and is
-/// reported, so the pre-genesis start can refuse it.
-pub async fn check_authority_start_probe_reports_empty_and_pre_genesis_history<
-    S: Store + EngineArtifactStore,
->(
+/// history row. History stored before genesis (no head) carries revision 0 and is reported,
+/// so the pre-genesis start can refuse it.
+///
+/// No commit can store history without a head (every commit that carries history publishes
+/// one), so `append_without_head(operator, events)` is the adapter's own test seam: it stores
+/// the rows at revision 0 with no head, no receipt and no journal row, as a tamperer or an
+/// earlier build could have left them.
+pub async fn check_authority_start_probe_reports_empty_and_pre_genesis_history<S, F, Fut>(
     store: &S,
-) -> Outcome {
+    append_without_head: F,
+) -> Outcome
+where
+    S: Store + ReceiptWitness,
+    F: Fn(OperatorPrincipal, Vec<BusinessHistoryEvent>) -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
     let empty = operator("operator-probe-empty")?;
     ensure_eq!(
         start_probe(store, &empty, "empty probe").await?,
-        probe(None, false),
+        probe(None, None),
         "an empty store reports nothing"
     );
     let early = operator("operator-probe-pre-genesis")?;
-    store
-        .append_business_history(&early, &probe_history(&["probe-early-1"]).events, 0)
-        .await
-        .ctx("history without a head")?;
+    append_without_head(early.clone(), probe_history(&["probe-early-1"]).events).await?;
     ensure!(
         store
             .get_service_snapshot(&early)
@@ -1782,90 +1834,118 @@ pub async fn check_authority_start_probe_reports_empty_and_pre_genesis_history<
     );
     ensure_eq!(
         start_probe(store, &early, "pre-genesis probe").await?,
-        probe(Some(0), false),
+        probe(Some(0), None),
         "history without a head reports revision 0 and a history row"
     );
     ensure_eq!(
         start_probe(store, &empty, "empty probe again").await?,
-        probe(None, false),
+        probe(None, None),
         "another operator's history is not reported"
     );
     Ok(())
 }
 
 /// Receipts alone report `has_operations` with no history; a history row committed at
-/// revision r reports r; with several rows over several revisions, from both the atomic and the
-/// maintenance paths, the report is the highest revision, not the first or a count.
+/// revision r reports r; a receipt-only commit moves the receipt maximum and leaves the history
+/// maximum; with several rows over several revisions the report is the highest revision, not
+/// the first or a count.
 pub async fn check_authority_start_probe_reports_receipts_and_highest_history_revision<
-    S: Store + EngineArtifactStore,
+    S: Store + ReceiptWitness,
 >(
     store: &S,
 ) -> Outcome {
     let principal = operator("operator-probe-revisions")?;
-    store
-        .put_service_snapshot(&principal, &sealed(b"probe-1"), None)
+    publish_head(store, &principal, &sealed(b"probe-1"), None)
         .await
         .ctx("genesis")?;
     ensure_eq!(
         start_probe(store, &principal, "head only").await?,
-        probe(None, false),
+        probe(None, None),
         "a head alone reports no receipt and no history"
     );
     let first = operation("probe-op-1", "probe.op.1", 'a', 100);
-    store
-        .put_service_snapshot_and_operation(
-            &principal,
-            write(&sealed(b"probe-2"), 1, &first, 0, &[], 0),
-        )
-        .await
-        .ctx("receipt without history")?;
+    commit_operation(
+        store,
+        &principal,
+        write(&sealed(b"probe-2"), 1, &first, 0, &[], 0),
+    )
+    .await
+    .ctx("receipt without history")?;
     ensure_eq!(
         start_probe(store, &principal, "receipts only").await?,
-        probe(None, true),
-        "receipts only"
+        probe(None, Some(2)),
+        "receipts only, the receipt stamped with its commit's revision 2"
     );
     let second = operation("probe-op-2", "probe.op.2", 'b', 101);
-    store
-        .put_service_snapshot_and_operation_with_history(
-            &principal,
-            write(&sealed(b"probe-3"), 2, &second, 0, &[], 0),
-            &probe_history(&["probe-r3-a", "probe-r3-b"]),
-        )
-        .await
-        .ctx("history at revision 3")?;
+    commit_operation_with_history(
+        store,
+        &principal,
+        write(&sealed(b"probe-3"), 2, &second, 0, &[], 0),
+        &probe_history(&["probe-r3-a", "probe-r3-b"]),
+    )
+    .await
+    .ctx("history at revision 3")?;
     ensure_eq!(
         start_probe(store, &principal, "history at 3").await?,
-        probe(Some(3), true),
-        "history committed at revision 3 reports 3"
+        probe(Some(3), Some(3)),
+        "history and the receipt committed at revision 3 report 3"
     );
-    for (expected, bytes) in [(3, b"probe-4"), (4, b"probe-5")] {
-        store
-            .put_service_snapshot(&principal, &sealed(bytes), Some(SnapshotRevision(expected)))
-            .await
-            .ctx("advance the head")?;
-    }
-    store
-        .append_business_history(&principal, &probe_history(&["probe-r5"]).events, 0)
-        .await
-        .ctx("maintenance history at revision 5")?;
+    publish_head(
+        store,
+        &principal,
+        &sealed(b"probe-4"),
+        Some(SnapshotRevision(3)),
+    )
+    .await
+    .ctx("advance the head to 4")?;
+    let third = operation("probe-op-3", "probe.op.3", 'c', 102);
+    commit_operation_with_history(
+        store,
+        &principal,
+        write(&sealed(b"probe-5"), 4, &third, 0, &[], 0),
+        &probe_history(&["probe-r5"]),
+    )
+    .await
+    .ctx("history at revision 5")?;
     ensure_eq!(
         start_probe(store, &principal, "history at 3 and 5").await?,
-        probe(Some(5), true),
-        "the maintenance append is stamped with the head revision and is the highest"
+        probe(Some(5), Some(5)),
+        "the later history row is the highest"
     );
-    let third = operation("probe-op-3", "probe.op.3", 'c', 102);
-    store
-        .put_service_snapshot_and_operation_with_history(
-            &principal,
-            write(&sealed(b"probe-6"), 5, &third, 0, &[], 0),
-            &probe_history(&["probe-r6"]),
-        )
-        .await
-        .ctx("history at revision 6")?;
-    let report = start_probe(store, &principal, "history at 3, 5 and 6").await?;
+    publish_head(
+        store,
+        &principal,
+        &sealed(b"probe-6"),
+        Some(SnapshotRevision(5)),
+    )
+    .await
+    .ctx("advance the head to 6")?;
+    let fourth = operation("probe-op-4", "probe.op.4", 'd', 103);
+    commit_operation(
+        store,
+        &principal,
+        write(&sealed(b"probe-7"), 6, &fourth, 0, &[], 0),
+    )
+    .await
+    .ctx("receipt without history at revision 7")?;
+    ensure_eq!(
+        start_probe(store, &principal, "receipt at 7, history at 5").await?,
+        probe(Some(5), Some(7)),
+        "a receipt-only commit moves the receipt maximum and leaves the history maximum"
+    );
+    let fifth = operation("probe-op-5", "probe.op.5", 'e', 104);
+    commit_operation_with_history(
+        store,
+        &principal,
+        write(&sealed(b"probe-8"), 7, &fifth, 0, &[], 0),
+        &probe_history(&["probe-r8"]),
+    )
+    .await
+    .ctx("history at revision 8")?;
+    let report = start_probe(store, &principal, "history at 3, 5 and 8").await?;
     ensure_eq!(
         report,
-        probe(Some(6), true),
+        probe(Some(8), Some(8)),
         "the highest of several revisions"
     );
     let revisions: Vec<u64> = observe_authority(store, &principal)
@@ -1874,7 +1954,7 @@ pub async fn check_authority_start_probe_reports_receipts_and_highest_history_re
         .iter()
         .map(|event| event.service_revision)
         .collect();
-    ensure_eq!(revisions, vec![3, 3, 5, 6], "the stored history revisions");
+    ensure_eq!(revisions, vec![3, 3, 5, 8], "the stored history revisions");
     ensure_eq!(
         report.business_history_max_revision,
         revisions.iter().copied().max().map(SnapshotRevision),
@@ -1885,7 +1965,7 @@ pub async fn check_authority_start_probe_reports_receipts_and_highest_history_re
 
 /// Two operators' receipts and history are probed apart: one's rows never reach the other's
 /// report, and a write under one leaves the other's report unchanged.
-pub async fn check_authority_start_probe_is_operator_partitioned<S: Store + EngineArtifactStore>(
+pub async fn check_authority_start_probe_is_operator_partitioned<S: Store + ReceiptWitness>(
     store: &S,
 ) -> Outcome {
     let (left, right) = (
@@ -1893,20 +1973,19 @@ pub async fn check_authority_start_probe_is_operator_partitioned<S: Store + Engi
         operator("operator-probe-right")?,
     );
     let left_operation = operation("probe-left-op", "probe.left.op", 'a', 100);
-    store
-        .put_service_snapshot(&left, &sealed(b"left-1"), None)
+    publish_head(store, &left, &sealed(b"left-1"), None)
         .await
         .ctx("left genesis")?;
-    store
-        .put_service_snapshot_and_operation(
-            &left,
-            write(&sealed(b"left-2"), 1, &left_operation, 0, &[], 0),
-        )
-        .await
-        .ctx("left receipt")?;
+    commit_operation(
+        store,
+        &left,
+        write(&sealed(b"left-2"), 1, &left_operation, 0, &[], 0),
+    )
+    .await
+    .ctx("left receipt")?;
     ensure_eq!(
         start_probe(store, &right, "right before").await?,
-        probe(None, false),
+        probe(None, None),
         "left's receipt is not right's"
     );
     for (expected, bytes) in [
@@ -1914,43 +1993,336 @@ pub async fn check_authority_start_probe_is_operator_partitioned<S: Store + Engi
         (Some(1), b"right-2"),
         (Some(2), b"right-3"),
     ] {
-        store
-            .put_service_snapshot(&right, &sealed(bytes), expected.map(SnapshotRevision))
-            .await
-            .ctx("right head")?;
-    }
-    store
-        .append_business_history(&right, &probe_history(&["probe-right-r3"]).events, 0)
+        publish_head(
+            store,
+            &right,
+            &sealed(bytes),
+            expected.map(SnapshotRevision),
+        )
         .await
-        .ctx("right history at 3")?;
+        .ctx("right head")?;
+    }
+    let right_operation = operation("probe-right-op", "probe.right.op", 'c', 100);
+    commit_operation_with_history(
+        store,
+        &right,
+        write(&sealed(b"right-4"), 3, &right_operation, 0, &[], 0),
+        &probe_history(&["probe-right-r4"]),
+    )
+    .await
+    .ctx("right history at 4")?;
     ensure_eq!(
         start_probe(store, &left, "left after right's history").await?,
-        probe(None, true),
-        "right's history is not left's"
+        probe(None, Some(2)),
+        "right's history and receipt are not left's"
     );
     ensure_eq!(
         start_probe(store, &right, "right").await?,
-        probe(Some(3), false),
-        "right reports its own history and no receipt"
+        probe(Some(4), Some(4)),
+        "right reports its own history and receipt"
     );
     let left_second = operation("probe-left-op-2", "probe.left.op.2", 'b', 101);
-    store
-        .put_service_snapshot_and_operation_with_history(
-            &left,
-            write(&sealed(b"left-3"), 2, &left_second, 0, &[], 0),
-            &probe_history(&["probe-left-r3"]),
-        )
-        .await
-        .ctx("left history at 3")?;
+    commit_operation_with_history(
+        store,
+        &left,
+        write(&sealed(b"left-3"), 2, &left_second, 0, &[], 0),
+        &probe_history(&["probe-left-r3"]),
+    )
+    .await
+    .ctx("left history at 3")?;
     ensure_eq!(
         start_probe(store, &left, "left").await?,
-        probe(Some(3), true),
+        probe(Some(3), Some(3)),
         "left reports its own history"
     );
     ensure_eq!(
         start_probe(store, &right, "right after left's history").await?,
-        probe(Some(3), false),
+        probe(Some(4), Some(4)),
         "left's writes leave right's report alone"
+    );
+    Ok(())
+}
+
+/// Every receipt carries the revision of the commit that wrote it, and the probe reports the
+/// highest one the operator still holds: head-only commits stamp nothing; a pruning commit
+/// leaves exactly the retained receipts, so the report is its own receipt's revision and no
+/// pruned receipt's; an expired key that re-binds fresh moves to the new revision; another
+/// operator's receipts never reach the report. A pruning commit always adds its own receipt
+/// at the new highest revision, so the report never falls below a retained receipt.
+pub async fn check_authority_start_probe_reports_the_highest_retained_receipt_revision<
+    S: Store + ReceiptWitness,
+>(
+    store: &S,
+) -> Outcome {
+    let principal = operator("operator-probe-receipts")?;
+    let other = operator("operator-probe-receipts-other")?;
+    publish_head(store, &principal, &sealed(b"receipts-1"), None)
+        .await
+        .ctx("genesis")?;
+    let first = operation("receipt-op-1", "receipt.op.1", 'a', 100);
+    commit_operation(
+        store,
+        &principal,
+        write(&sealed(b"receipts-2"), 1, &first, 0, &[], 0),
+    )
+    .await
+    .ctx("receipt at 2")?;
+    let second = operation("receipt-op-2", "receipt.op.2", 'b', 101);
+    commit_operation(
+        store,
+        &principal,
+        write(&sealed(b"receipts-3"), 2, &second, 0, &[], 0),
+    )
+    .await
+    .ctx("receipt at 3")?;
+    ensure_eq!(
+        start_probe(store, &principal, "receipts at 2 and 3").await?,
+        probe(None, Some(3)),
+        "the highest of two receipt revisions"
+    );
+    publish_head(
+        store,
+        &principal,
+        &sealed(b"receipts-4"),
+        Some(SnapshotRevision(3)),
+    )
+    .await
+    .ctx("head-only commit at 4")?;
+    ensure_eq!(
+        start_probe(store, &principal, "after a head-only commit").await?,
+        probe(None, Some(3)),
+        "a commit without an operation stamps no receipt"
+    );
+    let replayed = commit_operation(
+        store,
+        &principal,
+        write(&sealed(b"receipts-replay"), 4, &second, 0, &[], 0),
+    )
+    .await
+    .ctx("exact replay")?;
+    ensure!(
+        matches!(replayed, AtomicServiceOperationOutcome::Existing { .. }),
+        "an exact retained operation replays: {replayed:?}"
+    );
+    ensure_eq!(
+        start_probe(store, &principal, "after a replay").await?,
+        probe(None, Some(3)),
+        "a replay writes nothing and moves no receipt revision"
+    );
+    publish_head(store, &other, &sealed(b"receipts-other-1"), None)
+        .await
+        .ctx("other genesis")?;
+    let foreign = operation("receipt-other-op", "receipt.other.op", 'c', 300);
+    commit_operation(
+        store,
+        &other,
+        write(&sealed(b"receipts-other-2"), 1, &foreign, 0, &[], 0),
+    )
+    .await
+    .ctx("other receipt at 2")?;
+    let third = operation("receipt-op-3", "receipt.op.3", 'd', 200);
+    commit_operation(
+        store,
+        &principal,
+        write(&sealed(b"receipts-5"), 4, &third, 150, &[], 0),
+    )
+    .await
+    .ctx("pruning commit at 5")?;
+    for (pruned, what) in [(&first, "first"), (&second, "second")] {
+        ensure!(
+            store
+                .get_operation(&principal, &pruned.key)
+                .await
+                .ctx("pruned receipt read")?
+                .is_none(),
+            "the {what} receipt was pruned"
+        );
+    }
+    ensure_eq!(
+        start_probe(store, &principal, "after pruning").await?,
+        probe(None, Some(5)),
+        "only the pruning commit's receipt remains"
+    );
+    ensure_eq!(
+        start_probe(store, &other, "other operator").await?,
+        probe(None, Some(2)),
+        "another operator's receipts are reported apart and its old receipt is not pruned"
+    );
+    // The same key after its receipt expired binds fresh at the new revision.
+    let rebound = operation("receipt-op-3", "receipt.op.3b", 'e', 400);
+    commit_operation(
+        store,
+        &principal,
+        write(&sealed(b"receipts-6"), 5, &rebound, 300, &[], 0),
+    )
+    .await
+    .ctx("expired key re-binds at 6")?;
+    ensure_eq!(
+        start_probe(store, &principal, "after re-binding").await?,
+        probe(None, Some(6)),
+        "the re-bound key reports its new revision"
+    );
+    Ok(())
+}
+
+/// A stored head over [`MAX_AUTHORITY_HEAD_BYTES`] (a row an earlier build wrote) is refused on
+/// read by kind, from its length and a bounded prefix, and the read writes nothing. A realistic
+/// format-10 composite is [`StoreError::LegacyCompositeHead`] carrying its stored length; any
+/// other oversized value, including one that only resembles the composite's first bytes, is
+/// `RecordRefused`. A composite within the bound is returned verbatim: the store never judges
+/// a transferable head, the service's format check does.
+///
+/// Commits cannot write such a head, so `overwrite(operator, bytes)` is the adapter's own
+/// test seam: it replaces the stored head bytes in place, keeping the revision and journalling
+/// nothing.
+pub async fn check_oversized_stored_heads_are_refused_by_kind<S, F, Fut>(
+    store: &S,
+    overwrite: F,
+) -> Result<(), String>
+where
+    S: Store + ReceiptWitness,
+    F: Fn(OperatorPrincipal, Vec<u8>) -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    let principal = operator("oversized-stored-head")?;
+    let revision = publish_head(store, &principal, &sealed(b"small"), None)
+        .await
+        .ctx("seed head")?;
+    let journal = journal_witness(store).await?;
+
+    let composite = super::support::legacy_format_10_composite(16 * 1024);
+    ensure!(
+        composite.len() > 4 * MAX_AUTHORITY_HEAD_BYTES,
+        "the composite fixture must be realistic: {} bytes",
+        composite.len()
+    );
+    overwrite(principal.clone(), composite.clone()).await?;
+    let read = store.get_service_snapshot(&principal).await;
+    ensure_eq!(
+        read,
+        Err(StoreError::LegacyCompositeHead {
+            stored_bytes: composite.len() as u64
+        }),
+        "an oversized format-10 composite"
+    );
+
+    let mut resembling = composite.clone();
+    // `"format_version":11` in place of `10`: same length, same shape, not a composite.
+    resembling[19] = b'1';
+    let not_composite = [
+        (
+            "a value of 0xaa bytes",
+            vec![0xaa; MAX_AUTHORITY_HEAD_BYTES + 1],
+        ),
+        ("a format-11-looking value", resembling),
+        (
+            "the composite prefix alone, padded",
+            [
+                crate::LEGACY_COMPOSITE_PREFIX[..crate::LEGACY_COMPOSITE_PREFIX.len() - 1].to_vec(),
+                vec![b' '; MAX_AUTHORITY_HEAD_BYTES],
+            ]
+            .concat(),
+        ),
+    ];
+    for (name, bytes) in not_composite {
+        overwrite(principal.clone(), bytes).await?;
+        let read = store.get_service_snapshot(&principal).await;
+        ensure!(
+            matches!(read, Err(StoreError::RecordRefused { .. })),
+            "{name} over the head bound must be RecordRefused, got {read:?}"
+        );
+    }
+
+    let small = super::support::legacy_format_10_composite(3);
+    ensure!(
+        small.len() <= MAX_AUTHORITY_HEAD_BYTES,
+        "small composite fixture is {} bytes",
+        small.len()
+    );
+    overwrite(principal.clone(), small.clone()).await?;
+    let read = store
+        .get_service_snapshot(&principal)
+        .await
+        .ctx("a composite within the bound")?
+        .ok_or("a composite within the bound read as absent")?;
+    ensure_eq!(read.snapshot.snapshot_bytes, small, "small composite bytes");
+    ensure_eq!(read.revision, revision, "small composite revision");
+    ensure_eq!(
+        journal_witness(store).await?,
+        journal,
+        "refused head reads journal nothing"
+    );
+    Ok(())
+}
+
+/// The revision ceiling: a commit may assign at most [`crate::MAX_AUTHORITY_REVISION`], one
+/// below the reserved pre-0011 receipt stamp [`crate::UNVERSIONED_OPERATION_REVISION`]. A head at
+/// one below the ceiling still advances to it; a head at the ceiling refuses the next commit as
+/// exhausted numbering and writes nothing, with or without an operation.
+///
+/// Commits cannot climb that far, so `set_revision(operator, revision)` is the adapter's own
+/// test seam: it moves the stored head's revision in place, keeping its bytes.
+pub async fn check_authority_revision_ceiling_is_refused<S, F, Fut>(
+    store: &S,
+    set_revision: F,
+) -> Outcome
+where
+    S: Store + ReceiptWitness,
+    F: Fn(OperatorPrincipal, u64) -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    let ceiling = crate::MAX_AUTHORITY_REVISION;
+    ensure_eq!(
+        ceiling + 1,
+        crate::UNVERSIONED_OPERATION_REVISION,
+        "the ceiling is one below the reserved stamp"
+    );
+    let principal = operator("operator-revision-ceiling")?;
+    publish_head(store, &principal, &sealed(b"ceiling-1"), None)
+        .await
+        .ctx("genesis")?;
+    set_revision(principal.clone(), ceiling - 1).await?;
+    ensure_eq!(
+        publish_head(
+            store,
+            &principal,
+            &sealed(b"ceiling-reached"),
+            Some(SnapshotRevision(ceiling - 1))
+        )
+        .await
+        .ctx("the last admissible commit")?,
+        SnapshotRevision(ceiling),
+        "a head one below the ceiling advances to it"
+    );
+    let before = observe_authority(store, &principal).await?;
+    ensure!(
+        matches!(
+            publish_head(
+                store,
+                &principal,
+                &sealed(b"ceiling-passed"),
+                Some(SnapshotRevision(ceiling))
+            )
+            .await,
+            Err(StoreError::Backend { ref reason }) if reason.contains("exhausted")
+        ),
+        "a head at the ceiling refuses the next commit"
+    );
+    let receipt = operation("probe-op-ceiling", "probe.op.1", 'a', 100);
+    let refused = commit_operation(
+        store,
+        &principal,
+        write(&sealed(b"ceiling-passed"), ceiling, &receipt, 0, &[], 0),
+    )
+    .await;
+    ensure!(
+        matches!(refused, Err(StoreError::Backend { ref reason }) if reason.contains("exhausted")),
+        "a commit with an operation past the ceiling refuses: {refused:?}"
+    );
+    ensure_eq!(
+        observe_authority(store, &principal).await?,
+        before,
+        "the refused commits wrote nothing"
     );
     Ok(())
 }

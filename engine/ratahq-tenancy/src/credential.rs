@@ -74,16 +74,6 @@ use crate::domain::{
 };
 use crate::error::TenancyError;
 
-/// The most applications the ledger will hold credential epochs for: one entry per application
-/// identifier the registry ever holds, since a tombstoned identifier keeps its epochs.
-pub const MAX_LEDGER_APPLICATIONS: usize = crate::registry::MAX_APPLICATION_IDENTIFIERS;
-
-/// The most credential epochs one application may accumulate, revoked ones included.
-///
-/// Revoked epochs are never dropped — a dropped epoch would free its reference — so this bounds
-/// an application's whole rotation history, not its live credentials.
-pub const MAX_EPOCHS_PER_APPLICATION: usize = 256;
-
 /// The declared overlap during which a superseded epoch is still accepted.
 ///
 /// Both ends are inclusive: a credential presented at the exact instant the window begins or ends
@@ -374,8 +364,8 @@ pub(crate) type EpochHistory = BTreeMap<CredentialEpoch, CredentialEpochRecord>;
 /// `Deserialize` only through `CredentialLedgerWire`, which revalidates: rehydrating this
 /// structure decides which credentials the platform accepts, so bytes are checked, never trusted.
 ///
-/// `bindings` is derived from the epochs (`Self::from_epochs`); it is serialized only because
-/// the legacy sealed snapshot carries it.
+/// `bindings` is derived from the epochs (`Self::from_epochs`); its serialized form is checked
+/// against that derivation.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[cfg_attr(test, derive(PartialEq, Eq))]
 #[serde(try_from = "CredentialLedgerWire")]
@@ -414,31 +404,12 @@ impl CredentialLedger {
         Self::default()
     }
 
-    /// Re-establish a whole ledger from its legacy sealed wire form.
-    ///
-    /// The declared bounds are checked here and only here: they size the legacy sealed blob,
-    /// and the row path ([`Self::from_epochs`] alone) has none. Everything else is
-    /// [`Self::from_epochs`], followed by a check that the stored binding map is exactly the
+    /// Re-establish a whole ledger from its wire form: [`Self::from_epochs`] (the row path),
+    /// followed by a check that the stored binding map is exactly the
     /// one the epochs derive, in both directions: no epoch names a reference bound elsewhere,
     /// and no binding is left owning nothing.
     fn restore(wire: CredentialLedgerWire) -> Result<Self, TenancyError> {
         let CredentialLedgerWire { epochs, bindings } = wire;
-
-        if epochs.len() > MAX_LEDGER_APPLICATIONS {
-            return Err(revalidation(format!(
-                "the ledger holds {} applications, beyond the bound of {MAX_LEDGER_APPLICATIONS}",
-                epochs.len()
-            )));
-        }
-        for (application, records) in &epochs {
-            if records.len() > MAX_EPOCHS_PER_APPLICATION {
-                return Err(revalidation(format!(
-                    "application {application} holds {} credential epochs, beyond the bound of \
-                     {MAX_EPOCHS_PER_APPLICATION}",
-                    records.len()
-                )));
-            }
-        }
 
         let mut by_application = CowMap::with_depth(Depth::Two);
         for (application, records) in epochs {
@@ -486,7 +457,7 @@ impl CredentialLedger {
     }
 
     /// Build a ledger from its epochs alone, deriving the reference bindings. The one
-    /// validation path for both the legacy sealed snapshot and the row loader.
+    /// validation path for both the wire form and the row loader.
     ///
     /// Re-checks the properties `mint`, `revoke` and `record_compromise` maintain between
     /// records rather than within one:
@@ -569,7 +540,8 @@ impl CredentialLedger {
         &self.bindings
     }
 
-    /// Lets a test file an epoch past every declared bound, to show the row path has none.
+    /// Lets a test file an epoch directly, without the mint's gates, to build large ledgers
+    /// quickly.
     #[cfg(test)]
     pub(crate) fn insert_beyond_the_bounds(&mut self, record: CredentialEpochRecord) {
         self.bindings.insert(
@@ -636,18 +608,6 @@ impl CredentialLedger {
         }
 
         let existing = self.epochs.get(&application);
-        if existing.is_none() && self.epochs.len() >= MAX_LEDGER_APPLICATIONS {
-            return Err(TenancyError::RegistryCapacityExhausted {
-                what: "applications with credential epochs",
-                limit: MAX_LEDGER_APPLICATIONS,
-            });
-        }
-        if existing.is_some_and(|epochs| epochs.len() >= MAX_EPOCHS_PER_APPLICATION) {
-            return Err(TenancyError::RegistryCapacityExhausted {
-                what: "credential epochs for one application",
-                limit: MAX_EPOCHS_PER_APPLICATION,
-            });
-        }
 
         let superseded = existing.and_then(|epochs| {
             epochs
@@ -1309,56 +1269,6 @@ mod tests {
             }
         );
         assert_eq!(ledger.epochs(&application("app-one")).count(), 1);
-    }
-
-    #[test]
-    fn one_application_may_not_hold_more_epochs_than_the_declared_bound() {
-        let mut ledger = ledger_with_one_active_epoch();
-        for index in 1..MAX_EPOCHS_PER_APPLICATION {
-            let at = 2_000 + index as u64;
-            ledger
-                .mint(MintRequest {
-                    created_at: UnixSeconds(at),
-                    rotation_window: Some(window(at, at + 100)),
-                    ..first_mint("app-one", &format!("ref-{index}"))
-                })
-                .unwrap();
-        }
-        let at = 9_000_u64;
-        let error = ledger
-            .mint(MintRequest {
-                created_at: UnixSeconds(at),
-                rotation_window: Some(window(at, at + 100)),
-                ..first_mint("app-one", "ref-overflow")
-            })
-            .unwrap_err();
-        assert_eq!(
-            error,
-            TenancyError::RegistryCapacityExhausted {
-                what: "credential epochs for one application",
-                limit: MAX_EPOCHS_PER_APPLICATION,
-            }
-        );
-    }
-
-    #[test]
-    fn the_ledger_may_not_hold_more_applications_than_the_declared_bound() {
-        let mut ledger = CredentialLedger::new();
-        for index in 0..MAX_LEDGER_APPLICATIONS {
-            ledger
-                .mint(first_mint(&format!("app-{index}"), &format!("ref-{index}")))
-                .unwrap();
-        }
-        let error = ledger
-            .mint(first_mint("app-overflow", "ref-overflow"))
-            .unwrap_err();
-        assert_eq!(
-            error,
-            TenancyError::RegistryCapacityExhausted {
-                what: "applications with credential epochs",
-                limit: MAX_LEDGER_APPLICATIONS,
-            }
-        );
     }
 }
 

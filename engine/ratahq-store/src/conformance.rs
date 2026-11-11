@@ -25,7 +25,6 @@ macro_rules! ensure_eq {
 
 mod authority;
 mod auxiliary;
-mod engine;
 mod evidence;
 mod history;
 mod operations;
@@ -34,7 +33,6 @@ pub mod support;
 
 pub use authority::*;
 pub use auxiliary::*;
-pub use engine::*;
 pub use evidence::*;
 pub use history::*;
 pub use operations::*;
@@ -42,22 +40,16 @@ pub use service_state::*;
 
 use std::collections::BTreeMap;
 
-use ratahq_engine::{
-    AnchorDesignation, ConsumerId, ControlDisposition, ControllerId, DependencyId,
-    EXECUTION_ARTIFACT_SCHEMA_VERSION, ExecutionArtifact, FirstPartyControlRoster,
-    MechanismManifest, NodeTerminal, Observation, ObservationSnapshot, OperatorPrincipal,
-    PrincipalBudgetSink, Rational, SinkTerminal, SnapshotEpoch, SourceHopReceipt, SubjectId,
-    TraceAtom,
-};
+use ratahq_engine::OperatorPrincipal;
 
 use crate::{
     AtomicServiceOperationOutcome, CONTINUITY_SIGNATURE_HEX_LEN, ContributionProjectionCounts,
     ContributionProjectionFields, ContributionProjectionQuery, ContributionProjectionState,
-    ContributionRecordKind, ContributionRecordWrite, EngineArtifactStore, EvidenceV2Store,
+    ContributionRecordKind, ContributionRecordWrite, EvidenceV2Store,
     MAX_CONTRIBUTION_PROJECTION_PAGE_BYTES, MAX_CONTRIBUTION_RECORD_BYTES,
     MAX_PROJECTION_SCOPE_KEYS, OperationKey, OperationRecord, SealedContinuityRoster,
-    SealedServiceSnapshot, ServiceOperationWrite, SnapshotRevision, Store, StoreError,
-    bytes_sha256, check_continuity_roster, content_sha256, split_contribution_projection_page,
+    SealedServiceSnapshot, SnapshotRevision, Store, StoreError, bytes_sha256,
+    check_continuity_roster, split_contribution_projection_page,
 };
 
 /// One continuity-signature shape case every adapter must accept or refuse identically.
@@ -162,11 +154,16 @@ pub fn check_continuity_signature_shape_cases() -> Result<(), String> {
 /// Invalid signatures must be [`StoreError::RecordRefused`] (not [`StoreError::Backend`])
 /// and must leave the row, revision, and journal unchanged. Shape is judged before the
 /// fence: a malformed signature on an occupied tenant is still a record refusal, not a
-/// revision conflict.
+/// revision conflict. `witness` reads the same store's whole journal (the reference store is
+/// its own witness; PostgreSQL reads through an administrative connection): at every
+/// observation the whole journal has grown by exactly the rows of the suite's own tenants, so
+/// a put journalled under any other tenant is seen.
 pub async fn check_continuity_signature_store_conformance<
-    S: EngineArtifactStore + EvidenceV2Store,
+    S: EvidenceV2Store,
+    W: support::JournalWitness,
 >(
     store: &S,
+    witness: &W,
 ) -> Result<(), String> {
     const BYTES_V1: &[u8] = b"persist-06-roster-v1";
     const BYTES_V2: &[u8] = b"persist-06-roster-v2";
@@ -180,30 +177,43 @@ pub async fn check_continuity_signature_store_conformance<
         }
     }
 
-    async fn journal_len<S: EngineArtifactStore>(store: &S) -> Result<usize, String> {
+    /// Every tenant this check writes under: a put that journals into any of them, not only
+    /// its own, moves the total.
+    fn tenants() -> Vec<String> {
+        continuity_signature_shape_cases()
+            .iter()
+            .map(|case| format!("persist-06-shape-{}", case.name))
+            .chain([TENANT_SEEDED.to_owned(), TENANT_CAS.to_owned()])
+            .collect()
+    }
+
+    /// The rows journalled under the suite's tenants, after checking that the whole journal
+    /// grew from `baseline` by exactly that many rows: none landed under any other tenant.
+    async fn journal_len<S: EvidenceV2Store, W: support::JournalWitness>(
+        store: &S,
+        witness: &W,
+        baseline: support::JournalTotals,
+    ) -> Result<usize, String> {
         let mut total = 0;
-        let mut after = 0;
-        loop {
-            let page = store
-                .journal(after, 10_000)
-                .await
-                .map_err(|error| error.to_string())?;
-            let short = page.len() < 10_000;
-            if let Some(last) = page.last() {
-                after = last.sequence;
-            }
-            total += page.len();
-            if short {
-                break;
-            }
+        for tenant in tenants() {
+            total += support::tenant_journal_all(store, &tenant).await?.len();
+        }
+        let whole = witness.journal_totals().await?;
+        if whole.rows != baseline.rows + total as u64 {
+            return Err(format!(
+                "the whole journal holds {} rows; expected {} before the suite plus {total} \
+                 under its own tenants",
+                whole.rows, baseline.rows
+            ));
         }
         Ok(total)
     }
+    let baseline = witness.journal_totals().await?;
 
     for case in continuity_signature_shape_cases() {
         let tenant = format!("persist-06-shape-{}", case.name);
         let candidate = roster(BYTES_V1, &case.signature_hex);
-        let before = journal_len(store).await?;
+        let before = journal_len(store, witness, baseline).await?;
         match store.put_continuity_roster(&tenant, &candidate, None).await {
             Ok(revision) if case.accepted => {
                 if revision != SnapshotRevision(1) {
@@ -223,7 +233,7 @@ pub async fn check_continuity_signature_store_conformance<
                         case.name
                     ));
                 }
-                if journal_len(store).await? != before + 1 {
+                if journal_len(store, witness, baseline).await? != before + 1 {
                     return Err(format!("{}: accepted put did not journal once", case.name));
                 }
             }
@@ -236,7 +246,7 @@ pub async fn check_continuity_signature_store_conformance<
                 {
                     return Err(format!("{}: refused put stored a row", case.name));
                 }
-                if journal_len(store).await? != before {
+                if journal_len(store, witness, baseline).await? != before {
                     return Err(format!("{}: refused put journalled", case.name));
                 }
             }
@@ -264,7 +274,7 @@ pub async fn check_continuity_signature_store_conformance<
             "seed write expected revision 1, got {seed_revision:?}"
         ));
     }
-    let after_seed = journal_len(store).await?;
+    let after_seed = journal_len(store, witness, baseline).await?;
 
     for case in continuity_signature_shape_cases() {
         if case.accepted {
@@ -308,7 +318,7 @@ pub async fn check_continuity_signature_store_conformance<
                 case.name
             ));
         }
-        if journal_len(store).await? != after_seed {
+        if journal_len(store, witness, baseline).await? != after_seed {
             return Err(format!("seeded {}: journal changed", case.name));
         }
     }
@@ -324,7 +334,7 @@ pub async fn check_continuity_signature_store_conformance<
             "CAS first write expected revision 1, got {first_revision:?}"
         ));
     }
-    let after_first = journal_len(store).await?;
+    let after_first = journal_len(store, witness, baseline).await?;
 
     match store.put_continuity_roster(TENANT_CAS, &second, None).await {
         Err(StoreError::RevisionConflict {
@@ -359,7 +369,7 @@ pub async fn check_continuity_signature_store_conformance<
     if held.revision != SnapshotRevision(1) || held.roster != first {
         return Err("CAS conflicts must leave the first row and revision unchanged".to_owned());
     }
-    if journal_len(store).await? != after_first {
+    if journal_len(store, witness, baseline).await? != after_first {
         return Err("CAS conflicts must not journal".to_owned());
     }
 
@@ -394,7 +404,7 @@ pub async fn check_continuity_signature_store_conformance<
     if held.revision != SnapshotRevision(2) || held.roster != second {
         return Err("CAS success must store the second roster at revision 2".to_owned());
     }
-    if journal_len(store).await? != after_first + 1 {
+    if journal_len(store, witness, baseline).await? != after_first + 1 {
         return Err("CAS success must journal exactly once".to_owned());
     }
     Ok(())
@@ -448,8 +458,7 @@ pub async fn check_contribution_projection_store_conformance<S: Store>(
             .map_err(|error| error.to_string())?
         {
             Some(stored) => stored.revision,
-            None => store
-                .put_service_snapshot(operator, &snapshot, None)
+            None => support::publish_head(store, operator, &snapshot, None)
                 .await
                 .map_err(|error| error.to_string())?,
         };
@@ -472,20 +481,20 @@ pub async fn check_contribution_projection_store_conformance<S: Store>(
             created_at_unix_seconds: 100,
             result_bytes: b"projection-result".to_vec(),
         };
-        match store
-            .put_service_snapshot_and_operation(
-                operator,
-                ServiceOperationWrite {
-                    snapshot: &snapshot,
-                    expected: revision,
-                    operation: &operation,
-                    prune_before_unix_seconds: 0,
-                    records,
-                    expected_record_count: count,
-                },
-            )
-            .await
-            .map_err(|error| error.to_string())?
+        match support::commit_operation(
+            store,
+            operator,
+            support::OperationWrite {
+                head: &snapshot,
+                expected: revision,
+                operation: &operation,
+                prune_before_unix_seconds: 0,
+                records,
+                expected_record_count: count,
+            },
+        )
+        .await
+        .map_err(|error| error.to_string())?
         {
             AtomicServiceOperationOutcome::Committed { .. } => Ok(()),
             other => Err(format!("conformance append was not committed: {other:?}")),
@@ -977,8 +986,7 @@ pub async fn check_contribution_scope_claims_conformance<S: Store>(
             .map_err(|error| error.to_string())?
         {
             Some(stored) => stored.revision,
-            None => store
-                .put_service_snapshot(operator, &snapshot, None)
+            None => support::publish_head(store, operator, &snapshot, None)
                 .await
                 .map_err(|error| error.to_string())?,
         };
@@ -1001,20 +1009,20 @@ pub async fn check_contribution_scope_claims_conformance<S: Store>(
             created_at_unix_seconds: 100,
             result_bytes: b"scope-claims-result".to_vec(),
         };
-        match store
-            .put_service_snapshot_and_operation(
-                operator,
-                ServiceOperationWrite {
-                    snapshot: &snapshot,
-                    expected: revision,
-                    operation: &operation,
-                    prune_before_unix_seconds: 0,
-                    records,
-                    expected_record_count: count,
-                },
-            )
-            .await
-            .map_err(|error| error.to_string())?
+        match support::commit_operation(
+            store,
+            operator,
+            support::OperationWrite {
+                head: &snapshot,
+                expected: revision,
+                operation: &operation,
+                prune_before_unix_seconds: 0,
+                records,
+                expected_record_count: count,
+            },
+        )
+        .await
+        .map_err(|error| error.to_string())?
         {
             AtomicServiceOperationOutcome::Committed { .. } => Ok(()),
             other => Err(format!("conformance append was not committed: {other:?}")),
@@ -1207,8 +1215,7 @@ pub async fn check_contribution_projection_byte_budget_conformance<S: Store>(
     let snapshot = SealedServiceSnapshot {
         snapshot_bytes: b"projection-budget".to_vec(),
     };
-    let revision = store
-        .put_service_snapshot(&operator, &snapshot, None)
+    let revision = support::publish_head(store, &operator, &snapshot, None)
         .await
         .map_err(|error| error.to_string())?;
     let operation = OperationRecord {
@@ -1225,20 +1232,20 @@ pub async fn check_contribution_projection_byte_budget_conformance<S: Store>(
         created_at_unix_seconds: 100,
         result_bytes: b"projection-result".to_vec(),
     };
-    match store
-        .put_service_snapshot_and_operation(
-            &operator,
-            ServiceOperationWrite {
-                snapshot: &snapshot,
-                expected: revision,
-                operation: &operation,
-                prune_before_unix_seconds: 0,
-                records: &records,
-                expected_record_count: 0,
-            },
-        )
-        .await
-        .map_err(|error| error.to_string())?
+    match support::commit_operation(
+        store,
+        &operator,
+        support::OperationWrite {
+            head: &snapshot,
+            expected: revision,
+            operation: &operation,
+            prune_before_unix_seconds: 0,
+            records: &records,
+            expected_record_count: 0,
+        },
+    )
+    .await
+    .map_err(|error| error.to_string())?
     {
         AtomicServiceOperationOutcome::Committed { .. } => {}
         other => return Err(format!("budget append was not committed: {other:?}")),
@@ -1350,345 +1357,5 @@ pub async fn check_contribution_projection_byte_budget_conformance<S: Store>(
     if actual != keys[1..3] {
         return Err(format!("limited budget page mismatch: {actual:?}"));
     }
-    Ok(())
-}
-
-/// Drive the complete MATH-01 artifact/manifest binding matrix through any [`Store`].
-///
-/// The fixture is deliberately partial and includes node, sink, multi-hop, origin, clipping,
-/// and shared-control receipts. Every malformed variant must be refused by `put_artifact`
-/// without a row or journal append; this catches adapters that run only the artifact's
-/// standalone structural validation and omit its authenticated manifest binding.
-#[doc(hidden)]
-pub async fn check_artifact_binding_store_conformance<S: EngineArtifactStore>(
-    store: &S,
-) -> Result<(), String> {
-    fn person(index: usize) -> Result<SubjectId, String> {
-        SubjectId::new(format!("person-{index:02}")).map_err(|error| error.to_string())
-    }
-
-    fn group(index: usize) -> Result<String, String> {
-        Ok(format!("anchor-group:{}", person(index)?))
-    }
-
-    fn observation(
-        source: usize,
-        target: usize,
-        affirmative: u32,
-        adverse: u32,
-    ) -> Result<Observation, String> {
-        Ok(Observation {
-            source: person(source)?,
-            target: person(target)?,
-            dependency: DependencyId::new(format!("review.{source:02}.{target:02}"))
-                .map_err(|error| error.to_string())?,
-            affirmative,
-            adverse,
-        })
-    }
-
-    fn binding_roster() -> Result<FirstPartyControlRoster, String> {
-        let mut entries = BTreeMap::new();
-        for index in 0..5 {
-            entries.insert(
-                person(index)?,
-                ControllerId::new(format!("employee.{index:02}"))
-                    .map_err(|error| error.to_string())?,
-            );
-        }
-        for index in [3, 4] {
-            entries.insert(
-                person(index)?,
-                ControllerId::new("employee.manager").map_err(|error| error.to_string())?,
-            );
-        }
-        Ok(FirstPartyControlRoster {
-            operator_principal: OperatorPrincipal::new("operator-principal")
-                .map_err(|error| error.to_string())?,
-            entries,
-        })
-    }
-
-    fn binding_manifest() -> Result<MechanismManifest, String> {
-        ObservationSnapshot {
-            consumer_id: ConsumerId::new("consumer.binding").map_err(|error| error.to_string())?,
-            snapshot_epoch: SnapshotEpoch::new("epoch.1").map_err(|error| error.to_string())?,
-            subjects: (0..5).map(person).collect::<Result<_, _>>()?,
-            anchors: vec![
-                AnchorDesignation {
-                    subject: person(0)?,
-                    raw_weight: Rational::one(),
-                },
-                AnchorDesignation {
-                    subject: person(1)?,
-                    raw_weight: Rational::one(),
-                },
-            ],
-            observations: vec![
-                observation(0, 2, 3, 1)?,
-                observation(1, 2, 4, 0)?,
-                observation(2, 3, 2, 0)?,
-                observation(3, 2, 3, 0)?,
-            ],
-            display: Default::default(),
-        }
-        .to_mechanism_manifest(&binding_roster()?)
-        .map_err(|error| error.to_string())
-    }
-
-    fn hop_on(
-        manifest: &MechanismManifest,
-        source: usize,
-        target: usize,
-    ) -> Result<SourceHopReceipt, String> {
-        let source_id = person(source)?;
-        let target_id = person(target)?;
-        let dependency = format!("review.{source:02}.{target:02}");
-        let edge = manifest
-            .mechanism
-            .edges
-            .iter()
-            .find(|edge| {
-                edge.source == source_id
-                    && edge.target == target_id
-                    && edge.dependency.as_str() == dependency
-            })
-            .ok_or_else(|| format!("missing fixture edge {source}->{target}"))?;
-        let control = manifest
-            .mechanism
-            .subjects
-            .iter()
-            .find(|control| control.subject == source_id)
-            .ok_or_else(|| format!("missing fixture control {source}"))?;
-        Ok(SourceHopReceipt {
-            source: edge.source.clone(),
-            target: edge.target.clone(),
-            influence_principal: edge.influence_principal.clone(),
-            control_disposition: control.disposition.clone(),
-            budget_key: edge.budget_key.clone(),
-            source_participation_epoch: format!("participation.{source_id}"),
-            source_person_provenance_epoch: format!("provenance.{source_id}"),
-            dependency: edge.dependency.clone(),
-        })
-    }
-
-    fn atom(
-        anchor: usize,
-        mass: Rational,
-        hops: Vec<SourceHopReceipt>,
-    ) -> Result<TraceAtom, String> {
-        Ok(TraceAtom {
-            mass,
-            anchor_group: group(anchor)?,
-            hops,
-        })
-    }
-
-    fn node(subject: usize, atoms: Vec<TraceAtom>) -> Result<NodeTerminal, String> {
-        Ok(NodeTerminal {
-            subject: person(subject)?,
-            value: Rational::sum(atoms.iter().map(|atom| &atom.mass)),
-            atoms,
-        })
-    }
-
-    fn valid_fixture(manifest: &MechanismManifest) -> Result<ExecutionArtifact, String> {
-        let origin_atom = atom(0, Rational::new(1, 4), Vec::new())?;
-        let origin_node = node(0, vec![origin_atom])?;
-        let path_hops = vec![hop_on(manifest, 0, 2)?, hop_on(manifest, 2, 3)?];
-        let path_atom = atom(0, Rational::new(1, 8), path_hops)?;
-        let path_node = node(3, vec![path_atom])?;
-        let sink_hops = vec![hop_on(manifest, 1, 2)?];
-        let sink_atom = atom(1, Rational::new(1, 16), sink_hops)?;
-        Ok(ExecutionArtifact {
-            schema_version: EXECUTION_ARTIFACT_SCHEMA_VERSION.to_owned(),
-            manifest_sha256: manifest.mechanism_sha256.clone(),
-            publication_state: "quarantined-internal-experiment".to_owned(),
-            production_authorized: false,
-            anchor_vector: [
-                (group(0)?, Rational::new(1, 2)),
-                (group(1)?, Rational::new(1, 2)),
-            ]
-            .into_iter()
-            .collect(),
-            nodes: vec![origin_node, path_node],
-            sinks: vec![SinkTerminal {
-                sink: "sink:clip".to_owned(),
-                value: Rational::new(3, 32),
-                atoms: vec![sink_atom, atom(1, Rational::new(1, 32), Vec::new())?],
-            }],
-            principal_budget_sinks: vec![PrincipalBudgetSink {
-                budget_key: "principal:person-00".to_owned(),
-                budget_class: "human".to_owned(),
-                input_mass: Rational::new(3, 1),
-                allocated_mass: Rational::new(1, 2),
-                clipped_mass: Rational::new(5, 2),
-                unused_budget: Rational::zero(),
-            }],
-        })
-    }
-
-    async fn journal_len<S: EngineArtifactStore>(store: &S) -> Result<usize, String> {
-        let mut total = 0;
-        let mut after = 0;
-        loop {
-            let page = store
-                .journal(after, 10_000)
-                .await
-                .map_err(|error| error.to_string())?;
-            let short = page.len() < 10_000;
-            if let Some(last) = page.last() {
-                after = last.sequence;
-            }
-            total += page.len();
-            if short {
-                break;
-            }
-        }
-        Ok(total)
-    }
-
-    let manifest = binding_manifest()?;
-    store
-        .put_manifest(&manifest)
-        .await
-        .map_err(|error| error.to_string())?;
-    let valid = valid_fixture(&manifest)?;
-    valid.validate().map_err(|error| error.to_string())?;
-    valid
-        .verify_binding(&manifest)
-        .map_err(|error| error.to_string())?;
-    let before_valid = journal_len(store).await?;
-    let valid_digest = store
-        .put_artifact(&valid)
-        .await
-        .map_err(|error| format!("valid partial artifact refused: {error}"))?;
-    if store
-        .get_artifact(&valid_digest)
-        .await
-        .map_err(|error| error.to_string())?
-        .as_ref()
-        != Some(&valid)
-    {
-        return Err("valid partial artifact did not round-trip exactly".to_owned());
-    }
-    if journal_len(store).await? != before_valid + 1 {
-        return Err("valid partial artifact did not journal exactly once".to_owned());
-    }
-    if store
-        .put_artifact(&valid)
-        .await
-        .map_err(|error| format!("valid artifact duplicate refused: {error}"))?
-        != valid_digest
-        || journal_len(store).await? != before_valid + 1
-    {
-        return Err("valid artifact duplicate was not an idempotent no-op".to_owned());
-    }
-
-    let mut malformed: Vec<(&str, bool, ExecutionArtifact)> = Vec::new();
-    let mut candidate = valid.clone();
-    candidate
-        .anchor_vector
-        .insert(group(0)?, Rational::new(9, 10));
-    candidate
-        .anchor_vector
-        .insert(group(1)?, Rational::new(1, 10));
-    malformed.push(("normalized-anchor-weights", true, candidate));
-
-    let mut candidate = valid.clone();
-    candidate.sinks[0].atoms[0].hops[0].dependency =
-        DependencyId::new("review.ghost.edge").map_err(|error| error.to_string())?;
-    malformed.push(("nonexistent-sink-edge", true, candidate));
-
-    let mut candidate = valid.clone();
-    candidate.sinks[0].atoms[0].hops[0].influence_principal = "principal:forged".to_owned();
-    malformed.push(("forged-sink-principal", true, candidate));
-
-    let mut candidate = valid.clone();
-    candidate.nodes[1].atoms[0].hops = vec![hop_on(&manifest, 0, 2)?, hop_on(&manifest, 3, 2)?];
-    malformed.push(("disconnected-hop-chain", true, candidate));
-
-    let mut candidate = valid.clone();
-    candidate.nodes[1].atoms[0].hops = vec![hop_on(&manifest, 1, 2)?, hop_on(&manifest, 2, 3)?];
-    malformed.push(("wrong-hop-origin", true, candidate));
-
-    let mut candidate = valid.clone();
-    candidate.nodes[1].subject = person(2)?;
-    malformed.push(("wrong-node-terminal", true, candidate));
-
-    let mut candidate = valid.clone();
-    candidate.nodes[0].atoms[0].anchor_group = group(1)?;
-    malformed.push(("wrong-empty-hop-origin", true, candidate));
-
-    let mut candidate = valid.clone();
-    let mut forged_control_hop = hop_on(&manifest, 3, 2)?;
-    forged_control_hop.control_disposition = ControlDisposition::KnownIndependent;
-    let forged_hops = vec![
-        hop_on(&manifest, 0, 2)?,
-        hop_on(&manifest, 2, 3)?,
-        forged_control_hop,
-    ];
-    let forged_atom = atom(0, Rational::new(1, 8), forged_hops)?;
-    candidate.nodes[1] = node(2, vec![forged_atom])?;
-    malformed.push(("false-control-disposition", true, candidate));
-
-    let mut candidate = valid.clone();
-    candidate.principal_budget_sinks[0].input_mass = Rational::new(-1, 2);
-    candidate.principal_budget_sinks[0].allocated_mass = Rational::zero();
-    candidate.principal_budget_sinks[0].clipped_mass = Rational::zero();
-    malformed.push(("negative-input", false, candidate));
-
-    let mut candidate = valid.clone();
-    candidate.principal_budget_sinks[0].allocated_mass = Rational::new(-1, 2);
-    candidate.principal_budget_sinks[0].clipped_mass = Rational::new(7, 2);
-    malformed.push(("negative-allocated", false, candidate));
-
-    let mut candidate = valid.clone();
-    candidate.principal_budget_sinks[0].allocated_mass = Rational::new(7, 2);
-    candidate.principal_budget_sinks[0].clipped_mass = Rational::new(-1, 2);
-    malformed.push(("negative-clipped", false, candidate));
-
-    let mut candidate = valid.clone();
-    candidate.principal_budget_sinks[0].unused_budget = Rational::new(-1, 4);
-    malformed.push(("negative-unused", false, candidate));
-
-    let mut candidate = valid.clone();
-    candidate.principal_budget_sinks[0].input_mass = Rational::one();
-    candidate.principal_budget_sinks[0].allocated_mass = Rational::new(1, 2);
-    candidate.principal_budget_sinks[0].clipped_mass = Rational::new(1, 4);
-    malformed.push(("budget-conservation", false, candidate));
-
-    let mut candidate = valid.clone();
-    candidate.principal_budget_sinks[0].input_mass = Rational::one();
-    candidate.principal_budget_sinks[0].allocated_mass = Rational::new(1, 2);
-    candidate.principal_budget_sinks[0].clipped_mass = Rational::new(1, 2);
-    candidate.principal_budget_sinks[0].unused_budget = Rational::new(1, 2);
-    malformed.push(("clip-unused-exclusivity", false, candidate));
-
-    for (name, must_pass_structural_validation, candidate) in malformed {
-        if must_pass_structural_validation {
-            candidate.validate().map_err(|error| {
-                format!("{name}: fixture failed structural validation: {error}")
-            })?;
-        }
-        let digest = content_sha256(&candidate).map_err(|error| error.to_string())?;
-        let before = journal_len(store).await?;
-        match store.put_artifact(&candidate).await {
-            Err(StoreError::RecordRefused { .. }) => {}
-            other => return Err(format!("{name}: expected RecordRefused, got {other:?}")),
-        }
-        if store
-            .get_artifact(&digest)
-            .await
-            .map_err(|error| error.to_string())?
-            .is_some()
-        {
-            return Err(format!("{name}: refused artifact was stored"));
-        }
-        if journal_len(store).await? != before {
-            return Err(format!("{name}: refused artifact was journalled"));
-        }
-    }
-
     Ok(())
 }

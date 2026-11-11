@@ -10,16 +10,13 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-mod artifact;
 #[cfg(test)]
 mod conformance_tests;
 mod contribution;
 mod evidence;
 mod service;
 
-use ratahq_engine::{
-    ExecutionArtifact, FirstPartyControlRoster, MechanismManifest, ObservationSnapshot,
-};
+use ratahq_engine::OperatorPrincipal;
 
 use crate::{
     BusinessHistoryEvent, EntityRow, EvidenceDeliveryKey, EvidencePayload, JournalRecord,
@@ -32,6 +29,20 @@ use crate::{
 struct MemoryOperation {
     record: OperationRecord,
     result_sha256: String,
+    /// The revision of the commit that wrote the receipt (design section 12, F4).
+    service_revision: u64,
+}
+
+/// One stored operation receipt with every stored field, as the test seam
+/// [`InMemoryStore::operations_for_test`] and the PostgreSQL tests' `SELECT * FROM operations`
+/// report it. Test-only; no production path reads or writes this type.
+#[doc(hidden)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OperationRowForTest {
+    pub operator_principal: String,
+    pub record: OperationRecord,
+    pub result_sha256: String,
+    pub service_revision: u64,
 }
 
 impl MemoryOperation {
@@ -47,7 +58,6 @@ impl MemoryOperation {
 
 #[derive(Clone, Default)]
 struct State {
-    rosters: BTreeMap<String, FirstPartyControlRoster>,
     service_snapshots: BTreeMap<String, StoredServiceSnapshot>,
     /// `(operator, collection, entity_key)`.
     authority_entities: BTreeMap<(String, String, String), EntityRow>,
@@ -57,6 +67,8 @@ struct State {
     operation_ids: BTreeMap<(String, String), OperationKey>,
     /// `(operator, created_at, key)` of every stored operation: the oldest-first purge order.
     operation_ages: BTreeSet<(String, u64, OperationKey)>,
+    /// `(operator, service_revision, key)` of every stored operation: the probe's maximum.
+    operation_revisions: BTreeSet<(String, u64, OperationKey)>,
     contribution_records: BTreeMap<String, Vec<StoredContributionRecord>>,
     /// `(operator, kind, record_key)` → index of that key's latest row.
     contribution_latest: BTreeMap<(String, u8, String), usize>,
@@ -64,9 +76,6 @@ struct State {
     contribution_first_in_scope: BTreeMap<(String, u8, String), usize>,
     /// `(operator, scope_key)` → claim record key → index of that claim's latest row.
     contribution_scope_claims: BTreeMap<(String, String), BTreeMap<String, usize>>,
-    snapshots: BTreeMap<(String, String), (String, ObservationSnapshot)>,
-    manifests: BTreeMap<String, MechanismManifest>,
-    artifacts: BTreeMap<String, ExecutionArtifact>,
     /// `(tenant_id, record_kind, record_id)`: the record identity is tenant-partitioned.
     evidence_records: BTreeMap<(String, String, String), StoredEvidenceRecord>,
     /// `(tenant_id, transition_id)`.
@@ -84,12 +93,12 @@ struct State {
     status_challenges: BTreeMap<(String, String), StatusChallengeRecord>,
     /// `(operator, verifier)`.
     subject_sessions: BTreeMap<(String, String), SubjectSessionRecord>,
-    journal: Vec<JournalRecord>,
-    /// Tenant-scoped evidence streams: `tenant_id` → `tenant_sequence` → journal record.
-    /// Populated in the same locked mutation as the `journal` push, so a tenant's
-    /// coordinates advance only on that tenant's own events. Stored per tenant rather
-    /// than recomputed from `journal` so a row the test seam excises leaves a detectable
-    /// gap here instead of silently renumbering.
+    /// The store-wide order of the last journal append (the PostgreSQL `"sequence"` column):
+    /// increasing, never reused, not a coordinate any reader verifies.
+    journal_sequence: u64,
+    /// The journal, as tenant evidence streams: `tenant_id` → `tenant_sequence` → record.
+    /// A tenant's coordinates advance only on that tenant's own events, and a row the test
+    /// seam excises leaves a detectable gap instead of silently renumbering.
     tenant_journal: BTreeMap<String, BTreeMap<u64, JournalRecord>>,
 }
 
@@ -144,6 +153,96 @@ impl InMemoryStore {
             .map_err(|_| StoreError::Backend {
                 reason: "in-memory store lock poisoned".to_owned(),
             })
+    }
+
+    /// Test seam: overwrite one operator's stored head bytes in place, keeping its revision,
+    /// with no journal entry and no bound check, as a row an earlier build wrote (for example a
+    /// format-10 composite far over [`crate::MAX_AUTHORITY_HEAD_BYTES`]). Commits can never
+    /// write such a head, so a read-side refusal test needs this narrow injection point; the
+    /// PostgreSQL tests reach the same state with raw SQL. Refuses when no head is stored.
+    #[doc(hidden)]
+    pub fn overwrite_service_snapshot_bytes_for_test(
+        &self,
+        operator: &OperatorPrincipal,
+        snapshot_bytes: Vec<u8>,
+    ) -> Result<(), StoreError> {
+        self.with_state(|state| {
+            let stored = state
+                .service_snapshots
+                .get_mut(operator.as_str())
+                .ok_or_else(|| StoreError::RecordRefused {
+                    reason: "no stored head to overwrite".to_owned(),
+                })?;
+            stored.snapshot.snapshot_bytes = snapshot_bytes;
+            Ok(())
+        })?
+    }
+
+    /// Test seam: the whole journal across every tenant, as `(rows, highest store-wide
+    /// sequence)` (`(0, 0)` when empty), the same two numbers the PostgreSQL tests read with
+    /// `SELECT count(*), max("sequence") FROM journal`. Conformance suites compare it before and
+    /// after commits that must journal nothing, so a row appended to or removed from any
+    /// tenant's stream is seen. Read-only.
+    #[doc(hidden)]
+    pub fn journal_len_for_test(&self) -> Result<(u64, u64), StoreError> {
+        self.with_state(|state| {
+            let rows = state
+                .tenant_journal
+                .values()
+                .map(|stream| stream.len() as u64)
+                .sum();
+            let highest = state
+                .tenant_journal
+                .values()
+                .flat_map(|stream| stream.values())
+                .map(|record| record.sequence)
+                .max()
+                .unwrap_or(0);
+            (rows, highest)
+        })
+    }
+
+    /// Test seam: every stored operation receipt of every operator, with every stored field
+    /// (the record, its result digest and the revision of the commit that wrote it), ordered by
+    /// `(operator, key)`. The PostgreSQL tests read the same columns with
+    /// `SELECT * FROM operations`. Suites compare it before and after a refused or replayed
+    /// write, so a stray receipt, a removed one or an in-place rewrite of any field is seen.
+    /// Read-only; the digest is not re-verified here, so a tampered row is reported as stored.
+    #[doc(hidden)]
+    pub fn operations_for_test(&self) -> Result<Vec<OperationRowForTest>, StoreError> {
+        self.with_state(|state| {
+            state
+                .operations
+                .iter()
+                .map(|((operator, _), stored)| OperationRowForTest {
+                    operator_principal: operator.clone(),
+                    record: stored.record.clone(),
+                    result_sha256: stored.result_sha256.clone(),
+                    service_revision: stored.service_revision,
+                })
+                .collect()
+        })
+    }
+
+    /// Test seam for the revision ceiling: move one operator's stored head to `revision` in place,
+    /// keeping its bytes, as no sequence of commits can in a test. Refuses when no head is
+    /// stored. The PostgreSQL tests reach the same state with raw SQL.
+    #[doc(hidden)]
+    pub fn set_service_snapshot_revision_for_test(
+        &self,
+        operator: &OperatorPrincipal,
+        revision: u64,
+    ) -> Result<(), StoreError> {
+        self.with_state(|state| {
+            let stored = state
+                .service_snapshots
+                .get_mut(operator.as_str())
+                .ok_or_else(|| StoreError::RecordRefused {
+                    reason: "no stored head to move".to_owned(),
+                })?;
+            stored.revision = crate::SnapshotRevision(revision);
+            Ok(())
+        })?
     }
 
     /// Test seam for rebuild-hardening: overwrite one stored evidence record's payload bytes and
@@ -204,24 +303,75 @@ impl InMemoryStore {
         })
     }
 
-    /// Test seam for rebuild-hardening: excise one journal record by sequence, leaving the
-    /// remaining sequences untouched so the journal — and the tenant stream mirroring it —
-    /// develops a gap. The rebuild's gapless-sequence check must refuse a history with a
-    /// hole rather than read past it. Not a production capability; the journal is
-    /// otherwise append-only.
+    /// Test seam for rebuild-hardening: excise one record from `tenant_id`'s evidence stream by
+    /// its `tenant_sequence`, leaving the remaining sequences untouched so the stream develops a
+    /// gap. The rebuild's gapless-sequence check must refuse a history with a hole rather than
+    /// read past it. Not a production capability; the journal is otherwise append-only.
     #[doc(hidden)]
-    pub fn remove_journal_record_for_test(&self, sequence: u64) -> Result<(), StoreError> {
+    pub fn remove_journal_record_for_test(
+        &self,
+        tenant_id: &str,
+        tenant_sequence: u64,
+    ) -> Result<(), StoreError> {
         self.with_state(|state| {
-            if let Some(record) = state
-                .journal
-                .iter()
-                .find(|record| record.sequence == sequence)
-                && let Some(tenant_id) = record.event.tenant_id()
-                && let Some(stream) = state.tenant_journal.get_mut(tenant_id)
-            {
-                stream.retain(|_, stored| stored.sequence != sequence);
+            if let Some(stream) = state.tenant_journal.get_mut(tenant_id) {
+                stream.remove(&tenant_sequence);
             }
-            state.journal.retain(|record| record.sequence != sequence);
+        })
+    }
+
+    /// Test seam for the F4 freshness checks (design section 12): store `events` as business
+    /// history of `operator` stamped with the operator's current head revision, or revision 0
+    /// when it has no head, with no commit, no receipt, no head change and no retention purge.
+    /// Commits always advance the head they stamp, so history at a head that did not move, or
+    /// before any head, is reachable only as a tamperer or an earlier build would leave it;
+    /// start-up must refuse what lies above the head it verifies. Positions and the duplicate-id
+    /// refusal follow the commit path exactly.
+    #[doc(hidden)]
+    pub fn append_business_history_for_test(
+        &self,
+        operator: &OperatorPrincipal,
+        events: &[BusinessHistoryEvent],
+    ) -> Result<(), StoreError> {
+        for event in events {
+            crate::check_business_history_event(event)?;
+        }
+        self.with_state(|state| {
+            let revision = state
+                .service_snapshots
+                .get(operator.as_str())
+                .map_or(0, |snapshot| snapshot.revision.0);
+            service::append_business_history_rows(state, operator.as_str(), events, 0, revision)
+        })?
+    }
+
+    /// Test seam for the F4 rollback tamper (design section 12): delete every business-history
+    /// row of `operator` stamped above `revision`, as an adversary with database write access
+    /// would after restoring an older head and its rows. Event positions and the high-water
+    /// mark stay as they were. Not a production capability; history is otherwise removed only
+    /// by retention.
+    #[doc(hidden)]
+    pub fn remove_business_history_above_for_test(
+        &self,
+        operator: &OperatorPrincipal,
+        revision: u64,
+    ) -> Result<(), StoreError> {
+        self.with_state(|state| {
+            let operator = operator.as_str();
+            let Some(rows) = state.business_history.get_mut(operator) else {
+                return;
+            };
+            let removed: Vec<String> = rows
+                .iter()
+                .filter(|event| event.service_revision > revision)
+                .map(|event| event.event_id.clone())
+                .collect();
+            rows.retain(|event| event.service_revision <= revision);
+            for event_id in removed {
+                state
+                    .business_history_ids
+                    .remove(&(operator.to_owned(), event_id));
+            }
         })
     }
 
@@ -266,22 +416,19 @@ fn now_unix_seconds() -> Result<u64, StoreError> {
 }
 
 fn append(state: &mut State, recorded_at: u64, event: StoreEvent) {
-    let sequence = state.journal.len() as u64 + 1;
+    // Same assignment rule as the PostgreSQL adapter: the store-wide order is the successor of
+    // the last one, and the tenant sequence is the successor of the tenant stream's present
+    // maximum, both inside the one lock that also writes the recorded mutation.
+    state.journal_sequence = state.journal_sequence.saturating_add(1);
     let record = JournalRecord {
-        sequence,
+        sequence: state.journal_sequence,
         recorded_at_unix_seconds: recorded_at,
         event,
     };
-    if let Some(tenant_id) = record.event.tenant_id() {
-        // Same assignment rule as the PostgreSQL adapter: the tenant sequence is the
-        // successor of the tenant stream's present maximum, inside the same lock/transaction
-        // as the journal append itself.
-        let stream = state
-            .tenant_journal
-            .entry(tenant_id.to_owned())
-            .or_default();
-        let tenant_sequence = stream.last_key_value().map_or(1, |(tail, _)| tail + 1);
-        stream.insert(tenant_sequence, record.clone());
-    }
-    state.journal.push(record);
+    let stream = state
+        .tenant_journal
+        .entry(record.event.tenant_id().to_owned())
+        .or_default();
+    let tenant_sequence = stream.last_key_value().map_or(1, |(tail, _)| tail + 1);
+    stream.insert(tenant_sequence, record);
 }

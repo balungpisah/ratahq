@@ -3,7 +3,7 @@
 //! Design: `docs/plans/2026-11-10-authority-rows-design.md` section 3. The head is the
 //! operator's `service_snapshots` row; entity and token rows are partitioned by operator and
 //! written only by [`ServiceStateStore::commit_authority`](crate::ServiceStateStore::commit_authority),
-//! which never appends to the store-global journal (lead decision 6). Row values and MACs are
+//! which journals nothing (lead decision 6). Row values and MACs are
 //! opaque here: the service computes and verifies them.
 
 use std::collections::BTreeSet;
@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 use crate::{
     BusinessHistoryWrite, ContributionRecordWrite, OperationRecord, SealedServiceSnapshot,
     SnapshotRevision, StoreError, check_business_history_event, check_contribution_batch,
-    check_operation, check_registration_archive, check_sealed_service_snapshot, refused,
+    check_operation, check_registration_archive, refused,
 };
 
 /// Entity writes, token inserts and token deletes one commit may carry. Bounds transaction and
@@ -30,6 +30,18 @@ pub const MAX_AUTHORITY_IDENTIFIER_BYTES: usize = 512;
 /// `schema_version` is a positive PostgreSQL `SMALLINT`.
 pub const MAX_ENTITY_SCHEMA_VERSION: u16 = i16::MAX as u16;
 pub const AUTHORITY_ROW_MAC_BYTES: usize = 32;
+/// Largest signed head a commit may write. The format-11 head is fixed-shape JSON: nine keys,
+/// an operator principal of at most 128 bytes, five integers and 256 hex characters, under
+/// 700 bytes in the worst case. The bound is the head's own and does not depend on the legacy
+/// composite budget.
+pub const MAX_AUTHORITY_HEAD_BYTES: usize = 4096;
+/// The first bytes of every format-10 sealed composite an earlier build wrote to the head
+/// column. That codec (deleted in R8 phase 6) serialized one fixed wire struct with
+/// `serde_json::to_vec`: compact JSON in declaration order, `format_version` first and the
+/// identity component's `snapshot` first inside it, in every build that wrote format 10. A
+/// real composite is far larger than [`MAX_AUTHORITY_HEAD_BYTES`], so a read recognises it
+/// from these bytes alone, without transferring the value.
+pub const LEGACY_COMPOSITE_PREFIX: &[u8] = br#"{"format_version":10,"identity":{"snapshot":"#;
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct EntityKey {
@@ -103,9 +115,8 @@ pub struct TokenRow {
     pub row_mac: [u8; AUTHORITY_ROW_MAC_BYTES],
 }
 
-/// The operation receipt and everything that rides with it, exactly as
-/// [`ServiceStateStore::put_service_snapshot_and_operation_with_history`](crate::ServiceStateStore::put_service_snapshot_and_operation_with_history)
-/// takes them.
+/// The operation receipt and everything that rides with it in one
+/// [`ServiceStateStore::commit_authority`](crate::ServiceStateStore::commit_authority).
 #[derive(Clone, Copy, Debug)]
 pub struct OperationCommit<'a> {
     pub operation: &'a OperationRecord,
@@ -171,13 +182,18 @@ pub enum AuthoritySnapshotRead {
 }
 
 /// What start-up compares with the signed head before it trusts the rows (design section 12,
-/// F4): the highest business-history revision and whether any operation receipt or history row
-/// exists, all for one operator.
+/// F4): the highest business-history revision, the highest operation-receipt revision and
+/// whether any operation receipt or history row exists, all for one operator.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct AuthorityStartProbe {
     /// `service_revision` of the operator's newest business-history row, `None` without rows.
     /// Revisions never decrease along event positions, so the newest row holds the maximum.
     pub business_history_max_revision: Option<SnapshotRevision>,
+    /// The highest service revision stamped on any of the operator's stored operation
+    /// receipts, `None` without receipts. The store stamps every receipt with the revision of
+    /// the commit that wrote it, inside that commit; pruning an expired receipt removes its
+    /// revision from the maximum.
+    pub operation_max_revision: Option<SnapshotRevision>,
     pub has_operations: bool,
     pub has_business_history: bool,
 }
@@ -204,10 +220,19 @@ fn check_entity_coordinates(collection: &str, entity_key: &str) -> Result<(), St
     check_text(entity_key, MAX_ENTITY_KEY_BYTES, "authority entity key")
 }
 
+/// The revision migration 0011 stamps on every operation receipt stored before it: the largest
+/// PostgreSQL `BIGINT`. It is reserved for that meaning and is above every revision a commit can
+/// assign ([`MAX_AUTHORITY_REVISION`]), so start-up refuses such a receipt whatever the head.
+pub const UNVERSIONED_OPERATION_REVISION: u64 = i64::MAX as u64;
+
+/// The highest revision a commit may assign: one below [`UNVERSIONED_OPERATION_REVISION`], so a
+/// head never ties the reserved stamp. A commit past it is refused as exhausted numbering.
+pub const MAX_AUTHORITY_REVISION: u64 = UNVERSIONED_OPERATION_REVISION - 1;
+
 fn check_positive_revision(revision: SnapshotRevision, label: &str) -> Result<(), StoreError> {
-    if revision.0 == 0 || revision.0 > i64::MAX as u64 {
+    if revision.0 == 0 || revision.0 > MAX_AUTHORITY_REVISION {
         return refused(format!(
-            "{label} must be positive and PostgreSQL-representable"
+            "{label} must be positive and at most {MAX_AUTHORITY_REVISION}"
         ));
     }
     Ok(())
@@ -264,11 +289,40 @@ pub fn check_token_row(row: &TokenRow) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// The shape gate on the head a commit writes: nonempty and at most
+/// [`MAX_AUTHORITY_HEAD_BYTES`]. The bytes are opaque here; the service verifies them.
+pub fn check_authority_head(head: &SealedServiceSnapshot) -> Result<(), StoreError> {
+    if head.snapshot_bytes.is_empty() || head.snapshot_bytes.len() > MAX_AUTHORITY_HEAD_BYTES {
+        return refused(format!(
+            "an authority head must be 1..={MAX_AUTHORITY_HEAD_BYTES} bytes"
+        ));
+    }
+    Ok(())
+}
+
+/// The refusal both adapters return for a stored head over [`MAX_AUTHORITY_HEAD_BYTES`],
+/// judged from its stored length and at most its first [`LEGACY_COMPOSITE_PREFIX`]`.len()`
+/// bytes: never the value itself. An earlier build's format-10 composite is
+/// [`StoreError::LegacyCompositeHead`], so start-up can name re-initialisation; any other
+/// oversized value is [`StoreError::RecordRefused`].
+pub fn refuse_oversized_stored_head(stored_bytes: u64, prefix: &[u8]) -> StoreError {
+    if prefix.starts_with(LEGACY_COMPOSITE_PREFIX) {
+        StoreError::LegacyCompositeHead { stored_bytes }
+    } else {
+        StoreError::RecordRefused {
+            reason: format!(
+                "stored authority head exceeds {MAX_AUTHORITY_HEAD_BYTES} bytes ({stored_bytes} \
+                 bytes stored)"
+            ),
+        }
+    }
+}
+
 /// The input gate both adapters apply before judging a commit: shapes, per-commit bounds,
 /// one write per key, one insert per verifier, and the operation's own gates. Over-bound or
 /// malformed commits refuse here, before replay, fence or any write.
 pub fn check_authority_commit(commit: &AuthorityCommit<'_>) -> Result<(), StoreError> {
-    check_sealed_service_snapshot(commit.head)?;
+    check_authority_head(commit.head)?;
     let writes = commit.entities.len() + commit.token_inserts.len() + commit.token_deletes.len();
     if writes > MAX_ENTITY_WRITES_PER_COMMIT {
         return refused(format!(
@@ -332,6 +386,7 @@ pub fn next_authority_revision(
         Some(revision) => revision
             .0
             .checked_add(1)
+            .filter(|next| *next <= MAX_AUTHORITY_REVISION)
             .map(SnapshotRevision)
             .ok_or_else(|| StoreError::Backend {
                 reason: "service snapshot revision numbering is exhausted".to_owned(),
@@ -379,5 +434,75 @@ pub fn check_authority_page_limit(limit: usize) -> Result<(), StoreError> {
 pub fn authority_write_miss(kind: &str, expected: usize, affected: u64) -> StoreError {
     StoreError::RecordRefused {
         reason: format!("authority {kind} affected {affected} of {expected} rows"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The ceiling is one below the reserved pre-0011 receipt stamp: the last admissible commit
+    /// reaches it, the next is exhausted numbering, and no commit assigns the stamp itself.
+    #[test]
+    fn no_commit_assigns_the_reserved_receipt_revision() {
+        assert_eq!(UNVERSIONED_OPERATION_REVISION, i64::MAX as u64);
+        assert_eq!(
+            next_authority_revision(Some(SnapshotRevision(MAX_AUTHORITY_REVISION - 1))),
+            Ok(SnapshotRevision(MAX_AUTHORITY_REVISION))
+        );
+        for at in [
+            MAX_AUTHORITY_REVISION,
+            UNVERSIONED_OPERATION_REVISION,
+            u64::MAX,
+        ] {
+            assert!(matches!(
+                next_authority_revision(Some(SnapshotRevision(at))),
+                Err(StoreError::Backend { ref reason }) if reason.contains("exhausted")
+            ));
+        }
+        assert!(check_positive_revision(SnapshotRevision(MAX_AUTHORITY_REVISION), "row").is_ok());
+        assert!(
+            check_positive_revision(SnapshotRevision(UNVERSIONED_OPERATION_REVISION), "row")
+                .is_err()
+        );
+    }
+
+    fn head(len: usize) -> SealedServiceSnapshot {
+        SealedServiceSnapshot {
+            snapshot_bytes: vec![b'h'; len],
+        }
+    }
+
+    fn bare(head: &SealedServiceSnapshot) -> AuthorityCommit<'_> {
+        AuthorityCommit {
+            head,
+            expected: None,
+            entities: &[],
+            token_inserts: &[],
+            token_deletes: &[],
+            operation: None,
+        }
+    }
+
+    /// The head bound is its own: a head one byte over it refuses (the legacy composite budget
+    /// is megabytes and would accept it), and a head at the bound passes.
+    #[test]
+    fn the_authority_head_has_its_own_size_bound() {
+        for refused_len in [0, MAX_AUTHORITY_HEAD_BYTES + 1] {
+            let candidate = head(refused_len);
+            assert!(matches!(
+                check_authority_head(&candidate),
+                Err(StoreError::RecordRefused { .. })
+            ));
+            assert!(matches!(
+                check_authority_commit(&bare(&candidate)),
+                Err(StoreError::RecordRefused { .. })
+            ));
+        }
+        for accepted_len in [1, MAX_AUTHORITY_HEAD_BYTES] {
+            let candidate = head(accepted_len);
+            assert_eq!(check_authority_head(&candidate), Ok(()));
+            assert_eq!(check_authority_commit(&bare(&candidate)), Ok(()));
+        }
     }
 }

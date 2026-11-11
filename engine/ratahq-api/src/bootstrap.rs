@@ -362,32 +362,25 @@ pub(crate) fn initialize(options: InitOptions) -> Result<BootstrapSummary, Boots
             idempotency_max_age_seconds: 24 * 60 * 60,
             idempotency_max_future_skew_seconds: 60,
             replay_horizon_seconds: 24 * 60 * 60 + 60,
-            max_assertion_replays: 10_000,
-            max_tokens: 1_024,
-            // Until authority rows are the persisted authority
-            // (docs/plans/2026-11-10-authority-rows-design.md, phase 6) the global guards
-            // above still bound every client together, so one client gets an eighth of them.
-            max_live_assertions_per_client: 128,
-            max_live_tokens_per_client: 128,
+            max_live_assertions_per_client:
+                ratahq_service::client_auth::DEFAULT_MAX_LIVE_ASSERTIONS_PER_CLIENT,
+            max_live_tokens_per_client:
+                ratahq_service::client_auth::DEFAULT_MAX_LIVE_TOKENS_PER_CLIENT,
         },
     };
 
     let [
-        identity_snapshot,
         history_cursor_secret,
         state_binding,
-        registry_snapshot,
         handle_derivation_key,
         evidence_attestation,
         evidence_governor_seed,
         evidence_master,
         authority_integrity,
-    ] = random_distinct_secrets::<9>()?;
+    ] = random_distinct_secrets::<7>()?;
     let custody = CustodyBundle {
-        identity_snapshot: hex::encode(&identity_snapshot),
         history_cursor_secret: hex::encode(&history_cursor_secret),
         state_binding: hex::encode(&state_binding),
-        registry_snapshot: hex::encode(&registry_snapshot),
         handle_derivation_key: hex::encode(&handle_derivation_key),
         evidence: Some(crate::runtime_config::EvidenceCustodyBundle {
             attestation_secret: Some(hex::encode(&evidence_attestation)),

@@ -1,10 +1,11 @@
 //! Compact JSON encoding for opaque byte fields inside sealed state.
 //!
 //! `serde_json` renders a `Vec<u8>` as an array of integers, roughly three times the byte
-//! length. Sealed service state nests such fields twice (record bytes inside the client
-//! authority, the client authority inside the sealed composite), which made every commit hash,
-//! sign and write about eleven times the payload it carried. These helpers keep the bytes
-//! opaque and exact while encoding them as standard base64 strings.
+//! length. Sealed service state nested such fields twice (record bytes inside the client
+//! authority, the client authority inside the former sealed composite, retired in R8 phase 6),
+//! which made every commit hash, sign and write about eleven times the payload it carried.
+//! These helpers keep the bytes opaque and exact while encoding them as standard base64
+//! strings.
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -23,12 +24,6 @@ pub(crate) mod bytes {
             value.as_ref(),
             &STANDARD,
         ))
-    }
-
-    pub(crate) fn deserialize_into<'de, D: Deserializer<'de>, B: From<Vec<u8>>>(
-        deserializer: D,
-    ) -> Result<B, D::Error> {
-        deserialize(deserializer).map(B::from)
     }
 
     pub(crate) fn deserialize<'de, D: Deserializer<'de>>(

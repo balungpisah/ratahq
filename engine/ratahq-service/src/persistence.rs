@@ -122,8 +122,8 @@ pub mod trust;
 
 /// How many times a durable write is attempted before the service gives up.
 ///
-/// Retrying is safe because the write is replace-whole over the same sealed bytes and there is
-/// one writer: a repeat is byte-identical, not a second version.
+/// Retrying is safe because the commit is fenced by the revision and carries the same head and
+/// rows, and there is one writer: a repeat is byte-identical, not a second version.
 pub const MAX_WRITE_ATTEMPTS: usize = 3;
 
 /// The Passport publication-interval refusal: a fetched snapshot outside prepare..published.
@@ -2482,11 +2482,15 @@ impl<S: Store> PersistedService<S> {
         let mut service = RataHqService::start(config)?;
         crate::authority_rows::integrity_keys(service.core.custody())?;
 
-        // F4 probe first, head second. Every writer stamps a history row with the head revision
-        // it commits or reads in the same transaction, and writes a receipt only with a head;
-        // the head revision never decreases. So whatever the probe sees is at or below every
-        // head read after it, and a concurrent commit cannot turn into a false refusal; a row
-        // above the head that existed before start is always seen.
+        // F4 (design section 12). An early probe, read before the head, refuses cheaply: every
+        // writer stamps a history row and a receipt with the revision of the commit that writes
+        // it, in that commit, and the head revision never decreases, so a row the early probe
+        // sees above a head read after it was there before start. It cannot see a row written
+        // between it and the reads that follow, so the deciding probe is the last store read
+        // of an accepted attempt (`load_authority`, `refuse_headless_durable_state`): every
+        // receipt or history row present when that final probe runs, which is after the last
+        // page read, is at or below the verified head, or the start refuses. A change after the
+        // final probe is outside the start-up check.
         let probe = store
             .authority_start_probe(&operator)
             .await
@@ -2494,18 +2498,29 @@ impl<S: Store> PersistedService<S> {
         let stored = store
             .get_service_snapshot(&operator)
             .await
-            .map_err(unreadable)?;
+            .map_err(head_unreadable)?;
+        let stored = match stored {
+            Some(stored) => Some((stored, 1)),
+            None => refuse_headless_durable_state(&store, &operator, probe)
+                .await?
+                .map(|appeared| (appeared, 2)),
+        };
         let (revision, authority) = match stored {
-            Some(stored) => {
-                let loaded =
-                    load_authority(&store, &service, &operator, &handle_key, stored, probe).await?;
+            Some((stored, attempt)) => {
+                let loaded = load_authority(
+                    &store,
+                    &service,
+                    &operator,
+                    &handle_key,
+                    stored,
+                    probe,
+                    attempt,
+                )
+                .await?;
                 service.install_loaded_components(loaded.components);
                 (Some(loaded.revision), loaded.state)
             }
-            None => {
-                refuse_headless_durable_state(&store, &operator, probe).await?;
-                (None, crate::authority_rows::AuthorityState::empty())
-            }
+            None => (None, crate::authority_rows::AuthorityState::empty()),
         };
         #[cfg(not(any(test, feature = "authority-shadow-oracle")))]
         let _ = handle_key;
@@ -3694,9 +3709,12 @@ impl<S: Store> PersistedService<S> {
             detail: "a complete service command cannot be staged without a durable revision"
                 .to_owned(),
         })?;
+        // The store assigns at most `MAX_AUTHORITY_REVISION`; the revision above it is the
+        // reserved stamp of pre-0011 receipts, so the service refuses the same step early.
         let candidate_revision = current_revision
             .0
             .checked_add(1)
+            .filter(|next| *next <= ratahq_store::MAX_AUTHORITY_REVISION)
             .map(SnapshotRevision)
             .ok_or_else(|| ServiceError::PersistenceFailed {
                 detail: format!("durable revision {current_revision} cannot be advanced"),
@@ -4358,6 +4376,19 @@ fn unreadable(error: StoreError) -> ServiceError {
     }
 }
 
+/// A start-up head read refusal. An earlier build's format-10 composite is too large for the
+/// store to transfer, so the store recognises it ([`StoreError::LegacyCompositeHead`]); it is
+/// the same `head-format` refusal, naming re-initialisation, that a small composite meets in
+/// the head's own format check.
+fn head_unreadable(error: StoreError) -> ServiceError {
+    match error {
+        StoreError::LegacyCompositeHead { .. } => {
+            crate::authority_rows::legacy_composite_head_refusal()
+        }
+        other => unreadable(other),
+    }
+}
+
 /// The 64-hex verifier immediately before `verifier` in byte order, as the exclusive cursor of
 /// a page that starts at `verifier`; `None` for the all-zero verifier (start from the first).
 fn verifier_predecessor(verifier: &str) -> Option<String> {
@@ -4406,43 +4437,74 @@ async fn authority_rows_exist(
 /// The fresh-store rule of design section 5, step 1 (absent head): no entity row, token row,
 /// contribution record, operation receipt or business-history row may exist without a head
 /// (section 12, F4).
+///
+/// The deciding probe is read after the contribution and authority-row reads, as the last
+/// read of a fresh start; `early` (read before the head) refuses as well. A refusal re-reads
+/// the head first: a head that appeared since is a moved store, returned so the caller loads
+/// it (as a second load attempt); with the head still absent the refusal stands. `Ok(None)`
+/// starts a fresh service.
 async fn refuse_headless_durable_state(
     store: &impl Store,
     operator: &ratahq_engine::OperatorPrincipal,
-    probe: ratahq_store::AuthorityStartProbe,
-) -> Result<(), ServiceError> {
+    early: ratahq_store::AuthorityStartProbe,
+) -> Result<Option<ratahq_store::StoredServiceSnapshot>, ServiceError> {
+    let Some(refusal) = headless_refusal(store, operator, early).await? else {
+        return Ok(None);
+    };
+    match store
+        .get_service_snapshot(operator)
+        .await
+        .map_err(head_unreadable)?
+    {
+        Some(appeared) => Ok(Some(appeared)),
+        None => Err(refusal),
+    }
+}
+
+/// What durable state exists without a head, judged in a fixed order; the final probe is the
+/// last read.
+async fn headless_refusal(
+    store: &impl Store,
+    operator: &ratahq_engine::OperatorPrincipal,
+    early: ratahq_store::AuthorityStartProbe,
+) -> Result<Option<ServiceError>, ServiceError> {
     if load_contribution_chain_head(store, operator)
         .await?
         .is_some()
     {
-        return Err(ServiceError::StartRefused {
+        return Ok(Some(ServiceError::StartRefused {
             detail: "contribution records exist without a complete service snapshot".to_owned(),
-        });
+        }));
     }
     if authority_rows_exist(store, operator).await? {
-        return Err(rows_refused(
+        return Ok(Some(rows_refused(
             "rows-without-snapshot",
             "authority entity or token rows exist without a service snapshot",
-        ));
+        )));
     }
-    if probe.has_operations {
-        return Err(rows_refused(
+    let last = store
+        .authority_start_probe(operator)
+        .await
+        .map_err(unreadable)?;
+    if early.has_operations || last.has_operations {
+        return Ok(Some(rows_refused(
             "receipts-without-snapshot",
             "operation receipts exist without a service snapshot",
-        ));
+        )));
     }
-    if probe.has_business_history {
-        return Err(rows_refused(
+    if early.has_business_history || last.has_business_history {
+        return Ok(Some(rows_refused(
             "history-without-snapshot",
             "business-history rows exist without a service snapshot",
-        ));
+        )));
     }
-    Ok(())
+    Ok(None)
 }
 
 /// Design section 12, F4: no business-history row may carry a revision above the verified
 /// head's. Such a row means the head and the authority rows were rolled back while the history
-/// stayed current. `probe` was read before the first head read (see [`PersistedService::start`]).
+/// stayed current. Judged on the early probe and on the deciding probe read after the last page
+/// (see [`PersistedService::start`]).
 fn refuse_history_above_head(
     probe: ratahq_store::AuthorityStartProbe,
     head: SnapshotRevision,
@@ -4459,24 +4521,59 @@ fn refuse_history_above_head(
     }
 }
 
-/// How many times start-up restarts its load when the consistent row read reports a head
-/// other than the one it verified (a commit landed between the two reads). The set digest
-/// makes this an availability rule, not a security one (design section 5, step 3).
-const MAX_AUTHORITY_LOAD_ATTEMPTS: usize = 3;
-
-/// The token read bound of a start-up load, from the verified head alone (the head carries no
-/// token count). A token row needs a registered client, so a set with no rows holds no token.
-/// Otherwise every stored retention policy that validates caps the live tokens of all clients
-/// at `max_tokens <= MAX_RETAINED_TOKENS`, which live admission enforces and the client loader
-/// re-checks, and each client's share at its per-client bound, which the load checks once the
-/// policy row is verified (`token-count`). The read stops one row past this bound.
-fn token_read_bound(head: &crate::authority_integrity::AuthorityHead) -> u64 {
-    if head.entity_count == 0 {
-        0
-    } else {
-        crate::client_auth::MAX_RETAINED_TOKENS as u64
+/// Design section 12, F4: no operation receipt may carry a revision above the verified head's.
+/// Such a receipt means the head and the authority rows were rolled back while the receipt
+/// stayed, and replaying it would answer for a commit the loaded state does not contain. Checked
+/// beside `history-revision`, so a rollback that left newer receipts untouched still refuses
+/// when its history rows were deleted too.
+///
+/// This narrows the rollback class; it is not proof against an attacker who can write the
+/// `operations` table. `service_revision` and the receipt carry no MAC (`result_sha256` is a
+/// plain hash), so such an attacker can lower a stamp or forge a receipt. The possible later
+/// hardening, not built: a MAC per receipt under a key derived from `authority_integrity`,
+/// covering operator, key, operation id, fingerprint, `created_at`, `result_sha256` and
+/// `service_revision`, checked on replay reads and on the probe row.
+///
+/// [`ratahq_store::UNVERSIONED_OPERATION_REVISION`] is reserved for receipts stored before
+/// migration 0011; no commit reaches it ([`ratahq_store::MAX_AUTHORITY_REVISION`] is one below),
+/// so such a receipt refuses whatever the head, and names re-initialisation. Judged on the
+/// early probe and on the deciding probe read after the last page (see
+/// [`PersistedService::start`]).
+fn refuse_operations_above_head(
+    probe: ratahq_store::AuthorityStartProbe,
+    head: SnapshotRevision,
+) -> Result<(), ServiceError> {
+    match probe.operation_max_revision {
+        Some(highest) if highest.0 == ratahq_store::UNVERSIONED_OPERATION_REVISION => {
+            Err(rows_refused(
+                "operation-revision",
+                format!(
+                    "an operation receipt carries the reserved revision {highest} (a receipt \
+                     stored before migration 0011 carries the maximum revision: re-initialise \
+                     the store); the verified head's revision is {head}"
+                ),
+            ))
+        }
+        Some(highest) if highest > head => Err(rows_refused(
+            "operation-revision",
+            format!(
+                "an operation receipt was written at revision {highest}, above the verified \
+                 head's revision {head}"
+            ),
+        )),
+        _ => Ok(()),
     }
 }
+
+/// How many load attempts start-up makes in all (the first and at most two restarts) when a
+/// page reports a head revision other than the one it verified (a commit landed between two
+/// reads); then it refuses `store-moved`. The set digest makes this an
+/// availability rule, not a security one (design section 5, step 3).
+const MAX_AUTHORITY_LOAD_ATTEMPTS: usize = 3;
+
+/// Rows one start-up page asks for at most. A constant of the code, never a stored number: the
+/// authenticated bounds below decide how many pages are read.
+const START_PAGE_ROWS: usize = 1_024;
 
 /// A verified start-up load: the revision, the integrity state and the components to install.
 struct LoadedAuthority {
@@ -4485,20 +4582,122 @@ struct LoadedAuthority {
     components: crate::authority_rows::LoadedComponents,
 }
 
+/// One start-up read of the rows of a verified head: loaded, or a page reported another head
+/// revision (a commit landed), and the load restarts from the head.
+enum LoadAttempt {
+    Loaded(Box<crate::authority_rows::VerifiedLoad>),
+    Moved,
+}
+
+/// Design section 5, steps 3 and 4, in two steps over the verified head `stored` with
+/// `entity_count` rows. Every page carries the head revision read in its own snapshot; a page
+/// at another revision is [`LoadAttempt::Moved`]. Heads only move up and every commit bumps the
+/// revision in the transaction that writes its rows, so pages that all report the verified
+/// revision describe the state at that revision.
+///
+/// 1. The entity rows, paged, stopping at `entity_count + 1` (`set-count`); then no
+///    business-history row is above the verified head (`history-revision`) and no operation
+///    receipt is (`operation-revision`); then they verify
+///    with the set's count and head tag, so the retention policy and the registered clients
+///    are authenticated.
+/// 2. The token rows, paged in verifier order and checked one at a time: each names a registered
+///    client and keeps that client within its verified per-client bound (`token-count`), so the
+///    read stops at the first row past a bound. Only those authenticated values size a page.
+async fn read_authority_rows<S: Store>(
+    store: &S,
+    custody: &crate::custody::ServiceCustody,
+    operator: &ratahq_engine::OperatorPrincipal,
+    handle_key: &ratahq_identity::domain::HandleDerivationKey,
+    stored: &ratahq_store::StoredServiceSnapshot,
+    entity_count: u64,
+    probe: ratahq_store::AuthorityStartProbe,
+) -> Result<LoadAttempt, ServiceError> {
+    let revision = Some(stored.revision);
+    let mut entities = Vec::new();
+    let mut after: Option<ratahq_store::EntityKey> = None;
+    loop {
+        // One past the rows the verified count still allows, so an extra row is always seen.
+        let remaining = entity_count.saturating_sub(entities.len() as u64);
+        let limit = usize::try_from(remaining.saturating_add(1))
+            .unwrap_or(usize::MAX)
+            .min(START_PAGE_ROWS);
+        let page = store
+            .authority_entities_page(operator, after.as_ref(), limit)
+            .await
+            .map_err(unreadable)?;
+        if page.revision != revision {
+            return Ok(LoadAttempt::Moved);
+        }
+        let full = page.rows.len() == limit;
+        after = page.rows.last().map(ratahq_store::EntityRow::key);
+        entities.extend(page.rows);
+        if entities.len() as u64 > entity_count {
+            return Err(rows_refused(
+                "set-count",
+                format!(
+                    "more authority entity rows are stored than the verified head's {entity_count}"
+                ),
+            ));
+        }
+        if !full {
+            break;
+        }
+    }
+    // F4: `stored` is verified and is at or above the head the probe preceded, so history or
+    // a receipt above it was there before start. Token rows are checked in the load
+    // (`token-revision`).
+    refuse_history_above_head(probe, stored.revision)?;
+    refuse_operations_above_head(probe, stored.revision)?;
+    let mut load = crate::authority_rows::verify_entities(
+        custody,
+        operator.as_str(),
+        handle_key.clone(),
+        stored,
+        entities,
+    )?;
+    let mut after: Option<String> = None;
+    loop {
+        let limit = load.token_page_limit(START_PAGE_ROWS);
+        let page = store
+            .authority_tokens_page(operator, after.as_deref(), limit)
+            .await
+            .map_err(unreadable)?;
+        if page.revision != Some(load.revision()) {
+            return Ok(LoadAttempt::Moved);
+        }
+        let full = page.rows.len() == limit;
+        after = page.rows.last().map(|token| token.verifier.clone());
+        load.accept_tokens(custody, operator.as_str(), page.rows)?;
+        if !full {
+            break;
+        }
+    }
+    Ok(LoadAttempt::Loaded(Box::new(load.finish()?)))
+}
+
 /// Design section 5, steps 2–6, from the stored head `first`:
 ///
 /// 2. the head parses (format 11 only; a format-10 composite names re-initialisation), names
 ///    this operator, carries a valid signature and is at the store's revision — all before a
-///    single entity row is read, so only an authenticated count bounds the read;
-/// 3. one consistent read of the head, the entity rows (stopping at `n + 1`) and the token rows;
-///    its head must be the verified one, else the load restarts from the head it saw, at most
-///    [`MAX_AUTHORITY_LOAD_ATTEMPTS`] times; no business-history row is above the verified
-///    head (`history-revision`, F4); then every row verifies and goes to its loader;
-/// 4. the set's count and head tag verify; tokens verify; only then do the loaders finish;
+///    single row is read, so only an authenticated count bounds the read;
+/// 3. the rows of that head are read in two paged steps ([`read_authority_rows`]); a page at
+///    another revision restarts the load from the head the store then holds; once the entity
+///    rows are read, the early probe refuses business history (`history-revision`, F4) or an
+///    operation receipt (`operation-revision`, F4) above the verified head;
+/// 4. the set's count and head tag verify before any token is admitted; tokens verify and stay
+///    within their verified per-client bounds; only then do the loaders finish;
 /// 5. the token bounds of the loaded policy hold;
-/// 6. the contribution chain head matches the head's scalars.
+/// 6. after the last page, the contribution chain head is read, then the deciding probe, the
+///    last read of the attempt. They are judged in this order: no history row above the
+///    verified head (`history-revision`), no receipt above it (`operation-revision`), then the
+///    chain head matches the head's scalars; so a store with both a newer receipt and a chain
+///    mismatch reports the receipt. Any failure of step 6, the chain mismatch included,
+///    re-reads the head: a head that moved is a commit that landed after the pages, and the
+///    load restarts from it; an unmoved head makes the failure a refusal.
 ///
-/// Nothing is installed or published on any refusal: the caller installs the result.
+/// Restarts share one budget of [`MAX_AUTHORITY_LOAD_ATTEMPTS`] attempts in all, counted from
+/// `attempt`; past it start-up refuses `store-moved`. Nothing is installed or published on any
+/// refusal: the caller installs the result.
 async fn load_authority<S: Store>(
     store: &S,
     service: &RataHqService,
@@ -4506,66 +4705,48 @@ async fn load_authority<S: Store>(
     handle_key: &ratahq_identity::domain::HandleDerivationKey,
     first: ratahq_store::StoredServiceSnapshot,
     probe: ratahq_store::AuthorityStartProbe,
+    attempt: usize,
 ) -> Result<LoadedAuthority, ServiceError> {
     let custody = service.core.custody();
     let mut stored = first;
-    let mut attempt = 1;
-    let snapshot = loop {
+    let mut attempt = attempt;
+    loop {
         let head = crate::authority_rows::verify_stored_head(custody, operator.as_str(), &stored)?;
-        let limits = AuthoritySnapshotLimits {
-            max_entity_rows: head.entity_count,
-            max_token_rows: token_read_bound(&head),
+        let refusal = match read_authority_rows(
+            store,
+            custody,
+            operator,
+            handle_key,
+            &stored,
+            head.entity_count,
+            probe,
+        )
+        .await?
+        {
+            LoadAttempt::Loaded(verified) => {
+                match final_refusal(store, operator, &verified, stored.revision).await? {
+                    None => {
+                        return Ok(LoadedAuthority {
+                            revision: stored.revision,
+                            state: verified.state,
+                            components: verified.components,
+                        });
+                    }
+                    Some(refusal) => Some(refusal),
+                }
+            }
+            LoadAttempt::Moved => None,
         };
-        let read = store
-            .authority_snapshot(operator, limits)
+        let now = store
+            .get_service_snapshot(operator)
             .await
             .map_err(unreadable)?;
-        let (observed, exceeded) = match read {
-            AuthoritySnapshotRead::Complete(snapshot)
-                if snapshot.head.as_ref() == Some(&stored) =>
-            {
-                break snapshot;
-            }
-            AuthoritySnapshotRead::Complete(snapshot) => (snapshot.head, None),
-            // An exceeded read returns no head: only a head that still equals the verified one
-            // makes the excess this head's. A moved head is a concurrent commit, and retries.
-            AuthoritySnapshotRead::EntityRowsExceedLimit => (
-                store
-                    .get_service_snapshot(operator)
-                    .await
-                    .map_err(unreadable)?,
-                Some(rows_refused(
-                    "set-count",
-                    format!(
-                        "more authority entity rows are stored than the verified head's {}",
-                        limits.max_entity_rows
-                    ),
-                )),
-            ),
-            AuthoritySnapshotRead::TokenRowsExceedLimit => (
-                store
-                    .get_service_snapshot(operator)
-                    .await
-                    .map_err(unreadable)?,
-                Some(rows_refused(
-                    "token-ceiling",
-                    format!(
-                        "more than {} authority token rows are stored",
-                        limits.max_token_rows
-                    ),
-                )),
-            ),
-        };
-        match observed {
-            Some(moved) if moved != stored && attempt < MAX_AUTHORITY_LOAD_ATTEMPTS => {
+        match (now, refusal) {
+            (Some(moved), _) if moved != stored && attempt < MAX_AUTHORITY_LOAD_ATTEMPTS => {
                 attempt += 1;
                 stored = moved;
             }
-            Some(unmoved) if unmoved == stored => {
-                if let Some(refusal) = exceeded {
-                    return Err(refusal);
-                }
-            }
+            (Some(unmoved), Some(refusal)) if unmoved == stored => return Err(refusal),
             _ => {
                 return Err(rows_refused(
                     "store-moved",
@@ -4576,33 +4757,37 @@ async fn load_authority<S: Store>(
                 ));
             }
         }
-    };
-    // F4: `stored` is verified and is at or above the head the probe preceded, so history
-    // above it was there before start. Token rows are checked in the load (`token-revision`).
-    refuse_history_above_head(probe, stored.revision)?;
-    let verified = crate::authority_rows::verify_and_load(
-        custody,
-        operator.as_str(),
-        handle_key.clone(),
-        &stored,
-        snapshot,
-    )?;
-    verified
-        .components
-        .client_auth
-        .verify_contribution_chain_head(
-            load_contribution_chain_head(store, operator)
-                .await?
-                .as_ref(),
-        )
-        .map_err(|error| ServiceError::StartRefused {
-            detail: format!("the contribution ledger does not match its sealed authority: {error}"),
-        })?;
-    Ok(LoadedAuthority {
-        revision: stored.revision,
-        state: verified.state,
-        components: verified.components,
-    })
+    }
+}
+
+/// Step 6 of [`load_authority`] over a verified load at `head`: the contribution chain head,
+/// then the deciding F4 probe, read in that order as the attempt's last two reads, and judged
+/// history first, receipts second, the chain third.
+async fn final_refusal<S: Store>(
+    store: &S,
+    operator: &ratahq_engine::OperatorPrincipal,
+    verified: &crate::authority_rows::VerifiedLoad,
+    head: SnapshotRevision,
+) -> Result<Option<ServiceError>, ServiceError> {
+    let chain = load_contribution_chain_head(store, operator).await?;
+    let last = store
+        .authority_start_probe(operator)
+        .await
+        .map_err(unreadable)?;
+    let refusal = refuse_history_above_head(last, head)
+        .and_then(|()| refuse_operations_above_head(last, head))
+        .and_then(|()| {
+            verified
+                .components
+                .client_auth
+                .verify_contribution_chain_head(chain.as_ref())
+                .map_err(|error| ServiceError::StartRefused {
+                    detail: format!(
+                        "the contribution ledger does not match its sealed authority: {error}"
+                    ),
+                })
+        });
+    Ok(refusal.err())
 }
 
 async fn load_contribution_chain_head(
@@ -4620,6 +4805,95 @@ async fn load_contribution_chain_head(
 #[cfg(test)]
 #[path = "staging_oracle_tests.rs"]
 mod staging_oracle_tests;
+
+#[cfg(test)]
+mod receipt_revision_tests {
+    use super::*;
+
+    /// The service refuses to stage past `MAX_AUTHORITY_REVISION` before it stages anything:
+    /// at the ceiling the next command is `PersistenceFailed` and the store is untouched. The
+    /// installed revision is set directly (no sequence of commits climbs that far in a test).
+    #[tokio::test]
+    #[allow(clippy::unwrap_used)]
+    async fn the_service_refuses_to_stage_past_the_revision_ceiling() {
+        use crate::test_fixtures::{ATTEMPT, NOW, config, initial_management_authority, plan};
+        use ratahq_store::ServiceStateStore;
+        let store = ratahq_store::InMemoryStore::new_with_clock(NOW);
+        let mut service = PersistedService::start(config(), store.clone())
+            .await
+            .unwrap();
+        service
+            .genesis(
+                plan(),
+                ratahq_tenancy::domain::AttemptId::new(ATTEMPT).unwrap(),
+                ratahq_tenancy::domain::UnixSeconds(NOW),
+            )
+            .await
+            .unwrap();
+        let operator = ratahq_engine::OperatorPrincipal::new(config().operator.as_str()).unwrap();
+        let durable = store.get_service_snapshot(&operator).await.unwrap();
+        service.revision = Some(SnapshotRevision(ratahq_store::MAX_AUTHORITY_REVISION));
+        let refused = service
+            .commit(|owner| {
+                owner.install_initial_management_authority(initial_management_authority())
+            })
+            .await;
+        assert!(
+            matches!(&refused, Err(ServiceError::PersistenceFailed { detail }) if detail.contains("cannot be advanced")),
+            "{refused:?}"
+        );
+        assert_eq!(
+            store.get_service_snapshot(&operator).await.unwrap(),
+            durable
+        );
+    }
+
+    fn receipts_at(revision: u64) -> ratahq_store::AuthorityStartProbe {
+        ratahq_store::AuthorityStartProbe {
+            business_history_max_revision: None,
+            operation_max_revision: Some(SnapshotRevision(revision)),
+            has_operations: true,
+            has_business_history: false,
+        }
+    }
+
+    fn refused_check(result: Result<(), ServiceError>) -> Option<(&'static str, String)> {
+        match result {
+            Err(ServiceError::AuthorityRowsRefused { check, detail }) => Some((check, detail)),
+            _ => None,
+        }
+    }
+
+    /// The reserved pre-0011 stamp refuses even under the highest head a commit can reach, and
+    /// names re-initialisation; a receipt at that highest head is ordinary and passes.
+    #[test]
+    fn a_pre_0011_receipt_refuses_under_the_highest_admissible_head() {
+        let highest = SnapshotRevision(ratahq_store::MAX_AUTHORITY_REVISION);
+        let refused = refused_check(refuse_operations_above_head(
+            receipts_at(ratahq_store::UNVERSIONED_OPERATION_REVISION),
+            highest,
+        ));
+        assert!(
+            matches!(&refused, Some(("operation-revision", detail)) if detail.contains("re-initialise")),
+            "{refused:?}"
+        );
+        assert!(
+            refuse_operations_above_head(
+                receipts_at(ratahq_store::MAX_AUTHORITY_REVISION),
+                highest
+            )
+            .is_ok()
+        );
+        let above = refused_check(refuse_operations_above_head(
+            receipts_at(8),
+            SnapshotRevision(7),
+        ));
+        assert!(
+            matches!(&above, Some(("operation-revision", detail)) if !detail.contains("re-initialise")),
+            "{above:?}"
+        );
+    }
+}
 
 #[cfg(test)]
 mod verifier_predecessor_tests {
@@ -4834,16 +5108,6 @@ mod projection_flight_tests {
             )
         }
 
-        fn put_service_snapshot(
-            &self,
-            operator: &ratahq_engine::OperatorPrincipal,
-            snapshot: &SealedServiceSnapshot,
-            expected: Option<SnapshotRevision>,
-        ) -> impl Future<Output = Result<SnapshotRevision, StoreError>> + Send {
-            self.inner
-                .put_service_snapshot(operator, snapshot, expected)
-        }
-
         fn get_service_snapshot(
             &self,
             operator: &ratahq_engine::OperatorPrincipal,
@@ -4852,14 +5116,42 @@ mod projection_flight_tests {
             self.inner.get_service_snapshot(operator)
         }
 
-        fn put_service_snapshot_and_operation(
+        fn commit_authority(
             &self,
             operator: &ratahq_engine::OperatorPrincipal,
-            write: ratahq_store::ServiceOperationWrite<'_>,
+            commit: ratahq_store::AuthorityCommit<'_>,
         ) -> impl Future<Output = Result<AtomicServiceOperationOutcome, StoreError>> + Send
         {
-            self.inner
-                .put_service_snapshot_and_operation(operator, write)
+            self.inner.commit_authority(operator, commit)
+        }
+
+        fn authority_entities_page(
+            &self,
+            operator: &ratahq_engine::OperatorPrincipal,
+            after: Option<&ratahq_store::EntityKey>,
+            limit: usize,
+        ) -> impl Future<Output = Result<ratahq_store::AuthorityEntityPage, StoreError>> + Send
+        {
+            self.inner.authority_entities_page(operator, after, limit)
+        }
+
+        fn authority_tokens_page(
+            &self,
+            operator: &ratahq_engine::OperatorPrincipal,
+            after: Option<&str>,
+            limit: usize,
+        ) -> impl Future<Output = Result<ratahq_store::AuthorityTokenPage, StoreError>> + Send
+        {
+            self.inner.authority_tokens_page(operator, after, limit)
+        }
+
+        fn authority_snapshot(
+            &self,
+            operator: &ratahq_engine::OperatorPrincipal,
+            limits: ratahq_store::AuthoritySnapshotLimits,
+        ) -> impl Future<Output = Result<ratahq_store::AuthoritySnapshotRead, StoreError>> + Send
+        {
+            self.inner.authority_snapshot(operator, limits)
         }
 
         fn get_operation(
@@ -4885,8 +5177,266 @@ mod projection_flight_tests {
         {
             self.inner.authority_start_probe(operator)
         }
+
+        async fn business_history(
+            &self,
+            operator: &ratahq_engine::OperatorPrincipal,
+            query: &ratahq_store::BusinessHistoryQuery,
+        ) -> Result<ratahq_store::BusinessHistoryPage, ratahq_store::StoreError> {
+            self.inner.business_history(operator, query).await
+        }
+
+        async fn get_registration_archive(
+            &self,
+            operator: &ratahq_engine::OperatorPrincipal,
+            request_id: &str,
+        ) -> Result<Option<ratahq_store::RegistrationArchiveRecord>, ratahq_store::StoreError>
+        {
+            self.inner
+                .get_registration_archive(operator, request_id)
+                .await
+        }
+
+        async fn registration_archives(
+            &self,
+            operator: &ratahq_engine::OperatorPrincipal,
+            application_id: &str,
+            key_id: &str,
+            verifying_key: &[u8; 32],
+        ) -> Result<Vec<ratahq_store::RegistrationArchiveRecord>, ratahq_store::StoreError>
+        {
+            self.inner
+                .registration_archives(operator, application_id, key_id, verifying_key)
+                .await
+        }
+
+        async fn put_status_challenge(
+            &self,
+            operator: &ratahq_engine::OperatorPrincipal,
+            challenge: &ratahq_store::StatusChallengeRecord,
+        ) -> Result<(), ratahq_store::StoreError> {
+            self.inner.put_status_challenge(operator, challenge).await
+        }
+
+        async fn consume_status_challenge(
+            &self,
+            operator: &ratahq_engine::OperatorPrincipal,
+            challenge_id: &str,
+            now_unix_seconds: u64,
+        ) -> Result<Option<ratahq_store::StatusChallengeRecord>, ratahq_store::StoreError> {
+            self.inner
+                .consume_status_challenge(operator, challenge_id, now_unix_seconds)
+                .await
+        }
+
+        async fn get_status_challenge(
+            &self,
+            operator: &ratahq_engine::OperatorPrincipal,
+            challenge_id: &str,
+        ) -> Result<Option<ratahq_store::StatusChallengeRecord>, ratahq_store::StoreError> {
+            self.inner
+                .get_status_challenge(operator, challenge_id)
+                .await
+        }
+
+        async fn put_subject_session(
+            &self,
+            operator: &ratahq_engine::OperatorPrincipal,
+            session: &ratahq_store::SubjectSessionRecord,
+        ) -> Result<(), ratahq_store::StoreError> {
+            self.inner.put_subject_session(operator, session).await
+        }
+
+        async fn get_subject_session(
+            &self,
+            operator: &ratahq_engine::OperatorPrincipal,
+            verifier: &str,
+        ) -> Result<Option<ratahq_store::SubjectSessionRecord>, ratahq_store::StoreError> {
+            self.inner.get_subject_session(operator, verifier).await
+        }
+
+        async fn touch_subject_session(
+            &self,
+            operator: &ratahq_engine::OperatorPrincipal,
+            verifier: &str,
+            last_used_at_unix_seconds: u64,
+        ) -> Result<bool, ratahq_store::StoreError> {
+            self.inner
+                .touch_subject_session(operator, verifier, last_used_at_unix_seconds)
+                .await
+        }
+
+        async fn revoke_subject_session(
+            &self,
+            operator: &ratahq_engine::OperatorPrincipal,
+            verifier: &str,
+            reason: &str,
+            now_unix_seconds: u64,
+        ) -> Result<bool, ratahq_store::StoreError> {
+            self.inner
+                .revoke_subject_session(operator, verifier, reason, now_unix_seconds)
+                .await
+        }
+
+        async fn revoke_subject_session_family(
+            &self,
+            operator: &ratahq_engine::OperatorPrincipal,
+            family: &str,
+            reason: &str,
+            now_unix_seconds: u64,
+        ) -> Result<u64, ratahq_store::StoreError> {
+            self.inner
+                .revoke_subject_session_family(operator, family, reason, now_unix_seconds)
+                .await
+        }
+
+        async fn purge_subject_sessions(
+            &self,
+            operator: &ratahq_engine::OperatorPrincipal,
+            before_unix_seconds: u64,
+        ) -> Result<u64, ratahq_store::StoreError> {
+            self.inner
+                .purge_subject_sessions(operator, before_unix_seconds)
+                .await
+        }
     }
-    impl ratahq_store::EvidenceV2Store for ProbeStore {}
+    impl ratahq_store::EvidenceV2Store for ProbeStore {
+        async fn put_evidence_record(
+            &self,
+            envelope: &ratahq_store::EvidenceRecordEnvelope,
+        ) -> Result<ratahq_store::EvidencePutOutcome, ratahq_store::StoreError> {
+            self.inner.put_evidence_record(envelope).await
+        }
+
+        async fn get_evidence_record(
+            &self,
+            tenant_id: &str,
+            record_kind: &str,
+            record_id: &str,
+        ) -> Result<Option<ratahq_store::StoredEvidenceRecord>, ratahq_store::StoreError> {
+            self.inner
+                .get_evidence_record(tenant_id, record_kind, record_id)
+                .await
+        }
+
+        async fn list_evidence_records(
+            &self,
+            tenant_id: &str,
+        ) -> Result<Vec<ratahq_store::StoredEvidenceRecord>, ratahq_store::StoreError> {
+            self.inner.list_evidence_records(tenant_id).await
+        }
+
+        async fn list_evidence_record_coordinates(
+            &self,
+            tenant_id: &str,
+        ) -> Result<Vec<ratahq_store::StoredEvidenceRecordCoordinate>, ratahq_store::StoreError>
+        {
+            self.inner.list_evidence_record_coordinates(tenant_id).await
+        }
+
+        async fn put_evidence_transition(
+            &self,
+            envelope: &ratahq_store::EvidenceTransitionEnvelope,
+        ) -> Result<ratahq_store::EvidencePutOutcome, ratahq_store::StoreError> {
+            self.inner.put_evidence_transition(envelope).await
+        }
+
+        async fn get_evidence_transition(
+            &self,
+            tenant_id: &str,
+            transition_id: &str,
+        ) -> Result<Option<ratahq_store::StoredEvidenceTransition>, ratahq_store::StoreError>
+        {
+            self.inner
+                .get_evidence_transition(tenant_id, transition_id)
+                .await
+        }
+
+        async fn list_evidence_transitions(
+            &self,
+            tenant_id: &str,
+        ) -> Result<Vec<ratahq_store::StoredEvidenceTransition>, ratahq_store::StoreError> {
+            self.inner.list_evidence_transitions(tenant_id).await
+        }
+
+        async fn list_evidence_transition_coordinates(
+            &self,
+            tenant_id: &str,
+        ) -> Result<Vec<ratahq_store::StoredEvidenceTransitionCoordinate>, ratahq_store::StoreError>
+        {
+            self.inner
+                .list_evidence_transition_coordinates(tenant_id)
+                .await
+        }
+
+        async fn erase_evidence_record(
+            &self,
+            request: &ratahq_store::EvidenceErasureRequest,
+        ) -> Result<(), ratahq_store::StoreError> {
+            self.inner.erase_evidence_record(request).await
+        }
+
+        async fn get_evidence_delivery(
+            &self,
+            delivery: &ratahq_store::EvidenceDeliveryKey,
+        ) -> Result<Option<String>, ratahq_store::StoreError> {
+            self.inner.get_evidence_delivery(delivery).await
+        }
+
+        async fn list_evidence_deliveries(
+            &self,
+            tenant_id: &str,
+        ) -> Result<
+            std::collections::BTreeMap<ratahq_store::EvidenceDeliveryKey, String>,
+            ratahq_store::StoreError,
+        > {
+            self.inner.list_evidence_deliveries(tenant_id).await
+        }
+
+        async fn put_continuity_roster(
+            &self,
+            tenant_id: &str,
+            roster: &ratahq_store::SealedContinuityRoster,
+            expected: Option<ratahq_store::SnapshotRevision>,
+        ) -> Result<ratahq_store::SnapshotRevision, ratahq_store::StoreError> {
+            self.inner
+                .put_continuity_roster(tenant_id, roster, expected)
+                .await
+        }
+
+        async fn get_continuity_roster(
+            &self,
+            tenant_id: &str,
+        ) -> Result<Option<ratahq_store::StoredContinuityRoster>, ratahq_store::StoreError>
+        {
+            self.inner.get_continuity_roster(tenant_id).await
+        }
+
+        async fn tenant_journal(
+            &self,
+            tenant_id: &str,
+            after_tenant_sequence: u64,
+            limit: usize,
+        ) -> Result<Vec<ratahq_store::TenantJournalRecord>, ratahq_store::StoreError> {
+            self.inner
+                .tenant_journal(tenant_id, after_tenant_sequence, limit)
+                .await
+        }
+
+        async fn tenant_journal_high_water(
+            &self,
+            tenant_id: &str,
+        ) -> Result<u64, ratahq_store::StoreError> {
+            self.inner.tenant_journal_high_water(tenant_id).await
+        }
+
+        async fn tenant_journal_head(
+            &self,
+            tenant_id: &str,
+        ) -> Result<u64, ratahq_store::StoreError> {
+            self.inner.tenant_journal_head(tenant_id).await
+        }
+    }
     impl ratahq_store::ContributionLedgerStore for ProbeStore {
         async fn contribution_projection(
             &self,
@@ -4907,6 +5457,55 @@ mod projection_flight_tests {
                 matched_grant: true,
                 ..Default::default()
             })
+        }
+
+        async fn list_contribution_records(
+            &self,
+            operator: &ratahq_engine::OperatorPrincipal,
+        ) -> Result<Vec<ratahq_store::StoredContributionRecord>, ratahq_store::StoreError> {
+            self.inner.list_contribution_records(operator).await
+        }
+
+        async fn contribution_chain_head(
+            &self,
+            operator: &ratahq_engine::OperatorPrincipal,
+        ) -> Result<Option<ratahq_store::ContributionChainHead>, ratahq_store::StoreError> {
+            self.inner.contribution_chain_head(operator).await
+        }
+
+        async fn latest_contribution_record(
+            &self,
+            operator: &ratahq_engine::OperatorPrincipal,
+            kind: ratahq_store::ContributionRecordKind,
+            record_key: &str,
+        ) -> Result<Option<ratahq_store::StoredContributionRecord>, ratahq_store::StoreError>
+        {
+            self.inner
+                .latest_contribution_record(operator, kind, record_key)
+                .await
+        }
+
+        async fn first_contribution_record_in_scope(
+            &self,
+            operator: &ratahq_engine::OperatorPrincipal,
+            kind: ratahq_store::ContributionRecordKind,
+            scope_key: &str,
+        ) -> Result<Option<ratahq_store::StoredContributionRecord>, ratahq_store::StoreError>
+        {
+            self.inner
+                .first_contribution_record_in_scope(operator, kind, scope_key)
+                .await
+        }
+
+        async fn contribution_scope_claims(
+            &self,
+            operator: &ratahq_engine::OperatorPrincipal,
+            scope_key: &str,
+            limit: u16,
+        ) -> Result<Vec<ratahq_store::StoredContributionRecord>, ratahq_store::StoreError> {
+            self.inner
+                .contribution_scope_claims(operator, scope_key, limit)
+                .await
         }
     }
 

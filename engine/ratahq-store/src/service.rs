@@ -1,4 +1,4 @@
-//! Sealed service state, operation receipts, and business-history contract.
+//! Authority head and rows, operation receipts, and business-history contract.
 
 use std::future::Future;
 
@@ -8,10 +8,9 @@ use serde::{Deserialize, Serialize};
 use super::{
     AuthorityCommit, AuthorityEntityPage, AuthoritySnapshotLimits, AuthoritySnapshotRead,
     AuthorityStartProbe, AuthorityTokenPage, BusinessEventKind, EntityKey,
-    MAX_OPERATION_RESULT_BYTES, MAX_SERVICE_SNAPSHOT_BYTES, MAX_STORE_KEY_BYTES, SnapshotRevision,
-    StoreError, canonical_bytes, capacity, check_key, check_opaque_bytes, check_sha256, refused,
+    MAX_OPERATION_RESULT_BYTES, MAX_STORE_KEY_BYTES, SnapshotRevision, StoreError, canonical_bytes,
+    check_key, check_opaque_bytes, check_sha256, refused,
 };
-use crate::contribution::ContributionRecordWrite;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SealedServiceSnapshot {
@@ -326,21 +325,6 @@ pub struct BusinessHistoryPage {
     pub retention_before_unix_seconds: u64,
 }
 
-/// The complete candidate for an atomic service-state, operation, and contribution write.
-///
-/// Grouping the inputs borrows the caller's staged bytes without allocating or copying them.
-/// `expected` fences the service revision, while `expected_record_count` fences the ledger.
-/// History is supplied separately to [`ServiceStateStore::put_service_snapshot_and_operation_with_history`].
-#[derive(Clone, Copy, Debug)]
-pub struct ServiceOperationWrite<'a> {
-    pub snapshot: &'a SealedServiceSnapshot,
-    pub expected: SnapshotRevision,
-    pub operation: &'a OperationRecord,
-    pub prune_before_unix_seconds: u64,
-    pub records: &'a [ContributionRecordWrite],
-    pub expected_record_count: u64,
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AtomicServiceOperationOutcome {
     Committed {
@@ -352,28 +336,10 @@ pub enum AtomicServiceOperationOutcome {
     },
 }
 
-/// Domain sub-trait for sealed composite service snapshots, atomic operations, history,
+/// Domain sub-trait for the authority head and rows, atomic operations, history,
 /// registration archives, and status challenges.
 pub trait ServiceStateStore: Send + Sync {
-    /// Publish the complete opaque service state under the operator's sole revision
-    /// authority, replacing it whole and journalling the replacement. Empty or oversized
-    /// bytes refuse.
-    ///
-    /// `expected` fences the write: `None` means "no row yet", `Some(r)` means "the row
-    /// is at revision `r`". A mismatch refuses with [`StoreError::RevisionConflict`] and
-    /// writes nothing, so a second writer cannot silently discard the first one's state.
-    /// A successful write assigns exactly revision 1 when `expected` is `None`, or
-    /// exactly `r + 1` when `expected` is `Some(r)`; revision exhaustion refuses without
-    /// writing. The returned value is that exact newly assigned revision. Callers may
-    /// therefore bind a staged snapshot to its publication revision before issuing the
-    /// compare-and-set.
-    fn put_service_snapshot(
-        &self,
-        operator: &OperatorPrincipal,
-        snapshot: &SealedServiceSnapshot,
-        expected: Option<SnapshotRevision>,
-    ) -> impl Future<Output = Result<SnapshotRevision, StoreError>> + Send;
-
+    /// The operator's authority head row and its revision, or `None` before the first commit.
     fn get_service_snapshot(
         &self,
         operator: &OperatorPrincipal,
@@ -387,28 +353,6 @@ pub trait ServiceStateStore: Send + Sync {
     fn writer_routed(self: &std::sync::Arc<Self>) -> std::sync::Arc<Self> {
         std::sync::Arc::clone(self)
     }
-
-    /// Atomically publish one complete service candidate and its immutable operation
-    /// result. An exact existing operation returns its original bytes and leaves the
-    /// service revision unchanged. `prune_before` is a service-proven horizon, not a
-    /// store clock decision. Contribution rows append in the same transaction, fenced by
-    /// `expected_record_count`. Existing operation replay writes nothing, including no
-    /// contribution rows. An operation identifier may name only one retained operation
-    /// key per operator; attempting to bind it to another key refuses atomically with
-    /// `RecordRefused`. Pruning is amortized: each committed write deletes up to
-    /// [`MAX_OPERATION_PURGE_PER_COMMIT`](crate::MAX_OPERATION_PURGE_PER_COMMIT) of this operator's rows older than the horizon,
-    /// oldest first, so expired rows may stay readable until a later commit drains them.
-    /// Expiry never waits for that drain to release an identifier or a key: rebinding an
-    /// id whose only binding is expired succeeds on the same commit, and an operation key
-    /// whose stored row is expired neither replays nor conflicts but commits fresh. Point
-    /// reads ([`ServiceStateStore::get_operation`],
-    /// [`ServiceStateStore::get_operation_by_id`]) do not know the horizon, so the
-    /// service filters expired rows out of what it serves.
-    fn put_service_snapshot_and_operation(
-        &self,
-        operator: &OperatorPrincipal,
-        write: ServiceOperationWrite<'_>,
-    ) -> impl Future<Output = Result<AtomicServiceOperationOutcome, StoreError>> + Send;
 
     /// Read a supported operation result in the authenticated service operator's partition.
     fn get_operation(
@@ -425,40 +369,11 @@ pub trait ServiceStateStore: Send + Sync {
         operation_id: &str,
     ) -> impl Future<Output = Result<Option<OperationRecord>, StoreError>> + Send;
 
-    /// Publish the complete service candidate, immutable operation result, contribution rows,
-    /// and secret-free business events as one durable effect. The default implementation delegates
-    /// writes without history; adapters publishing history override this method so a failed event
-    /// insert cannot leave a committed operation without its history.
-    ///
-    /// Judgement order is the same as the method above: an exact existing operation replays
-    /// before any history or archive is judged, then the fences, then history and archive.
-    /// A history event id that is already stored (or repeats in the batch) is
-    /// `IdempotencyConflict`. A filing for a request that already has an archive is
-    /// `IdempotencyConflict`. A decision for a request without its filing is `RecordRefused`; a
-    /// decision with the stored decision's status is convergent (the commit succeeds and the
-    /// first ruling stands); a decision with a different status is `RecordRefused`.
-    fn put_service_snapshot_and_operation_with_history(
-        &self,
-        operator: &OperatorPrincipal,
-        write: ServiceOperationWrite<'_>,
-        history: &BusinessHistoryWrite,
-    ) -> impl Future<Output = Result<AtomicServiceOperationOutcome, StoreError>> + Send {
-        async move {
-            if !history.events.is_empty() || history.registration_archive.is_some() {
-                return Err(StoreError::Backend {
-                    reason: "atomic business history is not supported by this store implementation"
-                        .to_owned(),
-                });
-            }
-            let outcome = self
-                .put_service_snapshot_and_operation(operator, write)
-                .await?;
-            Ok(outcome)
-        }
-    }
-
     /// Commit the head row, exact entity writes, token rows and an optional operation as one
     /// durable effect (design section 3, "Contract rules").
+    ///
+    /// A fresh operation's receipt is stamped by the store with the commit's new revision; the
+    /// stamp is not part of [`OperationRecord`] and never changes the receipt's result bytes.
     ///
     /// Judgement order: [`check_authority_commit`](crate::check_authority_commit) input gates; an exact retained operation
     /// replays as `Existing` and writes nothing at all; the head-row revision fence (`None`
@@ -467,23 +382,36 @@ pub trait ServiceStateStore: Send + Sync {
     /// inserted token carries the new revision; entity writes are exact (`Insert` creates,
     /// `Replace` and `Delete` find exactly one row); token deletes each remove exactly one
     /// stored row, then token inserts create; then history and archive. Any refusal writes
-    /// nothing anywhere. Operation, archive and
-    /// challenge retention run as in
-    /// [`Self::put_service_snapshot_and_operation_with_history`] when an operation is present.
-    /// The store-global journal is not appended to.
+    /// nothing anywhere. Nothing is journalled.
+    ///
+    /// When an operation rides the commit: an exact existing operation returns its original
+    /// bytes and leaves the head revision unchanged, writing nothing, including no
+    /// contribution rows. `prune_before` is a service-proven horizon, not a store clock
+    /// decision. Contribution rows append in the same transaction, fenced by
+    /// `expected_record_count`. An operation identifier may name only one retained operation
+    /// key per operator; binding it to another key refuses atomically with `RecordRefused`.
+    /// Pruning is amortized: each committed write deletes up to
+    /// [`MAX_OPERATION_PURGE_PER_COMMIT`](crate::MAX_OPERATION_PURGE_PER_COMMIT) of this
+    /// operator's rows older than the horizon, oldest first, so expired rows may stay readable
+    /// until a later commit drains them. Expiry never waits for that drain to release an
+    /// identifier or a key: rebinding an id whose only binding is expired succeeds on the same
+    /// commit, and an operation key whose stored row is expired neither replays nor conflicts
+    /// but commits fresh. Point reads ([`ServiceStateStore::get_operation`],
+    /// [`ServiceStateStore::get_operation_by_id`]) do not know the horizon, so the service
+    /// filters expired rows out of what it serves. Expired registration archives and status
+    /// challenges of this operator are purged in the same bounded way.
+    ///
+    /// History and archive are judged after replay and the fences. A history event id that is
+    /// already stored (or repeats in the batch) is `IdempotencyConflict`. A filing for a
+    /// request that already has an archive is `IdempotencyConflict`. A decision for a request
+    /// without its filing is `RecordRefused`; a decision with the stored decision's status is
+    /// convergent (the commit succeeds and the first ruling stands); a decision with a
+    /// different status is `RecordRefused`.
     fn commit_authority(
         &self,
         operator: &OperatorPrincipal,
         commit: AuthorityCommit<'_>,
-    ) -> impl Future<Output = Result<AtomicServiceOperationOutcome, StoreError>> + Send {
-        // R8 phase 6 removes this default
-        async move {
-            let _ = (self, operator, commit);
-            Err(StoreError::Backend {
-                reason: "authority rows are not supported by this store implementation".to_owned(),
-            })
-        }
-    }
+    ) -> impl Future<Output = Result<AtomicServiceOperationOutcome, StoreError>> + Send;
 
     /// One page of the operator's entity rows after `after`, in `(collection, entity_key)`
     /// byte order, with the head revision read in the same snapshot. `limit` is
@@ -493,15 +421,7 @@ pub trait ServiceStateStore: Send + Sync {
         operator: &OperatorPrincipal,
         after: Option<&EntityKey>,
         limit: usize,
-    ) -> impl Future<Output = Result<AuthorityEntityPage, StoreError>> + Send {
-        // R8 phase 6 removes this default
-        async move {
-            let _ = (self, operator, after, limit);
-            Err(StoreError::Backend {
-                reason: "authority rows are not supported by this store implementation".to_owned(),
-            })
-        }
-    }
+    ) -> impl Future<Output = Result<AuthorityEntityPage, StoreError>> + Send;
 
     /// One page of the operator's token rows after `after`, in verifier byte order, with the
     /// head revision read in the same snapshot.
@@ -510,15 +430,7 @@ pub trait ServiceStateStore: Send + Sync {
         operator: &OperatorPrincipal,
         after: Option<&str>,
         limit: usize,
-    ) -> impl Future<Output = Result<AuthorityTokenPage, StoreError>> + Send {
-        // R8 phase 6 removes this default
-        async move {
-            let _ = (self, operator, after, limit);
-            Err(StoreError::Backend {
-                reason: "authority rows are not supported by this store implementation".to_owned(),
-            })
-        }
-    }
+    ) -> impl Future<Output = Result<AuthorityTokenPage, StoreError>> + Send;
 
     /// The head, every entity row and every token row from one consistent snapshot
     /// (PostgreSQL: one `REPEATABLE READ READ ONLY` transaction). Reading stops as soon as a
@@ -527,85 +439,22 @@ pub trait ServiceStateStore: Send + Sync {
         &self,
         operator: &OperatorPrincipal,
         limits: AuthoritySnapshotLimits,
-    ) -> impl Future<Output = Result<AuthoritySnapshotRead, StoreError>> + Send {
-        // R8 phase 6 removes this default
-        async move {
-            let _ = (self, operator, limits);
-            Err(StoreError::Backend {
-                reason: "authority rows are not supported by this store implementation".to_owned(),
-            })
-        }
-    }
+    ) -> impl Future<Output = Result<AuthoritySnapshotRead, StoreError>> + Send;
 
     /// The start-up probe of design section 12, F4: the operator's highest business-history
-    /// revision and whether any operation receipt or history row exists. Bounded work: the
-    /// newest history row by position and two existence checks, never a table scan.
+    /// revision, the highest revision stamped on its operation receipts, and whether any
+    /// operation receipt or history row exists. Bounded work: the newest history row by
+    /// position and the highest receipt by its revision index, never a table scan.
     fn authority_start_probe(
         &self,
         operator: &OperatorPrincipal,
-    ) -> impl Future<Output = Result<AuthorityStartProbe, StoreError>> + Send {
-        // R8 phase 6 removes this default
-        async move {
-            let _ = (self, operator);
-            Err(StoreError::Backend {
-                reason: "authority rows are not supported by this store implementation".to_owned(),
-            })
-        }
-    }
-
-    /// Append history rows for maintenance/recovery writes that do not publish an operation.
-    /// Normal consumer mutations must use the atomic method above.
-    fn append_business_history(
-        &self,
-        operator: &OperatorPrincipal,
-        events: &[BusinessHistoryEvent],
-        retention_before_unix_seconds: u64,
-    ) -> impl Future<Output = Result<(), StoreError>> + Send {
-        async move {
-            let _ = (self, operator, events, retention_before_unix_seconds);
-            Err(StoreError::Backend {
-                reason: "business history is not supported by this store implementation".to_owned(),
-            })
-        }
-    }
-
-    /// Enumerate bounded pages of surviving operation receipts. Rows are ordered by
-    /// `(created_at_unix_seconds, operation_id)`; the pair supplied as `after` is an opaque
-    /// service cursor and never caller authority.
-    fn list_operations_for_history_backfill(
-        &self,
-        operator: &OperatorPrincipal,
-        after_created_at_unix_seconds: Option<u64>,
-        after_operation_id: Option<&str>,
-        limit: u16,
-    ) -> impl Future<Output = Result<Vec<OperationRecord>, StoreError>> + Send {
-        async move {
-            let _ = (
-                self,
-                operator,
-                after_created_at_unix_seconds,
-                after_operation_id,
-                limit,
-            );
-            Err(StoreError::Backend {
-                reason: "operation history backfill is not supported by this store implementation"
-                    .to_owned(),
-            })
-        }
-    }
+    ) -> impl Future<Output = Result<AuthorityStartProbe, StoreError>> + Send;
 
     fn business_history(
         &self,
         operator: &OperatorPrincipal,
         query: &BusinessHistoryQuery,
-    ) -> impl Future<Output = Result<BusinessHistoryPage, StoreError>> + Send {
-        async move {
-            let _ = (self, operator, query);
-            Err(StoreError::Backend {
-                reason: "business history is not supported by this store implementation".to_owned(),
-            })
-        }
-    }
+    ) -> impl Future<Output = Result<BusinessHistoryPage, StoreError>> + Send;
 
     fn business_history_detail(
         &self,
@@ -621,15 +470,7 @@ pub trait ServiceStateStore: Send + Sync {
         &self,
         operator: &OperatorPrincipal,
         request_id: &str,
-    ) -> impl Future<Output = Result<Option<RegistrationArchiveRecord>, StoreError>> + Send {
-        async move {
-            let _ = (self, operator, request_id);
-            Err(StoreError::Backend {
-                reason: "registration archive lookup is not supported by this store implementation"
-                    .to_owned(),
-            })
-        }
-    }
+    ) -> impl Future<Output = Result<Option<RegistrationArchiveRecord>, StoreError>> + Send;
 
     /// Read durable registration archives by the original public identity. The result is
     /// intentionally a bounded metadata record and never includes a private seed or token.
@@ -639,46 +480,13 @@ pub trait ServiceStateStore: Send + Sync {
         application_id: &str,
         key_id: &str,
         verifying_key: &[u8; 32],
-    ) -> impl Future<Output = Result<Vec<RegistrationArchiveRecord>, StoreError>> + Send {
-        async move {
-            let _ = (self, operator, application_id, key_id, verifying_key);
-            Err(StoreError::Backend {
-                reason: "registration archives are not supported by this store implementation"
-                    .to_owned(),
-            })
-        }
-    }
-
-    /// Insert one upgrade backfill archive outside a business operation. Normal filing and
-    /// decision rows use the atomic snapshot/history method above.
-    fn put_registration_archive(
-        &self,
-        operator: &OperatorPrincipal,
-        archive: &RegistrationArchiveRecord,
-    ) -> impl Future<Output = Result<(), StoreError>> + Send {
-        async move {
-            let _ = (self, operator, archive);
-            Err(StoreError::Backend {
-                reason:
-                    "registration archive backfill is not supported by this store implementation"
-                        .to_owned(),
-            })
-        }
-    }
+    ) -> impl Future<Output = Result<Vec<RegistrationArchiveRecord>, StoreError>> + Send;
 
     fn put_status_challenge(
         &self,
         operator: &OperatorPrincipal,
         challenge: &StatusChallengeRecord,
-    ) -> impl Future<Output = Result<(), StoreError>> + Send {
-        async move {
-            let _ = (self, operator, challenge);
-            Err(StoreError::Backend {
-                reason: "status challenges are not supported by this store implementation"
-                    .to_owned(),
-            })
-        }
-    }
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
 
     /// Atomically consume one applicant status challenge. A second consume, an expired record,
     /// or an unknown challenge is indistinguishable to the caller and returns `None`.
@@ -687,15 +495,7 @@ pub trait ServiceStateStore: Send + Sync {
         operator: &OperatorPrincipal,
         challenge_id: &str,
         now_unix_seconds: u64,
-    ) -> impl Future<Output = Result<Option<StatusChallengeRecord>, StoreError>> + Send {
-        async move {
-            let _ = (self, operator, challenge_id, now_unix_seconds);
-            Err(StoreError::Backend {
-                reason: "status challenges are not supported by this store implementation"
-                    .to_owned(),
-            })
-        }
-    }
+    ) -> impl Future<Output = Result<Option<StatusChallengeRecord>, StoreError>> + Send;
 
     /// Read a challenge without consuming it. Signature verification happens before the
     /// single-use delete so an invalid proof cannot burn a valid applicant challenge.
@@ -703,45 +503,21 @@ pub trait ServiceStateStore: Send + Sync {
         &self,
         operator: &OperatorPrincipal,
         challenge_id: &str,
-    ) -> impl Future<Output = Result<Option<StatusChallengeRecord>, StoreError>> + Send {
-        async move {
-            let _ = (self, operator, challenge_id);
-            Err(StoreError::Backend {
-                reason: "status challenges are not supported by this store implementation"
-                    .to_owned(),
-            })
-        }
-    }
+    ) -> impl Future<Output = Result<Option<StatusChallengeRecord>, StoreError>> + Send;
 
     /// Store a new subject session. A duplicate verifier is an `IdempotencyConflict`.
     fn put_subject_session(
         &self,
         operator: &OperatorPrincipal,
         session: &SubjectSessionRecord,
-    ) -> impl Future<Output = Result<(), StoreError>> + Send {
-        async move {
-            let _ = (self, operator, session);
-            Err(StoreError::Backend {
-                reason: "subject sessions are not supported by this store implementation"
-                    .to_owned(),
-            })
-        }
-    }
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
 
     /// Read one session by verifier, revoked or not.
     fn get_subject_session(
         &self,
         operator: &OperatorPrincipal,
         verifier: &str,
-    ) -> impl Future<Output = Result<Option<SubjectSessionRecord>, StoreError>> + Send {
-        async move {
-            let _ = (self, operator, verifier);
-            Err(StoreError::Backend {
-                reason: "subject sessions are not supported by this store implementation"
-                    .to_owned(),
-            })
-        }
-    }
+    ) -> impl Future<Output = Result<Option<SubjectSessionRecord>, StoreError>> + Send;
 
     /// Record a use of a live session. Returns `false` when the session is unknown or revoked.
     fn touch_subject_session(
@@ -749,15 +525,7 @@ pub trait ServiceStateStore: Send + Sync {
         operator: &OperatorPrincipal,
         verifier: &str,
         last_used_at_unix_seconds: u64,
-    ) -> impl Future<Output = Result<bool, StoreError>> + Send {
-        async move {
-            let _ = (self, operator, verifier, last_used_at_unix_seconds);
-            Err(StoreError::Backend {
-                reason: "subject sessions are not supported by this store implementation"
-                    .to_owned(),
-            })
-        }
-    }
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
 
     /// Revoke one live session. Returns `false` when it is unknown or already revoked. A reason
     /// outside [`check_subject_session_revocation_reason`] is `RecordRefused`.
@@ -767,15 +535,7 @@ pub trait ServiceStateStore: Send + Sync {
         verifier: &str,
         reason: &str,
         now_unix_seconds: u64,
-    ) -> impl Future<Output = Result<bool, StoreError>> + Send {
-        async move {
-            let _ = (self, operator, verifier, reason, now_unix_seconds);
-            Err(StoreError::Backend {
-                reason: "subject sessions are not supported by this store implementation"
-                    .to_owned(),
-            })
-        }
-    }
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
 
     /// Revoke every live session of one family. Returns how many were revoked. The reason is
     /// judged like [`Self::revoke_subject_session`]'s.
@@ -785,15 +545,7 @@ pub trait ServiceStateStore: Send + Sync {
         family: &str,
         reason: &str,
         now_unix_seconds: u64,
-    ) -> impl Future<Output = Result<u64, StoreError>> + Send {
-        async move {
-            let _ = (self, operator, family, reason, now_unix_seconds);
-            Err(StoreError::Backend {
-                reason: "subject sessions are not supported by this store implementation"
-                    .to_owned(),
-            })
-        }
-    }
+    ) -> impl Future<Output = Result<u64, StoreError>> + Send;
 
     /// Delete sessions whose absolute expiry is before `before_unix_seconds`, at most
     /// [`MAX_AUXILIARY_PURGE_PER_COMMIT`] per call, oldest expiry first (then verifier).
@@ -802,23 +554,7 @@ pub trait ServiceStateStore: Send + Sync {
         &self,
         operator: &OperatorPrincipal,
         before_unix_seconds: u64,
-    ) -> impl Future<Output = Result<u64, StoreError>> + Send {
-        async move {
-            let _ = (self, operator, before_unix_seconds);
-            Err(StoreError::Backend {
-                reason: "subject sessions are not supported by this store implementation"
-                    .to_owned(),
-            })
-        }
-    }
-}
-
-pub fn check_sealed_service_snapshot(snapshot: &SealedServiceSnapshot) -> Result<(), StoreError> {
-    capacity::check_encoded_len_against_budget(
-        snapshot.snapshot_bytes.len(),
-        MAX_SERVICE_SNAPSHOT_BYTES,
-        "sealed service snapshot",
-    )
+    ) -> impl Future<Output = Result<u64, StoreError>> + Send;
 }
 
 pub fn check_operation(operation: &OperationRecord) -> Result<(), StoreError> {
@@ -880,10 +616,6 @@ pub const MAX_AUXILIARY_PURGE_PER_COMMIT: usize = 1_000;
 /// short (possibly empty) and its continuation cursor resumes after the last examined row.
 pub const MAX_BUSINESS_HISTORY_SCAN_WINDOW: usize = 1_000;
 const _: () = assert!(MAX_BUSINESS_HISTORY_SCAN_WINDOW > MAX_BUSINESS_HISTORY_PAGE as usize);
-/// Maximum number of surviving operation receipts inspected in one upgrade-history page.
-/// Startup backfill advances this cursor across bounded transactions so a large receipt table
-/// cannot monopolize the service process.
-pub const MAX_OPERATION_HISTORY_BACKFILL_PAGE: u16 = 200;
 pub const STATUS_CHALLENGE_TTL_SECONDS: u64 = 120;
 
 pub fn check_history_scope(scope: &HistoryScope) -> Result<(), StoreError> {

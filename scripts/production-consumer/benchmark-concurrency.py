@@ -493,10 +493,6 @@ def work_metrics(client):
 BENCHMARK_TABLES = (
     "journal",
     "contribution_records",
-    "snapshots",
-    "manifests",
-    "artifacts",
-    "rosters",
     "service_snapshots",
     "operations",
     "continuity_rosters",
@@ -863,24 +859,19 @@ def trial(binary, after, container, endpoint, directory, bootstrap, port, number
             record["work_metrics_delta"] = {key: value - before_metrics.get(key, 0)
                                             for key, value in work_metrics(demo).items()}
             record["checks"] = verify(demo, bootstrap, seed_claims + writes, replay)
-            record["snapshot_preflight"] = json.loads(sql(container, db,
-                (ROOT / "scripts/production-consumer/snapshot-capacity-preflight.sql").read_text()))
-            require(record["snapshot_preflight"]["snapshot_rows"] == 1, "expected one service snapshot")
-            if any(value for key, value in record["snapshot_preflight"].items() if key.endswith("refusals")):
-                # Schema-shape diagnostic only: key names, JSON types, lengths, and the
-                # format-version number — never authority bytes, signatures, or identifiers.
-                record["wire_shape_debug"] = json.loads(sql(container, db,
-                    "WITH w AS (SELECT convert_from(snapshot_bytes,'UTF8')::jsonb AS wire FROM service_snapshots)"
-                    "SELECT jsonb_build_object("
-                    " 'format_version', (SELECT wire -> 'format_version' FROM w),"
-                    " 'shape', (SELECT jsonb_object_agg(key, jsonb_typeof(value)) FROM w, LATERAL jsonb_each(wire)),"
-                    " 'probe_types', (SELECT jsonb_object_agg(n, jsonb_typeof(v)) FROM w,"
-                    "   LATERAL (VALUES ('identity.snapshot', wire #> '{identity,snapshot}'),"
-                    "   ('registry.snapshot', wire #> '{registry,snapshot}'),"
-                    "   ('client_authority', wire -> 'client_authority'),"
-                    "   ('owner_grants', wire -> 'owner_grants')) p(n,v))"))
-                safe_checkpoint(checkpoint)
-                raise RuntimeError(f"snapshot failed upgrade preflight: {record['snapshot_preflight']}")
+            # service_snapshots holds only the signed authority head (format 11); the rows hold
+            # the authority. The store and migration 0010's CHECK bound the head at 4,096 bytes;
+            # this reads back the shape after load. Aggregates only, never head bytes.
+            record["authority_head"] = json.loads(sql(container, db,
+                "SELECT json_build_object('rows', count(*),"
+                " 'largest_bytes', coalesce(max(octet_length(snapshot_bytes)), 0),"
+                " 'format_versions', coalesce(json_agg(DISTINCT"
+                " (convert_from(snapshot_bytes, 'UTF8')::jsonb -> 'format_version')), '[]'))"
+                " FROM service_snapshots"))
+            head = record["authority_head"]
+            require(head["rows"] == 1, f"expected one authority head: {head}")
+            require(head["largest_bytes"] <= 4096, f"authority head exceeds 4,096 bytes: {head}")
+            require(head["format_versions"] == [11], f"authority head is not format 11: {head}")
             safe_checkpoint(checkpoint)
             # Admission totals and the exact seeded retry must survive a real process restart.
             # Keep the issued bearer token: obtaining a fresh token would hide lost auth state.

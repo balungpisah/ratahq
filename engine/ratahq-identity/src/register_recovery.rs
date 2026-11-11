@@ -1326,7 +1326,7 @@ mod tests {
             &event.kind,
             IdentityEventKind::PersonControlChanged { after, .. } if after == "compromised"
         )));
-        register.register = restore_sealed_roundtrip(&register);
+        register.register = rows_roundtrip(&register);
         register
             .begin_recovery_with_code(&shown[0], RECOVERY_BEGUN_AT)
             .unwrap();

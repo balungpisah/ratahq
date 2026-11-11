@@ -125,6 +125,21 @@ impl AuthorityIntegrityKeys {
         }
     }
 
+    /// Unit tests only: each of the five sub-keys' HMAC over `message`, in field order (row,
+    /// term, head, token, witness). Two sub-keys tag a fixed message alike exactly when they
+    /// are the same key, so this compares the keys [`Self::from_secret`] derived without
+    /// exposing them.
+    #[cfg(test)]
+    pub(crate) fn sub_key_tags_for_test(&self, message: &[u8]) -> [Mac; 5] {
+        [
+            self.row.tag(message),
+            self.term.tag(message),
+            self.head.tag(message),
+            self.token.tag(message),
+            self.witness.tag(message),
+        ]
+    }
+
     /// Unit tests only: a process-local random key. Rows MACed under it can never be written
     /// ([`AuthorityAdvance::durable_writes`] refuses them). Production has no such key: the
     /// `authority_integrity` custody secret is mandatory (R8 phase 5).
@@ -1090,13 +1105,33 @@ pub(crate) fn verify_head(
 /// refuses before another is asked for (adopted recommendation 2). `accept_row` and
 /// `accept_token` hand each verified row to its component loader; the caller runs the loaders'
 /// `finish` only after this returns `Ok`, that is after the count and the head tag verified.
+#[cfg(any(test, feature = "authority-shadow-oracle"))]
 pub(crate) fn verify_load(
     context: &LoadContext<'_>,
     head_bytes: &[u8],
     rows: impl IntoIterator<Item = EntityRow>,
     tokens: impl IntoIterator<Item = TokenRow>,
-    mut accept_row: impl FnMut(EntityRow) -> Result<(), IntegrityError>,
+    accept_row: impl FnMut(EntityRow) -> Result<(), IntegrityError>,
     mut accept_token: impl FnMut(TokenRow) -> Result<(), IntegrityError>,
+) -> Result<VerifiedAuthority, IntegrityError> {
+    let verified = verify_entities(context, head_bytes, rows, accept_row)?;
+    let mut checker = TokenChecker::new(&verified.head);
+    for token in tokens {
+        checker.check(context, &token)?;
+        accept_token(token)?;
+    }
+    Ok(verified)
+}
+
+/// The entity half of [`verify_load`]: the head verifies, every row verifies and goes to
+/// `accept_row`, at most `n + 1` rows are pulled, and the set's count and head tag verify. Only
+/// a result of this may admit token rows: it is what makes the registered clients and the
+/// retention policy the token read is bounded by authenticated.
+pub(crate) fn verify_entities(
+    context: &LoadContext<'_>,
+    head_bytes: &[u8],
+    rows: impl IntoIterator<Item = EntityRow>,
+    mut accept_row: impl FnMut(EntityRow) -> Result<(), IntegrityError>,
 ) -> Result<VerifiedAuthority, IntegrityError> {
     let keys = context.keys;
     let head = verify_head(context, head_bytes)?;
@@ -1185,16 +1220,44 @@ pub(crate) fn verify_load(
         return Err(IntegrityError::SetDigestMismatch);
     }
 
-    let mut previous_verifier: Option<String> = None;
-    for token in tokens {
+    Ok(VerifiedAuthority {
+        head,
+        integrity,
+        witness,
+    })
+}
+
+/// The token half of [`verify_load`], one row at a time in verifier order, against a head
+/// [`verify_entities`] verified: shape, MAC, `issued_revision <= revision`, strictly ascending
+/// verifiers, and a value that agrees with the columns.
+pub(crate) struct TokenChecker {
+    revision: SnapshotRevision,
+    previous_verifier: Option<String>,
+}
+
+impl TokenChecker {
+    pub(crate) fn new(head: &AuthorityHead) -> Self {
+        Self {
+            revision: head.revision,
+            previous_verifier: None,
+        }
+    }
+
+    pub(crate) fn check(
+        &mut self,
+        context: &LoadContext<'_>,
+        token: &TokenRow,
+    ) -> Result<(), IntegrityError> {
+        let keys = context.keys;
+        let revision = self.revision;
         let client_id = || token.client_id.clone();
-        ratahq_store::check_token_row(&token).map_err(|error| {
+        ratahq_store::check_token_row(token).map_err(|error| {
             IntegrityError::TokenShapeInvalid {
                 client_id: client_id(),
                 detail: error.to_string(),
             }
         })?;
-        if !tags_equal(&keys.token_mac(context.operator, &token), &token.row_mac) {
+        if !tags_equal(&keys.token_mac(context.operator, token), &token.row_mac) {
             return Err(IntegrityError::TokenMacInvalid {
                 client_id: client_id(),
             });
@@ -1206,7 +1269,8 @@ pub(crate) fn verify_load(
                 revision: revision.0,
             });
         }
-        if previous_verifier
+        if self
+            .previous_verifier
             .as_deref()
             .is_some_and(|previous| previous >= token.verifier.as_str())
         {
@@ -1214,7 +1278,7 @@ pub(crate) fn verify_load(
                 client_id: client_id(),
             });
         }
-        previous_verifier = Some(token.verifier.clone());
+        self.previous_verifier = Some(token.verifier.clone());
         let agrees =
             serde_json::from_slice::<TokenColumns>(&token.value_bytes).is_ok_and(|columns| {
                 columns.client_id == token.client_id
@@ -1225,14 +1289,8 @@ pub(crate) fn verify_load(
                 client_id: client_id(),
             });
         }
-        accept_token(token)?;
+        Ok(())
     }
-
-    Ok(VerifiedAuthority {
-        head,
-        integrity,
-        witness,
-    })
 }
 
 impl IntegrityError {

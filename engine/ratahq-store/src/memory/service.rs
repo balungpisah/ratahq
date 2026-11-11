@@ -1,77 +1,28 @@
 use ratahq_engine::OperatorPrincipal;
 
-use super::{InMemoryStore, MemoryOperation, State, append};
+use super::{InMemoryStore, MemoryOperation, State};
 use crate::{
     AtomicServiceOperationOutcome, AuthorityCommit, AuthorityEntityPage, AuthoritySnapshot,
     AuthoritySnapshotLimits, AuthoritySnapshotRead, AuthorityStartProbe, AuthorityTokenPage,
-    BusinessHistoryEvent, BusinessHistoryPage, BusinessHistoryQuery, BusinessHistoryWrite,
-    ContributionRecordKind, ContributionRecordWrite, EntityKey, EntityWrite,
-    MAX_AUXILIARY_PURGE_PER_COMMIT, MAX_BUSINESS_HISTORY_SCAN_WINDOW,
-    MAX_OPERATION_HISTORY_BACKFILL_PAGE, MAX_OPERATION_PURGE_PER_COMMIT, MAX_STORE_KEY_BYTES,
-    OperationCommit, OperationKey, OperationRecord, RegistrationArchiveRecord,
-    SealedServiceSnapshot, ServiceOperationWrite, ServiceStateStore, SnapshotRevision,
-    StatusChallengeRecord, StoreError, StoreEvent, StoredContributionRecord, StoredServiceSnapshot,
-    SubjectSessionRecord, TokenRow, authority_write_miss, bytes_sha256, check_authority_commit,
-    check_authority_page_limit, check_authority_revisions, check_business_history_event,
-    check_business_history_query, check_contribution_batch, check_entity_key, check_history_scope,
-    check_operation, check_operation_key, check_registration_archive,
-    check_sealed_service_snapshot, check_status_challenge, check_store_key, check_subject_session,
-    check_subject_session_revocation_reason, check_token_verifier,
+    BusinessHistoryEvent, BusinessHistoryPage, BusinessHistoryQuery, ContributionRecordKind,
+    ContributionRecordWrite, EntityKey, EntityWrite, LEGACY_COMPOSITE_PREFIX,
+    MAX_AUTHORITY_HEAD_BYTES, MAX_AUXILIARY_PURGE_PER_COMMIT, MAX_BUSINESS_HISTORY_SCAN_WINDOW,
+    MAX_OPERATION_PURGE_PER_COMMIT, MAX_STORE_KEY_BYTES, OperationCommit, OperationKey,
+    OperationRecord, RegistrationArchiveRecord, SealedServiceSnapshot, ServiceStateStore,
+    SnapshotRevision, StatusChallengeRecord, StoreError, StoredContributionRecord,
+    StoredServiceSnapshot, SubjectSessionRecord, TokenRow, authority_write_miss, bytes_sha256,
+    check_authority_commit, check_authority_head, check_authority_page_limit,
+    check_authority_revisions, check_business_history_query, check_entity_key, check_history_scope,
+    check_operation_key, check_registration_archive, check_status_challenge, check_store_key,
+    check_subject_session, check_subject_session_revocation_reason, check_token_verifier,
     contribution_chain_genesis_sha256, contribution_chain_step_sha256, contribution_kind_tag,
     contribution_record_sha256, contribution_scope_moved, history_row_in_scope,
-    next_authority_revision,
+    next_authority_revision, refuse_oversized_stored_head,
 };
 use std::collections::BTreeMap;
 use std::ops::Bound;
 
 impl ServiceStateStore for InMemoryStore {
-    async fn put_service_snapshot(
-        &self,
-        operator: &OperatorPrincipal,
-        snapshot: &SealedServiceSnapshot,
-        expected: Option<SnapshotRevision>,
-    ) -> Result<SnapshotRevision, StoreError> {
-        check_sealed_service_snapshot(snapshot)?;
-        let digest = bytes_sha256(&snapshot.snapshot_bytes);
-        let recorded_at = self.now_unix_seconds()?;
-        let operator = operator.to_string();
-        self.with_state(|state| {
-            let current = state
-                .service_snapshots
-                .get(&operator)
-                .map(|stored| stored.revision);
-            if current != expected {
-                return Err(StoreError::RevisionConflict {
-                    expected: expected.map(|revision| revision.0),
-                    found: current.map(|revision| revision.0),
-                });
-            }
-            let next = SnapshotRevision(
-                current
-                    .map_or(Some(1), |revision| revision.0.checked_add(1))
-                    .ok_or_else(|| StoreError::Backend {
-                        reason: "service snapshot revision numbering is exhausted".to_owned(),
-                    })?,
-            );
-            state.service_snapshots.insert(
-                operator.clone(),
-                StoredServiceSnapshot {
-                    snapshot: snapshot.clone(),
-                    revision: next,
-                },
-            );
-            append(
-                state,
-                recorded_at,
-                StoreEvent::ServiceSnapshotReplaced {
-                    operator_principal: operator,
-                    service_snapshot_sha256: digest,
-                },
-            );
-            Ok(next)
-        })?
-    }
-
     async fn get_service_snapshot(
         &self,
         operator: &OperatorPrincipal,
@@ -79,33 +30,17 @@ impl ServiceStateStore for InMemoryStore {
         self.with_state(|state| {
             let stored = state.service_snapshots.get(operator.as_str());
             if let Some(stored) = stored {
-                check_sealed_service_snapshot(&stored.snapshot)?;
+                let bytes = &stored.snapshot.snapshot_bytes;
+                // The PostgreSQL read never transfers an oversized head; judge it from the
+                // same length and bounded prefix so both backends refuse it identically.
+                if bytes.len() > MAX_AUTHORITY_HEAD_BYTES {
+                    let prefix = &bytes[..LEGACY_COMPOSITE_PREFIX.len()];
+                    return Err(refuse_oversized_stored_head(bytes.len() as u64, prefix));
+                }
+                check_authority_head(&stored.snapshot)?;
             }
             Ok(stored.cloned())
         })?
-    }
-
-    async fn put_service_snapshot_and_operation(
-        &self,
-        operator: &OperatorPrincipal,
-        write: ServiceOperationWrite<'_>,
-    ) -> Result<AtomicServiceOperationOutcome, StoreError> {
-        let empty_history = BusinessHistoryWrite {
-            events: Vec::new(),
-            retention_before_unix_seconds: 0,
-            registration_archive: None,
-        };
-        self.put_service_snapshot_and_operation_with_history(operator, write, &empty_history)
-            .await
-    }
-
-    async fn put_service_snapshot_and_operation_with_history(
-        &self,
-        operator: &OperatorPrincipal,
-        write: ServiceOperationWrite<'_>,
-        history: &BusinessHistoryWrite,
-    ) -> Result<AtomicServiceOperationOutcome, StoreError> {
-        commit_service_operation_with_history(self, operator, write, history)
     }
 
     async fn commit_authority(
@@ -190,12 +125,23 @@ impl ServiceStateStore for InMemoryStore {
                 .business_history
                 .get(operator.as_str())
                 .map_or(&[][..], Vec::as_slice);
+            // Stored revisions are at most `i64::MAX`, so this range holds every receipt of
+            // the operator and its last entry is the highest.
+            let operation_max_revision = state
+                .operation_revisions
+                .range(
+                    (operator.to_string(), 0, minimal_operation_key())
+                        ..=(operator.to_string(), u64::MAX, minimal_operation_key()),
+                )
+                .next_back()
+                .map(|(_, revision, _)| SnapshotRevision(*revision));
             AuthorityStartProbe {
                 business_history_max_revision: history
                     .iter()
                     .map(|event| event.service_revision)
                     .max()
                     .map(SnapshotRevision),
+                operation_max_revision,
                 has_operations: operator_range(&state.operation_ids, operator.as_str())
                     .next()
                     .is_some(),
@@ -232,30 +178,6 @@ impl ServiceStateStore for InMemoryStore {
                 .get(&operator)
                 .map(|stored| stored.revision),
         })
-    }
-
-    async fn append_business_history(
-        &self,
-        operator: &OperatorPrincipal,
-        events: &[BusinessHistoryEvent],
-        retention_before_unix_seconds: u64,
-    ) -> Result<(), StoreError> {
-        for event in events {
-            check_business_history_event(event)?;
-        }
-        self.with_state(|state| {
-            let revision = state
-                .service_snapshots
-                .get(operator.as_str())
-                .map_or(0, |snapshot| snapshot.revision.0);
-            append_business_history_rows(
-                state,
-                operator.as_str(),
-                events,
-                retention_before_unix_seconds,
-                revision,
-            )
-        })?
     }
 
     async fn business_history(
@@ -332,58 +254,6 @@ impl ServiceStateStore for InMemoryStore {
                 upper_revision,
                 retention_before_unix_seconds: query.retention_before_unix_seconds,
             })
-        })?
-    }
-
-    async fn list_operations_for_history_backfill(
-        &self,
-        operator: &OperatorPrincipal,
-        after_created_at_unix_seconds: Option<u64>,
-        after_operation_id: Option<&str>,
-        limit: u16,
-    ) -> Result<Vec<OperationRecord>, StoreError> {
-        if limit == 0 || limit > MAX_OPERATION_HISTORY_BACKFILL_PAGE {
-            return Err(StoreError::RecordRefused {
-                reason: "operation history backfill page is outside its bound".to_owned(),
-            });
-        }
-        if after_operation_id.is_some() != after_created_at_unix_seconds.is_some() {
-            return Err(StoreError::RecordRefused {
-                reason: "operation history backfill cursor is incomplete".to_owned(),
-            });
-        }
-        if after_created_at_unix_seconds.is_some_and(|value| value > i64::MAX as u64) {
-            return Err(StoreError::RecordRefused {
-                reason: "operation history backfill cursor is not PostgreSQL-representable"
-                    .to_owned(),
-            });
-        }
-        if let Some(operation_id) = after_operation_id {
-            check_store_key(operation_id, "operation history backfill cursor")?;
-        }
-        self.with_state(|state| {
-            let mut rows = state
-                .operations
-                .range((operator.to_string(), minimal_operation_key())..)
-                .take_while(|((stored_operator, _), _)| stored_operator == operator.as_str())
-                .map(|(_, stored)| stored.verified_record())
-                .collect::<Result<Vec<_>, _>>()?;
-            rows.sort_by(|left, right| {
-                (left.created_at_unix_seconds, &left.operation_id)
-                    .cmp(&(right.created_at_unix_seconds, &right.operation_id))
-            });
-            Ok(rows
-                .into_iter()
-                .filter(|operation| {
-                    after_created_at_unix_seconds.is_none_or(|after| {
-                        (
-                            operation.created_at_unix_seconds,
-                            operation.operation_id.as_str(),
-                        ) > (after, after_operation_id.unwrap_or_default())
-                    })
-                })
-                .take(usize::from(limit))
-                .collect())
         })?
     }
 
@@ -468,33 +338,6 @@ impl ServiceStateStore for InMemoryStore {
                 check_registration_archive(row)?;
             }
             Ok(rows)
-        })?
-    }
-
-    async fn put_registration_archive(
-        &self,
-        operator: &OperatorPrincipal,
-        archive: &RegistrationArchiveRecord,
-    ) -> Result<(), StoreError> {
-        check_registration_archive(archive)?;
-        if archive.operator_principal != operator.as_str() {
-            return Err(StoreError::RecordRefused {
-                reason: "registration archive operator does not match its store partition"
-                    .to_owned(),
-            });
-        }
-        self.with_state(|state| {
-            let key = (operator.to_string(), archive.request_id.clone());
-            if let Some(existing) = state.registration_archives.get(&key) {
-                if existing == archive {
-                    return Ok(());
-                }
-                return Err(StoreError::IdempotencyConflict {
-                    key: archive.request_id.clone(),
-                });
-            }
-            state.registration_archives.insert(key, archive.clone());
-            Ok(())
         })?
     }
 
@@ -726,64 +569,6 @@ impl ServiceStateStore for InMemoryStore {
     }
 }
 
-/// One atomic service commit, in the contract's judgement order: input gates, exact replay,
-/// fences, then preflight and writes on a complete candidate that is published only when every
-/// step succeeded. The candidate clone models the PostgreSQL transaction: a late refusal
-/// cannot leave operation, snapshot, ledger, archive or history partially advanced.
-pub(super) fn commit_service_operation_with_history(
-    store: &InMemoryStore,
-    operator: &OperatorPrincipal,
-    write: ServiceOperationWrite<'_>,
-    history: &BusinessHistoryWrite,
-) -> Result<AtomicServiceOperationOutcome, StoreError> {
-    let ServiceOperationWrite {
-        snapshot,
-        expected,
-        operation,
-        prune_before_unix_seconds,
-        records,
-        expected_record_count,
-    } = write;
-    check_sealed_service_snapshot(snapshot)?;
-    check_operation(operation)?;
-    check_contribution_batch(records)?;
-    for event in &history.events {
-        check_business_history_event(event)?;
-    }
-    if let Some(archive) = &history.registration_archive {
-        check_registration_archive(archive)?;
-    }
-    let parts = OperationCommit {
-        operation,
-        prune_before_unix_seconds,
-        records,
-        expected_record_count,
-        history,
-    };
-    let operator = operator.to_string();
-    let recorded_at = store.now_unix_seconds()?;
-    store.with_state(|base| {
-        if let Some(outcome) = replay(base, &operator, operation, prune_before_unix_seconds)? {
-            return Ok(outcome);
-        }
-        let mut state = base.clone();
-        let next = fence(&state, &operator, Some(expected))?;
-        let additions = prepare_operation(&mut state, &operator, &parts)?;
-        apply_operation(&mut state, &operator, &parts, additions, next, recorded_at)?;
-        write_head(&mut state, &operator, snapshot, next);
-        append(
-            &mut state,
-            recorded_at,
-            StoreEvent::ServiceSnapshotReplaced {
-                operator_principal: operator,
-                service_snapshot_sha256: bytes_sha256(&snapshot.snapshot_bytes),
-            },
-        );
-        *base = state;
-        Ok(AtomicServiceOperationOutcome::Committed { revision: next })
-    })?
-}
-
 /// [`ServiceStateStore::commit_authority`] on a candidate clone, in the same judgement order
 /// as the PostgreSQL adapter. Nothing is journalled.
 pub(super) fn commit_authority(
@@ -972,7 +757,7 @@ fn apply_operation(
     purge_expired_operations(state, operator, parts.prune_before_unix_seconds);
     purge_expired_archives(state, operator, recorded_at);
     purge_expired_challenges(state, operator, recorded_at);
-    insert_operation(state, operator, parts.operation.clone());
+    insert_operation(state, operator, parts.operation.clone(), next);
     append_contribution_rows(state, operator, additions);
     if let Some(archive) = &history.registration_archive {
         persist_registration_archive(state, operator, archive)?;
@@ -1236,12 +1021,20 @@ fn persist_registration_archive(
     Ok(())
 }
 
-fn insert_operation(state: &mut State, operator: &str, record: OperationRecord) {
+fn insert_operation(
+    state: &mut State,
+    operator: &str,
+    record: OperationRecord,
+    revision: SnapshotRevision,
+) {
     state.operation_ages.insert((
         operator.to_owned(),
         record.created_at_unix_seconds,
         record.key.clone(),
     ));
+    state
+        .operation_revisions
+        .insert((operator.to_owned(), revision.0, record.key.clone()));
     state.operation_ids.insert(
         (operator.to_owned(), record.operation_id.clone()),
         record.key.clone(),
@@ -1250,6 +1043,7 @@ fn insert_operation(state: &mut State, operator: &str, record: OperationRecord) 
         (operator.to_owned(), record.key.clone()),
         MemoryOperation {
             result_sha256: bytes_sha256(&record.result_bytes),
+            service_revision: revision.0,
             record,
         },
     );
@@ -1263,6 +1057,11 @@ fn remove_operation(state: &mut State, operator: &str, key: &OperationKey) {
         state.operation_ages.remove(&(
             operator.to_owned(),
             stored.record.created_at_unix_seconds,
+            key.clone(),
+        ));
+        state.operation_revisions.remove(&(
+            operator.to_owned(),
+            stored.service_revision,
             key.clone(),
         ));
     }
@@ -1348,7 +1147,7 @@ fn purge_expired_challenges(state: &mut State, operator: &str, now_unix_seconds:
 /// Append an ordered batch under fresh positions and purge, oldest first and bounded, the
 /// operator's rows recorded before `retention_before_unix_seconds`. A repeated event id
 /// refuses before anything changes.
-fn append_business_history_rows(
+pub(super) fn append_business_history_rows(
     state: &mut State,
     operator: &str,
     events: &[BusinessHistoryEvent],
@@ -1427,7 +1226,9 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::super::InMemoryStore;
-    use crate::conformance::support::projection_fields;
+    use crate::conformance::support::{
+        OperationWrite, commit_operation, projection_fields, publish_head,
+    };
     use crate::*;
     use ratahq_engine::OperatorPrincipal;
 
@@ -1445,8 +1246,7 @@ mod tests {
     async fn atomic_late_failure_rolls_back_expired_operation_release() {
         let store = InMemoryStore::new();
         let principal = operator("operator-history-late-rollback");
-        store
-            .put_service_snapshot(&principal, &sealed(b"history-state-1"), None)
+        publish_head(&store, &principal, &sealed(b"history-state-1"), None)
             .await
             .unwrap();
         let old_key = OperationKey {
@@ -1471,20 +1271,20 @@ mod tests {
             record_bytes: b"claim-bytes".to_vec(),
             projection: Some(projection_fields()),
         };
-        store
-            .put_service_snapshot_and_operation(
-                &principal,
-                ServiceOperationWrite {
-                    snapshot: &sealed(b"history-state-2"),
-                    expected: SnapshotRevision(1),
-                    operation: &old_operation,
-                    prune_before_unix_seconds: 0,
-                    records: std::slice::from_ref(&record),
-                    expected_record_count: 0,
-                },
-            )
-            .await
-            .unwrap();
+        commit_operation(
+            &store,
+            &principal,
+            OperationWrite {
+                head: &sealed(b"history-state-2"),
+                expected: SnapshotRevision(1),
+                operation: &old_operation,
+                prune_before_unix_seconds: 0,
+                records: std::slice::from_ref(&record),
+                expected_record_count: 0,
+            },
+        )
+        .await
+        .unwrap();
 
         // Corrupt only the stored witness. The late chain validation occurs after the expired
         // operation-id binding would be released on a non-transactional implementation.
@@ -1508,19 +1308,19 @@ mod tests {
             result_bytes: b"new-result".to_vec(),
         };
         assert!(matches!(
-            store
-                .put_service_snapshot_and_operation(
-                    &principal,
-                    ServiceOperationWrite {
-                        snapshot: &sealed(b"history-state-3"),
-                        expected: SnapshotRevision(2),
-                        operation: &new_operation,
-                        prune_before_unix_seconds: 2,
-                        records: &[],
-                        expected_record_count: 1,
-                    },
-                )
-                .await,
+            commit_operation(
+                &store,
+                &principal,
+                OperationWrite {
+                    head: &sealed(b"history-state-3"),
+                    expected: SnapshotRevision(2),
+                    operation: &new_operation,
+                    prune_before_unix_seconds: 2,
+                    records: &[],
+                    expected_record_count: 1,
+                },
+            )
+            .await,
             Err(StoreError::Backend { .. })
         ));
         assert!(
@@ -1555,22 +1355,30 @@ mod tests {
     }
 
     /// Guarantee probe: asserts what the store holds, independent of the returned error.
-    /// `scripts/falsify_guards.py` reruns it with the fence disabled.
+    /// `scripts/falsify_guards.py` reruns it with the head fence in `fence` (the
+    /// fence every [`ServiceStateStore::commit_authority`] passes through) disabled.
     #[tokio::test]
     async fn probe_a_stale_writer_changes_neither_bytes_nor_revision() {
         let store = InMemoryStore::new();
         let principal = operator("operator-principal");
-        store
-            .put_service_snapshot(&principal, &sealed(b"first"), None)
+        publish_head(&store, &principal, &sealed(b"first"), None)
             .await
             .unwrap();
-        store
-            .put_service_snapshot(&principal, &sealed(b"second"), Some(SnapshotRevision(1)))
-            .await
-            .unwrap();
-        let _ = store
-            .put_service_snapshot(&principal, &sealed(b"clobber"), Some(SnapshotRevision(1)))
-            .await;
+        publish_head(
+            &store,
+            &principal,
+            &sealed(b"second"),
+            Some(SnapshotRevision(1)),
+        )
+        .await
+        .unwrap();
+        let _ = publish_head(
+            &store,
+            &principal,
+            &sealed(b"clobber"),
+            Some(SnapshotRevision(1)),
+        )
+        .await;
         let read = store
             .get_service_snapshot(&principal)
             .await

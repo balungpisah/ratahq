@@ -5,7 +5,7 @@
 -- The surrounding serializable transaction holds this operator's snapshot lock.
 -- Opt-in parity tests cross-check all derived rows, history, and journal against
 -- the general updater in rollback-isolated savepoints before applying this path.
--- A NULL journal event ($4) is an authority commit, which journals nothing.
+-- An authority commit journals nothing, so this statement writes no journal row.
 WITH fresh AS MATERIALIZED (
     SELECT record.*, partition.partition_id, partition.partition_no
     FROM contribution_records AS record
@@ -54,11 +54,7 @@ WITH fresh AS MATERIALIZED (
 ), purged_history AS (
     DELETE FROM business_history WHERE EXISTS (SELECT 1 FROM fresh) AND ctid IN (
         SELECT ctid FROM business_history WHERE operator_principal = $1
-        AND recorded_at_unix_seconds < $5
-        ORDER BY recorded_at_unix_seconds, event_position LIMIT $6)
-), appended AS (
-    INSERT INTO journal ("sequence", recorded_at_unix_seconds, event)
-    SELECT (SELECT COALESCE(MAX("sequence"), 0) + 1 FROM journal), $3, $4 FROM fresh
-    WHERE $4::jsonb IS NOT NULL
+        AND recorded_at_unix_seconds < $3
+        ORDER BY recorded_at_unix_seconds, event_position LIMIT $4)
 )
 SELECT EXISTS (SELECT 1 FROM written_current)

@@ -6,7 +6,6 @@ publish.workspace = true
 description = "Owned persistence contract and in-memory reference store for the first-party engine"
 
 [dependencies]
-base64.workspace = true
 ratahq-contract.workspace = true
 ratahq-engine.workspace = true
 serde.workspace = true

@@ -109,7 +109,7 @@ fn registration(
     }
 }
 
-fn registry_after_genesis() -> ApplicationRegistry {
+pub(super) fn registry_after_genesis() -> ApplicationRegistry {
     let mut registry = ApplicationRegistry::new();
     let mut application: ApplicationRecordWire =
         record("management-application", "management-tenant").into();
@@ -383,11 +383,14 @@ fn a_singleton_tenant_refuses_a_second_application_even_after_the_first_is_tombs
     );
 }
 
-/// The lower bound, first direction: a snapshot is durable state, and sealing refuses
-/// while a singleton tenant still awaits its one application.
+/// The lower bound, first direction: the committed rows are durable state, and the commit
+/// capture refuses while a singleton tenant still awaits its one application. (The sealed
+/// snapshot that used to enforce this is gone; the check moved to
+/// [`ApplicationRegistry::check_committable`], which both commit captures run first.)
 #[test]
 fn sealing_refuses_while_a_singleton_tenant_still_awaits_its_application() {
-    let mut registry = registry_after_genesis();
+    let base = registry_after_genesis();
+    let mut registry = base.clone();
     registry
         .register_tenant(
             tenant("tenant-solo", TenantKind::SystemCreatedSingleton),
@@ -400,20 +403,102 @@ fn sealing_refuses_while_a_singleton_tenant_still_awaits_its_application() {
         vec![tenant_id("tenant-solo")],
         "the tenant exists; its application does not yet"
     );
-    let error = registry.seal(&signer()).unwrap_err();
+    let awaiting = |error: TenancyError| {
+        assert!(
+            matches!(
+                error,
+                TenancyError::SingletonTenantAwaitingApplication { ref tenant }
+                    if tenant == &tenant_id("tenant-solo")
+            ),
+            "{error:?}"
+        );
+    };
+    let mut emitted = 0;
+    awaiting(registry.take_changes(&base, |_| emitted += 1).unwrap_err());
+    awaiting(registry.rows(|_| emitted += 1).unwrap_err());
+    assert_eq!(emitted, 0, "a refused commit capture emits no row");
+    // The refusal drained nothing: once the application arrives the same capture commits
+    // the tenant with it.
+    registry
+        .register_application(registration(
+            "app-solo",
+            "tenant-solo",
+            "cred-solo",
+            "attempt-1",
+        ))
+        .unwrap();
+    let mut changes = Vec::new();
+    registry
+        .take_changes(&base, |change| changes.push(change))
+        .unwrap();
     assert!(
-        matches!(
-            error,
-            TenancyError::SingletonTenantAwaitingApplication { ref tenant }
-                if tenant == &tenant_id("tenant-solo")
-        ),
-        "{error:?}"
+        changes
+            .iter()
+            .any(|change| change.collection == TENANT_ROWS && change.key == "tenant-solo"),
+        "{changes:?}"
     );
 }
 
+/// The write side of the genesis disposition: a pre-genesis registry commits only while it is
+/// completely empty, as the loader requires.
+#[test]
+fn a_commit_refuses_a_pre_genesis_registry_that_holds_anything() {
+    let base = ApplicationRegistry::new();
+    let mut rows = Vec::new();
+    base.rows(|row| rows.push(row)).unwrap();
+    assert!(rows.is_empty());
+    let mut registry = base.clone();
+    registry
+        .attempts
+        .insert(attempt("attempt-early"), "digest".to_owned());
+    assert_eq!(
+        registry.take_changes(&base, |_| {}).unwrap_err(),
+        TenancyError::GenesisRequired
+    );
+    assert_eq!(
+        registry.rows(|_| {}).unwrap_err(),
+        TenancyError::GenesisRequired
+    );
+}
+
+/// The write side of the reactivation chronology, which only the sealed snapshot used to check
+/// before writing: a commit capture refuses a history whose reactivation names an epoch with
+/// no distinct prior revoked epoch, the state the loader would refuse on the next start.
+#[test]
+fn a_commit_refuses_a_reactivation_naming_no_distinct_minted_epoch() {
+    let base = registry_after_reactivation();
+    base.check_committable().unwrap();
+    let mut registry = base.clone();
+    let live = registry.histories.get(&app("app-one")).unwrap().clone();
+    let last = live.transitions().len() - 1;
+    let mut forged = LifecycleHistory::new(app("app-one"));
+    for (index, transition) in live.transitions().iter().enumerate() {
+        let mut transition = transition.clone();
+        if index == last {
+            transition.credential_epoch = CredentialEpochSignal::NewEpochMinted(CredentialEpoch(1));
+        }
+        forged.record(transition).unwrap();
+    }
+    registry.histories.insert(app("app-one"), forged);
+    let refused = |error: TenancyError| {
+        assert!(
+            matches!(
+                error,
+                TenancyError::RestoreRevalidationFailed { ref detail }
+                    if detail.contains("distinct prior revoked epoch")
+            ),
+            "{error:?}"
+        );
+    };
+    let mut emitted = 0;
+    refused(registry.take_changes(&base, |_| emitted += 1).unwrap_err());
+    refused(registry.rows(|_| emitted += 1).unwrap_err());
+    assert_eq!(emitted, 0);
+}
+
 /// The lower bound, second direction: once the application is registered the transient is
-/// over and sealing proceeds. A tombstoned application also ends it — the tenant held its
-/// application, and the lifetime upper bound forbids a second.
+/// over and the commit capture proceeds. A tombstoned application also ends it — the tenant
+/// held its application, and the lifetime upper bound forbids a second.
 #[test]
 fn sealing_succeeds_once_the_singleton_tenants_application_is_registered() {
     let mut registry = registry_after_genesis();
@@ -438,12 +523,10 @@ fn sealing_succeeds_once_the_singleton_tenants_application_is_registered() {
         "the application arrived; nothing is waiting"
     );
 
-    let signer = signer();
-    let sealed = registry.seal(&signer).unwrap();
-    let restored = ApplicationRegistry::restore_sealed(&sealed, &verifying(&signer));
+    let restored = reload(&registry);
     assert!(
         restored.is_ok(),
-        "the registry must not produce a snapshot it cannot restore: {:?}",
+        "the registry must not commit rows it cannot load: {:?}",
         restored.err()
     );
 }
@@ -723,65 +806,10 @@ fn each_lifecycle_state_resolves_to_its_own_outcome() {
         Ok(ResolutionOutcome::Tombstoned { .. })
     ));
 }
-
-#[test]
-fn a_tombstoned_identifier_counts_against_the_lifetime_application_capacity() {
-    // Genesis holds the first identifier.
-    let mut registry = registry_after_genesis();
-    registry
-        .register_tenant(tenant("tenant-one", TenantKind::Ordinary), ADMIN)
-        .unwrap();
-    for index in 1..MAX_APPLICATION_IDENTIFIERS {
-        registry
-            .register_application(registration(
-                &format!("app-{index}"),
-                "tenant-one",
-                &format!("cred-{index}"),
-                &format!("attempt-{index}"),
-            ))
-            .unwrap();
-    }
-    // A retired identifier stays reserved, and so keeps counting.
-    for (to, at) in [
-        (ApplicationLifecycleState::Decommissioning, 3_000),
-        (ApplicationLifecycleState::Tombstoned, 3_001),
-    ] {
-        transition_to(&mut registry, "app-1", to, RecordedApprovals::none(), at).unwrap();
-    }
-    assert_eq!(
-        registry.application_count(),
-        MAX_APPLICATION_IDENTIFIERS - 1
-    );
-    let error = registry
-        .register_application(registration(
-            "app-overflow",
-            "tenant-one",
-            "cred-overflow",
-            "attempt-overflow",
-        ))
-        .unwrap_err();
-    assert_eq!(
-        error,
-        TenancyError::RegistryCapacityExhausted {
-            what: "application identifiers",
-            limit: MAX_APPLICATION_IDENTIFIERS,
-        }
-    );
-    assert!(registry.application(&app("app-overflow")).is_none());
-    assert!(!registry.attempts.contains_key(&attempt("attempt-overflow")));
-    assert_eq!(
-        registry.credentials.application_count(),
-        MAX_APPLICATION_IDENTIFIERS
-    );
-    // A registry at capacity is an ordinary sealed state.
-    let sealed = registry.seal(&signer()).unwrap();
-    ApplicationRegistry::restore_sealed(&sealed, &verifying(&signer())).unwrap();
-}
-
 #[test]
 fn the_attempt_digest_bytes_are_pinned() {
     // Computed independently: sha256 over each field as a u64 big-endian length then its
-    // bytes. The digests sit in sealed registries, so their bytes must never drift.
+    // bytes. The digests sit in stored attempt rows, so their bytes must never drift.
     assert_eq!(
         digest_of(["register-application", "app-one", "tenant-one"]),
         "sha256:4a44e00381d20d0fa7f99a6210d282bef1e4000606bc925d8edf3d3565f7b529"
@@ -1145,19 +1173,80 @@ fn transitioning_an_unknown_application_refuses() {
     );
 }
 
-// -- sealing ---------------------------------------------------------------------
+// -- persistence -----------------------------------------------------------------
+//
+// The sealed snapshot is gone: a commit writes rows ([`ApplicationRegistry::rows`],
+// [`ApplicationRegistry::take_changes_with_base`]) and a restart loads them through
+// [`RegistryLoader`]. Round trips below go through those. The forgery tests edit the
+// registry's serialized whole-state document instead of individual rows, so a forgery can
+// reach any collection, including the credential bindings the loader derives; the edited
+// document then runs through [`ApplicationRegistry::validated`], the cross-record checks the
+// loader's `finish` runs.
 
-fn signer() -> crate::snapshot::RegistrySnapshotSigner {
-    crate::snapshot::RegistrySnapshotSigner::from_custody_secret([7u8; 32])
+/// The registry's serialized whole-state document, decoded only by these tests.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RegistryDocument {
+    tenants: BTreeMap<TenantId, TenantRecord>,
+    applications: BTreeMap<ApplicationId, ApplicationRecord>,
+    histories: BTreeMap<ApplicationId, LifecycleHistory>,
+    credentials: CredentialLedger,
+    tombstones: BTreeSet<ApplicationId>,
+    attempts: BTreeMap<AttemptId, String>,
+    tombstoned_tenant: BTreeMap<ApplicationId, TenantId>,
+    singleton_owner: BTreeMap<TenantId, ApplicationId>,
+    singleton_ever_owned: BTreeMap<TenantId, ApplicationId>,
+    genesis: GenesisRegistryState,
 }
 
-fn verifying(
-    signer: &crate::snapshot::RegistrySnapshotSigner,
-) -> crate::snapshot::RegistrySnapshotVerifyingKey {
-    crate::snapshot::RegistrySnapshotVerifyingKey::from_configured_hex(
-        &signer.verification_key_hex(),
-    )
-    .unwrap()
+/// The document of a registry a commit accepts: [`ApplicationRegistry::check_committable`]
+/// passes first.
+fn committed_document(registry: &ApplicationRegistry) -> serde_json::Value {
+    registry.check_committable().unwrap();
+    serde_json::to_value(registry).unwrap()
+}
+
+/// A (possibly forged) document through the loader's cross-record checks.
+fn restore_document(document: &serde_json::Value) -> Result<ApplicationRegistry, TenancyError> {
+    let RegistryDocument {
+        tenants,
+        applications,
+        histories,
+        credentials,
+        tombstones,
+        attempts,
+        tombstoned_tenant,
+        singleton_owner,
+        singleton_ever_owned,
+        genesis,
+    } = serde_json::from_value(document.clone()).map_err(|error| {
+        TenancyError::RestoreRevalidationFailed {
+            detail: error.to_string(),
+        }
+    })?;
+    ApplicationRegistry::validated(ApplicationRegistry {
+        tenants: cow_map(tenants),
+        applications: cow_map(applications),
+        histories: cow_map(histories),
+        credentials,
+        tombstones: cow_set(tombstones),
+        attempts: cow_map(attempts),
+        singleton_owner: cow_map(singleton_owner),
+        singleton_ever_owned: cow_map(singleton_ever_owned),
+        tombstoned_tenant: cow_map(tombstoned_tenant),
+        genesis,
+    })
+}
+
+/// The registry's commit rows loaded back through [`RegistryLoader`], as a restart does.
+fn reload(registry: &ApplicationRegistry) -> Result<ApplicationRegistry, TenancyError> {
+    let mut rows = Vec::new();
+    registry.rows(|row| rows.push(row))?;
+    let mut loader = RegistryLoader::new();
+    for row in &rows {
+        loader.accept(row)?;
+    }
+    loader.finish()
 }
 
 /// The headline guarantee the readiness row needs: a tombstone is not a runtime convenience.
@@ -1181,9 +1270,7 @@ fn tombstones_survive_restore_and_a_restored_registry_still_refuses_to_reassign_
     )
     .unwrap();
 
-    let signer = signer();
-    let sealed = registry.seal(&signer).unwrap();
-    let mut restored = ApplicationRegistry::restore_sealed(&sealed, &verifying(&signer)).unwrap();
+    let mut restored = reload(&registry).unwrap();
 
     assert!(restored.is_reserved(&app("app-one")));
     let error = restored
@@ -1204,9 +1291,7 @@ fn tombstones_survive_restore_and_a_restored_registry_still_refuses_to_reassign_
 fn a_sealed_registry_round_trips_its_records_and_owning_tenants() {
     let mut registry = registry_with_one_application();
     activate(&mut registry, "app-one", 3_000);
-    let signer = signer();
-    let sealed = registry.seal(&signer).unwrap();
-    let restored = ApplicationRegistry::restore_sealed(&sealed, &verifying(&signer)).unwrap();
+    let restored = reload(&registry).unwrap();
 
     assert_eq!(restored.application_count(), registry.application_count());
     assert_eq!(restored.tenant_count(), registry.tenant_count());
@@ -1221,17 +1306,15 @@ fn a_sealed_registry_round_trips_its_records_and_owning_tenants() {
         restored.lifecycle_state(&app("app-one")),
         Some(ApplicationLifecycleState::Active)
     );
-    // Sealing is deterministic, so a restored registry re-seals to the same bytes.
-    assert_eq!(restored.seal(&signer).unwrap(), sealed);
+    // The loaded registry is the live one, and so writes the same rows.
+    assert!(restored == registry);
 }
 
 #[test]
 fn a_restored_registry_still_authenticates_the_credential_it_was_sealed_with() {
     let mut registry = registry_with_one_application();
     activate(&mut registry, "app-one", 3_000);
-    let signer = signer();
-    let sealed = registry.seal(&signer).unwrap();
-    let restored = ApplicationRegistry::restore_sealed(&sealed, &verifying(&signer)).unwrap();
+    let restored = reload(&registry).unwrap();
 
     assert!(matches!(
         restored
@@ -1245,62 +1328,18 @@ fn a_restored_registry_still_authenticates_the_credential_it_was_sealed_with() {
     ));
 }
 
-#[test]
-fn a_tampered_sealed_registry_refuses() {
-    let registry = registry_with_one_application();
-    let signer = signer();
-    let mut sealed = registry.seal(&signer).unwrap();
-    sealed.snapshot[10] ^= 0x01;
-    let error = ApplicationRegistry::restore_sealed(&sealed, &verifying(&signer)).unwrap_err();
-    assert!(
-        matches!(error, TenancyError::SnapshotSignatureInvalid { .. }),
-        "{error:?}"
-    );
-}
-
-#[test]
-fn a_sealed_registry_signed_by_a_different_key_refuses() {
-    let registry = registry_with_one_application();
-    let sealed = registry.seal(&signer()).unwrap();
-    let foreign = crate::snapshot::RegistrySnapshotSigner::from_custody_secret([8u8; 32]);
-    let error = ApplicationRegistry::restore_sealed(&sealed, &verifying(&foreign)).unwrap_err();
-    assert!(
-        matches!(error, TenancyError::SnapshotSignatureInvalid { .. }),
-        "{error:?}"
-    );
-}
-
-#[test]
-fn a_sealed_registry_with_no_signature_refuses_before_verification() {
-    let registry = registry_with_one_application();
-    let mut sealed = registry.seal(&signer()).unwrap();
-    sealed.signature_hex = String::new();
-    let error = ApplicationRegistry::restore_sealed(&sealed, &verifying(&signer())).unwrap_err();
-    assert!(
-        matches!(error, TenancyError::SnapshotSignatureInvalid { ref detail } if detail.contains("missing")),
-        "{error:?}"
-    );
-}
-
-/// A correctly signed but internally impossible snapshot. Signature alone is not enough.
+/// An internally impossible registry: the cross-record checks refuse it.
 #[test]
 fn a_correctly_signed_snapshot_whose_application_names_an_absent_tenant_refuses() {
     let registry = registry_with_one_application();
-    let signer = signer();
-    let sealed = registry.seal(&signer).unwrap();
 
-    let mut document: serde_json::Value = serde_json::from_slice(&sealed.snapshot).unwrap();
+    let mut document = committed_document(&registry);
     document["tenants"]
         .as_object_mut()
         .unwrap()
         .remove("tenant-one");
-    let bytes = serde_json::to_vec(&document).unwrap();
-    let resealed = SealedRegistrySnapshot {
-        signature_hex: signer.sign_snapshot(&bytes),
-        snapshot: bytes,
-    };
 
-    let error = ApplicationRegistry::restore_sealed(&resealed, &verifying(&signer)).unwrap_err();
+    let error = restore_document(&document).unwrap_err();
     assert!(
         matches!(
             error,
@@ -1324,18 +1363,11 @@ fn a_correctly_signed_snapshot_with_a_forged_former_tenant_refuses() {
     ] {
         transition_to(&mut registry, "app-one", to, RecordedApprovals::none(), at).unwrap();
     }
-    let signer = signer();
-    let sealed = registry.seal(&signer).unwrap();
 
-    let mut document: serde_json::Value = serde_json::from_slice(&sealed.snapshot).unwrap();
+    let mut document = committed_document(&registry);
     document["tombstoned_tenant"]["app-one"] = serde_json::json!("tenant-invented");
-    let bytes = serde_json::to_vec(&document).unwrap();
-    let resealed = SealedRegistrySnapshot {
-        signature_hex: signer.sign_snapshot(&bytes),
-        snapshot: bytes,
-    };
 
-    let error = ApplicationRegistry::restore_sealed(&resealed, &verifying(&signer)).unwrap_err();
+    let error = restore_document(&document).unwrap_err();
     assert!(
         matches!(
             error,
@@ -1352,10 +1384,8 @@ fn a_correctly_signed_snapshot_with_a_forged_former_tenant_refuses() {
 fn a_correctly_signed_snapshot_with_a_serving_application_and_no_active_credential_refuses() {
     let mut registry = registry_with_one_application();
     activate(&mut registry, "app-one", 3_000);
-    let signer = signer();
-    let sealed = registry.seal(&signer).unwrap();
 
-    let mut document: serde_json::Value = serde_json::from_slice(&sealed.snapshot).unwrap();
+    let mut document = committed_document(&registry);
     for epoch in document["credentials"]["epochs"]["app-one"]
         .as_object_mut()
         .into_iter()
@@ -1363,13 +1393,8 @@ fn a_correctly_signed_snapshot_with_a_serving_application_and_no_active_credenti
     {
         epoch["state"] = serde_json::json!("revoked");
     }
-    let bytes = serde_json::to_vec(&document).unwrap();
-    let resealed = SealedRegistrySnapshot {
-        signature_hex: signer.sign_snapshot(&bytes),
-        snapshot: bytes,
-    };
 
-    let error = ApplicationRegistry::restore_sealed(&resealed, &verifying(&signer)).unwrap_err();
+    let error = restore_document(&document).unwrap_err();
     assert!(
         matches!(
             error,
@@ -1383,10 +1408,8 @@ fn a_correctly_signed_snapshot_with_a_serving_application_and_no_active_credenti
 #[test]
 fn a_correctly_signed_snapshot_whose_map_key_disagrees_with_its_record_refuses() {
     let registry = registry_with_one_application();
-    let signer = signer();
-    let sealed = registry.seal(&signer).unwrap();
 
-    let mut document: serde_json::Value = serde_json::from_slice(&sealed.snapshot).unwrap();
+    let mut document = committed_document(&registry);
     // Move the record under a different key, leaving the record naming `app-one`.
     let record = document["applications"]["app-one"].clone();
     document["applications"]
@@ -1409,13 +1432,7 @@ fn a_correctly_signed_snapshot_whose_map_key_disagrees_with_its_record_refuses()
         .remove("app-one");
     document["histories"]["app-alias"] = history;
 
-    let bytes = serde_json::to_vec(&document).unwrap();
-    let resealed = SealedRegistrySnapshot {
-        signature_hex: signer.sign_snapshot(&bytes),
-        snapshot: bytes,
-    };
-
-    let error = ApplicationRegistry::restore_sealed(&resealed, &verifying(&signer)).unwrap_err();
+    let error = restore_document(&document).unwrap_err();
     assert!(
         matches!(
             error,
@@ -1429,18 +1446,11 @@ fn a_correctly_signed_snapshot_whose_map_key_disagrees_with_its_record_refuses()
 #[test]
 fn a_correctly_signed_snapshot_listing_one_application_as_both_live_and_tombstoned_refuses() {
     let registry = registry_with_one_application();
-    let signer = signer();
-    let sealed = registry.seal(&signer).unwrap();
 
-    let mut document: serde_json::Value = serde_json::from_slice(&sealed.snapshot).unwrap();
+    let mut document = committed_document(&registry);
     document["tombstones"] = serde_json::json!(["app-one"]);
-    let bytes = serde_json::to_vec(&document).unwrap();
-    let resealed = SealedRegistrySnapshot {
-        signature_hex: signer.sign_snapshot(&bytes),
-        snapshot: bytes,
-    };
 
-    let error = ApplicationRegistry::restore_sealed(&resealed, &verifying(&signer)).unwrap_err();
+    let error = restore_document(&document).unwrap_err();
     assert!(
         matches!(
             error,
@@ -1469,9 +1479,7 @@ fn a_correctly_signed_snapshot_whose_singleton_tenant_owns_two_applications_refu
         ))
         .unwrap();
 
-    let signer = signer();
-    let sealed = registry.seal(&signer).unwrap();
-    let mut document: serde_json::Value = serde_json::from_slice(&sealed.snapshot).unwrap();
+    let mut document = committed_document(&registry);
 
     // Clone the one application under a second identifier, still owned by the singleton.
     let mut second = document["applications"]["app-solo"].clone();
@@ -1484,13 +1492,7 @@ fn a_correctly_signed_snapshot_whose_singleton_tenant_owns_two_applications_refu
     }
     document["histories"]["app-second"] = history;
 
-    let bytes = serde_json::to_vec(&document).unwrap();
-    let resealed = SealedRegistrySnapshot {
-        signature_hex: signer.sign_snapshot(&bytes),
-        snapshot: bytes,
-    };
-
-    let error = ApplicationRegistry::restore_sealed(&resealed, &verifying(&signer)).unwrap_err();
+    let error = restore_document(&document).unwrap_err();
     assert!(
         matches!(
             error,
@@ -1523,20 +1525,12 @@ fn a_correctly_signed_snapshot_claiming_a_singleton_tenant_held_two_applications
         ))
         .unwrap();
 
-    let signer = signer();
-    let sealed = registry.seal(&signer).unwrap();
-    let mut document: serde_json::Value = serde_json::from_slice(&sealed.snapshot).unwrap();
+    let mut document = committed_document(&registry);
 
     // The tenant owns app-solo now; claim it ALSO held a different application earlier.
     document["singleton_ever_owned"] = serde_json::json!({ "tenant-solo": "app-other" });
 
-    let bytes = serde_json::to_vec(&document).unwrap();
-    let resealed = SealedRegistrySnapshot {
-        signature_hex: signer.sign_snapshot(&bytes),
-        snapshot: bytes,
-    };
-
-    let error = ApplicationRegistry::restore_sealed(&resealed, &verifying(&signer)).unwrap_err();
+    let error = restore_document(&document).unwrap_err();
     assert!(
         matches!(
             error,
@@ -1547,26 +1541,45 @@ fn a_correctly_signed_snapshot_claiming_a_singleton_tenant_held_two_applications
     );
 }
 
-/// A signed snapshot must include its lifetime ledger, even when that ledger is empty.
+/// A stored singleton row must carry its lifetime record. (The sealed snapshot this test
+/// used to forge is gone; the lifetime record now lives in the singleton row.)
 #[test]
 fn a_snapshot_without_the_singleton_lifetime_field_refuses() {
-    let registry = registry_with_one_application();
-    let signer = signer();
-    let sealed = registry.seal(&signer).unwrap();
-    let mut document: serde_json::Value = serde_json::from_slice(&sealed.snapshot).unwrap();
-    document
-        .as_object_mut()
-        .unwrap()
-        .remove("singleton_ever_owned");
-    let bytes = serde_json::to_vec(&document).unwrap();
-    let resealed = SealedRegistrySnapshot {
-        signature_hex: signer.sign_snapshot(&bytes),
-        snapshot: bytes,
-    };
-    assert!(matches!(
-        ApplicationRegistry::restore_sealed(&resealed, &verifying(&signer)),
-        Err(TenancyError::RestoreRevalidationFailed { .. })
-    ));
+    let mut registry = registry_after_genesis();
+    registry
+        .register_tenant(
+            tenant("tenant-solo", TenantKind::SystemCreatedSingleton),
+            ADMIN,
+        )
+        .unwrap();
+    registry
+        .register_application(registration(
+            "app-solo",
+            "tenant-solo",
+            "cred-solo",
+            "attempt-1",
+        ))
+        .unwrap();
+    let mut rows = Vec::new();
+    registry.rows(|row| rows.push(row)).unwrap();
+    let singleton = rows
+        .iter_mut()
+        .find(|row| row.collection == SINGLETON_ROWS && row.key == "tenant-solo")
+        .unwrap();
+    let mut value: serde_json::Value =
+        serde_json::from_slice(singleton.value.as_deref().unwrap()).unwrap();
+    value.as_object_mut().unwrap().remove("ever_owned").unwrap();
+    singleton.value = Some(serde_json::to_vec(&value).unwrap());
+    let mut loader = RegistryLoader::new();
+    let refused = rows.iter().try_for_each(|row| loader.accept(row));
+    assert!(
+        matches!(
+            refused,
+            Err(TenancyError::RestoreRevalidationFailed { ref detail })
+                if detail.contains("ever_owned")
+        ),
+        "{refused:?}"
+    );
 }
 
 // -- refused commands must plant nothing ---------------------------------------
@@ -1754,18 +1767,16 @@ fn tombstoning_a_singleton_tenants_application_leaves_a_restorable_snapshot() {
             .unwrap();
     }
 
-    let signer = signer();
-    let sealed = registry.seal(&signer).unwrap();
-    let restored = ApplicationRegistry::restore_sealed(&sealed, &verifying(&signer));
+    let restored = reload(&registry);
     assert!(
         restored.is_ok(),
-        "the registry must not produce a snapshot it cannot restore: {:?}",
+        "the registry must not commit rows it cannot load: {:?}",
         restored.err()
     );
     assert!(restored.unwrap().is_reserved(&app("app-solo")));
 }
 
-/// Every state an application can legally reach, sealed and restored at each step.
+/// Every state an application can legally reach, committed to rows and loaded at each step.
 ///
 /// Finding 8 was a legal sequence producing a snapshot the registry's own restore rejected.
 /// Restore now also enforces record/history lifecycle agreement, which is a second chance
@@ -1773,7 +1784,6 @@ fn tombstoning_a_singleton_tenants_application_leaves_a_restorable_snapshot() {
 /// about it.
 #[test]
 fn every_reachable_lifecycle_state_seals_into_a_restorable_snapshot() {
-    let signer = signer();
     let mut registry = registry_with_one_application();
 
     let steps: Vec<(ApplicationLifecycleState, RecordedApprovals, u64)> = vec![
@@ -1807,16 +1817,14 @@ fn every_reachable_lifecycle_state_seals_into_a_restorable_snapshot() {
     ];
 
     // The starting state must round trip too.
-    ApplicationRegistry::restore_sealed(&registry.seal(&signer).unwrap(), &verifying(&signer))
-        .unwrap();
+    reload(&registry).unwrap();
 
     for (to, approvals, at) in steps {
         transition_to(&mut registry, "app-one", to, approvals, at).unwrap();
-        let sealed = registry.seal(&signer).unwrap();
-        let restored = ApplicationRegistry::restore_sealed(&sealed, &verifying(&signer));
+        let restored = reload(&registry);
         assert!(
             restored.is_ok(),
-            "state {to} sealed into a snapshot restore rejects: {:?}",
+            "state {to} committed rows the loader rejects: {:?}",
             restored.err()
         );
         let restored = restored.unwrap();
@@ -1913,10 +1921,11 @@ fn registering_a_duplicate_tenant_refuses() {
 //
 // Each probe performs a forbidden act and then asserts the resulting state — never WHICH
 // error came back. Most probes read domain state directly. The restore probes below are
-// absence probes: `restore_sealed` constructs a fresh registry, so the forbidden state's
-// absence IS "no registry exists", and they assert that absence through the call's outcome
-// without ever reading the error's identity. The singleton-lifetime probe does the same for
-// its seal half: a refused seal produces no snapshot, and Err IS that absence.
+// absence probes: the loader's cross-record checks construct a fresh registry, so the
+// forbidden state's absence IS "no registry exists", and they assert that absence through the
+// call's outcome without ever reading the error's identity. The singleton-lifetime probe does
+// the same for its commit half: a refused commit capture produces no rows, and Err IS that
+// absence.
 // `scripts/falsify_guards.py` reruns them with guards disabled: a probe that stays green
 // under a mutation proves the mutated line does not carry the guarantee, whatever its error
 // message claims. Error variants are error-message contracts and are proved by the ordinary
@@ -2139,22 +2148,6 @@ fn probe_a_refused_reactivation_binds_no_credential_reference() {
         "the planted reference must be bound to nothing"
     );
 }
-
-/// Absence probe: `restore_sealed` constructs a fresh registry, so the forbidden state's
-/// absence IS "no registry exists". The probe reads that absence from the call's outcome
-/// and never reads which error refused.
-#[test]
-fn probe_a_snapshot_signed_by_a_foreign_key_never_becomes_a_registry() {
-    let registry = registry_with_one_application();
-    let foreign = crate::snapshot::RegistrySnapshotSigner::from_custody_secret([9u8; 32]);
-    let sealed = registry.seal(&foreign).unwrap();
-
-    assert!(
-        ApplicationRegistry::restore_sealed(&sealed, &verifying(&signer())).is_err(),
-        "bytes the configured key never signed must not become a live registry"
-    );
-}
-
 /// Everything except the record's own `application` field is aliased consistently — the
 /// history, the credential epochs, the reference bindings — so the record/key disagreement
 /// is the ONLY defect, and the guard that compares them is the only line that can refuse.
@@ -2164,10 +2157,8 @@ fn probe_a_snapshot_signed_by_a_foreign_key_never_becomes_a_registry() {
 #[test]
 fn probe_a_snapshot_with_a_disagreeing_map_key_never_becomes_a_registry() {
     let registry = registry_with_one_application();
-    let signer = signer();
-    let sealed = registry.seal(&signer).unwrap();
 
-    let mut document: serde_json::Value = serde_json::from_slice(&sealed.snapshot).unwrap();
+    let mut document = committed_document(&registry);
     let record = document["applications"]["app-one"].clone();
     document["applications"]
         .as_object_mut()
@@ -2206,14 +2197,9 @@ fn probe_a_snapshot_with_a_disagreeing_map_key_never_becomes_a_registry() {
             binding["application"] = serde_json::json!("app-alias");
         }
     }
-    let bytes = serde_json::to_vec(&document).unwrap();
-    let resealed = SealedRegistrySnapshot {
-        signature_hex: signer.sign_snapshot(&bytes),
-        snapshot: bytes,
-    };
 
     assert!(
-        ApplicationRegistry::restore_sealed(&resealed, &verifying(&signer)).is_err(),
+        restore_document(&document).is_err(),
         "a snapshot whose map key disagrees with its record must not become a registry"
     );
 }
@@ -2229,19 +2215,12 @@ fn probe_a_snapshot_with_a_forged_former_tenant_never_becomes_a_registry() {
     ] {
         transition_to(&mut registry, "app-one", to, RecordedApprovals::none(), at).unwrap();
     }
-    let signer = signer();
-    let sealed = registry.seal(&signer).unwrap();
 
-    let mut document: serde_json::Value = serde_json::from_slice(&sealed.snapshot).unwrap();
+    let mut document = committed_document(&registry);
     document["tombstoned_tenant"]["app-one"] = serde_json::json!("tenant-invented");
-    let bytes = serde_json::to_vec(&document).unwrap();
-    let resealed = SealedRegistrySnapshot {
-        signature_hex: signer.sign_snapshot(&bytes),
-        snapshot: bytes,
-    };
 
     assert!(
-        ApplicationRegistry::restore_sealed(&resealed, &verifying(&signer)).is_err(),
+        restore_document(&document).is_err(),
         "a snapshot recording a former tenant it does not hold must not become a registry"
     );
 }
@@ -2252,10 +2231,8 @@ fn probe_a_snapshot_with_a_forged_former_tenant_never_becomes_a_registry() {
 fn probe_a_snapshot_with_a_serving_app_and_no_active_credential_never_becomes_a_registry() {
     let mut registry = registry_with_one_application();
     activate(&mut registry, "app-one", 3_000);
-    let signer = signer();
-    let sealed = registry.seal(&signer).unwrap();
 
-    let mut document: serde_json::Value = serde_json::from_slice(&sealed.snapshot).unwrap();
+    let mut document = committed_document(&registry);
     for epoch in document["credentials"]["epochs"]["app-one"]
         .as_object_mut()
         .into_iter()
@@ -2263,14 +2240,9 @@ fn probe_a_snapshot_with_a_serving_app_and_no_active_credential_never_becomes_a_
     {
         epoch["state"] = serde_json::json!("revoked");
     }
-    let bytes = serde_json::to_vec(&document).unwrap();
-    let resealed = SealedRegistrySnapshot {
-        signature_hex: signer.sign_snapshot(&bytes),
-        snapshot: bytes,
-    };
 
     assert!(
-        ApplicationRegistry::restore_sealed(&resealed, &verifying(&signer)).is_err(),
+        restore_document(&document).is_err(),
         "a serving application with no active credential must not restore"
     );
 }
@@ -2282,15 +2254,15 @@ fn probe_a_snapshot_with_a_serving_app_and_no_active_credential_never_becomes_a_
 /// attempt a second registration under it. The registry must still hold exactly the
 /// original application — resolvable, as tombstoned — and no record for the second.
 ///
-/// Restart bound, the same upper bound across the persistence boundary: seal the
-/// tombstoned state, rehydrate a fresh registry from the sealed bytes, and attempt the
+/// Restart bound, the same upper bound across the persistence boundary: commit the
+/// tombstoned state to rows, load a fresh registry from them, and attempt the
 /// second registration AGAIN against the restored registry. The refusal must come from
 /// the persisted lifetime record, not from anything still in memory: the restored
 /// registry must hold no second application and still resolve exactly the original.
 ///
 /// Lower bound, at the persistence boundary: a singleton tenant that never received its
-/// application must yield no snapshot at all. This half is an absence probe: a refused
-/// seal constructs nothing, so reading the call's Err IS asserting the snapshot's
+/// application must yield no committed rows at all. This half is an absence probe: a
+/// refused commit capture emits nothing, so reading the call's Err IS asserting the rows'
 /// absence; which error refused is never read.
 #[test]
 fn probe_singleton_tenants_get_exactly_one_application_over_their_lifetime() {
@@ -2342,12 +2314,10 @@ fn probe_singleton_tenants_get_exactly_one_application_over_their_lifetime() {
         "the registry must still resolve exactly the original application"
     );
 
-    // Attack the restart bound: the lifetime record must outlive seal/restore. Rehydrate
-    // a fresh registry from the sealed bytes and repeat the attack against it; only the
+    // Attack the restart bound: the lifetime record must outlive commit/load. Load a fresh
+    // registry from the committed rows and repeat the attack against it; only the
     // persisted record can refuse there, because nothing else carried over.
-    let sealed = registry.seal(&signer()).unwrap();
-    let mut restarted =
-        ApplicationRegistry::restore_sealed(&sealed, &verifying(&signer())).unwrap();
+    let mut restarted = reload(&registry).unwrap();
     let _ = restarted.register_application(registration(
         "app-after-restart",
         "tenant-solo",
@@ -2373,7 +2343,8 @@ fn probe_singleton_tenants_get_exactly_one_application_over_their_lifetime() {
     );
 
     // Attack the lower bound: a singleton tenant that never received its application.
-    let mut awaiting = registry_after_genesis();
+    let base = registry_after_genesis();
+    let mut awaiting = base.clone();
     awaiting
         .register_tenant(
             tenant("tenant-lonely", TenantKind::SystemCreatedSingleton),
@@ -2381,20 +2352,9 @@ fn probe_singleton_tenants_get_exactly_one_application_over_their_lifetime() {
         )
         .unwrap();
     assert!(
-        awaiting.seal(&signer()).is_err(),
-        "no snapshot may exist while a singleton tenant still awaits its one application"
+        awaiting.take_changes(&base, |_| {}).is_err() && awaiting.rows(|_| {}).is_err(),
+        "no rows may be committed while a singleton tenant still awaits its one application"
     );
-}
-
-fn reseal_document(
-    signer: &crate::snapshot::RegistrySnapshotSigner,
-    document: serde_json::Value,
-) -> SealedRegistrySnapshot {
-    let bytes = serde_json::to_vec(&document).unwrap();
-    SealedRegistrySnapshot {
-        signature_hex: signer.sign_snapshot(&bytes),
-        snapshot: bytes,
-    }
 }
 
 fn restore_error_detail(error: TenancyError) -> String {
@@ -2404,23 +2364,31 @@ fn restore_error_detail(error: TenancyError) -> String {
     }
 }
 
-/// Seal vs restore mismatch: a singleton tenant with no live owner and no lifetime
-/// entry is legal in memory but cannot be sealed. Restore must refuse the same state
-/// when it arrives as a correctly signed snapshot.
+/// Commit vs load mismatch: a singleton tenant with no live owner and no lifetime
+/// entry is legal in memory but cannot be committed. The loader must refuse the same state
+/// when it arrives as stored rows: a tenant row for the singleton and no singleton row.
 #[test]
 fn remediation_idten_05_restore_refuses_unfulfilled_singleton() {
     let registry = registry_with_one_application();
-    let signer = signer();
-    let sealed = registry.seal(&signer).unwrap();
-    let mut document: serde_json::Value = serde_json::from_slice(&sealed.snapshot).unwrap();
-    document["tenants"]["tenant-awaiting"] = serde_json::to_value(tenant(
-        "tenant-awaiting",
-        TenantKind::SystemCreatedSingleton,
-    ))
-    .unwrap();
-    let resealed = reseal_document(&signer, document);
-
-    let error = ApplicationRegistry::restore_sealed(&resealed, &verifying(&signer)).unwrap_err();
+    let mut rows = Vec::new();
+    registry.rows(|row| rows.push(row)).unwrap();
+    rows.push(ratahq_state::RowChange {
+        collection: TENANT_ROWS,
+        key: "tenant-awaiting".to_owned(),
+        tenant: Some("tenant-awaiting".to_owned()),
+        value: Some(
+            serde_json::to_vec(&tenant(
+                "tenant-awaiting",
+                TenantKind::SystemCreatedSingleton,
+            ))
+            .unwrap(),
+        ),
+    });
+    let mut loader = RegistryLoader::new();
+    for row in &rows {
+        loader.accept(row).unwrap();
+    }
+    let error = loader.finish().unwrap_err();
     let detail = restore_error_detail(error);
     assert!(
         detail.contains("tenant-awaiting")
@@ -2431,8 +2399,6 @@ fn remediation_idten_05_restore_refuses_unfulfilled_singleton() {
 
 #[test]
 fn remediation_idten_05_restore_refuses_self_or_same_tenant_successor() {
-    let signer = signer();
-
     let mut self_named = registry_with_one_application();
     transition_to(
         &mut self_named,
@@ -2442,14 +2408,9 @@ fn remediation_idten_05_restore_refuses_self_or_same_tenant_successor() {
         3_000,
     )
     .unwrap();
-    let sealed = self_named.seal(&signer).unwrap();
-    let mut document: serde_json::Value = serde_json::from_slice(&sealed.snapshot).unwrap();
+    let mut document = committed_document(&self_named);
     document["applications"]["app-one"]["predecessor"] = serde_json::json!("app-one");
-    let error = ApplicationRegistry::restore_sealed(
-        &reseal_document(&signer, document),
-        &verifying(&signer),
-    )
-    .unwrap_err();
+    let error = restore_document(&document).unwrap_err();
     let detail = restore_error_detail(error);
     assert!(
         detail.contains("identifier") || detail.contains("app-one"),
@@ -2473,14 +2434,9 @@ fn remediation_idten_05_restore_refuses_self_or_same_tenant_successor() {
         3_000,
     )
     .unwrap();
-    let sealed = same_tenant.seal(&signer).unwrap();
-    let mut document: serde_json::Value = serde_json::from_slice(&sealed.snapshot).unwrap();
+    let mut document = committed_document(&same_tenant);
     document["applications"]["app-two"]["predecessor"] = serde_json::json!("app-one");
-    let error = ApplicationRegistry::restore_sealed(
-        &reseal_document(&signer, document),
-        &verifying(&signer),
-    )
-    .unwrap_err();
+    let error = restore_document(&document).unwrap_err();
     let detail = restore_error_detail(error);
     assert!(
         detail.contains("owning tenant") || detail.contains("tenant-one"),
@@ -2497,11 +2453,9 @@ fn remediation_idten_05_ordinary_terminal_round_trip() {
     ] {
         transition_to(&mut registry, "app-one", to, RecordedApprovals::none(), at).unwrap();
     }
-    let signer = signer();
-    let sealed = registry.seal(&signer).unwrap();
-    let restored = ApplicationRegistry::restore_sealed(&sealed, &verifying(&signer)).unwrap();
+    let restored = reload(&registry).unwrap();
     assert!(restored.is_reserved(&app("app-one")));
-    assert_eq!(restored.seal(&signer).unwrap(), sealed);
+    assert!(restored == registry);
 }
 
 fn registry_after_reactivation() -> ApplicationRegistry {
@@ -2560,22 +2514,16 @@ fn remediation_idten_05_restore_refuses_active_epoch_under_suspension() {
         3_040,
     )
     .unwrap();
-    let signer = signer();
-    let sealed = registry.seal(&signer).unwrap();
-    assert!(ApplicationRegistry::restore_sealed(&sealed, &verifying(&signer)).is_ok());
+    assert!(reload(&registry).is_ok());
 
-    let mut document: serde_json::Value = serde_json::from_slice(&sealed.snapshot).unwrap();
+    let mut document = committed_document(&registry);
     let epochs = document["credentials"]["epochs"]["app-one"]
         .as_object_mut()
         .unwrap();
     let highest = epochs.keys().max().cloned().unwrap();
     assert_eq!(epochs[&highest]["state"], serde_json::json!("revoked"));
     epochs.get_mut(&highest).unwrap()["state"] = serde_json::json!("active");
-    let error = ApplicationRegistry::restore_sealed(
-        &reseal_document(&signer, document),
-        &verifying(&signer),
-    )
-    .unwrap_err();
+    let error = restore_document(&document).unwrap_err();
     let detail = restore_error_detail(error);
     assert!(
         detail.contains("suspended") && detail.contains("active"),
@@ -2586,15 +2534,9 @@ fn remediation_idten_05_restore_refuses_active_epoch_under_suspension() {
 #[test]
 fn remediation_idten_05_restore_refuses_reactivation_without_distinct_minted_epoch() {
     let registry = registry_after_reactivation();
-    let signer = signer();
-    let sealed = registry.seal(&signer).unwrap();
-    let mut document: serde_json::Value = serde_json::from_slice(&sealed.snapshot).unwrap();
+    let mut document = committed_document(&registry);
     *last_reactivation_epoch_signal(&mut document) = serde_json::json!({"new-epoch-minted": 1});
-    let error = ApplicationRegistry::restore_sealed(
-        &reseal_document(&signer, document),
-        &verifying(&signer),
-    )
-    .unwrap_err();
+    let error = restore_document(&document).unwrap_err();
     let detail = restore_error_detail(error);
     assert!(
         detail.contains("distinct") || detail.contains("created at") || detail.contains("epoch 1"),
@@ -2605,32 +2547,24 @@ fn remediation_idten_05_restore_refuses_reactivation_without_distinct_minted_epo
 #[test]
 fn remediation_idten_05_restore_refuses_unnamed_new_epoch_minted_signal() {
     let registry = registry_after_reactivation();
-    let signer = signer();
-    let sealed = registry.seal(&signer).unwrap();
-    let mut document: serde_json::Value = serde_json::from_slice(&sealed.snapshot).unwrap();
+    let mut document = committed_document(&registry);
     *last_reactivation_epoch_signal(&mut document) = serde_json::json!("new-epoch-minted");
     assert!(
-        ApplicationRegistry::restore_sealed(
-            &reseal_document(&signer, document),
-            &verifying(&signer),
-        )
-        .is_err(),
+        restore_document(&document).is_err(),
         "the previous incomplete unit token must not restore"
     );
 }
 
 #[test]
 fn remediation_idten_05_reactivation_round_trip() {
-    let signer = signer();
     for to in [
         ApplicationLifecycleState::Active,
         ApplicationLifecycleState::Restricted,
     ] {
         let registry = registry_after_reactivation_to(to);
-        let sealed = registry.seal(&signer).unwrap();
-        let restored = ApplicationRegistry::restore_sealed(&sealed, &verifying(&signer)).unwrap();
+        let restored = reload(&registry).unwrap();
         assert_eq!(restored.lifecycle_state(&app("app-one")), Some(to));
-        assert_eq!(restored.seal(&signer).unwrap(), sealed);
+        assert!(restored == registry);
         let outcome = restored
             .resolve_application(
                 &cred("cred-rotated"),
@@ -2682,9 +2616,7 @@ fn remediation_idten_05_valid_different_tenant_successor_round_trip() {
             },
         )
         .unwrap();
-    let signer = signer();
-    let sealed = registry.seal(&signer).unwrap();
-    let restored = ApplicationRegistry::restore_sealed(&sealed, &verifying(&signer)).unwrap();
+    let restored = reload(&registry).unwrap();
     assert_eq!(
         restored
             .application(&app("app-successor"))
@@ -2699,7 +2631,7 @@ fn remediation_idten_05_valid_different_tenant_successor_round_trip() {
             .owning_tenant(),
         &tenant_id("tenant-one")
     );
-    assert_eq!(restored.seal(&signer).unwrap(), sealed);
+    assert!(restored == registry);
 
     transition_to(
         &mut registry,
@@ -2709,8 +2641,7 @@ fn remediation_idten_05_valid_different_tenant_successor_round_trip() {
         3_001,
     )
     .unwrap();
-    let sealed = registry.seal(&signer).unwrap();
-    let restored = ApplicationRegistry::restore_sealed(&sealed, &verifying(&signer)).unwrap();
+    let restored = reload(&registry).unwrap();
     assert!(restored.is_reserved(&app("app-one")));
     assert_eq!(
         restored
@@ -2719,7 +2650,7 @@ fn remediation_idten_05_valid_different_tenant_successor_round_trip() {
             .predecessor(),
         Some(&app("app-one"))
     );
-    assert_eq!(restored.seal(&signer).unwrap(), sealed);
+    assert!(restored == registry);
 }
 
 mod rows;

@@ -1,6 +1,6 @@
 //! The registry as authority rows (R8, `docs/plans/2026-11-10-authority-rows-design.md`
 //! section 1, Tenancy table): a full export, the change set of the commands since a base, and a
-//! loader that rebuilds the registry from rows through the same checks as the sealed restore.
+//! loader that rebuilds the registry from rows through the registry's cross-record checks.
 //!
 //! Row values are JSON through the records' existing codecs (lead decision 10). A row's tenant
 //! is the owning tenant where the entity has exactly one; registry-wide rows (meta, attempt)
@@ -372,8 +372,10 @@ impl ApplicationRegistry {
         Ok(())
     }
 
-    /// Every row of the registry: genesis, tests and the change-capture oracle.
+    /// Every row of the registry, as a genesis commit writes them. Refused, emitting nothing,
+    /// unless [`Self::check_committable`] passes.
     pub fn rows(&self, mut emit: impl FnMut(RowChange)) -> Result<(), TenancyError> {
+        self.check_committable()?;
         self.each_row(|row| {
             emit(row.encode()?);
             Ok(())
@@ -397,7 +399,22 @@ impl ApplicationRegistry {
     /// [`Self::take_changes`], also reporting whether `base` held the emitted row's exact key.
     /// Presence is independent of the witness index: `true` means replacement or deletion,
     /// and `false` means insertion.
+    ///
+    /// This is the change capture a commit writes, so it first runs
+    /// [`Self::check_committable`]; a refusal emits nothing and drains nothing.
     pub fn take_changes_with_base(
+        &mut self,
+        base: &Self,
+        emit: impl FnMut(RowChange, bool),
+    ) -> Result<(), TenancyError> {
+        self.check_committable()?;
+        self.capture_changes(base, emit)
+    }
+
+    /// The change capture itself, without the commit checks: the test oracle compares it
+    /// against a full row diff after every command, including the in-memory transients a
+    /// commit refuses.
+    pub(crate) fn capture_changes(
         &mut self,
         base: &Self,
         mut emit: impl FnMut(RowChange, bool),
@@ -501,9 +518,8 @@ impl ApplicationRegistry {
 /// [`Self::accept`] decodes each row through its record's checked codec and refuses a row whose
 /// key or tenant disagrees with its content, a duplicate, an unknown collection and a deletion.
 /// [`Self::finish`] reassembles the histories (transition rows gapless from ordinal 0 to the
-/// count in the lifecycle row), derives the credential bindings, and runs every check the
-/// sealed-snapshot restore runs, through the same code. Nothing here is bounded by the legacy
-/// snapshot's declared ceilings.
+/// count in the lifecycle row), derives the credential bindings, and runs every cross-record
+/// check of the registry. Nothing here bounds the number of rows.
 pub struct RegistryLoader {
     genesis: Option<GenesisRegistryState>,
     tenants: CowMap<TenantId, TenantRecord>,
@@ -836,9 +852,11 @@ impl ApplicationRegistry {
     /// Every row, keyed by collection and key.
     pub(crate) fn row_map(&self) -> BTreeMap<(&'static str, String), RowChange> {
         let mut rows = BTreeMap::new();
-        self.rows(|row| {
+        self.each_row(|row| {
+            let row = row.encode()?;
             let key = (row.collection, row.key.clone());
             assert!(rows.insert(key, row).is_none(), "a row is emitted twice");
+            Ok(())
         })
         .unwrap();
         rows
@@ -878,7 +896,7 @@ impl ApplicationRegistry {
         let mut probe = self.clone();
         let mut changes = BTreeMap::new();
         probe
-            .take_changes(base, |change| {
+            .capture_changes(base, |change, _| {
                 let key = (change.collection, change.key.clone());
                 assert!(
                     changes.insert(key, change).is_none(),
@@ -918,7 +936,7 @@ impl ApplicationRegistry {
                         })
                         .unwrap();
                     self.clone()
-                        .take_changes_with_base(before, |row, held| {
+                        .capture_changes(before, |row, held| {
                             assert_eq!(
                                 held,
                                 base_keys.contains(&(row.collection, row.key)),
@@ -944,7 +962,9 @@ mod capture_tests {
 
     #[test]
     fn capture_reports_exact_base_presence_and_preserves_the_wrapper() {
-        let mut base = ApplicationRegistry::new();
+        // A committable base: the commit capture refuses a pre-genesis registry that holds
+        // anything.
+        let mut base = crate::registry::tests::registry_after_genesis();
         let old = AttemptId::new("old").unwrap();
         let deleted = AttemptId::new("deleted").unwrap();
         let new = AttemptId::new("new").unwrap();

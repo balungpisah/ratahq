@@ -91,7 +91,7 @@ class ProfileEvents(B.ServerEvents):
         allowed = {"prepare", "pre-read", "capacity", "stage", "serialize-preflight",
                    "history-probe", "store-commit", "finish", "acquire", "begin", "attempt", "commit",
                    "disposition", "purge-auxiliary", "snapshot-replace", "release-operation-id",
-                   "insert-ledger", "append-history", "append-journal", "decode", "serialize"}
+                   "insert-ledger", "append-history", "decode", "serialize"}
         numeric = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v >= 0
         phases = value.get("phases")
         if (value.get("kind") not in ("typed-claim", "persist-command", "pg-transaction", "pg-operation", "passport-compute")

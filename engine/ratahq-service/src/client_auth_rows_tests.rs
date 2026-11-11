@@ -26,10 +26,9 @@ async fn rich_authority() -> ClientAuthAuthority {
         .clone()
 }
 
+/// The whole client-authority state in its canonical sorted-key JSON, for byte equality.
 fn sealed_bytes(authority: &ClientAuthAuthority) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    authority.write_snapshot(&mut bytes).unwrap();
-    bytes
+    serde_json::to_vec(&authority.snapshot()).unwrap()
 }
 
 /// A signed assertion issued at `iat`, valid for 120 seconds.
@@ -101,53 +100,6 @@ fn apply_changes(model: &mut RowSet, live: &mut ClientAuthAuthority, base: &Clie
         },
     )
     .unwrap();
-}
-
-/// R8 phase 2c changes the sealed client-authority bytes only by deleting `eligible_clients`
-/// and every token's `revoked`, and by the version. Captured from this generator at `e2db5cc`,
-/// before the change: version 12, 17,047 bytes,
-/// `219e6c1c361e7deb1a2999caa5bfe3ebc4d257c7c3fadc4f244d7d793925db81`; with the
-/// `"eligible_clients":[…],` member and the six `,"revoked":false` members removed and the
-/// version set to 13, 16,782 bytes with the digest below.
-#[tokio::test]
-async fn legacy_client_authority_bytes_differ_only_by_the_deleted_fields_and_the_version() {
-    let authority = rich_authority().await;
-    let sealed = sealed_bytes(&authority);
-    assert_eq!(sealed.len(), 16_782);
-    assert_eq!(
-        hex::encode(Sha256::digest(&sealed)),
-        "25d228c016ab7accedfde14785bb6e8e6efc803ddddbf5e9b4cdafe000bce474"
-    );
-    let restored =
-        ClientAuthAuthority::restore(ClientAuthAuthority::decode_sealed_state(&sealed).unwrap())
-            .unwrap();
-    assert_eq!(sealed_bytes(&restored), sealed);
-    assert!(restored == authority);
-}
-
-#[tokio::test]
-async fn a_version_12_client_authority_is_refused_by_its_version() {
-    let current = String::from_utf8(sealed_bytes(&rich_authority().await)).unwrap();
-    let legacy = current
-        .replacen("{\"version\":13,", "{\"version\":12,", 1)
-        .replacen(
-            ",\"contribution_chain\":",
-            ",\"eligible_clients\":[],\"contribution_chain\":",
-            1,
-        );
-    let refusal = ClientAuthAuthority::decode_sealed_state(legacy.as_bytes()).unwrap_err();
-    assert!(
-        refusal.contains("version 12") && refusal.contains("migrates none"),
-        "{refusal}"
-    );
-    // A version-13 state carrying a version-12 member is not current state either.
-    let smuggled = current.replacen(
-        ",\"contribution_chain\":",
-        ",\"eligible_clients\":[],\"contribution_chain\":",
-        1,
-    );
-    let refusal = ClientAuthAuthority::decode_sealed_state(smuggled.as_bytes()).unwrap_err();
-    assert!(refusal.contains("eligible_clients"), "{refusal}");
 }
 
 #[tokio::test]
@@ -445,7 +397,7 @@ async fn base_rows_and_change_sets_track_rows_over_random_commands() {
     assert!(refused > 0 && refused < 300, "{refused} refusals");
 }
 
-/// The fixture's registered clients with a two-entry bound each and a large global guard.
+/// The fixture's registered clients, each bounded at `per_client` tokens and replay entries.
 async fn bounded_authority(per_client: usize) -> ClientAuthAuthority {
     let mut state = rich_authority().await.snapshot();
     let policy = state.retention_policy.as_mut().unwrap();
@@ -490,32 +442,107 @@ async fn each_client_is_bounded_alone_and_a_noisy_one_leaves_the_others_admitted
     exchange(&mut restored, management, "noisy-5", 8, NOW + 601).unwrap();
 }
 
+/// R8 phase 6 removed the global token and replay caps: issuance refuses a client only at its
+/// own per-client bound. Two clients each fill their own bound, the authority's total grows by
+/// every token issued with no refusal, and each client is then refused alone.
 #[tokio::test]
-async fn the_global_guard_still_bounds_every_client_together() {
+async fn issuance_refuses_only_at_the_per_client_bound_never_at_a_global_count() {
     let mut state = rich_authority().await.snapshot();
-    let tokens = state.tokens.len();
-    let policy = state.retention_policy.as_mut().unwrap();
-    // R8 phase 6 removes this guard: room for exactly one more token in total.
-    policy.max_tokens = tokens + 1;
-    let mut authority = ClientAuthAuthority::restore(state).unwrap();
-    exchange(
-        &mut authority,
+    let clients = [
+        (MANAGEMENT_CLIENT, MANAGEMENT_KEY, MANAGEMENT_SEED),
         (CONSUMER_CLIENT, CONSUMER_KEY, CONSUMER_SEED),
-        "guard-1",
-        1,
-        NOW,
-    )
-    .unwrap();
+    ];
+    let held = |state: &ClientAuthState, client: &str| {
+        state
+            .tokens
+            .unordered_iter()
+            .filter(|(_, token)| token.client_id == client)
+            .count()
+    };
+    let bound = clients
+        .iter()
+        .map(|(client, _, _)| held(&state, client))
+        .max()
+        .unwrap()
+        + 3;
+    state
+        .retention_policy
+        .as_mut()
+        .unwrap()
+        .max_live_tokens_per_client = bound;
+    let (tokens_before, replays_before) = (state.tokens.len(), state.replay.len());
+    let mut authority = ClientAuthAuthority::restore(state).unwrap();
+    let mut issued = 0_u64;
+    for (client, key, seed) in clients {
+        while authority.indexes.retained_tokens_of(client) < bound {
+            issued += 1;
+            exchange(
+                &mut authority,
+                (client, key, seed),
+                &format!("no-global-cap-{issued}"),
+                issued,
+                NOW,
+            )
+            .unwrap();
+        }
+    }
+    assert!(issued > 0);
     assert_eq!(
-        exchange(
-            &mut authority,
-            (MANAGEMENT_CLIENT, MANAGEMENT_KEY, MANAGEMENT_SEED),
-            "guard-2",
-            2,
-            NOW,
-        ),
-        Err(ClientAuthError::TokenCapacity)
+        authority.state.tokens.len(),
+        tokens_before + issued as usize
     );
+    assert_eq!(
+        authority.state.replay.len(),
+        replays_before + issued as usize
+    );
+    for (client, _, _) in clients {
+        assert_eq!(held(&authority.state, client), bound, "{client}");
+    }
+    for (client, key, seed) in clients {
+        issued += 1;
+        assert_eq!(
+            exchange(
+                &mut authority,
+                (client, key, seed),
+                &format!("no-global-cap-{issued}"),
+                issued,
+                NOW,
+            ),
+            Err(ClientAuthError::TokenCapacity),
+            "{client}"
+        );
+    }
+}
+
+/// A stored policy row written before R8 phase 6 names the retired `max_tokens` and
+/// `max_assertion_replays`. The loader refuses it by name instead of ignoring the fields.
+#[tokio::test]
+async fn the_loader_refuses_a_stored_policy_naming_a_retired_field() {
+    let authority = rich_authority().await;
+    let (rows, _) = authority.row_set();
+    let meta = rows
+        .values()
+        .find(|row| row.collection == META_ROWS)
+        .unwrap()
+        .clone();
+    let current: serde_json::Value =
+        serde_json::from_slice(meta.value.as_deref().unwrap()).unwrap();
+    for retired in ["max_tokens", "max_assertion_replays"] {
+        let mut stale = current.clone();
+        stale["retention_policy"][retired] = serde_json::json!(1_024);
+        let row = RowChange {
+            value: Some(serde_json::to_vec(&stale).unwrap()),
+            ..meta.clone()
+        };
+        let mut loader = ClientAuthLoader::new(authority.head_scalars());
+        let refusal = loader.accept(&row).unwrap_err().to_string();
+        assert!(
+            refusal.contains(&format!("unknown field `{retired}`")),
+            "{refusal}"
+        );
+    }
+    let mut loader = ClientAuthLoader::new(authority.head_scalars());
+    loader.accept(&meta).unwrap();
 }
 
 #[tokio::test]

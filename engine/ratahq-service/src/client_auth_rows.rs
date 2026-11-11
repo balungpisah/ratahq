@@ -808,6 +808,33 @@ impl ClientAuthLoader {
         Ok(())
     }
 
+    /// The live tokens `client_id` may hold, from the rows accepted so far: the retention
+    /// policy's per-client bound when `client_id` is registered. Start-up asks only once every
+    /// entity row has verified (count and head tag), so the answer is authenticated and may
+    /// bound the token read.
+    pub fn token_bound_of(&self, client_id: &str) -> Result<usize, String> {
+        let policy = self
+            .state
+            .retention_policy
+            .as_ref()
+            .ok_or_else(|| "tokens are stored but no retention policy is".to_owned())?;
+        if self.state.registrations.get(client_id).is_none() {
+            return Err(format!(
+                "a stored token names client {client_id}, which is not registered"
+            ));
+        }
+        Ok(policy.max_live_tokens_per_client)
+    }
+
+    /// The most token rows the accepted rows admit together: every registered client at its
+    /// per-client bound. Zero without a retention policy.
+    pub fn token_budget(&self) -> u64 {
+        self.state.retention_policy.as_ref().map_or(0, |policy| {
+            (self.state.registrations.len() as u64)
+                .saturating_mul(policy.max_live_tokens_per_client as u64)
+        })
+    }
+
     pub fn finish(self) -> Result<ClientAuthAuthority, AuthorityRowRefused> {
         let mut state = self.state;
         // Loaded maps are a base, not a change.

@@ -5,7 +5,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use ratahq_engine::OperatorPrincipal;
 
-use super::support::{Ctx, Outcome, history_event, operation, operator, sealed, workload, write};
+use super::support::{
+    Ctx, Outcome, commit_operation, commit_operation_with_history, history_event, operation,
+    operator, publish_head, sealed, workload, write,
+};
 use crate::{
     AtomicServiceOperationOutcome, BusinessEventKind, BusinessHistoryWrite,
     MAX_AUXILIARY_PURGE_PER_COMMIT, MAX_SUBJECT_SESSION_CLASS_BYTES,
@@ -92,19 +95,18 @@ pub async fn check_registration_archive_filing_transitions_to_decision<S: Store>
         now,
         BusinessEventKind::RegistrationFiled,
     );
-    store
-        .put_service_snapshot(&principal, &sealed(b"genesis"), None)
+    publish_head(store, &principal, &sealed(b"genesis"), None)
         .await
         .ctx("genesis")?;
     let filing_operation = operation("idem-filing", "operation.filing", 'a', now);
-    let outcome = store
-        .put_service_snapshot_and_operation_with_history(
-            &principal,
-            write(&sealed(b"filed"), 1, &filing_operation, 0, &[], 0),
-            &archive_write(filed.clone(), vec![filing_event.clone()]),
-        )
-        .await
-        .ctx("filing commit")?;
+    let outcome = commit_operation_with_history(
+        store,
+        &principal,
+        write(&sealed(b"filed"), 1, &filing_operation, 0, &[], 0),
+        &archive_write(filed.clone(), vec![filing_event.clone()]),
+    )
+    .await
+    .ctx("filing commit")?;
     ensure!(
         matches!(outcome, AtomicServiceOperationOutcome::Committed { revision } if revision.0 == 2),
         "filing commit: {outcome:?}"
@@ -116,13 +118,13 @@ pub async fn check_registration_archive_filing_transitions_to_decision<S: Store>
         'd',
         now + 1,
     );
-    let refused = store
-        .put_service_snapshot_and_operation_with_history(
-            &principal,
-            write(&sealed(b"approval-rollback"), 2, &rollback, 0, &[], 0),
-            &archive_write(approved.clone(), vec![filing_event.clone()]),
-        )
-        .await;
+    let refused = commit_operation_with_history(
+        store,
+        &principal,
+        write(&sealed(b"approval-rollback"), 2, &rollback, 0, &[], 0),
+        &archive_write(approved.clone(), vec![filing_event.clone()]),
+    )
+    .await;
     ensure!(
         matches!(refused, Err(StoreError::IdempotencyConflict { .. })),
         "a decision whose history conflicts refuses: {refused:?}"
@@ -149,22 +151,22 @@ pub async fn check_registration_archive_filing_transitions_to_decision<S: Store>
         "the refused decision leaves the pending filing"
     );
     let approval = operation("idem-approval", "operation.approval", 'c', now + 1);
-    let outcome = store
-        .put_service_snapshot_and_operation_with_history(
-            &principal,
-            write(&sealed(b"approved"), 2, &approval, 0, &[], 0),
-            &archive_write(
-                approved.clone(),
-                vec![history_event(
-                    "archive-history-approved",
-                    scope,
-                    now + 1,
-                    BusinessEventKind::RegistrationApproved,
-                )],
-            ),
-        )
-        .await
-        .ctx("approval commit")?;
+    let outcome = commit_operation_with_history(
+        store,
+        &principal,
+        write(&sealed(b"approved"), 2, &approval, 0, &[], 0),
+        &archive_write(
+            approved.clone(),
+            vec![history_event(
+                "archive-history-approved",
+                scope,
+                now + 1,
+                BusinessEventKind::RegistrationApproved,
+            )],
+        ),
+    )
+    .await
+    .ctx("approval commit")?;
     ensure!(
         matches!(outcome, AtomicServiceOperationOutcome::Committed { revision } if revision.0 == 3),
         "approval commit: {outcome:?}"
@@ -221,58 +223,57 @@ pub async fn check_registration_redecision_outcomes<S: Store>(store: &S) -> Outc
     let principal = operator("operator-archive-redecision")?;
     let now = wall_clock()?;
     let filed = filing(&principal, "request.redecision", now);
-    store
-        .put_service_snapshot(&principal, &sealed(b"genesis"), None)
+    publish_head(store, &principal, &sealed(b"genesis"), None)
         .await
         .ctx("genesis")?;
-    store
-        .put_service_snapshot_and_operation_with_history(
-            &principal,
-            write(
-                &sealed(b"filed"),
-                1,
-                &operation("file", "file", 'a', now),
-                0,
-                &[],
-                0,
-            ),
-            &archive_write(filed.clone(), Vec::new()),
-        )
-        .await
-        .ctx("filing")?;
+    commit_operation_with_history(
+        store,
+        &principal,
+        write(
+            &sealed(b"filed"),
+            1,
+            &operation("file", "file", 'a', now),
+            0,
+            &[],
+            0,
+        ),
+        &archive_write(filed.clone(), Vec::new()),
+    )
+    .await
+    .ctx("filing")?;
     let approved = decided(&filed, "approved", "approve");
-    store
-        .put_service_snapshot_and_operation_with_history(
-            &principal,
-            write(
-                &sealed(b"approved"),
-                2,
-                &operation("approve", "approve", 'b', now),
-                0,
-                &[],
-                0,
-            ),
-            &archive_write(approved.clone(), Vec::new()),
-        )
-        .await
-        .ctx("approval")?;
+    commit_operation_with_history(
+        store,
+        &principal,
+        write(
+            &sealed(b"approved"),
+            2,
+            &operation("approve", "approve", 'b', now),
+            0,
+            &[],
+            0,
+        ),
+        &archive_write(approved.clone(), Vec::new()),
+    )
+    .await
+    .ctx("approval")?;
     let mut confirm = decided(&filed, "approved", "confirm");
     confirm.retention_deadline_unix_seconds += 50;
-    let outcome = store
-        .put_service_snapshot_and_operation_with_history(
-            &principal,
-            write(
-                &sealed(b"confirmed"),
-                3,
-                &operation("confirm", "confirm", 'c', now),
-                0,
-                &[],
-                0,
-            ),
-            &archive_write(confirm, Vec::new()),
-        )
-        .await
-        .ctx("convergent re-decision")?;
+    let outcome = commit_operation_with_history(
+        store,
+        &principal,
+        write(
+            &sealed(b"confirmed"),
+            3,
+            &operation("confirm", "confirm", 'c', now),
+            0,
+            &[],
+            0,
+        ),
+        &archive_write(confirm, Vec::new()),
+    )
+    .await
+    .ctx("convergent re-decision")?;
     ensure!(
         matches!(outcome, AtomicServiceOperationOutcome::Committed { revision } if revision.0 == 4),
         "a convergent re-decision commits: {outcome:?}"
@@ -286,13 +287,13 @@ pub async fn check_registration_redecision_outcomes<S: Store>(store: &S) -> Outc
         "the first ruling stands"
     );
     let refusal = operation("refuse", "refuse", 'd', now);
-    let refused = store
-        .put_service_snapshot_and_operation_with_history(
-            &principal,
-            write(&sealed(b"refused"), 4, &refusal, 0, &[], 0),
-            &archive_write(decided(&filed, "refused", "refuse"), Vec::new()),
-        )
-        .await;
+    let refused = commit_operation_with_history(
+        store,
+        &principal,
+        write(&sealed(b"refused"), 4, &refusal, 0, &[], 0),
+        &archive_write(decided(&filed, "refused", "refuse"), Vec::new()),
+    )
+    .await;
     ensure!(
         matches!(refused, Err(StoreError::RecordRefused { .. })),
         "a different re-decision is RecordRefused: {refused:?}"
@@ -325,20 +326,20 @@ pub async fn check_registration_redecision_outcomes<S: Store>(store: &S) -> Outc
         "the ruling is unchanged"
     );
     let orphan = operation("orphan", "orphan", 'e', now);
-    let refused = store
-        .put_service_snapshot_and_operation_with_history(
-            &principal,
-            write(&sealed(b"orphan"), 4, &orphan, 0, &[], 0),
-            &archive_write(
-                decided(
-                    &filing(&principal, "request.unfiled", now),
-                    "approved",
-                    "orphan",
-                ),
-                Vec::new(),
+    let refused = commit_operation_with_history(
+        store,
+        &principal,
+        write(&sealed(b"orphan"), 4, &orphan, 0, &[], 0),
+        &archive_write(
+            decided(
+                &filing(&principal, "request.unfiled", now),
+                "approved",
+                "orphan",
             ),
-        )
-        .await;
+            Vec::new(),
+        ),
+    )
+    .await;
     ensure!(
         matches!(refused, Err(StoreError::RecordRefused { .. })),
         "a decision without its filing is RecordRefused: {refused:?}"
@@ -354,28 +355,27 @@ pub async fn check_commit_purges_only_its_own_operators_expired_archives<S: Stor
     let owner = operator("operator-retention-owner")?;
     let neighbour = operator("operator-retention-neighbour")?;
     for principal in [&owner, &neighbour] {
-        store
-            .put_service_snapshot(principal, &sealed(b"genesis"), None)
+        publish_head(store, principal, &sealed(b"genesis"), None)
             .await
             .ctx("genesis")?;
     }
     let mut expired = filing(&owner, "request.expired", 100);
     expired.retention_deadline_unix_seconds = 200;
-    store
-        .put_service_snapshot_and_operation_with_history(
-            &owner,
-            write(
-                &sealed(b"filed"),
-                1,
-                &operation("file", "file", 'a', 100),
-                0,
-                &[],
-                0,
-            ),
-            &archive_write(expired.clone(), Vec::new()),
-        )
-        .await
-        .ctx("expired filing")?;
+    commit_operation_with_history(
+        store,
+        &owner,
+        write(
+            &sealed(b"filed"),
+            1,
+            &operation("file", "file", 'a', 100),
+            0,
+            &[],
+            0,
+        ),
+        &archive_write(expired.clone(), Vec::new()),
+    )
+    .await
+    .ctx("expired filing")?;
     ensure_eq!(
         store
             .get_registration_archive(&owner, &expired.request_id)
@@ -384,20 +384,20 @@ pub async fn check_commit_purges_only_its_own_operators_expired_archives<S: Stor
         Some(expired.clone()),
         "a commit never purges the archive it writes"
     );
-    store
-        .put_service_snapshot_and_operation(
-            &neighbour,
-            write(
-                &sealed(b"neighbour"),
-                1,
-                &operation("other", "other", 'b', 100),
-                0,
-                &[],
-                0,
-            ),
-        )
-        .await
-        .ctx("neighbour commit")?;
+    commit_operation(
+        store,
+        &neighbour,
+        write(
+            &sealed(b"neighbour"),
+            1,
+            &operation("other", "other", 'b', 100),
+            0,
+            &[],
+            0,
+        ),
+    )
+    .await
+    .ctx("neighbour commit")?;
     ensure_eq!(
         store
             .get_registration_archive(&owner, &expired.request_id)
@@ -406,20 +406,20 @@ pub async fn check_commit_purges_only_its_own_operators_expired_archives<S: Stor
         Some(expired.clone()),
         "another operator's commit leaves this operator's archives"
     );
-    store
-        .put_service_snapshot_and_operation(
-            &owner,
-            write(
-                &sealed(b"owner"),
-                2,
-                &operation("next", "next", 'c', 100),
-                0,
-                &[],
-                0,
-            ),
-        )
-        .await
-        .ctx("owner commit")?;
+    commit_operation(
+        store,
+        &owner,
+        write(
+            &sealed(b"owner"),
+            2,
+            &operation("next", "next", 'c', 100),
+            0,
+            &[],
+            0,
+        ),
+    )
+    .await
+    .ctx("owner commit")?;
     ensure!(
         store
             .get_registration_archive(&owner, &expired.request_id)

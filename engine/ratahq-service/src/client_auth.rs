@@ -37,9 +37,6 @@ const MAX_IDEMPOTENCY_AGE_SECONDS: u64 = 7 * 24 * 60 * 60;
 const MAX_IDEMPOTENCY_FUTURE_SKEW_SECONDS: u64 = 5 * 60;
 const MAX_REPLAY_HORIZON_SECONDS: u64 =
     MAX_IDEMPOTENCY_AGE_SECONDS + MAX_IDEMPOTENCY_FUTURE_SKEW_SECONDS;
-// R8 phase 6 removes this guard: the ceiling on the configured global replay and token caps.
-const MAX_RETAINED_ASSERTIONS: usize = 10_000;
-pub(crate) const MAX_RETAINED_TOKENS: usize = 10_000;
 /// The only sealed client-authority version restore accepts. Version 12 carried the
 /// `eligible_clients` set and a per-token `revoked` flag; it is refused, not migrated.
 pub(crate) const CLIENT_AUTH_STATE_VERSION: u8 = 13;
@@ -70,8 +67,6 @@ pub const MAX_OPEN_IDENTITY_PROPOSALS: usize = 64;
 /// Open identity proposals one adjudicator may hold, so no single proposer can fill the
 /// global bound and lock the others out.
 pub const MAX_OPEN_IDENTITY_PROPOSALS_PER_PROPOSER: usize = 16;
-/// Retired adjudicator verifying keys remembered so none can be reused.
-pub const MAX_RETIRED_ADJUDICATOR_KEYS: usize = 1024;
 /// Closed (decided or expired) identity proposals retained for reads; older ones are pruned,
 /// and the operation ledger and business history keep the audit trail.
 pub const MAX_RETAINED_CLOSED_IDENTITY_PROPOSALS: usize = 256;
@@ -484,8 +479,6 @@ impl Default for ClientAuthState {
                 idempotency_max_age_seconds: MAX_IDEMPOTENCY_AGE_SECONDS,
                 idempotency_max_future_skew_seconds: MAX_IDEMPOTENCY_FUTURE_SKEW_SECONDS,
                 replay_horizon_seconds: MAX_REPLAY_HORIZON_SECONDS,
-                max_assertion_replays: MAX_RETAINED_ASSERTIONS,
-                max_tokens: MAX_RETAINED_TOKENS,
                 max_live_assertions_per_client: DEFAULT_MAX_LIVE_ASSERTIONS_PER_CLIENT,
                 max_live_tokens_per_client: DEFAULT_MAX_LIVE_TOKENS_PER_CLIENT,
             }),
@@ -562,17 +555,16 @@ pub(crate) struct LifecycleExpectation {
 }
 
 /// Service-owned token/assertion capacities and durable operation replay windows.
+///
+/// Tokens and assertion-replay entries are bounded per client only (R8 phase 6): there is no
+/// global cap. The retired fields `max_tokens` and `max_assertion_replays` are unknown fields
+/// now, so a configuration or a stored policy row that still names them is refused at decode.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RetentionPolicy {
     pub idempotency_max_age_seconds: u64,
     pub idempotency_max_future_skew_seconds: u64,
     pub replay_horizon_seconds: u64,
-    // R8 phase 6 removes this guard. Together with `max_tokens` it caps the token and replay
-    // entries of all clients, which bounds their share of the sealed composite's ordinary
-    // 4 MiB budget; the per-client bounds below are the fairness rule.
-    pub max_assertion_replays: usize,
-    pub max_tokens: usize,
     /// Retained assertion-replay entries one client may hold. Omitted from the seal at its
     /// default, [`DEFAULT_MAX_LIVE_ASSERTIONS_PER_CLIENT`].
     #[serde(
@@ -950,28 +942,6 @@ impl ClientAuthAuthority {
         })
     }
 
-    /// Decode legacy sealed client-authority bytes (the format-10 composite's component, which
-    /// R8 phase 5 no longer restores; tests only until phase 6). Another version is refused by
-    /// name before the strict decode, which would otherwise fail on the first field that
-    /// version carried.
-    #[cfg(test)]
-    pub(crate) fn decode_sealed_state(bytes: &[u8]) -> Result<ClientAuthState, String> {
-        #[derive(Deserialize)]
-        struct Version {
-            version: u8,
-        }
-        if let Ok(Version { version }) = serde_json::from_slice::<Version>(bytes)
-            && version != CLIENT_AUTH_STATE_VERSION
-        {
-            return Err(format!(
-                "the bound client authority is version {version}; this build reads only version \
-                 {CLIENT_AUTH_STATE_VERSION} and migrates none: initialise a new deployment"
-            ));
-        }
-        serde_json::from_slice(bytes)
-            .map_err(|error| format!("the bound client authority did not decode: {error}"))
-    }
-
     /// Test-only: an authority over a state no restore would accept, with its indexes built.
     #[cfg(test)]
     pub(crate) fn from_state_for_test(state: ClientAuthState) -> Self {
@@ -981,12 +951,6 @@ impl ClientAuthAuthority {
             indexes,
             pending_records: Vec::new(),
         }
-    }
-
-    /// The legacy composite's canonical component seal (tests only until R8 phase 6).
-    #[cfg(test)]
-    pub(crate) fn write_snapshot(&self, writer: impl std::io::Write) -> serde_json::Result<()> {
-        serde_json::to_writer(writer, &self.state)
     }
 
     pub fn snapshot(&self) -> ClientAuthState {
@@ -1472,8 +1436,9 @@ impl ClientAuthAuthority {
                 })
     }
 
-    /// Remember a retired adjudicator key. Re-retiring a remembered key is a no-op; a new key
-    /// beyond [`MAX_RETIRED_ADJUDICATOR_KEYS`] fails closed, blocking the lifecycle change.
+    /// Remember a retired adjudicator key. Re-retiring a remembered key is a no-op. Each new key
+    /// is one row, added only by an operator's adjudicator rotation or disable at start-up
+    /// reconciliation; no client request can add one (R8 phase 6 removed the set's ceiling).
     #[cfg(test)]
     fn retire_adjudicator_key_command(&mut self, key: [u8; 32]) -> Result<(), ClientAuthError> {
         self.command(|this| this.retire_adjudicator_key(key))
@@ -1482,9 +1447,6 @@ impl ClientAuthAuthority {
     fn retire_adjudicator_key(&mut self, key: [u8; 32]) -> Result<(), ClientAuthError> {
         if self.state.retired_adjudicator_keys.contains(&key) {
             return Ok(());
-        }
-        if self.state.retired_adjudicator_keys.len() >= MAX_RETIRED_ADJUDICATOR_KEYS {
-            return Err(ClientAuthError::InvalidOperation);
         }
         self.state.retired_adjudicator_keys.insert(key);
         Ok(())
@@ -1980,13 +1942,10 @@ impl ClientAuthAuthority {
         }
     }
 
-    /// Refuse a new token for `client_id` at its own bound, and at the global guard.
+    /// Refuse a new token for `client_id` at its own bound, the only token bound.
     fn check_token_capacity(&self, client_id: &str) -> Result<(), ClientAuthError> {
         let policy = self.retention_policy()?;
-        if self.indexes.retained_tokens_of(client_id) >= policy.max_live_tokens_per_client
-            // R8 phase 6 removes this guard.
-            || self.state.tokens.len() >= policy.max_tokens
-        {
+        if self.indexes.retained_tokens_of(client_id) >= policy.max_live_tokens_per_client {
             return Err(ClientAuthError::TokenCapacity);
         }
         Ok(())
@@ -2139,10 +2098,8 @@ impl ClientAuthAuthority {
             None => {}
         }
         if let Some(policy) = self.state.retention_policy.as_ref()
-            && (self.indexes.retained_replays_of(&registered.client_id)
+            && self.indexes.retained_replays_of(&registered.client_id)
                 >= policy.max_live_assertions_per_client
-                // R8 phase 6 removes this guard.
-                || self.state.replay.len() >= policy.max_assertion_replays)
         {
             return Err(ClientAuthError::ReplayCapacity);
         }
@@ -2667,15 +2624,11 @@ fn validate_retention_policy(policy: &RetentionPolicy) -> Result<(), ClientAuthE
         .ok_or(ClientAuthError::InvalidOperation)?;
     if policy.idempotency_max_age_seconds == 0
         || policy.replay_horizon_seconds < required_horizon
-        || policy.max_assertion_replays == 0
-        || policy.max_tokens == 0
         || policy.max_live_assertions_per_client == 0
         || policy.max_live_tokens_per_client == 0
         || policy.idempotency_max_age_seconds > MAX_IDEMPOTENCY_AGE_SECONDS
         || policy.idempotency_max_future_skew_seconds > MAX_IDEMPOTENCY_FUTURE_SKEW_SECONDS
         || policy.replay_horizon_seconds > MAX_REPLAY_HORIZON_SECONDS
-        || policy.max_assertion_replays > MAX_RETAINED_ASSERTIONS
-        || policy.max_tokens > MAX_RETAINED_TOKENS
     {
         return Err(ClientAuthError::InvalidOperation);
     }
@@ -2794,19 +2747,12 @@ fn validate_restored_state(state: &ClientAuthState) -> Result<(), ClientAuthErro
         || !state.adjudication_clients.is_empty()
         || !state.identity_proposals.is_empty()
         || !state.retired_adjudicator_keys.is_empty();
-    let policy = match state.retention_policy.as_ref() {
-        Some(policy) => {
-            validate_retention_policy(policy)?;
-            policy
-        }
+    match state.retention_policy.as_ref() {
+        Some(policy) => validate_retention_policy(policy)?,
         None if populated || state.clock_high_water_unix_seconds != 0 => {
             return Err(ClientAuthError::RetentionPolicyMissing);
         }
         None => return Ok(()),
-    };
-    // R8 phase 6 removes this guard.
-    if state.replay.len() > policy.max_assertion_replays || state.tokens.len() > policy.max_tokens {
-        return Err(ClientAuthError::InvalidOperation);
     }
     if state.onboarding_packages.len() > 256
         || state
@@ -2876,17 +2822,16 @@ fn validate_restored_state(state: &ClientAuthState) -> Result<(), ClientAuthErro
         validate_identity_proposals(state)?;
         // A retired adjudicator key is never live: only a disabled adjudicator may still hold
         // it (it stays on its disabled registration), and no enabled client may.
-        if state.retired_adjudicator_keys.len() > MAX_RETIRED_ADJUDICATOR_KEYS
-            || state
-                .registrations
-                .unordered_iter()
-                .any(|(_, registration)| {
-                    state
-                        .retired_adjudicator_keys
-                        .contains(&registration.verifying_key)
-                        && (registration.enabled
-                            || !state.adjudication_clients.contains(&registration.client_id))
-                })
+        if state
+            .registrations
+            .unordered_iter()
+            .any(|(_, registration)| {
+                state
+                    .retired_adjudicator_keys
+                    .contains(&registration.verifying_key)
+                    && (registration.enabled
+                        || !state.adjudication_clients.contains(&registration.client_id))
+            })
         {
             return Err(ClientAuthError::InvalidOperation);
         }
@@ -3225,8 +3170,6 @@ mod retention_tests {
             idempotency_max_age_seconds: 600,
             idempotency_max_future_skew_seconds: 10,
             replay_horizon_seconds: 610,
-            max_assertion_replays: 2,
-            max_tokens: 2,
             max_live_assertions_per_client: 2,
             max_live_tokens_per_client: 2,
         }
@@ -3267,17 +3210,21 @@ mod retention_tests {
         state.grants.insert("client-one".to_owned(), grant);
     }
 
+    /// R8 phase 6 removed the retired-key ceiling (1,024): the set is rows the verified head
+    /// counts, grown only by operator adjudicator rotation. Re-retiring a remembered key is
+    /// still a no-op, and a new key past the old ceiling is remembered, not refused.
     #[test]
-    fn re_retiring_a_remembered_key_at_the_bound_is_a_no_op_and_a_new_key_fails_closed() {
+    fn re_retiring_a_remembered_key_is_a_no_op_and_the_set_has_no_ceiling() {
+        const PAST_THE_OLD_CEILING: usize = 1_025;
         let mut authority = ClientAuthAuthority::new();
-        for index in 0..MAX_RETIRED_ADJUDICATOR_KEYS {
+        for index in 0..PAST_THE_OLD_CEILING {
             let mut key = [0_u8; 32];
             key[..8].copy_from_slice(&(index as u64).to_le_bytes());
             authority.retire_adjudicator_key_command(key).unwrap();
         }
         assert_eq!(
             authority.state.retired_adjudicator_keys.len(),
-            MAX_RETIRED_ADJUDICATOR_KEYS
+            PAST_THE_OLD_CEILING
         );
         // Re-retiring a key already remembered succeeds without growing the set.
         authority
@@ -3285,12 +3232,20 @@ mod retention_tests {
             .unwrap();
         assert_eq!(
             authority.state.retired_adjudicator_keys.len(),
-            MAX_RETIRED_ADJUDICATOR_KEYS
+            PAST_THE_OLD_CEILING
         );
-        // A new key at the bound fails closed.
+        authority
+            .retire_adjudicator_key_command([0xFF_u8; 32])
+            .unwrap();
+        assert!(authority.is_retired_adjudicator_key(&[0xFF_u8; 32]));
+        // The remembered set restores whole: restore no longer refuses its size.
+        let mut state = authority.snapshot();
+        state.retention_policy = Some(policy());
+        install_manager_shape(&mut state);
+        let restored = ClientAuthAuthority::restore(state).unwrap();
         assert_eq!(
-            authority.retire_adjudicator_key_command([0xFF_u8; 32]),
-            Err(ClientAuthError::InvalidOperation)
+            restored.state.retired_adjudicator_keys.len(),
+            PAST_THE_OLD_CEILING + 1
         );
     }
 
@@ -3394,17 +3349,42 @@ mod retention_tests {
         );
     }
 
+    /// R8 phase 6: the per-client bound is the only token bound. A policy whose clients may
+    /// together hold far more than the retired 10,000-token global cap validates; a per-client
+    /// bound of zero still refuses.
     #[test]
-    fn retention_policy_refuses_unbounded_token_cardinality() {
-        let mut unbounded = policy();
-        unbounded.max_tokens = MAX_RETAINED_TOKENS + 1;
+    fn retention_policy_bounds_tokens_per_client_only() {
+        let mut wide = policy();
+        wide.max_live_tokens_per_client = 50_000;
+        assert_eq!(validate_retention_policy(&wide), Ok(()));
+        let mut zero = policy();
+        zero.max_live_tokens_per_client = 0;
         assert_eq!(
-            validate_retention_policy(&unbounded).unwrap_err(),
+            validate_retention_policy(&zero).unwrap_err(),
             ClientAuthError::InvalidOperation
         );
+    }
 
-        // Cardinality is not a byte/memory budget. The owning service separately
-        // counts all six authority encodings before staging and before sealing.
+    /// The retired policy fields are refused, not ignored: a configuration or a stored policy
+    /// that still names `max_tokens` or `max_assertion_replays` does not decode.
+    #[test]
+    fn a_policy_naming_a_retired_field_does_not_decode() {
+        let current = serde_json::to_value(policy()).unwrap();
+        assert_eq!(
+            serde_json::from_value::<RetentionPolicy>(current.clone()).unwrap(),
+            policy()
+        );
+        for retired in ["max_tokens", "max_assertion_replays"] {
+            let mut stale = current.clone();
+            stale[retired] = serde_json::json!(1_024);
+            let error = serde_json::from_value::<RetentionPolicy>(stale).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("unknown field `{retired}`")),
+                "{error}"
+            );
+        }
     }
 
     #[test]
@@ -3431,7 +3411,7 @@ mod retention_tests {
     #[test]
     fn token_capacity_prunes_expiry_before_refusing_new_issuance() {
         let mut bounded = policy();
-        bounded.max_tokens = 1;
+        bounded.max_live_tokens_per_client = 1;
         let mut authority = ClientAuthAuthority::new();
         authority.state.retention_policy = Some(bounded);
         let registration = RegisteredWorkloadClient {

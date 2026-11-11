@@ -244,21 +244,40 @@ mod tests {
     fn provider_routes_survive_sealed_restore_and_a_foreign_tenant_route_is_refused() {
         let mut register = register();
         with_route(&mut register, APP_A);
-        let restored = restore_sealed_roundtrip(&register);
+        // The sealed snapshot is gone: the route survives the rows a restart loads.
+        let restored = rows_roundtrip(&register);
         assert_whole_state_eq(&register, &restored);
-        let patched = std::panic::catch_unwind(|| {
-            restore_patched(&register, |snapshot| {
-                snapshot["provider_routes"]["app-one|primary"]["tenant"] =
-                    serde_json::json!("tenant-two");
-            })
-        });
+        // The route row moved to another tenant, its tenant column with it: only the
+        // application's owning tenant disagrees.
+        let error = load_patched_row(
+            &register,
+            "identity/provider-route",
+            "app-one|primary",
+            |route, tenant| {
+                route["tenant"] = serde_json::json!("tenant-two");
+                *tenant = Some("tenant-two".to_owned());
+            },
+        )
+        .unwrap_err();
         assert!(
-            patched.is_err(),
-            "a route under a foreign tenant must not restore"
+            error
+                .to_string()
+                .contains("names an application not owned by its tenant"),
+            "{error}"
         );
-        let mut snapshot = serde_json::to_value(&*register).unwrap();
-        snapshot["provider_routes"]["app-one|primary"]["keys"] = serde_json::json!([]);
-        assert!(IdentityRegister::restore(&serde_json::to_vec(&snapshot).unwrap()).is_err());
+        let error = load_patched_row(
+            &register,
+            "identity/provider-route",
+            "app-one|primary",
+            |route, _| route["keys"] = serde_json::json!([]),
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("provider route failed revalidation"),
+            "{error}"
+        );
     }
 
     #[test]

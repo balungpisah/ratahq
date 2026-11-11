@@ -1,19 +1,42 @@
-//! Sealed service snapshots: whole replacement, opaque bytes and the revision fence.
+//! The authority head: whole replacement, opaque bytes and the revision fence, all through
+//! [`ServiceStateStore::commit_authority`].
 //!
-//! Every suite here expects a store with an empty journal.
+//! Every suite here expects an empty store. Authority commits journal nothing (design
+//! decision 6), so each suite first seeds the witness tenant's evidence stream with one
+//! continuity-roster replacement and then proves every commit, accepted or refused, leaves it
+//! exactly as seeded: nothing appended and nothing removed.
 
-use super::support::{Ctx, Outcome, operator, sealed};
-use crate::{
-    EngineArtifactStore, ServiceStateStore, SnapshotRevision, StoreError, StoreEvent, bytes_sha256,
+use super::support::{
+    Ctx, JournalTotals, JournalWitness, Outcome, journal_witness, operator, publish_head, sealed,
+    seed_witness_journal,
 };
+use crate::{EvidenceV2Store, ServiceStateStore, SnapshotRevision, StoreError};
 
-/// Opaque bytes (NUL and high bytes included) survive exactly, each put replaces the row whole
-/// and journals the new digest, and operators never see each other's snapshot.
+/// The witness tenant's stream and the whole journal's totals.
+async fn journal_all<S: EvidenceV2Store + JournalWitness>(
+    store: &S,
+) -> Result<(Vec<crate::TenantJournalRecord>, JournalTotals), String> {
+    journal_witness(store).await
+}
+
+/// Seed the witness stream with one row and return the whole witness.
+async fn seed<S: EvidenceV2Store + JournalWitness>(
+    store: &S,
+) -> Result<(Vec<crate::TenantJournalRecord>, JournalTotals), String> {
+    seed_witness_journal(store).await?;
+    let seeded = journal_all(store).await?;
+    ensure_eq!(seeded.1.rows, 1, "the seed is the journal's only row");
+    Ok(seeded)
+}
+
+/// Opaque bytes (NUL and high bytes included) survive exactly, each commit replaces the head
+/// whole without touching the witness journal, and operators never see each other's head.
 pub async fn check_service_snapshots_replace_whole_and_journal<
-    S: ServiceStateStore + EngineArtifactStore,
+    S: ServiceStateStore + EvidenceV2Store + JournalWitness,
 >(
     store: &S,
 ) -> Outcome {
+    let seeded = seed(store).await?;
     let principal = operator("operator-principal")?;
     ensure!(
         store
@@ -21,14 +44,13 @@ pub async fn check_service_snapshots_replace_whole_and_journal<
             .await
             .ctx("read")?
             .is_none(),
-        "no snapshot before the first put"
+        "no head before the first commit"
     );
     let first = sealed(b"sealed\x00service\xffv1");
     ensure_eq!(
-        store
-            .put_service_snapshot(&principal, &first, None)
+        publish_head(store, &principal, &first, None)
             .await
-            .ctx("first put")?,
+            .ctx("first commit")?,
         SnapshotRevision(1),
         "first revision"
     );
@@ -36,15 +58,14 @@ pub async fn check_service_snapshots_replace_whole_and_journal<
         .get_service_snapshot(&principal)
         .await
         .ctx("read")?
-        .ctx("stored snapshot")?;
+        .ctx("stored head")?;
     ensure_eq!(read.snapshot, first, "opaque bytes round trip");
     ensure_eq!(read.revision, SnapshotRevision(1), "read revision");
     let second = sealed(b"sealed-service-v2");
     ensure_eq!(
-        store
-            .put_service_snapshot(&principal, &second, Some(SnapshotRevision(1)))
+        publish_head(store, &principal, &second, Some(SnapshotRevision(1)))
             .await
-            .ctx("second put")?,
+            .ctx("second commit")?,
         SnapshotRevision(2),
         "second revision"
     );
@@ -52,26 +73,13 @@ pub async fn check_service_snapshots_replace_whole_and_journal<
         .get_service_snapshot(&principal)
         .await
         .ctx("read")?
-        .ctx("stored snapshot")?;
+        .ctx("stored head")?;
     ensure_eq!(read.snapshot, second, "replaced whole");
     ensure_eq!(read.revision, SnapshotRevision(2), "read revision");
-    let journal = store.journal(0, 10).await.ctx("journal")?;
     ensure_eq!(
-        journal.iter().map(|row| row.sequence).collect::<Vec<_>>(),
-        vec![1, 2],
-        "journal sequences"
-    );
-    ensure!(
-        matches!(
-            &journal[1].event,
-            StoreEvent::ServiceSnapshotReplaced {
-                operator_principal,
-                service_snapshot_sha256,
-            } if operator_principal == "operator-principal"
-                && service_snapshot_sha256 == &bytes_sha256(b"sealed-service-v2")
-        ),
-        "the journal names the operator and the new digest: {:?}",
-        journal[1].event
+        journal_all(store).await?,
+        seeded,
+        "authority commits leave the witness journal unchanged"
     );
     let other = operator("other-operator")?;
     ensure!(
@@ -83,10 +91,9 @@ pub async fn check_service_snapshots_replace_whole_and_journal<
         "operators are isolated"
     );
     ensure_eq!(
-        store
-            .put_service_snapshot(&other, &sealed(b"theirs"), None)
+        publish_head(store, &other, &sealed(b"theirs"), None)
             .await
-            .ctx("other put")?,
+            .ctx("other commit")?,
         SnapshotRevision(1),
         "another operator starts at revision 1"
     );
@@ -95,34 +102,38 @@ pub async fn check_service_snapshots_replace_whole_and_journal<
             .get_service_snapshot(&principal)
             .await
             .ctx("read")?
-            .ctx("stored snapshot")?
+            .ctx("stored head")?
             .snapshot,
         second,
-        "another operator's put leaves this snapshot alone"
+        "another operator's commit leaves this head alone"
     );
     ensure_eq!(
         store
             .get_service_snapshot(&other)
             .await
             .ctx("other read")?
-            .ctx("other snapshot")?
+            .ctx("other head")?
             .snapshot,
         sealed(b"theirs"),
-        "other operator's snapshot"
+        "other operator's head"
+    );
+    ensure_eq!(
+        journal_all(store).await?,
+        seeded,
+        "another operator's commit leaves the journal unchanged too"
     );
     Ok(())
 }
 
-/// Empty bytes refuse before storage: no row and no journal event.
+/// An empty head refuses before storage: no row and no journal event.
 pub async fn check_empty_service_snapshots_are_refused<
-    S: ServiceStateStore + EngineArtifactStore,
+    S: ServiceStateStore + EvidenceV2Store + JournalWitness,
 >(
     store: &S,
 ) -> Outcome {
+    let seeded = seed(store).await?;
     let principal = operator("operator-principal")?;
-    let refused = store
-        .put_service_snapshot(&principal, &sealed(b""), None)
-        .await;
+    let refused = publish_head(store, &principal, &sealed(b""), None).await;
     ensure!(
         matches!(refused, Err(StoreError::RecordRefused { .. })),
         "empty snapshot: {refused:?}"
@@ -135,19 +146,22 @@ pub async fn check_empty_service_snapshots_are_refused<
             .is_none(),
         "a refused snapshot stores no row"
     );
-    ensure!(
-        store.journal(0, 10).await.ctx("journal")?.is_empty(),
+    ensure_eq!(
+        journal_all(store).await?,
+        seeded,
         "a refused snapshot journals nothing"
     );
     Ok(())
 }
 
-/// A correct expectation advances the revision by exactly one and every accepted write journals.
+/// A correct expectation advances the revision by exactly one, and no accepted commit touches
+/// the witness journal.
 pub async fn check_service_snapshot_revisions_start_at_one_and_advance<
-    S: ServiceStateStore + EngineArtifactStore,
+    S: ServiceStateStore + EvidenceV2Store + JournalWitness,
 >(
     store: &S,
 ) -> Outcome {
+    let seeded = seed(store).await?;
     let principal = operator("operator-principal")?;
     let mut expected = None;
     for (index, bytes) in [b"sealed-v1", b"sealed-v2", b"sealed-v3"]
@@ -155,10 +169,9 @@ pub async fn check_service_snapshot_revisions_start_at_one_and_advance<
         .enumerate()
     {
         let snapshot = sealed(bytes);
-        let revision = store
-            .put_service_snapshot(&principal, &snapshot, expected)
+        let revision = publish_head(store, &principal, &snapshot, expected)
             .await
-            .ctx("put")?;
+            .ctx("commit")?;
         ensure_eq!(
             revision,
             SnapshotRevision(index as u64 + 1),
@@ -168,47 +181,40 @@ pub async fn check_service_snapshot_revisions_start_at_one_and_advance<
             .get_service_snapshot(&principal)
             .await
             .ctx("read")?
-            .ctx("stored snapshot")?;
+            .ctx("stored head")?;
         ensure_eq!(read.snapshot, snapshot, "stored bytes");
         ensure_eq!(read.revision, revision, "stored revision");
+        ensure_eq!(
+            journal_all(store).await?,
+            seeded,
+            "an accepted authority commit leaves the journal unchanged"
+        );
         expected = Some(revision);
     }
-    ensure_eq!(
-        store
-            .journal(0, 10)
-            .await
-            .ctx("journal")?
-            .iter()
-            .map(|row| row.sequence)
-            .collect::<Vec<_>>(),
-        vec![1, 2, 3],
-        "three accepted writes, three gapless events"
-    );
     Ok(())
 }
 
-/// The fence tracks writes, not content: identical bytes still advance the revision, journal,
-/// and leave the earlier revision stale.
+/// The fence tracks writes, not content: identical bytes still advance the revision and leave
+/// the earlier revision stale, with the journal untouched throughout.
 pub async fn check_identical_bytes_still_advance_the_revision<
-    S: ServiceStateStore + EngineArtifactStore,
+    S: ServiceStateStore + EvidenceV2Store + JournalWitness,
 >(
     store: &S,
 ) -> Outcome {
+    let seeded = seed(store).await?;
     let principal = operator("operator-principal")?;
     let same = sealed(b"sealed-identical");
     ensure_eq!(
-        store
-            .put_service_snapshot(&principal, &same, None)
+        publish_head(store, &principal, &same, None)
             .await
-            .ctx("first put")?,
+            .ctx("first commit")?,
         SnapshotRevision(1),
         "first revision"
     );
     ensure_eq!(
-        store
-            .put_service_snapshot(&principal, &same, Some(SnapshotRevision(1)))
+        publish_head(store, &principal, &same, Some(SnapshotRevision(1)))
             .await
-            .ctx("identical put")?,
+            .ctx("identical commit")?,
         SnapshotRevision(2),
         "identical bytes advance"
     );
@@ -216,23 +222,36 @@ pub async fn check_identical_bytes_still_advance_the_revision<
         .get_service_snapshot(&principal)
         .await
         .ctx("read")?
-        .ctx("stored snapshot")?;
+        .ctx("stored head")?;
     ensure_eq!(read.snapshot, same, "stored bytes");
     ensure_eq!(read.revision, SnapshotRevision(2), "stored revision");
     ensure_eq!(
-        store.journal(0, 10).await.ctx("journal")?.len(),
-        2,
-        "each identical write journals"
+        journal_all(store).await?,
+        seeded,
+        "identical authority commits leave the journal unchanged"
     );
     ensure_eq!(
-        store
-            .put_service_snapshot(&principal, &same, Some(SnapshotRevision(1)))
-            .await,
+        publish_head(store, &principal, &same, Some(SnapshotRevision(1))).await,
         Err(StoreError::RevisionConflict {
             expected: Some(1),
             found: Some(2),
         }),
         "the earlier revision is stale even for unchanged bytes"
+    );
+    let read = store
+        .get_service_snapshot(&principal)
+        .await
+        .ctx("read")?
+        .ctx("stored head")?;
+    ensure_eq!(
+        read.revision,
+        SnapshotRevision(2),
+        "the refusal wrote nothing"
+    );
+    ensure_eq!(
+        journal_all(store).await?,
+        seeded,
+        "a refused commit leaves the journal unchanged"
     );
     Ok(())
 }
@@ -240,30 +259,33 @@ pub async fn check_identical_bytes_still_advance_the_revision<
 /// A stale expectation refuses, names both revisions, and changes neither bytes, revision nor
 /// journal.
 pub async fn check_stale_expectation_refuses_and_writes_nothing<
-    S: ServiceStateStore + EngineArtifactStore,
+    S: ServiceStateStore + EvidenceV2Store + JournalWitness,
 >(
     store: &S,
 ) -> Outcome {
+    let seeded = seed(store).await?;
     let principal = operator("operator-principal")?;
-    store
-        .put_service_snapshot(&principal, &sealed(b"sealed-v1"), None)
+    publish_head(store, &principal, &sealed(b"sealed-v1"), None)
         .await
-        .ctx("first put")?;
+        .ctx("first commit")?;
     let second = sealed(b"sealed-v2");
-    store
-        .put_service_snapshot(&principal, &second, Some(SnapshotRevision(1)))
+    publish_head(store, &principal, &second, Some(SnapshotRevision(1)))
         .await
-        .ctx("second put")?;
-    let journal_before = store.journal(0, 100).await.ctx("journal")?;
-    ensure_eq!(journal_before.len(), 2, "two accepted writes");
+        .ctx("second commit")?;
+    let journal_before = journal_all(store).await?;
     ensure_eq!(
-        store
-            .put_service_snapshot(
-                &principal,
-                &sealed(b"sealed-clobber"),
-                Some(SnapshotRevision(1))
-            )
-            .await,
+        &journal_before,
+        &seeded,
+        "two accepted authority commits journal nothing"
+    );
+    ensure_eq!(
+        publish_head(
+            store,
+            &principal,
+            &sealed(b"sealed-clobber"),
+            Some(SnapshotRevision(1))
+        )
+        .await,
         Err(StoreError::RevisionConflict {
             expected: Some(1),
             found: Some(2),
@@ -274,11 +296,11 @@ pub async fn check_stale_expectation_refuses_and_writes_nothing<
         .get_service_snapshot(&principal)
         .await
         .ctx("read")?
-        .ctx("stored snapshot")?;
+        .ctx("stored head")?;
     ensure_eq!(read.snapshot, second, "bytes unchanged");
     ensure_eq!(read.revision, SnapshotRevision(2), "revision unchanged");
     ensure_eq!(
-        store.journal(0, 100).await.ctx("journal")?,
+        journal_all(store).await?,
         journal_before,
         "a refused write journals nothing"
     );
@@ -286,14 +308,21 @@ pub async fn check_stale_expectation_refuses_and_writes_nothing<
 }
 
 /// `Some(r)` against an absent row and `None` against a present row both refuse without effect.
-pub async fn check_existence_expectations_refuse<S: ServiceStateStore + EngineArtifactStore>(
+pub async fn check_existence_expectations_refuse<
+    S: ServiceStateStore + EvidenceV2Store + JournalWitness,
+>(
     store: &S,
 ) -> Outcome {
+    let seeded = seed(store).await?;
     let principal = operator("operator-principal")?;
     ensure_eq!(
-        store
-            .put_service_snapshot(&principal, &sealed(b"sealed-v1"), Some(SnapshotRevision(1)))
-            .await,
+        publish_head(
+            store,
+            &principal,
+            &sealed(b"sealed-v1"),
+            Some(SnapshotRevision(1))
+        )
+        .await,
         Err(StoreError::RevisionConflict {
             expected: Some(1),
             found: None,
@@ -308,19 +337,13 @@ pub async fn check_existence_expectations_refuse<S: ServiceStateStore + EngineAr
             .is_none(),
         "no row was invented"
     );
-    ensure!(
-        store.journal(0, 100).await.ctx("journal")?.is_empty(),
-        "nothing journalled"
-    );
+    ensure_eq!(journal_all(store).await?, seeded, "nothing journalled");
     let stored = sealed(b"sealed-v1");
-    store
-        .put_service_snapshot(&principal, &stored, None)
+    publish_head(store, &principal, &stored, None)
         .await
-        .ctx("first put")?;
+        .ctx("first commit")?;
     ensure_eq!(
-        store
-            .put_service_snapshot(&principal, &sealed(b"sealed-clobber"), None)
-            .await,
+        publish_head(store, &principal, &sealed(b"sealed-clobber"), None).await,
         Err(StoreError::RevisionConflict {
             expected: None,
             found: Some(1),
@@ -331,13 +354,13 @@ pub async fn check_existence_expectations_refuse<S: ServiceStateStore + EngineAr
         .get_service_snapshot(&principal)
         .await
         .ctx("read")?
-        .ctx("stored snapshot")?;
+        .ctx("stored head")?;
     ensure_eq!(read.snapshot, stored, "bytes unchanged");
     ensure_eq!(read.revision, SnapshotRevision(1), "revision unchanged");
     ensure_eq!(
-        store.journal(0, 100).await.ctx("journal")?.len(),
-        1,
-        "only the accepted write is journalled"
+        journal_all(store).await?,
+        seeded,
+        "neither the accepted commit nor the refusals journal anything"
     );
     Ok(())
 }

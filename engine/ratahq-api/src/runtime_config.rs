@@ -164,10 +164,8 @@ impl GenesisReference {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CustodyBundle {
-    pub(crate) identity_snapshot: String,
     pub(crate) history_cursor_secret: String,
     pub(crate) state_binding: String,
-    pub(crate) registry_snapshot: String,
     pub(crate) handle_derivation_key: String,
     /// Optional evidence custody: the ledger attestation secret and per-tenant continuity
     /// governor seeds that seal derivation manifests.
@@ -362,7 +360,7 @@ fn load(config_path: &Path, database_url: String) -> Result<LoadedRuntime, Runti
     validate_config(&config)?;
 
     let custody_bytes = read_verified(&config.custody_bundle, CUSTODY_MAX_BYTES, "custody bundle")?;
-    let custody: CustodyBundle = parse_json(&custody_bytes, "custody bundle")?;
+    let custody = parse_custody(&custody_bytes)?;
     let genesis_bytes = read_verified_genesis(&config.genesis_plan)?;
     let genesis_plan: GenesisRegistryPlan = parse_json(&genesis_bytes, "genesis plan")?;
     let bootstrap_bytes = read_verified(
@@ -516,13 +514,11 @@ fn load(config_path: &Path, database_url: String) -> Result<LoadedRuntime, Runti
             local_genesis_approval: Some(approval),
             handle_key,
             custody: CustodyMaterial {
-                identity_snapshot: decode_secret(&custody.identity_snapshot, "identity snapshot")?,
                 history_cursor_secret: decode_secret(
                     &custody.history_cursor_secret,
                     "history cursor secret",
                 )?,
                 state_binding: decode_secret(&custody.state_binding, "state binding")?,
-                registry_snapshot: decode_secret(&custody.registry_snapshot, "registry snapshot")?,
                 evidence: evidence_custody,
                 authority_integrity: custody
                     .authority_integrity
@@ -650,6 +646,33 @@ fn parse_json<T: for<'de> Deserialize<'de>>(
     })
 }
 
+/// The custody secrets the sealed composite needed. R8 phase 6 retired them; the bundle is
+/// `deny_unknown_fields`, so a bundle that still names one is refused, by the secret's name
+/// (never its value).
+const RETIRED_CUSTODY_SECRETS: [(&str, &str); 2] = [
+    (
+        "identity_snapshot",
+        "custody bundle names the retired identity_snapshot secret; remove it and repin the custody bundle digest",
+    ),
+    (
+        "registry_snapshot",
+        "custody bundle names the retired registry_snapshot secret; remove it and repin the custody bundle digest",
+    ),
+];
+
+fn parse_custody(bytes: &[u8]) -> Result<CustodyBundle, RuntimeConfigError> {
+    parse_json(bytes, "custody bundle").map_err(|invalid| {
+        serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(bytes)
+            .ok()
+            .and_then(|fields| {
+                RETIRED_CUSTODY_SECRETS
+                    .iter()
+                    .find(|(name, _)| fields.contains_key(*name))
+            })
+            .map_or(invalid, |(_, detail)| RuntimeConfigError::new(detail))
+    })
+}
+
 fn file_error(label: &'static str) -> RuntimeConfigError {
     match label {
         "runtime config" => RuntimeConfigError::new("runtime config could not be read"),
@@ -691,12 +714,10 @@ fn decode_nibble(byte: u8) -> Option<u8> {
 
 fn secret_error(label: &'static str) -> RuntimeConfigError {
     match label {
-        "identity snapshot" => RuntimeConfigError::new("identity snapshot key is invalid"),
         "authn snapshot" => RuntimeConfigError::new("authn snapshot key is invalid"),
         "authz snapshot" => RuntimeConfigError::new("authz snapshot key is invalid"),
         "session signing" => RuntimeConfigError::new("session signing key is invalid"),
         "directory snapshot" => RuntimeConfigError::new("directory snapshot key is invalid"),
-        "registry snapshot" => RuntimeConfigError::new("registry snapshot key is invalid"),
         "evidence attestation" => RuntimeConfigError::new("evidence attestation key is invalid"),
         "evidence governor seed" => RuntimeConfigError::new("evidence governor seed is invalid"),
         "evidence master" => RuntimeConfigError::new("evidence master secret is invalid"),
@@ -986,6 +1007,59 @@ mod tests {
                 .governor_seed(&onboarded)
                 .is_none()
         );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// R8 phase 6 retired the two composite snapshot secrets. A custody bundle that still
+    /// carries either is refused by the secret's name, never echoing its value; with both
+    /// removed the same bundle loads and establishes custody.
+    #[test]
+    fn a_custody_bundle_naming_a_retired_snapshot_secret_is_refused_by_name() {
+        let directory = temporary_directory("retired-custody-secret");
+        initialize(&directory, false);
+        let load_error = |directory: &Path| {
+            load(
+                &directory.join("runtime.json"),
+                "postgres://unused.invalid/ratahq".to_owned(),
+            )
+            .err()
+            .map(|error| error.to_string())
+        };
+        assert_eq!(load_error(&directory), None);
+        let retired_value = "ab".repeat(32);
+        for name in ["identity_snapshot", "registry_snapshot"] {
+            patch_custody(&directory, |custody| {
+                custody[name] = serde_json::json!(retired_value);
+            });
+            let detail = load_error(&directory).unwrap();
+            assert_eq!(
+                detail,
+                format!(
+                    "custody bundle names the retired {name} secret; remove it and repin the custody bundle digest"
+                )
+            );
+            assert!(!detail.contains(&retired_value), "{detail}");
+            patch_custody(&directory, |custody| {
+                custody.as_object_mut().unwrap().remove(name);
+            });
+        }
+        // Any other unknown member is still refused, as before, without naming a secret.
+        patch_custody(&directory, |custody| {
+            custody["unrelated_member"] = serde_json::json!(retired_value);
+        });
+        assert_eq!(
+            load_error(&directory).unwrap(),
+            "custody bundle JSON is invalid"
+        );
+        patch_custody(&directory, |custody| {
+            custody.as_object_mut().unwrap().remove("unrelated_member");
+        });
+        let loaded = load(
+            &directory.join("runtime.json"),
+            "postgres://unused.invalid/ratahq".to_owned(),
+        )
+        .unwrap();
+        ratahq_service::custody::ServiceCustody::establish(loaded.service_config.custody).unwrap();
         std::fs::remove_dir_all(directory).unwrap();
     }
 

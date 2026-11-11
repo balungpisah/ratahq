@@ -105,9 +105,11 @@ self-waive a trigger.
 ## 3. Bootstrap, manager, and custody-key ceremony
 
 Run a separately authorized ceremony for each key class: bootstrap authority, manager
-authority, and service custody keys (the domain signing keys for the three sealed
-components — `identity_snapshot`, `registry_snapshot`, and `state_binding` — the
-`history_cursor_secret`, and the separate handle-derivation key as applicable).
+authority, and service custody keys (`state_binding`, which signs the authority head; the
+`authority_integrity` secret that keys the authority-row MACs and head tag; the
+`history_cursor_secret`; the separate handle-derivation key; and the evidence secrets as
+applicable). The composite-snapshot keys `identity_snapshot` and `registry_snapshot` are
+retired and must not be generated or carried in a custody bundle.
 One ceremony may share a session only if each class has
 separate records, approvals, inventories, lifecycle outcomes, and abort decisions.
 
