@@ -552,30 +552,27 @@ GUARANTEES: list[Guarantee] = [
             ),
         ),
     ),
-    # The binding proves the three components AND the revision were sealed as one; restore
-    # refuses a sealed revision that is not the store's current one. The claim this carries
-    # is exactly: restores are fresh when the store is reachable and the revision is current.
-    # Two guards, each load-bearing for one form of the attack: the comparison refuses an
-    # older state presented as-is; the revision INSIDE the signed binding refuses the same
-    # state with its revision field rewritten to the store's current one.
+    # Start-up refuses an authority head whose signed revision is not the store's revision
+    # (`head-revision`, design section 5 step 2). This is an ERROR CONTRACT, honestly labelled:
+    # the probe asserts which start-up check refuses. Under the row architecture the head
+    # carries no domain state — the rows do — so an older head presented over the newer rows
+    # can never make a start resolve the older registry, and a state probe for "an older head
+    # never resolves" cannot be made to fail (the set count, set digest and row-revision
+    # checks refuse it too). What this proves is narrower: the comparison is the line that
+    # names the stale head. The earlier second guard (the revision inside the composite
+    # binding) targeted `state_binding_message`, now test-only, and was removed.
     Guarantee(
-        name="sealed-state-freshness",
-        kind="state",
+        name="head-freshness",
+        kind="error-contract",
         crate="ratahq-service",
-        target=("--lib",),
-        probe="registry_persistence_tests::probe_an_older_sealed_state_never_resolves_over_the_newer_durable_state",
+        target=("--test", "authority_dual_write"),
+        probe="load_refuses_a_head_whose_revision_is_not_the_stores",
         guards=(
             Mutation(
-                name="sealed-revision-comparison",
-                path="ratahq-service/src/service.rs",
-                old="        if sealed.revision != current_revision {",
-                new="        if false && sealed.revision != current_revision {",
-            ),
-            Mutation(
-                name="sealed-revision-in-binding",
-                path="ratahq-service/src/state_binding.rs",
-                old='    fields.push(format!("revision:{}", revision.0));',
-                new="    let _ = revision;",
+                name="head-revision-comparison",
+                path="ratahq-service/src/authority_integrity.rs",
+                old="        if self.revision != stored_revision {",
+                new="        if false && self.revision != stored_revision {",
             ),
         ),
     ),
@@ -620,10 +617,11 @@ GUARANTEES: list[Guarantee] = [
                 old="self.rollback_staging_backup();",
                 new="self.pending_operation = None;",
                 # One call per staging refusal branch: command error, genesis disposition
-                # change, seal failure, and records without an operation. Each restores every
-                # captured component — identity, registry, client authority and owner grants —
-                # inside the single rollback, so adding a component adds no call site.
-                occurrences=4,
+                # change, and records without an operation (the seal-failure branch left with
+                # the composite codec). Each restores every captured component — identity,
+                # registry, client authority and owner grants — inside the single rollback, so
+                # adding a component adds no call site.
+                occurrences=3,
             ),
         ),
     ),
@@ -636,19 +634,10 @@ GUARANTEES: list[Guarantee] = [
         guards=(
             Mutation(
                 name="store-service-fence",
-                path="ratahq-store/src/memory.rs",
-                old=(
-                    "                .service_snapshots\n"
-                    "                .get(&operator)\n"
-                    "                .map(|stored| stored.revision);\n"
-                    "            if current != expected {"
-                ),
-                new=(
-                    "                .service_snapshots\n"
-                    "                .get(&operator)\n"
-                    "                .map(|stored| stored.revision);\n"
-                    "            if false && current != expected {"
-                ),
+                # The head fence inside `fence`, which every `commit_authority` passes through.
+                path="ratahq-store/src/memory/service.rs",
+                old="    if current != expected {",
+                new="    if false && current != expected {",
             ),
         ),
     ),

@@ -119,15 +119,27 @@ git -C "$repo" worktree add --detach "$old" "$revision" >/dev/null
 generator=engine/ratahq-api/tests/production_consumer_process.rs
 grep -q generate_synthetic_version_compatibility_fixture "$old/$generator" \
   || refuse "base $revision has no synthetic fixture generator; roll it as a fresh-ledger cutover"
-# Read the sealed service-state format each source version persists, independently of its
-# persisted output. Any base carrying a different format — including a 9 to 10 change — cannot
-# be rehearsed in place: roll it as a fresh-ledger cutover (deploy/development/README.md).
+# Read the format each source version persists in service_snapshots, independently of its
+# persisted output. A tree that starts from authority rows (it has `verify_stored_head`, R8
+# phase 5 onward) persists the signed authority head, AUTHORITY_HEAD_FORMAT_VERSION; an older
+# tree, including the phase-4 dual write, persists the sealed composite,
+# SEALED_SERVICE_STATE_FORMAT_VERSION. Any base carrying a different format — including the
+# 10 to 11 row cutover — cannot be rehearsed in place: roll it as a fresh-ledger cutover
+# (deploy/development/README.md).
 source_sealed_format() {
     python3 -c '
 import pathlib, re, sys
-source = (pathlib.Path(sys.argv[1]) / "engine/ratahq-service/src/service.rs").read_text()
-version = re.search(r"const SEALED_SERVICE_STATE_FORMAT_VERSION:\s*u32\s*=\s*(\d+)\s*;", source)
-assert version, "cannot derive source sealed service-state format"
+src = pathlib.Path(sys.argv[1]) / "engine/ratahq-service/src"
+def read(name):
+    path = src / name
+    return path.read_text() if path.is_file() else ""
+if re.search(r"\bfn verify_stored_head\s*\(", read("authority_rows.rs")):
+    version = re.search(r"const AUTHORITY_HEAD_FORMAT_VERSION:\s*u32\s*=\s*(\d+)\s*;",
+                        read("authority_integrity.rs"))
+else:
+    version = re.search(r"const SEALED_SERVICE_STATE_FORMAT_VERSION:\s*u32\s*=\s*(\d+)\s*;",
+                        read("service.rs"))
+assert version, "cannot derive source persisted service-state format"
 print(version.group(1))
 ' "$1"
 }
