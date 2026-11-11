@@ -23,7 +23,8 @@ use ratahq_engine::OperatorPrincipal;
 use ratahq_identity::domain::HandleDerivationKey;
 use ratahq_service::{
     ApplicationActivationDecision, ApprovedConsumerPackage, InitialManagementAuthority,
-    LocalGenesisApproval, PersistedService, ServiceConfig, ServiceError,
+    LocalGenesisApproval, ManagementOnboardingCommand, PersistedService, ServiceConfig,
+    ServiceError,
     client_auth::{
         CLIENT_ASSERTION_TYPE, ClientAssertionRequest, RegisteredWorkloadClient, RetentionPolicy,
         TokenEntropy, WorkloadGrant,
@@ -963,6 +964,108 @@ async fn an_empty_store_starts_and_reads_the_probe_before_the_head() {
         .await
         .unwrap();
     assert_eq!(store.fault.lock().unwrap().reads[..2], ["probe", "head"]);
+}
+
+/// A store at revision 3 with the management authority installed and the consumer package
+/// approved but not onboarded, its complete authority view at that revision, and the
+/// manager's token from the real exchange that produced revision 3.
+async fn pending_onboarding() -> (FaultStore, AuthoritySnapshot, String) {
+    let store = FaultStore::new();
+    let mut service = PersistedService::start(config(), store.clone())
+        .await
+        .unwrap();
+    genesis(&mut service).await;
+    install_management(&mut service).await;
+    let token = try_exchange(&mut service, "f4-receipt-manager-assertion", NOW, 51)
+        .await
+        .unwrap();
+    assert_eq!(service.revision(), Some(SnapshotRevision(3)));
+    (store.clone(), view(&store.inner).await, token)
+}
+
+fn onboarding_command() -> ManagementOnboardingCommand {
+    ManagementOnboardingCommand {
+        idempotency_key: "f4-receipt-onboard-consumer".to_owned(),
+        created_at_unix_seconds: NOW,
+        application_id: "application-consumer".to_owned(),
+    }
+}
+
+/// Review F4 counterexample: the onboarding commits at revision 4 and writes its receipt and
+/// its history row there. An adversary with database write access restores the valid head,
+/// entity rows and token rows of revision 3 (the presented view), keeps the revision-4
+/// receipt and deletes the revision-4 history row. History alone no longer shows the
+/// rollback; the receipt above the head must refuse the start, or the successful onboarding
+/// would replay against the pre-onboarding client authority.
+#[tokio::test]
+async fn load_refuses_an_operation_receipt_above_the_head_revision() {
+    let (store, pending, token) = pending_onboarding().await;
+    let operator = OperatorPrincipal::new(OPERATOR).unwrap();
+    let mut service = PersistedService::start(config(), store.clone())
+        .await
+        .unwrap();
+    let onboarded = service
+        .onboard_workload(&token, onboarding_command(), NOW)
+        .await
+        .unwrap();
+    assert_eq!(service.revision(), Some(SnapshotRevision(4)));
+    drop(service);
+    store
+        .inner
+        .remove_business_history_above_for_test(&operator, 3)
+        .unwrap();
+    assert!(
+        store
+            .inner
+            .get_operation_by_id(&operator, &onboarded.result.operation_id)
+            .await
+            .unwrap()
+            .is_some(),
+        "the revision-4 receipt is kept"
+    );
+    let probed = probe(&store.inner).await;
+    assert!(
+        probed.business_history_max_revision <= Some(SnapshotRevision(3)),
+        "no history row above the presented head remains"
+    );
+    assert_eq!(probed.operation_max_revision, Some(SnapshotRevision(4)));
+    let detail = assert_presented_refusal(&store, pending, "operation-revision").await;
+    assert!(detail.contains("revision 4"), "{detail}");
+}
+
+/// Controls for the receipt check: a receipt at the head revision is the ordinary state after
+/// a commit and starts; once a later commit moves the head past it, it is below the head and
+/// still starts.
+#[tokio::test]
+async fn an_operation_receipt_at_or_below_the_head_revision_starts() {
+    let (store, _, token) = pending_onboarding().await;
+    let mut service = PersistedService::start(config(), store.clone())
+        .await
+        .unwrap();
+    service
+        .onboard_workload(&token, onboarding_command(), NOW)
+        .await
+        .unwrap();
+    drop(service);
+    assert_eq!(
+        probe(&store.inner).await.operation_max_revision,
+        Some(SnapshotRevision(4))
+    );
+    let mut at_head = PersistedService::start(config(), store.clone())
+        .await
+        .unwrap();
+    assert_eq!(at_head.revision(), Some(SnapshotRevision(4)));
+    exchange(&mut at_head, "f4-receipt-after-onboarding", NOW, 52).await;
+    drop(at_head);
+    assert_eq!(
+        probe(&store.inner).await.operation_max_revision,
+        Some(SnapshotRevision(4)),
+        "the token exchange at 5 wrote no receipt"
+    );
+    let below_head = PersistedService::start(config(), store.clone())
+        .await
+        .unwrap();
+    assert_eq!(below_head.revision(), Some(SnapshotRevision(5)));
 }
 
 /// A real format-10 envelope, as the deleted legacy codec wrote it for components `{}` (base64

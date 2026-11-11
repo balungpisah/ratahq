@@ -4472,6 +4472,33 @@ fn refuse_history_above_head(
     }
 }
 
+/// Design section 12, F4: no operation receipt may carry a revision above the verified head's.
+/// Such a receipt means the head and the authority rows were rolled back while the receipt
+/// stayed, and replaying it would answer for a commit the loaded state does not contain. Checked
+/// beside `history-revision`, so a rollback whose history row was also deleted still refuses.
+/// `probe` was read before the first head read (see [`PersistedService::start`]).
+fn refuse_operations_above_head(
+    probe: ratahq_store::AuthorityStartProbe,
+    head: SnapshotRevision,
+) -> Result<(), ServiceError> {
+    match probe.operation_max_revision {
+        Some(highest) if highest > head => Err(rows_refused(
+            "operation-revision",
+            format!(
+                "an operation receipt was written at revision {highest}, above the verified \
+                 head's revision {head}{}",
+                if highest.0 == i64::MAX as u64 {
+                    " (a receipt stored before migration 0011 carries the maximum revision: \
+                     re-initialise the store)"
+                } else {
+                    ""
+                }
+            ),
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// How many times start-up restarts its load when a page reports a head revision other than the
 /// one it verified (a commit landed between two reads). The set digest makes this an
 /// availability rule, not a security one (design section 5, step 3).
@@ -4502,7 +4529,8 @@ enum LoadAttempt {
 /// revision describe the state at that revision.
 ///
 /// 1. The entity rows, paged, stopping at `entity_count + 1` (`set-count`); then no
-///    business-history row is above the verified head (`history-revision`); then they verify
+///    business-history row is above the verified head (`history-revision`) and no operation
+///    receipt is (`operation-revision`); then they verify
 ///    with the set's count and head tag, so the retention policy and the registered clients
 ///    are authenticated.
 /// 2. The token rows, paged in verifier order and checked one at a time: each names a registered
@@ -4548,9 +4576,11 @@ async fn read_authority_rows<S: Store>(
             break;
         }
     }
-    // F4: `stored` is verified and is at or above the head the probe preceded, so history
-    // above it was there before start. Token rows are checked in the load (`token-revision`).
+    // F4: `stored` is verified and is at or above the head the probe preceded, so history or
+    // a receipt above it was there before start. Token rows are checked in the load
+    // (`token-revision`).
     refuse_history_above_head(probe, stored.revision)?;
+    refuse_operations_above_head(probe, stored.revision)?;
     let mut load = crate::authority_rows::verify_entities(
         custody,
         operator.as_str(),
@@ -4586,7 +4616,8 @@ async fn read_authority_rows<S: Store>(
 /// 3. the rows of that head are read in two paged steps ([`read_authority_rows`]); a page at
 ///    another revision restarts the load from the head the store then holds, at most
 ///    [`MAX_AUTHORITY_LOAD_ATTEMPTS`] times (`store-moved`); once the entity rows are read, no
-///    business-history row may be above the verified head (`history-revision`, F4);
+///    business-history row may be above the verified head (`history-revision`, F4) and no
+///    operation receipt may be (`operation-revision`, F4);
 /// 4. the set's count and head tag verify before any token is admitted; tokens verify and stay
 ///    within their verified per-client bounds; only then do the loaders finish;
 /// 5. the token bounds of the loaded policy hold;
