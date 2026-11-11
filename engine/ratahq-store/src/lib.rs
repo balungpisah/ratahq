@@ -142,6 +142,9 @@ pub enum StoreEvent {
         operator_principal: String,
         roster_sha256: String,
     },
+    /// Written only by the retired legacy composite write. No store appends it any more (an
+    /// authority commit journals nothing), but journals written before phase 6 hold it, so
+    /// the variant stays decodable.
     ServiceSnapshotReplaced {
         operator_principal: String,
         service_snapshot_sha256: String,
@@ -272,7 +275,7 @@ pub const MAX_JOURNAL_PAGE: usize = 10_000;
 /// Greatest number of expired operation rows one committed service write deletes.
 /// Pruning is amortized: a backlog older than the service horizon drains oldest-first
 /// over later commits instead of stalling one commit, while expiry still releases
-/// operation identifiers immediately (see [`ServiceStateStore::put_service_snapshot_and_operation`]).
+/// operation identifiers immediately (see [`ServiceStateStore::commit_authority`]).
 pub const MAX_OPERATION_PURGE_PER_COMMIT: usize = 1_000;
 
 /// The largest v2 evidence record or lifecycle transition payload this store will hold.
@@ -492,6 +495,43 @@ mod persist_06_tests {
     #[test]
     fn remediation_persist_06_validator_shape_table() {
         super::conformance::check_continuity_signature_shape_cases().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod journal_event_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    /// No store appends `ServiceSnapshotReplaced` any more, but journals written before the
+    /// legacy composite write was retired hold it: such a row must still decode exactly.
+    #[test]
+    fn a_retired_service_snapshot_replaced_journal_row_still_decodes() {
+        let digest = bytes_sha256(b"legacy-head");
+        let row = serde_json::json!({
+            "sequence": 7,
+            "recorded_at_unix_seconds": 1_700_000_000_u64,
+            "event": {
+                "kind": "service-snapshot-replaced",
+                "operator_principal": "operator-principal",
+                "service_snapshot_sha256": digest,
+            },
+        });
+        let decoded: JournalRecord = serde_json::from_value(row.clone()).unwrap();
+        assert_eq!(
+            decoded,
+            JournalRecord {
+                sequence: 7,
+                recorded_at_unix_seconds: 1_700_000_000,
+                event: StoreEvent::ServiceSnapshotReplaced {
+                    operator_principal: "operator-principal".to_owned(),
+                    service_snapshot_sha256: digest,
+                },
+            }
+        );
+        assert_eq!(decoded.event.tenant_id(), None);
+        assert_eq!(serde_json::to_value(&decoded).unwrap(), row);
     }
 }
 

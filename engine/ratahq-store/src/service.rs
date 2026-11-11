@@ -326,11 +326,10 @@ pub struct BusinessHistoryPage {
     pub retention_before_unix_seconds: u64,
 }
 
-/// The complete candidate for an atomic service-state, operation, and contribution write.
-///
-/// Grouping the inputs borrows the caller's staged bytes without allocating or copying them.
-/// `expected` fences the service revision, while `expected_record_count` fences the ledger.
-/// History is supplied separately to [`ServiceStateStore::put_service_snapshot_and_operation_with_history`].
+/// The inputs of the retired legacy composite write: a head, its revision fence, an operation
+/// and its ledger rows. No store method accepts it any more; [`ServiceStateStore::commit_authority`]
+/// takes an [`AuthorityCommit`](crate::AuthorityCommit) instead. It stays only because a test
+/// fixture outside this crate still imports the name.
 #[derive(Clone, Copy, Debug)]
 pub struct ServiceOperationWrite<'a> {
     pub snapshot: &'a SealedServiceSnapshot,
@@ -352,38 +351,10 @@ pub enum AtomicServiceOperationOutcome {
     },
 }
 
-/// Domain sub-trait for sealed composite service snapshots, atomic operations, history,
+/// Domain sub-trait for the authority head and rows, atomic operations, history,
 /// registration archives, and status challenges.
 pub trait ServiceStateStore: Send + Sync {
-    /// Publish the complete opaque service state under the operator's sole revision
-    /// authority, replacing it whole and journalling the replacement. Empty or oversized
-    /// bytes refuse.
-    ///
-    /// `expected` fences the write: `None` means "no row yet", `Some(r)` means "the row
-    /// is at revision `r`". A mismatch refuses with [`StoreError::RevisionConflict`] and
-    /// writes nothing, so a second writer cannot silently discard the first one's state.
-    /// A successful write assigns exactly revision 1 when `expected` is `None`, or
-    /// exactly `r + 1` when `expected` is `Some(r)`; revision exhaustion refuses without
-    /// writing. The returned value is that exact newly assigned revision. Callers may
-    /// therefore bind a staged snapshot to its publication revision before issuing the
-    /// compare-and-set.
-    fn put_service_snapshot(
-        &self,
-        operator: &OperatorPrincipal,
-        snapshot: &SealedServiceSnapshot,
-        expected: Option<SnapshotRevision>,
-    ) -> impl Future<Output = Result<SnapshotRevision, StoreError>> + Send {
-        // R8 phase 6 removes this default
-        async move {
-            let _ = (self, operator, snapshot, expected);
-            Err(StoreError::Backend {
-                reason: "the legacy sealed composite write is not supported by this store \
-                         implementation"
-                    .to_owned(),
-            })
-        }
-    }
-
+    /// The operator's authority head row and its revision, or `None` before the first commit.
     fn get_service_snapshot(
         &self,
         operator: &OperatorPrincipal,
@@ -396,38 +367,6 @@ pub trait ServiceStateStore: Send + Sync {
     /// Stores without a separate writer pool return the same handle unchanged.
     fn writer_routed(self: &std::sync::Arc<Self>) -> std::sync::Arc<Self> {
         std::sync::Arc::clone(self)
-    }
-
-    /// Atomically publish one complete service candidate and its immutable operation
-    /// result. An exact existing operation returns its original bytes and leaves the
-    /// service revision unchanged. `prune_before` is a service-proven horizon, not a
-    /// store clock decision. Contribution rows append in the same transaction, fenced by
-    /// `expected_record_count`. Existing operation replay writes nothing, including no
-    /// contribution rows. An operation identifier may name only one retained operation
-    /// key per operator; attempting to bind it to another key refuses atomically with
-    /// `RecordRefused`. Pruning is amortized: each committed write deletes up to
-    /// [`MAX_OPERATION_PURGE_PER_COMMIT`](crate::MAX_OPERATION_PURGE_PER_COMMIT) of this operator's rows older than the horizon,
-    /// oldest first, so expired rows may stay readable until a later commit drains them.
-    /// Expiry never waits for that drain to release an identifier or a key: rebinding an
-    /// id whose only binding is expired succeeds on the same commit, and an operation key
-    /// whose stored row is expired neither replays nor conflicts but commits fresh. Point
-    /// reads ([`ServiceStateStore::get_operation`],
-    /// [`ServiceStateStore::get_operation_by_id`]) do not know the horizon, so the
-    /// service filters expired rows out of what it serves.
-    fn put_service_snapshot_and_operation(
-        &self,
-        operator: &OperatorPrincipal,
-        write: ServiceOperationWrite<'_>,
-    ) -> impl Future<Output = Result<AtomicServiceOperationOutcome, StoreError>> + Send {
-        // R8 phase 6 removes this default
-        async move {
-            let _ = (self, operator, write);
-            Err(StoreError::Backend {
-                reason: "the legacy sealed composite write is not supported by this store \
-                         implementation"
-                    .to_owned(),
-            })
-        }
     }
 
     /// Read a supported operation result in the authenticated service operator's partition.
@@ -445,39 +384,6 @@ pub trait ServiceStateStore: Send + Sync {
         operation_id: &str,
     ) -> impl Future<Output = Result<Option<OperationRecord>, StoreError>> + Send;
 
-    /// Publish the complete service candidate, immutable operation result, contribution rows,
-    /// and secret-free business events as one durable effect. The default implementation delegates
-    /// writes without history; adapters publishing history override this method so a failed event
-    /// insert cannot leave a committed operation without its history.
-    ///
-    /// Judgement order is the same as the method above: an exact existing operation replays
-    /// before any history or archive is judged, then the fences, then history and archive.
-    /// A history event id that is already stored (or repeats in the batch) is
-    /// `IdempotencyConflict`. A filing for a request that already has an archive is
-    /// `IdempotencyConflict`. A decision for a request without its filing is `RecordRefused`; a
-    /// decision with the stored decision's status is convergent (the commit succeeds and the
-    /// first ruling stands); a decision with a different status is `RecordRefused`.
-    fn put_service_snapshot_and_operation_with_history(
-        &self,
-        operator: &OperatorPrincipal,
-        write: ServiceOperationWrite<'_>,
-        history: &BusinessHistoryWrite,
-    ) -> impl Future<Output = Result<AtomicServiceOperationOutcome, StoreError>> + Send {
-        // R8 phase 6 removes this default
-        async move {
-            if !history.events.is_empty() || history.registration_archive.is_some() {
-                return Err(StoreError::Backend {
-                    reason: "atomic business history is not supported by this store implementation"
-                        .to_owned(),
-                });
-            }
-            let outcome = self
-                .put_service_snapshot_and_operation(operator, write)
-                .await?;
-            Ok(outcome)
-        }
-    }
-
     /// Commit the head row, exact entity writes, token rows and an optional operation as one
     /// durable effect (design section 3, "Contract rules").
     ///
@@ -488,10 +394,31 @@ pub trait ServiceStateStore: Send + Sync {
     /// inserted token carries the new revision; entity writes are exact (`Insert` creates,
     /// `Replace` and `Delete` find exactly one row); token deletes each remove exactly one
     /// stored row, then token inserts create; then history and archive. Any refusal writes
-    /// nothing anywhere. Operation, archive and
-    /// challenge retention run as in
-    /// [`Self::put_service_snapshot_and_operation_with_history`] when an operation is present.
-    /// The store-global journal is not appended to.
+    /// nothing anywhere. The store-global journal is not appended to.
+    ///
+    /// When an operation rides the commit: an exact existing operation returns its original
+    /// bytes and leaves the head revision unchanged, writing nothing, including no
+    /// contribution rows. `prune_before` is a service-proven horizon, not a store clock
+    /// decision. Contribution rows append in the same transaction, fenced by
+    /// `expected_record_count`. An operation identifier may name only one retained operation
+    /// key per operator; binding it to another key refuses atomically with `RecordRefused`.
+    /// Pruning is amortized: each committed write deletes up to
+    /// [`MAX_OPERATION_PURGE_PER_COMMIT`](crate::MAX_OPERATION_PURGE_PER_COMMIT) of this
+    /// operator's rows older than the horizon, oldest first, so expired rows may stay readable
+    /// until a later commit drains them. Expiry never waits for that drain to release an
+    /// identifier or a key: rebinding an id whose only binding is expired succeeds on the same
+    /// commit, and an operation key whose stored row is expired neither replays nor conflicts
+    /// but commits fresh. Point reads ([`ServiceStateStore::get_operation`],
+    /// [`ServiceStateStore::get_operation_by_id`]) do not know the horizon, so the service
+    /// filters expired rows out of what it serves. Expired registration archives and status
+    /// challenges of this operator are purged in the same bounded way.
+    ///
+    /// History and archive are judged after replay and the fences. A history event id that is
+    /// already stored (or repeats in the batch) is `IdempotencyConflict`. A filing for a
+    /// request that already has an archive is `IdempotencyConflict`. A decision for a request
+    /// without its filing is `RecordRefused`; a decision with the stored decision's status is
+    /// convergent (the commit succeeds and the first ruling stands); a decision with a
+    /// different status is `RecordRefused`.
     fn commit_authority(
         &self,
         operator: &OperatorPrincipal,
@@ -1207,86 +1134,6 @@ mod tests {
         assert!(matches!(
             crate::check_registration_archive(&archive),
             Err(StoreError::RecordRefused { .. })
-        ));
-    }
-
-    /// A store that implements only the required reads: every legacy sealed-composite write
-    /// falls through to the refusing defaults, so implementors may drop their legacy impls.
-    struct ReadOnlyStore;
-
-    impl ServiceStateStore for ReadOnlyStore {
-        async fn get_service_snapshot(
-            &self,
-            _: &ratahq_engine::OperatorPrincipal,
-        ) -> Result<Option<StoredServiceSnapshot>, StoreError> {
-            Ok(None)
-        }
-
-        async fn get_operation(
-            &self,
-            _: &ratahq_engine::OperatorPrincipal,
-            _: &OperationKey,
-        ) -> Result<Option<OperationRecord>, StoreError> {
-            Ok(None)
-        }
-
-        async fn get_operation_by_id(
-            &self,
-            _: &ratahq_engine::OperatorPrincipal,
-            _: &str,
-        ) -> Result<Option<OperationRecord>, StoreError> {
-            Ok(None)
-        }
-
-        async fn business_history_detail(
-            &self,
-            _: &ratahq_engine::OperatorPrincipal,
-            _: &HistoryScope,
-            _: &str,
-            _: u64,
-        ) -> Result<Option<BusinessHistoryEvent>, StoreError> {
-            Ok(None)
-        }
-    }
-
-    #[tokio::test]
-    async fn legacy_composite_writes_refuse_by_default() {
-        let store = ReadOnlyStore;
-        let operator = ratahq_engine::OperatorPrincipal::new("operator-default").unwrap();
-        let snapshot = SealedServiceSnapshot {
-            snapshot_bytes: b"head".to_vec(),
-        };
-        let operation = crate::conformance::support::operation("default", "default", 'a', 1);
-        let write = ServiceOperationWrite {
-            snapshot: &snapshot,
-            expected: SnapshotRevision(1),
-            operation: &operation,
-            prune_before_unix_seconds: 0,
-            records: &[],
-            expected_record_count: 0,
-        };
-        let legacy = |error: &StoreError| {
-            matches!(error, StoreError::Backend { reason }
-                if reason.contains("legacy sealed composite write is not supported"))
-        };
-        assert!(legacy(
-            &store
-                .put_service_snapshot(&operator, &snapshot, None)
-                .await
-                .unwrap_err()
-        ));
-        assert!(legacy(
-            &store
-                .put_service_snapshot_and_operation(&operator, write)
-                .await
-                .unwrap_err()
-        ));
-        let history = crate::conformance::support::no_history();
-        assert!(legacy(
-            &store
-                .put_service_snapshot_and_operation_with_history(&operator, write, &history)
-                .await
-                .unwrap_err()
         ));
     }
 }

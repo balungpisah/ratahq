@@ -108,9 +108,8 @@ pub struct TokenRow {
     pub row_mac: [u8; AUTHORITY_ROW_MAC_BYTES],
 }
 
-/// The operation receipt and everything that rides with it, exactly as
-/// [`ServiceStateStore::put_service_snapshot_and_operation_with_history`](crate::ServiceStateStore::put_service_snapshot_and_operation_with_history)
-/// takes them.
+/// The operation receipt and everything that rides with it in one
+/// [`ServiceStateStore::commit_authority`](crate::ServiceStateStore::commit_authority).
 #[derive(Clone, Copy, Debug)]
 pub struct OperationCommit<'a> {
     pub operation: &'a OperationRecord,

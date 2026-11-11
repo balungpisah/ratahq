@@ -1,20 +1,19 @@
 use ratahq_engine::OperatorPrincipal;
 
-use super::{InMemoryStore, MemoryOperation, State, append};
+use super::{InMemoryStore, MemoryOperation, State};
 use crate::{
     AtomicServiceOperationOutcome, AuthorityCommit, AuthorityEntityPage, AuthoritySnapshot,
     AuthoritySnapshotLimits, AuthoritySnapshotRead, AuthorityStartProbe, AuthorityTokenPage,
-    BusinessHistoryEvent, BusinessHistoryPage, BusinessHistoryQuery, BusinessHistoryWrite,
-    ContributionRecordKind, ContributionRecordWrite, EntityKey, EntityWrite,
-    MAX_AUXILIARY_PURGE_PER_COMMIT, MAX_BUSINESS_HISTORY_SCAN_WINDOW,
-    MAX_OPERATION_HISTORY_BACKFILL_PAGE, MAX_OPERATION_PURGE_PER_COMMIT, MAX_STORE_KEY_BYTES,
-    OperationCommit, OperationKey, OperationRecord, RegistrationArchiveRecord,
-    SealedServiceSnapshot, ServiceOperationWrite, ServiceStateStore, SnapshotRevision,
-    StatusChallengeRecord, StoreError, StoreEvent, StoredContributionRecord, StoredServiceSnapshot,
-    SubjectSessionRecord, TokenRow, authority_write_miss, bytes_sha256, check_authority_commit,
-    check_authority_page_limit, check_authority_revisions, check_business_history_event,
-    check_business_history_query, check_contribution_batch, check_entity_key, check_history_scope,
-    check_operation, check_operation_key, check_registration_archive,
+    BusinessHistoryEvent, BusinessHistoryPage, BusinessHistoryQuery, ContributionRecordKind,
+    ContributionRecordWrite, EntityKey, EntityWrite, MAX_AUXILIARY_PURGE_PER_COMMIT,
+    MAX_BUSINESS_HISTORY_SCAN_WINDOW, MAX_OPERATION_HISTORY_BACKFILL_PAGE,
+    MAX_OPERATION_PURGE_PER_COMMIT, MAX_STORE_KEY_BYTES, OperationCommit, OperationKey,
+    OperationRecord, RegistrationArchiveRecord, SealedServiceSnapshot, ServiceStateStore,
+    SnapshotRevision, StatusChallengeRecord, StoreError, StoredContributionRecord,
+    StoredServiceSnapshot, SubjectSessionRecord, TokenRow, authority_write_miss, bytes_sha256,
+    check_authority_commit, check_authority_page_limit, check_authority_revisions,
+    check_business_history_event, check_business_history_query, check_entity_key,
+    check_history_scope, check_operation_key, check_registration_archive,
     check_sealed_service_snapshot, check_status_challenge, check_store_key, check_subject_session,
     check_subject_session_revocation_reason, check_token_verifier,
     contribution_chain_genesis_sha256, contribution_chain_step_sha256, contribution_kind_tag,
@@ -25,53 +24,6 @@ use std::collections::BTreeMap;
 use std::ops::Bound;
 
 impl ServiceStateStore for InMemoryStore {
-    async fn put_service_snapshot(
-        &self,
-        operator: &OperatorPrincipal,
-        snapshot: &SealedServiceSnapshot,
-        expected: Option<SnapshotRevision>,
-    ) -> Result<SnapshotRevision, StoreError> {
-        check_sealed_service_snapshot(snapshot)?;
-        let digest = bytes_sha256(&snapshot.snapshot_bytes);
-        let recorded_at = self.now_unix_seconds()?;
-        let operator = operator.to_string();
-        self.with_state(|state| {
-            let current = state
-                .service_snapshots
-                .get(&operator)
-                .map(|stored| stored.revision);
-            if current != expected {
-                return Err(StoreError::RevisionConflict {
-                    expected: expected.map(|revision| revision.0),
-                    found: current.map(|revision| revision.0),
-                });
-            }
-            let next = SnapshotRevision(
-                current
-                    .map_or(Some(1), |revision| revision.0.checked_add(1))
-                    .ok_or_else(|| StoreError::Backend {
-                        reason: "service snapshot revision numbering is exhausted".to_owned(),
-                    })?,
-            );
-            state.service_snapshots.insert(
-                operator.clone(),
-                StoredServiceSnapshot {
-                    snapshot: snapshot.clone(),
-                    revision: next,
-                },
-            );
-            append(
-                state,
-                recorded_at,
-                StoreEvent::ServiceSnapshotReplaced {
-                    operator_principal: operator,
-                    service_snapshot_sha256: digest,
-                },
-            );
-            Ok(next)
-        })?
-    }
-
     async fn get_service_snapshot(
         &self,
         operator: &OperatorPrincipal,
@@ -83,29 +35,6 @@ impl ServiceStateStore for InMemoryStore {
             }
             Ok(stored.cloned())
         })?
-    }
-
-    async fn put_service_snapshot_and_operation(
-        &self,
-        operator: &OperatorPrincipal,
-        write: ServiceOperationWrite<'_>,
-    ) -> Result<AtomicServiceOperationOutcome, StoreError> {
-        let empty_history = BusinessHistoryWrite {
-            events: Vec::new(),
-            retention_before_unix_seconds: 0,
-            registration_archive: None,
-        };
-        self.put_service_snapshot_and_operation_with_history(operator, write, &empty_history)
-            .await
-    }
-
-    async fn put_service_snapshot_and_operation_with_history(
-        &self,
-        operator: &OperatorPrincipal,
-        write: ServiceOperationWrite<'_>,
-        history: &BusinessHistoryWrite,
-    ) -> Result<AtomicServiceOperationOutcome, StoreError> {
-        commit_service_operation_with_history(self, operator, write, history)
     }
 
     async fn commit_authority(
@@ -724,64 +653,6 @@ impl ServiceStateStore for InMemoryStore {
                 .transpose()
         })?
     }
-}
-
-/// One atomic service commit, in the contract's judgement order: input gates, exact replay,
-/// fences, then preflight and writes on a complete candidate that is published only when every
-/// step succeeded. The candidate clone models the PostgreSQL transaction: a late refusal
-/// cannot leave operation, snapshot, ledger, archive or history partially advanced.
-pub(super) fn commit_service_operation_with_history(
-    store: &InMemoryStore,
-    operator: &OperatorPrincipal,
-    write: ServiceOperationWrite<'_>,
-    history: &BusinessHistoryWrite,
-) -> Result<AtomicServiceOperationOutcome, StoreError> {
-    let ServiceOperationWrite {
-        snapshot,
-        expected,
-        operation,
-        prune_before_unix_seconds,
-        records,
-        expected_record_count,
-    } = write;
-    check_sealed_service_snapshot(snapshot)?;
-    check_operation(operation)?;
-    check_contribution_batch(records)?;
-    for event in &history.events {
-        check_business_history_event(event)?;
-    }
-    if let Some(archive) = &history.registration_archive {
-        check_registration_archive(archive)?;
-    }
-    let parts = OperationCommit {
-        operation,
-        prune_before_unix_seconds,
-        records,
-        expected_record_count,
-        history,
-    };
-    let operator = operator.to_string();
-    let recorded_at = store.now_unix_seconds()?;
-    store.with_state(|base| {
-        if let Some(outcome) = replay(base, &operator, operation, prune_before_unix_seconds)? {
-            return Ok(outcome);
-        }
-        let mut state = base.clone();
-        let next = fence(&state, &operator, Some(expected))?;
-        let additions = prepare_operation(&mut state, &operator, &parts)?;
-        apply_operation(&mut state, &operator, &parts, additions, next, recorded_at)?;
-        write_head(&mut state, &operator, snapshot, next);
-        append(
-            &mut state,
-            recorded_at,
-            StoreEvent::ServiceSnapshotReplaced {
-                operator_principal: operator,
-                service_snapshot_sha256: bytes_sha256(&snapshot.snapshot_bytes),
-            },
-        );
-        *base = state;
-        Ok(AtomicServiceOperationOutcome::Committed { revision: next })
-    })?
 }
 
 /// [`ServiceStateStore::commit_authority`] on a candidate clone, in the same judgement order

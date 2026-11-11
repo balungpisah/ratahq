@@ -518,7 +518,7 @@ pub trait EvidenceV2Store: Send + Sync {
     /// Cryptographic verification stays with the owning service.
     ///
     /// `expected` fences the write exactly like
-    /// [`ServiceStateStore::put_service_snapshot`](crate::ServiceStateStore::put_service_snapshot): `None` means "no row yet", `Some(r)`
+    /// [`ServiceStateStore::commit_authority`](crate::ServiceStateStore::commit_authority) fences the head: `None` means "no row yet", `Some(r)`
     /// means "the row is at revision `r`". A mismatch refuses with
     /// [`StoreError::RevisionConflict`] and writes nothing, and the comparison happens
     /// inside the same store transaction as the write, so a second publisher cannot
