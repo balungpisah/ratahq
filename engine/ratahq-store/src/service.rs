@@ -372,7 +372,17 @@ pub trait ServiceStateStore: Send + Sync {
         operator: &OperatorPrincipal,
         snapshot: &SealedServiceSnapshot,
         expected: Option<SnapshotRevision>,
-    ) -> impl Future<Output = Result<SnapshotRevision, StoreError>> + Send;
+    ) -> impl Future<Output = Result<SnapshotRevision, StoreError>> + Send {
+        // R8 phase 6 removes this default
+        async move {
+            let _ = (self, operator, snapshot, expected);
+            Err(StoreError::Backend {
+                reason: "the legacy sealed composite write is not supported by this store \
+                         implementation"
+                    .to_owned(),
+            })
+        }
+    }
 
     fn get_service_snapshot(
         &self,
@@ -408,7 +418,17 @@ pub trait ServiceStateStore: Send + Sync {
         &self,
         operator: &OperatorPrincipal,
         write: ServiceOperationWrite<'_>,
-    ) -> impl Future<Output = Result<AtomicServiceOperationOutcome, StoreError>> + Send;
+    ) -> impl Future<Output = Result<AtomicServiceOperationOutcome, StoreError>> + Send {
+        // R8 phase 6 removes this default
+        async move {
+            let _ = (self, operator, write);
+            Err(StoreError::Backend {
+                reason: "the legacy sealed composite write is not supported by this store \
+                         implementation"
+                    .to_owned(),
+            })
+        }
+    }
 
     /// Read a supported operation result in the authenticated service operator's partition.
     fn get_operation(
@@ -443,6 +463,7 @@ pub trait ServiceStateStore: Send + Sync {
         write: ServiceOperationWrite<'_>,
         history: &BusinessHistoryWrite,
     ) -> impl Future<Output = Result<AtomicServiceOperationOutcome, StoreError>> + Send {
+        // R8 phase 6 removes this default
         async move {
             if !history.events.is_empty() || history.registration_archive.is_some() {
                 return Err(StoreError::Backend {
@@ -1186,6 +1207,86 @@ mod tests {
         assert!(matches!(
             crate::check_registration_archive(&archive),
             Err(StoreError::RecordRefused { .. })
+        ));
+    }
+
+    /// A store that implements only the required reads: every legacy sealed-composite write
+    /// falls through to the refusing defaults, so implementors may drop their legacy impls.
+    struct ReadOnlyStore;
+
+    impl ServiceStateStore for ReadOnlyStore {
+        async fn get_service_snapshot(
+            &self,
+            _: &ratahq_engine::OperatorPrincipal,
+        ) -> Result<Option<StoredServiceSnapshot>, StoreError> {
+            Ok(None)
+        }
+
+        async fn get_operation(
+            &self,
+            _: &ratahq_engine::OperatorPrincipal,
+            _: &OperationKey,
+        ) -> Result<Option<OperationRecord>, StoreError> {
+            Ok(None)
+        }
+
+        async fn get_operation_by_id(
+            &self,
+            _: &ratahq_engine::OperatorPrincipal,
+            _: &str,
+        ) -> Result<Option<OperationRecord>, StoreError> {
+            Ok(None)
+        }
+
+        async fn business_history_detail(
+            &self,
+            _: &ratahq_engine::OperatorPrincipal,
+            _: &HistoryScope,
+            _: &str,
+            _: u64,
+        ) -> Result<Option<BusinessHistoryEvent>, StoreError> {
+            Ok(None)
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_composite_writes_refuse_by_default() {
+        let store = ReadOnlyStore;
+        let operator = ratahq_engine::OperatorPrincipal::new("operator-default").unwrap();
+        let snapshot = SealedServiceSnapshot {
+            snapshot_bytes: b"head".to_vec(),
+        };
+        let operation = crate::conformance::support::operation("default", "default", 'a', 1);
+        let write = ServiceOperationWrite {
+            snapshot: &snapshot,
+            expected: SnapshotRevision(1),
+            operation: &operation,
+            prune_before_unix_seconds: 0,
+            records: &[],
+            expected_record_count: 0,
+        };
+        let legacy = |error: &StoreError| {
+            matches!(error, StoreError::Backend { reason }
+                if reason.contains("legacy sealed composite write is not supported"))
+        };
+        assert!(legacy(
+            &store
+                .put_service_snapshot(&operator, &snapshot, None)
+                .await
+                .unwrap_err()
+        ));
+        assert!(legacy(
+            &store
+                .put_service_snapshot_and_operation(&operator, write)
+                .await
+                .unwrap_err()
+        ));
+        let history = crate::conformance::support::no_history();
+        assert!(legacy(
+            &store
+                .put_service_snapshot_and_operation_with_history(&operator, write, &history)
+                .await
+                .unwrap_err()
         ));
     }
 }
