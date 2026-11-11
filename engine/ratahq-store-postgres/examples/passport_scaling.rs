@@ -4,11 +4,11 @@
 
 use ratahq_engine::OperatorPrincipal;
 use ratahq_store::{
-    AtomicServiceOperationOutcome, ContributionLedgerStore, ContributionProjectionCounts,
-    ContributionProjectionFields, ContributionProjectionPage, ContributionProjectionQuery,
-    ContributionProjectionState, ContributionRecordKind, ContributionRecordWrite, OperationKey,
-    OperationRecord, SealedServiceSnapshot, ServiceOperationWrite, ServiceStateStore,
-    SnapshotRevision, bytes_sha256,
+    AtomicServiceOperationOutcome, AuthorityCommit, BusinessHistoryWrite, ContributionLedgerStore,
+    ContributionProjectionCounts, ContributionProjectionFields, ContributionProjectionPage,
+    ContributionProjectionQuery, ContributionProjectionState, ContributionRecordKind,
+    ContributionRecordWrite, OperationCommit, OperationKey, OperationRecord, SealedServiceSnapshot,
+    ServiceStateStore, SnapshotRevision, bytes_sha256,
 };
 use ratahq_store_postgres::PostgresStore;
 use serde_json::{Value, json};
@@ -218,6 +218,13 @@ fn claim(
     }
 }
 
+/// An opaque head: the store does not interpret it, and authority commits carry no rows here.
+fn benchmark_head() -> SealedServiceSnapshot {
+    SealedServiceSnapshot {
+        snapshot_bytes: b"opaque-store-benchmark-snapshot".to_vec(),
+    }
+}
+
 struct Writer {
     store: PostgresStore,
     operator: OperatorPrincipal,
@@ -247,17 +254,25 @@ impl Writer {
         };
         let result = self
             .store
-            .put_service_snapshot_and_operation(
+            .commit_authority(
                 &self.operator,
-                ServiceOperationWrite {
-                    snapshot: &SealedServiceSnapshot {
-                        snapshot_bytes: b"opaque-store-benchmark-snapshot".to_vec(),
-                    },
-                    expected: self.revision,
-                    operation: &operation,
-                    prune_before_unix_seconds: 0,
-                    records,
-                    expected_record_count: self.records,
+                AuthorityCommit {
+                    head: &benchmark_head(),
+                    expected: Some(self.revision),
+                    entities: &[],
+                    token_inserts: &[],
+                    token_deletes: &[],
+                    operation: Some(OperationCommit {
+                        operation: &operation,
+                        prune_before_unix_seconds: 0,
+                        records,
+                        expected_record_count: self.records,
+                        history: &BusinessHistoryWrite {
+                            events: Vec::new(),
+                            retention_before_unix_seconds: 0,
+                            registration_archive: None,
+                        },
+                    }),
                 },
             )
             .await?;
@@ -740,15 +755,22 @@ async fn run(
     options: &Options,
 ) -> Result<Value> {
     let operator = OperatorPrincipal::new("operator-passport-scaling")?;
-    let revision = store
-        .put_service_snapshot(
+    let genesis = store
+        .commit_authority(
             &operator,
-            &SealedServiceSnapshot {
-                snapshot_bytes: b"opaque-store-benchmark-snapshot".to_vec(),
+            AuthorityCommit {
+                head: &benchmark_head(),
+                expected: None,
+                entities: &[],
+                token_inserts: &[],
+                token_deletes: &[],
+                operation: None,
             },
-            None,
         )
         .await?;
+    let AtomicServiceOperationOutcome::Committed { revision } = genesis else {
+        return Err(failure("genesis head publication replayed"));
+    };
     let mut writer = Writer {
         store,
         operator,
