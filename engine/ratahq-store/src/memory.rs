@@ -174,6 +174,27 @@ impl InMemoryStore {
         })?
     }
 
+    /// Test seam for the revision ceiling: move one operator's stored head to `revision` in place,
+    /// keeping its bytes, as no sequence of commits can in a test. Refuses when no head is
+    /// stored. The PostgreSQL tests reach the same state with raw SQL.
+    #[doc(hidden)]
+    pub fn set_service_snapshot_revision_for_test(
+        &self,
+        operator: &OperatorPrincipal,
+        revision: u64,
+    ) -> Result<(), StoreError> {
+        self.with_state(|state| {
+            let stored = state
+                .service_snapshots
+                .get_mut(operator.as_str())
+                .ok_or_else(|| StoreError::RecordRefused {
+                    reason: "no stored head to move".to_owned(),
+                })?;
+            stored.revision = crate::SnapshotRevision(revision);
+            Ok(())
+        })?
+    }
+
     /// Test seam for rebuild-hardening: overwrite one stored evidence record's payload bytes and
     /// recompute its digest witness and delivery binding consistently, bypassing immutability, so
     /// a rebuild in another crate can be driven against tampered durable truth that still

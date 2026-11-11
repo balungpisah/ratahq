@@ -1044,6 +1044,152 @@ async fn load_refuses_an_operation_receipt_above_the_head_revision() {
     assert!(detail.contains("revision 4"), "{detail}");
 }
 
+/// The check-then-read race of the F4 probe, receipt leg (existing head). The first probe runs
+/// while the store is at revision 3; then the onboarding commits revision 4 with its receipt and
+/// history row, and a partial rollback restores the head, entity and token rows of revision 3,
+/// deletes the newer history and keeps the revision-4 receipt, all before start-up reads the
+/// head. Every page then reports revision 3. A probe read only before the head would pass; the
+/// deciding probe runs after the last page and must refuse `operation-revision`.
+#[tokio::test]
+async fn a_receipt_that_appears_after_the_first_probe_refuses_the_start() {
+    let (store, pending, token) = pending_onboarding().await;
+    let operator = OperatorPrincipal::new(OPERATOR).unwrap();
+    let before = probe(&store.inner).await;
+    let mut service = PersistedService::start(config(), store.clone())
+        .await
+        .unwrap();
+    service
+        .onboard_workload(&token, onboarding_command(), NOW)
+        .await
+        .unwrap();
+    drop(service);
+    store
+        .inner
+        .remove_business_history_above_for_test(&operator, 3)
+        .unwrap();
+    assert_eq!(
+        probe(&store.inner).await.operation_max_revision,
+        Some(SnapshotRevision(4))
+    );
+    store
+        .fault
+        .lock()
+        .unwrap()
+        .scripted_probes
+        .push_back(before);
+    let detail = assert_presented_refusal(&store, pending, "operation-revision").await;
+    assert!(detail.contains("revision 4"), "{detail}");
+}
+
+/// The same race, history leg: the rollback keeps the revision-4 history row as well. The first
+/// probe saw revision 3; the deciding probe after the last page refuses `history-revision`.
+#[tokio::test]
+async fn history_that_appears_after_the_first_probe_refuses_the_start() {
+    let (store, pending, token) = pending_onboarding().await;
+    let before = probe(&store.inner).await;
+    let mut service = PersistedService::start(config(), store.clone())
+        .await
+        .unwrap();
+    service
+        .onboard_workload(&token, onboarding_command(), NOW)
+        .await
+        .unwrap();
+    drop(service);
+    assert_eq!(
+        probe(&store.inner).await.business_history_max_revision,
+        Some(SnapshotRevision(4))
+    );
+    store
+        .fault
+        .lock()
+        .unwrap()
+        .scripted_probes
+        .push_back(before);
+    let detail = assert_presented_refusal(&store, pending, "history-revision").await;
+    assert!(detail.contains("revision 4"), "{detail}");
+}
+
+/// No false refusal: a legitimate commit that lands after the last page and before the deciding
+/// probe leaves a receipt and history above the head the pages reported. Re-reading the head
+/// shows it moved, so the load restarts from the new head and starts cleanly.
+#[tokio::test]
+async fn a_commit_between_the_last_page_and_the_deciding_probe_restarts_the_load() {
+    let (store, pending, token) = pending_onboarding().await;
+    let before = probe(&store.inner).await;
+    let mut service = PersistedService::start(config(), store.clone())
+        .await
+        .unwrap();
+    service
+        .onboard_workload(&token, onboarding_command(), NOW)
+        .await
+        .unwrap();
+    drop(service);
+    {
+        let mut fault = store.fault.lock().unwrap();
+        fault.reads.clear();
+        fault.load_attempts = 0;
+        // Start-up first sees revision 3 (probe and pages); the commit to revision 4 lands just
+        // before the second probe, the one after the last page.
+        fault.current = Some(pending);
+        fault.scripted_probes.push_back(before);
+        fault.release_view_at_probe = Some(2);
+    }
+    let started = PersistedService::start(config(), store.clone())
+        .await
+        .unwrap();
+    assert_eq!(started.revision(), Some(SnapshotRevision(4)));
+    let fault = store.fault.lock().unwrap();
+    assert_eq!(
+        fault.load_attempts, 2,
+        "the moved head restarted the load once"
+    );
+    assert_eq!(fault.reads.last(), Some(&"probe"), "{:?}", fault.reads);
+}
+
+/// The race on the absent-head path: the first probe sees an empty store; a receipt appears
+/// (a concurrent onboarding, then a rollback that removed the head, the authority rows and the
+/// history but kept the receipt) before the head read returns nothing. The deciding probe runs
+/// after the head and emptiness reads and refuses `receipts-without-snapshot`.
+#[tokio::test]
+async fn a_receipt_that_appears_after_the_first_probe_refuses_a_headless_start() {
+    let (store, _) = persisted().await;
+    let mut service = PersistedService::start(config(), store.clone())
+        .await
+        .unwrap();
+    service
+        .commit_operation_receipt_for_test(OperationRecord {
+            key: OperationKey {
+                client_id: "manager".to_owned(),
+                application_id: APPLICATION.to_owned(),
+                tenant_id: TENANT.to_owned(),
+                api_major: "v1".to_owned(),
+                operation_kind: "consumer-submission".to_owned(),
+                idempotency_key: "f4-race-receipt-without-snapshot".to_owned(),
+            },
+            operation_id: "f4-race-receipt-operation".to_owned(),
+            semantic_fingerprint_sha256: format!("sha256:{}", "ab".repeat(32)),
+            created_at_unix_seconds: NOW,
+            result_bytes: b"{}".to_vec(),
+        })
+        .await
+        .unwrap();
+    drop(service);
+    let probed = probe(&store.inner).await;
+    assert!(probed.has_operations && !probed.has_business_history);
+    store
+        .fault
+        .lock()
+        .unwrap()
+        .scripted_probes
+        .push_back(ratahq_store::AuthorityStartProbe::default());
+    let headless = AuthoritySnapshot {
+        head: None,
+        entities: Vec::new(),
+        tokens: Vec::new(),
+    };
+    assert_presented_refusal(&store, headless, "receipts-without-snapshot").await;
+}
+
 /// Controls for the receipt check: a receipt at the head revision is the ordinary state after
 /// a commit and starts; once a later commit moves the head past it, it is below the head and
 /// still starts.
@@ -1258,6 +1404,12 @@ struct Fault {
     reads: Vec<&'static str>,
     /// The next `commit_authority` lands and then reports an unknown outcome.
     lose_next_ack: bool,
+    /// Probe answers to give, in order, instead of the store's: a probe that ran before a
+    /// concurrent commit or a rollback the later reads then see.
+    scripted_probes: VecDeque<ratahq_store::AuthorityStartProbe>,
+    /// At this probe call (1-based), first drop `current`: a commit lands between the last page
+    /// read and this probe, and every later read sees the store's own state.
+    release_view_at_probe: Option<usize>,
 }
 
 #[derive(Clone)]
@@ -1444,7 +1596,17 @@ impl ServiceStateStore for FaultStore {
         &self,
         operator: &OperatorPrincipal,
     ) -> Result<ratahq_store::AuthorityStartProbe, StoreError> {
-        self.fault.lock().unwrap().reads.push("probe");
+        {
+            let mut fault = self.fault.lock().unwrap();
+            fault.reads.push("probe");
+            let calls = fault.reads.iter().filter(|read| **read == "probe").count();
+            if fault.release_view_at_probe == Some(calls) {
+                fault.current = None;
+            }
+            if let Some(scripted) = fault.scripted_probes.pop_front() {
+                return Ok(scripted);
+            }
+        }
         self.inner.authority_start_probe(operator).await
     }
     async fn authority_snapshot(

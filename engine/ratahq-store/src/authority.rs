@@ -220,10 +220,19 @@ fn check_entity_coordinates(collection: &str, entity_key: &str) -> Result<(), St
     check_text(entity_key, MAX_ENTITY_KEY_BYTES, "authority entity key")
 }
 
+/// The revision migration 0011 stamps on every operation receipt stored before it: the largest
+/// PostgreSQL `BIGINT`. It is reserved for that meaning and is above every revision a commit can
+/// assign ([`MAX_AUTHORITY_REVISION`]), so start-up refuses such a receipt whatever the head.
+pub const UNVERSIONED_OPERATION_REVISION: u64 = i64::MAX as u64;
+
+/// The highest revision a commit may assign: one below [`UNVERSIONED_OPERATION_REVISION`], so a
+/// head never ties the reserved stamp. A commit past it is refused as exhausted numbering.
+pub const MAX_AUTHORITY_REVISION: u64 = UNVERSIONED_OPERATION_REVISION - 1;
+
 fn check_positive_revision(revision: SnapshotRevision, label: &str) -> Result<(), StoreError> {
-    if revision.0 == 0 || revision.0 > i64::MAX as u64 {
+    if revision.0 == 0 || revision.0 > MAX_AUTHORITY_REVISION {
         return refused(format!(
-            "{label} must be positive and PostgreSQL-representable"
+            "{label} must be positive and at most {MAX_AUTHORITY_REVISION}"
         ));
     }
     Ok(())
@@ -377,6 +386,7 @@ pub fn next_authority_revision(
         Some(revision) => revision
             .0
             .checked_add(1)
+            .filter(|next| *next <= MAX_AUTHORITY_REVISION)
             .map(SnapshotRevision)
             .ok_or_else(|| StoreError::Backend {
                 reason: "service snapshot revision numbering is exhausted".to_owned(),
@@ -430,6 +440,32 @@ pub fn authority_write_miss(kind: &str, expected: usize, affected: u64) -> Store
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The ceiling is one below the reserved pre-0011 receipt stamp: the last admissible commit
+    /// reaches it, the next is exhausted numbering, and no commit assigns the stamp itself.
+    #[test]
+    fn no_commit_assigns_the_reserved_receipt_revision() {
+        assert_eq!(UNVERSIONED_OPERATION_REVISION, i64::MAX as u64);
+        assert_eq!(
+            next_authority_revision(Some(SnapshotRevision(MAX_AUTHORITY_REVISION - 1))),
+            Ok(SnapshotRevision(MAX_AUTHORITY_REVISION))
+        );
+        for at in [
+            MAX_AUTHORITY_REVISION,
+            UNVERSIONED_OPERATION_REVISION,
+            u64::MAX,
+        ] {
+            assert!(matches!(
+                next_authority_revision(Some(SnapshotRevision(at))),
+                Err(StoreError::Backend { ref reason }) if reason.contains("exhausted")
+            ));
+        }
+        assert!(check_positive_revision(SnapshotRevision(MAX_AUTHORITY_REVISION), "row").is_ok());
+        assert!(
+            check_positive_revision(SnapshotRevision(UNVERSIONED_OPERATION_REVISION), "row")
+                .is_err()
+        );
+    }
 
     fn head(len: usize) -> SealedServiceSnapshot {
         SealedServiceSnapshot {

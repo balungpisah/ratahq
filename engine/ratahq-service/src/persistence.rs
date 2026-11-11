@@ -2482,12 +2482,15 @@ impl<S: Store> PersistedService<S> {
         let mut service = RataHqService::start(config)?;
         crate::authority_rows::integrity_keys(service.core.custody())?;
 
-        // F4 probe first, head second. Every writer stamps a history row with the head revision
-        // it commits or reads in the same transaction, and writes a receipt only with a head,
-        // stamped by the store with the revision of the commit that writes it; the head
-        // revision never decreases. So whatever the probe sees is at or below every
-        // head read after it, and a concurrent commit cannot turn into a false refusal; a row
-        // above the head that existed before start is always seen.
+        // F4 (design section 12). An early probe, read before the head, refuses cheaply: every
+        // writer stamps a history row and a receipt with the revision of the commit that writes
+        // it, in that commit, and the head revision never decreases, so a row the early probe
+        // sees above a head read after it was there before start. It cannot see a row written
+        // between it and the reads that follow, so the deciding probe is the last store read
+        // of an accepted attempt (`load_authority`, `refuse_headless_durable_state`): every
+        // receipt or history row present when that final probe runs, which is after the last
+        // page read, is at or below the verified head, or the start refuses. A change after the
+        // final probe is outside the start-up check.
         let probe = store
             .authority_start_probe(&operator)
             .await
@@ -2496,17 +2499,28 @@ impl<S: Store> PersistedService<S> {
             .get_service_snapshot(&operator)
             .await
             .map_err(head_unreadable)?;
+        let stored = match stored {
+            Some(stored) => Some((stored, 1)),
+            None => refuse_headless_durable_state(&store, &operator, probe)
+                .await?
+                .map(|appeared| (appeared, 2)),
+        };
         let (revision, authority) = match stored {
-            Some(stored) => {
-                let loaded =
-                    load_authority(&store, &service, &operator, &handle_key, stored, probe).await?;
+            Some((stored, attempt)) => {
+                let loaded = load_authority(
+                    &store,
+                    &service,
+                    &operator,
+                    &handle_key,
+                    stored,
+                    probe,
+                    attempt,
+                )
+                .await?;
                 service.install_loaded_components(loaded.components);
                 (Some(loaded.revision), loaded.state)
             }
-            None => {
-                refuse_headless_durable_state(&store, &operator, probe).await?;
-                (None, crate::authority_rows::AuthorityState::empty())
-            }
+            None => (None, crate::authority_rows::AuthorityState::empty()),
         };
         #[cfg(not(any(test, feature = "authority-shadow-oracle")))]
         let _ = handle_key;
@@ -3695,9 +3709,12 @@ impl<S: Store> PersistedService<S> {
             detail: "a complete service command cannot be staged without a durable revision"
                 .to_owned(),
         })?;
+        // The store assigns at most `MAX_AUTHORITY_REVISION`; the revision above it is the
+        // reserved stamp of pre-0011 receipts, so the service refuses the same step early.
         let candidate_revision = current_revision
             .0
             .checked_add(1)
+            .filter(|next| *next <= ratahq_store::MAX_AUTHORITY_REVISION)
             .map(SnapshotRevision)
             .ok_or_else(|| ServiceError::PersistenceFailed {
                 detail: format!("durable revision {current_revision} cannot be advanced"),
@@ -4420,43 +4437,74 @@ async fn authority_rows_exist(
 /// The fresh-store rule of design section 5, step 1 (absent head): no entity row, token row,
 /// contribution record, operation receipt or business-history row may exist without a head
 /// (section 12, F4).
+///
+/// The deciding probe is read after the contribution and authority-row reads, as the last
+/// read of a fresh start; `early` (read before the head) refuses as well. A refusal re-reads
+/// the head first: a head that appeared since is a moved store, returned so the caller loads
+/// it (as a second load attempt); with the head still absent the refusal stands. `Ok(None)`
+/// starts a fresh service.
 async fn refuse_headless_durable_state(
     store: &impl Store,
     operator: &ratahq_engine::OperatorPrincipal,
-    probe: ratahq_store::AuthorityStartProbe,
-) -> Result<(), ServiceError> {
+    early: ratahq_store::AuthorityStartProbe,
+) -> Result<Option<ratahq_store::StoredServiceSnapshot>, ServiceError> {
+    let Some(refusal) = headless_refusal(store, operator, early).await? else {
+        return Ok(None);
+    };
+    match store
+        .get_service_snapshot(operator)
+        .await
+        .map_err(head_unreadable)?
+    {
+        Some(appeared) => Ok(Some(appeared)),
+        None => Err(refusal),
+    }
+}
+
+/// What durable state exists without a head, judged in a fixed order; the final probe is the
+/// last read.
+async fn headless_refusal(
+    store: &impl Store,
+    operator: &ratahq_engine::OperatorPrincipal,
+    early: ratahq_store::AuthorityStartProbe,
+) -> Result<Option<ServiceError>, ServiceError> {
     if load_contribution_chain_head(store, operator)
         .await?
         .is_some()
     {
-        return Err(ServiceError::StartRefused {
+        return Ok(Some(ServiceError::StartRefused {
             detail: "contribution records exist without a complete service snapshot".to_owned(),
-        });
+        }));
     }
     if authority_rows_exist(store, operator).await? {
-        return Err(rows_refused(
+        return Ok(Some(rows_refused(
             "rows-without-snapshot",
             "authority entity or token rows exist without a service snapshot",
-        ));
+        )));
     }
-    if probe.has_operations {
-        return Err(rows_refused(
+    let last = store
+        .authority_start_probe(operator)
+        .await
+        .map_err(unreadable)?;
+    if early.has_operations || last.has_operations {
+        return Ok(Some(rows_refused(
             "receipts-without-snapshot",
             "operation receipts exist without a service snapshot",
-        ));
+        )));
     }
-    if probe.has_business_history {
-        return Err(rows_refused(
+    if early.has_business_history || last.has_business_history {
+        return Ok(Some(rows_refused(
             "history-without-snapshot",
             "business-history rows exist without a service snapshot",
-        ));
+        )));
     }
-    Ok(())
+    Ok(None)
 }
 
 /// Design section 12, F4: no business-history row may carry a revision above the verified
 /// head's. Such a row means the head and the authority rows were rolled back while the history
-/// stayed current. `probe` was read before the first head read (see [`PersistedService::start`]).
+/// stayed current. Judged on the early probe and on the deciding probe read after the last page
+/// (see [`PersistedService::start`]).
 fn refuse_history_above_head(
     probe: ratahq_store::AuthorityStartProbe,
     head: SnapshotRevision,
@@ -4485,23 +4533,32 @@ fn refuse_history_above_head(
 /// hardening, not built: a MAC per receipt under a key derived from `authority_integrity`,
 /// covering operator, key, operation id, fingerprint, `created_at`, `result_sha256` and
 /// `service_revision`, checked on replay reads and on the probe row.
-/// `probe` was read before the first head read (see [`PersistedService::start`]).
+///
+/// [`ratahq_store::UNVERSIONED_OPERATION_REVISION`] is reserved for receipts stored before
+/// migration 0011; no commit reaches it ([`ratahq_store::MAX_AUTHORITY_REVISION`] is one below),
+/// so such a receipt refuses whatever the head, and names re-initialisation. Judged on the
+/// early probe and on the deciding probe read after the last page (see
+/// [`PersistedService::start`]).
 fn refuse_operations_above_head(
     probe: ratahq_store::AuthorityStartProbe,
     head: SnapshotRevision,
 ) -> Result<(), ServiceError> {
     match probe.operation_max_revision {
+        Some(highest) if highest.0 == ratahq_store::UNVERSIONED_OPERATION_REVISION => {
+            Err(rows_refused(
+                "operation-revision",
+                format!(
+                    "an operation receipt carries the reserved revision {highest} (a receipt \
+                     stored before migration 0011 carries the maximum revision: re-initialise \
+                     the store); the verified head's revision is {head}"
+                ),
+            ))
+        }
         Some(highest) if highest > head => Err(rows_refused(
             "operation-revision",
             format!(
                 "an operation receipt was written at revision {highest}, above the verified \
-                 head's revision {head}{}",
-                if highest.0 == i64::MAX as u64 {
-                    " (a receipt stored before migration 0011 carries the maximum revision: \
-                     re-initialise the store)"
-                } else {
-                    ""
-                }
+                 head's revision {head}"
             ),
         )),
         _ => Ok(()),
@@ -4624,16 +4681,21 @@ async fn read_authority_rows<S: Store>(
 ///    this operator, carries a valid signature and is at the store's revision — all before a
 ///    single row is read, so only an authenticated count bounds the read;
 /// 3. the rows of that head are read in two paged steps ([`read_authority_rows`]); a page at
-///    another revision restarts the load from the head the store then holds, at most
-///    [`MAX_AUTHORITY_LOAD_ATTEMPTS`] times (`store-moved`); once the entity rows are read, no
-///    business-history row may be above the verified head (`history-revision`, F4) and no
-///    operation receipt may be (`operation-revision`, F4);
+///    another revision restarts the load from the head the store then holds; once the entity
+///    rows are read, the early probe refuses business history (`history-revision`, F4) or an
+///    operation receipt (`operation-revision`, F4) above the verified head;
 /// 4. the set's count and head tag verify before any token is admitted; tokens verify and stay
 ///    within their verified per-client bounds; only then do the loaders finish;
 /// 5. the token bounds of the loaded policy hold;
-/// 6. the contribution chain head matches the head's scalars.
+/// 6. after the last page, the contribution chain head is read and must match the head's
+///    scalars, and then the deciding probe is read, the last read of the attempt: no history
+///    row and no receipt present then may be above the verified head (F4). A failure of step 6
+///    re-reads the head: a head that moved is a commit that landed after the pages, and the
+///    load restarts from it; an unmoved head makes the failure a refusal.
 ///
-/// Nothing is installed or published on any refusal: the caller installs the result.
+/// Restarts share one budget of [`MAX_AUTHORITY_LOAD_ATTEMPTS`] attempts in all, counted from
+/// `attempt`; past it start-up refuses `store-moved`. Nothing is installed or published on any
+/// refusal: the caller installs the result.
 async fn load_authority<S: Store>(
     store: &S,
     service: &RataHqService,
@@ -4641,13 +4703,14 @@ async fn load_authority<S: Store>(
     handle_key: &ratahq_identity::domain::HandleDerivationKey,
     first: ratahq_store::StoredServiceSnapshot,
     probe: ratahq_store::AuthorityStartProbe,
+    attempt: usize,
 ) -> Result<LoadedAuthority, ServiceError> {
     let custody = service.core.custody();
     let mut stored = first;
-    let mut attempt = 1;
-    let verified = loop {
+    let mut attempt = attempt;
+    loop {
         let head = crate::authority_rows::verify_stored_head(custody, operator.as_str(), &stored)?;
-        match read_authority_rows(
+        let refusal = match read_authority_rows(
             store,
             custody,
             operator,
@@ -4658,18 +4721,30 @@ async fn load_authority<S: Store>(
         )
         .await?
         {
-            LoadAttempt::Loaded(verified) => break *verified,
-            LoadAttempt::Moved => {}
-        }
-        match store
+            LoadAttempt::Loaded(verified) => {
+                match final_refusal(store, operator, &verified, stored.revision).await? {
+                    None => {
+                        return Ok(LoadedAuthority {
+                            revision: stored.revision,
+                            state: verified.state,
+                            components: verified.components,
+                        });
+                    }
+                    Some(refusal) => Some(refusal),
+                }
+            }
+            LoadAttempt::Moved => None,
+        };
+        let now = store
             .get_service_snapshot(operator)
             .await
-            .map_err(unreadable)?
-        {
-            Some(moved) if moved != stored && attempt < MAX_AUTHORITY_LOAD_ATTEMPTS => {
+            .map_err(unreadable)?;
+        match (now, refusal) {
+            (Some(moved), _) if moved != stored && attempt < MAX_AUTHORITY_LOAD_ATTEMPTS => {
                 attempt += 1;
                 stored = moved;
             }
+            (Some(unmoved), Some(refusal)) if unmoved == stored => return Err(refusal),
             _ => {
                 return Err(rows_refused(
                     "store-moved",
@@ -4680,23 +4755,36 @@ async fn load_authority<S: Store>(
                 ));
             }
         }
-    };
-    verified
-        .components
-        .client_auth
-        .verify_contribution_chain_head(
-            load_contribution_chain_head(store, operator)
-                .await?
-                .as_ref(),
-        )
-        .map_err(|error| ServiceError::StartRefused {
-            detail: format!("the contribution ledger does not match its sealed authority: {error}"),
-        })?;
-    Ok(LoadedAuthority {
-        revision: stored.revision,
-        state: verified.state,
-        components: verified.components,
-    })
+    }
+}
+
+/// Step 6 of [`load_authority`] over a verified load at `head`: the contribution chain head,
+/// then the deciding F4 probe, read in that order as the attempt's last two reads.
+async fn final_refusal<S: Store>(
+    store: &S,
+    operator: &ratahq_engine::OperatorPrincipal,
+    verified: &crate::authority_rows::VerifiedLoad,
+    head: SnapshotRevision,
+) -> Result<Option<ServiceError>, ServiceError> {
+    let chain = load_contribution_chain_head(store, operator).await?;
+    let last = store
+        .authority_start_probe(operator)
+        .await
+        .map_err(unreadable)?;
+    let refusal = refuse_history_above_head(last, head)
+        .and_then(|()| refuse_operations_above_head(last, head))
+        .and_then(|()| {
+            verified
+                .components
+                .client_auth
+                .verify_contribution_chain_head(chain.as_ref())
+                .map_err(|error| ServiceError::StartRefused {
+                    detail: format!(
+                        "the contribution ledger does not match its sealed authority: {error}"
+                    ),
+                })
+        });
+    Ok(refusal.err())
 }
 
 async fn load_contribution_chain_head(
@@ -4714,6 +4802,57 @@ async fn load_contribution_chain_head(
 #[cfg(test)]
 #[path = "staging_oracle_tests.rs"]
 mod staging_oracle_tests;
+
+#[cfg(test)]
+mod receipt_revision_tests {
+    use super::*;
+
+    fn receipts_at(revision: u64) -> ratahq_store::AuthorityStartProbe {
+        ratahq_store::AuthorityStartProbe {
+            business_history_max_revision: None,
+            operation_max_revision: Some(SnapshotRevision(revision)),
+            has_operations: true,
+            has_business_history: false,
+        }
+    }
+
+    fn refused_check(result: Result<(), ServiceError>) -> Option<(&'static str, String)> {
+        match result {
+            Err(ServiceError::AuthorityRowsRefused { check, detail }) => Some((check, detail)),
+            _ => None,
+        }
+    }
+
+    /// The reserved pre-0011 stamp refuses even under the highest head a commit can reach, and
+    /// names re-initialisation; a receipt at that highest head is ordinary and passes.
+    #[test]
+    fn a_pre_0011_receipt_refuses_under_the_highest_admissible_head() {
+        let highest = SnapshotRevision(ratahq_store::MAX_AUTHORITY_REVISION);
+        let refused = refused_check(refuse_operations_above_head(
+            receipts_at(ratahq_store::UNVERSIONED_OPERATION_REVISION),
+            highest,
+        ));
+        assert!(
+            matches!(&refused, Some(("operation-revision", detail)) if detail.contains("re-initialise")),
+            "{refused:?}"
+        );
+        assert!(
+            refuse_operations_above_head(
+                receipts_at(ratahq_store::MAX_AUTHORITY_REVISION),
+                highest
+            )
+            .is_ok()
+        );
+        let above = refused_check(refuse_operations_above_head(
+            receipts_at(8),
+            SnapshotRevision(7),
+        ));
+        assert!(
+            matches!(&above, Some(("operation-revision", detail)) if !detail.contains("re-initialise")),
+            "{above:?}"
+        );
+    }
+}
 
 #[cfg(test)]
 mod verifier_predecessor_tests {

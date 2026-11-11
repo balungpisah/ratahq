@@ -7389,3 +7389,31 @@ async fn authority_rows_refuse_negative_columns_in_sql_and_fail_closed_on_read()
     );
     harness.teardown().await;
 }
+
+#[tokio::test]
+async fn authority_revision_ceiling_is_refused() {
+    let harness = required_harness().await;
+    let (admin, schema) = (harness.admin.clone(), harness.schema.clone());
+    ratahq_store::conformance::check_authority_revision_ceiling_is_refused(
+        &harness.store,
+        |operator, revision| {
+            let (admin, schema) = (admin.clone(), schema.clone());
+            async move {
+                let revision = i64::try_from(revision).map_err(|error| error.to_string())?;
+                sqlx::query(AssertSqlSafe(format!(
+                    "UPDATE \"{schema}\".service_snapshots SET revision = $1 \
+                     WHERE operator_principal = $2"
+                )))
+                .bind(revision)
+                .bind(operator.as_str())
+                .execute(&admin)
+                .await
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+            }
+        },
+    )
+    .await
+    .unwrap();
+    harness.teardown().await;
+}

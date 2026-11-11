@@ -450,3 +450,16 @@ async fn operation_revision_index_matches_the_retained_receipts() {
         })
         .unwrap();
 }
+
+#[tokio::test]
+async fn authority_revision_ceiling_is_refused() {
+    let store = InMemoryStore::new();
+    conformance::check_authority_revision_ceiling_is_refused(&store, |operator, revision| {
+        let result = store
+            .set_service_snapshot_revision_for_test(&operator, revision)
+            .map_err(|error| error.to_string());
+        async move { result }
+    })
+    .await
+    .unwrap();
+}

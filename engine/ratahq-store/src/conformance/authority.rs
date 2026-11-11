@@ -2225,3 +2225,75 @@ where
     );
     Ok(())
 }
+
+/// The revision ceiling: a commit may assign at most [`crate::MAX_AUTHORITY_REVISION`], one
+/// below the reserved pre-0011 receipt stamp [`crate::UNVERSIONED_OPERATION_REVISION`]. A head at
+/// one below the ceiling still advances to it; a head at the ceiling refuses the next commit as
+/// exhausted numbering and writes nothing, with or without an operation.
+///
+/// Commits cannot climb that far, so `set_revision(operator, revision)` is the adapter's own
+/// test seam: it moves the stored head's revision in place, keeping its bytes.
+pub async fn check_authority_revision_ceiling_is_refused<S, F, Fut>(
+    store: &S,
+    set_revision: F,
+) -> Outcome
+where
+    S: Store,
+    F: Fn(OperatorPrincipal, u64) -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    let ceiling = crate::MAX_AUTHORITY_REVISION;
+    ensure_eq!(
+        ceiling + 1,
+        crate::UNVERSIONED_OPERATION_REVISION,
+        "the ceiling is one below the reserved stamp"
+    );
+    let principal = operator("operator-revision-ceiling")?;
+    publish_head(store, &principal, &sealed(b"ceiling-1"), None)
+        .await
+        .ctx("genesis")?;
+    set_revision(principal.clone(), ceiling - 1).await?;
+    ensure_eq!(
+        publish_head(
+            store,
+            &principal,
+            &sealed(b"ceiling-reached"),
+            Some(SnapshotRevision(ceiling - 1))
+        )
+        .await
+        .ctx("the last admissible commit")?,
+        SnapshotRevision(ceiling),
+        "a head one below the ceiling advances to it"
+    );
+    let before = observe_authority(store, &principal).await?;
+    ensure!(
+        matches!(
+            publish_head(
+                store,
+                &principal,
+                &sealed(b"ceiling-passed"),
+                Some(SnapshotRevision(ceiling))
+            )
+            .await,
+            Err(StoreError::Backend { ref reason }) if reason.contains("exhausted")
+        ),
+        "a head at the ceiling refuses the next commit"
+    );
+    let receipt = operation("probe-op-ceiling", "probe.op.1", 'a', 100);
+    let refused = commit_operation(
+        store,
+        &principal,
+        write(&sealed(b"ceiling-passed"), ceiling, &receipt, 0, &[], 0),
+    )
+    .await;
+    ensure!(
+        matches!(refused, Err(StoreError::Backend { ref reason }) if reason.contains("exhausted")),
+        "a commit with an operation past the ceiling refuses: {refused:?}"
+    );
+    ensure_eq!(
+        observe_authority(store, &principal).await?,
+        before,
+        "the refused commits wrote nothing"
+    );
+    Ok(())
+}
