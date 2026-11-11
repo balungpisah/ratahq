@@ -447,7 +447,8 @@ async fn the_global_guard_still_bounds_every_client_together() {
     let mut state = rich_authority().await.snapshot();
     let tokens = state.tokens.len();
     let policy = state.retention_policy.as_mut().unwrap();
-    // R8 phase 6 removes this guard: room for exactly one more token in total.
+    // The global token cap stays while start-up bounds its token read by it: room for
+    // exactly one more token in total.
     policy.max_tokens = tokens + 1;
     let mut authority = ClientAuthAuthority::restore(state).unwrap();
     exchange(
@@ -468,6 +469,32 @@ async fn the_global_guard_still_bounds_every_client_together() {
         ),
         Err(ClientAuthError::TokenCapacity)
     );
+}
+
+/// R8 phase 6 removed the global replay guard: replay entries are digest-covered rows the
+/// verified head counts, and each client's are bounded by its own
+/// `max_live_assertions_per_client` (`each_client_is_bounded_alone_and_a_noisy_one_leaves_the_others_admitted`).
+/// A `max_assertion_replays` below the entries already held no longer refuses anyone.
+#[tokio::test]
+async fn the_retired_global_replay_cap_refuses_no_client_under_its_own_bound() {
+    let mut state = rich_authority().await.snapshot();
+    let replays = state.replay.len();
+    assert!(replays > 0);
+    state
+        .retention_policy
+        .as_mut()
+        .unwrap()
+        .max_assertion_replays = 1;
+    let mut authority = ClientAuthAuthority::restore(state).unwrap();
+    exchange(
+        &mut authority,
+        (CONSUMER_CLIENT, CONSUMER_KEY, CONSUMER_SEED),
+        "no-global-replay-cap",
+        1,
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(authority.state.replay.len(), replays + 1);
 }
 
 #[tokio::test]
