@@ -332,6 +332,46 @@ async fn a_changed_integrity_secret_refuses_existing_durable_rows() {
 }
 
 #[tokio::test]
+async fn a_legacy_composite_only_writer_cannot_resume_a_dual_write_database() {
+    let store = InMemoryStore::new_with_clock(2_000);
+    let operator = OperatorPrincipal::new(OPERATOR).unwrap();
+    let mut service = PersistedService::start(config(), store.clone())
+        .await
+        .unwrap();
+    service
+        .genesis(plan(), AttemptId::new(ATTEMPT).unwrap(), UnixSeconds(2_000))
+        .await
+        .unwrap();
+    let old_revision = service.revision().unwrap();
+    let rows_before = authority_rows(&store).await;
+    let snapshot = SealedServiceSnapshot {
+        snapshot_bytes: service
+            .service()
+            .seal(SnapshotRevision(old_revision.0 + 1))
+            .unwrap()
+            .to_bytes()
+            .unwrap(),
+    };
+    store
+        .put_service_snapshot(&operator, &snapshot, Some(old_revision))
+        .await
+        .unwrap();
+    let AuthoritySnapshotRead::Complete(before) = rows_before else {
+        panic!("bounded snapshot");
+    };
+    let AuthoritySnapshotRead::Complete(after) = authority_rows(&store).await else {
+        panic!("bounded snapshot");
+    };
+    assert_eq!(before.entities, after.entities);
+    assert_eq!(before.tokens, after.tokens);
+    drop(service);
+    assert_rows_refusal(
+        PersistedService::start(config(), store).await.unwrap_err(),
+        "head-revision",
+    );
+}
+
+#[tokio::test]
 async fn a_tampered_head_is_refused_before_authority_rows_can_be_installed() {
     assert_persisted_tamper(Tamper::Head, "head-row").await;
 }

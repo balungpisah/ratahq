@@ -6,8 +6,16 @@
 
 use std::collections::BTreeMap;
 
+use ratahq_state::RowChange;
 use ratahq_store::{EntityKey, EntityRow, InMemoryStore, SnapshotRevision, TokenRow};
-use ratahq_tenancy::domain::{AttemptId, UnixSeconds};
+use ratahq_tenancy::{
+    domain::{
+        ApplicationId, ApplicationLifecycleState, AttemptId, RegistryRole, TransitionReason,
+        UnixSeconds,
+    },
+    lifecycle::RecordedApprovals,
+    registry::TransitionApplication,
+};
 
 use super::oracle::{ShadowSnapshot, load_snapshot};
 use crate::{
@@ -24,6 +32,157 @@ use crate::{
 const GRANT_TENANT: &str = "tenant-management";
 const GRANT: &str = "tamper-grant-zero-00001";
 const KEPT_GRANT: &str = "tamper-grant-one-000001";
+
+#[test]
+fn only_the_production_in_process_shadow_tolerates_failure() {
+    use super::{AuthorityShadow, ShadowMode};
+    for (mode, oracle, tolerates) in [
+        (ShadowMode::InProcess, false, true),
+        (ShadowMode::InProcess, true, false),
+        (ShadowMode::Durable, false, false),
+        (ShadowMode::Durable, true, false),
+    ] {
+        let mut shadow = AuthorityShadow::with_mode(mode);
+        let result = shadow.tolerate_with_policy(
+            crate::ServiceError::PersistenceFailed {
+                detail: "injected shadow failure".to_owned(),
+            },
+            oracle,
+        );
+        assert_eq!(result.is_ok(), tolerates);
+        if tolerates {
+            assert!(shadow.mode == ShadowMode::Disabled);
+            let staged = result.unwrap();
+            assert!(staged.advance.is_none());
+            assert!(staged.durable.is_none());
+        } else {
+            assert!(shadow.mode == mode);
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_strided_oracle_loads_large_states_without_agreed_refusals() {
+    let refusals = super::oracle::agreed_refusals();
+    let loads = super::oracle::strided_full_loads();
+    let mut scenario = populated().await;
+    while scenario.service.revision().unwrap().0 < 128 {
+        let revision = scenario.service.revision().unwrap().0;
+        provision(
+            &mut scenario.service,
+            &format!("strided-subject-{revision}"),
+        )
+        .await;
+    }
+    assert!(
+        scenario
+            .service
+            .authority_shadow()
+            .snapshot()
+            .entities
+            .len()
+            > 512
+    );
+    assert!(super::oracle::strided_full_loads() > loads);
+    assert_eq!(super::oracle::agreed_refusals(), refusals);
+}
+
+#[tokio::test]
+async fn an_unverified_head_count_cannot_expand_the_startup_read_budget() {
+    let scenario = populated().await;
+    let bases = super::ComponentBases::of(&scenario.service.service().core);
+    let restored = super::start_limits(&bases, None).unwrap();
+    let forged = super::start_limits(&bases, Some(u64::MAX)).unwrap();
+    assert_eq!(forged.rows, restored.rows);
+    assert_eq!(forged.tokens, restored.tokens);
+    assert_eq!(super::start_limits(&bases, Some(0)).unwrap().rows, 1);
+}
+
+#[tokio::test]
+async fn real_identity_and_tenancy_capture_prove_base_presence_in_both_directions() {
+    use crate::authority_integrity::{
+        AdvanceContext, AuthorityChanges, CapturedRow, IntegrityState, WitnessIndex,
+    };
+    let mut scenario = populated().await;
+    let identity_rows = scenario
+        .service
+        .commit(|owner| {
+            let base = owner.identity().clone();
+            owner.provision_identity_membership(crate::IdentityMembershipProvisioning {
+                application: CONSUMER_APPLICATION.to_owned(),
+                tenant: GRANT_TENANT.to_owned(),
+                subject: "capture-presence-one".to_owned(),
+                participation_epoch: "epoch-capture-presence-one".to_owned(),
+                account_user: "account-capture-presence-one".to_owned(),
+            })?;
+            let mut captured = Vec::<(RowChange, bool)>::new();
+            owner
+                .identity()
+                .clone()
+                .take_changes_with_base(&base, &mut |row, held| captured.push((row, held)))?;
+            Ok(captured)
+        })
+        .await
+        .unwrap();
+
+    let registry_base = scenario.service.service().registry().clone();
+    let mut registry_live = registry_base.clone();
+    registry_live
+        .transition(TransitionApplication {
+            application: ApplicationId::new(CONSUMER_APPLICATION).unwrap(),
+            to: ApplicationLifecycleState::Decommissioning,
+            reason: TransitionReason::new("capture-presence").unwrap(),
+            approvals: RecordedApprovals::none(),
+            actor_role: RegistryRole::TenantApplicationAdministrator,
+            now: UnixSeconds(NOW + 1),
+            reactivation_credential: None,
+            reactivation_rotation_window: None,
+        })
+        .unwrap();
+    let mut registry_rows = Vec::<(RowChange, bool)>::new();
+    registry_live
+        .take_changes_with_base(&registry_base, |row, held| registry_rows.push((row, held)))
+        .unwrap();
+
+    let custody = scenario.service.service().core.custody();
+    let scalars = scenario
+        .service
+        .service()
+        .core
+        .client_authority()
+        .head_scalars();
+    let context = AdvanceContext {
+        keys: custody.authority_integrity(),
+        signer: custody.state_binding_signer(),
+        operator: OPERATOR,
+        revision: SnapshotRevision(1),
+        scalars: &scalars,
+    };
+    for rows in [identity_rows, registry_rows] {
+        for held in [false, true] {
+            let (row, captured_presence) =
+                rows.iter().find(|(_, present)| *present == held).unwrap();
+            let changes = AuthorityChanges {
+                rows: vec![CapturedRow {
+                    change: row.clone(),
+                    base: super::presence(*captured_presence),
+                }],
+                tokens: Vec::new(),
+            };
+            let mut witness = WitnessIndex::default();
+            let mut state = IntegrityState::default();
+            if !held {
+                let first = state.advance(&witness, &context, &changes).unwrap();
+                witness.apply(first.witness_updates);
+                state = first.integrity_after;
+            }
+            assert!(matches!(
+                state.advance(&witness, &context, &changes),
+                Err(IntegrityError::WitnessDisagreesWithBase { base_held, .. }) if base_held == held
+            ));
+        }
+    }
+}
 
 struct Scenario {
     service: PersistedService<InMemoryStore>,
@@ -707,14 +866,17 @@ async fn the_loader_stops_reading_once_the_rows_exceed_the_head_count() {
     let verifying_key = custody.state_binding_verifying_key().unwrap();
     let head = AuthorityHead::parse(&current.head_bytes).unwrap();
     let mut read = 0_u64;
-    // An endless supply of copies of the last row: the loader must stop at the head's count.
+    // Panic on over-read so eager collection cannot masquerade as bounded verification.
     let last = current.entities.last().unwrap().clone();
     let rows = current
         .entities
         .iter()
         .chain(std::iter::repeat(&last))
         .cloned()
-        .inspect(|_| read += 1);
+        .inspect(|_| {
+            read += 1;
+            assert!(read <= head.entity_count + 1, "loader read past n + 1");
+        });
     let outcome = verify_load(
         &LoadContext {
             keys: custody.authority_integrity(),
@@ -780,18 +942,15 @@ async fn a_restart_bootstraps_a_shadow_that_matches_the_restored_state() {
         .unwrap();
     provision(&mut service, "restart-subject").await;
     let revision = service.revision().unwrap();
+    let before = service.authority_shadow().snapshot();
     drop(service);
-    // `start` runs the oracle against the restored components; the restarted shadow then
-    // stages the next commit as the replace of a bootstrapped row.
+    // Restart verifies the durable rows and preserves each row's write revision.
     let mut restarted = PersistedService::start(config(), store).await.unwrap();
     assert_eq!(restarted.revision(), Some(revision));
     let snapshot = restarted.authority_shadow().snapshot();
-    assert!(
-        snapshot
-            .entities
-            .iter()
-            .all(|row| row.written_revision == revision)
-    );
+    assert_eq!(snapshot.entities, before.entities);
+    assert_eq!(snapshot.tokens, before.tokens);
+    assert_eq!(snapshot.head_bytes, before.head_bytes);
     provision(&mut restarted, "restart-subject-2").await;
     let after = restarted.authority_shadow().snapshot();
     assert!(

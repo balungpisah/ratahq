@@ -404,7 +404,9 @@ impl ServiceStateStore for SharedStore {
         after: Option<&str>,
         limit: usize,
     ) -> Result<ratahq_store::AuthorityTokenPage, StoreError> {
-        self.inner.authority_tokens_page(operator, after, limit).await
+        self.inner
+            .authority_tokens_page(operator, after, limit)
+            .await
     }
 
     async fn get_operation(
@@ -1473,7 +1475,20 @@ async fn a_consumer_write_proven_not_committed_is_retryable_without_poisoning() 
         fixture.service.revision(),
         revision_before.map(|revision| SnapshotRevision(revision.0 + 1))
     );
-    assert!(store.inner.journal_high_water().await.unwrap() > journal_before);
+    assert_eq!(
+        store.inner.journal_high_water().await.unwrap(),
+        journal_before,
+        "authority commits do not append to the store-global journal"
+    );
+    assert_eq!(
+        store
+            .get_service_snapshot(&operator)
+            .await
+            .unwrap()
+            .unwrap()
+            .revision,
+        fixture.service.revision().unwrap()
+    );
     let replay = fixture
         .service
         .manage_client_lifecycle(&manager, disable_consumer(), NOW)

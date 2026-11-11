@@ -34,7 +34,9 @@ use crate::{
         IntegrityError, IntegrityState, LoadContext, VerifiedAuthority, WitnessIndex,
         verify_head_row, verify_load,
     },
-    client_auth::{self, ClientAuthAuthority, ClientAuthHeadScalars, ClientAuthLoader, TokenRowChange},
+    client_auth::{
+        self, ClientAuthAuthority, ClientAuthHeadScalars, ClientAuthLoader, TokenRowChange,
+    },
     custody::ServiceCustody,
     error::ServiceError,
     owner_grants::{self, OwnerGrantAuthority, OwnerGrantLoader},
@@ -92,16 +94,6 @@ fn presence(held: bool) -> BasePresence {
     }
 }
 
-/// Identity and tenancy report no base presence; a deletion always had a base row.
-fn reported_by_value(change: RowChange) -> CapturedRow {
-    let base = if change.value.is_none() {
-        BasePresence::Present
-    } else {
-        BasePresence::Unknown
-    };
-    CapturedRow { change, base }
-}
-
 /// The touched rows of every working copy against its base, draining each copy's touched keys.
 ///
 /// The bases are the components as they stood when the touched keys were last drained: every
@@ -113,13 +105,19 @@ pub(crate) fn take_changes(
 ) -> Result<AuthorityChanges, ServiceError> {
     let mut changes = AuthorityChanges::default();
     if let Some(identity) = working.identity {
-        Arc::make_mut(identity).take_changes(bases.identity, &mut |row| {
-            changes.rows.push(reported_by_value(row))
+        Arc::make_mut(identity).take_changes_with_base(bases.identity, &mut |change, held| {
+            changes.rows.push(CapturedRow {
+                change,
+                base: presence(held),
+            })
         })?;
     }
     if let Some(registry) = working.registry {
-        Arc::make_mut(registry).take_changes(bases.registry, |row| {
-            changes.rows.push(reported_by_value(row))
+        Arc::make_mut(registry).take_changes_with_base(bases.registry, |change, held| {
+            changes.rows.push(CapturedRow {
+                change,
+                base: presence(held),
+            })
         })?;
     }
     if let Some(client_auth) = working.client_auth {
@@ -297,7 +295,15 @@ impl AuthorityShadow {
     /// An in-process shadow survives its own failure by switching off (design review R3);
     /// a durable one refuses.
     fn tolerate(&mut self, error: ServiceError) -> Result<StagedAuthority, ServiceError> {
-        if self.mode != ShadowMode::InProcess || SHADOW_FAILURES_ARE_FATAL {
+        self.tolerate_with_policy(error, SHADOW_FAILURES_ARE_FATAL)
+    }
+
+    fn tolerate_with_policy(
+        &mut self,
+        error: ServiceError,
+        oracle: bool,
+    ) -> Result<StagedAuthority, ServiceError> {
+        if self.mode != ShadowMode::InProcess || oracle {
             return Err(error);
         }
         self.mode = ShadowMode::Disabled;
@@ -713,9 +719,9 @@ fn export(components: &ComponentBases<'_>) -> Result<Export, StartRefusal> {
     Ok(Export { rows, tokens })
 }
 
-/// The entity and token row ceilings the start-up read passes the store: the head's set count
-/// plus the head row, or for a headless store the restored state's own row count; the restored
-/// token count.
+/// The startup read cannot exceed the restored state's row and token counts. A smaller head
+/// count tightens that bound, but an unverified head cannot enlarge it. The reserved head row
+/// is counted separately.
 pub(crate) struct StartLimits {
     pub(crate) rows: u64,
     pub(crate) tokens: u64,
@@ -728,7 +734,9 @@ pub(crate) fn start_limits(
     let export = export(components)?;
     Ok(StartLimits {
         rows: head_entity_count
-            .unwrap_or(export.rows.len() as u64)
+            .map_or(export.rows.len() as u64, |count| {
+                count.min(export.rows.len() as u64)
+            })
             .saturating_add(1),
         tokens: export.tokens.len() as u64,
     })
@@ -762,13 +770,12 @@ pub(crate) fn cross_check(
                 .to_owned(),
         });
     }
-    let verifying_key =
-        custody
-            .state_binding_verifying_key()
-            .map_err(|error| StartRefusal {
-                check: "head-signature",
-                detail: error.to_string(),
-            })?;
+    let verifying_key = custody
+        .state_binding_verifying_key()
+        .map_err(|error| StartRefusal {
+            check: "head-signature",
+            detail: error.to_string(),
+        })?;
     let context = LoadContext {
         keys,
         verifying_key: &verifying_key,
@@ -853,7 +860,9 @@ pub(crate) fn cross_check(
     if let Some(component) = loaded.first_difference(restored) {
         return Err(StartRefusal {
             check: "component",
-            detail: format!("the {component} component loaded from rows differs from the restored composite"),
+            detail: format!(
+                "the {component} component loaded from rows differs from the restored composite"
+            ),
         });
     }
     if verified.head.scalars != restored.client_auth.head_scalars() {
@@ -915,7 +924,9 @@ pub(crate) fn bootstrap_plan(
     restored: &ComponentBases<'_>,
     stored_entities: &[EntityRow],
     stored_tokens: &[TokenRow],
+    max_writes: usize,
 ) -> Result<Vec<BootstrapCommit>, ServiceError> {
+    let max_writes = max_writes.clamp(2, MAX_ENTITY_WRITES_PER_COMMIT);
     let keys = custody.authority_integrity();
     if keys.is_ephemeral() {
         return Err(IntegrityError::EphemeralKey.into());
@@ -943,7 +954,7 @@ pub(crate) fn bootstrap_plan(
                 && change.value.as_deref() == Some(row.value_bytes.as_slice())
                 && keys
                     .row_mac(operator.as_str(), row)
-                    .is_some_and(|mac| mac == row.row_mac)
+                    .is_some_and(|mac| crate::authority_integrity::tags_equal(&mac, &row.row_mac))
         });
         if !keep {
             row_ops.push(BootstrapOp::Row(CapturedRow {
@@ -982,13 +993,18 @@ pub(crate) fn bootstrap_plan(
     let mut kept_tokens = std::collections::BTreeSet::new();
     let mut insert_ops = Vec::new();
     for token in target.tokens {
-        let keep = stored_by_verifier.get(token.verifier.as_str()).is_some_and(|row| {
-            row.client_id == token.client_id
-                && row.expires_at_unix_seconds == token.expires_at_unix_seconds
-                && row.issued_revision <= stored_revision
-                && token.value.as_deref() == Some(row.value_bytes.as_slice())
-                && keys.token_mac(operator.as_str(), row) == row.row_mac
-        });
+        let keep = stored_by_verifier
+            .get(token.verifier.as_str())
+            .is_some_and(|row| {
+                row.client_id == token.client_id
+                    && row.expires_at_unix_seconds == token.expires_at_unix_seconds
+                    && row.issued_revision <= stored_revision
+                    && token.value.as_deref() == Some(row.value_bytes.as_slice())
+                    && crate::authority_integrity::tags_equal(
+                        &keys.token_mac(operator.as_str(), row),
+                        &row.row_mac,
+                    )
+            });
         if keep {
             kept_tokens.insert(token.verifier.clone());
         } else {
@@ -1010,7 +1026,7 @@ pub(crate) fn bootstrap_plan(
         let size = op.value_bytes();
         let clashes = matches!(&op, BootstrapOp::TokenInsert(token)
             if deleted_here.contains(&token.verifier));
-        if count + 1 > MAX_ENTITY_WRITES_PER_COMMIT - 1
+        if count + 1 > max_writes - 1
             || bytes + size > MAX_AUTHORITY_COMMIT_VALUE_BYTES - HEAD_ROW_RESERVE_BYTES
             || clashes
         {
@@ -1089,8 +1105,8 @@ pub(crate) mod oracle {
     //! The test hook. Every assertion here is a panic: a divergence is a defect in change
     //! capture, a row codec, the digest or the dual write, never an operational condition.
 
+    use std::cell::Cell;
     use std::collections::BTreeMap;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     use ratahq_identity::domain::HandleDerivationKey;
     use ratahq_store::{AuthoritySnapshot, EntityKey, EntityRow, SnapshotRevision, TokenRow};
@@ -1098,9 +1114,7 @@ pub(crate) mod oracle {
 
     use super::{AuthorityShadow, ComponentBases, load_rows, split_head_row};
     use crate::{
-        authority_integrity::{
-            IntegrityError, IntegrityState, LoadContext, StagedEntityWrite,
-        },
+        authority_integrity::{IntegrityError, IntegrityState, LoadContext, StagedEntityWrite},
         custody::ServiceCustody,
     };
 
@@ -1118,21 +1132,26 @@ pub(crate) mod oracle {
 
     /// The tests that build, through a seam that bypasses a command's guards, a live state the
     /// sealed restore itself refuses. Only they may take the "both refuse" escape below.
-    const KNOWN_UNRESTORABLE_STATE_TESTS: &[&str] = &[];
+    const KNOWN_UNRESTORABLE_STATE_TESTS: &[&str] = &[
+        "service::adjudication_tests::the_shared_registration_tail_refuses_adjudication_authority_when_reached_directly",
+        "service::proposal_tests::no_client_may_take_a_key_an_adjudicator_currently_holds",
+    ];
 
-    static AGREED_REFUSALS: AtomicU64 = AtomicU64::new(0);
-    static STRIDED_FULL_LOADS: AtomicU64 = AtomicU64::new(0);
+    thread_local! {
+        static AGREED_REFUSALS: Cell<u64> = const { Cell::new(0) };
+        static STRIDED_FULL_LOADS: Cell<u64> = const { Cell::new(0) };
+    }
 
     /// How often the "rows refuse and the legacy restore refuses too" escape was taken.
     #[cfg(test)]
     pub(crate) fn agreed_refusals() -> u64 {
-        AGREED_REFUSALS.load(Ordering::SeqCst)
+        AGREED_REFUSALS.get()
     }
 
     /// How often a full load ran above [`FULL_LOAD_EVERY_COMMIT_UP_TO`] rows.
     #[cfg(test)]
     pub(crate) fn strided_full_loads() -> u64 {
-        STRIDED_FULL_LOADS.load(Ordering::SeqCst)
+        STRIDED_FULL_LOADS.get()
     }
 
     /// The rows the shadow wrote: the stand-in for `authority_entities` (without the head
@@ -1147,9 +1166,16 @@ pub(crate) mod oracle {
 
     impl ShadowRows {
         /// The rows a verified start-up load continues from.
-        pub(super) fn seeded(head_bytes: &[u8], entities: &[EntityRow], tokens: &[TokenRow]) -> Self {
+        pub(super) fn seeded(
+            head_bytes: &[u8],
+            entities: &[EntityRow],
+            tokens: &[TokenRow],
+        ) -> Self {
             Self {
-                entities: entities.iter().map(|row| (row.key(), row.clone())).collect(),
+                entities: entities
+                    .iter()
+                    .map(|row| (row.key(), row.clone()))
+                    .collect(),
                 tokens: tokens
                     .iter()
                     .map(|token| (token.verifier.clone(), token.clone()))
@@ -1507,7 +1533,7 @@ pub(crate) mod oracle {
                 if !revision.0.is_multiple_of(FULL_LOAD_STRIDE) {
                     return;
                 }
-                STRIDED_FULL_LOADS.fetch_add(1, Ordering::SeqCst);
+                STRIDED_FULL_LOADS.set(STRIDED_FULL_LOADS.get() + 1);
             }
             let loaded = load_rows(
                 &context,
@@ -1526,13 +1552,11 @@ pub(crate) mod oracle {
                 // property, as in the phase 2 row oracles. Only the tests that build such a
                 // state may take this path.
                 Err(IntegrityError::RowRefusedByLoader { .. }) if legacy_restore_refuses() => {
-                    AGREED_REFUSALS.fetch_add(1, Ordering::SeqCst);
+                    AGREED_REFUSALS.set(AGREED_REFUSALS.get() + 1);
                     let thread = std::thread::current();
                     let name = thread.name().unwrap_or("<unnamed>");
                     assert!(
-                        KNOWN_UNRESTORABLE_STATE_TESTS
-                            .iter()
-                            .any(|known| name.ends_with(known)),
+                        KNOWN_UNRESTORABLE_STATE_TESTS.contains(&name),
                         "authority shadow: {name} reached a state both the rows and the legacy \
                          restore refuse; only {KNOWN_UNRESTORABLE_STATE_TESTS:?} may"
                     );

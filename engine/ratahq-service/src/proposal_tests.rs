@@ -1520,6 +1520,7 @@ async fn a_decision_can_bind_to_the_reviewed_payload_digest() {
 /// management rotation could make revoking that adjudicator retire a live ordinary key.
 #[tokio::test]
 async fn no_client_may_take_a_key_an_adjudicator_currently_holds() {
+    let agreed_before = crate::authority_rows::oracle::agreed_refusals();
     let mut service = two_adjudicators(InMemoryStore::new()).await;
     let manager = token(
         &mut service,
@@ -1631,4 +1632,5 @@ async fn no_client_may_take_a_key_an_adjudicator_currently_holds() {
         .manage_client_lifecycle(&manager, rotation("rotate-fresh-live", 43), NOW)
         .await
         .unwrap();
+    assert!(crate::authority_rows::oracle::agreed_refusals() > agreed_before);
 }

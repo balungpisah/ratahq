@@ -182,6 +182,8 @@ pub enum Fault {
     /// Stores nothing and reports the failure as one the adapter proves happened before its
     /// commit was sent (pool acquisition, BEGIN, a statement inside the transaction).
     NotCommitted,
+    /// The adapter found an authority row absent or different from the expected witness.
+    AuthorityRecordRefused,
     /// First attempt fails with an unknown commit outcome (stores nothing); every later attempt
     /// reports a proven pre-commit failure. Models a COMMIT whose reply was lost, followed by
     /// a retry that times out on the first attempt's still-held lock.
@@ -260,6 +262,9 @@ impl ServiceStateStore for TestStore {
             Fault::NotCommitted => Err(StoreError::NotCommitted {
                 reason: "injected pre-commit failure".to_owned(),
             }),
+            Fault::AuthorityRecordRefused => Err(StoreError::RecordRefused {
+                reason: "injected authority row mismatch".to_owned(),
+            }),
             Fault::FailThenNotCommitted => {
                 *self.fault.lock().unwrap() = Fault::NotCommitted;
                 Err(injected())
@@ -333,6 +338,9 @@ impl ServiceStateStore for TestStore {
             Fault::NotCommitted => Err(StoreError::NotCommitted {
                 reason: "injected pre-commit failure".to_owned(),
             }),
+            Fault::AuthorityRecordRefused => Err(StoreError::RecordRefused {
+                reason: "injected authority row mismatch".to_owned(),
+            }),
             Fault::FailThenNotCommitted => {
                 *self.fault.lock().unwrap() = Fault::NotCommitted;
                 Err(injected())
@@ -373,7 +381,9 @@ impl ServiceStateStore for TestStore {
         after: Option<&str>,
         limit: usize,
     ) -> Result<ratahq_store::AuthorityTokenPage, StoreError> {
-        self.inner.authority_tokens_page(operator, after, limit).await
+        self.inner
+            .authority_tokens_page(operator, after, limit)
+            .await
     }
 
     async fn get_operation(

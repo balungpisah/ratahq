@@ -377,11 +377,7 @@ impl ServiceCustody {
     pub(crate) fn subject_session_verifier(&self, raw_handle: &[u8]) -> String {
         hex::encode(hmac_sha256(
             &self.subject_session_key,
-            &[
-                SUBJECT_SESSION_VERIFIER_LABEL,
-                raw_handle,
-            ]
-            .concat(),
+            &[SUBJECT_SESSION_VERIFIER_LABEL, raw_handle].concat(),
         ))
     }
 

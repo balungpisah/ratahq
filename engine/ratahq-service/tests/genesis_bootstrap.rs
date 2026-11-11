@@ -355,14 +355,16 @@ impl ServiceStateStore for TestStore {
                 self.inner.commit_authority(operator, commit).await?;
                 Err(injected())
             }
-            Fault::ReturnWrongRevision => match self.inner.commit_authority(operator, commit).await? {
-                AtomicServiceOperationOutcome::Committed { revision } => {
-                    Ok(AtomicServiceOperationOutcome::Committed {
-                        revision: SnapshotRevision(revision.0 + 1),
-                    })
+            Fault::ReturnWrongRevision => {
+                match self.inner.commit_authority(operator, commit).await? {
+                    AtomicServiceOperationOutcome::Committed { revision } => {
+                        Ok(AtomicServiceOperationOutcome::Committed {
+                            revision: SnapshotRevision(revision.0 + 1),
+                        })
+                    }
+                    existing => Ok(existing),
                 }
-                existing => Ok(existing),
-            },
+            }
             Fault::LostAckStaleThenConflict if put_number == 1 => {
                 self.inner.commit_authority(operator, commit).await?;
                 Err(injected())
@@ -407,7 +409,9 @@ impl ServiceStateStore for TestStore {
         after: Option<&str>,
         limit: usize,
     ) -> Result<ratahq_store::AuthorityTokenPage, StoreError> {
-        self.inner.authority_tokens_page(operator, after, limit).await
+        self.inner
+            .authority_tokens_page(operator, after, limit)
+            .await
     }
 
     async fn get_operation(

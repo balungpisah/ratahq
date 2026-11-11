@@ -116,10 +116,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use ratahq_store::{
-    AtomicServiceOperationOutcome, AuthorityCommit, AuthoritySnapshotLimits,
-    AuthoritySnapshotRead, ContributionChainHead, ContributionRecordKind, EntityWrite,
-    OperationCommit, OperationRecord, SealedServiceSnapshot, SnapshotRevision, Store, StoreError,
-    TokenRow,
+    AtomicServiceOperationOutcome, AuthorityCommit, AuthoritySnapshotLimits, AuthoritySnapshotRead,
+    ContributionChainHead, ContributionRecordKind, EntityWrite, OperationCommit, OperationRecord,
+    SealedServiceSnapshot, SnapshotRevision, Store, StoreError, TokenRow,
 };
 use ratahq_tenancy::{
     GenesisOwnerReceipt, GenesisPlanDigest, GenesisPublicationRevision, GenesisRegistryPlan,
@@ -2494,6 +2493,27 @@ impl<S: Store> PersistedService<S> {
     /// silently discard every registered application and free every tombstoned identifier for
     /// reuse, which is the one outcome the registry contract calls release-blocking.
     pub async fn start(config: ServiceConfig, store: S) -> Result<Self, ServiceError> {
+        Self::start_with_bootstrap_batch(config, store, ratahq_store::MAX_ENTITY_WRITES_PER_COMMIT)
+            .await
+    }
+
+    /// Exercise real interrupted bootstrap commits with small fixtures. This feature is
+    /// refused by the release graph gate; production always uses the store's full bound.
+    #[cfg(feature = "authority-shadow-oracle")]
+    #[doc(hidden)]
+    pub async fn start_with_bootstrap_batch_for_test(
+        config: ServiceConfig,
+        store: S,
+        max_writes: usize,
+    ) -> Result<Self, ServiceError> {
+        Self::start_with_bootstrap_batch(config, store, max_writes).await
+    }
+
+    async fn start_with_bootstrap_batch(
+        config: ServiceConfig,
+        store: S,
+        max_bootstrap_writes: usize,
+    ) -> Result<Self, ServiceError> {
         let operator = config.operator.clone();
         let genesis_approval = config.local_genesis_approval.clone();
         let handle_key = config.handle_key.clone();
@@ -2520,9 +2540,16 @@ impl<S: Store> PersistedService<S> {
                 .seal(stored.revision)
                 .is_ok_and(|resealed| resealed == sealed)
                 .then_some(sealed);
-            let (revision, checkpoint, authority) =
-                load_authority_rows(&store, &service, &operator, &handle_key, stored, checkpoint)
-                    .await?;
+            let (revision, checkpoint, authority) = load_authority_rows(
+                &store,
+                &service,
+                &operator,
+                &handle_key,
+                stored,
+                checkpoint,
+                max_bootstrap_writes,
+            )
+            .await?;
             #[cfg(not(any(test, feature = "authority-shadow-oracle")))]
             let _ = handle_key;
             let store = Arc::new(store);
@@ -2683,12 +2710,13 @@ impl<S: Store> PersistedService<S> {
                 )
                 .await
             {
-                Ok(AuthoritySnapshotRead::Complete(snapshot)) => (snapshot
-                    .head
-                    .as_ref()
-                    .map(|head| head.revision)
-                    == Some(revision))
-                .then_some(snapshot),
+                Ok(AuthoritySnapshotRead::Complete(snapshot)) => {
+                    match snapshot.head.as_ref().map(|head| head.revision) {
+                        Some(stored_revision) if stored_revision == revision => Some(snapshot),
+                        Some(stored_revision) if stored_revision > revision => None,
+                        _ => panic!("authority shadow: the store lost the installed revision"),
+                    }
+                }
                 other => panic!("authority shadow: the store's rows could not be read: {other:?}"),
             }
         } else {
@@ -4126,7 +4154,10 @@ impl<S: Store> PersistedService<S> {
                         ),
                     });
                 }
-                Err(error @ StoreError::RevisionConflict { .. }) => {
+                Err(
+                    error
+                    @ (StoreError::RevisionConflict { .. } | StoreError::RecordRefused { .. }),
+                ) => {
                     return Err(ServiceError::PersistenceConflict {
                         detail: error.to_string(),
                     });
@@ -4274,6 +4305,11 @@ impl<S: Store> PersistedService<S> {
                             "a commit without an operation was answered as a replay at revision \
                              {revision}"
                         ),
+                    });
+                }
+                Err(error @ StoreError::RecordRefused { .. }) => {
+                    return Err(ServiceError::PersistenceConflict {
+                        detail: error.to_string(),
                     });
                 }
                 Err(error @ StoreError::RevisionConflict { .. }) => {
@@ -4514,7 +4550,9 @@ async fn read_authority_snapshot(
     restored: &crate::authority_rows::ComponentBases<'_>,
     stored: &ratahq_store::StoredServiceSnapshot,
 ) -> Result<ratahq_store::AuthoritySnapshot, ServiceError> {
-    use crate::authority_integrity::{AUTHORITY_HEAD_COLLECTION, AUTHORITY_HEAD_KEY, AuthorityHead};
+    use crate::authority_integrity::{
+        AUTHORITY_HEAD_COLLECTION, AUTHORITY_HEAD_KEY, AuthorityHead,
+    };
     let first = store
         .authority_entities_page(operator, None, 1)
         .await
@@ -4522,7 +4560,9 @@ async fn read_authority_snapshot(
     let head_count = first
         .rows
         .first()
-        .filter(|row| row.collection == AUTHORITY_HEAD_COLLECTION && row.entity_key == AUTHORITY_HEAD_KEY)
+        .filter(|row| {
+            row.collection == AUTHORITY_HEAD_COLLECTION && row.entity_key == AUTHORITY_HEAD_KEY
+        })
         .and_then(|row| AuthorityHead::parse(&row.value_bytes).ok())
         .map(|head| head.entity_count);
     let limits = crate::authority_rows::start_limits(restored, head_count)?;
@@ -4594,6 +4634,7 @@ async fn load_authority_rows<S: Store>(
     handle_key: &ratahq_identity::domain::HandleDerivationKey,
     stored: ratahq_store::StoredServiceSnapshot,
     checkpoint: Option<crate::service::SealedServiceState>,
+    max_bootstrap_writes: usize,
 ) -> Result<
     (
         SnapshotRevision,
@@ -4652,7 +4693,9 @@ async fn load_authority_rows<S: Store>(
             &bases,
             &entities,
             &snapshot.tokens,
+            max_bootstrap_writes,
         )?;
+        let repairing_partial_rows = !entities.is_empty() || !snapshot.tokens.is_empty();
         let commits = plan.len();
         for commit in plan {
             let sealed = service.seal(commit.revision)?;
@@ -4696,7 +4739,11 @@ async fn load_authority_rows<S: Store>(
             checkpoint = Some(sealed);
         }
         ratahq_telemetry::log::log(
-            ratahq_telemetry::log::Level::Info,
+            if repairing_partial_rows {
+                ratahq_telemetry::log::Level::Warn
+            } else {
+                ratahq_telemetry::log::Level::Info
+            },
             "authority-rows-bootstrapped",
             &[
                 ("commits", serde_json::Value::from(commits)),

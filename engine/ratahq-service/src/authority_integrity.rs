@@ -90,7 +90,7 @@ impl PrecomputedHmac {
     }
 }
 
-fn tags_equal(left: &Mac, right: &Mac) -> bool {
+pub(crate) fn tags_equal(left: &Mac, right: &Mac) -> bool {
     bool::from(left.ct_eq(right))
 }
 
@@ -359,6 +359,27 @@ impl std::fmt::Debug for WitnessIndex {
 }
 
 impl WitnessIndex {
+    fn insert_unique(
+        &mut self,
+        slot: u128,
+        mac: Mac,
+        collection: &str,
+        key: &str,
+    ) -> Result<(), IntegrityError> {
+        match self.slots.entry(slot) {
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(mac);
+                Ok(())
+            }
+            std::collections::btree_map::Entry::Occupied(_) => {
+                Err(IntegrityError::WitnessCollision {
+                    collection: collection.to_owned(),
+                    key: key.to_owned(),
+                })
+            }
+        }
+    }
+
     #[cfg(any(test, feature = "authority-shadow-oracle"))]
     pub(crate) fn len(&self) -> usize {
         self.slots.len()
@@ -424,13 +445,12 @@ impl StagedEntityWrite {
     }
 }
 
-/// Whether the pre-command component held a captured row's key (F2 exactness). Identity and
-/// tenancy change capture does not report it, so their upserts are `Unknown` and are classified
-/// by the witness alone.
+/// Whether the pre-command component held a captured row's key (F2 exactness).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum BasePresence {
     Present,
     Absent,
+    #[cfg(test)]
     Unknown,
 }
 
@@ -441,6 +461,7 @@ pub(crate) struct CapturedRow {
     pub(crate) base: BasePresence,
 }
 
+#[cfg(test)]
 impl From<RowChange> for CapturedRow {
     fn from(change: RowChange) -> Self {
         Self {
@@ -491,7 +512,6 @@ impl std::fmt::Debug for AuthorityChanges {
 }
 
 /// Everything one staged commit writes, and the integrity state it leaves.
-#[derive(Debug)]
 pub(crate) struct AuthorityAdvance {
     pub(crate) head: AuthorityHead,
     pub(crate) head_bytes: Vec<u8>,
@@ -503,6 +523,18 @@ pub(crate) struct AuthorityAdvance {
     pub(crate) witness_updates: WitnessUpdates,
     /// The advance was keyed with process-local keys: its rows can never be written.
     ephemeral: bool,
+}
+
+impl std::fmt::Debug for AuthorityAdvance {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("AuthorityAdvance")
+            .field("entity_writes", &self.entity_writes.len())
+            .field("token_inserts", &self.token_rows.len())
+            .field("token_deletes", &self.token_deletes.len())
+            .field("ephemeral", &self.ephemeral)
+            .finish()
+    }
 }
 
 /// Every row one durable commit writes: the set's entity writes, then the head row; token
@@ -958,6 +990,7 @@ impl IntegrityState {
             let base_held = match captured.base {
                 BasePresence::Present => Some(true),
                 BasePresence::Absent => Some(false),
+                #[cfg(test)]
                 BasePresence::Unknown => None,
             };
             if base_held.is_some_and(|base_held| base_held != held.is_some()) {
@@ -1158,8 +1191,7 @@ pub(crate) fn verify_load(
     let mut integrity = IntegrityState::default();
     let mut witness = WitnessIndex::default();
     let mut previous: Option<EntityKey> = None;
-    let mut rows = rows.into_iter();
-    while let Some(row) = rows.next() {
+    for row in rows {
         let found = integrity.entity_count + 1;
         if found > head.entity_count {
             return Err(IntegrityError::RowCountExceedsHead {
@@ -1217,10 +1249,7 @@ pub(crate) fn verify_load(
         }
         previous = Some(row.key());
         let slot = keys.witness_slot(&row.collection, &row.entity_key);
-        if witness.slots.insert(slot, mac).is_some() {
-            let (collection, key) = named();
-            return Err(IntegrityError::WitnessCollision { collection, key });
-        }
+        witness.insert_unique(slot, mac, &row.collection, &row.entity_key)?;
         accept_row(row)?;
         integrity.sum.add(&keys.term(&mac));
         integrity.entity_count = found;
@@ -1309,7 +1338,9 @@ pub(crate) fn verify_head_row(
         detail: error.to_string(),
     })?;
     if row.tenant_id.is_some() || row.schema_version != ENTITY_SCHEMA_VERSION {
-        return Err(invalid("the row carries a tenant or another schema version"));
+        return Err(invalid(
+            "the row carries a tenant or another schema version",
+        ));
     }
     let mac = context
         .keys
@@ -1339,12 +1370,7 @@ impl IntegrityState {
         let mut witness = WitnessIndex::default();
         for row in rows {
             let slot = keys.witness_slot(&row.collection, &row.entity_key);
-            if witness.slots.insert(slot, row.row_mac).is_some() {
-                return Err(IntegrityError::WitnessCollision {
-                    collection: row.collection.clone(),
-                    key: row.entity_key.clone(),
-                });
-            }
+            witness.insert_unique(slot, row.row_mac, &row.collection, &row.entity_key)?;
             state.sum.add(&keys.term(&row.row_mac));
             state.entity_count = state
                 .entity_count
@@ -1361,9 +1387,7 @@ impl IntegrityError {
         match self {
             Self::EmptyTenant { .. } => "row-tenant",
             Self::DuplicateChange { .. } => "change-set",
-            Self::DeleteWithoutWitness { .. } | Self::WitnessDisagreesWithBase { .. } => {
-                "witness"
-            }
+            Self::DeleteWithoutWitness { .. } | Self::WitnessDisagreesWithBase { .. } => "witness",
             Self::EntityCountExhausted => "entity-count",
             Self::EphemeralKey => "ephemeral-key",
             Self::HeadRowInvalid { .. } => "head-row",

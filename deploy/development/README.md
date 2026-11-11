@@ -20,6 +20,26 @@ killed inside its own cgroup rather than by the kernel choosing a victim. Measur
 of the release images is an order of magnitude below these ceilings;
 `scripts/production-consumer/check-packaging.sh` asserts them on the rendered configuration.
 
+## Authority rows during the dual-write phase
+
+With `authority_integrity` configured, each authority commit writes the sealed composite and
+authenticated entity/token rows in one transaction. Startup verifies the rows and requires
+them to match the composite; the composite remains the authority during this phase. Retain
+the same custody secret across restarts. Removing or changing it when durable rows exist
+refuses startup.
+
+A legacy composite with no row head is bootstrapped in bounded commits. An interrupted
+bootstrap resumes on the next start. Existing rows without their head produce a warning
+when repaired from the composite; do not remove a head to bypass a failed integrity check.
+Other integrity failures require investigation and recovery from a consistent backup.
+
+Do not roll back to a binary that writes only the composite after enabling dual writes.
+That binary can advance the composite while leaving the rows behind, so the next dual-write
+startup refuses. Keep a dual-write-capable backend during a UI rollback, or restore a
+consistent database and matching custody bundle through the established recovery procedure.
+The later row-authority cutover removes headless bootstrap repair; these instructions apply
+only while the composite is authoritative.
+
 ## Business history and applicant status
 
 The API records committed business actions and retains registration status independently of
