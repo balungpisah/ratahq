@@ -1943,13 +1943,15 @@ async fn contribution_chain_refuses_changed_head_missing_or_extra_rows_without_w
         ("extra", extra),
     ] {
         *store.contribution_records_override.lock() = Some(corrupted.clone());
-        assert!(
-            matches!(
-                PersistedService::start(config(), store.clone()).await,
-                Err(ServiceError::StartRefused { .. })
+        // Replaces the removed explicit and direct restores: the chain head the store reports
+        // differs from the verified head's scalars, and start-up refuses with that check.
+        match PersistedService::start(config(), store.clone()).await {
+            Err(ServiceError::StartRefused { detail }) => assert!(
+                detail.starts_with("the contribution ledger does not match its sealed authority"),
+                "{name}: {detail}"
             ),
-            "{name} rows must refuse startup"
-        );
+            other => panic!("{name} rows must refuse startup: {:?}", other.err()),
+        }
         assert_eq!(
             store.get_service_snapshot(&operator).await.unwrap(),
             snapshot
@@ -2482,9 +2484,11 @@ async fn contribution_rows_without_a_complete_snapshot_refuse_start_and_restore(
     let rows = source.list_contribution_records(&operator).await.unwrap();
     let orphaned = SharedStore::default();
     *orphaned.contribution_records_override.lock() = Some(rows.clone());
+    // Start-up is the only restore (R8 phase 5): rows without a head refuse with this detail.
     assert!(matches!(
         PersistedService::start(config(), orphaned.clone()).await,
-        Err(ServiceError::StartRefused { .. })
+        Err(ServiceError::StartRefused { detail })
+            if detail == "contribution records exist without a complete service snapshot"
     ));
     assert_eq!(
         orphaned.get_service_snapshot(&operator).await.unwrap(),
