@@ -1,29 +1,26 @@
-//! PERSIST-07: the store's sealed-snapshot publication budget at its exact boundary.
+//! PERSIST-07: the store's publication bound at its exact boundary.
 //!
-//! The service's legacy composite codec, and its encoding-model tests, were deleted in R8
-//! phase 6; this file keeps only the store-ceiling check until the store slice removes it.
+//! The sealed composite and its 8 MiB budget were deleted in R8 phase 6. What a commit
+//! publishes now is the signed authority head (plus rows bounded per row and per commit), and
+//! the head's bound is [`ratahq_store::MAX_AUTHORITY_HEAD_BYTES`].
 
 #![allow(clippy::unwrap_used)]
 
-/// PERSIST-07 (independent review): the publication budget is enforced as a preflight predicate
-/// at the exact boundary. `PersistedService::commit` calls this same predicate before it
-/// poisons itself, so an oversized command is an ordinary refusal, not a poisoned service.
-/// The over-budget fixture is a lazily zeroed allocation; only its length is inspected.
+/// PERSIST-07 (independent review): the publication bound is enforced as a shape predicate at
+/// the exact boundary. Both adapters run this same predicate in `commit_authority` before any
+/// write, so an oversized head is an ordinary refusal that leaves the store untouched.
 #[test]
 fn remediation_persist_07_publication_budget_boundary_is_exact() {
-    use ratahq_store::{
-        MAX_SERVICE_SNAPSHOT_BYTES, SealedServiceSnapshot, check_sealed_service_snapshot,
-    };
+    use ratahq_store::{MAX_AUTHORITY_HEAD_BYTES, SealedServiceSnapshot, check_authority_head};
     let at_budget = SealedServiceSnapshot {
-        snapshot_bytes: vec![0u8; MAX_SERVICE_SNAPSHOT_BYTES],
+        snapshot_bytes: vec![0u8; MAX_AUTHORITY_HEAD_BYTES],
     };
-    assert!(check_sealed_service_snapshot(&at_budget).is_ok());
-    let over_budget = SealedServiceSnapshot {
-        snapshot_bytes: vec![0u8; MAX_SERVICE_SNAPSHOT_BYTES + 1],
-    };
-    let error = check_sealed_service_snapshot(&over_budget).unwrap_err();
-    assert!(
-        error.to_string().contains("sealed service snapshot"),
-        "{error}"
-    );
+    assert!(check_authority_head(&at_budget).is_ok());
+    for refused_len in [0, MAX_AUTHORITY_HEAD_BYTES + 1] {
+        let refused = SealedServiceSnapshot {
+            snapshot_bytes: vec![0u8; refused_len],
+        };
+        let error = check_authority_head(&refused).unwrap_err();
+        assert!(error.to_string().contains("authority head"), "{error}");
+    }
 }

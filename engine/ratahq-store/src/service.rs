@@ -8,10 +8,9 @@ use serde::{Deserialize, Serialize};
 use super::{
     AuthorityCommit, AuthorityEntityPage, AuthoritySnapshotLimits, AuthoritySnapshotRead,
     AuthorityStartProbe, AuthorityTokenPage, BusinessEventKind, EntityKey,
-    MAX_OPERATION_RESULT_BYTES, MAX_SERVICE_SNAPSHOT_BYTES, MAX_STORE_KEY_BYTES, SnapshotRevision,
-    StoreError, canonical_bytes, capacity, check_key, check_opaque_bytes, check_sha256, refused,
+    MAX_OPERATION_RESULT_BYTES, MAX_STORE_KEY_BYTES, SnapshotRevision, StoreError, canonical_bytes,
+    check_key, check_opaque_bytes, check_sha256, refused,
 };
-use crate::contribution::ContributionRecordWrite;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SealedServiceSnapshot {
@@ -324,20 +323,6 @@ pub struct BusinessHistoryPage {
     /// Cutoff applied to this page. The API binds it into its opaque cursor so later pages
     /// continue the same snapshot without accepting a caller-supplied retention boundary.
     pub retention_before_unix_seconds: u64,
-}
-
-/// The inputs of the retired legacy composite write: a head, its revision fence, an operation
-/// and its ledger rows. No store method accepts it any more; [`ServiceStateStore::commit_authority`]
-/// takes an [`AuthorityCommit`](crate::AuthorityCommit) instead. It stays only because a test
-/// fixture outside this crate still imports the name.
-#[derive(Clone, Copy, Debug)]
-pub struct ServiceOperationWrite<'a> {
-    pub snapshot: &'a SealedServiceSnapshot,
-    pub expected: SnapshotRevision,
-    pub operation: &'a OperationRecord,
-    pub prune_before_unix_seconds: u64,
-    pub records: &'a [ContributionRecordWrite],
-    pub expected_record_count: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -719,17 +704,6 @@ pub trait ServiceStateStore: Send + Sync {
             })
         }
     }
-}
-
-/// The retired composite budget gate ([`MAX_SERVICE_SNAPSHOT_BYTES`]). No store write or read
-/// uses it any more ([`check_authority_head`](crate::check_authority_head) bounds the head); it
-/// stays only while `ratahq-service` still imports it.
-pub fn check_sealed_service_snapshot(snapshot: &SealedServiceSnapshot) -> Result<(), StoreError> {
-    capacity::check_encoded_len_against_budget(
-        snapshot.snapshot_bytes.len(),
-        MAX_SERVICE_SNAPSHOT_BYTES,
-        "sealed service snapshot",
-    )
 }
 
 pub fn check_operation(operation: &OperationRecord) -> Result<(), StoreError> {

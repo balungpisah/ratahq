@@ -5750,7 +5750,7 @@ async fn retained_grants_stay_inside_their_partition_through_seal_and_restart() 
         .await
         .unwrap()
         .unwrap();
-    assert!(head.snapshot.snapshot_bytes.len() <= ratahq_store::MAX_SERVICE_SNAPSHOT_BYTES);
+    assert!(head.snapshot.snapshot_bytes.len() <= ratahq_store::MAX_AUTHORITY_HEAD_BYTES);
     // Restart loads the rows through the component loaders: the same quotas, ledgers and
     // keys are re-proven before authority is usable again, and the live state is identical.
     let mut restarted = PersistedService::start(config(), store).await.unwrap();

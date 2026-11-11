@@ -38,7 +38,6 @@
 //!   digest — a tombstone is a disposition record, not a deletion of history.
 
 mod authority;
-pub mod capacity;
 #[cfg(any(test, feature = "conformance"))]
 pub mod conformance;
 mod contribution;
@@ -55,10 +54,6 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 pub use authority::*;
-pub use capacity::{
-    POSTGRES_BYTEA_MAX_BYTES, check_encoded_len_against_budget, complete_composite_encoded_len,
-    encoded_complete_composite_is_persistable,
-};
 pub use contribution::*;
 pub use evidence::*;
 pub use memory::InMemoryStore;
@@ -234,18 +229,6 @@ pub struct TenantJournalRecord {
     pub record: JournalRecord,
 }
 
-/// Encoded budget of the retired sealed complete-service composite. No store method enforces
-/// it any more: the persisted head is bounded by [`MAX_AUTHORITY_HEAD_BYTES`]. It stays only
-/// while `ratahq-service` still imports it.
-pub const MAX_SERVICE_SNAPSHOT_BYTES: usize = 8 * 1024 * 1024;
-
-/// The largest sealed registry component the retired complete composite could contain: the
-/// padded base64 payload that still fits [`MAX_SERVICE_SNAPSHOT_BYTES`] after the envelope
-/// reserve. It stays only while `ratahq-service` still imports it.
-pub const MAX_REGISTRY_SNAPSHOT_BYTES: usize = capacity::max_payload_for_base64_budget(
-    MAX_SERVICE_SNAPSHOT_BYTES as u64 - capacity::COMPLETE_COMPOSITE_ENVELOPE_RESERVE_BYTES,
-) as usize;
-
 /// Exact lowercase-hex length of a detached ed25519 signature (64 bytes). Continuity-roster
 /// writes refuse any other shape; the store never verifies the signature cryptographically.
 pub const CONTINUITY_SIGNATURE_HEX_LEN: usize = 128;
@@ -285,9 +268,8 @@ pub const MAX_EVIDENCE_TOMBSTONE_BYTES: usize = 16 * 1024;
 
 /// The largest sealed canonical-continuity roster this store will hold.
 ///
-/// Continuity rosters are a separate `bytea` object, not nested inside the complete-service
-/// JSON composite. 128 MiB is below PostgreSQL `bytea` ([`POSTGRES_BYTEA_MAX_BYTES`]) with
-/// ample headroom.
+/// Continuity rosters are a separate `bytea` object. 128 MiB is below PostgreSQL's 1 GiB
+/// `bytea` maximum with ample headroom.
 pub const MAX_CONTINUITY_ROSTER_BYTES: usize = 128 * 1024 * 1024;
 
 /// The persistence contract. Async so network-backed adapters fit; the in-memory reference

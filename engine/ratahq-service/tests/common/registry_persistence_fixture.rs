@@ -23,8 +23,8 @@ pub use ratahq_engine::OperatorPrincipal;
 pub use ratahq_identity::domain::HandleDerivationKey;
 pub use ratahq_store::{
     AtomicServiceOperationOutcome, ContributionLedgerStore, EvidenceV2Store, OperationKey,
-    OperationRecord, SealedServiceSnapshot, ServiceOperationWrite, ServiceStateStore,
-    SnapshotRevision, StoreError, StoredServiceSnapshot, memory::InMemoryStore,
+    OperationRecord, SealedServiceSnapshot, ServiceStateStore, SnapshotRevision, StoreError,
+    StoredServiceSnapshot, memory::InMemoryStore,
 };
 pub use ratahq_tenancy::{
     GenesisDeploymentId, GenesisIdentity, GenesisRegistryPlan,
