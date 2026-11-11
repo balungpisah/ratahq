@@ -11,8 +11,9 @@ expected value, so the name appears whether or not the code produced it.
 This version verifies GUARANTEES. The unit of proof is a PROBE: a test that performs the
 forbidden act and then asserts the resulting state — never WHICH error came back. Most probes
 read domain state directly ("the application still belongs to tenant-one"). A few are absence
-probes where the forbidden state IS "no such object exists": restore and seal construct a
-fresh registry or snapshot, so such a probe asserts that absence through the call's outcome —
+probes where the forbidden state IS "no such object exists": a load constructs a fresh
+registry and a commit capture produces rows, so such a probe asserts that absence through the
+call's outcome —
 the Err IS the absence — without ever reading the error's identity. The mutation is only the
 attack; the probe is the judge. Per guarantee:
 
@@ -167,7 +168,8 @@ class Guarantee:
     name: str
     # "state": the probe asserts what the system holds after the forbidden act — domain state
     # directly, or, for absence probes, the non-existence of the forbidden object read from
-    # the call's outcome (restore/seal refuse to construct it). Never which error came back.
+    # the call's outcome (a refused load or commit capture constructs nothing). Never which
+    # error came back.
     # "error-contract": the claim IS the error variant, so the probe is the variant test.
     kind: str
     crate: str
@@ -197,12 +199,14 @@ ALREADY_EXISTS_REFUSAL = Mutation(
     new="",
 )
 
-# The durable genesis one-shot is held by four lines and NO single one of them: the local
+# The durable genesis one-shot is held by several lines and NO single one of them: the local
 # approval comparison, the tenancy seam that never reopens once a disposition exists, the
-# empty-aggregate check, and the early return that suppresses re-publication of a completed
-# disposition. The guarantee below lists all four as guards and repeats them as the break
-# set so the oracle disables the whole set — the same shape as
-# `tenant-immutability-after-suspension`, whose pair is likewise jointly held.
+# empty-aggregate check, the early return that suppresses re-publication of a completed
+# disposition, and, since the authority rows (R8 phase 5), the authority stager's revision
+# check (genesis stages revision 1 only over no head). Beneath the stager, the integrity
+# witness also refuses the genesis rows as inserts over keys the installed state holds. The
+# guarantee below lists the first five as guards; its break set forces the forbidden state
+# instead (see the guarantee), because disabling guards alone always leaves a deeper line.
 BOOTSTRAP_APPROVAL = Mutation(
     name="bootstrap-one-shot",
     path="ratahq-service/src/persistence.rs",
@@ -234,6 +238,15 @@ GENESIS_REPUBLICATION_SUPPRESSED = Mutation(
     path="ratahq-service/src/persistence.rs",
     old="        if already_completed {",
     new="        if false && already_completed {",
+)
+
+# The authority stager stages only the revision after the installed head (revision 1 only
+# when there is no head), so a second genesis over a head at revision 1 refuses to stage.
+AUTHORITY_STAGE_REVISION = Mutation(
+    name="authority-stage-revision",
+    path="ratahq-service/src/authority_rows.rs",
+    old="        if expected != Some(revision.0) {",
+    new="        if false && expected != Some(revision.0) {",
 )
 
 GUARANTEES: list[Guarantee] = [
@@ -401,7 +414,7 @@ GUARANTEES: list[Guarantee] = [
         kind="state",
         crate="ratahq-tenancy",
         target=("--lib",),
-        # Already a pure state probe: it asserts that seal-then-restore succeeds.
+        # Already a pure state probe: it asserts that commit-rows-then-load succeeds.
         probe="tombstoning_a_singleton_tenants_application_leaves_a_restorable_snapshot",
         guards=(
             Mutation(
@@ -420,13 +433,14 @@ GUARANTEES: list[Guarantee] = [
     # is tombstoned, a second registration under the same tenant must install nothing, and the
     # registry must still resolve exactly the original application (as tombstoned). Restart
     # bound, the same upper bound across the persistence boundary: the lifetime record must
-    # survive seal/restore, and a second registration against the RESTORED registry must still
-    # install nothing. Lower bound, at the persistence boundary: while a singleton tenant still
-    # awaits its application, no snapshot may be produced. The probe's upper- and restart-bound
-    # halves read domain state directly; its lower-bound half is an absence probe — a refused
-    # seal constructs nothing, so the call's Err IS the snapshot's absence, and which error
-    # refused is never read. NOT closed here: the in-memory transient between tenant creation
-    # and application registration is legal; only the persistence boundary is enforced.
+    # survive commit rows and load, and a second registration against the LOADED registry must
+    # still install nothing. Lower bound, at the persistence boundary: while a singleton tenant
+    # still awaits its application, no rows may be committed. The probe's upper- and
+    # restart-bound halves read domain state directly; its lower-bound half is an absence probe
+    # — a refused commit capture emits nothing, so the call's Err IS the rows' absence, and
+    # which error refused is never read. NOT closed here: the in-memory transient between
+    # tenant creation and application registration is legal; only the persistence boundary is
+    # enforced.
     Guarantee(
         name="singleton-exactly-one-application",
         kind="state",
@@ -449,24 +463,22 @@ GUARANTEES: list[Guarantee] = [
                     " self.singleton_ever_owned.get(tenant.tenant())"
                 ),
             ),
-            # The persistence guard: seal must WRITE the lifetime record into the document, or
-            # a restart loses it — the restored registry would then accept a second
-            # application, and a sealed state holding a singleton tenant would not restore at
-            # all. Emptied at seal time, both happen; the probe's restart half refuses it.
+            # The persistence guard: the commit rows must WRITE the lifetime record of a
+            # singleton whose application is gone, or a restart loses it — the loaded registry
+            # would then accept a second application, and rows holding such a singleton tenant
+            # would not load at all. `singleton_row` builds the row for both the full export
+            # (`rows`) and the change capture; dropping the owner-less row there loses the
+            # record, and the probe's restart half refuses it.
             Mutation(
-                name="singleton-lifetime-record-at-seal",
-                path="ratahq-tenancy/src/registry.rs",
-                old="        let signature_hex = signer.sign_snapshot(&bytes);",
-                new=(
-                    "        let mut wire: serde_json::Value = serde_json::from_slice(&bytes).unwrap();\n"
-                    "        wire[\"singleton_ever_owned\"] = serde_json::json!({});\n"
-                    "        let bytes = serde_json::to_vec(&wire).unwrap();\n"
-                    "        let signature_hex = signer.sign_snapshot(&bytes);"
-                ),
+                name="singleton-lifetime-record-in-rows",
+                path="ratahq-tenancy/src/registry_rows.rs",
+                old="            (None, None) => Ok(None),",
+                new="            (None, _) => Ok(None),",
             ),
-            # The seal gate: no snapshot while a singleton tenant still awaits its application.
+            # The commit gate (`check_committable`, run by `rows` and `take_changes_with_base`):
+            # no rows while a singleton tenant still awaits its application.
             Mutation(
-                name="singleton-lower-bound-at-seal",
+                name="singleton-lower-bound-at-commit",
                 path="ratahq-tenancy/src/registry.rs",
                 old=(
                     "        if let Some(awaiting) ="
@@ -479,23 +491,26 @@ GUARANTEES: list[Guarantee] = [
             ),
         ),
     ),
+    # The authority head's signature, the successor of the sealed registry snapshot's
+    # signature (R8 phase 6 deleted that snapshot; integrity is now the signed head plus the
+    # row MACs). The probe's tamper flips one hex digit of the stored head's signature and
+    # changes nothing else, so no later check can refuse in its place: with the verification
+    # discarded, start-up accepts the forged head and the probe's `unwrap_err` fails. Labelled
+    # an ERROR CONTRACT honestly, because the probe also asserts the refusal names
+    # `head-signature`.
     Guarantee(
-        name="registry-snapshot-signature",
-        kind="state",
-        crate="ratahq-tenancy",
-        target=("--lib",),
-        probe="probe_a_snapshot_signed_by_a_foreign_key_never_becomes_a_registry",
+        name="authority-head-signature",
+        kind="error-contract",
+        crate="ratahq-service",
+        target=("--test", "authority_dual_write"),
+        probe="a_tampered_head_is_refused_before_authority_rows_can_be_installed",
         guards=(
             Mutation(
-                name="registry-snapshot-signature",
-                path="ratahq-tenancy/src/registry.rs",
-                old=(
-                    "        verifying_key.verify_snapshot(&sealed.snapshot,"
-                    " &sealed.signature_hex)?;"
-                ),
+                name="authority-head-signature",
+                path="ratahq-service/src/authority_integrity.rs",
+                old="            .map_err(|_| IntegrityError::HeadSignatureInvalid)?;",
                 new=(
-                    "        verifying_key\n"
-                    "            .verify_snapshot(&sealed.snapshot, &sealed.signature_hex)\n"
+                    "            .map_err(|_| IntegrityError::HeadSignatureInvalid)\n"
                     "            .ok();"
                 ),
             ),
@@ -576,12 +591,16 @@ GUARANTEES: list[Guarantee] = [
             ),
         ),
     ),
-    # Each of the four lines disabled alone still sees the attack refused, so every guard
-    # reports BACKSTOPPED and the oracle disables the whole set at once — the guarantee is
-    # held JOINTLY, reported as such rather than as "a deeper line holds it". The probe
-    # cannot judge by tenant count alone — a same-plan overwrite would leave the count at
-    # one — so it attacks with a DISTINCT plan (a bypass installs a second tenant) and reads
-    # the durable revision and the disposition's attempt/digest directly.
+    # Each guard disabled alone still sees the attack refused, so every guard reports
+    # BACKSTOPPED. Disabling the four pre-row guards together is no longer enough to lose the
+    # guarantee: the stager's revision check refuses, and with it disabled too the integrity
+    # witness refuses (both observed under mutation). So, as for `tenant-immutability`, the
+    # oracle forces the forbidden state: with the four pre-row guards off it installs the
+    # second genesis candidate into the live service before staging, and the probe must see
+    # the second tenant. The probe cannot judge by tenant count alone — a same-plan overwrite
+    # would leave the count at one — so it attacks with a DISTINCT plan (a bypass installs a
+    # second tenant) and reads the durable revision and the disposition's attempt/digest
+    # directly.
     Guarantee(
         name="bootstrap-one-shot",
         kind="state",
@@ -593,15 +612,26 @@ GUARANTEES: list[Guarantee] = [
             GENESIS_COMPLETED_SEAM,
             GENESIS_INTO_EMPTY_ONLY,
             GENESIS_REPUBLICATION_SUPPRESSED,
+            AUTHORITY_STAGE_REVISION,
         ),
-        # The oracle must run the identical set: with `breaks` unset the harness applies all
-        # guards anyway, but the JOINTLY-held classification requires the break set to name
-        # the same guards explicitly.
         breaks=(
             BOOTSTRAP_APPROVAL,
             GENESIS_COMPLETED_SEAM,
             GENESIS_INTO_EMPTY_ONLY,
             GENESIS_REPUBLICATION_SUPPRESSED,
+            Mutation(
+                name="force-second-genesis-install",
+                path="ratahq-service/src/persistence.rs",
+                old=(
+                    "        // Genesis is the first staged commit, with no expected revision:"
+                    " every row of the\n"
+                ),
+                new=(
+                    "        self.service.install_genesis_registry(candidate.clone());\n"
+                    "        // Genesis is the first staged commit, with no expected revision:"
+                    " every row of the\n"
+                ),
+            ),
         ),
     ),
     Guarantee(
