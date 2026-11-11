@@ -3882,8 +3882,7 @@ impl<S: Store> PersistedService<S> {
                 }) => {
                     return self
                         .reconcile_existing_operation(
-                            stored,
-                            rows,
+                            (stored, rows),
                             operation,
                             original.as_ref(),
                             current_revision,
@@ -3997,10 +3996,10 @@ impl<S: Store> PersistedService<S> {
         })
     }
 
+    /// `staged` is the head this commit staged and the token rows it carries.
     async fn reconcile_existing_operation(
         &self,
-        stored: &SealedServiceSnapshot,
-        rows: CommitRowsView<'_>,
+        (stored, rows): (&SealedServiceSnapshot, CommitRowsView<'_>),
         operation: &OperationRecord,
         original: &OperationRecord,
         current_revision: SnapshotRevision,
