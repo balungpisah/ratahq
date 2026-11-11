@@ -1,6 +1,6 @@
 //! Shared JSON/byte integrity gates and PostgreSQL revision/error conversions.
 
-use ratahq_store::{SnapshotRevision, StoreError, bytes_sha256, content_sha256};
+use ratahq_store::{SnapshotRevision, StoreError, bytes_sha256};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -29,25 +29,6 @@ pub(crate) fn from_json<T: DeserializeOwned>(content: Value, label: &str) -> Res
     serde_json::from_value(content).map_err(|error| StoreError::Backend {
         reason: format!("stored {label} row does not deserialize: {error}"),
     })
-}
-
-/// Fail-closed read gate: a stored row whose content no longer re-derives to the digest it
-/// was stored under is corruption, and corruption is reported, never returned.
-pub(crate) fn verify_content_digest<T: Serialize>(
-    value: &T,
-    expected: &str,
-    label: &str,
-) -> Result<(), StoreError> {
-    let recomputed = content_sha256(value)?;
-    if recomputed == expected {
-        Ok(())
-    } else {
-        Err(StoreError::Backend {
-            reason: format!(
-                "stored {label} row digest mismatch: expected {expected}, recomputed {recomputed}"
-            ),
-        })
-    }
 }
 
 /// Fail-closed integrity gate for opaque `bytea` values. Unlike JSON records, these bytes

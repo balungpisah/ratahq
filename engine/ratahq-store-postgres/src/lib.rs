@@ -130,7 +130,6 @@ mod evidence;
 mod journal;
 mod projection_commit;
 mod registration;
-mod registry;
 mod rows;
 mod service_operations;
 mod subject_sessions;

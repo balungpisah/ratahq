@@ -2,10 +2,10 @@
 
 use crate::contribution::contribution_range_cover;
 use crate::journal::journal_bounds;
-use crate::rows::{from_json, to_json, verify_content_digest};
+use crate::rows::{from_json, to_json};
 use crate::transaction::{is_commit_abort_sqlstate, is_retryable_sqlstate};
 use ratahq_engine::{FirstPartyControlRoster, OperatorPrincipal};
-use ratahq_store::{MAX_JOURNAL_PAGE, StoreError, content_sha256};
+use ratahq_store::{MAX_JOURNAL_PAGE, StoreError};
 use serde_json::Value;
 
 use ratahq_engine::{ControllerId, SubjectId};
@@ -114,21 +114,6 @@ fn journal_bounds_clamps_limit_to_max_page() {
     assert_eq!(journal_bounds(0, MAX_JOURNAL_PAGE), Some((0, max)));
     assert_eq!(journal_bounds(0, MAX_JOURNAL_PAGE + 1), Some((0, max)));
     assert_eq!(journal_bounds(0, usize::MAX), Some((0, max)));
-}
-
-#[test]
-fn digest_gate_accepts_matching_content_and_rejects_tampering() {
-    let value = roster();
-    let digest = content_sha256(&value).unwrap();
-    assert!(verify_content_digest(&value, &digest, "roster").is_ok());
-
-    let mut tampered = value.clone();
-    tampered.entries.insert(
-        SubjectId::new("bob").unwrap(),
-        ControllerId::new("dave").unwrap(),
-    );
-    let error = verify_content_digest(&tampered, &digest, "roster").unwrap_err();
-    assert!(matches!(error, StoreError::Backend { .. }));
 }
 
 #[test]

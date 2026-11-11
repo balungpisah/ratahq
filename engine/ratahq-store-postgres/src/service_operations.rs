@@ -848,67 +848,6 @@ impl ServiceStateStore for PostgresStore {
         self.authority_start_probe_impl(operator).await
     }
 
-    async fn list_operations_for_history_backfill(
-        &self,
-        operator: &OperatorPrincipal,
-        after_created_at_unix_seconds: Option<u64>,
-        after_operation_id: Option<&str>,
-        limit: u16,
-    ) -> Result<Vec<OperationRecord>, StoreError> {
-        if limit == 0 || limit > ratahq_store::MAX_OPERATION_HISTORY_BACKFILL_PAGE {
-            return Err(StoreError::RecordRefused {
-                reason: "operation history backfill page is outside its bound".to_owned(),
-            });
-        }
-        if after_operation_id.is_some() != after_created_at_unix_seconds.is_some() {
-            return Err(StoreError::RecordRefused {
-                reason: "operation history backfill cursor is incomplete".to_owned(),
-            });
-        }
-        if let Some(operation_id) = after_operation_id {
-            check_store_key(operation_id, "operation history backfill cursor")?;
-        }
-        let after_created_at = after_created_at_unix_seconds
-            .map(|value| {
-                i64::try_from(value).map_err(|_| StoreError::RecordRefused {
-                    reason: "operation history backfill cursor is not PostgreSQL-representable"
-                        .to_owned(),
-                })
-            })
-            .transpose()?;
-        let rows = sqlx::query(
-            "SELECT client_id, application_id, tenant_id, api_major, operation_kind,
-                    idempotency_key, operation_id, semantic_fingerprint_sha256,
-                    created_at_unix_seconds, result_bytes, result_sha256
-             FROM operations
-             WHERE operator_principal = $1
-               AND ($2::bigint IS NULL OR created_at_unix_seconds > $2
-                    OR (created_at_unix_seconds = $2 AND operation_id > $3))
-             ORDER BY created_at_unix_seconds, operation_id
-             LIMIT $4",
-        )
-        .bind(operator.as_str())
-        .bind(after_created_at)
-        .bind(after_operation_id)
-        .bind(i64::from(limit))
-        .fetch_all(&self.pool)
-        .await
-        .map_err(read_failed)?;
-        rows.into_iter()
-            .map(|row| {
-                let key = OperationKey {
-                    client_id: row.try_get("client_id").map_err(read_failed)?,
-                    application_id: row.try_get("application_id").map_err(read_failed)?,
-                    tenant_id: row.try_get("tenant_id").map_err(read_failed)?,
-                    api_major: row.try_get("api_major").map_err(read_failed)?,
-                    operation_kind: row.try_get("operation_kind").map_err(read_failed)?,
-                    idempotency_key: row.try_get("idempotency_key").map_err(read_failed)?,
-                };
-                operation_row(&row, key)
-            })
-            .collect()
-    }
-
     async fn get_operation(
         &self,
         operator: &OperatorPrincipal,
@@ -977,16 +916,6 @@ impl ServiceStateStore for PostgresStore {
         })
     }
 
-    async fn append_business_history(
-        &self,
-        operator: &OperatorPrincipal,
-        events: &[BusinessHistoryEvent],
-        retention_before_unix_seconds: u64,
-    ) -> Result<(), StoreError> {
-        self.append_business_history_impl(operator, events, retention_before_unix_seconds)
-            .await
-    }
-
     async fn business_history(
         &self,
         operator: &OperatorPrincipal,
@@ -1024,14 +953,6 @@ impl ServiceStateStore for PostgresStore {
     ) -> Result<Vec<RegistrationArchiveRecord>, StoreError> {
         self.registration_archives_impl(operator, application_id, key_id, verifying_key)
             .await
-    }
-
-    async fn put_registration_archive(
-        &self,
-        operator: &OperatorPrincipal,
-        archive: &RegistrationArchiveRecord,
-    ) -> Result<(), StoreError> {
-        self.put_registration_archive_impl(operator, archive).await
     }
 
     async fn put_status_challenge(

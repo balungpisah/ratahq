@@ -232,65 +232,6 @@ impl PostgresStore {
             .collect()
     }
 
-    pub(crate) async fn put_registration_archive_impl(
-        &self,
-        operator: &OperatorPrincipal,
-        archive: &RegistrationArchiveRecord,
-    ) -> Result<(), StoreError> {
-        check_registration_archive(archive)?;
-        if archive.operator_principal != operator.as_str() {
-            return Err(StoreError::RecordRefused {
-                reason: "registration archive operator does not match its store partition"
-                    .to_owned(),
-            });
-        }
-        let bindings = registration_archive_bindings(archive)?;
-        let expected_json = bindings.archive_json.clone();
-        let mut connection = self.autocommit_connection().await?;
-        let result = sqlx::query(
-            "INSERT INTO registration_archives
-             (operator_principal, request_id, application_id, key_id, verifying_key,
-              scope_tenant_id, filed_at_unix_seconds, pending_expires_at_unix_seconds,
-              retention_deadline_unix_seconds, archive)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
-             ON CONFLICT (operator_principal, request_id) DO NOTHING",
-        )
-        .bind(&archive.operator_principal)
-        .bind(&archive.request_id)
-        .bind(&archive.application_id)
-        .bind(&archive.key_id)
-        .bind(archive.verifying_key.as_slice())
-        .bind(&archive.scope_tenant_id)
-        .bind(bindings.filed_at_unix_seconds)
-        .bind(bindings.pending_expires_at_unix_seconds)
-        .bind(bindings.retention_deadline_unix_seconds)
-        .bind(bindings.archive_json)
-        .execute(&mut *connection)
-        .await
-        .map_err(autocommit_failed)?;
-        if result.rows_affected() == 0 {
-            let existing = sqlx::query_scalar::<_, Value>(
-                "SELECT archive FROM registration_archives
-                 WHERE operator_principal = $1 AND request_id = $2",
-            )
-            .bind(operator.as_str())
-            .bind(&archive.request_id)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(read_failed)?;
-            if existing
-                .as_ref()
-                .is_some_and(|value| *value == expected_json)
-            {
-                return Ok(());
-            }
-            return Err(StoreError::IdempotencyConflict {
-                key: format!("{}:{}", operator, archive.request_id),
-            });
-        }
-        Ok(())
-    }
-
     pub(crate) async fn put_status_challenge_impl(
         &self,
         operator: &OperatorPrincipal,

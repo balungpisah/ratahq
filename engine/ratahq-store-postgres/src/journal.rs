@@ -100,64 +100,6 @@ pub(crate) async fn append_journal(
 }
 
 impl PostgresStore {
-    pub(crate) async fn journal_impl(
-        &self,
-        after_sequence: u64,
-        limit: usize,
-    ) -> Result<Vec<JournalRecord>, StoreError> {
-        let Some((after, limit)) = journal_bounds(after_sequence, limit) else {
-            return Ok(Vec::new());
-        };
-        let rows = sqlx::query(
-            r#"SELECT "sequence", recorded_at_unix_seconds, event FROM journal
-               WHERE "sequence" > $1 ORDER BY "sequence" ASC LIMIT $2"#,
-        )
-        .bind(after)
-        .bind(limit)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(read_failed)?;
-        rows.iter().map(journal_row).collect()
-    }
-
-    pub(crate) async fn journal_high_water_impl(&self) -> Result<u64, StoreError> {
-        // One aggregate probe over the sequence primary key: row count equals the
-        // high water if and only if the journal is gapless from 1, and the events
-        // themselves are never loaded. An empty journal reports (0, NULL).
-        let row: (i64, Option<i64>) =
-            sqlx::query_as(r#"SELECT COUNT(*), MAX("sequence") FROM journal"#)
-                .fetch_one(&self.pool)
-                .await
-                .map_err(read_failed)?;
-        let rows = u64::try_from(row.0).map_err(|_| StoreError::Backend {
-            reason: "stored journal row count is not a count".to_owned(),
-        })?;
-        let high_water = row.1.map_or(Ok(0), |sequence| {
-            u64::try_from(sequence).map_err(|_| StoreError::Backend {
-                reason: "stored journal high water is not a sequence".to_owned(),
-            })
-        })?;
-        if rows == high_water {
-            Ok(high_water)
-        } else {
-            Err(StoreError::JournalNotGapless { rows, high_water })
-        }
-    }
-
-    pub(crate) async fn journal_head_impl(&self) -> Result<u64, StoreError> {
-        // MAX over the sequence primary key is one index descent; no row count, so the
-        // probe does not grow with the journal.
-        let head: Option<i64> = sqlx::query_scalar(r#"SELECT MAX("sequence") FROM journal"#)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(read_failed)?;
-        head.map_or(Ok(0), |sequence| {
-            u64::try_from(sequence).map_err(|_| StoreError::Backend {
-                reason: "stored journal head is not a sequence".to_owned(),
-            })
-        })
-    }
-
     pub(crate) async fn tenant_journal_impl(
         &self,
         tenant_id: &str,

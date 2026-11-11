@@ -493,10 +493,6 @@ def work_metrics(client):
 BENCHMARK_TABLES = (
     "journal",
     "contribution_records",
-    "snapshots",
-    "manifests",
-    "artifacts",
-    "rosters",
     "service_snapshots",
     "operations",
     "continuity_rosters",

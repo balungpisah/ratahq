@@ -25,15 +25,18 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use ratahq_engine::{ControllerId, FirstPartyControlRoster, OperatorPrincipal, SubjectId};
+use ratahq_engine::OperatorPrincipal;
+use ratahq_store::conformance::support::{
+    WITNESS_TENANT, append_history, seed_witness_journal, tenant_journal_all,
+};
 use ratahq_store::{
     AtomicServiceOperationOutcome, BusinessEventKind, BusinessEventSummary, BusinessHistoryEvent,
     BusinessHistoryQuery, BusinessHistoryWrite, ContributionLedgerStore,
     ContributionProjectionCounts, ContributionProjectionFields, ContributionProjectionQuery,
     ContributionProjectionState, ContributionRecordKind, ContributionRecordWrite,
-    EngineArtifactStore, EvidenceDeliveryKey, EvidenceErasureRequest, EvidencePayload,
-    EvidencePutOutcome, EvidenceRecordEnvelope, EvidenceTransitionEnvelope, EvidenceV2Store,
-    HistoryScope, HistoryTarget, OperationKey, OperationRecord, RegistrationArchiveRecord,
+    EvidenceDeliveryKey, EvidenceErasureRequest, EvidencePayload, EvidencePutOutcome,
+    EvidenceRecordEnvelope, EvidenceTransitionEnvelope, EvidenceV2Store, HistoryScope,
+    HistoryTarget, OperationKey, OperationRecord, RegistrationArchiveRecord,
     SealedContinuityRoster, SealedServiceSnapshot, ServiceStateStore, SnapshotRevision, StoreError,
     StoreEvent, StoredContinuityRoster, StoredEvidenceRecordCoordinate,
     StoredEvidenceTransitionCoordinate, bytes_sha256,
@@ -595,15 +598,6 @@ async fn runtime_readiness_requires_primary_writable_and_least_privilege_dml() {
     for (table, privilege) in [
         ("journal", "SELECT"),
         ("journal", "INSERT"),
-        ("rosters", "SELECT"),
-        ("rosters", "INSERT"),
-        ("rosters", "DELETE"),
-        ("snapshots", "SELECT"),
-        ("snapshots", "INSERT"),
-        ("manifests", "SELECT"),
-        ("manifests", "INSERT"),
-        ("artifacts", "SELECT"),
-        ("artifacts", "INSERT"),
         ("service_snapshots", "SELECT"),
         ("service_snapshots", "INSERT"),
         ("service_snapshots", "UPDATE"),
@@ -687,13 +681,6 @@ async fn runtime_readiness_requires_primary_writable_and_least_privilege_dml() {
         ("journal", "UPDATE"),
         ("journal", "DELETE"),
         ("service_snapshots", "DELETE"),
-        ("rosters", "UPDATE"),
-        ("snapshots", "UPDATE"),
-        ("snapshots", "DELETE"),
-        ("manifests", "UPDATE"),
-        ("manifests", "DELETE"),
-        ("artifacts", "UPDATE"),
-        ("artifacts", "DELETE"),
         ("contribution_records", "UPDATE"),
         ("contribution_records", "DELETE"),
         ("contribution_projection_current", "DELETE"),
@@ -714,10 +701,6 @@ async fn runtime_readiness_requires_primary_writable_and_least_privilege_dml() {
     .chain(
         [
             "journal",
-            "rosters",
-            "snapshots",
-            "manifests",
-            "artifacts",
             "service_snapshots",
             "operations",
             "contribution_records",
@@ -953,10 +936,6 @@ async fn runtime_readiness_refuses_column_grants_role_membership_and_database_cr
         ("contribution_records", "UPDATE", "record_bytes"),
         ("contribution_records", "REFERENCES", "sequence"),
         ("journal", "UPDATE", "event"),
-        ("snapshots", "UPDATE", "content"),
-        ("manifests", "UPDATE", "content"),
-        ("artifacts", "UPDATE", "content"),
-        ("rosters", "UPDATE", "content"),
         (
             "contribution_projection_partitions",
             "UPDATE",
@@ -1239,17 +1218,6 @@ async fn runtime_readiness_refuses_definer_functions_ownership_and_maintain() {
 // Fixtures — the same shapes the in-memory reference tests use.
 // --------------------------------------------------------------------------
 
-fn subject(value: &str) -> SubjectId {
-    SubjectId::new(value).unwrap()
-}
-
-fn roster() -> FirstPartyControlRoster {
-    FirstPartyControlRoster {
-        operator_principal: OperatorPrincipal::new("operator-principal").unwrap(),
-        entries: [(subject("alice"), ControllerId::new("carol").unwrap())].into(),
-    }
-}
-
 /// Head publications and operation commits through
 /// [`ServiceStateStore::commit_authority`] with no entity or token rows, so each test keeps
 /// its method-call shape. `commit_authority` appends nothing to the store-global journal.
@@ -1289,19 +1257,26 @@ impl<S: ServiceStateStore + Sync> AuthorityWrites for S {}
 // The suite
 // --------------------------------------------------------------------------
 
-#[tokio::test]
-async fn rosters_replace_and_journal() {
-    let harness = required_harness().await;
-    ratahq_store::conformance::check_rosters_replace_and_journal(&harness.store)
-        .await
-        .unwrap();
-    harness.teardown().await;
-}
-
 fn service_snapshot(bytes: &[u8]) -> SealedServiceSnapshot {
     SealedServiceSnapshot {
         snapshot_bytes: bytes.to_vec(),
     }
+}
+
+/// What an authority commit must leave alone besides its head and ledger: the witness tenant's
+/// evidence stream (authority commits journal nothing) and the operator's start probe (no
+/// receipt and no history row lands).
+async fn untouched(
+    store: &PostgresStore,
+    operator: &OperatorPrincipal,
+) -> (
+    Vec<ratahq_store::TenantJournalRecord>,
+    ratahq_store::AuthorityStartProbe,
+) {
+    (
+        tenant_journal_all(store, WITNESS_TENANT).await.unwrap(),
+        store.authority_start_probe(operator).await.unwrap(),
+    )
 }
 
 fn digest(letter: char) -> String {
@@ -1629,12 +1604,10 @@ async fn identity_adjudication_history_kinds_persist_and_filter_like_memory() {
         .publish_head(&operator, &snapshot, None)
         .await
         .unwrap();
-    postgres
-        .append_business_history(&operator, &events, 0)
+    append_history(postgres, &operator, &events, 0)
         .await
         .unwrap();
-    memory
-        .append_business_history(&operator, &events, 0)
+    append_history(&memory, &operator, &events, 0)
         .await
         .unwrap();
     for (kind, _) in kinds {
@@ -1742,20 +1715,16 @@ async fn business_history_identifier_search_is_literal_across_adapters_and_pages
             .await
             .unwrap();
     }
-    postgres
-        .append_business_history(&operator, &events, 0)
+    append_history(postgres, &operator, &events, 0)
         .await
         .unwrap();
-    memory
-        .append_business_history(&operator, &events, 0)
+    append_history(&memory, &operator, &events, 0)
         .await
         .unwrap();
-    postgres
-        .append_business_history(&other, &events[..1], 0)
+    append_history(postgres, &other, &events[..1], 0)
         .await
         .unwrap();
-    memory
-        .append_business_history(&other, &events[..1], 0)
+    append_history(&memory, &other, &events[..1], 0)
         .await
         .unwrap();
     let base = BusinessHistoryQuery {
@@ -1886,17 +1855,6 @@ async fn business_history_identifier_search_is_literal_across_adapters_and_pages
 async fn business_history_selective_filters_page_through_bounded_scan_windows() {
     let harness = required_harness().await;
     ratahq_store::conformance::check_business_history_selective_filters_scan_bounded_windows(
-        &harness.store,
-    )
-    .await
-    .unwrap();
-    harness.teardown().await;
-}
-
-#[tokio::test]
-async fn operation_history_backfill_pages_by_stable_cursor_against_postgres() {
-    let harness = required_harness().await;
-    ratahq_store::conformance::check_operation_history_backfill_pages_in_stable_order(
         &harness.store,
     )
     .await
@@ -2039,16 +1997,23 @@ async fn history_cursor_exhaustion_refuses_without_partial_append() {
         "operation-history-past-final",
         BusinessEventKind::ClaimSubmitted,
     );
-    let result = harness
-        .store
-        .append_business_history(&operator, &[first.clone(), second.clone()], 0)
-        .await;
+    // History rides authority commits; each append below is one commit with a fresh receipt.
+    let result = append_history(
+        &harness.store,
+        &operator,
+        &[first.clone(), second.clone()],
+        0,
+    )
+    .await;
     assert!(
         matches!(result, Err(StoreError::Backend { reason }) if reason.contains("numbering is exhausted"))
     );
-    harness
-        .store
-        .append_business_history(&operator, std::slice::from_ref(&first), 0)
+    assert_eq!(
+        harness.store.get_service_snapshot(&operator).await.unwrap(),
+        None,
+        "the exhausted commit published no head"
+    );
+    append_history(&harness.store, &operator, std::slice::from_ref(&first), 0)
         .await
         .unwrap();
     let scope = HistoryScope::Tenant {
@@ -2061,15 +2026,11 @@ async fn history_cursor_exhaustion_refuses_without_partial_append() {
         .unwrap()
         .unwrap();
     assert_eq!(stored.event_position, i64::MAX as u64);
-    harness
-        .store
-        .append_business_history(&operator, &[], 0)
+    append_history(&harness.store, &operator, &[], 0)
         .await
         .unwrap();
-    let result = harness
-        .store
-        .append_business_history(&operator, std::slice::from_ref(&second), 0)
-        .await;
+    let head = harness.store.get_service_snapshot(&operator).await.unwrap();
+    let result = append_history(&harness.store, &operator, std::slice::from_ref(&second), 0).await;
     assert!(
         matches!(result, Err(StoreError::Backend { reason }) if reason.contains("numbering is exhausted"))
     );
@@ -2080,6 +2041,11 @@ async fn history_cursor_exhaustion_refuses_without_partial_append() {
             .await
             .unwrap()
             .is_none()
+    );
+    assert_eq!(
+        harness.store.get_service_snapshot(&operator).await.unwrap(),
+        head,
+        "the refused commit leaves the head"
     );
     harness.teardown().await;
 }
@@ -2099,9 +2065,7 @@ async fn concurrent_history_appends_recover_legacy_fence_without_reusing_positio
             )
         })
         .collect();
-    harness
-        .store
-        .append_business_history(&operator, &events[..1], 0)
+    append_history(&harness.store, &operator, &events[..1], 0)
         .await
         .unwrap();
     // Model a pre-fence operator; initialization must start after its retained history.
@@ -2113,16 +2077,24 @@ async fn concurrent_history_appends_recover_legacy_fence_without_reusing_positio
     .execute(&harness.admin)
     .await
     .unwrap();
+    // Two concurrent history commits: the head fence serializes them, so a loser that read the
+    // same head refuses with a revision conflict and retries at the new head. Whatever the
+    // interleaving, no position is reused.
     let (left, right) = tokio::join!(
-        harness
-            .store
-            .append_business_history(&operator, &events[1..2], 0),
-        harness
-            .store
-            .append_business_history(&operator, &events[2..3], 0),
+        append_history(&harness.store, &operator, &events[1..2], 0),
+        append_history(&harness.store, &operator, &events[2..3], 0),
     );
-    left.unwrap();
-    right.unwrap();
+    for (result, batch) in [(left, &events[1..2]), (right, &events[2..3])] {
+        match result {
+            Ok(_) => {}
+            Err(StoreError::RevisionConflict { .. }) => {
+                append_history(&harness.store, &operator, batch, 0)
+                    .await
+                    .unwrap();
+            }
+            Err(other) => panic!("a concurrent history commit failed: {other:?}"),
+        }
+    }
     let scope = HistoryScope::Tenant {
         tenant_id: "tenant-history-concurrency".to_owned(),
     };
@@ -2353,6 +2325,9 @@ async fn service_snapshot_is_the_only_revision_authority() {
     let harness = required_harness().await;
     let store = &harness.store;
     let operator = OperatorPrincipal::new("operator-principal").unwrap();
+    // A seeded witness row: the "nothing written" comparisons below then observe a non-empty
+    // journal rather than empty against empty.
+    seed_witness_journal(store).await.unwrap();
     assert!(
         store
             .get_service_snapshot(&operator)
@@ -2380,7 +2355,7 @@ async fn service_snapshot_is_the_only_revision_authority() {
             .unwrap(),
         SnapshotRevision(2)
     );
-    let journal = store.journal(0, 100).await.unwrap();
+    let journal = untouched(store, &operator).await;
     assert_eq!(
         store
             .publish_head(&operator, &first, Some(SnapshotRevision(1)))
@@ -2404,7 +2379,7 @@ async fn service_snapshot_is_the_only_revision_authority() {
         .unwrap();
     assert_eq!(stored.snapshot, second);
     assert_eq!(stored.revision, SnapshotRevision(2));
-    assert_eq!(store.journal(0, 100).await.unwrap(), journal);
+    assert_eq!(untouched(store, &operator).await, journal);
     harness.teardown().await;
 }
 
@@ -2484,6 +2459,7 @@ async fn fresh_projection_path_matches_reference_without_general_update() {
     let harness = required_harness().await;
     let memory = ratahq_store::InMemoryStore::new();
     let operator = OperatorPrincipal::new("fresh-projection-parity").unwrap();
+    seed_witness_journal(&harness.store).await.unwrap();
     harness
         .store
         .publish_head(&operator, &service_snapshot(b"genesis"), None)
@@ -2569,7 +2545,7 @@ async fn fresh_projection_path_matches_reference_without_general_update() {
         .list_contribution_records(&operator)
         .await
         .unwrap();
-    let journal = harness.store.journal(0, 1000).await.unwrap();
+    let journal = untouched(&harness.store, &operator).await;
     install_sentinel().await;
     // Existing keys and missing partitions must reach the sentinel and roll back.
     for record in [
@@ -2616,7 +2592,7 @@ async fn fresh_projection_path_matches_reference_without_general_update() {
                 .unwrap(),
             ledger
         );
-        assert_eq!(harness.store.journal(0, 1000).await.unwrap(), journal);
+        assert_eq!(untouched(&harness.store, &operator).await, journal);
     }
     harness.teardown().await;
 }
@@ -2637,10 +2613,9 @@ async fn fresh_projection_guard_detects_counts_members_and_journal_drift() {
             .await
             .unwrap();
         // Authority commits journal nothing, so the journal leg needs a row to delete: a
-        // roster replace seeds one. Without it the deletion would be a no-op and both
-        // updaters would agree.
-        harness.store.put_roster(&roster()).await.unwrap();
-        assert_eq!(harness.store.journal(0, 100).await.unwrap().len(), 1);
+        // continuity-roster replace seeds one in the witness tenant's stream. Without it the
+        // deletion would be a no-op and both updaters would agree.
+        seed_witness_journal(&harness.store).await.unwrap();
         append_projection_batch(
             &harness.store,
             &operator,
@@ -2655,7 +2630,7 @@ async fn fresh_projection_guard_detects_counts_members_and_journal_drift() {
             .list_contribution_records(&operator)
             .await
             .unwrap();
-        let journal = harness.store.journal(0, 100).await.unwrap();
+        let journal = untouched(&harness.store, &operator).await;
         let projection = harness
             .store
             .contribution_projection(&operator, &projection_query("scope"))
@@ -2717,7 +2692,7 @@ async fn fresh_projection_guard_detects_counts_members_and_journal_drift() {
                 .unwrap(),
             ledger
         );
-        assert_eq!(harness.store.journal(0, 100).await.unwrap(), journal);
+        assert_eq!(untouched(&harness.store, &operator).await, journal);
         assert_eq!(
             harness
                 .store
@@ -2752,10 +2727,9 @@ async fn fresh_projection_failure_rolls_back_counts_members_receipt_and_journal(
         .publish_head(&operator, &service_snapshot(b"genesis"), None)
         .await
         .unwrap();
-    // Authority commits journal nothing, so seed one roster row: the journal equality below is
+    // Authority commits journal nothing, so seed one witness row: the journal equality below is
     // then observed against a non-empty journal rather than empty against empty.
-    harness.store.put_roster(&roster()).await.unwrap();
-    assert_eq!(harness.store.journal(0, 100).await.unwrap().len(), 1);
+    seed_witness_journal(&harness.store).await.unwrap();
     append_projection_batch(
         &harness.store,
         &operator,
@@ -2776,7 +2750,7 @@ async fn fresh_projection_failure_rolls_back_counts_members_receipt_and_journal(
         .list_contribution_records(&operator)
         .await
         .unwrap();
-    let journal = harness.store.journal(0, 100).await.unwrap();
+    let journal = untouched(&harness.store, &operator).await;
     sqlx::query(AssertSqlSafe(format!(
         "ALTER TABLE \"{}\".contribution_projection_current ADD CONSTRAINT reject_fresh \
          CHECK (record_key <> 'rejected')",
@@ -2823,7 +2797,7 @@ async fn fresh_projection_failure_rolls_back_counts_members_receipt_and_journal(
             .unwrap(),
         ledger
     );
-    assert_eq!(harness.store.journal(0, 100).await.unwrap(), journal);
+    assert_eq!(untouched(&harness.store, &operator).await, journal);
     assert_eq!(
         harness
             .store
@@ -3473,10 +3447,6 @@ async fn partition_numbers_are_unique_exhausted_and_restored() {
         .unwrap();
     for table in [
         "journal",
-        "rosters",
-        "snapshots",
-        "manifests",
-        "artifacts",
         "service_snapshots",
         "contribution_records",
         "contribution_projection_partitions",
@@ -4528,11 +4498,11 @@ async fn concurrent_service_snapshot_writers_leave_exactly_one_winner() {
         .publish_head(&operator, &service_snapshot(b"sealed-seed"), None)
         .await
         .unwrap();
-    // Authority commits do not append to the store-global journal: seed it with one roster
-    // row so "unchanged" is observed against a non-empty journal.
-    harness.store.put_roster(&roster()).await.unwrap();
-    let journal = harness.store.journal(0, 1000).await.unwrap();
-    assert_eq!(journal.len(), 1);
+    // Authority commits journal nothing: seed the witness tenant's stream with one row so
+    // "unchanged" is observed against a non-empty journal, together with the start probe.
+    seed_witness_journal(&harness.store).await.unwrap();
+    let journal = untouched(&harness.store, &operator).await;
+    assert_eq!(journal.0.len(), 1);
 
     for round in 1..=ROUNDS {
         let expected = Some(SnapshotRevision(round));
@@ -4593,56 +4563,9 @@ async fn concurrent_service_snapshot_writers_leave_exactly_one_winner() {
             service_snapshot(format!("sealed-round-{round}-writer-{winner}").as_bytes()),
             "round {round}: the head holds the bytes of the writer whose commit returned Ok"
         );
-        assert_eq!(harness.store.journal(0, 1000).await.unwrap(), journal);
+        assert_eq!(untouched(&harness.store, &operator).await, journal);
     }
 
-    harness.teardown().await;
-}
-
-#[tokio::test]
-async fn immutable_records_are_idempotent_and_conflict_refused() {
-    let harness = required_harness().await;
-    ratahq_store::conformance::check_immutable_records_are_idempotent_and_conflict_refused(
-        &harness.store,
-    )
-    .await
-    .unwrap();
-    harness.teardown().await;
-}
-
-#[tokio::test]
-async fn artifacts_are_keyed_by_their_own_digest_and_conflict() {
-    let harness = required_harness().await;
-    ratahq_store::conformance::check_artifact_admission(&harness.store)
-        .await
-        .unwrap();
-    harness.teardown().await;
-}
-
-#[tokio::test]
-async fn invalid_records_are_refused_before_storage() {
-    let harness = required_harness().await;
-    ratahq_store::conformance::check_invalid_records_are_refused_before_storage(&harness.store)
-        .await
-        .unwrap();
-    harness.teardown().await;
-}
-
-#[tokio::test]
-async fn remediation_math_01_postgres_adapter_put_artifact_matrix() {
-    let harness = required_harness().await;
-    ratahq_store::conformance::check_artifact_binding_store_conformance(&harness.store)
-        .await
-        .unwrap();
-    harness.teardown().await;
-}
-
-#[tokio::test]
-async fn journal_pages_by_sequence() {
-    let harness = required_harness().await;
-    ratahq_store::conformance::check_journal_pages_by_sequence(&harness.store)
-        .await
-        .unwrap();
     harness.teardown().await;
 }
 
@@ -4665,68 +4588,6 @@ async fn replay_does_not_release_an_unrelated_expired_operation_id() {
     )
     .await
     .unwrap();
-    harness.teardown().await;
-}
-
-#[tokio::test]
-async fn journal_head_reports_the_last_sequence_without_gap_verification() {
-    let harness = required_harness().await;
-    ratahq_store::conformance::check_journal_probes_before_hole(&harness.store)
-        .await
-        .unwrap();
-    sqlx::query(AssertSqlSafe(format!(
-        "DELETE FROM \"{}\".journal WHERE \"sequence\" = 2",
-        harness.schema,
-    )))
-    .execute(&harness.admin)
-    .await
-    .unwrap();
-    ratahq_store::conformance::check_journal_probes_after_hole(&harness.store)
-        .await
-        .unwrap();
-    harness.teardown().await;
-}
-
-#[tokio::test]
-async fn absent_records_read_as_none() {
-    let harness = required_harness().await;
-    ratahq_store::conformance::check_absent_records_read_as_none(&harness.store)
-        .await
-        .unwrap();
-    harness.teardown().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn concurrent_appends_keep_the_sequence_gapless() {
-    let harness = required_harness().await;
-
-    // The gapless sequence is the one property a database cannot give for free: it is
-    // produced by `MAX(sequence) + 1` under SERIALIZABLE plus the adapter's bounded retry.
-    // This drives real contention through that path rather than trusting the reasoning.
-    const CONCURRENT_APPENDS: usize = 4;
-    let mut tasks = Vec::new();
-    for _ in 0..CONCURRENT_APPENDS {
-        let store = harness.store.clone();
-        tasks.push(tokio::spawn(
-            async move { store.put_roster(&roster()).await },
-        ));
-    }
-    for task in tasks {
-        task.await.unwrap().unwrap();
-    }
-
-    let sequences: Vec<u64> = harness
-        .store
-        .journal(0, 100)
-        .await
-        .unwrap()
-        .iter()
-        .map(|record| record.sequence)
-        .collect();
-    let expected: Vec<u64> = (1..=CONCURRENT_APPENDS as u64).collect();
-    // No duplicates, no holes, and every append landed exactly once.
-    assert_eq!(sequences, expected);
-
     harness.teardown().await;
 }
 
@@ -4885,7 +4746,15 @@ async fn remediation_persist_03_transition_cas_is_atomic_against_postgres() {
             .len(),
         1
     );
-    assert_eq!(harness.store.journal(0, 100).await.unwrap().len(), 2);
+    assert_eq!(
+        harness
+            .store
+            .tenant_journal("tenant-1", 0, 100)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
     assert_eq!(
         harness
             .store
@@ -4933,7 +4802,15 @@ async fn remediation_persist_03_transition_cas_is_atomic_against_postgres() {
             .len(),
         1
     );
-    assert_eq!(harness.store.journal(0, 100).await.unwrap().len(), 2);
+    assert_eq!(
+        harness
+            .store
+            .tenant_journal("tenant-1", 0, 100)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
 
     sqlx::query(AssertSqlSafe(format!(
         "UPDATE \"{}\".evidence_records SET lifecycle_revision = 9223372036854775807 \
@@ -4974,7 +4851,15 @@ async fn remediation_persist_03_transition_cas_is_atomic_against_postgres() {
             .len(),
         1
     );
-    assert_eq!(harness.store.journal(0, 100).await.unwrap().len(), 2);
+    assert_eq!(
+        harness
+            .store
+            .tenant_journal("tenant-1", 0, 100)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
 
     harness.teardown().await;
 }
@@ -5321,7 +5206,13 @@ async fn continuity_rosters_replace_whole_and_journal_against_postgres() {
             .await,
         Err(StoreError::RecordRefused { .. })
     ));
-    assert!(store.journal(0, 100).await.unwrap().is_empty());
+    assert!(
+        store
+            .tenant_journal("tenant-1", 0, 100)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 
     let first = SealedContinuityRoster {
         roster_bytes: b"continuity-v1".to_vec(),
@@ -5395,10 +5286,10 @@ async fn continuity_rosters_replace_whole_and_journal_against_postgres() {
             .unwrap()
             .is_none()
     );
-    let journal = store.journal(0, 100).await.unwrap();
+    let journal = store.tenant_journal("tenant-1", 0, 100).await.unwrap();
     assert_eq!(journal.len(), 2);
     assert!(matches!(
-        &journal[1].event,
+        &journal[1].record.event,
         StoreEvent::ContinuityRosterReplaced {
             tenant_id,
             roster_sha256,
@@ -5413,9 +5304,9 @@ async fn continuity_rosters_replace_whole_and_journal_against_postgres() {
 async fn tenant_journal_streams_partition_fence_and_refuse_holes_against_postgres() {
     // The tenant evidence coordinate against real PostgreSQL: a per-tenant stream inside
     // the shared journal that advances only on that tenant's evidence commits, pages in
-    // commit order, and refuses to attest a stream with a hole. Store-global commits
-    // (here a first-party roster replace) and foreign tenants' evidence events share the
-    // journal but never enter this tenant's stream.
+    // commit order, and refuses to attest a stream with a hole. Authority commits journal
+    // nothing, and foreign tenants' evidence events share the journal but never enter this
+    // tenant's stream.
     let harness = required_harness().await;
     let store = &harness.store;
 
@@ -5446,15 +5337,23 @@ async fn tenant_journal_streams_partition_fence_and_refuse_holes_against_postgre
         1
     );
 
-    // A store-global commit journals a row with no tenant coordinate: the global head
-    // advances, tenant-1's revision does not. Service authority commits journal nothing
-    // (design lead decision 6), so a first-party roster replace is the store-global row.
-    let global_head = store.journal_head().await.unwrap();
-    store.put_roster(&roster()).await.unwrap();
-    assert_eq!(store.journal_head().await.unwrap(), global_head + 1);
+    // A service authority commit journals nothing (design lead decision 6): neither this
+    // tenant's stream nor any other moves.
+    store
+        .publish_head(
+            &OperatorPrincipal::new("operator-principal").unwrap(),
+            &service_snapshot(b"authority-commit-between-evidence"),
+            None,
+        )
+        .await
+        .unwrap();
     assert_eq!(
         store.tenant_journal_high_water("tenant-1").await.unwrap(),
         1
+    );
+    assert_eq!(
+        store.tenant_journal_high_water("tenant-2").await.unwrap(),
+        0
     );
 
     // A foreign tenant's evidence commits advance their own stream only.
@@ -5506,8 +5405,8 @@ async fn tenant_journal_streams_partition_fence_and_refuse_holes_against_postgre
     );
     assert_eq!(store.tenant_journal_head("tenant-1").await.unwrap(), 3);
 
-    // The stream pages exactly tenant-1's events, in tenant-sequence order: the global
-    // service commit and the tenant-2 record never appear, and each event's own tenant
+    // The stream pages exactly tenant-1's events, in tenant-sequence order: the tenant-2
+    // record never appears, and each event's own tenant
     // kind round-trips with both coordinates intact.
     let stream = store.tenant_journal("tenant-1", 0, 10).await.unwrap();
     assert_eq!(stream.len(), 3);
@@ -5530,7 +5429,7 @@ async fn tenant_journal_streams_partition_fence_and_refuse_holes_against_postgre
         stream[2].record.event,
         StoreEvent::ContinuityRosterReplaced { ref tenant_id, .. } if tenant_id == "tenant-1"
     ));
-    // The shared journal interleaved unrelated commits between this tenant's events: the
+    // The shared journal interleaved the tenant-2 record between this tenant's events: the
     // global sequence is not dense inside one tenant's stream and the stream must not
     // pretend it is.
     assert!(stream[1].record.sequence > stream[0].record.sequence + 1);
@@ -5616,7 +5515,7 @@ async fn terminated_writer_sessions_never_acknowledge_an_uncommitted_snapshot() 
             .await
             .unwrap();
         assert!(killed);
-        let head = harness.store.journal_head().await.unwrap();
+        let head = untouched(&harness.store, &operator).await;
         let snapshot = service_snapshot(b"after-session-termination");
         let outcome = tokio::time::timeout(
             std::time::Duration::from_secs(10),
@@ -5633,7 +5532,7 @@ async fn terminated_writer_sessions_never_acknowledge_an_uncommitted_snapshot() 
                     harness.store.get_service_snapshot(&operator).await.unwrap(),
                     None
                 );
-                assert_eq!(harness.store.journal_head().await.unwrap(), head);
+                assert_eq!(untouched(&harness.store, &operator).await, head);
                 assert_eq!(
                     store
                         .publish_head(&operator, &snapshot, None)
@@ -5652,9 +5551,9 @@ async fn terminated_writer_sessions_never_acknowledge_an_uncommitted_snapshot() 
             .unwrap();
         assert_eq!(persisted.revision, SnapshotRevision(1));
         assert_eq!(persisted.snapshot, snapshot);
-        // The acknowledged commit is the authority commit itself; it appends nothing to the
-        // store-global journal.
-        assert_eq!(harness.store.journal_head().await.unwrap(), head);
+        // The acknowledged commit is the authority commit itself; it journals nothing and
+        // writes no receipt or history.
+        assert_eq!(untouched(&harness.store, &operator).await, head);
         store.close().await;
     }
     harness.teardown().await;
@@ -5758,6 +5657,7 @@ async fn cancelled_writer_queries_retain_capacity_until_return_validation_finish
 #[tokio::test]
 async fn writes_and_readback_proceed_while_every_serving_connection_is_held_by_reads() {
     const SERVING_POOL_CONNECTIONS: i64 = 16;
+    const POOL_TENANT: &str = "writer-pool-separation";
     let harness = required_harness().await;
     let operator = OperatorPrincipal::new("writer-pool-separation").unwrap();
     harness
@@ -5773,9 +5673,9 @@ async fn writes_and_readback_proceed_while_every_serving_connection_is_held_by_r
         let warmers: Vec<_> = (0..SERVING_POOL_CONNECTIONS * 4)
             .map(|_| {
                 let store = harness.store.clone();
-                let operator = operator.clone();
-                // Roster reads hold serving connections without locking mutation tables.
-                tokio::spawn(async move { store.get_roster(&operator).await })
+                // Continuity-roster reads hold serving connections without locking
+                // mutation tables.
+                tokio::spawn(async move { store.get_continuity_roster(POOL_TENANT).await })
             })
             .collect();
         for warmer in warmers {
@@ -5789,7 +5689,7 @@ async fn writes_and_readback_proceed_while_every_serving_connection_is_held_by_r
         .await
         .unwrap();
     sqlx::query(AssertSqlSafe(format!(
-        "LOCK TABLE \"{}\".rosters IN ACCESS EXCLUSIVE MODE",
+        "LOCK TABLE \"{}\".continuity_rosters IN ACCESS EXCLUSIVE MODE",
         harness.schema
     )))
     .execute(&mut *blocker)
@@ -5799,8 +5699,7 @@ async fn writes_and_readback_proceed_while_every_serving_connection_is_held_by_r
     let reads: Vec<_> = (0..SERVING_POOL_CONNECTIONS * 2)
         .map(|_| {
             let store = harness.store.clone();
-            let operator = operator.clone();
-            tokio::spawn(async move { store.get_roster(&operator).await })
+            tokio::spawn(async move { store.get_continuity_roster(POOL_TENANT).await })
         })
         .collect();
     let saturated_by = tokio::time::Instant::now() + std::time::Duration::from_millis(1500);
@@ -6519,17 +6418,32 @@ async fn migration_0004_backfills_and_partitions_populated_legacy_evidence() {
         "delivery bindings survive the migration"
     );
 
-    // The backfilled journal is legible end to end: gapless, tenant-attributed, and the
-    // non-evidence event untouched.
-    let journal = store.journal(0, 100).await.unwrap();
-    assert_eq!(journal.len(), 5);
+    // The backfilled journal is legible end to end as tenant-1's stream: gapless and
+    // tenant-attributed. The non-evidence event had no tenant; migration 0012 deleted it with
+    // the rest of the retired store-global journal, so the global sequences keep its hole.
+    let journal = store.tenant_journal("tenant-1", 0, 100).await.unwrap();
     assert_eq!(
         journal
             .iter()
-            .map(|record| record.sequence)
+            .map(|record| (record.tenant_sequence, record.record.sequence))
             .collect::<Vec<_>>(),
-        vec![1, 2, 3, 4, 5]
+        vec![(1, 1), (2, 3), (3, 4), (4, 5)]
     );
+    assert_eq!(
+        store.tenant_journal_high_water("tenant-1").await.unwrap(),
+        4
+    );
+    let rows: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT count(*) FROM \"{schema}\".journal"
+    )))
+    .fetch_one(&admin)
+    .await
+    .unwrap();
+    assert_eq!(
+        rows, 4,
+        "no tenant-less journal row survives migration 0012"
+    );
+    let journal: Vec<_> = journal.into_iter().map(|row| row.record).collect();
     assert_eq!(
         journal[0].event,
         StoreEvent::EvidenceRecordStored {
@@ -6540,7 +6454,7 @@ async fn migration_0004_backfills_and_partitions_populated_legacy_evidence() {
         }
     );
     assert_eq!(
-        journal[3].event,
+        journal[2].event,
         StoreEvent::EvidenceTransitionStored {
             tenant_id: "tenant-1".to_owned(),
             transition_id: "transition-erased".to_owned(),
@@ -6550,7 +6464,7 @@ async fn migration_0004_backfills_and_partitions_populated_legacy_evidence() {
         }
     );
     assert_eq!(
-        journal[4].event,
+        journal[3].event,
         StoreEvent::EvidenceRecordErased {
             tenant_id: "tenant-1".to_owned(),
             record_kind: "typed-interaction-event".to_owned(),

@@ -6,9 +6,8 @@ use crate::transaction::AttemptError;
 use ratahq_engine::OperatorPrincipal;
 use ratahq_store::{
     BusinessHistoryEvent, BusinessHistoryPage, BusinessHistoryQuery,
-    MAX_AUXILIARY_PURGE_PER_COMMIT, MAX_BUSINESS_HISTORY_SCAN_WINDOW, SnapshotRevision, StoreError,
-    check_business_history_event, check_business_history_query, check_history_scope,
-    check_store_key, history_row_in_scope,
+    MAX_BUSINESS_HISTORY_SCAN_WINDOW, SnapshotRevision, StoreError, check_business_history_event,
+    check_business_history_query, check_history_scope, check_store_key, history_row_in_scope,
 };
 use sqlx::PgConnection;
 use sqlx::Row;
@@ -68,33 +67,6 @@ pub(crate) async fn append_business_history_rows(
     Ok(())
 }
 
-/// Bounded, oldest-first business-history retention: each transaction erases at most
-/// [`MAX_AUXILIARY_PURGE_PER_COMMIT`] expired rows, so a long idle gap cannot turn the purge
-/// into an O(backlog) statement. Later appends drain the remainder.
-pub(crate) async fn purge_business_history(
-    connection: &mut PgConnection,
-    operator: &str,
-    retention_before: i64,
-) -> Result<(), AttemptError> {
-    let purge_limit =
-        i64::try_from(MAX_AUXILIARY_PURGE_PER_COMMIT).map_err(|_| StoreError::Backend {
-            reason: "business history purge bound is not PostgreSQL-representable".to_owned(),
-        })?;
-    sqlx::query(
-        "DELETE FROM business_history WHERE ctid IN (
-           SELECT ctid FROM business_history
-           WHERE operator_principal = $1 AND recorded_at_unix_seconds < $2
-           ORDER BY recorded_at_unix_seconds, event_position
-           LIMIT $3)",
-    )
-    .bind(operator)
-    .bind(retention_before)
-    .bind(purge_limit)
-    .execute(connection)
-    .await?;
-    Ok(())
-}
-
 /// Decode and validate the database identity columns shared by list and detail reads. The
 /// nullable event-position check for a list's LEFT JOIN remains at the call site; once a row is
 /// present, both paths use this one fail-closed decoder and preserve the same corruption wording.
@@ -144,48 +116,6 @@ fn business_history_row(row: &sqlx::postgres::PgRow) -> Result<BusinessHistoryEv
 }
 
 impl PostgresStore {
-    pub(crate) async fn append_business_history_impl(
-        &self,
-        operator: &OperatorPrincipal,
-        events: &[BusinessHistoryEvent],
-        retention_before_unix_seconds: u64,
-    ) -> Result<(), StoreError> {
-        for event in events {
-            check_business_history_event(event)?;
-        }
-        let operator = operator.to_string();
-        let retention_before = i64::try_from(retention_before_unix_seconds).map_err(|_| {
-            StoreError::RecordRefused {
-                reason: "business history retention cutoff is not PostgreSQL-representable"
-                    .to_owned(),
-            }
-        })?;
-        self.in_serializable_transaction(move |connection| {
-            let operator = operator.clone();
-            let events = events.to_vec();
-            Box::pin(async move {
-                let service_revision: i64 = sqlx::query_scalar(
-                    "SELECT COALESCE(revision, 0) FROM service_snapshots WHERE operator_principal = $1",
-                )
-                .bind(&operator)
-                .fetch_optional(&mut *connection)
-                .await?
-                .flatten()
-                .unwrap_or(0);
-                append_business_history_rows(
-                    &mut *connection,
-                    &operator,
-                    &events,
-                    service_revision,
-                )
-                .await?;
-                purge_business_history(&mut *connection, &operator, retention_before).await?;
-                Ok(())
-            })
-        })
-        .await
-    }
-
     pub(crate) async fn business_history_impl(
         &self,
         operator: &OperatorPrincipal,
