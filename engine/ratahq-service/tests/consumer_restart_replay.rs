@@ -39,8 +39,8 @@ use ratahq_service::{
 use ratahq_store::{
     AtomicServiceOperationOutcome, ContributionChainHead, ContributionLedgerStore,
     ContributionRecordKind, EngineArtifactStore, EvidenceV2Store, InMemoryStore, OperationKey,
-    OperationRecord, SealedServiceSnapshot, ServiceOperationWrite, ServiceStateStore,
-    SnapshotRevision, StoreError, StoredContributionRecord, StoredServiceSnapshot,
+    OperationRecord, ServiceStateStore, SnapshotRevision, StoreError, StoredContributionRecord,
+    StoredServiceSnapshot,
 };
 use ratahq_tenancy::{
     GenesisDeploymentId, GenesisIdentity, GenesisRegistryPlan,
@@ -256,38 +256,6 @@ impl ServiceStateStore for SharedStore {
             .await
     }
 
-    async fn put_service_snapshot(
-        &self,
-        operator: &OperatorPrincipal,
-        snapshot: &SealedServiceSnapshot,
-        expected: Option<SnapshotRevision>,
-    ) -> Result<SnapshotRevision, StoreError> {
-        if self.block_service_put.load(Ordering::SeqCst) {
-            pending::<()>().await;
-        }
-        if self.fail_before_commit.swap(false, Ordering::SeqCst) {
-            return Err(StoreError::NotCommitted {
-                reason: "injected pre-commit complete-state failure".to_owned(),
-            });
-        }
-        let revision = self
-            .inner
-            .put_service_snapshot(operator, snapshot, expected)
-            .await?;
-        self.hold_acknowledgement(true).await;
-        if self.fail_after_service_put.swap(false, Ordering::SeqCst) {
-            if self
-                .fail_reads_after_service_put
-                .swap(false, Ordering::SeqCst)
-            {
-                self.fail_service_reads.store(true, Ordering::SeqCst);
-            }
-            return Err(StoreError::Backend {
-                reason: "injected lost complete-state acknowledgement".to_owned(),
-            });
-        }
-        Ok(revision)
-    }
     async fn get_service_snapshot(
         &self,
         operator: &OperatorPrincipal,
@@ -302,82 +270,8 @@ impl ServiceStateStore for SharedStore {
         }
         self.inner.get_service_snapshot(operator).await
     }
-    async fn put_service_snapshot_and_operation(
-        &self,
-        operator: &OperatorPrincipal,
-        write: ServiceOperationWrite<'_>,
-    ) -> Result<AtomicServiceOperationOutcome, StoreError> {
-        if self.block_service_put.load(Ordering::SeqCst) {
-            pending::<()>().await;
-        }
-        if self.fail_before_commit.swap(false, Ordering::SeqCst) {
-            return Err(StoreError::NotCommitted {
-                reason: "injected pre-commit atomic failure".to_owned(),
-            });
-        }
-        let outcome = self
-            .inner
-            .put_service_snapshot_and_operation(operator, write)
-            .await?;
-        self.hold_acknowledgement(matches!(
-            outcome,
-            AtomicServiceOperationOutcome::Committed { .. }
-        ))
-        .await;
-        if self.fail_after_service_put.swap(false, Ordering::SeqCst) {
-            if self
-                .fail_reads_after_service_put
-                .swap(false, Ordering::SeqCst)
-            {
-                self.fail_service_reads.store(true, Ordering::SeqCst);
-            }
-            return Err(StoreError::Backend {
-                reason: "injected lost atomic acknowledgement".to_owned(),
-            });
-        }
-        Ok(outcome)
-    }
-
-    async fn put_service_snapshot_and_operation_with_history(
-        &self,
-        operator: &OperatorPrincipal,
-        write: ServiceOperationWrite<'_>,
-        history: &ratahq_store::BusinessHistoryWrite,
-    ) -> Result<AtomicServiceOperationOutcome, StoreError> {
-        if self.block_service_put.load(Ordering::SeqCst) {
-            pending::<()>().await;
-        }
-        if self.fail_before_commit.swap(false, Ordering::SeqCst) {
-            return Err(StoreError::NotCommitted {
-                reason: "injected pre-commit atomic failure".to_owned(),
-            });
-        }
-        let outcome = self
-            .inner
-            .put_service_snapshot_and_operation_with_history(operator, write, history)
-            .await?;
-        self.hold_acknowledgement(matches!(
-            outcome,
-            AtomicServiceOperationOutcome::Committed { .. }
-        ))
-        .await;
-        if self.fail_after_service_put.swap(false, Ordering::SeqCst) {
-            if self
-                .fail_reads_after_service_put
-                .swap(false, Ordering::SeqCst)
-            {
-                self.fail_service_reads.store(true, Ordering::SeqCst);
-            }
-            return Err(StoreError::Backend {
-                reason: "injected lost atomic acknowledgement".to_owned(),
-            });
-        }
-        Ok(outcome)
-    }
-
-    /// The service's one commit path (R8 phases 4 and 5), with the same injection points as the
-    /// legacy write methods above: block, a proven pre-commit failure, a held acknowledgement
-    /// and a lost acknowledgement after the inner commit.
+    /// The service's one commit path, with every injection point: block, a proven pre-commit
+    /// failure, a held acknowledgement and a lost acknowledgement after the inner commit.
     async fn commit_authority(
         &self,
         operator: &OperatorPrincipal,
@@ -697,10 +591,8 @@ fn config() -> ServiceConfig {
         ),
         handle_key: HandleDerivationKey::new("complete-state-handle-key").unwrap(),
         custody: CustodyMaterial {
-            identity_snapshot: [1; 32],
             history_cursor_secret: [4; 32],
             state_binding: [5; 32],
-            registry_snapshot: [6; 32],
             evidence: ratahq_service::EvidenceCustodyMaterial::default(),
             authority_integrity: Some([7; 32]),
         },

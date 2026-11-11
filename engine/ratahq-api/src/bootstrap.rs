@@ -373,21 +373,17 @@ pub(crate) fn initialize(options: InitOptions) -> Result<BootstrapSummary, Boots
     };
 
     let [
-        identity_snapshot,
         history_cursor_secret,
         state_binding,
-        registry_snapshot,
         handle_derivation_key,
         evidence_attestation,
         evidence_governor_seed,
         evidence_master,
         authority_integrity,
-    ] = random_distinct_secrets::<9>()?;
+    ] = random_distinct_secrets::<7>()?;
     let custody = CustodyBundle {
-        identity_snapshot: hex::encode(&identity_snapshot),
         history_cursor_secret: hex::encode(&history_cursor_secret),
         state_binding: hex::encode(&state_binding),
-        registry_snapshot: hex::encode(&registry_snapshot),
         handle_derivation_key: hex::encode(&handle_derivation_key),
         evidence: Some(crate::runtime_config::EvidenceCustodyBundle {
             attestation_secret: Some(hex::encode(&evidence_attestation)),

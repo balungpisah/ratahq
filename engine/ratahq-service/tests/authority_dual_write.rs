@@ -33,10 +33,9 @@ use ratahq_service::{
 use ratahq_store::{
     AtomicServiceOperationOutcome, AuthorityCommit, AuthorityEntityPage, AuthoritySnapshot,
     AuthoritySnapshotLimits, AuthoritySnapshotRead, AuthorityTokenPage, BusinessHistoryEvent,
-    BusinessHistoryWrite, ContributionChainHead, ContributionLedgerStore, EntityKey, EntityRow,
-    EvidenceV2Store, HistoryScope, InMemoryStore, OperationKey, OperationRecord,
-    SealedServiceSnapshot, ServiceOperationWrite, ServiceStateStore, SnapshotRevision, StoreError,
-    StoredServiceSnapshot,
+    ContributionChainHead, ContributionLedgerStore, EntityKey, EntityRow, EvidenceV2Store,
+    HistoryScope, InMemoryStore, OperationKey, OperationRecord, SealedServiceSnapshot,
+    ServiceStateStore, SnapshotRevision, StoreError, StoredServiceSnapshot,
 };
 use ratahq_tenancy::{
     GenesisDeploymentId, GenesisIdentity, GenesisRegistryPlan,
@@ -118,10 +117,8 @@ fn config() -> ServiceConfig {
         local_genesis_approval: Some(LocalGenesisApproval::new(attempt, &plan).unwrap()),
         handle_key: HandleDerivationKey::new("authority-dual-write-handle-key").unwrap(),
         custody: CustodyMaterial {
-            identity_snapshot: [1; 32],
             history_cursor_secret: [4; 32],
             state_binding: [5; 32],
-            registry_snapshot: [6; 32],
             evidence: ratahq_service::EvidenceCustodyMaterial::default(),
             authority_integrity: Some([0xa1; 32]),
         },
@@ -347,9 +344,9 @@ async fn a_changed_integrity_secret_refuses_existing_durable_rows() {
     assert_rows_refusal(error, "row-mac");
 }
 
-/// A legacy composite-only writer puts a format-10 composite over the head through the store's
-/// legacy write: the next start refuses it by format and names re-initialisation, and the
-/// rows it did not touch stay exactly as they were.
+/// A legacy composite-only writer puts a format-10 composite over the head, writing no row:
+/// the next start refuses it by format and names re-initialisation, and the rows it did not
+/// touch stay exactly as they were.
 #[tokio::test]
 async fn a_legacy_composite_only_writer_cannot_resume_a_dual_write_database() {
     let store = InMemoryStore::new_with_clock(2_000);
@@ -363,10 +360,13 @@ async fn a_legacy_composite_only_writer_cannot_resume_a_dual_write_database() {
         .unwrap();
     let old_revision = service.revision().unwrap();
     let before = view(&store).await;
-    store
-        .put_service_snapshot(&operator, &format_10_composite(), Some(old_revision))
-        .await
-        .unwrap();
+    put_head(
+        &store,
+        &operator,
+        &format_10_composite(),
+        Some(old_revision),
+    )
+    .await;
     let after = view(&store).await;
     assert_eq!(before.entities, after.entities);
     assert_eq!(before.tokens, after.tokens);
@@ -619,16 +619,14 @@ async fn a_format_10_snapshot_refuses_start_and_names_reinitialisation() {
     let detail = assert_presented_refusal(&store, phase_4, "head-row").await;
     assert!(detail.contains("re-initialise"), "{detail}");
 
-    // The store's own legacy write puts a real format-10 composite over the head.
-    store
-        .inner
-        .put_service_snapshot(
-            &operator,
-            &format_10_composite(),
-            current.head.as_ref().map(|head| head.revision),
-        )
-        .await
-        .unwrap();
+    // A real format-10 composite replaces the head; no row is written.
+    put_head(
+        &store.inner,
+        &operator,
+        &format_10_composite(),
+        current.head.as_ref().map(|head| head.revision),
+    )
+    .await;
     let detail = assert_rows_refusal(
         PersistedService::start(config(), store.clone())
             .await
@@ -907,26 +905,52 @@ async fn an_empty_store_starts_and_reads_the_probe_before_the_head() {
     assert_eq!(store.fault.lock().unwrap().reads[..2], ["probe", "head"]);
 }
 
-/// A real format-10 envelope through the legacy codec (its components are only shape).
+/// A real format-10 envelope, as the deleted legacy codec wrote it for components `{}` (base64
+/// `e30=`), all-zero signatures and revision 1. Only its format peek matters: start-up must
+/// refuse it by format and name re-initialisation.
 fn format_10_composite() -> SealedServiceSnapshot {
+    let signature = "00".repeat(64);
     SealedServiceSnapshot {
-        snapshot_bytes: ratahq_service::service::SealedServiceState {
-            identity: ratahq_identity::snapshot::SealedRegisterSnapshot {
-                snapshot: b"{}".to_vec(),
-                signature_hex: "00".repeat(64),
-            },
-            registry: ratahq_tenancy::snapshot::SealedRegistrySnapshot {
-                snapshot: b"{}".to_vec(),
-                signature_hex: "00".repeat(64),
-            },
-            client_authority: b"{}".to_vec(),
-            owner_grants: b"{}".to_vec(),
-            binding_signature_hex: "00".repeat(64),
-            revision: SnapshotRevision(1),
-        }
-        .to_bytes()
-        .unwrap(),
+        snapshot_bytes: format!(
+            concat!(
+                r#"{{"format_version":10,"#,
+                r#""identity":{{"snapshot":"e30=","signature_hex":"{signature}"}},"#,
+                r#""registry":{{"snapshot":"e30=","signature_hex":"{signature}"}},"#,
+                r#""client_authority":"e30=","owner_grants":"e30=","#,
+                r#""binding_signature_hex":"{signature}","revision":1}}"#
+            ),
+            signature = signature
+        )
+        .into_bytes(),
     }
+}
+
+/// Replace the stored head with `head` through the one authority write, writing no entity or
+/// token row: the forger's write the store cannot tell from a real one.
+async fn put_head(
+    store: &InMemoryStore,
+    operator: &OperatorPrincipal,
+    head: &SealedServiceSnapshot,
+    expected: Option<SnapshotRevision>,
+) {
+    let outcome = store
+        .commit_authority(
+            operator,
+            AuthorityCommit {
+                head,
+                expected,
+                entities: &[],
+                token_inserts: &[],
+                token_deletes: &[],
+                operation: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(outcome, AtomicServiceOperationOutcome::Committed { .. }),
+        "{outcome:?}"
+    );
 }
 
 async fn assert_persisted_tamper(tamper: Tamper, expected: &str) {
@@ -1054,16 +1078,6 @@ fn bounded(view: &AuthoritySnapshot, limits: AuthoritySnapshotLimits) -> Authori
 }
 
 impl ServiceStateStore for FaultStore {
-    async fn put_service_snapshot(
-        &self,
-        operator: &OperatorPrincipal,
-        snapshot: &SealedServiceSnapshot,
-        expected: Option<SnapshotRevision>,
-    ) -> Result<SnapshotRevision, StoreError> {
-        self.inner
-            .put_service_snapshot(operator, snapshot, expected)
-            .await
-    }
     async fn get_service_snapshot(
         &self,
         operator: &OperatorPrincipal,
@@ -1077,25 +1091,6 @@ impl ServiceStateStore for FaultStore {
             self.tamper_head(head);
         }
         Ok(head)
-    }
-    async fn put_service_snapshot_and_operation(
-        &self,
-        operator: &OperatorPrincipal,
-        write: ServiceOperationWrite<'_>,
-    ) -> Result<AtomicServiceOperationOutcome, StoreError> {
-        self.inner
-            .put_service_snapshot_and_operation(operator, write)
-            .await
-    }
-    async fn put_service_snapshot_and_operation_with_history(
-        &self,
-        operator: &OperatorPrincipal,
-        write: ServiceOperationWrite<'_>,
-        history: &BusinessHistoryWrite,
-    ) -> Result<AtomicServiceOperationOutcome, StoreError> {
-        self.inner
-            .put_service_snapshot_and_operation_with_history(operator, write, history)
-            .await
     }
     async fn get_operation(
         &self,

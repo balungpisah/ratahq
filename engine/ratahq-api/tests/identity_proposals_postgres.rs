@@ -157,10 +157,8 @@ fn config(at: u64) -> ServiceConfig {
         ),
         handle_key: HandleDerivationKey::new("http-consumer-handle-key").unwrap(),
         custody: CustodyMaterial {
-            identity_snapshot: [101; 32],
             history_cursor_secret: [104; 32],
             state_binding: [105; 32],
-            registry_snapshot: [106; 32],
             evidence: ratahq_service::EvidenceCustodyMaterial::default(),
             authority_integrity: Some([0xa1; 32]),
         },

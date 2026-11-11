@@ -1089,10 +1089,14 @@ mod write_path_profile;
 
 /// The legacy format-10 sealed composite's wire codec.
 ///
-/// R8 phase 5 neither writes nor restores it: the authority rows and their signed format-11
-/// head are the persisted authority, and start-up refuses a stored format-10 composite with a
-/// message that names re-initialisation. The codec remains only until phase 6 deletes the
-/// composite format with its budgets.
+/// No production code writes, restores or decodes it: the authority rows and their signed
+/// format-11 head are the persisted authority, and start-up refuses a stored format-10
+/// composite at its own format peek (`head-format`, naming re-initialisation) without this
+/// codec. It is kept, pending the owner's decision, only because these existing tests exercise
+/// it directly: `service::tests::{v9_sealed_state_requires_a_fresh_ledger,
+/// oversized_stored_component_is_not_retryable_workload_capacity,
+/// owner_grants_component_over_cap_refuses_below_ordinary_limit}` and four tests of
+/// `tests/remediation_persist_07.rs`. Delete it with them.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SealedServiceState {
     pub identity: ratahq_identity::snapshot::SealedRegisterSnapshot,
@@ -1299,10 +1303,8 @@ mod tests {
             local_genesis_approval: None,
             handle_key: HandleDerivationKey::new("operator-handle-key").unwrap(),
             custody: CustodyMaterial {
-                identity_snapshot: [1u8; 32],
                 history_cursor_secret: [4u8; 32],
                 state_binding,
-                registry_snapshot: [6u8; 32],
                 evidence: crate::EvidenceCustodyMaterial::default(),
                 authority_integrity: Some([0xa1; 32]),
             },

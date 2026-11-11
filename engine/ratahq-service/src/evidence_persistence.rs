@@ -4217,9 +4217,8 @@ mod tests {
     use ed25519_dalek::{Signer, SigningKey};
     use ratahq_engine::OperatorPrincipal;
     use ratahq_store::{
-        EngineArtifactStore, InMemoryStore, JournalRecord, SealedServiceSnapshot,
-        ServiceStateStore, SnapshotRevision, StoredEvidenceRecord, StoredEvidenceTransition,
-        TenantJournalRecord,
+        EngineArtifactStore, InMemoryStore, JournalRecord, SnapshotRevision, StoredEvidenceRecord,
+        StoredEvidenceTransition, TenantJournalRecord,
     };
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -4230,6 +4229,18 @@ mod tests {
             Ok(value) => value,
             Err(error) => panic!("unexpected error: {error:?}"),
         }
+    }
+
+    /// One store-global journal append outside every tenant's evidence stream: an operator
+    /// roster replacement. Service authority commits no longer append to the global journal.
+    async fn put_global_roster(store: &InMemoryStore) {
+        store
+            .put_roster(&ratahq_engine::FirstPartyControlRoster {
+                operator_principal: OperatorPrincipal::new("operator-principal").unwrap(),
+                entries: std::collections::BTreeMap::new(),
+            })
+            .await
+            .unwrap();
     }
 
     fn id<T, E: fmt::Debug>(value: &str, constructor: impl FnOnce(String) -> Result<T, E>) -> T {
@@ -5973,19 +5984,10 @@ mod tests {
         let sign = |bytes: &[u8]| encode_hex(&governor.sign(bytes).to_bytes());
         let manifest = ledger.seal_state_manifest(&sign).await.unwrap();
 
-        // A store-global service commit between seal and verify: the kind of commit every
-        // token exchange performs, which used to advance the manifest's bound coordinate.
-        let operator = OperatorPrincipal::new("operator-principal").unwrap();
-        store
-            .put_service_snapshot(
-                &operator,
-                &SealedServiceSnapshot {
-                    snapshot_bytes: b"sealed-service-v1".to_vec(),
-                },
-                None,
-            )
-            .await
-            .unwrap();
+        // A store-global commit between seal and verify (an operator roster replacement, which
+        // appends to the global journal as the retired composite service write did): the kind
+        // of commit that used to advance the manifest's bound coordinate.
+        put_global_roster(&store).await;
 
         // A foreign tenant's evidence commit: same journal, different partition.
         let mut envelope_b = envelope("actor-1", "idem-foreign");
@@ -6059,7 +6061,7 @@ mod tests {
         ledger.admit(default_submission(wire, sig)).await.unwrap();
 
         // Grow the global journal past tenant-1's cached view without touching tenant-1's
-        // stream: three foreign evidence commits plus a service commit exceed the three
+        // stream: three foreign evidence commits plus a store-global commit exceed the three
         // rebuild windows the old global fence would have refused through.
         let mut ledger_b = DurableEvidenceLedger::open(
             store.clone(),
@@ -6083,17 +6085,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let operator = OperatorPrincipal::new("operator-principal").unwrap();
-        store
-            .put_service_snapshot(
-                &operator,
-                &SealedServiceSnapshot {
-                    snapshot_bytes: b"sealed-service-v1".to_vec(),
-                },
-                None,
-            )
-            .await
-            .unwrap();
+        put_global_roster(&store).await;
         assert_eq!(store.journal_head().await.unwrap(), 5);
 
         // Reopen over the grown journal: tenant-1 sees exactly its own history.

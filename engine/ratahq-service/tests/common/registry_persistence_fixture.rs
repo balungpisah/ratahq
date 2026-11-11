@@ -60,22 +60,13 @@ pub fn config() -> ServiceConfig {
         ),
         handle_key: HandleDerivationKey::new("operator-handle-key").unwrap(),
         custody: CustodyMaterial {
-            identity_snapshot: [1u8; 32],
             history_cursor_secret: [4u8; 32],
             state_binding: [5u8; 32],
-            registry_snapshot: [6u8; 32],
             evidence: service_api::EvidenceCustodyMaterial::default(),
             authority_integrity: Some([0xa1; 32]),
         },
         contextual_evidence: service_api::ContextualEvidenceCatalog::default(),
     }
-}
-
-/// A config whose registry key differs, standing in for an operator that configured the wrong key.
-pub fn config_with_foreign_registry_key() -> ServiceConfig {
-    let mut config = config();
-    config.custody.registry_snapshot = [9u8; 32];
-    config
 }
 
 pub fn display() -> DisplayMetadata {
@@ -265,58 +256,6 @@ impl ServiceStateStore for TestStore {
             .await
     }
 
-    async fn put_service_snapshot(
-        &self,
-        operator: &OperatorPrincipal,
-        snapshot: &SealedServiceSnapshot,
-        expected: Option<SnapshotRevision>,
-    ) -> Result<SnapshotRevision, StoreError> {
-        *self.put_calls.lock().unwrap() += 1;
-        let fault = *self.fault.lock().unwrap();
-        let injected = || StoreError::Backend {
-            reason: "injected write failure".to_owned(),
-        };
-        match fault {
-            Fault::None => {
-                self.inner
-                    .put_service_snapshot(operator, snapshot, expected)
-                    .await
-            }
-            Fault::CommitThenReportFailure => {
-                self.inner
-                    .put_service_snapshot(operator, snapshot, expected)
-                    .await?;
-                Err(injected())
-            }
-            Fault::FailWithoutCommitting | Fault::FailAndBlindObservation => Err(injected()),
-            Fault::NotCommitted => Err(StoreError::NotCommitted {
-                reason: "injected pre-commit failure".to_owned(),
-            }),
-            Fault::AuthorityRecordRefused => Err(StoreError::RecordRefused {
-                reason: "injected authority row mismatch".to_owned(),
-            }),
-            Fault::FailThenNotCommitted => {
-                *self.fault.lock().unwrap() = Fault::NotCommitted;
-                Err(injected())
-            }
-            Fault::BlindObservationOnly => {
-                self.inner
-                    .put_service_snapshot(operator, snapshot, expected)
-                    .await
-            }
-            Fault::FailTimes(remaining) => {
-                if remaining == 0 {
-                    self.inner
-                        .put_service_snapshot(operator, snapshot, expected)
-                        .await
-                } else {
-                    *self.fault.lock().unwrap() = Fault::FailTimes(remaining - 1);
-                    Err(injected())
-                }
-            }
-        }
-    }
-
     async fn get_service_snapshot(
         &self,
         operator: &OperatorPrincipal,
@@ -333,19 +272,8 @@ impl ServiceStateStore for TestStore {
         self.inner.get_service_snapshot(operator).await
     }
 
-    async fn put_service_snapshot_and_operation(
-        &self,
-        operator: &OperatorPrincipal,
-        write: ServiceOperationWrite<'_>,
-    ) -> Result<AtomicServiceOperationOutcome, StoreError> {
-        self.inner
-            .put_service_snapshot_and_operation(operator, write)
-            .await
-    }
-
-    /// The service's one commit path (R8 phases 4 and 5). A commit without an operation (genesis and
-    /// plain state commits) takes exactly the faults `put_service_snapshot` takes; one with an
-    /// operation passes through, as `put_service_snapshot_and_operation` does.
+    /// The service's one commit path. A commit without an operation (genesis and plain state
+    /// commits) takes the injected fault; one with an operation passes through.
     async fn commit_authority(
         &self,
         operator: &OperatorPrincipal,
