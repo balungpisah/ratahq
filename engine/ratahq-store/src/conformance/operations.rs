@@ -955,6 +955,17 @@ pub async fn check_replay_does_not_release_an_unrelated_expired_operation_id<
         .ctx("seed commit")?;
     }
     let head_before = store.journal_head().await.ctx("journal head")?;
+    // Authority commits do not journal, so the journal head alone cannot witness "no write":
+    // the stored head (bytes and revision) and the start probe (receipt and history
+    // revisions) are read before and after as well.
+    let service_head_before = store
+        .get_service_snapshot(&principal)
+        .await
+        .ctx("service head before")?;
+    let probe_before = store
+        .authority_start_probe(&principal)
+        .await
+        .ctx("probe before")?;
     let replay = OperationRecord {
         operation_id: expired.operation_id.clone(),
         ..active.clone()
@@ -982,6 +993,22 @@ pub async fn check_replay_does_not_release_an_unrelated_expired_operation_id<
         store.journal_head().await.ctx("journal head")?,
         head_before,
         "replay journals nothing"
+    );
+    ensure_eq!(
+        store
+            .get_service_snapshot(&principal)
+            .await
+            .ctx("service head after")?,
+        service_head_before,
+        "replay leaves the head bytes and revision unchanged"
+    );
+    ensure_eq!(
+        store
+            .authority_start_probe(&principal)
+            .await
+            .ctx("probe after")?,
+        probe_before,
+        "replay writes no receipt and no history"
     );
     let fresh = OperationRecord {
         key: crate::OperationKey {

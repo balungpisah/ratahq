@@ -2752,6 +2752,10 @@ async fn fresh_projection_failure_rolls_back_counts_members_receipt_and_journal(
         .publish_head(&operator, &service_snapshot(b"genesis"), None)
         .await
         .unwrap();
+    // Authority commits journal nothing, so seed one roster row: the journal equality below is
+    // then observed against a non-empty journal rather than empty against empty.
+    harness.store.put_roster(&roster()).await.unwrap();
+    assert_eq!(harness.store.journal(0, 100).await.unwrap().len(), 1);
     append_projection_batch(
         &harness.store,
         &operator,
@@ -4548,11 +4552,14 @@ async fn concurrent_service_snapshot_writers_leave_exactly_one_winner() {
 
         let mut winners = 0usize;
         let mut conflicts = 0usize;
-        for task in tasks {
+        // Tasks are pushed in writer order, so a task's index is its writer.
+        let mut winner = None;
+        for (writer, task) in tasks.into_iter().enumerate() {
             match task.await.unwrap() {
                 Ok(revision) => {
                     assert_eq!(revision, SnapshotRevision(round + 1));
                     winners += 1;
+                    winner = Some(writer);
                 }
                 Err(StoreError::RevisionConflict { expected, found }) => {
                     assert_eq!(expected, Some(round));
@@ -4564,6 +4571,7 @@ async fn concurrent_service_snapshot_writers_leave_exactly_one_winner() {
         }
         assert_eq!(winners, 1, "round {round}: expected exactly one winner");
         assert_eq!(conflicts, 1, "round {round}: expected exactly one conflict");
+        let winner = winner.unwrap();
 
         // One winner means exactly one row advance per round, to the winner's bytes: the
         // loser wrote nothing at all, which is the property a lost update would violate. The
@@ -4579,6 +4587,11 @@ async fn concurrent_service_snapshot_writers_leave_exactly_one_winner() {
             (0..2u8).any(|writer| read.snapshot
                 == service_snapshot(format!("sealed-round-{round}-writer-{writer}").as_bytes())),
             "round {round}: the head holds one writer's bytes"
+        );
+        assert_eq!(
+            read.snapshot,
+            service_snapshot(format!("sealed-round-{round}-writer-{winner}").as_bytes()),
+            "round {round}: the head holds the bytes of the writer whose commit returned Ok"
         );
         assert_eq!(harness.store.journal(0, 1000).await.unwrap(), journal);
     }
