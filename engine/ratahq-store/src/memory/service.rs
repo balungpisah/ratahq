@@ -126,12 +126,23 @@ impl ServiceStateStore for InMemoryStore {
                 .business_history
                 .get(operator.as_str())
                 .map_or(&[][..], Vec::as_slice);
+            // Stored revisions are at most `i64::MAX`, so this range holds every receipt of
+            // the operator and its last entry is the highest.
+            let operation_max_revision = state
+                .operation_revisions
+                .range(
+                    (operator.to_string(), 0, minimal_operation_key())
+                        ..=(operator.to_string(), u64::MAX, minimal_operation_key()),
+                )
+                .next_back()
+                .map(|(_, revision, _)| SnapshotRevision(*revision));
             AuthorityStartProbe {
                 business_history_max_revision: history
                     .iter()
                     .map(|event| event.service_revision)
                     .max()
                     .map(SnapshotRevision),
+                operation_max_revision,
                 has_operations: operator_range(&state.operation_ids, operator.as_str())
                     .next()
                     .is_some(),
@@ -850,7 +861,7 @@ fn apply_operation(
     purge_expired_operations(state, operator, parts.prune_before_unix_seconds);
     purge_expired_archives(state, operator, recorded_at);
     purge_expired_challenges(state, operator, recorded_at);
-    insert_operation(state, operator, parts.operation.clone());
+    insert_operation(state, operator, parts.operation.clone(), next);
     append_contribution_rows(state, operator, additions);
     if let Some(archive) = &history.registration_archive {
         persist_registration_archive(state, operator, archive)?;
@@ -1114,12 +1125,20 @@ fn persist_registration_archive(
     Ok(())
 }
 
-fn insert_operation(state: &mut State, operator: &str, record: OperationRecord) {
+fn insert_operation(
+    state: &mut State,
+    operator: &str,
+    record: OperationRecord,
+    revision: SnapshotRevision,
+) {
     state.operation_ages.insert((
         operator.to_owned(),
         record.created_at_unix_seconds,
         record.key.clone(),
     ));
+    state
+        .operation_revisions
+        .insert((operator.to_owned(), revision.0, record.key.clone()));
     state.operation_ids.insert(
         (operator.to_owned(), record.operation_id.clone()),
         record.key.clone(),
@@ -1128,6 +1147,7 @@ fn insert_operation(state: &mut State, operator: &str, record: OperationRecord) 
         (operator.to_owned(), record.key.clone()),
         MemoryOperation {
             result_sha256: bytes_sha256(&record.result_bytes),
+            service_revision: revision.0,
             record,
         },
     );
@@ -1141,6 +1161,11 @@ fn remove_operation(state: &mut State, operator: &str, key: &OperationKey) {
         state.operation_ages.remove(&(
             operator.to_owned(),
             stored.record.created_at_unix_seconds,
+            key.clone(),
+        ));
+        state.operation_revisions.remove(&(
+            operator.to_owned(),
+            stored.service_revision,
             key.clone(),
         ));
     }

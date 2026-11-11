@@ -428,21 +428,25 @@ fn chain_ledger_batch(
 
 /// The operation row and, when there are any, the whole atomic ledger batch in one round
 /// trip. The ledger insert reads the operation insert's RETURNING row, so the operation row is
-/// written first. A concurrent binding of the operation id to another key is refused.
+/// written first. A concurrent binding of the operation id to another key is refused. The row
+/// is stamped with `revision`, the revision this commit writes (design section 12, F4).
+#[allow(clippy::too_many_arguments)]
 async fn insert_operation_and_ledger(
     connection: &mut PgConnection,
     operator: &str,
     operation: &OperationRecord,
+    revision: SnapshotRevision,
     created_at: i64,
     result_digest: &str,
     records: &[(ContributionRecordWrite, String)],
     batch: &LedgerBatch,
 ) -> Result<(), AttemptError> {
     let key = &operation.key;
+    let service_revision = revision_for_row(revision)?;
     let inserted = if batch.sequences.is_empty() {
         sqlx::query(
-            "INSERT INTO operations (operator_principal, client_id, application_id, tenant_id, api_major, operation_kind, idempotency_key, operation_id, semantic_fingerprint_sha256, created_at_unix_seconds, result_bytes, result_sha256) \
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
+            "INSERT INTO operations (operator_principal, client_id, application_id, tenant_id, api_major, operation_kind, idempotency_key, operation_id, semantic_fingerprint_sha256, created_at_unix_seconds, result_bytes, result_sha256, service_revision) \
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)",
         )
         .bind(operator)
         .bind(&key.client_id)
@@ -456,6 +460,7 @@ async fn insert_operation_and_ledger(
         .bind(created_at)
         .bind(&operation.result_bytes)
         .bind(result_digest)
+        .bind(service_revision)
         .execute(connection)
         .await
     } else {
@@ -463,8 +468,8 @@ async fn insert_operation_and_ledger(
             r#"WITH operation AS (
                 INSERT INTO operations (operator_principal, client_id, application_id, tenant_id, api_major,
                     operation_kind, idempotency_key, operation_id, semantic_fingerprint_sha256,
-                    created_at_unix_seconds, result_bytes, result_sha256)
-                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+                    created_at_unix_seconds, result_bytes, result_sha256, service_revision)
+                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
                 RETURNING operator_principal)
             INSERT INTO contribution_records
                 (operator_principal, sequence, kind, record_key, scope_key, record_bytes,
@@ -475,9 +480,9 @@ async fn insert_operation_and_ledger(
                 record_sha256, chain_sha256, grant_id, purpose, recipient,
                 consent_start::numeric, consent_end::numeric, activity_at::numeric,
                 confidential, signal_type, state
-            FROM operation, unnest($13::bigint[], $14::text[], $15::text[], $16::text[], $17::bytea[],
-                $18::text[], $19::text[], $20::text[], $21::text[], $22::text[],
-                $23::text[], $24::text[], $25::text[], $26::boolean[], $27::text[], $28::text[])
+            FROM operation, unnest($14::bigint[], $15::text[], $16::text[], $17::text[], $18::bytea[],
+                $19::text[], $20::text[], $21::text[], $22::text[], $23::text[],
+                $24::text[], $25::text[], $26::text[], $27::boolean[], $28::text[], $29::text[])
             AS batch(sequence, kind, record_key, scope_key, record_bytes, record_sha256,
                 chain_sha256, grant_id, purpose, recipient, consent_start, consent_end,
                 activity_at, confidential, signal_type, state)"#,
@@ -494,6 +499,7 @@ async fn insert_operation_and_ledger(
         .bind(created_at)
         .bind(&operation.result_bytes)
         .bind(result_digest)
+        .bind(service_revision)
         .bind(&batch.sequences)
         .bind(records.iter().map(|(record, _)| contribution_kind_name(record.kind)).collect::<Vec<_>>())
         .bind(records.iter().map(|(record, _)| record.record_key.as_str()).collect::<Vec<_>>())
@@ -712,6 +718,7 @@ impl PostgresStore {
                         &mut *connection,
                         &operator,
                         &owned.operation,
+                        next,
                         owned.created_at,
                         &owned.result_digest,
                         &owned.records,

@@ -372,6 +372,9 @@ pub trait ServiceStateStore: Send + Sync {
     /// Commit the head row, exact entity writes, token rows and an optional operation as one
     /// durable effect (design section 3, "Contract rules").
     ///
+    /// A fresh operation's receipt is stamped by the store with the commit's new revision; the
+    /// stamp is not part of [`OperationRecord`] and never changes the receipt's result bytes.
+    ///
     /// Judgement order: [`check_authority_commit`](crate::check_authority_commit) input gates; an exact retained operation
     /// replays as `Existing` and writes nothing at all; the head-row revision fence (`None`
     /// assigns 1, `Some(r)` assigns `r + 1`, a mismatch is `RevisionConflict`); the ledger
@@ -439,8 +442,9 @@ pub trait ServiceStateStore: Send + Sync {
     ) -> impl Future<Output = Result<AuthoritySnapshotRead, StoreError>> + Send;
 
     /// The start-up probe of design section 12, F4: the operator's highest business-history
-    /// revision and whether any operation receipt or history row exists. Bounded work: the
-    /// newest history row by position and two existence checks, never a table scan.
+    /// revision, the highest revision stamped on its operation receipts, and whether any
+    /// operation receipt or history row exists. Bounded work: the newest history row by
+    /// position and the highest receipt by its revision index, never a table scan.
     fn authority_start_probe(
         &self,
         operator: &OperatorPrincipal,

@@ -5,6 +5,8 @@
 use super::InMemoryStore;
 use crate::conformance;
 
+use std::collections::BTreeSet;
+
 #[tokio::test]
 async fn rosters_replace_and_journal() {
     conformance::check_rosters_replace_and_journal(&InMemoryStore::new())
@@ -419,5 +421,36 @@ async fn authority_start_probe_reports_receipts_and_highest_history_revision() {
 async fn authority_start_probe_is_operator_partitioned() {
     conformance::check_authority_start_probe_is_operator_partitioned(&InMemoryStore::new())
         .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn authority_start_probe_reports_the_highest_retained_receipt_revision() {
+    conformance::check_authority_start_probe_reports_the_highest_retained_receipt_revision(
+        &InMemoryStore::new(),
+    )
+    .await
+    .unwrap();
+}
+
+/// The memory store's receipt-revision index holds exactly the retained receipts: pruning and
+/// re-binding remove their entries, so no stale revision can survive into the probe.
+#[tokio::test]
+async fn operation_revision_index_matches_the_retained_receipts() {
+    let store = InMemoryStore::new();
+    conformance::check_authority_start_probe_reports_the_highest_retained_receipt_revision(&store)
+        .await
+        .unwrap();
+    store
+        .with_state(|state| {
+            let indexed: BTreeSet<_> = state.operation_revisions.iter().cloned().collect();
+            let stored: BTreeSet<_> = state
+                .operations
+                .iter()
+                .map(|((owner, key), stored)| (owner.clone(), stored.service_revision, key.clone()))
+                .collect();
+            assert_eq!(indexed, stored);
+            assert_eq!(indexed.len(), 2, "one retained receipt per operator");
+        })
         .unwrap();
 }

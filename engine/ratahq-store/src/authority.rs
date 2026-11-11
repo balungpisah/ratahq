@@ -182,13 +182,18 @@ pub enum AuthoritySnapshotRead {
 }
 
 /// What start-up compares with the signed head before it trusts the rows (design section 12,
-/// F4): the highest business-history revision and whether any operation receipt or history row
-/// exists, all for one operator.
+/// F4): the highest business-history revision, the highest operation-receipt revision and
+/// whether any operation receipt or history row exists, all for one operator.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct AuthorityStartProbe {
     /// `service_revision` of the operator's newest business-history row, `None` without rows.
     /// Revisions never decrease along event positions, so the newest row holds the maximum.
     pub business_history_max_revision: Option<SnapshotRevision>,
+    /// The highest service revision stamped on any of the operator's stored operation
+    /// receipts, `None` without receipts. The store stamps every receipt with the revision of
+    /// the commit that wrote it, inside that commit; pruning an expired receipt removes its
+    /// revision from the maximum.
+    pub operation_max_revision: Option<SnapshotRevision>,
     pub has_operations: bool,
     pub has_business_history: bool,
 }

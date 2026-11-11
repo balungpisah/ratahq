@@ -446,7 +446,9 @@ impl PostgresStore {
     /// `(operator_principal, event_position)`: every writer stamps the head revision it fenced
     /// or read in the same serializable transaction, the head revision only grows, and
     /// positions come from the operator's high-water row, so revisions never decrease along
-    /// positions. Receipts are probed through `operations_by_id`.
+    /// positions. The highest receipt revision is one backward step of
+    /// `operations_revision_idx` `(operator_principal, service_revision)`; a receipt exists
+    /// exactly when it has one.
     pub(crate) async fn authority_start_probe_impl(
         &self,
         operator: &OperatorPrincipal,
@@ -455,8 +457,9 @@ impl PostgresStore {
             "SELECT (SELECT service_revision FROM business_history \
                      WHERE operator_principal = $1 ORDER BY event_position DESC LIMIT 1) \
                  AS history_revision, \
-                 EXISTS (SELECT 1 FROM operations WHERE operator_principal = $1 LIMIT 1) \
-                 AS has_operations",
+                 (SELECT service_revision FROM operations \
+                     WHERE operator_principal = $1 ORDER BY service_revision DESC LIMIT 1) \
+                 AS operation_revision",
         )
         .bind(operator.as_str())
         .fetch_one(&self.writer)
@@ -467,9 +470,15 @@ impl PostgresStore {
             .map_err(read_failed)?
             .map(revision_from_row)
             .transpose()?;
+        let operation_max_revision = row
+            .try_get::<Option<i64>, _>("operation_revision")
+            .map_err(read_failed)?
+            .map(revision_from_row)
+            .transpose()?;
         Ok(AuthorityStartProbe {
             business_history_max_revision,
-            has_operations: row.try_get("has_operations").map_err(read_failed)?,
+            operation_max_revision,
+            has_operations: operation_max_revision.is_some(),
             has_business_history: business_history_max_revision.is_some(),
         })
     }
