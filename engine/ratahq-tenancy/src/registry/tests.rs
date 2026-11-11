@@ -497,8 +497,8 @@ fn a_commit_refuses_a_reactivation_naming_no_distinct_minted_epoch() {
 }
 
 /// The lower bound, second direction: once the application is registered the transient is
-/// over and sealing proceeds. A tombstoned application also ends it — the tenant held its
-/// application, and the lifetime upper bound forbids a second.
+/// over and the commit capture proceeds. A tombstoned application also ends it — the tenant
+/// held its application, and the lifetime upper bound forbids a second.
 #[test]
 fn sealing_succeeds_once_the_singleton_tenants_application_is_registered() {
     let mut registry = registry_after_genesis();

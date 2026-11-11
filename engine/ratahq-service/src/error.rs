@@ -53,7 +53,8 @@ pub enum ServiceError {
     #[error("an ordinary command attempted to change the immutable genesis disposition")]
     GenesisDispositionChanged,
 
-    /// The sealed composite binding did not verify under the configured key.
+    /// A state-binding signature (the authority head's) did not verify under the configured
+    /// key.
     #[error("the sealed state binding did not verify: {detail}")]
     StateBindingInvalid { detail: String },
 
@@ -128,13 +129,10 @@ pub enum ServiceError {
 
     /// A sealed service state's revision is not the store's current revision.
     ///
-    /// The revision is inside the signed state binding, so it cannot be rewritten without
-    /// invalidating the seal. Restores are fresh when the store is reachable and the revision
-    /// is current: a sealed revision behind the store's would roll durable state back to an
-    /// older one, and a sealed revision the store has never reached belongs to another
-    /// lineage. Both refuse. An unreachable store, or one that holds no snapshot, cannot
-    /// supply a current revision at all, so it refuses the same way — there is no path that
-    /// skips the comparison.
+    /// No longer constructed since the sealed composite was retired (R8 phase 6): start-up
+    /// refuses a head whose signed revision is not the store's as
+    /// [`ServiceError::AuthorityRowsRefused`] with check `head-revision`. The variant stays
+    /// so existing error mappings keep compiling.
     #[error("the sealed service state is stale: {detail}")]
     StaleSealedState { detail: String },
 

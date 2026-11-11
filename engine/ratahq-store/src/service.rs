@@ -1,4 +1,4 @@
-//! Sealed service state, operation receipts, and business-history contract.
+//! Authority head and rows, operation receipts, and business-history contract.
 
 use std::future::Future;
 

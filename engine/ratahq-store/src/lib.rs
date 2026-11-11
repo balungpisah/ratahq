@@ -17,9 +17,10 @@
 //!   is in the journal, not in overwritten rows.
 //! - **The journal is append-only with a gapless sequence.** Events are assigned
 //!   consecutive sequence numbers starting at 1; readers page by `after_sequence`.
-//! - **Sealed service state is opaque and is the sole revision authority.** Complete sealed
-//!   bytes are stored verbatim. The store never parses or verifies them: verification belongs
-//!   to whoever holds the verifying keys. The store refuses empty or oversized snapshots.
+//! - **The authority head is opaque and is the sole revision authority.** Its signed bytes
+//!   and the authority rows' values are stored verbatim. The store never parses or verifies
+//!   them: verification belongs to whoever holds the verifying keys. The store refuses an
+//!   empty head or one over `MAX_AUTHORITY_HEAD_BYTES`.
 //! - **Nothing is validated away.** The store refuses invalid input rather than storing
 //!   it: a snapshot that fails structural validation, a manifest whose digest does not
 //!   verify, an artifact that fails its own `validate`, an artifact whose manifest is not
@@ -383,7 +384,7 @@ pub fn content_sha256<T: Serialize>(value: &T) -> Result<String, StoreError> {
 ///
 /// Unlike [`content_sha256`] this does not serialize anything and imposes no U+0000
 /// restriction. That restriction exists only because PostgreSQL `jsonb` cannot represent
-/// U+0000; sealed service snapshots are stored in `bytea`, which is byte-transparent, so
+/// U+0000; authority heads are stored in `bytea`, which is byte-transparent, so
 /// a NUL inside a signed payload is ordinary data and must survive a round trip untouched.
 pub fn bytes_sha256(bytes: &[u8]) -> String {
     format!("sha256:{:x}", Sha256::digest(bytes))

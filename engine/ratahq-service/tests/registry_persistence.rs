@@ -521,11 +521,12 @@ async fn genesis_is_open_on_empty_durable_state() {
 }
 
 // ---------------------------------------------------------------------------
-// The freshness anchor: a sealed whole state binds the store revision it was sealed at.
+// The freshness anchor: the signed authority head binds the store revision it was written at.
 //
-// Restores are fresh when the store is reachable and the revision is current — and these
-// tests name both halves of that sentence: an older sealed state refuses, an unreachable
-// store refuses, and a seal taken before any revision exists refuses.
+// Start-up is fresh when the store is reachable and the head's revision is current. These
+// tests cover a current head loading, an unreachable store, a store with no head, and a
+// commit attempted before any revision exists; a head whose revision is not the store's is
+// `load_refuses_a_head_whose_revision_is_not_the_stores` in `authority_dual_write.rs`.
 // ---------------------------------------------------------------------------
 
 /// R8 phase 5: start-up is the restore. The stored head is fresh when its revision is the

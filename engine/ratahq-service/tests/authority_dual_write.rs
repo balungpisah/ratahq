@@ -5,7 +5,8 @@
 //!
 //! These stay at the public `PersistedService`/`ServiceStateStore` boundary. Every state is
 //! persisted through the service; the tamper is applied to the store between runs, either
-//! through the store's own legacy write (a format-10 composite) or by a store view that
+//! by a `commit_authority` that writes a format-10 composite as the head and no row (what a
+//! legacy writer would leave) or by a store view that
 //! returns rewritten tables (`FaultStore`), the way an adversary who writes every table but
 //! holds no key would leave them. Each restart must refuse with the named check, install
 //! nothing, and leave the untouched durable state loadable.

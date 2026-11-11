@@ -151,7 +151,7 @@ where
 /// counter parked at the ceiling, so producers refuse the advance that would publish
 /// unrestorable `MAX`. Every advance is `checked_add`-guarded and pre-validated before any
 /// mutation, so no command can panic, wrap to a reused value, leave a partial mutation behind
-/// on overflow, or seal a snapshot that cannot restart.
+/// on overflow, or commit rows that cannot restart.
 fn checked_advance(value: u64, counter: &'static str) -> Result<u64, IdentityError> {
     let next = value
         .checked_add(1)

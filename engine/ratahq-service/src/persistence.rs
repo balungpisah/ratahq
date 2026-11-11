@@ -122,8 +122,8 @@ pub mod trust;
 
 /// How many times a durable write is attempted before the service gives up.
 ///
-/// Retrying is safe because the write is replace-whole over the same sealed bytes and there is
-/// one writer: a repeat is byte-identical, not a second version.
+/// Retrying is safe because the commit is fenced by the revision and carries the same head and
+/// rows, and there is one writer: a repeat is byte-identical, not a second version.
 pub const MAX_WRITE_ATTEMPTS: usize = 3;
 
 /// The Passport publication-interval refusal: a fetched snapshot outside prepare..published.
