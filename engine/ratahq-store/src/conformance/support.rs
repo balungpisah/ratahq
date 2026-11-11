@@ -342,6 +342,11 @@ pub async fn seed_witness_journal<S: EvidenceV2Store>(
 /// one authority commit that advances the head (genesis when the operator has none) and binds
 /// a fresh receipt, purging history recorded before `retention_before_unix_seconds`. Returns
 /// the revision the commit assigned, which every appended row carries.
+///
+/// The receipt's key, identifier and fingerprint derive from the batch itself (its events and
+/// cutoff), never from the head observed: two different batches racing from one head build
+/// different receipts, so the loser meets the revision fence (`RevisionConflict`) and may
+/// retry the same batch under the same receipt, rather than replaying the winner's receipt.
 pub async fn append_history<S: ServiceStateStore + ContributionLedgerStore>(
     store: &S,
     operator: &OperatorPrincipal,
@@ -353,12 +358,17 @@ pub async fn append_history<S: ServiceStateStore + ContributionLedgerStore>(
         .await?
         .map(|head| head.revision);
     let next = expected.map_or(1, |revision| revision.0 + 1);
-    let receipt = operation(
-        &format!("history-append-{next}"),
-        &format!("history.append.{next}"),
-        'f',
-        1,
-    );
+    let batch = crate::content_sha256(&(events, retention_before_unix_seconds))?;
+    let label = &batch["sha256:".len().."sha256:".len() + 32];
+    let receipt = OperationRecord {
+        semantic_fingerprint_sha256: batch.clone(),
+        ..operation(
+            &format!("history-append-{label}"),
+            &format!("history.append.{label}"),
+            'f',
+            1,
+        )
+    };
     let head = sealed(format!("history-append-head-{next}").as_bytes());
     let history = BusinessHistoryWrite {
         events: events.to_vec(),
