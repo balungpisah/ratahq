@@ -2,12 +2,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use ed25519_dalek::{Signer, SigningKey};
+use ratahq_state::RowChange;
 use ratahq_tenancy::{
     ApplicationRegistry, GenesisDeploymentId, GenesisIdentity, GenesisPlanDigest,
     GenesisPublicationRevision, GenesisRegistryPlan, GenesisRegistryRequest, ResolutionOutcome,
     TenancyError,
-    credential::CredentialLedger,
     domain::{
         ApplicationId, ApplicationLifecycleState, AssuranceTierId, AttemptId, ConsequenceClass,
         CredentialReference, Environment, IntegrationCapabilityId, OperatorReference,
@@ -19,17 +18,15 @@ use ratahq_tenancy::{
         ApplicationRecord, ApplicationRecordWire, DisplayMetadata, DisplayMetadataWire,
         QuotaProfile, QuotaProfileWire, TenantRecord, TenantRecordWire,
     },
-    registry::{RegisterApplication, TransitionApplication},
-    snapshot::{
-        REGISTRY_SNAPSHOT_SIGNING_DOMAIN, RegistrySnapshotSigner, RegistrySnapshotVerifyingKey,
-        SealedRegistrySnapshot,
+    registry::{
+        APPLICATION_ROWS, CREDENTIAL_EPOCH_ROWS, META_ROWS, RegisterApplication, RegistryLoader,
+        TENANT_ROWS, TransitionApplication,
     },
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 const ADMIN: RegistryRole = RegistryRole::TenantApplicationAdministrator;
-const SIGNING_SECRET: [u8; 32] = [71; 32];
 
 fn display(name: &str) -> DisplayMetadata {
     DisplayMetadata::new(DisplayMetadataWire {
@@ -135,37 +132,58 @@ fn request_at_revision(
     }
 }
 
-fn signer() -> RegistrySnapshotSigner {
-    RegistrySnapshotSigner::from_custody_secret(SIGNING_SECRET)
+// The sealed registry snapshot is gone: a commit writes the registry's rows and a restart
+// loads them through `RegistryLoader`. Forgeries below edit stored rows.
+
+/// The registry's commit rows.
+fn rows_of(registry: &ApplicationRegistry) -> Vec<RowChange> {
+    let mut rows = Vec::new();
+    registry.rows(|row| rows.push(row)).unwrap();
+    rows
 }
 
-fn verifying() -> RegistrySnapshotVerifyingKey {
-    RegistrySnapshotVerifyingKey::from_configured_hex(&signer().verification_key_hex()).unwrap()
-}
-
-fn sign_document(document: Value) -> SealedRegistrySnapshot {
-    let snapshot = serde_json::to_vec(&document).unwrap();
-    let digest = format!("sha256:{:x}", Sha256::digest(&snapshot));
-    let snapshot_hex = hex::encode(&snapshot);
-    let mut message = Vec::new();
-    for field in [
-        REGISTRY_SNAPSHOT_SIGNING_DOMAIN,
-        digest.as_str(),
-        snapshot_hex.as_str(),
-    ] {
-        message.extend_from_slice(&(field.len() as u64).to_be_bytes());
-        message.extend_from_slice(field.as_bytes());
+/// Load rows as a restart does.
+fn load(rows: &[RowChange]) -> Result<ApplicationRegistry, TenancyError> {
+    let mut loader = RegistryLoader::new();
+    for row in rows {
+        loader.accept(row)?;
     }
-    let signature = SigningKey::from_bytes(&SIGNING_SECRET).sign(&message);
-    let signature_hex = hex::encode(signature.to_bytes());
-    SealedRegistrySnapshot {
-        snapshot,
-        signature_hex,
-    }
+    loader.finish()
 }
 
-fn document(sealed: &SealedRegistrySnapshot) -> Value {
-    serde_json::from_slice(&sealed.snapshot).unwrap()
+/// The whole serialized state: what a refused command must leave byte-identical.
+fn state(registry: &ApplicationRegistry) -> Vec<u8> {
+    serde_json::to_vec(registry).unwrap()
+}
+
+/// `rows` with the value of the one row under `collection` and `key` edited in place.
+fn patched(
+    rows: &[RowChange],
+    collection: &str,
+    key: &str,
+    patch: impl FnOnce(&mut Value),
+) -> Vec<RowChange> {
+    let mut rows = rows.to_vec();
+    let row = rows
+        .iter_mut()
+        .find(|row| row.collection == collection && row.key == key)
+        .unwrap();
+    let mut value: Value = serde_json::from_slice(row.value.as_deref().unwrap()).unwrap();
+    patch(&mut value);
+    row.value = Some(serde_json::to_vec(&value).unwrap());
+    rows
+}
+
+/// `rows` without any row of `collection`.
+fn without(rows: &[RowChange], collection: &str) -> Vec<RowChange> {
+    rows.iter()
+        .filter(|row| row.collection != collection)
+        .cloned()
+        .collect()
+}
+
+fn refused(outcome: Result<ApplicationRegistry, TenancyError>) -> bool {
+    matches!(outcome, Err(TenancyError::RestoreRevalidationFailed { .. }))
 }
 
 fn plan_digest_with_domain(plan: &GenesisRegistryPlan, domain: &str) -> String {
@@ -225,8 +243,6 @@ fn genesis_installs_exact_management_pair() {
 
 #[test]
 fn genesis_requirement_distinguishes_fresh_and_completed_state() {
-    let seal_key = signer();
-
     let fresh = ApplicationRegistry::new();
     assert!(fresh.requires_genesis());
 
@@ -240,9 +256,7 @@ fn genesis_requirement_distinguishes_fresh_and_completed_state() {
         .unwrap();
     assert!(!completed.requires_genesis());
 
-    let restored =
-        ApplicationRegistry::restore_sealed(&completed.seal(&seal_key).unwrap(), &verifying())
-            .unwrap();
+    let restored = load(&rows_of(&completed)).unwrap();
     assert!(!restored.requires_genesis());
     assert_eq!(
         restored.genesis_disposition(),
@@ -257,7 +271,6 @@ fn genesis_publication_revision_is_immutable_and_restorable() {
         Err(TenancyError::GenesisPublicationRevisionInvalid { revision: 0 })
     ));
 
-    let seal_key = signer();
     let original_plan = plan("Management");
     let mut registry = ApplicationRegistry::new();
     let receipt = registry
@@ -277,7 +290,8 @@ fn genesis_publication_revision_is_immutable_and_restorable() {
             .get(),
         7
     );
-    let committed = registry.seal(&seal_key).unwrap();
+    let committed = rows_of(&registry);
+    let committed_state = state(&registry);
 
     let replay = registry
         .stage_genesis_registry(request_at_revision(
@@ -288,7 +302,7 @@ fn genesis_publication_revision_is_immutable_and_restorable() {
         ))
         .unwrap();
     assert_eq!(replay, receipt);
-    assert_eq!(registry.seal(&seal_key).unwrap(), committed);
+    assert_eq!(state(&registry), committed_state);
 
     assert!(matches!(
         registry.stage_genesis_registry(request_at_revision(
@@ -302,9 +316,9 @@ fn genesis_publication_revision_is_immutable_and_restorable() {
             presented: 8,
         })
     ));
-    assert_eq!(registry.seal(&seal_key).unwrap(), committed);
+    assert_eq!(state(&registry), committed_state);
 
-    let mut restored = ApplicationRegistry::restore_sealed(&committed, &verifying()).unwrap();
+    let mut restored = load(&committed).unwrap();
     assert_eq!(
         restored
             .genesis_disposition()
@@ -325,30 +339,24 @@ fn genesis_publication_revision_is_immutable_and_restorable() {
         receipt
     );
 
-    let mut zero_revision = document(&committed);
-    zero_revision["genesis"]["disposition"]["publication_revision"] = json!(0);
-    assert!(matches!(
-        ApplicationRegistry::restore_sealed(&sign_document(zero_revision), &verifying()),
-        Err(TenancyError::RestoreRevalidationFailed { .. })
-    ));
+    let zero_revision = patched(&committed, META_ROWS, "-", |genesis| {
+        genesis["disposition"]["publication_revision"] = json!(0);
+    });
+    assert!(refused(load(&zero_revision)));
 
-    let mut missing_revision = document(&committed);
-    missing_revision["genesis"]["disposition"]
-        .as_object_mut()
-        .unwrap()
-        .remove("publication_revision");
-    assert!(matches!(
-        ApplicationRegistry::restore_sealed(&sign_document(missing_revision), &verifying()),
-        Err(TenancyError::RestoreRevalidationFailed { .. })
-    ));
+    let missing_revision = patched(&committed, META_ROWS, "-", |genesis| {
+        genesis["disposition"]
+            .as_object_mut()
+            .unwrap()
+            .remove("publication_revision");
+    });
+    assert!(refused(load(&missing_revision)));
 }
 
 #[test]
 fn genesis_refusals_are_atomic_and_exhaustive() {
-    let seal_key = signer();
-
     let mut expired = ApplicationRegistry::new();
-    let before = expired.seal(&seal_key).unwrap();
+    let before = state(&expired);
     assert!(matches!(
         expired.stage_genesis_registry(request(
             plan("Management"),
@@ -357,10 +365,10 @@ fn genesis_refusals_are_atomic_and_exhaustive() {
         )),
         Err(TenancyError::GenesisPlanExpired { .. })
     ));
-    assert_eq!(expired.seal(&seal_key).unwrap(), before);
+    assert_eq!(state(&expired), before);
 
     let mut premature = ApplicationRegistry::new();
-    let before = premature.seal(&seal_key).unwrap();
+    let before = state(&premature);
     assert!(matches!(
         premature.stage_genesis_registry(request(
             plan("Management"),
@@ -369,10 +377,10 @@ fn genesis_refusals_are_atomic_and_exhaustive() {
         )),
         Err(TenancyError::GenesisPlanMalformed { .. })
     ));
-    assert_eq!(premature.seal(&seal_key).unwrap(), before);
+    assert_eq!(state(&premature), before);
 
     let mut expired_credential = ApplicationRegistry::new();
-    let before = expired_credential.seal(&seal_key).unwrap();
+    let before = state(&expired_credential);
     let mut expired_credential_plan = serde_json::to_value(plan("Management")).unwrap();
     expired_credential_plan["credential_expires_at"] = json!(1_999);
     let expired_credential_plan =
@@ -385,10 +393,10 @@ fn genesis_refusals_are_atomic_and_exhaustive() {
         )),
         Err(TenancyError::CredentialExpiryInvalid { .. })
     ));
-    assert_eq!(expired_credential.seal(&seal_key).unwrap(), before);
+    assert_eq!(state(&expired_credential), before);
 
     let mut mutated = ApplicationRegistry::new();
-    let before = mutated.seal(&seal_key).unwrap();
+    let before = state(&mutated);
     let original = plan("Management");
     let mut bad_request = request(original, "mutated-attempt", UnixSeconds(2_000));
     bad_request.expected_plan_digest =
@@ -397,7 +405,7 @@ fn genesis_refusals_are_atomic_and_exhaustive() {
         mutated.stage_genesis_registry(bad_request),
         Err(TenancyError::GenesisPlanDigestMismatch { .. })
     ));
-    assert_eq!(mutated.seal(&seal_key).unwrap(), before);
+    assert_eq!(state(&mutated), before);
 
     let mismatched = GenesisRegistryPlan::new(
         GenesisDeploymentId::new("production-deployment").unwrap(),
@@ -448,7 +456,7 @@ fn genesis_refusals_are_atomic_and_exhaustive() {
             UnixSeconds(2_000),
         ))
         .unwrap();
-    let committed = completed.seal(&seal_key).unwrap();
+    let committed = state(&completed);
 
     let replay_receipt = completed
         .stage_genesis_registry(request(
@@ -458,7 +466,7 @@ fn genesis_refusals_are_atomic_and_exhaustive() {
         ))
         .unwrap();
     assert_eq!(replay_receipt, original_receipt);
-    assert_eq!(completed.seal(&seal_key).unwrap(), committed);
+    assert_eq!(state(&completed), committed);
 
     assert!(matches!(
         completed.stage_genesis_registry(request(
@@ -468,7 +476,7 @@ fn genesis_refusals_are_atomic_and_exhaustive() {
         )),
         Err(TenancyError::GenesisPlanDigestMismatch { .. })
     ));
-    assert_eq!(completed.seal(&seal_key).unwrap(), committed);
+    assert_eq!(state(&completed), committed);
 
     assert!(matches!(
         completed.stage_genesis_registry(request(
@@ -478,12 +486,11 @@ fn genesis_refusals_are_atomic_and_exhaustive() {
         )),
         Err(TenancyError::GenesisAlreadyCompleted { .. })
     ));
-    assert_eq!(completed.seal(&seal_key).unwrap(), committed);
+    assert_eq!(state(&completed), committed);
 }
 
 #[test]
 fn genesis_disposition_survives_and_revalidates_restore() {
-    let seal_key = signer();
     let mut registry = ApplicationRegistry::new();
     let receipt = registry
         .stage_genesis_registry(request(
@@ -492,62 +499,34 @@ fn genesis_disposition_survives_and_revalidates_restore() {
             UnixSeconds(2_000),
         ))
         .unwrap();
-    let sealed = registry.seal(&seal_key).unwrap();
+    let rows = rows_of(&registry);
 
-    let restored = ApplicationRegistry::restore_sealed(&sealed, &verifying()).unwrap();
+    let restored = load(&rows).unwrap();
     assert_eq!(restored.genesis_disposition().unwrap().receipt(), receipt);
-    assert_eq!(restored.seal(&seal_key).unwrap(), sealed);
+    assert_eq!(rows_of(&restored), rows);
 
-    let mut unsigned_forgery = sealed.clone();
-    unsigned_forgery.snapshot.push(b' ');
-    assert!(matches!(
-        ApplicationRegistry::restore_sealed(&unsigned_forgery, &verifying()),
-        Err(TenancyError::SnapshotSignatureInvalid { .. })
-    ));
+    let forged_digest = patched(&rows, META_ROWS, "-", |genesis| {
+        genesis["disposition"]["plan_digest"] = json!(format!("sha256:{}", "0".repeat(64)));
+    });
+    assert!(refused(load(&forged_digest)));
 
-    let mut forged_digest = document(&sealed);
-    forged_digest["genesis"]["disposition"]["plan_digest"] =
-        json!(format!("sha256:{}", "0".repeat(64)));
-    assert!(matches!(
-        ApplicationRegistry::restore_sealed(&sign_document(forged_digest), &verifying()),
-        Err(TenancyError::RestoreRevalidationFailed { .. })
-    ));
+    // No meta row: a non-empty registry that records no genesis.
+    assert!(refused(load(&without(&rows, META_ROWS))));
 
-    let mut missing = document(&sealed);
-    missing.as_object_mut().unwrap().remove("genesis");
-    assert!(matches!(
-        ApplicationRegistry::restore_sealed(&sign_document(missing), &verifying()),
-        Err(TenancyError::RestoreRevalidationFailed { .. })
-    ));
-
-    let mut missing_initial_credential = document(&sealed);
-    missing_initial_credential["credentials"] =
-        serde_json::to_value(CredentialLedger::new()).unwrap();
-    assert!(matches!(
-        ApplicationRegistry::restore_sealed(
-            &sign_document(missing_initial_credential),
-            &verifying()
-        ),
-        Err(TenancyError::RestoreRevalidationFailed { .. })
-    ));
+    assert!(refused(load(&without(&rows, CREDENTIAL_EPOCH_ROWS))));
 
     let contradictory_plan = plan("Contradictory management");
     let contradictory_digest = contradictory_plan.canonical_digest().unwrap();
-    let mut contradictory = document(&sealed);
-    contradictory["genesis"]["disposition"]["plan"] =
-        serde_json::to_value(contradictory_plan).unwrap();
-    contradictory["genesis"]["disposition"]["plan_digest"] = json!(contradictory_digest.as_str());
-    assert!(matches!(
-        ApplicationRegistry::restore_sealed(&sign_document(contradictory), &verifying()),
-        Err(TenancyError::RestoreRevalidationFailed { .. })
-    ));
+    let contradictory = patched(&rows, META_ROWS, "-", |genesis| {
+        genesis["disposition"]["plan"] = serde_json::to_value(contradictory_plan).unwrap();
+        genesis["disposition"]["plan_digest"] = json!(contradictory_digest.as_str());
+    });
+    assert!(refused(load(&contradictory)));
 
-    let mut reopened = document(&sealed);
-    reopened["genesis"] = json!({ "state": "never-attempted" });
-    assert!(matches!(
-        ApplicationRegistry::restore_sealed(&sign_document(reopened), &verifying()),
-        Err(TenancyError::RestoreRevalidationFailed { .. })
-    ));
+    let reopened = patched(&rows, META_ROWS, "-", |genesis| {
+        *genesis = json!({ "state": "never-attempted" });
+    });
+    assert!(refused(load(&reopened)));
 }
 
 #[test]
@@ -725,10 +704,9 @@ fn genesis_digest_covers_every_plan_field_and_is_canonical() {
 
 #[test]
 fn genesis_restore_matrix_handles_fresh_completed_and_evolved_states() {
-    let seal_key = signer();
-
-    let empty = ApplicationRegistry::new().seal(&seal_key).unwrap();
-    let restored_empty = ApplicationRegistry::restore_sealed(&empty, &verifying()).unwrap();
+    let empty = rows_of(&ApplicationRegistry::new());
+    assert!(empty.is_empty());
+    let restored_empty = load(&empty).unwrap();
     assert!(restored_empty.requires_genesis());
     assert!(restored_empty.genesis_disposition().is_none());
 
@@ -740,36 +718,29 @@ fn genesis_restore_matrix_handles_fresh_completed_and_evolved_states() {
             UnixSeconds(2_000),
         ))
         .unwrap();
-    let committed_seal = committed.seal(&seal_key).unwrap();
-    let restored_committed =
-        ApplicationRegistry::restore_sealed(&committed_seal, &verifying()).unwrap();
+    let committed_rows = rows_of(&committed);
+    let restored_committed = load(&committed_rows).unwrap();
     assert!(!restored_committed.requires_genesis());
     assert_eq!(
         restored_committed.genesis_disposition(),
         committed.genesis_disposition()
     );
 
-    let mut never_attempted_nonempty = document(&committed_seal);
-    never_attempted_nonempty["genesis"] = json!({ "state": "never-attempted" });
-    assert!(matches!(
-        ApplicationRegistry::restore_sealed(&sign_document(never_attempted_nonempty), &verifying()),
-        Err(TenancyError::RestoreRevalidationFailed { .. })
-    ));
+    // Never attempted (no meta row) but not empty.
+    assert!(refused(load(&without(&committed_rows, META_ROWS))));
 
-    let mut absent_application = document(&committed_seal);
-    absent_application["applications"] = json!({});
-    assert!(matches!(
-        ApplicationRegistry::restore_sealed(&sign_document(absent_application), &verifying()),
-        Err(TenancyError::RestoreRevalidationFailed { .. })
-    ));
+    assert!(refused(load(&without(&committed_rows, APPLICATION_ROWS))));
 
-    let mut mismatched_tenant = document(&committed_seal);
-    mismatched_tenant["tenants"]["management-tenant"] =
-        serde_json::to_value(management_tenant("management-tenant", "Mutated")).unwrap();
-    assert!(matches!(
-        ApplicationRegistry::restore_sealed(&sign_document(mismatched_tenant), &verifying()),
-        Err(TenancyError::RestoreRevalidationFailed { .. })
-    ));
+    let mismatched_tenant = patched(
+        &committed_rows,
+        TENANT_ROWS,
+        "management-tenant",
+        |tenant| {
+            *tenant =
+                serde_json::to_value(management_tenant("management-tenant", "Mutated")).unwrap();
+        },
+    );
+    assert!(refused(load(&mismatched_tenant)));
 
     committed
         .register_tenant(management_tenant("later-tenant", "Later"), ADMIN)
@@ -807,8 +778,7 @@ fn genesis_restore_matrix_handles_fresh_completed_and_evolved_states() {
             })
             .unwrap();
     }
-    let evolved = committed.seal(&seal_key).unwrap();
-    let restored_evolved = ApplicationRegistry::restore_sealed(&evolved, &verifying()).unwrap();
+    let restored_evolved = load(&rows_of(&committed)).unwrap();
     assert!(!restored_evolved.requires_genesis());
     assert!(restored_evolved.is_reserved(&ApplicationId::new("management-application").unwrap()));
     assert_eq!(restored_evolved.application_count(), 1);
@@ -824,7 +794,6 @@ fn genesis_restore_matrix_handles_fresh_completed_and_evolved_states() {
 
 #[test]
 fn remediation_idten_05_genesis_round_trip() {
-    let seal_key = signer();
     let mut registry = ApplicationRegistry::new();
     registry
         .stage_genesis_registry(request(
@@ -833,11 +802,12 @@ fn remediation_idten_05_genesis_round_trip() {
             UnixSeconds(2_000),
         ))
         .unwrap();
-    let sealed = registry.seal(&seal_key).unwrap();
-    let restored = ApplicationRegistry::restore_sealed(&sealed, &verifying()).unwrap();
+    let rows = rows_of(&registry);
+    let restored = load(&rows).unwrap();
     assert_eq!(
         restored.genesis_disposition().unwrap().attempt().as_str(),
         "idten-05-genesis"
     );
-    assert_eq!(restored.seal(&seal_key).unwrap(), sealed);
+    assert_eq!(rows_of(&restored), rows);
+    assert_eq!(state(&restored), state(&registry));
 }

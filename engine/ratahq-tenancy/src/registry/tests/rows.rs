@@ -1,7 +1,7 @@
 use ratahq_state::RowChange;
 
 use super::*;
-use crate::credential::{CredentialEpochRecordWire, MAX_EPOCHS_PER_APPLICATION};
+use crate::credential::CredentialEpochRecordWire;
 
 fn rotation(application: &str, reference: &str, at: u64) -> MintRequest {
     MintRequest {
@@ -201,31 +201,25 @@ fn generated_registry() -> ApplicationRegistry {
     registry
 }
 
-/// Captured by sealing [`generated_registry`] with the code as it stood before the registry
-/// moved to copy-on-write collections (commit `c9c5711`).
+/// Captured by serializing [`generated_registry`] with the code as it stood before the
+/// registry moved to copy-on-write collections (commit `c9c5711`), when these bytes were the
+/// sealed snapshot. The sealed snapshot and its signature are gone; the serialized form stays
+/// byte-identical.
 const GOLDEN_SNAPSHOT: &[u8] = include_bytes!("golden_registry_snapshot.json");
-const GOLDEN_SIGNATURE: &str = "a650671ea8ed172d54abca0ee60be1a4de23dd08f741a026b4ac349e162fb9faf79ee826264bb3c55bffc4e25874aaf61037f777547a3698952f5a1936d96c02";
 
 #[test]
 fn the_generated_registry_seals_to_the_bytes_captured_before_copy_on_write() {
     let registry = generated_registry();
-    let sealed = registry.seal(&signer()).unwrap();
-    assert_eq!(
-        String::from_utf8(sealed.snapshot.clone()).unwrap(),
-        String::from_utf8(GOLDEN_SNAPSHOT.to_vec()).unwrap()
-    );
-    assert_eq!(sealed.signature_hex, GOLDEN_SIGNATURE);
     let mut written = Vec::new();
     registry.write_snapshot(&mut written).unwrap();
-    assert_eq!(written, GOLDEN_SNAPSHOT);
-
-    let golden = SealedRegistrySnapshot {
-        snapshot: GOLDEN_SNAPSHOT.to_vec(),
-        signature_hex: GOLDEN_SIGNATURE.to_owned(),
-    };
-    let restored = ApplicationRegistry::restore_sealed(&golden, &verifying(&signer())).unwrap();
+    assert_eq!(
+        String::from_utf8(written).unwrap(),
+        String::from_utf8(GOLDEN_SNAPSHOT.to_vec()).unwrap()
+    );
+    let golden: serde_json::Value = serde_json::from_slice(GOLDEN_SNAPSHOT).unwrap();
+    let restored = restore_document(&golden).unwrap();
     assert!(restored == registry);
-    assert_eq!(restored.seal(&signer()).unwrap(), golden);
+    assert!(load(&rows_of(&registry)).unwrap() == registry);
 }
 
 fn rows_of(registry: &ApplicationRegistry) -> Vec<RowChange> {
@@ -242,17 +236,19 @@ fn load(rows: &[RowChange]) -> Result<ApplicationRegistry, TenancyError> {
     loader.finish()
 }
 
-/// Rows, loaded, equal the live registry, its derived bindings and its sealed round trip; a
-/// registry that cannot be sealed or restored cannot be loaded either.
+/// Rows, loaded, equal the live registry, its derived bindings and its whole-document restore
+/// through the same cross-record checks; a registry the commit refuses, or that those checks
+/// refuse, yields no rows that load.
 fn assert_rows_load_like_restore(registry: &ApplicationRegistry) {
-    let signer = signer();
-    let restored = registry.seal(&signer).ok().and_then(|sealed| {
-        ApplicationRegistry::restore_sealed(&sealed, &verifying(&signer))
-            .ok()
-            .map(|restored| (sealed, restored))
-    });
-    let loaded = load(&rows_of(registry));
-    let Some((sealed, restored)) = restored else {
+    let restored = registry
+        .check_committable()
+        .ok()
+        .and_then(|()| restore_document(&serde_json::to_value(registry).unwrap()).ok());
+    let mut rows = Vec::new();
+    let loaded = registry
+        .rows(|row| rows.push(row))
+        .and_then(|()| load(&rows));
+    let Some(restored) = restored else {
         assert!(
             loaded.is_err(),
             "rows of an unrestorable registry must not load"
@@ -264,7 +260,10 @@ fn assert_rows_load_like_restore(registry: &ApplicationRegistry) {
     assert!(loaded == restored);
     assert!(loaded.credentials.bindings() == registry.credentials.bindings());
     assert!(loaded.credentials.bindings() == restored.credentials.bindings());
-    assert_eq!(loaded.seal(&signer).unwrap(), sealed);
+    assert_eq!(
+        serde_json::to_vec(&loaded).unwrap(),
+        serde_json::to_vec(registry).unwrap()
+    );
     assert_eq!(loaded.row_map(), registry.row_map());
     // A loaded registry is a base: nothing is touched.
     let mut probe = loaded.clone();
@@ -402,9 +401,11 @@ impl RowModel {
     /// Apply the change set since the base to the row set and require it to be the registry's
     /// row set; a refused command must have produced no change.
     fn absorb(&mut self, succeeded: bool) {
+        // The capture without the commit checks: the random sequence passes through in-memory
+        // transients (a singleton tenant awaiting its application) that a commit refuses.
         let mut changes = Vec::new();
         self.registry
-            .take_changes(&self.base, |change| changes.push(change))
+            .capture_changes(&self.base, |change, _| changes.push(change))
             .unwrap();
         if !succeeded {
             assert!(changes.is_empty(), "a refusal changed rows: {changes:?}");
@@ -912,21 +913,22 @@ fn epoch_record(
     .unwrap()
 }
 
-/// The declared ceilings size the legacy sealed blob. A registry past every one of them, built
-/// by writing its collections directly, still exports and loads through rows; only the legacy
-/// restore refuses it.
+/// The removed ceilings (10,000 tenants; 4,096 application identifiers, attempts and ledger
+/// applications; 256 epochs per application; 1,024 transitions per history) sized the legacy
+/// sealed blob. A registry past every one of them, built by writing its collections directly,
+/// exports and loads through rows.
 #[test]
 fn the_row_loader_has_no_hidden_bound() {
     use ApplicationLifecycleState as State;
     let mut registry = registry_after_genesis();
-    for index in 0..MAX_TENANTS {
+    for index in 0..10_000 {
         let record = tenant(&format!("bulk-tenant-{index}"), TenantKind::Ordinary);
         registry.tenants.insert(record.tenant().clone(), record);
     }
     registry
         .attempts
         .insert(attempt("bulk-attempt-extra"), "digest".to_owned());
-    for index in 0..MAX_APPLICATION_IDENTIFIERS {
+    for index in 0..4_096 {
         let name = format!("bulk-app-{index}");
         registry
             .applications
@@ -948,7 +950,7 @@ fn the_row_loader_has_no_hidden_bound() {
 
     // One application rotated past the per-application epoch bound.
     let rotated = "bulk-app-0";
-    for epoch in 1..=MAX_EPOCHS_PER_APPLICATION as u32 {
+    for epoch in 1..=256_u32 {
         registry.credentials.insert_beyond_the_bounds(epoch_record(
             rotated,
             epoch,
@@ -958,7 +960,7 @@ fn the_row_loader_has_no_hidden_bound() {
     }
     registry.credentials.insert_beyond_the_bounds(epoch_record(
         rotated,
-        MAX_EPOCHS_PER_APPLICATION as u32 + 1,
+        257,
         CredentialEpochState::Active,
         2_000,
     ));
@@ -968,14 +970,14 @@ fn the_row_loader_has_no_hidden_bound() {
     let mut history = LifecycleHistory::new(app(busy));
     let mut at = 3_000;
     let mut from = State::Proposed;
-    while history.transitions().len() <= LifecycleHistory::MAX_TRANSITIONS {
+    while history.transitions().len() <= 1_024 {
         let to = match from {
             State::Proposed => State::InReview,
             State::Active => State::Restricted,
             _ => State::Active,
         };
         history
-            .record_beyond_the_bound(LifecycleTransition {
+            .record(LifecycleTransition {
                 application: app(busy),
                 from,
                 to,
@@ -996,11 +998,11 @@ fn the_row_loader_has_no_hidden_bound() {
         .set_lifecycle_state(history.current_state());
     registry.histories.insert(app(busy), history);
 
-    assert!(registry.tenant_count() > MAX_TENANTS);
-    assert!(registry.application_count() > MAX_APPLICATION_IDENTIFIERS);
-    assert!(registry.attempts.len() > MAX_APPLICATION_IDENTIFIERS);
-    assert!(registry.credentials.application_count() > crate::credential::MAX_LEDGER_APPLICATIONS);
-    assert!(registry.credentials.epochs(&app(rotated)).count() > MAX_EPOCHS_PER_APPLICATION);
+    assert!(registry.tenant_count() > 10_000);
+    assert!(registry.application_count() > 4_096);
+    assert!(registry.attempts.len() > 4_096);
+    assert!(registry.credentials.application_count() > 4_096);
+    assert!(registry.credentials.epochs(&app(rotated)).count() > 256);
     assert!(
         registry
             .histories
@@ -1008,15 +1010,9 @@ fn the_row_loader_has_no_hidden_bound() {
             .unwrap()
             .transitions()
             .len()
-            > LifecycleHistory::MAX_TRANSITIONS
+            > 1_024
     );
 
     let loaded = load(&rows_of(&registry)).unwrap();
     assert!(loaded == registry);
-
-    let sealed = registry.seal(&signer()).unwrap();
-    let detail = restore_error_detail(
-        ApplicationRegistry::restore_sealed(&sealed, &verifying(&signer())).unwrap_err(),
-    );
-    assert!(detail.contains("bound"), "{detail}");
 }

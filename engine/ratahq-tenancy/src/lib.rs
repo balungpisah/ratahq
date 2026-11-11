@@ -33,7 +33,7 @@
 //!   at most one at any instant, one eventually, and never a second — not even after the
 //!   first is tombstoned. The brief in-memory window between the tenant's creation and its
 //!   application's registration is legal in memory and is closed only at the persistence
-//!   boundary: no snapshot may seal while a singleton tenant still awaits its application.
+//!   boundary: no commit captures rows while a singleton tenant still awaits its application.
 //! - A successor inherits nothing — not credentials, not attempt coordinates. The predecessor
 //!   link is provenance and confers no authority.
 //! - A credential reference is bound to one application and one environment, for all time, and
@@ -56,7 +56,7 @@
 //!   operator" is a claim this crate stores. Two distinct approval references are two distinct
 //!   strings, which is not two people.
 //! - **Only the tenancy-owned genesis transition is here.** It atomically installs the exact
-//!   management pair and records a signed-snapshot-persistent, non-reopenable disposition with
+//!   management pair and records a persistent, non-reopenable disposition with
 //!   its intended publication revision. `ratahq-service` owns the prior local-approval check,
 //!   private capability consumption, detached staging, and durable revision/readback cross-check.
 //!   This crate makes no claim about external custody, independent approval, or cross-owner
@@ -78,7 +78,6 @@ pub mod genesis;
 pub mod lifecycle;
 pub mod record;
 pub mod registry;
-pub mod snapshot;
 
 pub use error::TenancyError;
 pub use genesis::{
