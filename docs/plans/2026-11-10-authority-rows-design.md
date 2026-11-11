@@ -16,7 +16,7 @@ All paths below are under `/Users/laptopdp/Developer/sabrang/ratahq/`. Nothing w
 
 Findings from the code that shaped this:
 
-- The "~1.7 token exchanges per second" is a capacity division, not CPU: `max_tokens: 1_024` in `engine/ratahq-api/src/bootstrap.rs:366` over a 600 s lifetime, split by `client_share` (`engine/ratahq-service/src/client_auth.rs:1418`).
+- The "~1.7 token exchanges per second" is a capacity division, not CPU: `max_tokens: 1_024` in `engine/ratahq-api/src/bootstrap.rs:366` over a 600 s lifetime, split by `client_share` (`engine/ratahq-service/src/client_auth.rs:1418`). (Historical: `max_tokens`, `client_share` and `MAX_RETAINED_TOKENS` were removed in R8 phase 6; only the per-client bounds of section 6 remain, and a stored policy still naming `max_tokens` refuses start-up.)
 - `RataHqService::restore_sealed` (`engine/ratahq-service/src/service.rs:1331`) discards the register built from `config.handle_key`. After genesis the configured handle key is ignored in favour of the plaintext copy in the snapshot.
 - Token invalidation is always by epoch (`rotate_registered_key`, `disable_registered_authority`). `revoke_token` has no production caller. The token soundness argument in section 6 depends on this.
 - Live gate pins that must keep their names:
@@ -400,7 +400,7 @@ Load order in `PersistedService::start`:
    - Absent head, and no entity row, token row or contribution head: fresh pre-genesis service.
    - Absent head with any such row: refuse.
 2. **Check the head.** Parse `format_version` first. Anything but 11 refuses; a format-10 blob gets a message naming re-initialisation. Verify the signature and the operator. Require `head.revision == stored.revision`. This is the existing freshness rule, unchanged.
-3. **Page entities.** Each page must report the head's revision. On a mismatch restart the load, at most three times, then refuse as unreadable; the final digest check makes this an availability rule, not a security one. Per row: verify the MAC, refuse a duplicate key or `written_revision > revision`, accumulate the term, record the witness, and hand the row to its component loader by collection prefix. An unknown collection or schema version refuses.
+3. **Page entities.** Each page must report the head's revision. On a mismatch restart the load, at most three attempts in all, then refuse (`store-moved`); the final digest check makes this an availability rule, not a security one. Per row: verify the MAC, refuse a duplicate key or `written_revision > revision`, accumulate the term, record the witness, and hand the row to its component loader by collection prefix. An unknown collection or schema version refuses.
 4. **Check the set.** Compare `n` and `head_tag`. Only then run the loaders' `finish()` (section 1 invariants; derived indexes built here), then the cross-component checks.
 5. **Page tokens.** Verify MACs; an invalid one refuses.
 6. **Check the contribution chain head** against the head scalars. This is the existing O(1) check.
@@ -663,6 +663,12 @@ Must-fix before phase 3:
   commits. To narrow it, start-up refuses when any revision-stamped row in any table (token
   `issued_revision`, operation receipts, business history) exceeds `head.revision`, and the
   pre-genesis path refuses when any of those tables has rows. The custody secret is per deployment.
+  *Implemented (R8 phase 6):* every operation receipt carries the revision of the commit that wrote
+  it, stamped by the store inside that commit (PostgreSQL migration
+  `0011_operation_service_revision.sql`; receipts written before it take the maximum revision and
+  refuse). Once the entity rows are read and before they verify, start-up refuses
+  `history-revision` for history and `operation-revision` for a receipt above the head, so a
+  rollback whose newer history row was also deleted still refuses on the kept receipt.
 - **F5. The sum never leaves the process.** `IntegrityState`'s `Debug` redacts it; no error, log line
   or panic carries `D` or a term; a test fails if `Debug` output contains the sum.
 - **F6. Token loading.** Refuse `issued_revision > head.revision`; the decoded value must agree with
@@ -679,6 +685,12 @@ Adopted recommendations:
 
 1. Start-up reads the head and every page inside one `REPEATABLE READ READ ONLY` transaction where
    the adapter can; the per-page revision check stays as the fallback rule.
+   *Decision (R8 phase 6):* start-up uses the per-page revision check for both entity and token
+   pages instead of one `REPEATABLE READ` transaction, because the token read must be bounded by
+   values (the registered clients and their per-client bounds) verified from the entity rows
+   first. Consequence: any commit during the paged load restarts it; after three attempts in all
+   start-up refuses `store-moved`. This is an availability cost, not a security one: the set
+   digest and the per-page revision still bind what is installed.
 2. Paging stops as soon as the row count exceeds the head's `n` (refuse; do not load the rest).
 3. `Replace` and `Delete` carry the expected old `row_mac`; a mismatch refuses the whole commit, so
    tampering during a run is caught at the next touch.
