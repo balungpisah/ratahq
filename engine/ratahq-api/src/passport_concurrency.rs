@@ -278,7 +278,9 @@ impl ServiceStateStore for GatedStore {
         after: Option<&str>,
         limit: usize,
     ) -> Result<ratahq_store::AuthorityTokenPage, StoreError> {
-        self.inner.authority_tokens_page(operator, after, limit).await
+        self.inner
+            .authority_tokens_page(operator, after, limit)
+            .await
     }
     async fn get_operation(
         &self,
