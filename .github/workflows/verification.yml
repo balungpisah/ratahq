@@ -252,3 +252,22 @@ jobs:
           cargo --version
       - name: Engine lib line-coverage gate
         run: bash scripts/check_coverage.sh
+
+  web-frontend:
+    needs: [app-network-isolation]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+          clean: true
+      - name: Install, typecheck, test, build, and verify zero static drift
+        run: |
+          cd web
+          npm ci
+          npm run typecheck
+          npm test
+          npm run build
+          git diff --exit-code ../engine/ratahq-shell/static ../engine/ratahq-api/static

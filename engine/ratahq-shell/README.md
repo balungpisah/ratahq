@@ -1,9 +1,11 @@
 # ratahq-shell
 
-`ratahq-shell` is the browser-facing backend-for-frontend for the integration workbench, public
-registration/status journey, approved consumer console, and operator console. It serves framework-
-free HTML, CSS, and JavaScript documents and forwards supported same-origin actions through
-`ratahq-consumer-client`.
+`ratahq-shell` is the browser-facing backend-for-frontend for the landing page, integration
+workbench, public registration/status journey, approved consumer console, and operator console
+(including the in-process LLM Parameter Advisor & Adversarial Simulation Lab). It serves
+deterministically compiled HTML, CSS, JavaScript, and agent-discovery (`/llms.txt`,
+`/llms-full.txt`) documents built from `web/` under strict same-origin CSP, and forwards supported
+same-origin actions through `ratahq-consumer-client`.
 
 The binary entrypoint is `ratahq-shell`. `ratahq-shell --help`, `-h`, `--version`, and `-V` return
 without reading runtime configuration, loading credentials, or contacting an upstream. Any other
@@ -112,7 +114,16 @@ limited to 1 MiB and Passport queries to 8 KiB.
 
 ### Workbench and process
 
-- `GET /`, `/static/app.js`, `/static/app.css`: same-origin workbench with no framework or CDN.
+- `GET /`, `/workbench`, `/join`, `/consumer`: same-origin HTML documents served when demo routes
+  are enabled, compiled from `web/` with `<meta property="csp-nonce" />` and zero inline
+  scripts/styles.
+- `GET /llms.txt`, `/llms-full.txt`: `text/plain; charset=utf-8` agent-discovery index and full
+  developer/agent integration handbook (served when demo routes are enabled).
+- `GET /static/ratahq.css`, `/static/runtime.js`, `/static/signing.js`, `/static/operator.js`:
+  shared styles, React/`@ui-sdk`/WebMCP runtime, canonical signing helper, and operator console
+  bundle (served by every role).
+- `GET /static/landing.js`, `/static/workbench.js`, `/static/join.js`, `/static/consumer.js`,
+  `/static/noble-ed25519.js`: demo/public surface bundles (served when demo routes are enabled).
 - `GET /healthz`: process liveness only.
 - `GET /readyz`: performs `GET <RATAHQ_SHELL_BASE_URL>/readyz` with a separate unauthenticated
   client. A successful upstream status returns `200`; transport or non-success status returns
@@ -306,8 +317,19 @@ aborted.
   `/healthz`, `/readyz`, and `/operator/*` is not recorded; every refusal is. Request activity is
   recorded only when the operator role is enabled.
 
+- `POST /operator/trust-advisor/simulate`: runs `ratahq_engine::trust::simulate::run_adversarial_suite`
+  in a blocking worker against optional `{"parameters": <TrustParameterSet>}` (defaulting to
+  `ratahq-trust-defaults/1`) and returns `SimulationReport` JSON.
+- `POST /operator/trust-advisor/health`: accepts a `TrustRequest` (`AreaRequest`), runs
+  `ratahq_engine::trust::advisor::analyze_area_health` in a blocking worker, and returns a
+  PII-free `AreaHealthSnapshot` (`ratahq-trust-health/1`).
+- `POST /operator/trust-advisor/shadow-diff`: accepts `{"request": <TrustRequest>, "proposal": <TrustParameterProposal>}`,
+  runs `ratahq_engine::trust::advisor::evaluate_parameter_proposal` in a blocking worker, and
+  returns a deterministic `ShadowDiffReport` (`ratahq-trust-shadow-diff/1`, always enforcing
+  `governance_gate.auto_apply_permitted == false`).
+
 All require the operator bearer secret or a live session cookie, and return `404 not-found` when management is disabled. Cookie-authenticated mutations additionally require the session CSRF token as `x-csrf-token` (absent or wrong is 403 `access-denied`); a dead session is 401 `invalid-token` like a wrong bearer secret.
-`GET /operator` (with `/static/operator.js`, `/static/crypto.js` and `/static/ui.js`) is the
+`GET /operator` (with `/static/ratahq.css`, `/static/runtime.js`, `/static/signing.js`, and `/static/operator.js`) is the
 operator console document; it holds no secret, is served only with the operator role (otherwise
 `404 not-found`), and carries the document CSP while `/operator/*` JSON keeps the API CSP. Readiness, traffic, and alerts share one upstream sample cached for two
 seconds, with at most one sample in flight even when callers disconnect mid-sample (the sample

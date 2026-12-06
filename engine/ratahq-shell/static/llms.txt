@@ -1,0 +1,39 @@
+# RataHQ
+
+> Typed trust-ledger service: Ed25519-keyed consumer API (`/api/v1`) over append-only contribution records and canonically signed platform evidence, with deterministic exact-rational contextual trust opinions. Never a universal human score.
+
+## Documentation & Agent Handbooks
+
+- [Full Integration Handbook](/llms-full.txt): Single-file developer and AI-agent reference covering `/api/v1` wire rules, Ed25519 `private_key_jwt` auth, all 4 SDKs, canonical evidence signing, trust-opinion abstentions, `problem-types.json` error codes, and advisor CLI usage.
+- Installable AI Agent Skill: `skills/ratahq/SKILL.md` (`npx skills add balungpisah/ratahq --skill ratahq`)
+- OpenAPI 3.1.2 Contract: `api/production-consumer-v1/openapi.json`
+- Closed Error Registry: `api/production-consumer-v1/problem-types.json`
+- Getting Started Guide: `api/production-consumer-v1/GETTING-STARTED.md`
+- Trust Math Specification: `docs/plans/2026-11-10-trust-math-v2.md`
+- LLM Parameter Advisor Workflow: `docs/llm-parameter-advisor.md`
+
+## Interactive Browser Surfaces (WebMCP & `window.__ratahqAgent` Enabled)
+
+- [Landing & Agent Prompt Builder](/): Overview, 4-step lifecycle, interactive AI setup prompt builder (TypeScript, Python, Elixir, Rust).
+- [Integration Workbench](/workbench): Private demo sandbox for testing `bootstrap-summary.json` bindings, typed claims, lifecycle events, disputes, and Passport projections.
+- [Workload Registration](/join): Self-service browser Ed25519 key generation (`0600` credential download), registration filing, and zero-seed challenge-response status checks.
+- [Approved Consumer Console](/consumer): Real workload console using in-memory `0600` credentials for claims, lifecycle, canonical evidence signing, contextual trust opinions, memberships, and business history.
+- [Operator Console](/operator): Authority operations, client lifecycle, identity adjudication, and the live LLM Parameter Advisor & 6-scenario Adversarial Simulation Lab.
+- End-Subject Portal (`/me` on dedicated `SUBJECT_HOST`): Origin-isolated personal record, bindings, presentation grants, contestation, and recovery codes.
+
+## Official SDKs & CLIs
+
+- TypeScript / Node.js 22+: `sdk/typescript` (`@ratahq/consumer-sdk`, zero-dependency ESM)
+- Python 3.12+: `sdk/python` (`ratahq_consumer`, stdlib `urllib.request` + `cryptography`)
+- Elixir: `sdk/elixir` (`ratahq_consumer`, OTP `:crypto` + Mint)
+- Rust Consumer Client & CLI: `engine/ratahq-consumer-client` (`ratahq-consumer` binary)
+- Rust Offline Operator & Trust-Math CLI: `engine/ratahq-cli` (`ratahq-cli trust`, `trust-health`, `trust-simulate`, `trust-shadow-diff`)
+
+## Hard Contract Rules
+
+- `/api/v1` is the only versioned path (`/v1` does not exist).
+- `Idempotency-Key` is a header (22-128 URL-safe ASCII chars, >=128 bits CSPRNG) on every consequential write, never in the body, and omitted on read-only POSTs.
+- `lifecycleEvent.kind` is exact PascalCase: `Withdrawal | Correction | Supersession | Dispute | Revocation | Expiry | Finality` (no `Reinstate`).
+- Credential files must be mode `0600`; seeds are never logged, committed, or sent over HTTP.
+- Read `abstentions` before any numeric trust-opinion value; an abstention withholds values and is never `0` or distrust.
+- Browser agent safety: consequential mutations require human confirmation (`data-agent-confirm`); secrets (`data-agent-secret`) and recovery codes/seeds (`data-agent-hidden`) are excluded from agent snapshots.

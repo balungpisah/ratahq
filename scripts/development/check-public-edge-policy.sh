@@ -65,7 +65,11 @@ expect_content_type text/html landing
 expect_status 200 "$(request join GET /join)" join
 expect_status 200 "$(request console GET /consumer)" console
 expect_status 200 "$(request consumer_config GET /consumer/config)" consumer_config
-expect_status 200 "$(request stylesheet GET /static/app.css)" stylesheet
+expect_status 200 "$(request llms GET /llms.txt)" llms
+expect_content_type text/plain llms
+expect_status 200 "$(request llms_full GET /llms-full.txt)" llms_full
+expect_content_type text/plain llms_full
+expect_status 200 "$(request stylesheet GET /static/ratahq.css)" stylesheet
 expect_status 200 "$(request consumer_js GET /static/consumer.js)" consumer_js
 
 # A malformed filing proves POST wiring without writing a ledger row: the

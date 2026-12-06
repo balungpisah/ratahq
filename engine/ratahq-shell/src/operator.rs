@@ -871,6 +871,103 @@ pub async fn logout(
     response
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TrustAdvisorSimulateBody {
+    parameters: Option<ratahq_engine::trust::parameters::TrustParameterSet>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TrustAdvisorShadowDiffBody {
+    request: ratahq_engine::trust::advisor::TrustRequest,
+    proposal: ratahq_engine::trust::advisor::TrustParameterProposal,
+}
+
+fn advisor_outcome_response<T: serde::Serialize>(
+    outcome: Result<Result<T, ratahq_engine::error::TrustError>, tokio::task::JoinError>,
+    request_id: &RequestId,
+) -> Response {
+    match outcome {
+        Ok(Ok(report)) => (StatusCode::OK, Json(report)).into_response(),
+        Ok(Err(error)) => malformed(request_id, &error.to_string()),
+        Err(_) => problem_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "dependency-unavailable",
+            "trust advisor worker unavailable".to_owned(),
+            request_id.as_str(),
+        ),
+    }
+}
+
+/// Run the 6-scenario deterministic adversarial & fairness suite against optional
+/// `TrustParameterSet` parameters (defaulting to `ratahq-trust-defaults/1`).
+pub async fn trust_advisor_simulate(
+    request_id: RequestId,
+    headers: HeaderMap,
+    WriteAccess(_): WriteAccess,
+    ShellBody(body): ShellBody,
+) -> Response {
+    let parsed = match parse_json::<TrustAdvisorSimulateBody>(&headers, &body, &request_id) {
+        Ok(parsed) => parsed,
+        Err(refusal) => return *refusal,
+    };
+    let param_set = parsed
+        .parameters
+        .unwrap_or_else(ratahq_engine::trust::simulate::default_trust_parameter_set);
+    let outcome = tokio::task::spawn_blocking(move || {
+        let params = param_set.validate()?;
+        ratahq_engine::trust::simulate::run_adversarial_suite(&params)
+    })
+    .await;
+    advisor_outcome_response(outcome, &request_id)
+}
+
+/// Compute a PII-free `AreaHealthSnapshot` (`ratahq-trust-health/1`) for an area `TrustRequest`.
+pub async fn trust_advisor_health(
+    request_id: RequestId,
+    headers: HeaderMap,
+    WriteAccess(_): WriteAccess,
+    ShellBody(body): ShellBody,
+) -> Response {
+    let request = match parse_json::<ratahq_engine::trust::advisor::TrustRequest>(
+        &headers,
+        &body,
+        &request_id,
+    ) {
+        Ok(request) => request,
+        Err(refusal) => return *refusal,
+    };
+    let outcome = tokio::task::spawn_blocking(move || {
+        ratahq_engine::trust::advisor::analyze_area_health(&request)
+    })
+    .await;
+    advisor_outcome_response(outcome, &request_id)
+}
+
+/// Evaluate a candidate `TrustParameterProposal` (`ratahq-trust-proposal/1`) against an area
+/// `TrustRequest`, returning a deterministic `ShadowDiffReport` (`ratahq-trust-shadow-diff/1`).
+/// `governance_gate.auto_apply_permitted` is always `false`.
+pub async fn trust_advisor_shadow_diff(
+    request_id: RequestId,
+    headers: HeaderMap,
+    WriteAccess(_): WriteAccess,
+    ShellBody(body): ShellBody,
+) -> Response {
+    let parsed = match parse_json::<TrustAdvisorShadowDiffBody>(&headers, &body, &request_id) {
+        Ok(parsed) => parsed,
+        Err(refusal) => return *refusal,
+    };
+    let outcome = tokio::task::spawn_blocking(move || {
+        ratahq_engine::trust::advisor::evaluate_parameter_proposal(
+            &parsed.request,
+            &parsed.proposal,
+        )
+    })
+    .await;
+    advisor_outcome_response(outcome, &request_id)
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]

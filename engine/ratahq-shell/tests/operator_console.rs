@@ -1013,8 +1013,10 @@ async fn activity_feed_excludes_console_polling_and_keeps_refusals() {
     let http = client();
     for path in [
         "/operator",
+        "/static/ratahq.css",
+        "/static/runtime.js",
+        "/static/signing.js",
         "/static/operator.js",
-        "/static/app.css",
         "/healthz",
         "/readyz",
     ] {
@@ -1829,9 +1831,10 @@ async fn demo_routes_disabled_are_not_found() {
     }
     for path in [
         "/operator",
+        "/static/ratahq.css",
+        "/static/runtime.js",
+        "/static/signing.js",
         "/static/operator.js",
-        "/static/app.css",
-        "/static/app.js",
         "/healthz",
         "/readyz",
     ] {
@@ -1989,4 +1992,205 @@ async fn operator_writes_refuse_a_non_json_content_type() {
     }
     let (_, history) = get_json(&shell, "/operator/operations").await;
     assert_eq!(history["operations"].as_array().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn trust_advisor_routes_enforce_auth_csrf_role_and_governance_gate() {
+    use ratahq_engine::{
+        domain::SubjectId,
+        rational::Rational,
+        trust::{
+            advisor::{PROPOSAL_SCHEMA_VERSION, TrustParameterProposal, TrustRequest},
+            signal::{
+                Anchor, AreaEvidence, AreaId, BudgetKey, Dependency, EvidenceAtom, EvidenceClass,
+                Member, MemberControl, Polarity, SeedGroupId, ViewSeeds,
+            },
+            simulate::{default_trust_parameter_set, parameter_digest},
+        },
+    };
+
+    let (shell, _upstream) = healthy_console().await;
+    let disabled_origin = spawn_upstream(Upstream::default()).await;
+    let disabled = spawn_shell(disabled_origin, None).await;
+    let http = client();
+
+    // 1. Operator role disabled -> 404 not-found on all three routes.
+    for path in [
+        "/operator/trust-advisor/simulate",
+        "/operator/trust-advisor/health",
+        "/operator/trust-advisor/shadow-diff",
+    ] {
+        let resp = http
+            .post(format!("{disabled}{path}"))
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 404, "disabled {path}");
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["code"], "not-found", "disabled {path}");
+    }
+
+    // 2. Unauthenticated -> 401 invalid-token on all three routes.
+    for path in [
+        "/operator/trust-advisor/simulate",
+        "/operator/trust-advisor/health",
+        "/operator/trust-advisor/shadow-diff",
+    ] {
+        let resp = http
+            .post(format!("{shell}{path}"))
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 401, "unauth {path}");
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["code"], "invalid-token", "unauth {path}");
+    }
+
+    // 3. Cookie session without CSRF -> 403 access-denied; with CSRF -> 200.
+    let login = http
+        .post(format!("{shell}/operator/session"))
+        .json(&serde_json::json!({"token": TOKEN}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login.status(), 200);
+    let cookie = login.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let csrf = login.json::<serde_json::Value>().await.unwrap()["csrf_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let no_csrf = http
+        .post(format!("{shell}/operator/trust-advisor/simulate"))
+        .header("cookie", &cookie)
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_csrf.status(), 403);
+    assert_eq!(
+        no_csrf.json::<serde_json::Value>().await.unwrap()["code"],
+        "access-denied"
+    );
+
+    let sim_resp = http
+        .post(format!("{shell}/operator/trust-advisor/simulate"))
+        .header("cookie", &cookie)
+        .header("x-csrf-token", &csrf)
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sim_resp.status(), 200);
+    let sim: serde_json::Value = sim_resp.json().await.unwrap();
+    assert_eq!(sim["all_bounds_held"], true);
+    assert_eq!(sim["scenarios"].as_array().unwrap().len(), 6);
+
+    // 4. Malformed JSON -> 400 malformed-request.
+    let bad = http
+        .post(format!("{shell}/operator/trust-advisor/simulate"))
+        .header("authorization", format!("Bearer {TOKEN}"))
+        .json(&serde_json::json!({"unknown_field": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), 400);
+    assert_eq!(
+        bad.json::<serde_json::Value>().await.unwrap()["code"],
+        "malformed-request"
+    );
+
+    // 5. Valid TrustRequest -> 200 AreaHealthSnapshot on /health and 200 ShadowDiffReport on /shadow-diff.
+    let area = AreaId::new("area-advisor-shell-test").unwrap();
+    let base_params = default_trust_parameter_set();
+    let request = TrustRequest {
+        area: area.clone(),
+        now: 10_000,
+        parameters: base_params.clone(),
+        evidence: AreaEvidence {
+            members: vec![
+                Member {
+                    id: SubjectId::new("anchor-one").unwrap(),
+                    budget_key: BudgetKey::new("bk-anchor").unwrap(),
+                    budget_class: MemberControl::Independent,
+                },
+                Member {
+                    id: SubjectId::new("member-two").unwrap(),
+                    budget_key: BudgetKey::new("bk-two").unwrap(),
+                    budget_class: MemberControl::Provisional,
+                },
+            ],
+            atoms: vec![EvidenceAtom {
+                source: SubjectId::new("anchor-one").unwrap(),
+                target: SubjectId::new("member-two").unwrap(),
+                area: area.clone(),
+                polarity: Polarity::Favourable,
+                class: EvidenceClass::OutcomeVerified,
+                dependency: Dependency::new("dep-1").unwrap(),
+                observed_at: 9_900,
+            }],
+            endorsements: vec![],
+            judgements: vec![],
+        },
+        view: ViewSeeds::Community {
+            anchors: vec![Anchor {
+                member: SubjectId::new("anchor-one").unwrap(),
+                raw_weight: Rational::one(),
+                group: SeedGroupId::new("sg-1").unwrap(),
+            }],
+        },
+        targets: vec![SubjectId::new("member-two").unwrap()],
+    };
+
+    let health_resp = http
+        .post(format!("{shell}/operator/trust-advisor/health"))
+        .header("authorization", format!("Bearer {TOKEN}"))
+        .json(&request)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(health_resp.status(), 200);
+    let health: serde_json::Value = health_resp.json().await.unwrap();
+    assert_eq!(health["schema_version"], "ratahq-trust-health/1");
+
+    let base_digest = parameter_digest(&base_params.clone().validate().unwrap()).unwrap();
+    let mut proposed_params = base_params;
+    proposed_params.clip_cap = Rational::new(1, 2);
+    let proposal = TrustParameterProposal {
+        schema_version: PROPOSAL_SCHEMA_VERSION.to_owned(),
+        proposal_id: "prop-shell-test-1".to_owned(),
+        advisor_identity: "test-advisor".to_owned(),
+        created_at_unix_seconds: 10_000,
+        base_parameter_digest: base_digest,
+        proposed_parameters: proposed_params,
+        observed_anomalies: vec!["none".to_owned()],
+        rationale: "test shadow diff".to_owned(),
+        expected_fairness_impact: "neutral".to_owned(),
+        expected_security_impact: "tighter hub bound".to_owned(),
+        risk_notes: vec![],
+    };
+
+    let diff_resp = http
+        .post(format!("{shell}/operator/trust-advisor/shadow-diff"))
+        .header("authorization", format!("Bearer {TOKEN}"))
+        .json(&serde_json::json!({
+            "request": request,
+            "proposal": proposal,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(diff_resp.status(), 200);
+    let diff: serde_json::Value = diff_resp.json().await.unwrap();
+    assert_eq!(diff["schema_version"], "ratahq-trust-shadow-diff/1");
+    assert_eq!(diff["governance_gate"]["auto_apply_permitted"], false);
+    assert_eq!(diff["governance_gate"]["requires_governor_signature"], true);
 }
