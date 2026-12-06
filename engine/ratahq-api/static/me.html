@@ -1,138 +1,14 @@
 <!doctype html>
 <html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Sign in to see your own RataHQ record, manage how you sign in, or leave an application.">
-  <title>RataHQ · your record</title>
-  <link rel="stylesheet" href="/static/me.css">
-</head>
-<body class="workbench me-surface">
-  <a class="skip-link" href="#main">Skip to your record</a>
-  <header class="topbar">
-    <div class="topbar-inner">
-      <a class="brand" href="/me" aria-label="RataHQ · your record">
-        <svg class="icon brand-mark" viewBox="0 0 20 20" aria-hidden="true"><rect x="2.5" y="2.5" width="15" height="15" rx="3"/><circle cx="10" cy="10" r="2.6" fill="currentColor" stroke="none"/></svg>
-        <span>RataHQ</span>
-      </a>
-    </div>
-  </header>
-  <main id="main" class="layout">
-    <section class="panel" aria-labelledby="me-title">
-      <h1 id="me-title">Your session</h1>
-      <p class="muted">Sign-in goes to the identity provider your application registered.
-        RataHQ shows you only your own record; it never acts for you.</p>
-      <p id="me-outcome" role="status" aria-live="polite"></p>
-      <form id="me-route" class="stack" autocomplete="off">
-        <label>Application <input id="me-application" name="application" required maxlength="128"></label>
-        <label>Provider route <input id="me-route-id" name="route" required maxlength="128" value="primary"></label>
-        <button type="submit" id="me-signin">Sign in</button>
-      </form>
-      <form id="me-redeem" class="stack" autocomplete="off">
-        <label>Invitation from your application <input id="me-invitation" name="invitation" maxlength="48" spellcheck="false"></label>
-        <button type="submit">Redeem invitation and sign in</button>
-      </form>
-      <form id="me-recover" class="stack" autocomplete="off">
-        <label>Lost your sign-in? Recovery code <input id="me-recovery-code" name="code" maxlength="64" spellcheck="false"></label>
-        <button type="submit">Begin recovery</button>
-      </form>
-      <dl id="me-session" hidden>
-        <dt>Application</dt><dd id="me-session-application"></dd>
-        <dt>Membership handle</dt><dd id="me-session-handle"></dd>
-        <dt>Session class</dt><dd id="me-session-class"></dd>
-        <dt>Ends at the latest</dt><dd id="me-session-expires"></dd>
-        <dt>Confirmed for</dt><dd id="me-session-stepup">nothing yet</dd>
-      </dl>
-      <button type="button" id="me-logout" hidden>Sign out</button>
-    </section>
-
-    <section class="panel" id="me-record-panel" aria-labelledby="me-record-title" hidden>
-      <h2 id="me-record-title">Your record</h2>
-      <p class="muted">What this application has recorded about you, newest first. Each record
-        names where to contest it, or you can contest it directly here. Confidential records are
-        shown only to you.</p>
-      <div id="me-record"></div>
-      <div id="me-record-pagination" class="stack" hidden>
-        <button type="button" id="me-record-next">Next page</button>
-      </div>
-    </section>
-
-    <section class="panel" id="me-claim-panel" aria-labelledby="me-claim-title" hidden>
-      <h2 id="me-claim-title">Accept a claim link</h2>
-      <p class="muted">If a platform enrolled your account and gave you a single-use claim token,
-        enter it here to attach that membership to your RataHQ identity without changing its handle.
-        Requires a RataHQ-core sign-in.</p>
-      <form id="me-claim-form" class="stack" autocomplete="off">
-        <label>Claim token <input id="me-claim-token" name="claim_token" required maxlength="128" spellcheck="false"></label>
-        <button type="submit" id="me-claim-accept">Accept claim link</button>
-      </form>
-    </section>
-
-    <section class="panel" id="me-grants-panel" aria-labelledby="me-grants-title" hidden>
-      <h2 id="me-grants-title">Presentation grants</h2>
-      <p class="muted">Direct control over which recipients may read your record and for what period.
-        Creating a new grant asks you to confirm it is you first.</p>
-      <p id="me-grants-revision" class="muted"></p>
-      <ul id="me-grants-list"></ul>
-      <form id="me-grant-create" class="stack" autocomplete="off">
-        <label>Grant ID <input id="me-grant-id" name="grant_id" required maxlength="128" spellcheck="false"></label>
-        <label>Recipient <input id="me-grant-recipient" name="recipient" required maxlength="128" spellcheck="false"></label>
-        <label>Purpose
-          <select id="me-grant-purpose" name="purpose">
-            <option value="living_record">living_record</option>
-            <option value="standing_evidence">standing_evidence</option>
-            <option value="safety">safety</option>
-          </select>
-        </label>
-        <label>Period start (unix seconds) <input id="me-grant-start" name="start" type="number" required min="1"></label>
-        <label>Period end (unix seconds) <input id="me-grant-end" name="end" type="number" required min="1"></label>
-        <button type="submit" id="me-grant-submit">Create grant</button>
-      </form>
-    </section>
-
-    <section class="panel" id="me-signins-panel" aria-labelledby="me-signins-title" hidden>
-      <h2 id="me-signins-title">How you sign in</h2>
-      <p class="muted">Changing these asks you to sign in again first.</p>
-      <ul id="me-bindings"></ul>
-      <button type="button" id="me-link">Link another account</button>
-      <button type="button" id="me-link-continue" hidden>Now sign in with the account to link</button>
-    </section>
-
-    <section class="panel" id="me-recovery-panel" aria-labelledby="me-recovery-title" hidden>
-      <h2 id="me-recovery-title">Recovery in progress</h2>
-      <p id="me-recovery-text"></p>
-      <button type="button" id="me-contest" hidden>This was not me: stop this recovery</button>
-    </section>
-
-    <section class="panel" id="me-codes-panel" aria-labelledby="me-codes-title" hidden>
-      <h2 id="me-codes-title">Recovery codes</h2>
-      <p class="muted">Codes let you begin a recovery if you lose every sign-in. Creating new
-        codes replaces the old ones. They are shown once: write them down now.</p>
-      <button type="button" id="me-codes">Create recovery codes</button>
-      <ol id="me-codes-list"></ol>
-    </section>
-
-    <section class="panel" id="me-leave-panel" aria-labelledby="me-leave-title" hidden>
-      <h2 id="me-leave-title">Leave this application</h2>
-      <p class="muted">Leaving ends every session and sign-in method of this membership. Your
-        record at other applications is not changed.</p>
-      <button type="button" id="me-leave">Leave</button>
-    </section>
-
-    <section class="panel" id="me-departure-panel" aria-labelledby="me-departure-title" hidden>
-      <h2 id="me-departure-title">Finish leaving</h2>
-      <p class="muted">You have left. Closing makes the membership terminated; it cannot be undone.</p>
-      <button type="button" id="me-close">Close the membership</button>
-    </section>
-
-    <section class="panel" id="me-confirm" aria-labelledby="me-confirm-title" hidden>
-      <h2 id="me-confirm-title">Confirm</h2>
-      <p id="me-confirm-text"></p>
-      <label><input type="checkbox" id="me-confirm-check"> I understand what this does</label>
-      <button type="button" id="me-confirm-go">Confirm</button>
-      <button type="button" id="me-confirm-cancel">Cancel</button>
-    </section>
-  </main>
-  <script src="/static/me.js"></script>
-</body>
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta property="csp-nonce" />
+    <title>RataHQ — Your Personal Trust Ledger</title>
+    <link rel="stylesheet" href="/static/me.css">
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/static/me.js"></script>
+  </body>
 </html>

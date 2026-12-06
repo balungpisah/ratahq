@@ -1,0 +1,933 @@
+import { useCallback, useEffect, useState } from "react";
+import { SurfaceNav } from "../../components/SurfaceNav";
+import { AgentStatusPill } from "../../lib/agent-bridge";
+import { apiFetch, formatProblemSummary } from "../../lib/api";
+import { newIdempotencyKey } from "../../crypto/signing";
+import {
+  Badge,
+  Button,
+  Field,
+  FieldDescription,
+  FieldLabel,
+  Input,
+  Notice,
+  SimpleSelect,
+  Tabs,
+  TabsList,
+  TabsPanel,
+  TabsTab,
+  Textarea,
+} from "../../lib/ui";
+
+export interface OperationRecord {
+  action?: string;
+  operation_id?: string | null;
+  target?: string;
+  state?: string;
+  status?: string;
+  [key: string]: unknown;
+}
+
+/**
+ * Determines whether an operator `/operator/operations` row should display a `Check` button.
+ * Only non-`identity-*` management operations that carry a non-empty `operation_id` support
+ * asynchronous operation polling.
+ */
+export function operationRowSupportsCheck(op: OperationRecord): boolean {
+  const action = typeof op.action === "string" ? op.action : "";
+  if (action.startsWith("identity-")) return false;
+  return typeof op.operation_id === "string" && op.operation_id.trim().length > 0;
+}
+
+export interface ScenarioOutcome {
+  name: string;
+  category: string;
+  passed: boolean;
+  metrics: Record<string, string>;
+  summary: string;
+}
+
+export interface SimulationReport {
+  parameter_digest: string;
+  scenarios: ScenarioOutcome[];
+  fairness_score_summary: string;
+  all_bounds_held: boolean;
+}
+
+export interface GovernanceGate {
+  requires_governor_signature: boolean;
+  target_artifact: string;
+  auto_apply_permitted: boolean;
+}
+
+export interface ShadowDiffReport {
+  schema_version: string;
+  proposal_id: string;
+  base_parameter_digest: string;
+  proposed_parameter_digest: string;
+  subject_impact?: Record<string, unknown>;
+  adversarial_regression_detected: boolean;
+  governance_gate: GovernanceGate;
+  [key: string]: unknown;
+}
+
+export function SimulationSuiteView({ report }: { report: SimulationReport }) {
+  return (
+    <div className="stack-md" aria-label="Adversarial simulation results">
+      <div className="row-between">
+        <div className="row">
+          <Badge tone={report.all_bounds_held ? "ok" : "danger"}>
+            {report.all_bounds_held ? "All 6 Bounds Held" : "Bound Violation Detected"}
+          </Badge>
+          <span className="field-description">
+            Digest: <code>{report.parameter_digest}</code>
+          </span>
+        </div>
+        <span className="field-description">{report.fairness_score_summary}</span>
+      </div>
+      <div className="grid-3">
+        {report.scenarios.map((scenario) => (
+          <article key={scenario.name} className="card-subtle stack-xs">
+            <div className="row-between">
+              <strong className="mono">{scenario.name}</strong>
+              <Badge tone={scenario.passed ? "ok" : "danger"}>
+                {scenario.passed ? "PASS" : "FAIL"}
+              </Badge>
+            </div>
+            <Badge tone="neutral">{scenario.category}</Badge>
+            <p className="field-description">{scenario.summary}</p>
+            <dl className="kv-list">
+              {Object.entries(scenario.metrics).map(([k, v]) => (
+                <div key={k} className="row-between">
+                  <dt>{k}</dt>
+                  <dd className="num">
+                    <code>{v}</code>
+                  </dd>
+                </div>
+              ))}
+            </dl>
+          </article>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+export function ShadowDiffView({ report }: { report: ShadowDiffReport }) {
+  const gate = report.governance_gate;
+  return (
+    <div className="stack-md" aria-label="Shadow diff evaluation results">
+      <Notice tone="warn" role="status">
+        <strong>Governance Gate (Continuity Governor Signature Required):</strong>{" "}
+        <code>auto_apply_permitted: {String(gate.auto_apply_permitted)}</code> ·{" "}
+        <code>requires_governor_signature: {String(gate.requires_governor_signature)}</code> ·
+        Target artifact: <code>{gate.target_artifact}</code>. Candidate parameters cannot be
+        auto-applied; publish only via a continuity-governor-signed release.
+      </Notice>
+
+      <div className="row-between">
+        <Badge tone={report.adversarial_regression_detected ? "danger" : "ok"}>
+          {report.adversarial_regression_detected
+            ? "Adversarial Regression Detected"
+            : "No Adversarial Regression"}
+        </Badge>
+        <span className="field-description">
+          Proposal: <code>{report.proposal_id}</code>
+        </span>
+      </div>
+
+      <dl className="kv-list">
+        <dt>Base parameter digest</dt>
+        <dd>
+          <code>{report.base_parameter_digest}</code>
+        </dd>
+        <dt>Proposed parameter digest</dt>
+        <dd>
+          <code>{report.proposed_parameter_digest}</code>
+        </dd>
+      </dl>
+
+      {report.subject_impact ? (
+        <div className="stack-xs">
+          <span className="field-label">Subject Opinion Impact</span>
+          <pre>{JSON.stringify(report.subject_impact, null, 2)}</pre>
+        </div>
+      ) : null}
+
+      <div className="card-subtle stack-xs">
+        <span className="field-label">Governor Signing Command (Offline CLI)</span>
+        <pre>
+          {`ratahq-cli trust-shadow-diff --request area-request.json --proposal proposal.json\n# After governor review, sign and publish ${gate.target_artifact} with the continuity governor key.`}
+        </pre>
+      </div>
+    </div>
+  );
+}
+
+const CLIENT_ACTIONS = [
+  { value: "rotate-key", label: "rotate-key" },
+  { value: "suspend", label: "suspend" },
+  { value: "resume", label: "resume" },
+  { value: "revoke", label: "revoke" },
+];
+
+export function OperatorApp() {
+  const [csrfToken, setCsrfToken] = useState<string | null>(null);
+  const [unlocked, setUnlocked] = useState(false);
+  const [secretInput, setSecretInput] = useState("");
+  const [authNotice, setAuthNotice] = useState<{
+    tone: "info" | "ok" | "warn" | "danger";
+    text: string;
+  } | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [errorMsg, setErrorMsg] = useState("");
+
+  // Tab 1: Overview
+  const [statusData, setStatusData] = useState<Record<string, unknown> | null>(null);
+  const [readinessData, setReadinessData] = useState<Record<string, unknown> | null>(null);
+  const [alertsData, setAlertsData] = useState<unknown>(null);
+  const [activityData, setActivityData] = useState<unknown>(null);
+
+  // Tab 2: Onboarding & Clients
+  const [registrations, setRegistrations] = useState<Array<Record<string, unknown>>>([]);
+  const [clients, setClients] = useState<Array<Record<string, unknown>>>([]);
+  const [operations, setOperations] = useState<OperationRecord[]>([]);
+  const [checkedOp, setCheckedOp] = useState<unknown>(null);
+  const [onboardAppId, setOnboardAppId] = useState("");
+  const [lifecycleClientId, setLifecycleClientId] = useState("");
+  const [lifecycleAction, setLifecycleAction] = useState("rotate-key");
+  const [lifecycleKeyId, setLifecycleKeyId] = useState("");
+  const [lifecycleVerifyingKey, setLifecycleVerifyingKey] = useState("");
+  const [decisionReason, setDecisionReason] = useState("");
+
+  // Tab 3: Ledger & Disputes
+  const [historyRows, setHistoryRows] = useState<Array<Record<string, unknown>>>([]);
+  const [historyDetail, setHistoryDetail] = useState<unknown>(null);
+  const [disputeAppId, setDisputeAppId] = useState("");
+  const [disputeClaimId, setDisputeClaimId] = useState("");
+  const [disputeResult, setDisputeResult] = useState<unknown>(null);
+
+  // Tab 4: Identity & Recovery
+  const [identityStatus, setIdentityStatus] = useState<unknown>(null);
+  const [personSubject, setPersonSubject] = useState("");
+  const [personResult, setPersonResult] = useState<unknown>(null);
+  const [proposalId, setProposalId] = useState("");
+  const [proposalKind, setProposalKind] = useState<"merge" | "split">("merge");
+  const [identityOutput, setIdentityOutput] = useState<unknown>(null);
+
+  // Tab 5: LLM Advisor & Simulation Lab
+  const [simParamsJson, setSimParamsJson] = useState("");
+  const [simReport, setSimReport] = useState<SimulationReport | null>(null);
+  const [healthRequestJson, setHealthRequestJson] = useState("");
+  const [healthSnapshot, setHealthSnapshot] = useState<Record<string, unknown> | null>(null);
+  const [copiedHealth, setCopiedHealth] = useState(false);
+  const [proposalJson, setProposalJson] = useState("");
+  const [shadowDiffReport, setShadowDiffReport] = useState<ShadowDiffReport | null>(null);
+
+  const checkSession = useCallback(async () => {
+    const res = await apiFetch<{ csrf_token?: string; authenticated?: boolean }>(
+      "/operator/session",
+    );
+    if (res.ok && res.data?.csrf_token) {
+      setCsrfToken(res.data.csrf_token);
+      setUnlocked(true);
+    } else {
+      setCsrfToken(null);
+      setUnlocked(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void checkSession();
+  }, [checkSession]);
+
+  const handleSecretLogin = async () => {
+    setErrorMsg("");
+    const res = await apiFetch<{ csrf_token?: string }>("/operator/session", {
+      method: "POST",
+      body: { token: secretInput.trim() },
+    });
+    setSecretInput("");
+    if (!res.ok || !res.data?.csrf_token) {
+      setAuthNotice({ tone: "danger", text: formatProblemSummary(res) });
+      return;
+    }
+    setCsrfToken(res.data.csrf_token);
+    setUnlocked(true);
+    setAuthNotice({ tone: "ok", text: "Operator session unlocked." });
+  };
+
+  const handleLogout = async () => {
+    await apiFetch("/operator/session", { method: "DELETE" });
+    setCsrfToken(null);
+    setUnlocked(false);
+    setAuthNotice({ tone: "info", text: "Operator session closed." });
+  };
+
+  const opGet = async <T = unknown>(path: string): Promise<T | null> => {
+    setBusy(true);
+    setErrorMsg("");
+    const res = await apiFetch<T>(path);
+    setBusy(false);
+    if (!res.ok) {
+      setErrorMsg(formatProblemSummary(res));
+      return null;
+    }
+    return res.data;
+  };
+
+  const opPost = async <T = unknown>(path: string, body: unknown): Promise<T | null> => {
+    setBusy(true);
+    setErrorMsg("");
+    const res = await apiFetch<T>(path, {
+      method: "POST",
+      body,
+      csrfToken: csrfToken ?? undefined,
+    });
+    setBusy(false);
+    if (!res.ok) {
+      setErrorMsg(formatProblemSummary(res));
+      return null;
+    }
+    return res.data;
+  };
+
+  const refreshOverview = async () => {
+    const [st, rd, al, ac] = await Promise.all([
+      opGet<Record<string, unknown>>("/operator/status"),
+      opGet<Record<string, unknown>>("/operator/readiness"),
+      opGet("/operator/alerts"),
+      opGet("/operator/activity"),
+    ]);
+    if (st) setStatusData(st);
+    if (rd) setReadinessData(rd);
+    if (al) setAlertsData(al);
+    if (ac) setActivityData(ac);
+  };
+
+  const refreshOnboarding = async () => {
+    const [regs, cls, ops] = await Promise.all([
+      opGet<{ requests?: Array<Record<string, unknown>> }>("/operator/registration-requests"),
+      opGet<{ clients?: Array<Record<string, unknown>> }>("/operator/clients"),
+      opGet<{ operations?: OperationRecord[] }>("/operator/operations"),
+    ]);
+    if (regs) setRegistrations(regs.requests ?? []);
+    if (cls) setClients(cls.clients ?? []);
+    if (ops) setOperations(ops.operations ?? []);
+  };
+
+  const handleDecideRegistration = async (requestId: string, decision: "approve" | "refuse") => {
+    const res = await opPost(`/operator/registration-requests/${encodeURIComponent(requestId)}/${decision}`, {
+      idempotency_key: newIdempotencyKey(),
+      reason: decisionReason.trim() || undefined,
+    });
+    if (res) {
+      setAuthNotice({ tone: "ok", text: `Registration ${requestId} ${decision}d.` });
+      await refreshOnboarding();
+    }
+  };
+
+  const handleOnboardApp = async () => {
+    if (!onboardAppId.trim()) return;
+    const res = await opPost("/operator/applications", {
+      application_id: onboardAppId.trim(),
+      idempotency_key: newIdempotencyKey(),
+    });
+    if (res) {
+      setOnboardAppId("");
+      setAuthNotice({ tone: "ok", text: "Application onboarding submitted." });
+      await refreshOnboarding();
+    }
+  };
+
+  const handleClientLifecycle = async () => {
+    if (!lifecycleClientId.trim()) return;
+    const res = await opPost(
+      `/operator/clients/${encodeURIComponent(lifecycleClientId.trim())}/lifecycle`,
+      {
+        action: lifecycleAction,
+        created_at_unix_seconds: Math.floor(Date.now() / 1000),
+        expected_client_epoch: 1,
+        expected_key_epoch: 1,
+        expected_grant_epoch: 1,
+        key_id: lifecycleKeyId.trim() || undefined,
+        verifying_key: lifecycleVerifyingKey.trim() || undefined,
+        idempotency_key: newIdempotencyKey(),
+      },
+    );
+    if (res) {
+      setAuthNotice({ tone: "ok", text: `Client lifecycle action (${lifecycleAction}) submitted.` });
+      await refreshOnboarding();
+    }
+  };
+
+  const handleCheckOperation = async (operationId: string) => {
+    const res = await opGet(`/operator/operations/${encodeURIComponent(operationId)}`);
+    if (res) setCheckedOp(res);
+  };
+
+  const handleLoadHistory = async () => {
+    const res = await opGet<{ events?: Array<Record<string, unknown>> }>("/operator/history");
+    if (res) setHistoryRows(res.events ?? []);
+  };
+
+  const handleInspectDispute = async () => {
+    if (!disputeAppId.trim() || !disputeClaimId.trim()) return;
+    const res = await opGet(
+      `/operator/applications/${encodeURIComponent(disputeAppId.trim())}/claims/${encodeURIComponent(disputeClaimId.trim())}/dispute-state`,
+    );
+    if (res) setDisputeResult(res);
+  };
+
+  const handleRunSimulation = async () => {
+    let body: Record<string, unknown> = {};
+    if (simParamsJson.trim()) {
+      try {
+        body = { parameters: JSON.parse(simParamsJson) };
+      } catch {
+        setErrorMsg("Custom TrustParameters JSON is invalid.");
+        return;
+      }
+    }
+    const res = await opPost<SimulationReport>("/operator/trust-advisor/simulate", body);
+    if (res) setSimReport(res);
+  };
+
+  const handleRunHealth = async () => {
+    try {
+      const reqObj = JSON.parse(healthRequestJson);
+      const res = await opPost<Record<string, unknown>>("/operator/trust-advisor/health", reqObj);
+      if (res) setHealthSnapshot(res);
+    } catch {
+      setErrorMsg("Area TrustRequest JSON is invalid.");
+    }
+  };
+
+  const handleRunShadowDiff = async () => {
+    try {
+      const request = JSON.parse(healthRequestJson);
+      const proposal = JSON.parse(proposalJson);
+      const res = await opPost<ShadowDiffReport>("/operator/trust-advisor/shadow-diff", {
+        request,
+        proposal,
+      });
+      if (res) setShadowDiffReport(res);
+    } catch {
+      setErrorMsg("Both TrustRequest JSON and TrustParameterProposal JSON must be valid JSON.");
+    }
+  };
+
+  const handleCopyHealthForLlm = async () => {
+    if (!healthSnapshot) return;
+    try {
+      await navigator.clipboard.writeText(JSON.stringify(healthSnapshot, null, 2));
+      setCopiedHealth(true);
+      window.setTimeout(() => setCopiedHealth(false), 2000);
+    } catch {
+      // clipboard unavailable
+    }
+  };
+
+  return (
+    <div className="app-shell">
+      <SurfaceNav current="Operator" rightSlot={<AgentStatusPill />} />
+      <main className="main-container stack-lg">
+        <div className="page-header">
+          <p className="page-eyebrow">Authority Management &amp; Governance</p>
+          <h1 className="page-title">RataHQ Operator Console</h1>
+          <p className="page-lead">
+            Monitor readiness, adjudicate workload registrations and identity recovery, inspect
+            ledger disputes, and run deterministic offline trust simulations.
+          </p>
+        </div>
+
+        <section className="card stack-md" aria-label="Operator authentication">
+          <div className="row-between">
+            <h2 className="card-title">Operator Session</h2>
+            <Badge tone={unlocked ? "ok" : "warn"}>
+              {unlocked ? "Session active" : "Locked"}
+            </Badge>
+          </div>
+          {authNotice ? <Notice tone={authNotice.tone}>{authNotice.text}</Notice> : null}
+          {!unlocked ? (
+            <div className="row">
+              <Field>
+                <FieldLabel>Operator bearer secret</FieldLabel>
+                <Input
+                  data-agent-secret=""
+                  type="password"
+                  value={secretInput}
+                  onValueChange={setSecretInput}
+                  placeholder="Paste operator secret"
+                />
+              </Field>
+              <Button variant="primary" onPress={() => void handleSecretLogin()}>
+                Unlock operator session
+              </Button>
+              <a className="btn" href="/operator/oidc/login">
+                Sign in with OIDC
+              </a>
+            </div>
+          ) : (
+            <div className="row-between">
+              <span className="field-description">
+                Authenticated via <code>HttpOnly; SameSite=Strict</code> session cookie with
+                per-session CSRF protection.
+              </span>
+              <Button size="sm" variant="danger" onPress={() => void handleLogout()}>
+                Sign out operator
+              </Button>
+            </div>
+          )}
+        </section>
+
+        {errorMsg ? <Notice tone="danger">{errorMsg}</Notice> : null}
+
+        <Tabs defaultValue="overview">
+          <TabsList aria-label="Operator console workspaces">
+            <TabsTab value="overview">System Overview</TabsTab>
+            <TabsTab value="onboarding">Onboarding &amp; Clients</TabsTab>
+            <TabsTab value="ledger">Ledger &amp; Disputes</TabsTab>
+            <TabsTab value="identity">Identity &amp; Recovery</TabsTab>
+            <TabsTab value="advisor">LLM Advisor &amp; Simulation Lab</TabsTab>
+          </TabsList>
+
+          <TabsPanel value="overview" className="stack-md">
+            <section className="card stack-sm">
+              <div className="row-between">
+                <h2 className="card-title">Live System Telemetry</h2>
+                <Button variant="primary" disabled={busy} onPress={() => void refreshOverview()}>
+                  Refresh system overview
+                </Button>
+              </div>
+              <div className="grid-2">
+                <div className="card-subtle stack-xs">
+                  <span className="field-label">Status</span>
+                  <pre>{statusData ? JSON.stringify(statusData, null, 2) : "Not loaded yet."}</pre>
+                </div>
+                <div className="card-subtle stack-xs">
+                  <span className="field-label">Readiness</span>
+                  <pre>
+                    {readinessData ? JSON.stringify(readinessData, null, 2) : "Not loaded yet."}
+                  </pre>
+                </div>
+                <div className="card-subtle stack-xs">
+                  <span className="field-label">Alerts</span>
+                  <pre>{alertsData ? JSON.stringify(alertsData, null, 2) : "Not loaded yet."}</pre>
+                </div>
+                <div className="card-subtle stack-xs">
+                  <span className="field-label">Recent Activity</span>
+                  <pre>
+                    {activityData ? JSON.stringify(activityData, null, 2) : "Not loaded yet."}
+                  </pre>
+                </div>
+              </div>
+            </section>
+          </TabsPanel>
+
+          <TabsPanel value="onboarding" className="stack-md">
+            <section className="card stack-md">
+              <div className="row-between">
+                <h2 className="card-title">Registration Queue &amp; Clients</h2>
+                <Button variant="primary" disabled={busy} onPress={() => void refreshOnboarding()}>
+                  Refresh registrations, clients &amp; operations
+                </Button>
+              </div>
+
+              <Field>
+                <FieldLabel>Decision reason (optional)</FieldLabel>
+                <Input
+                  value={decisionReason}
+                  onValueChange={setDecisionReason}
+                  placeholder="Optional reason recorded on approve/refuse"
+                />
+              </Field>
+
+              {registrations.length > 0 ? (
+                <div className="stack-xs">
+                  {registrations.map((req, idx) => {
+                    const rid = String(req.request_id ?? `req-${idx}`);
+                    return (
+                      <div key={rid} className="card-subtle row-between">
+                        <div>
+                          <strong>{String(req.application_id ?? "unknown")}</strong> ·{" "}
+                          <code>{rid}</code> · <Badge tone="neutral">{String(req.status ?? "")}</Badge>
+                        </div>
+                        <div className="row">
+                          <Button
+                            size="sm"
+                            variant="primary"
+                            data-agent-confirm={`Approves workload registration request ${rid}`}
+                            onPress={() => void handleDecideRegistration(rid, "approve")}
+                          >
+                            Approve {rid.slice(0, 8)}
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="danger"
+                            data-agent-confirm={`Refuses workload registration request ${rid}`}
+                            onPress={() => void handleDecideRegistration(rid, "refuse")}
+                          >
+                            Refuse {rid.slice(0, 8)}
+                          </Button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                <p className="card-subtitle">No registration requests loaded.</p>
+              )}
+
+              <div className="grid-2">
+                <div className="card-subtle stack-sm">
+                  <h3 className="card-title">Onboard Application</h3>
+                  <Field>
+                    <FieldLabel>Application ID</FieldLabel>
+                    <Input value={onboardAppId} onValueChange={setOnboardAppId} />
+                  </Field>
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    data-agent-confirm="Provisions a new application in RataHQ"
+                    onPress={() => void handleOnboardApp()}
+                  >
+                    Onboard application
+                  </Button>
+                </div>
+
+                <div className="card-subtle stack-sm">
+                  <h3 className="card-title">Client Lifecycle &amp; Key Rotation</h3>
+                  <Field>
+                    <FieldLabel>Client ID</FieldLabel>
+                    <Input value={lifecycleClientId} onValueChange={setLifecycleClientId} />
+                  </Field>
+                  <SimpleSelect
+                    label="Lifecycle action"
+                    value={lifecycleAction}
+                    options={CLIENT_ACTIONS}
+                    onValueChange={setLifecycleAction}
+                  />
+                  <Field>
+                    <FieldLabel>New Key ID (for rotate-key)</FieldLabel>
+                    <Input value={lifecycleKeyId} onValueChange={setLifecycleKeyId} />
+                  </Field>
+                  <Field>
+                    <FieldLabel>New Verifying Key (base64url)</FieldLabel>
+                    <Input
+                      value={lifecycleVerifyingKey}
+                      onValueChange={setLifecycleVerifyingKey}
+                    />
+                  </Field>
+                  <Button
+                    size="sm"
+                    variant="danger"
+                    data-agent-confirm={`Applies client lifecycle action ${lifecycleAction} on ${lifecycleClientId || "selected client"}`}
+                    onPress={() => void handleClientLifecycle()}
+                  >
+                    Apply client lifecycle action
+                  </Button>
+                </div>
+              </div>
+
+              {clients.length > 0 ? (
+                <pre>{JSON.stringify(clients, null, 2)}</pre>
+              ) : null}
+
+              <div className="stack-xs">
+                <h3 className="card-title">Recent Operations</h3>
+                <div className="table-wrap">
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th>Action</th>
+                        <th>Target</th>
+                        <th>Operation ID</th>
+                        <th>Check</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {operations.length === 0 ? (
+                        <tr>
+                          <td colSpan={4}>No operations recorded yet.</td>
+                        </tr>
+                      ) : (
+                        operations.map((op, idx) => (
+                          <tr key={`${op.operation_id ?? "op"}-${idx}`}>
+                            <td>
+                              <code>{op.action ?? "unknown"}</code>
+                            </td>
+                            <td>{op.target ?? "—"}</td>
+                            <td>
+                              <code>{op.operation_id ?? "—"}</code>
+                            </td>
+                            <td>
+                              {operationRowSupportsCheck(op) ? (
+                                <Button
+                                  size="sm"
+                                  onPress={() => void handleCheckOperation(op.operation_id!)}
+                                >
+                                  Check {op.operation_id!.slice(0, 8)}
+                                </Button>
+                              ) : (
+                                <span className="field-description">—</span>
+                              )}
+                            </td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+                {checkedOp ? <pre>{JSON.stringify(checkedOp, null, 2)}</pre> : null}
+              </div>
+            </section>
+          </TabsPanel>
+
+          <TabsPanel value="ledger" className="stack-md">
+            <section className="card stack-md">
+              <div className="row-between">
+                <h2 className="card-title">Ledger History &amp; Dispute Inspection</h2>
+                <Button variant="primary" disabled={busy} onPress={() => void handleLoadHistory()}>
+                  Load operator history
+                </Button>
+              </div>
+              {historyRows.length > 0 ? (
+                <div className="stack-xs">
+                  {historyRows.map((row, idx) => {
+                    const eid = String(row.event_id ?? `ev-${idx}`);
+                    return (
+                      <div key={eid} className="card-subtle row-between">
+                        <span>
+                          <code>{eid}</code> · {String(row.event_kind ?? row.kind ?? "event")}
+                        </span>
+                        <Button
+                          size="sm"
+                          onPress={async () => {
+                            const detail = await opGet(
+                              `/operator/history/${encodeURIComponent(eid)}`,
+                            );
+                            if (detail) setHistoryDetail(detail);
+                          }}
+                        >
+                          Detail {eid.slice(0, 8)}
+                        </Button>
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : null}
+              {historyDetail ? <pre>{JSON.stringify(historyDetail, null, 2)}</pre> : null}
+
+              <div className="card-subtle stack-sm">
+                <h3 className="card-title">Inspect Application Claim Dispute State</h3>
+                <div className="grid-2">
+                  <Field>
+                    <FieldLabel>Application ID</FieldLabel>
+                    <Input value={disputeAppId} onValueChange={setDisputeAppId} />
+                  </Field>
+                  <Field>
+                    <FieldLabel>Claim ID</FieldLabel>
+                    <Input value={disputeClaimId} onValueChange={setDisputeClaimId} />
+                  </Field>
+                </div>
+                <Button size="sm" disabled={busy} onPress={() => void handleInspectDispute()}>
+                  Inspect dispute state
+                </Button>
+                {disputeResult ? <pre>{JSON.stringify(disputeResult, null, 2)}</pre> : null}
+              </div>
+            </section>
+          </TabsPanel>
+
+          <TabsPanel value="identity" className="stack-md">
+            <section className="card stack-md">
+              <div className="row-between">
+                <h2 className="card-title">Identity Adjudication &amp; Recovery</h2>
+                <Button
+                  size="sm"
+                  disabled={busy}
+                  onPress={async () => {
+                    const st = await opGet("/operator/identity");
+                    if (st) setIdentityStatus(st);
+                  }}
+                >
+                  Check adjudicator status
+                </Button>
+              </div>
+              {identityStatus ? <pre>{JSON.stringify(identityStatus, null, 2)}</pre> : null}
+
+              <div className="grid-2">
+                <div className="card-subtle stack-sm">
+                  <h3 className="card-title">Person Lookup &amp; Recovery Completion</h3>
+                  <Field>
+                    <FieldLabel>Subject / membership handle</FieldLabel>
+                    <Input value={personSubject} onValueChange={setPersonSubject} />
+                  </Field>
+                  <div className="row">
+                    <Button
+                      size="sm"
+                      disabled={busy || !personSubject.trim()}
+                      onPress={async () => {
+                        const res = await opGet(
+                          `/operator/identity/persons/${encodeURIComponent(personSubject.trim())}`,
+                        );
+                        if (res) setPersonResult(res);
+                      }}
+                    >
+                      Look up person
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="danger"
+                      disabled={busy || !personSubject.trim()}
+                      data-agent-confirm="Completes identity recovery for this person after quarantine"
+                      onPress={async () => {
+                        const res = await opPost(
+                          `/operator/identity/persons/${encodeURIComponent(personSubject.trim())}/recovery/complete`,
+                          { idempotency_key: newIdempotencyKey() },
+                        );
+                        if (res) setIdentityOutput(res);
+                      }}
+                    >
+                      Complete recovery
+                    </Button>
+                  </div>
+                  {personResult ? <pre>{JSON.stringify(personResult, null, 2)}</pre> : null}
+                </div>
+
+                <div className="card-subtle stack-sm">
+                  <h3 className="card-title">Merge / Split Proposal Decision</h3>
+                  <SimpleSelect
+                    label="Proposal type"
+                    value={proposalKind}
+                    options={[
+                      { value: "merge", label: "Merge proposal" },
+                      { value: "split", label: "Split proposal" },
+                    ]}
+                    onValueChange={(v) => setProposalKind(v === "split" ? "split" : "merge")}
+                  />
+                  <Field>
+                    <FieldLabel>Proposal ID</FieldLabel>
+                    <Input value={proposalId} onValueChange={setProposalId} />
+                  </Field>
+                  <div className="row">
+                    <Button
+                      size="sm"
+                      variant="primary"
+                      disabled={busy || !proposalId.trim()}
+                      data-agent-confirm={`Approves ${proposalKind} proposal ${proposalId}`}
+                      onPress={async () => {
+                        const res = await opPost(
+                          `/operator/identity/${proposalKind}-proposals/${encodeURIComponent(proposalId.trim())}/approve`,
+                          { idempotency_key: newIdempotencyKey() },
+                        );
+                        if (res) setIdentityOutput(res);
+                      }}
+                    >
+                      Approve proposal
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="danger"
+                      disabled={busy || !proposalId.trim()}
+                      data-agent-confirm={`Refuses ${proposalKind} proposal ${proposalId}`}
+                      onPress={async () => {
+                        const res = await opPost(
+                          `/operator/identity/${proposalKind}-proposals/${encodeURIComponent(proposalId.trim())}/refuse`,
+                          { idempotency_key: newIdempotencyKey() },
+                        );
+                        if (res) setIdentityOutput(res);
+                      }}
+                    >
+                      Refuse proposal
+                    </Button>
+                  </div>
+                </div>
+              </div>
+              {identityOutput ? <pre>{JSON.stringify(identityOutput, null, 2)}</pre> : null}
+            </section>
+          </TabsPanel>
+
+          <TabsPanel value="advisor" className="stack-md">
+            <section className="card stack-md">
+              <div className="row-between">
+                <div className="stack-xs">
+                  <h2 className="card-title">1. Adversarial &amp; Fairness Simulation Suite</h2>
+                  <p className="card-subtitle">
+                    Runs all 6 exact-rational scenarios (<code>honest_newcomer_growth</code>,{" "}
+                    <code>sybil_ring_attack</code>, <code>sleeper_agent_activation</code>,{" "}
+                    <code>reciprocal_collusion</code>, <code>anchor_capture_bound</code>,{" "}
+                    <code>cross_app_bootstrap_transition</code>) in-process via{" "}
+                    <code>ratahq-engine</code>.
+                  </p>
+                </div>
+                <Button variant="primary" disabled={busy} onPress={() => void handleRunSimulation()}>
+                  Run 6-scenario adversarial suite
+                </Button>
+              </div>
+              <Field>
+                <FieldLabel>Optional custom TrustParameterSet JSON (blank = defaults)</FieldLabel>
+                <Textarea
+                  value={simParamsJson}
+                  onValueChange={setSimParamsJson}
+                  rows={4}
+                  placeholder="Leave empty to simulate ratahq-trust-defaults/1"
+                />
+              </Field>
+              {simReport ? <SimulationSuiteView report={simReport} /> : null}
+            </section>
+
+            <section className="card stack-md">
+              <div className="row-between">
+                <h2 className="card-title">2. Area Health Diagnostics (PII-Free Snapshot)</h2>
+                <div className="row">
+                  <Button variant="primary" disabled={busy} onPress={() => void handleRunHealth()}>
+                    Analyze area health
+                  </Button>
+                  {healthSnapshot ? (
+                    <Button size="sm" onPress={() => void handleCopyHealthForLlm()}>
+                      {copiedHealth ? "Copied snapshot" : "Copy Snapshot for LLM"}
+                    </Button>
+                  ) : null}
+                </div>
+              </div>
+              <Field>
+                <FieldLabel>Area TrustRequest JSON</FieldLabel>
+                <Textarea
+                  value={healthRequestJson}
+                  onValueChange={setHealthRequestJson}
+                  rows={6}
+                  placeholder="Paste an area TrustRequest JSON payload"
+                />
+                <FieldDescription>
+                  Produces a PII-free <code>ratahq-trust-health/1</code> snapshot safe to share with
+                  an external LLM parameter advisor.
+                </FieldDescription>
+              </Field>
+              {healthSnapshot ? <pre>{JSON.stringify(healthSnapshot, null, 2)}</pre> : null}
+            </section>
+
+            <section className="card stack-md">
+              <div className="row-between">
+                <h2 className="card-title">3. Shadow-Diff Proposal Evaluator</h2>
+                <Button variant="primary" disabled={busy} onPress={() => void handleRunShadowDiff()}>
+                  Evaluate proposal shadow-diff
+                </Button>
+              </div>
+              <Field>
+                <FieldLabel>Candidate TrustParameterProposal JSON (ratahq-trust-proposal/1)</FieldLabel>
+                <Textarea
+                  value={proposalJson}
+                  onValueChange={setProposalJson}
+                  rows={6}
+                  placeholder="Paste an LLM or human TrustParameterProposal JSON"
+                />
+              </Field>
+              {shadowDiffReport ? <ShadowDiffView report={shadowDiffReport} /> : null}
+            </section>
+          </TabsPanel>
+        </Tabs>
+      </main>
+    </div>
+  );
+}

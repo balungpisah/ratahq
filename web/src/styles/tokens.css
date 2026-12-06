@@ -1,0 +1,86 @@
+/* RataHQ Design Tokens — strict-CSP system font stack & high-trust editorial palette. */
+
+:root {
+  --font-sans: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+
+  /* Surface & Ink */
+  --bg: #f7f7f5;
+  --surface: #ffffff;
+  --surface-subtle: #f1f1ed;
+  --surface-elevated: #ffffff;
+  --ink: #14171a;
+  --ink-muted: #525866;
+  --ink-subtle: #6e7582;
+
+  /* Borders */
+  --border: #dcdcd6;
+  --border-strong: #bdbdb5;
+
+  /* Brand & Semantic */
+  --accent: #0f5c4d;
+  --accent-hover: #0b473b;
+  --accent-soft: #e6f3ef;
+  --accent-ink: #ffffff;
+
+  --ok: #136f45;
+  --ok-soft: #e7f6ee;
+  --warn: #9a5b04;
+  --warn-soft: #fef4e0;
+  --danger: #b42318;
+  --danger-soft: #fdeceb;
+  --info: #1d4ed8;
+  --info-soft: #e8f0fe;
+
+  /* Focus */
+  --focus-ring: 0 0 0 3px rgba(15, 92, 77, 0.25);
+
+  /* Radii */
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --radius-pill: 999px;
+
+  /* Elevation */
+  --shadow-sm: 0 1px 2px rgba(20, 23, 26, 0.05);
+  --shadow-md: 0 6px 20px rgba(20, 23, 26, 0.08);
+  --shadow-lg: 0 16px 40px rgba(20, 23, 26, 0.16);
+
+  /* Layout */
+  --container-max: 1180px;
+  --container-narrow: 860px;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0f1214;
+    --surface: #171b1f;
+    --surface-subtle: #1e2329;
+    --surface-elevated: #20262c;
+    --ink: #f1f3f5;
+    --ink-muted: #a9b1bc;
+    --ink-subtle: #828c99;
+
+    --border: #2c333b;
+    --border-strong: #404a56;
+
+    --accent: #2ea88d;
+    --accent-hover: #3bc0a2;
+    --accent-soft: rgba(46, 168, 141, 0.16);
+    --accent-ink: #081512;
+
+    --ok: #3dd68c;
+    --ok-soft: rgba(61, 214, 140, 0.14);
+    --warn: #f5b942;
+    --warn-soft: rgba(245, 185, 66, 0.16);
+    --danger: #f97066;
+    --danger-soft: rgba(249, 112, 102, 0.16);
+    --info: #6ea8fe;
+    --info-soft: rgba(110, 168, 254, 0.16);
+
+    --focus-ring: 0 0 0 3px rgba(46, 168, 141, 0.35);
+    --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
+    --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.45);
+    --shadow-lg: 0 18px 44px rgba(0, 0, 0, 0.6);
+  }
+}
