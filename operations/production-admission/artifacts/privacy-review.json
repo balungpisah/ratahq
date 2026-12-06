@@ -164,7 +164,7 @@
       "command": "alerts.yaml closed-label-vocabulary header + rule label inspection",
       "outcome": "PASS",
       "immutable_uri": "artifacts/raw/repo-security-checks.txt",
-      "artifact_sha256": "eab8c794ad0aab8c23d0321da1be2686cf0b7ca62933a01781a19e886113118a"
+      "artifact_sha256": "b489fa71dc774cbc95a6da13ec78e2fddf78e6a66a517c192a7901eace5e648e"
     },
     {
       "id": "chk-custody",

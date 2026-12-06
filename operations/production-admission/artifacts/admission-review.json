@@ -179,14 +179,14 @@
       "command": "security-review.json verdict/coverage/check digests",
       "outcome": "PASS",
       "immutable_uri": "artifacts/security-review.json",
-      "artifact_sha256": "22e6ab1098ef86d134627dd3655aa47af884aaf37598c436b3341b9dc84879c9"
+      "artifact_sha256": "dd4683fcb64def4e461d18e1aba0aca223a379324a5b117fb12ed8b66bae84bf"
     },
     {
       "id": "chk-privreview",
       "command": "privacy-review.json verdict/coverage/check digests",
       "outcome": "PASS",
       "immutable_uri": "artifacts/privacy-review.json",
-      "artifact_sha256": "94b7956a2b1da132ac08e01c3fa016968a030f38684a523926267d8dcfb1f3b4"
+      "artifact_sha256": "39b971e4fdc98c29ceb7f70c009d4819e3c0b94869e380550f1d76ec873added"
     },
     {
       "id": "chk-restore",
@@ -225,5 +225,5 @@
     }
   ],
   "limitations": "Owner-delegated AI admission under policy v2 \u2014 self-review, not independent certification. External custodian/witness/reviewer roles remain unfilled and unclaimed. Admission covers this candidate on this environment only; any source/image/environment change renews review.",
-  "evidence_index_sha256": "b983b0b194121ebcb1290e814ffd64042910c14f3c11d758a0222c711898c239"
+  "evidence_index_sha256": "a2fa8505f803aa867194ccd34ef4f8a12d40fe16c9e67bd1a371689d30f4f649"
 }

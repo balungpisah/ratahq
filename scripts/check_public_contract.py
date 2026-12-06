@@ -207,6 +207,11 @@ def main(root: pathlib.Path) -> None:
         "/subject/memberships/current/close-departure",
         "/subject/recovery-codes",
         "/subject/recovery/contest",
+        "/subject/claims/accept",
+        "/subject/claims/{claim_id}/contest",
+        "/subject/grants",
+        "/subject/grants/{grant_id}/narrow",
+        "/subject/grants/{grant_id}/withdraw",
     }
     for route, path_item in openapi["paths"].items():
         for method, operation in path_item.items():

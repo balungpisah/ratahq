@@ -193,7 +193,7 @@
       "command": "consumer.rs error-collapse mapping inspection + live identical-401 check across unknown/stale credentials",
       "outcome": "PASS",
       "immutable_uri": "artifacts/raw/repo-security-checks.txt",
-      "artifact_sha256": "eab8c794ad0aab8c23d0321da1be2686cf0b7ca62933a01781a19e886113118a"
+      "artifact_sha256": "b489fa71dc774cbc95a6da13ec78e2fddf78e6a66a517c192a7901eace5e648e"
     },
     {
       "id": "chk-posture",
@@ -228,7 +228,7 @@
       "command": "Caddyfile request_body 1MiB + declared-oversized 413 + API DefaultBodyLimit layers",
       "outcome": "PASS",
       "immutable_uri": "artifacts/raw/repo-security-checks.txt",
-      "artifact_sha256": "eab8c794ad0aab8c23d0321da1be2686cf0b7ca62933a01781a19e886113118a"
+      "artifact_sha256": "b489fa71dc774cbc95a6da13ec78e2fddf78e6a66a517c192a7901eace5e648e"
     },
     {
       "id": "chk-logshape",
@@ -242,7 +242,7 @@
       "command": "secrets-pattern grep over deploy/operations/.github + git check-ignore for credentials/",
       "outcome": "PASS",
       "immutable_uri": "artifacts/raw/repo-security-checks.txt",
-      "artifact_sha256": "eab8c794ad0aab8c23d0321da1be2686cf0b7ca62933a01781a19e886113118a"
+      "artifact_sha256": "b489fa71dc774cbc95a6da13ec78e2fddf78e6a66a517c192a7901eace5e648e"
     },
     {
       "id": "chk-image-record",
