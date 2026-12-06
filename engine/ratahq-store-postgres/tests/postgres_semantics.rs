@@ -5208,9 +5208,12 @@ async fn concurrent_appends_keep_the_sequence_gapless() {
             .unwrap(),
         CONCURRENT_APPENDS as u64
     );
-    // The store-wide order is unique too: with one tenant writing, it equals the tenant order.
+    // The store-wide IDENTITY order is unique and strictly increasing (rolled-back SSI
+    // attempts may skip an IDENTITY number; `tenant_sequence` above is the gapless stream).
     let sequences: Vec<u64> = stream.iter().map(|row| row.record.sequence).collect();
-    assert_eq!(sequences, expected);
+    assert_eq!(sequences.len(), CONCURRENT_APPENDS);
+    assert!(sequences.first().is_some_and(|first| *first >= 1));
+    assert!(sequences.windows(2).all(|pair| pair[0] < pair[1]));
 
     harness.teardown().await;
 }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::domain::MembershipClaimState;
 use crate::{AccountNamespace, ApplicationUserId, EnrolmentCapability, EnrolmentOrigin};
 
 impl IdentityRegister {
@@ -158,18 +159,18 @@ impl IdentityRegister {
     pub fn membership_claim_state(
         &self,
         membership: &MembershipId,
-    ) -> Option<crate::domain::MembershipClaimState> {
+    ) -> Option<MembershipClaimState> {
         let record = self.memberships.get(membership)?;
         if let Some((claimed_at, ceremony_id)) = parse_claimed_marker(record) {
-            return Some(crate::domain::MembershipClaimState::Claimed {
+            return Some(MembershipClaimState::Claimed {
                 claimed_at,
                 ceremony_id,
             });
         }
         if self.membership_claim(membership).is_some() {
-            Some(crate::domain::MembershipClaimState::Unclaimed)
+            Some(MembershipClaimState::Unclaimed)
         } else {
-            Some(crate::domain::MembershipClaimState::OperatorDeclared)
+            Some(MembershipClaimState::OperatorDeclared)
         }
     }
 
