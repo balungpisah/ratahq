@@ -168,6 +168,40 @@ restored_counts=$(row_counts)
 [[ $(jq -cS . <<<"$restored_counts") == $(jq -cS . <<<"$expected_counts") ]] || fail_step row-counts "restored $restored_counts, manifest $expected_counts"
 step row-counts "every table equals the manifest"
 
+verify_schema_integrity() {
+    local table relkind journal_total part_total col_count bad_macs
+    for table in authority_entities authority_tokens operations business_history journal; do
+        relkind=$(psql_target "select c.relkind from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname = 'public' and c.relname = '$table'")
+        [[ $relkind == r || $relkind == p ]] || fail_step schema-integrity "missing required table public.$table"
+    done
+    for table in authority_entities authority_tokens; do
+        jq -e --arg t "$table" 'has($t)' <<<"$restored_counts" >/dev/null \
+            || fail_step schema-integrity "manifest row_counts lacks $table"
+    done
+
+    # Partitioned `journal` (relkind = 'p') is excluded from pg_stat_user_tables, which reports
+    # only leaf partitions; verify the parent total matches its attached partitions when partitioned.
+    relkind=$(psql_target "select c.relkind from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname = 'public' and c.relname = 'journal'")
+    journal_total=$(psql_target "select count(*) from public.journal")
+    if [[ $relkind == p ]]; then
+        part_total=0
+        for part in $(psql_target "select c.relname from pg_inherits i join pg_class p on p.oid = i.inhparent join pg_namespace pn on pn.oid = p.relnamespace join pg_class c on c.oid = i.inhrelid where pn.nspname = 'public' and p.relname = 'journal' order by c.relname"); do
+            part_count=$(psql_target "select count(*) from public.\"$part\"")
+            part_total=$(( part_total + part_count ))
+        done
+        [[ $journal_total -eq $part_total ]] || fail_step schema-integrity "partitioned journal count $journal_total != partition sum $part_total"
+    fi
+
+    # Verify integrity MAC columns on operations (receipt_mac) and business_history (history_mac).
+    col_count=$(psql_target "select count(*) from information_schema.columns where table_schema = 'public' and ((table_name = 'operations' and column_name = 'receipt_mac') or (table_name = 'business_history' and column_name = 'history_mac'))")
+    [[ $col_count == 2 ]] || fail_step schema-integrity "expected receipt_mac and history_mac columns, found $col_count"
+    bad_macs=$(psql_target "select (select count(*) from public.operations where receipt_mac is not null and octet_length(receipt_mac) <> 32) + (select count(*) from public.business_history where history_mac is not null and octet_length(history_mac) <> 32)")
+    [[ $bad_macs == 0 ]] || fail_step schema-integrity "found $bad_macs rows with invalid receipt_mac/history_mac length"
+}
+
+verify_schema_integrity
+step schema-integrity "authority_entities, authority_tokens, receipt_mac/history_mac and journal verified"
+
 start_app() {
     docker run --detach --name "$app" --network "$net" --read-only \
         --tmpfs /tmp:rw,nosuid,nodev,size=16m \

@@ -57,6 +57,17 @@ SHELL_ROUTES = (
     ("POST", "/consumer/dispute-state"),
     ("POST", "/consumer/history"),
     ("POST", "/consumer/history/detail"),
+    ("POST", "/consumer/memberships"),
+    ("POST", "/consumer/memberships/inspect"),
+    ("POST", "/consumer/evidence/platform-handle"),
+    ("POST", "/consumer/evidence/records"),
+    ("POST", "/consumer/evidence/transitions"),
+    ("POST", "/consumer/passport/grants"),
+    ("POST", "/consumer/passport/grants/inspect"),
+    ("POST", "/consumer/passport/grants/withdraw"),
+    ("POST", "/consumer/passport/grants/supersede"),
+    ("POST", "/consumer/passport/grants/narrow"),
+    ("POST", "/consumer/passport/trust-opinion"),
 )
 # Source of truth: the same build_router, operator side. The operator site forwards
 # only the console document, its static assets, probes, and /operator/* JSON.
@@ -76,6 +87,17 @@ PUBLIC_ROUTES = (
     ("POST", "/consumer/dispute-state"),
     ("POST", "/consumer/history"),
     ("POST", "/consumer/history/detail"),
+    ("POST", "/consumer/memberships"),
+    ("POST", "/consumer/memberships/inspect"),
+    ("POST", "/consumer/evidence/platform-handle"),
+    ("POST", "/consumer/evidence/records"),
+    ("POST", "/consumer/evidence/transitions"),
+    ("POST", "/consumer/passport/grants"),
+    ("POST", "/consumer/passport/grants/inspect"),
+    ("POST", "/consumer/passport/grants/withdraw"),
+    ("POST", "/consumer/passport/grants/supersede"),
+    ("POST", "/consumer/passport/grants/narrow"),
+    ("POST", "/consumer/passport/trust-opinion"),
 )
 PUBLIC_DENY_MESSAGE = "Not available here."
 OPERATOR_ROUTES = (

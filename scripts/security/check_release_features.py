@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
-"""Refuse a release graph that reaches test-only code.
+"""Refuse a release graph that reaches test-only or development-only code.
 
-Two things are test-only: `ratahq-identity`'s `test-support` feature and the dev/test
-OpenID provider crate `ratahq-test-idp`.
+Four features and one package are forbidden from every release binary graph:
+- `ratahq-identity` feature `test-support` (compiles `IdentityRegister::test_subject_capability`,
+  which mints a subject capability with no verified login; `[dev-dependencies]` only,
+  docs/plans/end-person-authentication.md P1)
+- `ratahq-identity` feature `loopback-routes` (dev-only loopback provider routes / token endpoints)
+- `ratahq-api` feature `dev-identity` (dev-only identity routes and operator invitations)
+- `ratahq-service` feature `authority-shadow-oracle` (R8 phase 3 shadow oracle test hook)
+- `ratahq-test-idp` (dev/test OpenID provider crate)
 
-`ratahq-identity`'s `test-support` feature compiles `IdentityRegister::test_subject_capability`,
-which mints a subject capability with no verified login. It may only be enabled from
-`[dev-dependencies]` (docs/plans/end-person-authentication.md, P1). This guard resolves the
-normal and build feature graphs of every release binary crate and refuses if the feature is
-reachable from any of them.
+This guard resolves the normal and build feature graphs of every release binary crate and
+verifies the Dockerfile build invocation, refusing if any forbidden feature or package is
+reachable.
 """
 import re
 import subprocess

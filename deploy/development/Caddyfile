@@ -233,7 +233,7 @@
 
 	@public_consumer_api {
 		method POST
-		path /consumer/verify /consumer/typed-claims /consumer/lifecycle-events /consumer/projection /consumer/dispute-state /consumer/history /consumer/history/detail
+		path /consumer/verify /consumer/typed-claims /consumer/lifecycle-events /consumer/projection /consumer/dispute-state /consumer/history /consumer/history/detail /consumer/memberships /consumer/memberships/inspect /consumer/evidence/platform-handle /consumer/evidence/records /consumer/evidence/transitions /consumer/passport/grants /consumer/passport/grants/inspect /consumer/passport/grants/withdraw /consumer/passport/grants/supersede /consumer/passport/grants/narrow /consumer/passport/trust-opinion
 	}
 	handle @public_consumer_api {
 		reverse_proxy shell:8890
@@ -358,7 +358,7 @@ shell.{$DEVELOPMENT_DOMAIN} {
 	# shell exchanges once; the demo limiter and body cap still apply.
 	@consumer_api {
 		method POST
-		path /consumer/verify /consumer/typed-claims /consumer/lifecycle-events /consumer/projection /consumer/dispute-state /consumer/history /consumer/history/detail
+		path /consumer/verify /consumer/typed-claims /consumer/lifecycle-events /consumer/projection /consumer/dispute-state /consumer/history /consumer/history/detail /consumer/memberships /consumer/memberships/inspect /consumer/evidence/platform-handle /consumer/evidence/records /consumer/evidence/transitions /consumer/passport/grants /consumer/passport/grants/inspect /consumer/passport/grants/withdraw /consumer/passport/grants/supersede /consumer/passport/grants/narrow /consumer/passport/trust-opinion
 	}
 	handle @consumer_api {
 		reverse_proxy shell:8890

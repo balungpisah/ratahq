@@ -90,7 +90,19 @@ Caddy's local CA. It exposes exactly:
   and limited to redacted committed business history;
 - `GET /api/v1/passport/subjects/{subject}/projection`, authenticated by a scoped bearer token and
   bound by grant, purpose, recipient, and period query parameters;
-- `GET /api/v1/contribution/claims/{claim_id}/dispute-state`, authenticated by a scoped bearer token.
+- `POST /api/v1/passport/grants`, `GET /api/v1/passport/grants/{grant_id}`, and
+  `POST /api/v1/passport/grants/{grant_id}/{withdraw,supersede,narrow}`, authenticated by a scoped
+  bearer token (with `Idempotency-Key` on writes) for owner-presentation grant lifecycle;
+- `POST /api/v1/passport/reliability-derivation`, `POST /api/v1/passport/room-moderation-projection`,
+  and `POST /api/v1/passport/trust-opinion`, authenticated by a scoped bearer token;
+- `GET /api/v1/contribution/claims/{claim_id}/dispute-state`, authenticated by a scoped bearer token;
+- `POST /api/v1/evidence/records`, `POST /api/v1/evidence/transitions`, and
+  `GET /api/v1/evidence/platform-handle`, authenticated by a scoped bearer token (with
+  `Idempotency-Key` equal to the signed wire key on writes);
+- `POST /api/v1/memberships`, `GET /api/v1/memberships/{handle}`, and
+  `POST /api/v1/memberships/{handle}/invitations`, authenticated by a scoped bearer token (with
+  `Idempotency-Key` on writes) for application-scoped membership enrolment, inspection, and
+  first-binding invitations.
 
 Subject and claim identifiers are opaque UTF-8, including URI-shaped values such as
 `example://member/<slug>/event/<n>`. HTTP clients percent-encode each value as one path segment
@@ -156,8 +168,13 @@ in the cloud. The shell edge forwards only:
 - `GET /consumer`, `GET /consumer/config` (approved-consumer console; the shell serves
   `consumer.js`; both pages share the wrapped `/static/noble-ed25519.js` bundle);
 - `POST /consumer/verify`, `/consumer/typed-claims`, `/consumer/lifecycle-events`,
-  `/consumer/projection`, `/consumer/dispute-state`, `/consumer/history`, and
-  `/consumer/history/detail` (one caller-signed assertion per call,
+  `/consumer/projection`, `/consumer/dispute-state`, `/consumer/history`,
+  `/consumer/history/detail`, `/consumer/memberships`, `/consumer/memberships/inspect`,
+  `/consumer/evidence/platform-handle`, `/consumer/evidence/records`,
+  `/consumer/evidence/transitions`, `/consumer/passport/grants`,
+  `/consumer/passport/grants/inspect`, `/consumer/passport/grants/withdraw`,
+  `/consumer/passport/grants/supersede`, `/consumer/passport/grants/narrow`, and
+  `/consumer/passport/trust-opinion` (one caller-signed assertion per call,
   exchanged once);
 - `POST /demo/contribution/typed-claims`;
 - `POST /demo/contribution/lifecycle-events`;

@@ -153,3 +153,50 @@ groups:
           severity: warn
         annotations:
           summary: "p99 latency above one second on {{ $labels.route }}"
+
+  - name: ratahq-evidence-and-store
+    rules:
+      - alert: RataHQEvidenceIntakeRefusalSurge
+        expr: sum(rate(ratahq_evidence_intake_total{outcome="refused"}[5m])) > 0.5
+        for: 10m
+        labels:
+          severity: warn
+        annotations:
+          summary: "Sustained evidence intake refusals"
+          description: "Platform evidence records or transitions are being refused at a sustained rate. Check client signatures, key epochs, and payload bounds."
+
+      - alert: RataHQEvidenceCutCacheMissSurge
+        expr: sum(rate(ratahq_evidence_cut_cache_total{outcome="miss"}[5m])) > 5
+        for: 10m
+        labels:
+          severity: warn
+        annotations:
+          summary: "Sustained evidence cut cache misses"
+          description: "Evidence cut cache misses are elevated. Check working-set churn or cache sizing."
+
+      - alert: RataHQTrustOpinionAbstentionSurge
+        expr: sum(rate(ratahq_trust_opinion_total{outcome="abstained"}[5m])) > 1
+        for: 10m
+        labels:
+          severity: warn
+        annotations:
+          summary: "Sustained trust opinion abstentions"
+          description: "Trust opinion evaluations are frequently abstaining. Check platform attestation seeding and release availability."
+
+      - alert: RataHQStoreSsiRetrySurge
+        expr: sum(rate(ratahq_store_ssi_retries_total[5m])) > 0.5
+        for: 5m
+        labels:
+          severity: warn
+        annotations:
+          summary: "Sustained PostgreSQL 40001 serialization retries"
+          description: "Serializable transaction contention is elevated in PostgreSQL. Inspect concurrent write patterns and pool saturation."
+
+      - alert: RataHQSubjectRateLimitedSurge
+        expr: sum(rate(ratahq_subject_rate_limited_total[5m])) > 1
+        for: 5m
+        labels:
+          severity: warn
+        annotations:
+          summary: "Sustained subject rate-limit rejections"
+          description: "End-person subject endpoints are rejecting requests at a sustained rate. Check for credential or recovery-code brute-force traffic."

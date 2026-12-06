@@ -1,6 +1,8 @@
-# Operator-supplied prerequisites (not defined here): ConfigMaps ratahq-config and
-# ratahq-genesis-plan; Secrets ratahq-custody and ratahq-database. See the runbook for exact
-# keys and custody boundaries.
+# Operator-supplied prerequisites (not defined here): ConfigMaps ratahq-config (keys
+# production-consumer-v1.json and optional trusted-proxy for RATAHQ_API_TRUSTED_PROXY behind
+# ingress) and ratahq-genesis-plan (key genesis-plan.json); Secrets ratahq-custody (keys
+# custody-bundle.json and management-bootstrap.json) and ratahq-database. See the runbook for
+# exact keys and custody boundaries.
 #
 # `ratahq:v1-local-build` is a placeholder. A governed deployment replaces both image fields with
 # the signed digest reference recorded by `.github/workflows/release-image.yml`
@@ -84,6 +86,14 @@ spec:
                 secretKeyRef:
                   name: ratahq-database
                   key: runtime-url
+            # Believe X-Forwarded-For from the configured ingress proxy only, so per-IP rate
+            # limiting on unauthenticated routes sees real client addresses behind K8s ingress.
+            - name: RATAHQ_API_TRUSTED_PROXY
+              valueFrom:
+                configMapKeyRef:
+                  name: ratahq-config
+                  key: trusted-proxy
+                  optional: true
           ports:
             - name: http
               containerPort: 8791
@@ -104,10 +114,12 @@ spec:
           resources:
             requests:
               cpu: 100m
-              memory: 128Mi
+              memory: 1Gi
             limits:
               cpu: "1"
-              memory: 512Mi
+              # Sized for TRUST_COMPUTE_SLOTS = 2 concurrent trust graph builds (~3 GiB peak)
+              # plus HTTP/service headroom without triggering OOMKills.
+              memory: 4Gi
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:
@@ -123,7 +135,12 @@ spec:
               subPath: genesis-plan.json
               readOnly: true
             - name: custody
-              mountPath: /run/secrets/ratahq
+              mountPath: /run/secrets/ratahq/custody-bundle.json
+              subPath: custody-bundle.json
+              readOnly: true
+            - name: custody
+              mountPath: /run/secrets/ratahq/management-bootstrap.json
+              subPath: management-bootstrap.json
               readOnly: true
             - name: tmp
               mountPath: /tmp
@@ -138,6 +155,11 @@ spec:
           secret:
             secretName: ratahq-custody
             defaultMode: 0400
+            items:
+              - key: custody-bundle.json
+                path: custody-bundle.json
+              - key: management-bootstrap.json
+                path: management-bootstrap.json
         - name: tmp
           emptyDir:
             sizeLimit: 16Mi

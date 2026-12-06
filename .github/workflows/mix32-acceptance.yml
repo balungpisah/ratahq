@@ -2,46 +2,20 @@ name: mix32-acceptance
 
 on:
   workflow_dispatch:
-  push:
-    branches: [perf/mix32-coalesce-writer-route]
+
+permissions:
+  contents: read
 
 env:
   POSTGRES_IMAGE: postgres:18.6-bookworm@sha256:3725f4e2499eef5134592b3b4ab79a543ed7f8e533b05b5b637af926630f6650
 
-# Runs the production-consumer A/B campaign with the widened slow-body fixture deadlines
-# inside the content-addressed CI environment (same image + nested Docker as
-# verification.yml) on the symbolic-heavy runner.
+# Manual A/B campaign with the widened slow-body fixture deadlines on a fresh
+# GitHub-hosted ubuntu-24.04 runner.
 
 jobs:
-  environment:
-    name: Prepare disposable CI environment
-    runs-on: [self-hosted, Linux, X64, symbolic-shared, symbolic-vm]
-    timeout-minutes: 20
-    permissions:
-      contents: read
-      packages: write
-    outputs:
-      image: ${{ steps.image.outputs.image }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Build or reuse the content-addressed environment
-        id: image
-        env:
-          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: ops/ci/build-environment
-
   campaign:
     name: 56-trial A/B campaign
-    needs: [environment]
-    runs-on: [self-hosted, Linux, X64, symbolic-heavy]
-    container:
-      image: ${{ needs.environment.outputs.image }}
-      credentials:
-        username: ${{ github.actor }}
-        password: ${{ secrets.GITHUB_TOKEN }}
-      options: --privileged --cpus 4 --memory 13g --memory-swap 14g --pids-limit 8192
+    runs-on: ubuntu-24.04
     timeout-minutes: 330
     defaults:
       run:
@@ -50,22 +24,26 @@ jobs:
       CARGO_TERM_COLOR: never
       RUST_BACKTRACE: "1"
     steps:
-      - name: Start job-owned Docker
-        run: /usr/local/bin/start-isolated-docker
-
-      - name: Verify nested Docker
-        run: ops/ci/verify-isolated-docker
-
       - name: checkout before (mix32-before-snapshot)
-        uses: actions/checkout@v4
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: mix32-before-snapshot
           path: before-src
+          persist-credentials: false
 
       - name: checkout after (candidate)
-        uses: actions/checkout@v4
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           path: after-src
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        run: |
+          channel=$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*$/\1/p' after-src/engine/rust-toolchain.toml | head -n 1)
+          rustup toolchain install "$channel" --profile minimal --component rustfmt,clippy
+          rustup default "$channel"
+          rustc --version
+          cargo --version
 
       - name: build before binary
         working-directory: before-src/engine
@@ -91,12 +69,12 @@ jobs:
             --after "$PWD/../after-src/engine/target/release/ratahq-api" \
             --requests 1000 \
             --repetitions 4 \
-            --build-settings "ci-symbolic before=${before_sha} after=${after_sha} rust-toolchain.toml release; widened slow-body deadlines" \
+            --build-settings "ci-ubuntu-24.04 before=${before_sha} after=${after_sha} rust-toolchain.toml release; widened slow-body deadlines" \
             --output ../ab-acceptance.json 2>&1 | tee ../ab-acceptance.log
 
       - name: upload campaign artifacts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
           name: mix32-acceptance-${{ github.run_number }}
           path: |

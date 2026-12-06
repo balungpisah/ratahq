@@ -6,92 +6,29 @@ on:
   pull_request:
   workflow_dispatch:
 
-# The workflow token defaults to read-only package access. The environment bootstrap job
-# explicitly requests packages: write so it can publish this repository's content-addressed CI
-# image; all other verification jobs inherit the read-only package and contents scopes below.
+# Verification runs on fresh, disposable GitHub-hosted ubuntu-24.04 runners.
+# Read-only contents scope only: safe for public repositories and fork pull requests.
 permissions:
   contents: read
-  packages: read
 
 defaults:
   run:
     shell: bash
 
 concurrency:
-  group: ci-symbolic-verification-${{ github.ref }}
+  group: ci-verification-${{ github.ref }}
   # Verification publishes nothing. A newer revision contains every earlier
-  # commit, so release both runner lanes instead of finishing stale heads.
+  # commit, so release runner lanes instead of finishing stale heads.
   cancel-in-progress: true
 
 env:
   POSTGRES_IMAGE: postgres:18.6-bookworm@sha256:3725f4e2499eef5134592b3b4ab79a543ed7f8e533b05b5b637af926630f6650
 
-# Verification runs in a bounded container on the shared Symbolic pool. Each job starts its own
-# nested Docker daemon after detaching the runner's host socket, so databases and Docker layers
-# belong to that job. The environment image is repository-owned and content-addressed in GHCR.
-
 jobs:
-  environment:
-    name: Prepare disposable CI environment
-    runs-on: [self-hosted, Linux, X64, symbolic-shared, symbolic-vm]
-    timeout-minutes: 20
-    permissions:
-      contents: read
-      packages: write
-    outputs:
-      image: ${{ steps.image.outputs.image }}
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-        with:
-          persist-credentials: false
-      - name: Check out the admitted host-isolation script
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-        with:
-          fetch-depth: 1
-          persist-credentials: false
-          path: .ci-admitted
-          clean: true
-          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.sha }}
-      - name: Refuse application-network reachability before CI bootstrap
-        run: python3 .ci-admitted/scripts/development/check-ci-app-network-isolation.py
-      - name: Build or reuse the content-addressed environment
-        id: image
-        env:
-          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: ops/ci/build-environment
-
-  isolation:
-    name: Isolated Docker (${{ matrix.slot }})
-    needs: [environment]
-    runs-on: [self-hosted, Linux, X64, symbolic-shared, symbolic-vm]
-    container: &job-environment
-      image: ${{ needs.environment.outputs.image }}
-      credentials:
-        username: ${{ github.actor }}
-        password: ${{ secrets.GITHUB_TOKEN }}
-      options: --privileged --cpus 4 --memory 13g --memory-swap 14g --pids-limit 8192
-    timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      matrix:
-        slot: [1, 2]
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-        with:
-          persist-credentials: false
-      - name: Start job-owned Docker
-        run: /usr/local/bin/start-isolated-docker
-      - name: Verify nested resource limits and PostgreSQL isolation
-        run: ops/ci/verify-isolated-docker
-
   app-network-isolation:
-    needs: [environment, isolation]
-    runs-on: [self-hosted, Linux, X64, symbolic-shared, symbolic-vm]
-    container: *job-environment
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Start job-owned Docker
-        run: /usr/local/bin/start-isolated-docker
       - name: Check out admitted isolation script
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -103,18 +40,22 @@ jobs:
         run: python3 scripts/development/check-ci-app-network-isolation.py
 
   static-and-documentation:
-    needs: [environment, isolation, app-network-isolation]
-    runs-on: [self-hosted, Linux, X64, symbolic-shared, symbolic-vm]
-    container: *job-environment
+    needs: [app-network-isolation]
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
-      - name: Start job-owned Docker
-        run: /usr/local/bin/start-isolated-docker
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           fetch-depth: 0
           persist-credentials: false
           clean: true
+      - name: Install pinned Rust toolchain
+        run: |
+          channel=$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*$/\1/p' engine/rust-toolchain.toml | head -n 1)
+          rustup toolchain install "$channel" --profile minimal --component rustfmt,clippy
+          rustup default "$channel"
+          rustc --version
+          cargo --version
       - name: Rust formatting, lint, and check
         run: |
           cargo fmt --all -- --check
@@ -143,6 +84,7 @@ jobs:
         run: |
           python3 scripts/security/check_crypto_bigint_exposure.py
           python3 -m unittest discover -s scripts/security -p 'test_*.py'
+          cargo install --locked --version 0.22.2 cargo-audit
           cargo audit --version
           cargo audit -f engine/Cargo.lock
           cargo audit -f experiments/standing-propagation-oracle/Cargo.lock
@@ -162,13 +104,10 @@ jobs:
         run: bash scripts/test_production_docs.sh
 
   sdk-elixir:
-    needs: [environment, isolation, app-network-isolation]
-    runs-on: [self-hosted, Linux, X64, symbolic-shared, symbolic-vm]
-    container: *job-environment
+    needs: [app-network-isolation]
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - name: Start job-owned Docker
-        run: /usr/local/bin/start-isolated-docker
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           fetch-depth: 1
@@ -185,34 +124,42 @@ jobs:
             sh -c 'mkdir /tmp/app && cp -R /source/lib /source/test /source/mix.exs /source/mix.lock /source/.formatter.exs /tmp/app/ && cd /tmp/app && mix local.hex 2.5.1 --force && mix deps.get --check-locked && mix format --check-formatted && mix compile --warnings-as-errors && mix test'
 
   contextual-passport:
-    needs: [environment, isolation, app-network-isolation]
-    runs-on: [self-hosted, Linux, X64, symbolic-shared, symbolic-vm]
-    container: *job-environment
+    needs: [app-network-isolation]
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
-      - name: Start job-owned Docker
-        run: /usr/local/bin/start-isolated-docker
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           fetch-depth: 0
           persist-credentials: false
           clean: true
+      - name: Install pinned Rust toolchain
+        run: |
+          channel=$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*$/\1/p' engine/rust-toolchain.toml | head -n 1)
+          rustup toolchain install "$channel" --profile minimal --component rustfmt,clippy
+          rustup default "$channel"
+          rustc --version
+          cargo --version
       - name: Contextual Passport Phase 5 aggregate
         run: python3 scripts/check_contextual_passport_v2_phase5.py --all
 
   production-consumer:
-    needs: [environment, isolation, app-network-isolation]
-    runs-on: [self-hosted, Linux, X64, symbolic-shared, symbolic-vm]
-    container: *job-environment
+    needs: [app-network-isolation]
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
-      - name: Start job-owned Docker
-        run: /usr/local/bin/start-isolated-docker
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           fetch-depth: 0
           persist-credentials: false
           clean: true
+      - name: Install pinned Rust toolchain
+        run: |
+          channel=$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*$/\1/p' engine/rust-toolchain.toml | head -n 1)
+          rustup toolchain install "$channel" --profile minimal --component rustfmt,clippy
+          rustup default "$channel"
+          rustc --version
+          cargo --version
       - name: Install Python gate dependencies
         run: |
           python3 -m venv .ci-python
@@ -230,18 +177,22 @@ jobs:
         run: bash scripts/production-consumer/run-scoped-gates.sh all
 
   readiness:
-    needs: [environment, isolation, app-network-isolation]
-    runs-on: [self-hosted, Linux, X64, symbolic-shared, symbolic-vm]
-    container: *job-environment
+    needs: [app-network-isolation]
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
-      - name: Start job-owned Docker
-        run: /usr/local/bin/start-isolated-docker
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           fetch-depth: 0
           persist-credentials: false
           clean: true
+      - name: Install pinned Rust toolchain
+        run: |
+          channel=$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*$/\1/p' engine/rust-toolchain.toml | head -n 1)
+          rustup toolchain install "$channel" --profile minimal --component rustfmt,clippy
+          rustup default "$channel"
+          rustc --version
+          cargo --version
       - name: Install Python gate dependencies
         run: |
           python3 -m venv .ci-python
@@ -251,17 +202,21 @@ jobs:
         run: bash scripts/test_readiness_gates.sh
 
   coverage:
-    needs: [environment, isolation, app-network-isolation]
-    runs-on: [self-hosted, Linux, X64, symbolic-shared, symbolic-vm]
-    container: *job-environment
+    needs: [app-network-isolation]
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
-      - name: Start job-owned Docker
-        run: /usr/local/bin/start-isolated-docker
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           fetch-depth: 0
           persist-credentials: false
           clean: true
+      - name: Install pinned Rust toolchain
+        run: |
+          channel=$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*$/\1/p' engine/rust-toolchain.toml | head -n 1)
+          rustup toolchain install "$channel" --profile minimal --component rustfmt,clippy
+          rustup default "$channel"
+          rustc --version
+          cargo --version
       - name: Engine lib line-coverage gate
         run: bash scripts/check_coverage.sh
