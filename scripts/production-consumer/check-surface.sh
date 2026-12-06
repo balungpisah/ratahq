@@ -75,6 +75,7 @@ expected_methods = {
     "/management/identity/applications/{application}/provider-routes/{route}/keys": "post",
     "/management/identity/applications/{application}/provider-routes/{route}/withdraw": "post",
     "/memberships/{handle}/invitations": "post",
+    "/memberships/{handle}/claim-links": "post",
     "/subject/login": "post",
     "/subject/invitations/redeem": "post",
     "/subject/login/callback": "get",
@@ -90,6 +91,11 @@ expected_methods = {
     "/subject/recovery-codes": "post",
     "/subject/recovery/attempts": "post",
     "/subject/recovery/contest": "post",
+    "/subject/claims/accept": "post",
+    "/subject/claims/{claim_id}/contest": "post",
+    "/subject/grants": {"get", "post"},
+    "/subject/grants/{grant_id}/narrow": "post",
+    "/subject/grants/{grant_id}/withdraw": "post",
     "/management/identity/persons/{subject}/recovery/complete": "post",
 }
 expected = set(expected_methods)
@@ -110,59 +116,66 @@ if routes != expected:
         f"missing={sorted(expected-routes)} extra={sorted(routes-expected)}"
     )
 
-for path, method in expected_methods.items():
+for path, expected_method_spec in expected_methods.items():
+    methods = expected_method_spec if isinstance(expected_method_spec, set) else {expected_method_spec}
     documented_methods = set(openapi["paths"][path]) & {"get", "post", "put", "patch", "delete", "head", "options", "trace"}
-    if documented_methods != {method}:
+    if documented_methods != methods:
         raise SystemExit(
             f"PRODUCTION_CONSUMER_SURFACE_REFUSED: OpenAPI methods drift at {path}: {sorted(documented_methods)}"
         )
-    operation = openapi["paths"].get(path, {}).get(method)
-    if operation is None:
-        raise SystemExit(
-            f"PRODUCTION_CONSUMER_SURFACE_REFUSED: OpenAPI method drift: {method.upper()} {path}"
+    for method in sorted(methods):
+        operation = openapi["paths"].get(path, {}).get(method)
+        if operation is None:
+            raise SystemExit(
+                f"PRODUCTION_CONSUMER_SURFACE_REFUSED: OpenAPI method drift: {method.upper()} {path}"
+            )
+        route_pattern = rf'\.route\(\s*"{re.escape(path)}"\s*,\s*(?:[a-z]+\([^)]*\)\s*\.\s*)*{method}\s*\('
+        post_read_pattern = (
+            rf'register_post_read\(\s*\w+\s*,\s*&mut\s+\w+\s*,\s*"{re.escape(path)}"\s*,\s*{method}\s*\('
         )
-    route_pattern = rf'\.route\(\s*"{re.escape(path)}"\s*,\s*{method}\s*\('
-    post_read_pattern = (
-        rf'register_post_read\(\s*\w+\s*,\s*&mut\s+\w+\s*,\s*"{re.escape(path)}"\s*,\s*{method}\s*\('
-    )
-    if (
-        re.search(route_pattern, source, flags=re.DOTALL) is None
-        and re.search(post_read_pattern, source, flags=re.DOTALL) is None
-    ):
-        raise SystemExit(
-            f"PRODUCTION_CONSUMER_SURFACE_REFUSED: router method drift: {method.upper()} {path}"
-        )
+        if (
+            re.search(route_pattern, source, flags=re.DOTALL) is None
+            and re.search(post_read_pattern, source, flags=re.DOTALL) is None
+        ):
+            raise SystemExit(
+                f"PRODUCTION_CONSUMER_SURFACE_REFUSED: router method drift: {method.upper()} {path}"
+            )
 
-    is_public = path in {
-        "/token",
-        "/registration-status/challenge",
-        "/registration-status",
-        "/subject/login",
-        "/subject/invitations/redeem",
-        "/subject/login/callback",
-        "/subject/recovery/attempts",
-    }
-    if path in {
-        "/subject/session",
-        "/subject/logout",
-        "/subject/step-up",
-        "/subject/record",
-        "/subject/bindings",
-        "/subject/bindings/link",
-        "/subject/bindings/unlink",
-        "/subject/memberships/current/leave",
-        "/subject/memberships/current/close-departure",
-        "/subject/recovery-codes",
-        "/subject/recovery/contest",
-    }:
-        expected_security = [{"subjectSession": []}]
-    else:
-        expected_security = [] if is_public else [{"workloadBearer": []}]
-    if operation.get("security", []) != expected_security:
-        raise SystemExit(
-            f"PRODUCTION_CONSUMER_SURFACE_REFUSED: security drift: {method.upper()} {path} "
-            f"expected={expected_security!r} found={operation.get('security', [])!r}"
-        )
+        is_public = path in {
+            "/token",
+            "/registration-status/challenge",
+            "/registration-status",
+            "/subject/login",
+            "/subject/invitations/redeem",
+            "/subject/login/callback",
+            "/subject/recovery/attempts",
+        }
+        if path in {
+            "/subject/session",
+            "/subject/logout",
+            "/subject/step-up",
+            "/subject/record",
+            "/subject/bindings",
+            "/subject/bindings/link",
+            "/subject/bindings/unlink",
+            "/subject/memberships/current/leave",
+            "/subject/memberships/current/close-departure",
+            "/subject/recovery-codes",
+            "/subject/recovery/contest",
+            "/subject/claims/accept",
+            "/subject/claims/{claim_id}/contest",
+            "/subject/grants",
+            "/subject/grants/{grant_id}/narrow",
+            "/subject/grants/{grant_id}/withdraw",
+        }:
+            expected_security = [{"subjectSession": []}]
+        else:
+            expected_security = [] if is_public else [{"workloadBearer": []}]
+        if operation.get("security", []) != expected_security:
+            raise SystemExit(
+                f"PRODUCTION_CONSUMER_SURFACE_REFUSED: security drift: {method.upper()} {path} "
+                f"expected={expected_security!r} found={operation.get('security', [])!r}"
+            )
 nests = re.findall(r'\.nest\(\s*"([^"]+)"', source)
 if nests != ["/api/v1"]:
     raise SystemExit(
