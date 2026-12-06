@@ -3736,6 +3736,12 @@ async fn registration_management_is_scoped_before_decisions_and_receipt_replay()
             .commit_operation_receipt_for_test(legacy.clone())
             .await
             .unwrap();
+        let planted_legacy = store
+            .get_operation(&operator, &legacy.key)
+            .await
+            .unwrap()
+            .expect("planted legacy receipt must be stored");
+        assert!(planted_legacy.receipt_mac.is_some());
         assert_eq!(
             service.revision(),
             Some(ratahq_store::SnapshotRevision(planted_at.0 + 1))
@@ -3757,7 +3763,7 @@ async fn registration_management_is_scoped_before_decisions_and_receipt_replay()
         assert_eq!(store.get_service_snapshot(&operator).await.unwrap(), before);
         assert_eq!(
             store.get_operation(&operator, &legacy.key).await.unwrap(),
-            Some(legacy)
+            Some(planted_legacy)
         );
     }
 }
