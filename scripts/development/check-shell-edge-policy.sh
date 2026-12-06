@@ -99,9 +99,13 @@ expect_status 200 "$(request index GET /)" index
 expect_content_type text/html index
 expect_status 200 "$(request workbench GET /workbench)" workbench
 expect_content_type text/html workbench
-expect_status 200 "$(request javascript GET /static/app.js)" javascript
+expect_status 200 "$(request llms GET /llms.txt)" llms
+expect_content_type text/plain llms
+expect_status 200 "$(request llms_full GET /llms-full.txt)" llms_full
+expect_content_type text/plain llms_full
+expect_status 200 "$(request javascript GET /static/runtime.js)" javascript
 expect_content_type application/javascript javascript
-expect_status 200 "$(request stylesheet GET /static/app.css)" stylesheet
+expect_status 200 "$(request stylesheet GET /static/ratahq.css)" stylesheet
 expect_content_type text/css stylesheet
 
 # An empty object is not the declared submit shape: the shell refuses locally.

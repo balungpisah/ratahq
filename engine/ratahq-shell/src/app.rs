@@ -267,18 +267,21 @@ fn readiness_client(timeout: Duration) -> Result<reqwest::Client, ConfigError> {
     })
 }
 
-static INDEX_HTML: &str = include_str!("../static/index.html");
 static LANDING_HTML: &str = include_str!("../static/landing.html");
-static APP_JS: &str = include_str!("../static/app.js");
-static APP_CSS: &str = include_str!("../static/app.css");
-static OPERATOR_HTML: &str = include_str!("../static/operator.html");
-static OPERATOR_JS: &str = include_str!("../static/operator.js");
+static WORKBENCH_HTML: &str = include_str!("../static/workbench.html");
 static JOIN_HTML: &str = include_str!("../static/join.html");
-static JOIN_JS: &str = include_str!("../static/join.js");
 static CONSUMER_HTML: &str = include_str!("../static/consumer.html");
+static OPERATOR_HTML: &str = include_str!("../static/operator.html");
+static LLMS_TXT: &str = include_str!("../static/llms.txt");
+static LLMS_FULL_TXT: &str = include_str!("../static/llms-full.txt");
+static RATAHQ_CSS: &str = include_str!("../static/ratahq.css");
+static RUNTIME_JS: &str = include_str!("../static/runtime.js");
+static SIGNING_JS: &str = include_str!("../static/signing.js");
+static OPERATOR_JS: &str = include_str!("../static/operator.js");
+static LANDING_JS: &str = include_str!("../static/landing.js");
+static WORKBENCH_JS: &str = include_str!("../static/workbench.js");
+static JOIN_JS: &str = include_str!("../static/join.js");
 static CONSUMER_JS: &str = include_str!("../static/consumer.js");
-static CRYPTO_JS: &str = include_str!("../static/crypto.js");
-static UI_JS: &str = include_str!("../static/ui.js");
 static NOBLE_ED25519_JS: &str = include_str!("../static/vendor/noble-ed25519-1.2.6.js");
 
 /// Vendored noble-ed25519 bundle for in-page key handling. Pinned and hash-recorded; see
@@ -307,6 +310,7 @@ static NOBLE_WRAPPED_JS: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new
 });
 
 const HTML: &str = "text/html; charset=utf-8";
+const TEXT_PLAIN: &str = "text/plain; charset=utf-8";
 const JAVASCRIPT: &str = "application/javascript; charset=utf-8";
 const CSS: &str = "text/css; charset=utf-8";
 
@@ -334,9 +338,10 @@ struct StaticFile {
 }
 
 /// Every document and static asset the shell serves. `/static/*` entries are inert,
-/// credential-free content; `crypto.js`, `ui.js` and `app.css` are shared with the operator
-/// console, so they are served by every role.
+/// credential-free content; `ratahq.css`, `runtime.js`, `signing.js`, and `operator.js` are
+/// shared with the operator console, so they are served by every role.
 static STATIC_FILES: &[StaticFile] = &[
+    // HTML Documents
     StaticFile {
         path: "/",
         content_type: HTML,
@@ -346,7 +351,7 @@ static STATIC_FILES: &[StaticFile] = &[
     StaticFile {
         path: "/workbench",
         content_type: HTML,
-        source: Source::Text(INDEX_HTML),
+        source: Source::Text(WORKBENCH_HTML),
         served_by: ServedBy::DemoRoutes,
     },
     StaticFile {
@@ -367,16 +372,36 @@ static STATIC_FILES: &[StaticFile] = &[
         source: Source::Text(OPERATOR_HTML),
         served_by: ServedBy::OperatorRole,
     },
+    // Agent Discovery Handbooks
     StaticFile {
-        path: "/static/app.js",
-        content_type: JAVASCRIPT,
-        source: Source::Text(APP_JS),
+        path: "/llms.txt",
+        content_type: TEXT_PLAIN,
+        source: Source::Text(LLMS_TXT),
+        served_by: ServedBy::DemoRoutes,
+    },
+    StaticFile {
+        path: "/llms-full.txt",
+        content_type: TEXT_PLAIN,
+        source: Source::Text(LLMS_FULL_TXT),
+        served_by: ServedBy::DemoRoutes,
+    },
+    // Shared Runtime, Styles & Signing (ServedBy::Every)
+    StaticFile {
+        path: "/static/ratahq.css",
+        content_type: CSS,
+        source: Source::Text(RATAHQ_CSS),
         served_by: ServedBy::Every,
     },
     StaticFile {
-        path: "/static/app.css",
-        content_type: CSS,
-        source: Source::Text(APP_CSS),
+        path: "/static/runtime.js",
+        content_type: JAVASCRIPT,
+        source: Source::Text(RUNTIME_JS),
+        served_by: ServedBy::Every,
+    },
+    StaticFile {
+        path: "/static/signing.js",
+        content_type: JAVASCRIPT,
+        source: Source::Text(SIGNING_JS),
         served_by: ServedBy::Every,
     },
     StaticFile {
@@ -385,17 +410,18 @@ static STATIC_FILES: &[StaticFile] = &[
         source: Source::Text(OPERATOR_JS),
         served_by: ServedBy::Every,
     },
+    // Demo / Public Surface Bundles (ServedBy::DemoRoutes)
     StaticFile {
-        path: "/static/crypto.js",
+        path: "/static/landing.js",
         content_type: JAVASCRIPT,
-        source: Source::Text(CRYPTO_JS),
-        served_by: ServedBy::Every,
+        source: Source::Text(LANDING_JS),
+        served_by: ServedBy::DemoRoutes,
     },
     StaticFile {
-        path: "/static/ui.js",
+        path: "/static/workbench.js",
         content_type: JAVASCRIPT,
-        source: Source::Text(UI_JS),
-        served_by: ServedBy::Every,
+        source: Source::Text(WORKBENCH_JS),
+        served_by: ServedBy::DemoRoutes,
     },
     StaticFile {
         path: "/static/join.js",
@@ -617,6 +643,18 @@ pub fn build_router(state: ShellState) -> axum::Router {
         .route(
             "/identity/split-proposals/{proposal_id}/{decision}",
             post(crate::identity::decide_split),
+        )
+        .route(
+            "/trust-advisor/simulate",
+            post(operator::trust_advisor_simulate),
+        )
+        .route(
+            "/trust-advisor/health",
+            post(operator::trust_advisor_health),
+        )
+        .route(
+            "/trust-advisor/shadow-diff",
+            post(operator::trust_advisor_shadow_diff),
         )
         .route(
             "/session",
@@ -1842,22 +1880,50 @@ mod tests {
             (&operator.base, "/operator", "text/html; charset=utf-8"),
             (
                 &operator.base,
+                "/static/ratahq.css",
+                "text/css; charset=utf-8",
+            ),
+            (
+                &operator.base,
+                "/static/runtime.js",
+                "application/javascript; charset=utf-8",
+            ),
+            (
+                &operator.base,
+                "/static/signing.js",
+                "application/javascript; charset=utf-8",
+            ),
+            (
+                &operator.base,
                 "/static/operator.js",
                 "application/javascript; charset=utf-8",
             ),
-            (
-                &operator.base,
-                "/static/crypto.js",
-                "application/javascript; charset=utf-8",
-            ),
-            (
-                &operator.base,
-                "/static/ui.js",
-                "application/javascript; charset=utf-8",
-            ),
-            (&operator.base, "/static/app.css", "text/css; charset=utf-8"),
             (&demo.base, "/", "text/html; charset=utf-8"),
+            (&demo.base, "/workbench", "text/html; charset=utf-8"),
+            (&demo.base, "/join", "text/html; charset=utf-8"),
             (&demo.base, "/consumer", "text/html; charset=utf-8"),
+            (&demo.base, "/llms.txt", "text/plain; charset=utf-8"),
+            (&demo.base, "/llms-full.txt", "text/plain; charset=utf-8"),
+            (
+                &demo.base,
+                "/static/landing.js",
+                "application/javascript; charset=utf-8",
+            ),
+            (
+                &demo.base,
+                "/static/workbench.js",
+                "application/javascript; charset=utf-8",
+            ),
+            (
+                &demo.base,
+                "/static/join.js",
+                "application/javascript; charset=utf-8",
+            ),
+            (
+                &demo.base,
+                "/static/consumer.js",
+                "application/javascript; charset=utf-8",
+            ),
             (
                 &demo.base,
                 "/static/noble-ed25519.js",
@@ -1875,6 +1941,9 @@ mod tests {
         }
         for (base, path) in [
             (&operator.base, "/static/join.js"),
+            (&operator.base, "/static/landing.js"),
+            (&operator.base, "/llms.txt"),
+            (&operator.base, "/llms-full.txt"),
             (&operator.base, "/consumer"),
             (&demo.base, "/operator"),
             (&demo.base, "/static/missing.js"),

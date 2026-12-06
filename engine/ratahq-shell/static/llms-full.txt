@@ -1,0 +1,285 @@
+# RataHQ — Complete Developer & AI Agent Integration Handbook (`llms-full.txt`)
+
+> **North Star:** Trust earned somewhere should help a person begin somewhere new.
+> RataHQ is a typed trust-ledger service backed by PostgreSQL: an Ed25519-keyed
+> consumer API (`/api/v1`) over append-only contribution records and canonically
+> signed platform evidence, with live deterministic exact-rational contextual trust
+> opinions. It is a durable ledger, **never** a universal human reputation score.
+
+Installable AI coding-agent skill:
+```sh
+npx skills add balungpisah/ratahq --skill ratahq
+```
+Source of truth in repository: `api/production-consumer-v1/` (`openapi.json`, `schemas/`, `fixtures/`, `problem-types.json`, `README.md`, `GETTING-STARTED.md`).
+
+---
+
+## 1. Hard Contract Rules (`/api/v1`)
+
+1. **`/api/v1` only.** `/v1` is not a compatibility alias and is never routed.
+2. **`Idempotency-Key` header discipline:**
+   - Required **exactly once** as an HTTP header on every consequential write (`POST /api/v1/memberships`, `/memberships/{handle}/invitations`, `/contribution/typed-claims`, `/contribution/lifecycle-events`, `/evidence/records`, `/evidence/transitions`, `/passport/grants*`, `/registration-requests`, `/management/*`).
+   - **Forbidden** inside JSON request bodies.
+   - Format: **22–128 URL-safe ASCII characters** (`A-Z`, `a-z`, `0-9`, `_`, `-`) containing **≥ 128 bits** from a CSPRNG (e.g. 16 random bytes encoded as 32 lowercase hex chars). Never derive from timestamps, counters, business IDs, or PII.
+   - **Omitted** on read-only POSTs: `/api/v1/token`, `/api/v1/history`, `/api/v1/history/detail`, `/api/v1/passport/trust-opinion`, `/api/v1/registration-status*`.
+   - Same key + identical request replays `200`; same key + different payload returns `409 idempotency-conflict`.
+3. **Strict JSON & UTF-8 bounds:**
+   - Unknown top-level fields are refused (`400 malformed-request`).
+   - Present string fields must be non-empty bounded UTF-8.
+   - Tenant, authority, role, and maintenance credentials are resolved server-side from the bearer token and never appear in request bodies.
+4. **Exact `lifecycleEvent.kind` enum (PascalCase):**
+   - `Withdrawal | Correction | Supersession | Dispute | Revocation | Expiry | Finality`
+   - Any other spelling (e.g. `dispute`, `reinstate`) is refused as `400 malformed-request`.
+   - `Supersession` requires a distinct active `replacement_claim_id`.
+   - `Correction` must set `replacement_claim_id: null`.
+   - **No `Reinstate` verb exists.**
+5. **Membership handles & `account_ref`:**
+   - Membership handles are **32 lowercase hexadecimal characters** returned by `POST /api/v1/memberships` or operator provisioning. Never fabricate handles and never rename `demo_subject` display aliases from `bootstrap-summary.json`.
+   - `account_ref` is 1–128 ASCII characters (`A-Z`, `a-z`, `0-9`, `.`, `_`, `-`, alphanumeric first and last) — a stable opaque application-local ID, never an email, phone number, display name, or token.
+6. **Current state ≠ recorded state:**
+   - A `claim-submitted` business-history row shows state *at commit*. Always inspect `/api/v1/contribution/claims/{claim_id}/dispute-state` for live lifecycle state.
+
+---
+
+## 2. Authentication Ceremony (`Ed25519` `private_key_jwt` → `rt1_…`)
+
+### Workload Credential File (`0600`)
+```json
+{
+  "client_id": "client-example",
+  "key_id": "key-example-1",
+  "seed": "<43-char unpadded base64url 32-byte Ed25519 private seed>"
+}
+```
+- Must be filesystem mode **`0600`** (owner read/write only). All official SDKs refuse looser permissions.
+- The `seed` never leaves the workload process, is never logged, and is never committed to version control.
+
+### Step 1 — Sign a Single-Use EdDSA Client Assertion
+```text
+header  = {"alg":"EdDSA","kid":"<key_id>","typ":"JWT"}
+payload = {"iss":"<client_id>","sub":"<client_id>","aud":"<token_audience>","iat":<unix_now>,"exp":<unix_now + 120>,"jti":"<128-bit CSPRNG hex>"}
+input   = base64url_nopad(utf8(header)) + "." + base64url_nopad(utf8(payload))
+jwt     = input + "." + base64url_nopad(Ed25519.sign(seed, input))
+```
+- `exp - iat <= 300` seconds; keep clocks NTP-synced.
+- `jti` is single-use per client; replay returns `401 invalid-client`.
+
+### Step 2 — Exchange for a Scoped Bearer Token
+```http
+POST /api/v1/token HTTP/1.1
+Content-Type: application/json
+
+{
+  "client_id": "client-example",
+  "client_assertion_type": "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+  "client_assertion": "<jwt>"
+}
+```
+Response `200 OK`:
+```json
+{
+  "access_token": "rt1_<64 lowercase hex>",
+  "token_type": "Bearer",
+  "expires_at": 1796562300,
+  "scope": ["trust-submit"]
+}
+```
+Cache the token and refresh 30 seconds before `expires_at`. On `429` (`assertion-replay-capacity-exhausted` or `access-token-capacity-exhausted`), back off rather than minting new assertions.
+
+---
+
+## 3. Core API Surface & Wire Examples
+
+### Enrol & Inspect Memberships
+```http
+POST /api/v1/memberships HTTP/1.1
+Authorization: Bearer rt1_...
+Idempotency-Key: <32-char CSPRNG hex>
+Content-Type: application/json
+
+{"account_ref": "member-042"}
+```
+Response `200 OK`:
+```json
+{"result": {"membership_handle": "0123456789abcdef0123456789abcdef", "state": "unclaimed", "created": true}}
+```
+- `GET /api/v1/memberships/{handle}` returns `{"result": {"membership_handle": "...", "state": "unclaimed", "lifecycle": "active"}}`. Unknown and foreign handles return `422 membership-not-admitted`.
+- `POST /api/v1/memberships/{handle}/invitations` (`{"created_at_unix_seconds": ...}` + `Idempotency-Key`) issues a single-delivery `inv1_…` (24 h) first-binding invitation.
+- Unclaimed members count inside the application with a provisional budget. Signing in through the platform's own provider (including invitation redemption) does not claim the member or enable cross-application use.
+
+### Submit Typed Contribution Claims & Lifecycle Events
+- `POST /api/v1/contribution/typed-claims`
+  - Required headers: `Authorization: Bearer rt1_...`, `Idempotency-Key`, `Owner-Presentation-Grant-Id`, `Expected-Participation-Epoch`.
+  - Body: complete platform-neutral typed claim (`signal_type`, `category`, `subject`, `actor`, `vantage`, `value`, period bounds, etc.).
+- `POST /api/v1/contribution/lifecycle-events`
+  - Required headers: `Authorization: Bearer rt1_...`, `Idempotency-Key`, `Expected-Participation-Epoch`.
+  - Body:
+    ```json
+    {
+      "event": {
+        "event_id": "evt-001",
+        "target_claim_id": "claim-id-from-admission",
+        "kind": "Dispute",
+        "actor": "0123456789abcdef0123456789abcdef",
+        "reason": "subject requested review",
+        "occurred_at_unix_seconds": 1796562000,
+        "replacement_claim_id": null
+      }
+    }
+    ```
+- `GET /api/v1/contribution/claims/{claim_id}/dispute-state` (percent-encode `{claim_id}` as one path segment).
+
+### Platform Evidence Intake (Canonically Signed)
+- `GET /api/v1/evidence/platform-handle` — returns the calling application's derived platform handle (never compute by hand). The platform speaks as itself by naming this handle as actor.
+- `POST /api/v1/evidence/records` (7 record kinds) and `POST /api/v1/evidence/transitions` (7 lifecycle verbs).
+- Every evidence identifier begins with `<application_id>:`.
+- Sign the canonical `content` bytes with the workload's registered Ed25519 key at its current `key_epoch`, and set the HTTP `Idempotency-Key` header equal to the signed wire's own `idempotency_key`.
+
+### Passport Projections, Grants & Contextual Trust Opinions
+- `GET /api/v1/passport/subjects/{subject}/projection?owner_presentation_grant_id=...&purpose=...&recipient=...&period_starts_at_unix_seconds=...&period_ends_at_unix_seconds=...&limit=50`
+- Grant management: `POST /api/v1/passport/grants`, `GET /api/v1/passport/grants/{grant_id}`, `POST /api/v1/passport/grants/{grant_id}/{withdraw|supersede|narrow}`.
+- `POST /api/v1/passport/trust-opinion` (read-only POST, **no** `Idempotency-Key`):
+  ```json
+  {
+    "subject": "0123456789abcdef0123456789abcdef",
+    "context_id": "marketplace-fulfillment",
+    "view": "community",
+    "owner_presentation_grant_id": "grant-...",
+    "purpose": "living_record",
+    "recipient": "app-consumer",
+    "period_starts_at_unix_seconds": 1700000000,
+    "period_ends_at_unix_seconds": 1800000000,
+    "explain": true
+  }
+  ```
+  - Works out of the box with RataHQ's built-in defaults (`ratahq-trust-defaults/1`), using the application's platform handle as default anchor and verifier.
+  - **Read `abstentions` FIRST:** An abstention (`no-platform-attestation`, `no-evidence`, `insufficient-evidence`, `release-unavailable`, `resource-budget-exceeded`, etc.) withholds numeric values. Never render a withheld value as `0` or distrust.
+  - **Founding Law 8 (Cross-Application Bootstrap Transition):** Borrowed cross-application trust decays deterministically as direct local experience grows (`borrowed_factor`: `1/2 -> 1/4 -> 1/10`). Inspect `sources` and `is_platform` lineage; never merge trust opinion with direct-evidence projection into one score.
+
+### Business History
+- `POST /api/v1/history` and `POST /api/v1/history/detail` (read-only POSTs, no `Idempotency-Key`): scope-bound cursor pagination over committed business events.
+
+---
+
+## 4. Official SDK Quickstarts
+
+### TypeScript / Node.js 22+ (`sdk/typescript`)
+```ts
+import { Credential, RatahqClient, signEvidenceRecord } from "@ratahq/consumer-sdk";
+
+const credential = Credential.load("/run/secrets/ratahq-consumer.json");
+const client = new RatahqClient({ origin: "https://ratahq.internal", credential });
+
+const { result: { membership_handle } } = await client.enrolMember("member-042");
+const { result: { platform_handle } } = await client.getPlatformHandle();
+const opinion = await client.getTrustOpinion({
+  subject: membership_handle,
+  context_id: "marketplace-fulfillment",
+  view: "community",
+  owner_presentation_grant_id: grantId,
+  purpose: "living_record",
+  recipient: "app-consumer",
+  period_starts_at_unix_seconds: periodStart,
+  period_ends_at_unix_seconds: periodEnd,
+});
+```
+
+### Python 3.12+ (`sdk/python`)
+```python
+from ratahq_consumer import Credential, RatahqClient, sign_evidence_record
+
+credential = Credential.load("/run/secrets/ratahq-consumer.json")
+client = RatahqClient(origin="https://ratahq.internal", credential=credential)
+
+handle = client.enrol_member("member-042")["result"]["membership_handle"]
+platform_handle = client.get_platform_handle()["result"]["platform_handle"]
+opinion = client.get_trust_opinion({
+    "subject": handle,
+    "context_id": "marketplace-fulfillment",
+    "view": "community",
+    "owner_presentation_grant_id": grant_id,
+    "purpose": "living_record",
+    "recipient": "app-consumer",
+    "period_starts_at_unix_seconds": period_start,
+    "period_ends_at_unix_seconds": period_end,
+})
+```
+
+### Elixir (`sdk/elixir`)
+```elixir
+{:ok, creds} = RatahqConsumer.Credentials.load("/run/secrets/ratahq-consumer.json")
+{:ok, session} = RatahqConsumer.Session.start_link(
+  origin: "https://ratahq.internal",
+  credentials: creds,
+  cacertfile: "/etc/ratahq/edge-root.crt"
+)
+{:ok, %{"result" => %{"membership_handle" => handle}}} =
+  RatahqConsumer.Session.enrol_member(session, "member-042",
+    idempotency_key: RatahqConsumer.Session.idempotency_key()
+  )
+{:ok, opinion} = RatahqConsumer.Session.get_trust_opinion(session, %{
+  "subject" => handle,
+  "context_id" => "marketplace-fulfillment",
+  "view" => "community",
+  "owner_presentation_grant_id" => grant_id,
+  "purpose" => "living_record",
+  "recipient" => "app-consumer",
+  "period_starts_at_unix_seconds" => period_start,
+  "period_ends_at_unix_seconds" => period_end
+})
+```
+
+### Rust (`engine/ratahq-consumer-client` & `ratahq-consumer`)
+```sh
+ratahq-consumer key generate --client-id client-app --key-id key-1 --out consumer.json
+ratahq-consumer submit-typed-claim ...
+ratahq-consumer submit-lifecycle-event ...
+ratahq-consumer sign-evidence-record ...
+ratahq-consumer submit-evidence-record ...
+ratahq-consumer get-passport-projection ...
+```
+
+---
+
+## 5. Closed Error Registry (`problem-types.json`)
+
+All failures return `application/problem+json` with `type`, `title`, `status`, `code`, `detail`, and `request_id`.
+
+Common consumer & auth codes:
+- Auth / capacity (collapsed non-enumerating): `invalid-client` (401), `invalid-token` (401), `access_token_scope_insufficient` (403), `access-denied` (403), `workload_authority_revoked`, `workload_authority_stale`, `assertion-replay-capacity-exhausted` (429), `access-token-capacity-exhausted` (429).
+- Request / idempotency: `malformed-request` (400), `unsupported-media-type` (415), `payload-too-large` (413), `input-bound-exceeded`, `idempotency-key-invalid` (422), `idempotency-conflict` (409), `idempotency-window-stale`.
+- Claims & lifecycle: `typed-claim-invalid`, `claim-conflict`, `claim-not-found`, `lifecycle-event-conflict`, `lifecycle-transition-invalid`, `participation-epoch-mismatch`.
+- Memberships & Passport: `membership-not-admitted` (422), `owner-presentation-refused`, `owner-presentation-revision`, `owner-presentation-capacity`, `projection-refused`, `derivation-refused`, `contextual-evidence-unconfigured`.
+- Evidence intake: `evidence-record-invalid`, `evidence-signature-refused`, `evidence-scope-refused`, `evidence-record-not-found` (collapsed), `evidence-record-conflict`, `evidence-transition-forbidden`, `evidence-unavailable`.
+- Registration & operations: `registration-request-invalid`, `registration-decision-conflict` (409), `registration-queue-exhausted`, `registration-capacity-exhausted` (503), `operation-not-found` (collapsed), `dependency-unavailable` (503).
+
+---
+
+## 6. Offline Trust Math & LLM Parameter Advisor (`ratahq-cli`)
+
+`ratahq-cli` is the offline operator and trust-math tool (distinct from `ratahq-consumer`). It grants no authority and mutates no live state.
+
+```sh
+# 1. Export PII-free AreaHealthSnapshot (ratahq-trust-health/1)
+ratahq-cli trust-health --input area-request.json > health.json
+
+# 2. Run 6-scenario deterministic adversarial & fairness suite
+#    (honest_newcomer_growth, sybil_ring_attack, sleeper_agent_activation,
+#     reciprocal_collusion, anchor_capture_bound, cross_app_bootstrap_transition)
+ratahq-cli trust-simulate [--params params.json] > sim.json
+
+# 3. Evaluate an LLM TrustParameterProposal (ratahq-trust-proposal/1) via shadow-diff
+ratahq-cli trust-shadow-diff --input area-request.json --proposal proposal.json > diff.json
+```
+- `ShadowDiffReport` (`ratahq-trust-shadow-diff/1`) always carries `governance_gate.auto_apply_permitted: false` and `governance_gate.requires_governor_signature: true`.
+- Operators can also run all three evaluations interactively in `/operator` under the **LLM Advisor & Simulation Lab** tab (`POST /operator/trust-advisor/{simulate,health,shadow-diff}`).
+
+---
+
+## 7. Browser Agent Control (WebMCP & `window.__ratahqAgent`)
+
+Every RataHQ web surface (`/`, `/workbench`, `/join`, `/consumer`, `/operator`, `/me`) exposes `@ui-sdk/react` agent tooling over WebMCP (`navigator.modelContext`) and `window.__ratahqAgent`:
+- `window.__ratahqAgent.snapshot()` returns the structured tree of labeled controls and current state.
+- `window.__ratahqAgent.act(step)` switches tabs, fills drafts, and runs read-only queries/simulations.
+- Controls with `data-agent-confirm` require explicit human approval via an accessible confirmation dialog before executing.
+- Inputs with `data-agent-secret` (credentials, tokens) and regions with `data-agent-hidden` (recovery codes, newly generated seeds) are never exposed to `snapshot()`.

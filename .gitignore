@@ -31,3 +31,7 @@ WATCHDOG.yml
 .bb/
 .omp/
 graft/
+
+# Web frontend dependencies and Vite cache.
+web/node_modules/
+web/.vite/

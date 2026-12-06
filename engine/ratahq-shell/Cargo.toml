@@ -16,6 +16,7 @@ path = "src/main.rs"
 [dependencies]
 ratahq-contract.workspace = true
 ratahq-consumer-client = { path = "../ratahq-consumer-client" }
+ratahq-engine = { path = "../ratahq-engine" }
 ratahq-telemetry.workspace = true
 axum.workspace = true
 base64.workspace = true

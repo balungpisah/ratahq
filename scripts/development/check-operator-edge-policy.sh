@@ -99,6 +99,12 @@ fi
 
 expect_status 200 "$(request console GET /operator)" console
 expect_content_type text/html console
+expect_status 200 "$(request stylesheet GET /static/ratahq.css)" stylesheet
+expect_content_type text/css stylesheet
+expect_status 200 "$(request runtime GET /static/runtime.js)" runtime
+expect_content_type application/javascript runtime
+expect_status 200 "$(request signing GET /static/signing.js)" signing
+expect_content_type application/javascript signing
 expect_status 200 "$(request javascript GET /static/operator.js)" javascript
 expect_content_type application/javascript javascript
 
@@ -109,6 +115,10 @@ if ! grep -q '"sso_available":' "$tmp_dir/session.body"; then
     printf 'OPERATOR_EDGE_POLICY_REFUSED: session 401 lacks sso_available\n' >&2
     exit 1
 fi
+
+# Trust advisor endpoints require operator authentication.
+expect_status 401 "$(request advisor_sim POST /operator/trust-advisor/simulate '{}')" advisor_sim
+expect_problem_code invalid-token advisor_sim
 
 # An empty object is not the declared login shape: the shell refuses locally.
 expect_status 400 "$(request login POST /operator/session '{}')" login

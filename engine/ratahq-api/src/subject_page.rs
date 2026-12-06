@@ -67,7 +67,28 @@ mod tests {
             .unwrap_or("");
         assert!(csp.contains("style-src 'self'"), "{csp}");
         assert!(!csp.contains("unsafe"), "{csp}");
-        assert!(ME_HTML.contains(r#"<link rel="stylesheet" href="/static/me.css">"#));
-        assert!(ME_JS.contains(r#""recovery-codes":"#));
+        assert!(
+            ME_HTML.contains(r#"<meta property="csp-nonce""#),
+            "me.html must declare <meta property=\"csp-nonce\" for @ui-sdk CSSOM styles"
+        );
+        assert!(ME_HTML.contains(r#"/static/me.css"#));
+        assert!(ME_HTML.contains(r#"/static/me.js"#));
+        assert!(
+            !ME_HTML.contains("<style"),
+            "me.html must contain zero inline <style> tags"
+        );
+        assert!(
+            !ME_HTML.contains("style=\""),
+            "me.html must contain zero inline style attributes"
+        );
+        // Every <script tag in me.html must carry an external src= attribute.
+        for chunk in ME_HTML.split("<script").skip(1) {
+            let tag_end = chunk.find('>').unwrap_or(chunk.len());
+            let open_tag = &chunk[..tag_end];
+            assert!(
+                open_tag.contains("src="),
+                "inline <script> tag found in me.html: <script{open_tag}>"
+            );
+        }
     }
 }

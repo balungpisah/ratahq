@@ -177,10 +177,10 @@
 		reverse_proxy ratahq:8791
 	}
 
-	# First-binding invitations: the application's own workload credential (owner decision 1).
+	# First-binding invitations and two-sided claim links: the application's own workload credential.
 	@membership_invitation {
 		method POST
-		path_regexp membership_invitation ^/api/v1/memberships/[^/]+/invitations$
+		path_regexp membership_invitation ^/api/v1/memberships/[^/]+/(invitations|claim-links)$
 	}
 	handle @membership_invitation {
 		reverse_proxy ratahq:8791
@@ -217,7 +217,7 @@
 
 	@public_read {
 		method GET
-		path / /join /consumer /consumer/config /static/*
+		path / /join /consumer /consumer/config /llms.txt /llms-full.txt /static/*
 	}
 	handle @public_read {
 		reverse_proxy shell:8890
@@ -244,7 +244,7 @@
 	# body a valid double-quoted Caddyfile string.
 	handle {
 		header Content-Type "text/html; charset=utf-8"
-		respond "<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>Not available here · RataHQ</title><link rel=stylesheet href='/static/app.css'></head><body class=landing><main><section class=hero><div class=hero-copy><h1>Not available here.</h1><p class=lede>This address serves the landing page, join, and console. The workbench stays on the private network.</p><p class=hero-ctas><a class='primary-action aligned-action landing-cta' href='/'>Back to the landing page</a></p></div></section></main></body></html>" 404
+		respond "<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>Not available here · RataHQ</title><link rel=stylesheet href='/static/ratahq.css'></head><body class=landing><main><section class=hero><div class=hero-copy><h1>Not available here.</h1><p class=lede>This address serves the landing page, join, and console. The workbench stays on the private network.</p><p class=hero-ctas><a class='primary-action aligned-action landing-cta' href='/'>Back to the landing page</a></p></div></section></main></body></html>" 404
 	}
 }
 
@@ -272,7 +272,7 @@
 
 	@subject_document {
 		method GET
-		path /me /static/me.js /api/v1/subject/login/callback /api/v1/subject/session /api/v1/subject/record /api/v1/subject/bindings
+		path /me /static/me.js /static/me.css /api/v1/subject/login/callback /api/v1/subject/session /api/v1/subject/record /api/v1/subject/bindings /api/v1/subject/grants
 	}
 	handle @subject_document {
 		reverse_proxy ratahq:8791
@@ -280,9 +280,25 @@
 
 	@subject_write {
 		method POST
-		path /api/v1/subject/login /api/v1/subject/invitations/redeem /api/v1/subject/logout /api/v1/subject/step-up /api/v1/subject/bindings/link /api/v1/subject/bindings/unlink /api/v1/subject/memberships/current/leave /api/v1/subject/memberships/current/close-departure /api/v1/subject/recovery-codes /api/v1/subject/recovery/attempts /api/v1/subject/recovery/contest
+		path /api/v1/subject/login /api/v1/subject/invitations/redeem /api/v1/subject/logout /api/v1/subject/step-up /api/v1/subject/bindings/link /api/v1/subject/bindings/unlink /api/v1/subject/memberships/current/leave /api/v1/subject/memberships/current/close-departure /api/v1/subject/recovery-codes /api/v1/subject/recovery/attempts /api/v1/subject/recovery/contest /api/v1/subject/claims/accept /api/v1/subject/grants
 	}
 	handle @subject_write {
+		reverse_proxy ratahq:8791
+	}
+
+	@subject_claim_contest {
+		method POST
+		path_regexp subject_claim_contest ^/api/v1/subject/claims/.+/contest$
+	}
+	handle @subject_claim_contest {
+		reverse_proxy ratahq:8791
+	}
+
+	@subject_grant_commands {
+		method POST
+		path_regexp subject_grant_commands ^/api/v1/subject/grants/[^/]+/(narrow|withdraw)$
+	}
+	handle @subject_grant_commands {
 		reverse_proxy ratahq:8791
 	}
 
@@ -321,7 +337,7 @@ shell.{$DEVELOPMENT_DOMAIN} {
 
 	@browser_read {
 		method GET
-		path / /workbench /join /consumer /consumer/config /static/* /healthz /readyz
+		path / /workbench /join /consumer /consumer/config /llms.txt /llms-full.txt /static/* /healthz /readyz
 	}
 	handle @browser_read {
 		reverse_proxy shell:8890
@@ -419,7 +435,7 @@ shell.{$DEVELOPMENT_DOMAIN} {
 
 	@operator_doc {
 		method GET
-		path /operator /static/operator.js /static/crypto.js /static/ui.js /static/app.css /healthz /readyz
+		path /operator /static/ratahq.css /static/runtime.js /static/signing.js /static/operator.js /healthz /readyz
 	}
 
 	handle @operator_doc {
@@ -524,6 +540,15 @@ shell.{$DEVELOPMENT_DOMAIN} {
 	}
 
 	handle @operator_registration_decision {
+		reverse_proxy ratahq:8890
+	}
+
+	@operator_trust_advisor {
+		method POST
+		path /operator/trust-advisor/simulate /operator/trust-advisor/health /operator/trust-advisor/shadow-diff
+	}
+
+	handle @operator_trust_advisor {
 		reverse_proxy ratahq:8890
 	}
 
