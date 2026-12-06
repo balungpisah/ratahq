@@ -15,31 +15,9 @@ the authoritative file rather than duplicating it.
 | Changing engine behavior | [architecture](architecture.md) → [`engine/`](../engine/) |
 | Measuring runtime performance | [performance measurement](performance-measurement.md) → disposable comparisons and attribution |
 | Reviewing readiness claims | [governance](governance.md) → [`operations/production-admission/`](../operations/production-admission/) |
+| Tuning trust parameters & scheduled LLM analysis | [LLM parameter advisor](llm-parameter-advisor.md) → offline `ratahq-cli` diagnostics and shadow diffs |
 | Tracing why a rule exists | [`knowledge/index.md`](../knowledge/index.md) (the OKF 0.2 bundle) |
 | Onboarding an AI agent | [`AGENTS.md`](../AGENTS.md) — canonical entry point |
-
-The [2026-10-24 delivery and performance assessment](../readiness-evidence/verification-layered-test-evidence/2026-10-24-debt-followup/assessment.md)
-records the initial local checks, comparative results, remote CI failures and deployment requirements.
-The [publication addendum](../readiness-evidence/verification-layered-test-evidence/2026-10-24-debt-publication/README.md)
-records subsequent authorization, PR publication and the CI host-security review.
-The [local verification addendum](../readiness-evidence/verification-layered-test-evidence/2026-10-24-debt-local-ci/README.md)
-records independent cloud-machine checks, the named-test gate fix and retained failed attempts.
-The [write-performance assessment](../readiness-evidence/verification-layered-test-evidence/2026-10-24-write-attribution/assessment.md)
-records subsequent controlled saturation and paced comparisons, database attribution, rejected experiments
-and the unresolved saturated mixed-write tail. Its [evidence bundle](../readiness-evidence/verification-layered-test-evidence/2026-10-24-write-attribution/README.md)
-retains every completed trial, interrupted attempt, source identity and checksum.
-The [mixed-write root-cause investigation](../readiness-evidence/verification-layered-test-evidence/2026-10-24-mixed-write-root-cause/assessment.md)
-adds writer queue/wake and transaction-boundary diagnostics, independent native
-SQL/HTTP probes, controlled interventions and fresh comparison results. Its
-[evidence guide](../readiness-evidence/verification-layered-test-evidence/2026-10-24-mixed-write-root-cause/README.md)
-includes source identities, all paired losses and the separate CI advisory blocker.
-The [write-stall resolution assessment](../readiness-evidence/verification-layered-test-evidence/2026-10-24-write-stall-resolution/assessment.md)
-records the adopted batched-write/shared-read implementation, passing original
-and current ordinary comparisons, every retained loss and remaining attribution
-limits. Its [portable evidence guide](../readiness-evidence/verification-layered-test-evidence/2026-10-24-write-stall-resolution/README.md)
-includes checksum verification, source identities and the disclosed profiling-screen
-decision. The dependency exception remains documented as an exposure review,
-not a patched cryptographic library; remote CI and deployment are separate evidence layers.
 
 ## The repository map, once
 
@@ -48,8 +26,9 @@ not a patched cryptographic library; remote CI and deployment are separate evide
   and the engine with its evidence-flow trust calculation). All runtime behavior.
 - [`api/`](../api/) — the versioned public contract: OpenAPI, schemas, fixtures, problem
   registry. The single source of truth for integrators.
-- [`sdk/`](../sdk/) — consumer client libraries (`elixir/` is the first-party Elixir client;
-  the Rust client is `engine/ratahq-consumer-client`).
+- [`sdk/`](../sdk/) — first-party consumer client libraries: Elixir ([`sdk/elixir/`](../sdk/elixir/)),
+  TypeScript/Node.js ([`sdk/typescript/`](../sdk/typescript/)), and Python ([`sdk/python/`](../sdk/python/));
+  the Rust client and CLI live in [`engine/ratahq-consumer-client/`](../engine/ratahq-consumer-client/).
 - [`deploy/`](../deploy/) — compose/Caddy/Kubernetes/OpenTofu for the development host.
 - [`operations/`](../operations/) — runbooks and the production-admission evidence packet.
 - [`knowledge/`](../knowledge/) — the OKF 0.2 knowledge bundle: concepts, ontology, prior art.
@@ -78,3 +57,28 @@ not a patched cryptographic library; remote CI and deployment are separate evide
   their sentences as product-state prose. `scripts/check_markdown_links.py`
   (run by `scripts/test_all_gates.sh`) refuses broken relative links and any
   new absolute local-path links outside hash-pinned `knowledge/references/`.
+
+## Historical assessments
+
+The [2026-10-24 delivery and performance assessment](../readiness-evidence/verification-layered-test-evidence/2026-10-24-debt-followup/assessment.md)
+records the initial local checks, comparative results, remote CI failures and deployment requirements.
+The [publication addendum](../readiness-evidence/verification-layered-test-evidence/2026-10-24-debt-publication/README.md)
+records subsequent authorization, PR publication and the CI host-security review.
+The [local verification addendum](../readiness-evidence/verification-layered-test-evidence/2026-10-24-debt-local-ci/README.md)
+records independent cloud-machine checks, the named-test gate fix and retained failed attempts.
+The [write-performance assessment](../readiness-evidence/verification-layered-test-evidence/2026-10-24-write-attribution/assessment.md)
+records subsequent controlled saturation and paced comparisons, database attribution, rejected experiments
+and the unresolved saturated mixed-write tail. Its [evidence bundle](../readiness-evidence/verification-layered-test-evidence/2026-10-24-write-attribution/README.md)
+retains every completed trial, interrupted attempt, source identity and checksum.
+The [mixed-write root-cause investigation](../readiness-evidence/verification-layered-test-evidence/2026-10-24-mixed-write-root-cause/assessment.md)
+adds writer queue/wake and transaction-boundary diagnostics, independent native
+SQL/HTTP probes, controlled interventions and fresh comparison results. Its
+[evidence guide](../readiness-evidence/verification-layered-test-evidence/2026-10-24-mixed-write-root-cause/README.md)
+includes source identities, all paired losses and the separate CI advisory blocker.
+The [write-stall resolution assessment](../readiness-evidence/verification-layered-test-evidence/2026-10-24-write-stall-resolution/assessment.md)
+records the adopted batched-write/shared-read implementation, passing original
+and current ordinary comparisons, every retained loss and remaining attribution
+limits. Its [portable evidence guide](../readiness-evidence/verification-layered-test-evidence/2026-10-24-write-stall-resolution/README.md)
+includes checksum verification, source identities and the disclosed profiling-screen
+decision. The former `crypto-bigint` advisory (`RUSTSEC-2026-0387`) has since been resolved by
+upgrading to `crypto-bigint` `0.7.11`; remote CI and deployment remain separate evidence layers.

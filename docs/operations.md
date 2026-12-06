@@ -10,7 +10,7 @@
 | Custody and host access rules | [development-host-custody](../operations/development-host-custody.md) |
 | Rollback and what is deliberately hard to delete | [rollback-and-deletion-limits](../operations/rollback-and-deletion-limits.md) |
 | Admission evidence packet + validator | [`operations/production-admission/`](../operations/production-admission/) |
-| CI runner isolation | [ci-runner-isolation](../operations/ci-runner-isolation.md) |
+| CI verification & runner isolation | [ci-runner-isolation](../operations/ci-runner-isolation.md) — verification runs on fresh, disposable public GitHub-hosted `ubuntu-24.04` runners ([`verification.yml`](../.github/workflows/verification.yml)) with read-only `contents` scope |
 
 ## Live surfaces on the development host
 

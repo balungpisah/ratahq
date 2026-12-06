@@ -1,5 +1,7 @@
 # RataHQ
 
+[![Verification](https://github.com/balungpisah/ratahq/actions/workflows/verification.yml/badge.svg)](https://github.com/balungpisah/ratahq/actions/workflows/verification.yml)
+
 RataHQ combines an [OKF 0.2 knowledge bundle](knowledge/index.md) with a Rust 2024 modular-monolith implementation in [`engine/`](engine/). Rust 1.97.1 is pinned in both Cargo roots and in the container build. PostgreSQL is the authoritative persistence implementation, and the supported consumer API is packaged by the root [`Dockerfile`](Dockerfile) with Kubernetes manifests under [`deploy/kubernetes/`](deploy/kubernetes/).
 
 This is an integrated local release candidate, not a production-readiness claim. Production admission accepts owner-delegated AI review; external assurance is optional. Deployment, monitoring, operational ownership, and actual review evidence remain required.
@@ -13,6 +15,15 @@ Key distinctions:
 - ontology constrains where trust may travel, while propagation estimates how far;
 - anchors and mappings are governed, versioned, and contestable; and
 - portable trust helps a relationship begin, then yields to sufficient direct experience.
+
+## How it works
+
+1. **Enrol a member** — your backend calls `POST /api/v1/memberships` with an application-local `account_ref` and a fresh `Idempotency-Key` header, receiving a scoped `membership_handle` backed by an authority row and MAC-authenticated receipt.
+2. **Submit signed evidence** — your workload signs canonical contribution records (`POST /api/v1/evidence/records`) and lifecycle transitions (`POST /api/v1/evidence/transitions`) with its registered Ed25519 key at its current key epoch.
+3. **Read a live contextual trust opinion** — your backend calls `POST /api/v1/passport/trust-opinion` for a specific `(subject, context_id, view)` under an active presentation grant, reading `abstentions` before any number.
+
+- **End-person control (`/me`)** — people claim their membership through a two-sided OIDC ceremony, inspect their record, manage presentation grants, and control cross-app trust portability without exposing a universal score.
+- **Offline LLM-assisted parameter tuning** — operators and governors inspect graph health, simulate candidate parameters, and run shadow comparisons offline with `ratahq-cli` (`trust-health`, `trust-simulate`, `trust-shadow-diff`); see [`docs/llm-parameter-advisor.md`](docs/llm-parameter-advisor.md).
 
 Validate the bundle with:
 
@@ -35,7 +46,7 @@ directory is, so you can skip what you do not need.
 | [`docs/`](docs/index.md) | The documentation wiki — curated reading paths for operators, integrators, and reviewers | You want the map before the territory |
 | [`engine/`](engine/) | The Rust 2024 modular monolith. All runtime behaviour lives here. | You are changing how RataHQ works |
 | [`api/`](api/) | The versioned public consumer contract: OpenAPI plus request/response fixtures | You are integrating against RataHQ |
-| [`sdk/`](sdk/) | Consumer client libraries (`elixir/` is the first-party Elixir client; the Rust client lives in `engine/ratahq-consumer-client`) | You are writing a consumer integration |
+| [`sdk/`](sdk/) | First-party consumer client libraries: Elixir ([`sdk/elixir/`](sdk/elixir/)), TypeScript/Node.js ([`sdk/typescript/`](sdk/typescript/)), and Python ([`sdk/python/`](sdk/python/)); the Rust client and CLI live in [`engine/ratahq-consumer-client/`](engine/ratahq-consumer-client/) | You are writing a consumer integration |
 | [`knowledge/`](knowledge/) | The OKF 0.2 knowledge bundle — the concepts, ontology and prior art the engine implements | You want to know *why* a rule exists |
 | [`scripts/`](scripts/) | Every executable gate and check. The aggregates named above live here | You are running verification |
 | [`deploy/`](deploy/) | Compose, Caddy, Kubernetes and OpenTofu for the development host | You are deploying or changing infrastructure |
@@ -46,13 +57,11 @@ directory is, so you can skip what you do not need.
 | [`readiness-evidence/`](readiness-evidence/) | Recorded outputs backing readiness claims | You are verifying an evidence citation |
 
 Start with [`engine/`](engine/) and [`api/`](api/) for the software, [`knowledge/`](knowledge/)
-for the ideas, and [`audit/README.md`](audit/README.md) for the dated audit index — the newest
-open-work record is
-[`audit/2026-09-29/browser-resweep/REPORT.md`](audit/2026-09-29/browser-resweep/REPORT.md).
+for the ideas, and [`audit/README.md`](audit/README.md) for the dated audit index.
 [`docs/`](docs/) is the navigation layer; dated phase records live under
 [`docs/records/`](docs/records/). The loose root files (`GATES.md`, `PLAN.md`) belong to the
 closed OKF 0.2 conceptual-foundation phase and stay at the root because checkers resolve them
-by path — check each file's header for its status, and trust the audit index for open work.
+by path — check each file's header for its status, and consult the audit index for dated records.
 
 **AI agents:** [`AGENTS.md`](AGENTS.md) is the canonical entry point — persona-based
 reading paths (integrate / operate / change) plus the hard rules an automated reader
@@ -90,10 +99,15 @@ records it.
 
 ## Status and license
 
-This is a local release candidate, not a production-readiness claim. Open work is tracked in
-the dated audit records indexed at [`audit/README.md`](audit/README.md); the newest is
-[`audit/2026-09-29/browser-resweep/REPORT.md`](audit/2026-09-29/browser-resweep/REPORT.md).
-The 2026-09-05 remediation ledger closed on 2026-09-08.
+This is an integrated release candidate, not a production-readiness claim: deployment, monitoring,
+operational ownership, and candidate-bound admission evidence remain required before claiming
+production readiness. The public repository runs its full verification suite on GitHub-hosted
+`ubuntu-24.04` runners ([`verification.yml`](.github/workflows/verification.yml)) and ships
+authority rows with MAC-authenticated receipts and history, keyset-paginated evidence queries,
+the two-sided OIDC `/me` claim ceremony, cross-app trust portability, four first-party consumer
+SDKs (Rust, Elixir, TypeScript/Node.js, Python), and offline LLM-assisted parameter analysis
+([`docs/llm-parameter-advisor.md`](docs/llm-parameter-advisor.md)). Dated historical audit and
+remediation records are indexed at [`audit/README.md`](audit/README.md).
 
 Licensed under the Apache License 2.0 — see [`LICENSE`](LICENSE). Apache-2.0 permits use,
 modification and redistribution, including commercially, provided the license and any notices

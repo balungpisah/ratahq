@@ -32,6 +32,14 @@ shortest correct path: credential file (`client_id`, `key_id`, Ed25519
   `:crypto`/`:json` plus Mint as the only hex dependency for HTTP transport.
   [`live_smoke.exs`](../sdk/elixir/live_smoke.exs) proves the ceremony against
   a live deployment.
+- **TypeScript / Node.js** — [`sdk/typescript`](../sdk/typescript/): zero-dependency
+  ESM client with TypeScript declarations for Node.js 22+ (native `node:crypto`
+  Ed25519 and native `fetch`), enforcing `0600` credential custody, strict
+  `Idempotency-Key` discipline, and canonical evidence signing.
+- **Python** — [`sdk/python`](../sdk/python/): Python 3.12+ client using stdlib
+  `urllib.request` for HTTP and `cryptography` for Ed25519 signing, with `0600`
+  credential custody, strict `Idempotency-Key` discipline, and canonical
+  evidence signing.
 - **Anything else** — generate transport from `openapi.json`; the only
   non-obvious part is ~30 lines of assertion signing.
 

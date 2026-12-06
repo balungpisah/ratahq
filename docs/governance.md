@@ -45,6 +45,20 @@ non-circular wiring; `scripts/test_all_gates.sh` runs the aggregate. Gates
 answer "was this claimed property checked, when, by what" — not "is the code
 good".
 
+## Trust parameter governance and offline analysis
+
+Live trust opinions serve RataHQ's built-in defaults (`ratahq-trust-defaults/1`) unless a tenant's
+continuity governor signs an explicit per-context release override (`ratahq-trust-release/1`).
+Before proposing or signing parameter changes, operators and governors can run offline analysis
+with `ratahq-cli`:
+
+- `ratahq-cli trust-health` — inspect trust-graph diagnostics, abstention rates, and structural health.
+- `ratahq-cli trust-simulate` — evaluate candidate parameter sets offline against recorded evidence.
+- `ratahq-cli trust-shadow-diff` — compare baseline and candidate trust opinions before release.
+
+See [LLM parameter advisor](llm-parameter-advisor.md) for the offline analysis workflow and
+scheduled LLM-assisted review discipline.
+
 ## Contributing and security policy
 
 [`CONTRIBUTING.md`](../CONTRIBUTING.md) — external code contributions are not

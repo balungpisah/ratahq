@@ -64,6 +64,12 @@ knowing which ones you need. This is that map.
      `key generate`, `onboard`, `submit-typed-claim`, `submit-lifecycle-event`,
      `get-passport-projection`, `get-history`, `submit-evidence-record`,
      `submit-evidence-transition`, `sign-evidence-record`, …).
+   - **TypeScript / Node.js** — `sdk/typescript` (zero-dependency ESM + TypeScript
+     declarations for Node.js 22+, `Credential.load`, `RatahqClient`, canonical
+     evidence signing).
+   - **Python** — `sdk/python` (Python 3.12+ using stdlib `urllib.request` +
+     `cryptography`, `Credential.load`, `RatahqClient`, canonical evidence
+     signing).
    - **Anything else** — generate transport from `openapi.json`; the only
      hand-written part is ~30 lines of EdDSA assertion signing (see
      `GETTING-STARTED.md` Step 1).
@@ -75,12 +81,15 @@ knowing which ones you need. This is that map.
    every identifier starts `<application_id>:`. Clients: Rust
    `ConsumerClient::submit_evidence_record` / `submit_evidence_transition`
    (`sign_evidence_content`, `canonical_evidence_*_content`); Elixir
-   `Session.submit_evidence_record/2` / `submit_evidence_transition/2`.
+   `Session.submit_evidence_record/2` / `submit_evidence_transition/2`;
+   TypeScript `signEvidenceRecord` / `signEvidenceTransition`; Python
+   `sign_evidence_record` / `sign_evidence_transition`.
 6. **Reading a trust opinion** — `POST /api/v1/passport/trust-opinion`
    (`subject`, `context_id`, `view: community | personal`, `viewer` for
    personal, the passport grant coordinates, `explain`); authorized like the
    projection. Use Rust `ConsumerClient::get_trust_opinion` (also available on
-   `AssertionBearer`) or Elixir `Session.get_trust_opinion/2`. It works with
+   `AssertionBearer`), Elixir `Session.get_trust_opinion/2`, TypeScript
+   `RatahqClient.getTrustOpinion`, or Python `RatahqClient.get_trust_opinion`. It works with
    no configuration: RataHQ's built-in counting rules (`ratahq-trust-defaults/1`)
    serve any context that appears in the application's evidence; the
    application's own **platform handle** (`GET /api/v1/evidence/platform-handle`)
@@ -114,7 +123,10 @@ knowing which ones you need. This is that map.
    shared wire contract, canonical bytes, copy-on-write state, and the engine
    with its `trust` and `beta` modules). The trust math is specified in
    `docs/plans/2026-11-10-trust-math-v2.md`; `ratahq-cli trust --input <file>
-   [--exact] [--explain]` runs it offline on one self-contained request.
+   [--exact] [--explain]` runs it offline on one self-contained request, and
+   `ratahq-cli trust-health`, `trust-simulate`, and `trust-shadow-diff` run
+   offline graph diagnostics, candidate parameter simulation, and shadow
+   comparisons (see `docs/llm-parameter-advisor.md`).
 2. `engine/ratahq-shell/README.md` for the BFF/console surfaces.
 3. `scripts/verify.sh` is the gate entry point.
 4. `knowledge/` is *why* a rule exists (OKF 0.2 bundle, index-linted); cite it,
@@ -135,8 +147,8 @@ knowing which ones you need. This is that map.
 - **Audit/gates/readiness-evidence and `docs/records/` are append-only.** Cite
   by date; do not rewrite. Prose pins exist — check file headers for status.
 - **`ratahq-cli` ≠ `ratahq-consumer`.** The first is the engine's offline
-  operator tool (manifests/rosters/scores/`trust`); the second is the consumer client
-  binary. Do not conflate them in docs or code.
+  operator tool (manifests/rosters/scores/`trust`/`trust-health`/`trust-simulate`/`trust-shadow-diff`);
+  the second is the consumer client binary. Do not conflate them in docs or code.
 - **Never fabricate a trust release, anchors, verifiers or parameters.** The
   defaults are RataHQ's (`ratahq-trust-defaults/1`); an override is governance,
   signed by the tenant's continuity governor. Never invent anchor handles, and
