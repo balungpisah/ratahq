@@ -872,17 +872,15 @@ async fn proposal_refusals_carry_their_registered_codes() {
     // Replay and conflict on the decision.
     let refused = file_merge(&app, &first, "refuse-file").await;
     let refuse_path = format!("{IDENTITY}/merge-proposals/{refused}/refuse");
+    let refuse_body = decision("refuse-one");
     let (status, original) = send_raw(
         &app,
-        command_request(&refuse_path, decision("refuse-one"), &second),
+        command_request(&refuse_path, refuse_body.clone(), &second),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let (status, replay) = send_raw(
-        &app,
-        command_request(&refuse_path, decision("refuse-one"), &second),
-    )
-    .await;
+    let (status, replay) =
+        send_raw(&app, command_request(&refuse_path, refuse_body, &second)).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(replay, original);
     let (status, _, problem) = send(
