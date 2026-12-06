@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="description" content="Sign in to see your own RataHQ record, manage how you sign in, or leave an application.">
   <title>RataHQ · your record</title>
+  <link rel="stylesheet" href="/static/me.css">
 </head>
 <body class="workbench me-surface">
   <a class="skip-link" href="#main">Skip to your record</a>
@@ -48,8 +49,45 @@
     <section class="panel" id="me-record-panel" aria-labelledby="me-record-title" hidden>
       <h2 id="me-record-title">Your record</h2>
       <p class="muted">What this application has recorded about you, newest first. Each record
-        names where to contest it. Confidential records are shown only to you.</p>
+        names where to contest it, or you can contest it directly here. Confidential records are
+        shown only to you.</p>
       <div id="me-record"></div>
+      <div id="me-record-pagination" class="stack" hidden>
+        <button type="button" id="me-record-next">Next page</button>
+      </div>
+    </section>
+
+    <section class="panel" id="me-claim-panel" aria-labelledby="me-claim-title" hidden>
+      <h2 id="me-claim-title">Accept a claim link</h2>
+      <p class="muted">If a platform enrolled your account and gave you a single-use claim token,
+        enter it here to attach that membership to your RataHQ identity without changing its handle.
+        Requires a RataHQ-core sign-in.</p>
+      <form id="me-claim-form" class="stack" autocomplete="off">
+        <label>Claim token <input id="me-claim-token" name="claim_token" required maxlength="128" spellcheck="false"></label>
+        <button type="submit" id="me-claim-accept">Accept claim link</button>
+      </form>
+    </section>
+
+    <section class="panel" id="me-grants-panel" aria-labelledby="me-grants-title" hidden>
+      <h2 id="me-grants-title">Presentation grants</h2>
+      <p class="muted">Direct control over which recipients may read your record and for what period.
+        Creating a new grant asks you to confirm it is you first.</p>
+      <p id="me-grants-revision" class="muted"></p>
+      <ul id="me-grants-list"></ul>
+      <form id="me-grant-create" class="stack" autocomplete="off">
+        <label>Grant ID <input id="me-grant-id" name="grant_id" required maxlength="128" spellcheck="false"></label>
+        <label>Recipient <input id="me-grant-recipient" name="recipient" required maxlength="128" spellcheck="false"></label>
+        <label>Purpose
+          <select id="me-grant-purpose" name="purpose">
+            <option value="living_record">living_record</option>
+            <option value="standing_evidence">standing_evidence</option>
+            <option value="safety">safety</option>
+          </select>
+        </label>
+        <label>Period start (unix seconds) <input id="me-grant-start" name="start" type="number" required min="1"></label>
+        <label>Period end (unix seconds) <input id="me-grant-end" name="end" type="number" required min="1"></label>
+        <button type="submit" id="me-grant-submit">Create grant</button>
+      </form>
     </section>
 
     <section class="panel" id="me-signins-panel" aria-labelledby="me-signins-title" hidden>

@@ -218,7 +218,7 @@
                 </div>
                 <div class="field">
                   <label for="consumer-guided-context">Context reference</label>
-                  <input id="consumer-guided-context" type="text" autocomplete="off" spellcheck="false" maxlength="512" placeholder="integration-001">
+                  <input id="consumer-guided-context" type="text" autocomplete="off" spellcheck="false" maxlength="512" placeholder="Paste context_ref from provisioning">
                 </div>
                 <button id="consumer-guided-apply" class="secondary-action aligned-action" type="button">Apply guided fields to JSON</button>
                 <p class="field-note">Enter the membership handle from trusted provisioning, not a workload client ID. Self-declarations use that same handle as actor. Text limits count UTF-8 bytes; context references allow at most 512 bytes. Extra JSON properties remain in place.</p>
@@ -323,7 +323,7 @@
               <div class="consumer-form-grid">
                 <div class="field">
                   <label for="consumer-event-actor">Actor</label>
-                  <input id="consumer-event-actor" type="text" autocomplete="off" spellcheck="false" maxlength="128" placeholder="subject-001">
+                  <input id="consumer-event-actor" type="text" autocomplete="off" spellcheck="false" maxlength="128" placeholder="32-hex membership handle">
                 </div>
                 <div class="field">
                   <label for="consumer-event-occurred">Occurred on <span>(UTC)</span></label>
@@ -536,6 +536,108 @@
         </form>
       </div>
     </div>
+
+    <section id="consumer-extended-surface" class="panel" aria-labelledby="consumer-extended-title">
+      <header class="section-heading">
+        <p class="section-label">Workload surface · Extended operations</p>
+        <h2 id="consumer-extended-title">Memberships, evidence, grants, and trust opinions</h2>
+        <p>Every action below signs a fresh one-use assertion from the unlocked credential in memory.</p>
+      </header>
+
+      <div class="consumer-form-grid">
+        <section class="panel" aria-labelledby="consumer-memberships-title">
+          <h3 id="consumer-memberships-title">Memberships</h3>
+          <form id="consumer-enrol-form" novalidate>
+            <div class="field">
+              <label for="consumer-member-account-ref">Local account reference</label>
+              <input id="consumer-member-account-ref" type="text" autocomplete="off" spellcheck="false" maxlength="128" placeholder="member-local-id">
+            </div>
+            <button id="consumer-enrol-submit" class="secondary-action" type="submit">Enrol member</button>
+          </form>
+          <form id="consumer-member-inspect-form" novalidate>
+            <div class="field">
+              <label for="consumer-member-handle">Membership handle (32 hex)</label>
+              <input id="consumer-member-handle" type="text" autocomplete="off" spellcheck="false" maxlength="32" placeholder="32-hex membership handle">
+            </div>
+            <button id="consumer-member-inspect-submit" class="secondary-action" type="submit">Inspect membership</button>
+          </form>
+          <div id="consumer-member-result" class="result-panel" aria-live="polite" aria-atomic="true"></div>
+        </section>
+
+        <section class="panel" aria-labelledby="consumer-platform-handle-title">
+          <h3 id="consumer-platform-handle-title">Platform handle</h3>
+          <p class="field-note">Reads this application's derived platform handle from <code>GET /api/v1/evidence/platform-handle</code>.</p>
+          <button id="consumer-platform-handle-load" class="secondary-action" type="button">Read platform handle</button>
+          <div id="consumer-platform-handle-result" class="result-panel" aria-live="polite" aria-atomic="true"></div>
+        </section>
+      </div>
+
+      <section class="panel" aria-labelledby="consumer-evidence-title">
+        <h3 id="consumer-evidence-title">Evidence records &amp; transitions</h3>
+        <p class="field-note">Paste an unsigned evidence record (<code>{kind, content, provenance, authority, protected_references, retention}</code>) or transition (<code>{content, provenance}</code>) to sign in-browser with Ed25519, or paste an already-signed envelope.</p>
+        <form id="consumer-evidence-form" novalidate>
+          <div class="field">
+            <label for="consumer-evidence-route">Route</label>
+            <select id="consumer-evidence-route">
+              <option value="record">Evidence record (POST /api/v1/evidence/records)</option>
+              <option value="transition">Evidence transition (POST /api/v1/evidence/transitions)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="consumer-evidence-json">Evidence JSON</label>
+            <textarea id="consumer-evidence-json" rows="8" spellcheck="false" placeholder='{"kind":"assessment","content":{...},"provenance":{...},"authority":{...},"protected_references":[],"retention":"retained-until-expiry"}'></textarea>
+          </div>
+          <button id="consumer-evidence-submit" class="primary-action" type="submit">Sign &amp; submit evidence</button>
+        </form>
+        <div id="consumer-evidence-result" class="result-panel" aria-live="polite" aria-atomic="true"></div>
+      </section>
+
+      <section class="panel" aria-labelledby="consumer-grants-title">
+        <h3 id="consumer-grants-title">Passport grants</h3>
+        <p class="field-note">Register, inspect, withdraw, supersede, or narrow an owner presentation grant.</p>
+        <form id="consumer-grant-form" novalidate>
+          <div class="consumer-form-grid">
+            <div class="field">
+              <label for="consumer-grant-action">Action</label>
+              <select id="consumer-grant-action">
+                <option value="register">Register grant</option>
+                <option value="inspect">Inspect grant</option>
+                <option value="withdraw">Withdraw grant</option>
+                <option value="supersede">Supersede grant</option>
+                <option value="narrow">Narrow grant</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="consumer-grant-id">Owner presentation grant ID</label>
+              <input id="consumer-grant-id" type="text" autocomplete="off" spellcheck="false" maxlength="128" placeholder="22-128 URL-safe grant id">
+            </div>
+            <div class="field">
+              <label for="consumer-grant-subject">Subject handle (for inspect)</label>
+              <input id="consumer-grant-subject" type="text" autocomplete="off" spellcheck="false" maxlength="32" placeholder="32-hex membership handle">
+            </div>
+          </div>
+          <div class="field">
+            <label for="consumer-grant-json">Grant request JSON (ignored for inspect)</label>
+            <textarea id="consumer-grant-json" rows="6" spellcheck="false" placeholder='{"subject":"32-hex handle","purpose":"living_record","recipient":"...","period_starts_at_unix_seconds":0,"period_ends_at_unix_seconds":0}'></textarea>
+          </div>
+          <button id="consumer-grant-submit" class="secondary-action" type="submit">Run grant action</button>
+        </form>
+        <div id="consumer-grant-result" class="result-panel" aria-live="polite" aria-atomic="true"></div>
+      </section>
+
+      <section class="panel" aria-labelledby="consumer-trust-opinion-title">
+        <h3 id="consumer-trust-opinion-title">Live trust opinions</h3>
+        <p class="field-note">Reads <code>POST /api/v1/passport/trust-opinion</code> without an idempotency key. Abstentions withhold values and are never shown as zero.</p>
+        <form id="consumer-trust-opinion-form" novalidate>
+          <div class="field">
+            <label for="consumer-trust-opinion-json">Trust opinion request JSON</label>
+            <textarea id="consumer-trust-opinion-json" rows="6" spellcheck="false" placeholder='{"subject":"32-hex handle","context_id":"...","view":"community","owner_presentation_grant_id":"...","purpose":"living_record","recipient":"...","period_starts_at_unix_seconds":0,"period_ends_at_unix_seconds":0}'></textarea>
+          </div>
+          <button id="consumer-trust-opinion-submit" class="secondary-action" type="submit">Read trust opinion</button>
+        </form>
+        <div id="consumer-trust-opinion-result" class="result-panel" aria-live="polite" aria-atomic="true"></div>
+      </section>
+    </section>
   </main>
 
   <footer class="site-footer">

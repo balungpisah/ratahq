@@ -17,11 +17,9 @@
 //! portable claim. Duplicate delivery never creates duplicate influence: records sharing one
 //! upstream fact collapse to one dependency for later independence analysis.
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fmt,
-};
+use std::{collections::BTreeSet, fmt};
 
+use ratahq_state::{CowMap, CowSet, Depth};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -234,6 +232,10 @@ pub enum AssessmentMeaning {
     Observation,
     InferredCapability,
     CollaborationWillingness,
+    /// Relayed assessment; counts as functional evidence only (`EvidenceClass::Hearsay`).
+    Hearsay,
+    /// Endorsement of another member's judgement (`JudgementEndorsement`); feeds referral only.
+    JudgementEndorsement,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -311,7 +313,7 @@ pub struct EvidenceContextRef {
 
 /// A stable reference to one admitted evidence record, used by resolutions and lifecycle
 /// transitions so predecessor/successor lineage stays typed.
-#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(
     rename_all = "kebab-case",
     tag = "kind",
@@ -829,7 +831,7 @@ pub(crate) struct LedgerRecordState {
 }
 
 /// One delivery identity: the scope an idempotency key is unique in.
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(crate) struct DeliveryIdentity {
     pub(crate) tenant_id: TenantId,
     pub(crate) application_id: ApplicationId,
@@ -872,16 +874,29 @@ impl DeliveryIdentity {
 /// submission: a record's application is its envelope's, a transition's is its target record's,
 /// so two applications of one tenant never share an idempotency key. This type does not isolate
 /// tenants; identical local IDs collide. The durable store remains the live HTTP fence.
-#[derive(Clone, Debug, Default, PartialEq)]
+///
+/// Backed by [`CowMap`]/[`CowSet`] at [`Depth::Two`] so probe clones in admission and lifecycle
+/// transitions are O(1) instead of O(N).
+#[derive(Clone, Debug, PartialEq)]
 pub struct UnifiedEvidenceLedger {
-    deliveries: BTreeMap<DeliveryIdentity, String>,
-    records: BTreeMap<EvidenceRecordRef, LedgerRecordState>,
-    dependencies: BTreeSet<UpstreamFactId>,
+    deliveries: CowMap<DeliveryIdentity, String>,
+    records: CowMap<EvidenceRecordRef, LedgerRecordState>,
+    dependencies: CowSet<UpstreamFactId>,
+}
+
+impl Default for UnifiedEvidenceLedger {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl UnifiedEvidenceLedger {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            deliveries: CowMap::with_depth(Depth::Two),
+            records: CowMap::with_depth(Depth::Two),
+            dependencies: CowSet::with_depth(Depth::Two),
+        }
     }
 
     pub fn deliver_event(

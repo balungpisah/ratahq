@@ -640,6 +640,7 @@
               <button id="identity-read" class="secondary-action" type="submit">Read person state</button>
               <button id="identity-canonicalize" class="secondary-action" type="button">Canonicalize</button>
               <button id="identity-compromise" class="secondary-action" type="button">Record compromise…</button>
+              <button id="identity-complete-recovery" class="secondary-action" type="button">Complete recovery</button>
             </div>
           </div>
         </form>
@@ -703,6 +704,26 @@
           </div>
         </form>
         <div id="identity-proposal-result" class="result-panel" aria-live="polite"></div>
+      </section>
+
+      <section id="roster-section" class="panel" aria-labelledby="roster-title">
+        <header class="section-heading">
+          <p class="section-label">Governance · Control roster</p>
+          <h2 id="roster-title">Application roster</h2>
+          <p>Reads one registered application's control roster and admission policies through the management authority. Reads never write.</p>
+        </header>
+        <form id="roster-form" novalidate>
+          <div class="editor-column">
+            <div class="field">
+              <label for="roster-application">Application ID</label>
+              <input id="roster-application" type="text" autocomplete="off" spellcheck="false" required>
+            </div>
+            <div class="button-row">
+              <button id="roster-submit" class="secondary-action" type="submit">Read application roster</button>
+            </div>
+          </div>
+        </form>
+        <div id="roster-result" class="result-panel" aria-live="polite"></div>
       </section>
     </div>
   </main>

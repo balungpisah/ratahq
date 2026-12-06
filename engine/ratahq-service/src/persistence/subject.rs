@@ -21,13 +21,19 @@ use subtle::ConstantTimeEq;
 use super::{PersistedService, ReadAuthority};
 use crate::{
     consumer::{
-        ConsumerOperationResult, InvitationIssuedResult, InvitationRedeemedResult,
-        IssueInvitationCommand, OperationView, RedeemInvitationCommand, SubjectBindingLinkedResult,
-        SubjectBindingUnlinkedResult, SubjectDepartureClosedResult, SubjectLeftResult,
-        SubjectLoginRoute, SubjectRecordMembership, SubjectRecordView, SubjectRecoveryBegunResult,
-        SubjectRecoveryCodesResult, SubjectRecoveryContestedResult, binding_not_found,
-        class_insufficient, confirmation_required, self_view_projection, self_view_scope_key,
-        subject_action_refusal, subject_refused,
+        ConsumerOperationResult, ContributionPeriod, ContributionPurpose, InvitationIssuedResult,
+        InvitationRedeemedResult, IssueInvitationCommand, LifecycleEventResult, LifecycleEventRows,
+        NarrowOwnerPresentationGrantCommand, OperationView, OwnerPresentationGrantNarrowedResult,
+        OwnerPresentationGrantResult, OwnerPresentationGrantWithdrawResult, PreparedClaimLink,
+        RedeemInvitationCommand, RegisterOwnerPresentationGrantCommand, SELF_VIEW_CLAIM_LIMIT,
+        SubjectBindingLinkedResult, SubjectBindingUnlinkedResult, SubjectClaimAcceptedResult,
+        SubjectDepartureClosedResult, SubjectGrantsView, SubjectLeftResult, SubjectLoginRoute,
+        SubjectRecordMembership, SubjectRecordView, SubjectRecoveryBegunResult,
+        SubjectRecoveryCodesResult, SubjectRecoveryContestedResult,
+        WithdrawOwnerPresentationGrantCommand, binding_not_found, class_insufficient,
+        confirmation_required, contribution_scope_key, parse_contribution_key,
+        self_view_projection_page, self_view_scope_key, step_up_required, subject_action_refusal,
+        subject_refused,
     },
     custody::SUBJECT_SESSION_KEY_VERSION,
     error::ServiceError,
@@ -238,6 +244,391 @@ impl<S: Store> ReadAuthority<S> {
                 ))
             })
     }
+
+    /// Check whether a presented cookie handle names an unrevoked session row in the store
+    /// without taking the global writer lock. Used on pre-auth login starts so random cookies
+    /// cannot force writer-mutex acquisition.
+    pub async fn has_active_subject_session(&self, handle: &str) -> Result<bool, ServiceError> {
+        self.ensure_not_poisoned()?;
+        let Some(raw) = parse_handle(handle) else {
+            return Ok(false);
+        };
+        let verifier = self.core.custody().subject_session_verifier(&raw);
+        let record = self
+            .store
+            .get_subject_session(&self.operator, &verifier)
+            .await
+            .map_err(store_failure)?;
+        Ok(record.is_some_and(|record| {
+            record.verifier_key_version == SUBJECT_SESSION_KEY_VERSION
+                && record.revoked_at_unix_seconds.is_none()
+        }))
+    }
+
+    async fn live_record(
+        &self,
+        handle: &str,
+        now: u64,
+    ) -> Result<([u8; HANDLE_BYTES], SubjectSessionRecord), ServiceError> {
+        let raw = parse_handle(handle).ok_or_else(subject_refused)?;
+        let verifier = self.core.custody().subject_session_verifier(&raw);
+        let record = self.live_record_by_verifier(&verifier, now).await?;
+        Ok((raw, record))
+    }
+
+    async fn live_record_by_verifier(
+        &self,
+        verifier: &str,
+        now: u64,
+    ) -> Result<SubjectSessionRecord, ServiceError> {
+        let record = self
+            .store
+            .get_subject_session(&self.operator, verifier)
+            .await
+            .map_err(store_failure)?
+            .filter(|record| record.verifier_key_version == SUBJECT_SESSION_KEY_VERSION)
+            .ok_or_else(subject_refused)?;
+        if record.revoked_at_unix_seconds.is_some()
+            || now >= record.absolute_expires_at_unix_seconds
+            || now.saturating_sub(record.last_used_at_unix_seconds) > record.idle_timeout_seconds
+        {
+            return Err(subject_refused());
+        }
+        let current = serde_json::from_slice::<SubjectSessionAnchor>(&record.anchor)
+            .ok()
+            .and_then(|anchor| self.core.identity().capability_from_anchor(&anchor).ok());
+        if current.is_none() {
+            // Identity state moved under the session: the whole membership family goes.
+            self.store
+                .revoke_subject_session_family(&self.operator, &record.family, "epoch-changed", now)
+                .await
+                .map_err(store_failure)?;
+            return Err(subject_refused());
+        }
+        Ok(record)
+    }
+
+    async fn live_session(
+        &self,
+        handle: &str,
+        csrf_token: Option<&str>,
+        now: u64,
+    ) -> Result<LiveSession, ServiceError> {
+        let (raw, record) = self.live_record(handle, now).await?;
+        if let Some(presented) = csrf_token {
+            let expected = URL_SAFE_NO_PAD.encode(self.core.custody().subject_session_csrf(&raw));
+            if !bool::from(expected.as_bytes().ct_eq(presented.as_bytes())) {
+                return Err(subject_refused());
+            }
+        }
+        let anchor = serde_json::from_slice(&record.anchor).map_err(|_| subject_refused())?;
+        Ok(LiveSession {
+            raw,
+            record,
+            anchor,
+        })
+    }
+
+    fn binding_views(
+        &self,
+        live: &LiveSession,
+    ) -> Result<Vec<(ratahq_identity::domain::BindingId, SubjectBindingView)>, ServiceError> {
+        let identity = self.core.identity();
+        let cap = identity
+            .capability_from_anchor(&live.anchor)
+            .map_err(|_| subject_refused())?;
+        let bindings = identity
+            .subject_bindings(&cap)
+            .map_err(|_| subject_refused())?;
+        let active = bindings.len();
+        let custody = self.core.custody();
+        Ok(bindings
+            .into_iter()
+            .map(|binding| {
+                let current = live.anchor.binding.as_ref() == Some(&binding.binding_id);
+                let issuer = match &binding.key {
+                    BindingKey::ExternalPrincipal(principal) => {
+                        principal.canonical_issuer().as_str().to_owned()
+                    }
+                    BindingKey::ApplicationAccount(_) => String::new(),
+                };
+                (
+                    binding.binding_id.clone(),
+                    SubjectBindingView {
+                        binding_ref: URL_SAFE_NO_PAD.encode(
+                            custody.subject_binding_ref(&live.raw, binding.binding_id.as_str()),
+                        ),
+                        issuer,
+                        current_session: current,
+                        unlink_consequence: unlink_consequence(active, current).to_owned(),
+                    },
+                )
+            })
+            .collect())
+    }
+
+    /// Resolve one presented session handle at use without taking the global writer lock.
+    /// Unknown, revoked, idle- or absolute-expired, or no longer matching identity state: the
+    /// collapsed refusal, and a state mismatch revokes the whole membership family. A live
+    /// session is touched.
+    pub async fn subject_session(
+        &self,
+        handle: &str,
+        now: u64,
+    ) -> Result<SubjectSessionView, ServiceError> {
+        self.ensure_not_poisoned()?;
+        let (raw, record) = self.live_record(handle, now).await?;
+        let csrf = URL_SAFE_NO_PAD.encode(self.core.custody().subject_session_csrf(&raw));
+        self.store
+            .touch_subject_session(&self.operator, &record.verifier, now)
+            .await
+            .map_err(store_failure)?;
+        let anchor: SubjectSessionAnchor =
+            serde_json::from_slice(&record.anchor).map_err(|_| subject_refused())?;
+        let handle = self
+            .core
+            .identity()
+            .membership(&anchor.membership)
+            .map(|membership| membership.handle.as_str().to_owned())
+            .ok_or_else(subject_refused)?;
+        let step_up = anchor.step_up.filter(|step_up| {
+            now.saturating_sub(step_up.authenticated_at) <= STEP_UP_MAX_AGE_SECONDS
+        });
+        Ok(SubjectSessionView {
+            application: record.application_id,
+            membership_handle: handle,
+            class: record.class,
+            issued_at_unix_seconds: record.issued_at_unix_seconds,
+            idle_expires_at_unix_seconds: now.saturating_add(record.idle_timeout_seconds),
+            absolute_expires_at_unix_seconds: record.absolute_expires_at_unix_seconds,
+            csrf_token: csrf,
+            step_up_action: step_up.map(|step_up| step_up.action.as_token().to_owned()),
+            step_up_expires_at_unix_seconds: step_up.map(|step_up| {
+                step_up
+                    .authenticated_at
+                    .saturating_add(STEP_UP_MAX_AGE_SECONDS)
+            }),
+            recovery_code_session: anchor.recovery_code,
+            recovery: self
+                .core
+                .identity()
+                .capability_from_anchor(&anchor)
+                .ok()
+                .and_then(|cap| self.core.identity().recovery_status(&cap))
+                .map(|status| SubjectRecoveryView {
+                    quarantine_until_unix_seconds: status.quarantine_until,
+                    contested: status.contested,
+                }),
+        })
+    }
+
+    /// The sign-in methods of the session's membership (ordinary session only), served from
+    /// published read authority without taking the global writer lock.
+    pub async fn subject_bindings(
+        &self,
+        handle: &str,
+        now: u64,
+    ) -> Result<SubjectBindingsView, ServiceError> {
+        self.ensure_not_poisoned()?;
+        let live = self.live_session(handle, None, now).await?;
+        if live.anchor.class != SubjectSessionClass::Ordinary {
+            return Err(class_insufficient());
+        }
+        Ok(SubjectBindingsView {
+            bindings: self
+                .binding_views(&live)?
+                .into_iter()
+                .map(|(_, view)| view)
+                .collect(),
+        })
+    }
+
+    /// The person's own record (ordinary or rights session; read-only, no step-up), served
+    /// from published read authority without taking the global writer lock.
+    pub async fn subject_record(
+        &self,
+        handle: &str,
+        now: u64,
+    ) -> Result<SubjectRecordView, ServiceError> {
+        self.subject_record_page(handle, None, None, now).await
+    }
+
+    /// Paginated self-view read (`after_claim_id` / `limit`), removing the hard 200-claim
+    /// ceiling while preserving newest-first `(activity_at DESC, sequence DESC)` ordering.
+    pub async fn subject_record_page(
+        &self,
+        handle: &str,
+        after_claim_id: Option<&str>,
+        limit: Option<u16>,
+        now: u64,
+    ) -> Result<SubjectRecordView, ServiceError> {
+        self.ensure_not_poisoned()?;
+        let page_limit = match limit {
+            Some(0) => {
+                return Err(ServiceError::ConsumerRefused {
+                    code: "malformed-request",
+                    detail: "limit must be between 1 and 200".to_owned(),
+                });
+            }
+            Some(value) if value > SELF_VIEW_CLAIM_LIMIT => {
+                return Err(ServiceError::ConsumerRefused {
+                    code: "malformed-request",
+                    detail: format!("limit must be at most {SELF_VIEW_CLAIM_LIMIT}"),
+                });
+            }
+            Some(value) => value,
+            None => SELF_VIEW_CLAIM_LIMIT,
+        };
+        if let Some(cursor) = after_claim_id
+            && (cursor.is_empty() || cursor.len() > 128 || cursor.chars().any(char::is_control))
+        {
+            return Err(ServiceError::ConsumerRefused {
+                code: "malformed-request",
+                detail: "after_claim_id cursor is malformed".to_owned(),
+            });
+        }
+        let live = self.live_session(handle, None, now).await?;
+        if !matches!(
+            live.anchor.class,
+            SubjectSessionClass::Ordinary | SubjectSessionClass::RightsRecovery
+        ) {
+            return Err(class_insufficient());
+        }
+        self.store
+            .touch_subject_session(&self.operator, &live.record.verifier, now)
+            .await
+            .map_err(store_failure)?;
+        let identity = self.core.identity();
+        let cap = identity
+            .capability_from_anchor(&live.anchor)
+            .map_err(|_| subject_refused())?;
+        // Owner decision 2026-10-26: only the membership this session signed in through —
+        // never the person's memberships in another application or tenant.
+        let held: Vec<(String, String, String, bool, Option<String>)> = identity
+            .subject_memberships(&cap)
+            .map_err(|_| subject_refused())?
+            .into_iter()
+            .filter(|membership| membership.membership_id == live.anchor.membership)
+            .map(|membership| {
+                (
+                    membership.application.to_string(),
+                    membership.handle.as_str().to_owned(),
+                    membership.state.as_token().to_owned(),
+                    membership.membership_id == live.anchor.membership,
+                    (!membership.state.is_terminal()).then(|| self_view_scope_key(membership)),
+                )
+            })
+            .collect();
+        let mut memberships = Vec::with_capacity(held.len());
+        for (application, membership_handle, state, current_session, scope) in held {
+            let projection = match scope {
+                Some(scope) => {
+                    let rows = match after_claim_id {
+                        None => self
+                            .store
+                            .contribution_scope_claims(&self.operator, &scope, page_limit)
+                            .await
+                            .map_err(store_failure)?,
+                        Some(cursor) => {
+                            let all = self
+                                .store
+                                .list_contribution_records(&self.operator)
+                                .await
+                                .map_err(store_failure)?;
+                            let mut latest_by_key: std::collections::BTreeMap<
+                                String,
+                                ratahq_store::StoredContributionRecord,
+                            > = std::collections::BTreeMap::new();
+                            for row in all {
+                                if row.kind == ratahq_store::ContributionRecordKind::Claim
+                                    && row.scope_key == scope
+                                {
+                                    latest_by_key.insert(row.record_key.clone(), row);
+                                }
+                            }
+                            let mut ordered: Vec<ratahq_store::StoredContributionRecord> =
+                                latest_by_key.into_values().collect();
+                            ordered.sort_by(|left, right| {
+                                let left_activity = left
+                                    .projection
+                                    .as_ref()
+                                    .map_or(0, |fields| fields.activity_at);
+                                let right_activity = right
+                                    .projection
+                                    .as_ref()
+                                    .map_or(0, |fields| fields.activity_at);
+                                right_activity
+                                    .cmp(&left_activity)
+                                    .then_with(|| right.sequence.cmp(&left.sequence))
+                            });
+                            let start = ordered
+                                .iter()
+                                .position(|row| {
+                                    parse_contribution_key(&row.record_key)
+                                        .is_some_and(|(_, _, id)| id == cursor)
+                                })
+                                .map_or(ordered.len(), |index| index + 1);
+                            ordered
+                                .into_iter()
+                                .skip(start)
+                                .take(usize::from(page_limit) + 1)
+                                .collect()
+                        }
+                    };
+                    Some(self_view_projection_page(&rows, page_limit)?)
+                }
+                None => None,
+            };
+            memberships.push(SubjectRecordMembership {
+                application,
+                membership_handle,
+                state,
+                current_session,
+                projection,
+            });
+        }
+        Ok(SubjectRecordView { memberships })
+    }
+
+    /// List all live presentation grants held by the session's current membership (ordinary or
+    /// rights-recovery session; read-only).
+    pub async fn subject_grants(
+        &self,
+        handle: &str,
+        now: u64,
+    ) -> Result<SubjectGrantsView, ServiceError> {
+        self.ensure_not_poisoned()?;
+        let live = self.live_session(handle, None, now).await?;
+        if !matches!(
+            live.anchor.class,
+            SubjectSessionClass::Ordinary | SubjectSessionClass::RightsRecovery
+        ) {
+            return Err(class_insufficient());
+        }
+        let membership = self
+            .core
+            .identity()
+            .membership(&live.anchor.membership)
+            .ok_or_else(subject_refused)?;
+        self.core.list_membership_grants(
+            membership.tenant.as_str(),
+            membership.application.as_str(),
+            membership.handle.as_str(),
+        )
+    }
+
+    /// Authorize a workload to initiate a short-lived single-use claim link for one
+    /// `Unclaimed`, `Active` membership in its own application.
+    pub fn prepare_membership_claim_link(
+        &self,
+        presented_token: &str,
+        handle: &str,
+        now: u64,
+    ) -> Result<PreparedClaimLink, ServiceError> {
+        self.ensure_not_poisoned()?;
+        self.core
+            .prepare_membership_claim_link(presented_token, handle, now)
+    }
 }
 
 impl<S: Store> PersistedService<S> {
@@ -394,49 +785,7 @@ impl<S: Store> PersistedService<S> {
         now: u64,
     ) -> Result<SubjectSessionView, ServiceError> {
         self.ensure_not_poisoned()?;
-        let (raw, record) = self.live_record(handle, now).await?;
-        let csrf = URL_SAFE_NO_PAD.encode(self.service.core.custody().subject_session_csrf(&raw));
-        self.store
-            .touch_subject_session(&self.operator, &record.verifier, now)
-            .await
-            .map_err(store_failure)?;
-        let anchor: SubjectSessionAnchor =
-            serde_json::from_slice(&record.anchor).map_err(|_| subject_refused())?;
-        let handle = self
-            .service
-            .identity()
-            .membership(&anchor.membership)
-            .map(|membership| membership.handle.as_str().to_owned())
-            .ok_or_else(subject_refused)?;
-        let step_up = anchor.step_up.filter(|step_up| {
-            now.saturating_sub(step_up.authenticated_at) <= STEP_UP_MAX_AGE_SECONDS
-        });
-        Ok(SubjectSessionView {
-            application: record.application_id,
-            membership_handle: handle,
-            class: record.class,
-            issued_at_unix_seconds: record.issued_at_unix_seconds,
-            idle_expires_at_unix_seconds: now.saturating_add(record.idle_timeout_seconds),
-            absolute_expires_at_unix_seconds: record.absolute_expires_at_unix_seconds,
-            csrf_token: csrf,
-            step_up_action: step_up.map(|step_up| step_up.action.as_token().to_owned()),
-            step_up_expires_at_unix_seconds: step_up.map(|step_up| {
-                step_up
-                    .authenticated_at
-                    .saturating_add(STEP_UP_MAX_AGE_SECONDS)
-            }),
-            recovery_code_session: anchor.recovery_code,
-            recovery: self
-                .service
-                .identity()
-                .capability_from_anchor(&anchor)
-                .ok()
-                .and_then(|cap| self.service.identity().recovery_status(&cap))
-                .map(|status| SubjectRecoveryView {
-                    quarantine_until_unix_seconds: status.quarantine_until,
-                    contested: status.contested,
-                }),
-        })
+        self.read_authority().subject_session(handle, now).await
     }
 
     /// Log out: the CSRF token must be the one bound to this session.
@@ -1223,17 +1572,7 @@ impl<S: Store> PersistedService<S> {
         now: u64,
     ) -> Result<SubjectBindingsView, ServiceError> {
         self.ensure_not_poisoned()?;
-        let live = self.live_session(handle, None, now).await?;
-        if live.anchor.class != SubjectSessionClass::Ordinary {
-            return Err(class_insufficient());
-        }
-        Ok(SubjectBindingsView {
-            bindings: self
-                .binding_views(&live)?
-                .into_iter()
-                .map(|(_, view)| view)
-                .collect(),
-        })
+        self.read_authority().subject_bindings(handle, now).await
     }
 
     /// Unlink one sign-in method of the session's membership (ordinary session, fresh
@@ -1320,64 +1659,348 @@ impl<S: Store> PersistedService<S> {
         now: u64,
     ) -> Result<SubjectRecordView, ServiceError> {
         self.ensure_not_poisoned()?;
-        let live = self.live_session(handle, None, now).await?;
+        self.read_authority().subject_record(handle, now).await
+    }
+
+    /// Paginated self-view read (`after_claim_id` / `limit`).
+    pub async fn subject_record_page(
+        &mut self,
+        handle: &str,
+        after_claim_id: Option<&str>,
+        limit: Option<u16>,
+        now: u64,
+    ) -> Result<SubjectRecordView, ServiceError> {
+        self.ensure_not_poisoned()?;
+        self.read_authority()
+            .subject_record_page(handle, after_claim_id, limit, now)
+            .await
+    }
+
+    /// List live presentation grants held by the session's current membership.
+    pub async fn subject_grants(
+        &mut self,
+        handle: &str,
+        now: u64,
+    ) -> Result<SubjectGrantsView, ServiceError> {
+        self.ensure_not_poisoned()?;
+        self.read_authority().subject_grants(handle, now).await
+    }
+
+    /// Subject-controlled presentation grant creation on `/me` (ordinary session, fresh
+    /// step-up, CSRF, `Idempotency-Key`). Consumes the step-up and rotates the session.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn subject_register_grant(
+        &mut self,
+        handle: &str,
+        csrf_token: &str,
+        idempotency_key: &str,
+        owner_presentation_grant_id: String,
+        purpose: ContributionPurpose,
+        recipient: String,
+        period: ContributionPeriod,
+        expected_consent_revision: u64,
+        now: u64,
+    ) -> Result<
+        (
+            OperationView<OwnerPresentationGrantResult>,
+            Option<IssuedSubjectSession>,
+        ),
+        ServiceError,
+    > {
+        self.ensure_command_ready()?;
+        let live = self.live_session(handle, Some(csrf_token), now).await?;
+        if live.anchor.class != SubjectSessionClass::Ordinary {
+            return Err(class_insufficient());
+        }
+        let membership = self
+            .service
+            .identity()
+            .membership(&live.anchor.membership)
+            .ok_or_else(subject_refused)?;
+        let scoped_key = URL_SAFE_NO_PAD.encode(Sha256::digest(
+            format!(
+                "ratahq:subject-grant-register:v1:{}:{idempotency_key}",
+                live.anchor.membership
+            )
+            .as_bytes(),
+        ));
+        let command = RegisterOwnerPresentationGrantCommand {
+            idempotency_key: scoped_key,
+            created_at_unix_seconds: now,
+            owner_presentation_grant_id,
+            subject: membership.handle.as_str().to_owned(),
+            purpose,
+            recipient,
+            period,
+            expected_consent_revision,
+        };
+        let prepared = self
+            .service
+            .core
+            .prepare_subject_register_grant(&live.anchor.membership, command)?;
+        if let Some(original) = self.existing_consumer_operation(&prepared, now).await? {
+            return Ok((original, None));
+        }
+        let has_fresh_step_up = live.anchor.step_up.is_some_and(|step_up| {
+            now.saturating_sub(step_up.authenticated_at) <= STEP_UP_MAX_AGE_SECONDS
+        });
+        if !has_fresh_step_up {
+            return Err(step_up_required());
+        }
+        self.store
+            .revoke_subject_session(
+                &self.operator,
+                &live.record.verifier,
+                "step-up-consumed",
+                now,
+            )
+            .await
+            .map_err(store_failure)?;
+        let view = self
+            .run(move |service| service.register_owner_presentation_grant(prepared, now))
+            .await?;
+        let successor = self
+            .consume_step_up(&live.record, &live.anchor, now)
+            .await?;
+        Ok((view, successor))
+    }
+
+    /// Narrow an existing presentation grant on the session's current membership.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn subject_narrow_grant(
+        &mut self,
+        handle: &str,
+        csrf_token: &str,
+        idempotency_key: &str,
+        owner_presentation_grant_id: String,
+        period: ContributionPeriod,
+        expected_consent_revision: u64,
+        now: u64,
+    ) -> Result<OperationView<OwnerPresentationGrantNarrowedResult>, ServiceError> {
+        self.ensure_command_ready()?;
+        let live = self.live_session(handle, Some(csrf_token), now).await?;
+        if live.anchor.class != SubjectSessionClass::Ordinary {
+            return Err(class_insufficient());
+        }
+        let membership = self
+            .service
+            .identity()
+            .membership(&live.anchor.membership)
+            .ok_or_else(subject_refused)?;
+        let scoped_key = URL_SAFE_NO_PAD.encode(Sha256::digest(
+            format!(
+                "ratahq:subject-grant-narrow:v1:{}:{idempotency_key}",
+                live.anchor.membership
+            )
+            .as_bytes(),
+        ));
+        let command = NarrowOwnerPresentationGrantCommand {
+            idempotency_key: scoped_key,
+            created_at_unix_seconds: now,
+            owner_presentation_grant_id,
+            subject: membership.handle.as_str().to_owned(),
+            period,
+            expected_consent_revision,
+        };
+        let prepared = self
+            .service
+            .core
+            .prepare_subject_narrow_grant(&live.anchor.membership, command)?;
+        self.run_consumer_operation(
+            prepared,
+            now,
+            RataHqService::narrow_owner_presentation_grant,
+        )
+        .await
+    }
+
+    /// Withdraw an existing presentation grant on the session's current membership (ordinary
+    /// or rights-recovery session).
+    pub async fn subject_withdraw_grant(
+        &mut self,
+        handle: &str,
+        csrf_token: &str,
+        idempotency_key: &str,
+        owner_presentation_grant_id: String,
+        expected_consent_revision: u64,
+        now: u64,
+    ) -> Result<OperationView<OwnerPresentationGrantWithdrawResult>, ServiceError> {
+        self.ensure_command_ready()?;
+        let live = self.live_session(handle, Some(csrf_token), now).await?;
         if !matches!(
             live.anchor.class,
             SubjectSessionClass::Ordinary | SubjectSessionClass::RightsRecovery
         ) {
             return Err(class_insufficient());
         }
-        self.store
-            .touch_subject_session(&self.operator, &live.record.verifier, now)
+        let membership = self
+            .service
+            .identity()
+            .membership(&live.anchor.membership)
+            .ok_or_else(subject_refused)?;
+        let scoped_key = URL_SAFE_NO_PAD.encode(Sha256::digest(
+            format!(
+                "ratahq:subject-grant-withdraw:v1:{}:{idempotency_key}",
+                live.anchor.membership
+            )
+            .as_bytes(),
+        ));
+        let command = WithdrawOwnerPresentationGrantCommand {
+            idempotency_key: scoped_key,
+            created_at_unix_seconds: now,
+            owner_presentation_grant_id,
+            subject: membership.handle.as_str().to_owned(),
+            expected_consent_revision,
+        };
+        let prepared = self
+            .service
+            .core
+            .prepare_subject_withdraw_grant(&live.anchor.membership, command)?;
+        self.run_consumer_operation(
+            prepared,
+            now,
+            RataHqService::withdraw_owner_presentation_grant,
+        )
+        .await
+    }
+
+    /// Record a `Dispute` lifecycle event directly on a claim naming the session's membership,
+    /// even if the platform's external `contest_path` is unresponsive.
+    pub async fn subject_contest_claim(
+        &mut self,
+        handle: &str,
+        csrf_token: &str,
+        idempotency_key: &str,
+        claim_id: &str,
+        reason: &str,
+        now: u64,
+    ) -> Result<OperationView<LifecycleEventResult>, ServiceError> {
+        self.ensure_command_ready()?;
+        let live = self.live_session(handle, Some(csrf_token), now).await?;
+        if !matches!(
+            live.anchor.class,
+            SubjectSessionClass::Ordinary | SubjectSessionClass::RightsRecovery
+        ) {
+            return Err(class_insufficient());
+        }
+        let membership = self
+            .service
+            .identity()
+            .membership(&live.anchor.membership)
+            .cloned()
+            .ok_or_else(subject_refused)?;
+        let claim_key = contribution_scope_key(
+            membership.tenant.as_str(),
+            membership.application.as_str(),
+            claim_id,
+        );
+        let claim_row = self
+            .store
+            .latest_contribution_record(
+                &self.operator,
+                ratahq_store::ContributionRecordKind::Claim,
+                &claim_key,
+            )
             .await
             .map_err(store_failure)?;
-        let identity = self.service.identity();
-        let cap = identity
+        let expected_scope = self_view_scope_key(&membership);
+        let claim_row = claim_row
+            .filter(|row| row.scope_key == expected_scope)
+            .ok_or_else(|| ServiceError::ConsumerRefused {
+                code: "claim-not-found",
+                detail: "target claim does not belong to this membership".to_owned(),
+            })?;
+        #[derive(Deserialize)]
+        struct StoredClaimEpoch {
+            participation_epoch: u64,
+        }
+        let stored_epoch: StoredClaimEpoch = serde_json::from_slice(&claim_row.record_bytes)
+            .map_err(|_| ServiceError::DurableStateUnreadable {
+                detail: "stored contribution claim could not be decoded".to_owned(),
+            })?;
+        let prepared = self.service.core.prepare_subject_claim_contest(
+            &live.anchor.membership,
+            idempotency_key,
+            claim_id,
+            reason,
+            stored_epoch.participation_epoch,
+            now,
+        )?;
+        if let Some(original) = self.existing_consumer_operation(&prepared, now).await? {
+            return Ok(original);
+        }
+        let event_key = contribution_scope_key(
+            membership.tenant.as_str(),
+            membership.application.as_str(),
+            &prepared.command().event.event_id,
+        );
+        let event_row = self
+            .store
+            .latest_contribution_record(
+                &self.operator,
+                ratahq_store::ContributionRecordKind::Event,
+                &event_key,
+            )
+            .await
+            .map_err(store_failure)?;
+        let rows = LifecycleEventRows {
+            claim_key,
+            event_key,
+            claim: Some(claim_row),
+            event: event_row,
+            replacement_claim: None,
+        };
+        self.run(move |service| service.submit_contribution_lifecycle_event(prepared, rows, now))
+            .await
+    }
+
+    /// Execute the person-consented half of the two-sided claim ceremony: accept a verified
+    /// workload-initiated claim link from a RataHQ-core OIDC session, re-parenting
+    /// `target_membership_id` onto the signed-in human's canonical `SubjectId` without
+    /// changing its `membership_handle`.
+    pub async fn subject_accept_claim(
+        &mut self,
+        handle: &str,
+        csrf_token: &str,
+        idempotency_key: &str,
+        target_membership_id: ratahq_identity::domain::MembershipId,
+        ceremony_id: String,
+        now: u64,
+    ) -> Result<OperationView<SubjectClaimAcceptedResult>, ServiceError> {
+        self.ensure_command_ready()?;
+        let live = self.live_session(handle, Some(csrf_token), now).await?;
+        if live.anchor.class != SubjectSessionClass::Ordinary {
+            return Err(class_insufficient());
+        }
+        let cap = self
+            .service
+            .identity()
             .capability_from_anchor(&live.anchor)
             .map_err(|_| subject_refused())?;
-        // Owner decision 2026-10-26: only the membership this session signed in through —
-        // never the person's memberships in another application or tenant.
-        let held: Vec<(String, String, String, bool, Option<String>)> = identity
-            .subject_memberships(&cap)
-            .map_err(|_| subject_refused())?
-            .into_iter()
-            .filter(|membership| membership.membership_id == live.anchor.membership)
-            .map(|membership| {
-                (
-                    membership.application.to_string(),
-                    membership.handle.as_str().to_owned(),
-                    membership.state.as_token().to_owned(),
-                    membership.membership_id == live.anchor.membership,
-                    (!membership.state.is_terminal()).then(|| self_view_scope_key(membership)),
-                )
-            })
-            .collect();
-        let mut memberships = Vec::with_capacity(held.len());
-        for (application, membership_handle, state, current_session, scope) in held {
-            let projection = match scope {
-                Some(scope) => {
-                    let rows = self
-                        .store
-                        .contribution_scope_claims(
-                            &self.operator,
-                            &scope,
-                            crate::consumer::SELF_VIEW_CLAIM_LIMIT,
-                        )
-                        .await
-                        .map_err(store_failure)?;
-                    Some(self_view_projection(&rows)?)
-                }
-                None => None,
-            };
-            memberships.push(SubjectRecordMembership {
-                application,
-                membership_handle,
-                state,
-                current_session,
-                projection,
-            });
+        if !self.service.identity().is_ratahq_core_session(&cap) {
+            return Err(class_insufficient());
         }
-        Ok(SubjectRecordView { memberships })
+        let prepared = self.service.core.prepare_subject_membership_action(
+            &live.anchor.membership,
+            SubjectClaimAcceptedResult::OPERATION_KIND,
+            "subject-claim-accept",
+            idempotency_key,
+            Some(ceremony_id.clone()),
+        )?;
+        if let Some(original) = self.existing_consumer_operation(&prepared, now).await? {
+            return Ok(original);
+        }
+        let anchor = live.anchor.clone();
+        self.run(move |service| {
+            service.subject_accept_claim_operation(
+                prepared,
+                &anchor,
+                &target_membership_id,
+                &ceremony_id,
+                now,
+            )
+        })
+        .await
     }
 
     /// Redeem a first-binding invitation with the ID token of a completed code exchange

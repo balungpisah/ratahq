@@ -54,7 +54,7 @@ pub use grants::{
     NarrowOwnerPresentationGrantCommand, OwnerPresentationGrantNarrowedResult,
     OwnerPresentationGrantResult, OwnerPresentationGrantStatus,
     OwnerPresentationGrantSupersededResult, OwnerPresentationGrantTerms,
-    OwnerPresentationGrantWithdrawResult, RegisterOwnerPresentationGrantCommand,
+    OwnerPresentationGrantWithdrawResult, RegisterOwnerPresentationGrantCommand, SubjectGrantsView,
     SupersedeOwnerPresentationGrantCommand, WithdrawOwnerPresentationGrantCommand,
 };
 pub use history::{
@@ -62,7 +62,10 @@ pub use history::{
     OperationHistoryDescriptor,
 };
 pub(crate) use history::{ClaimSummaryBindings, registration_history_scope};
-pub use memberships::{EnrolMemberCommand, EnrolledMemberResult, MembershipView};
+pub use memberships::{
+    EnrolMemberCommand, EnrolledMemberResult, MembershipView, PreparedClaimLink,
+    SubjectClaimAcceptedResult,
+};
 pub use onboarding::{
     ApplicationActivationDecision, ApplicationRosterView, ApprovedConsumerPackage,
     ClientInventoryRow, ClientInventoryView, ClientLifecycleAction, ClientLifecycleCommand,
@@ -110,7 +113,7 @@ pub use subject_actions::{
 };
 pub(crate) use subject_actions::{
     binding_not_found, class_insufficient, confirmation_required, nothing_to_contest,
-    self_view_projection, self_view_scope_key, step_up_required, subject_action_refusal,
+    self_view_projection_page, self_view_scope_key, step_up_required, subject_action_refusal,
 };
 pub use subject_invitations::{
     InvitationIssuedResult, InvitationRedeemedResult, IssueInvitationCommand,

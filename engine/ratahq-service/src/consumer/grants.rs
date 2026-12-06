@@ -618,6 +618,184 @@ impl ReadCore {
             }),
         })
     }
+
+    /// List all live presentation grants held by one membership, along with its current
+    /// consent revision, for the end subject's `/me` surface.
+    pub(crate) fn list_membership_grants(
+        &self,
+        tenant_id: &str,
+        application_id: &str,
+        membership_handle: &str,
+    ) -> Result<SubjectGrantsView, ServiceError> {
+        let mut grants = Vec::new();
+        self.owner_grants()
+            .rows(|row| {
+                if row.collection == "owner_grants.grants"
+                    && let Some(bytes) = row.value
+                    && let Ok(stored) =
+                        serde_json::from_slice::<StoredOwnerPresentationGrant>(&bytes)
+                    && stored.tenant_id == tenant_id
+                    && stored.application_id == application_id
+                    && stored.subject == membership_handle
+                {
+                    grants.push(OwnerPresentationGrantTerms {
+                        grant_id: stored.grant_id,
+                        subject: stored.subject,
+                        purpose: stored.purpose,
+                        recipient: stored.recipient,
+                        period_starts_at_unix_seconds: stored.period_start,
+                        period_ends_at_unix_seconds: stored.period_end,
+                        registered_at_unix_seconds: stored.registered_at_unix_seconds,
+                    });
+                }
+            })
+            .map_err(|error| ServiceError::DurableStateUnreadable {
+                detail: error.to_string(),
+            })?;
+        let consent_revision = self.owner_grants().owner_grant_consent_revision(
+            tenant_id,
+            application_id,
+            membership_handle,
+        );
+        Ok(SubjectGrantsView {
+            consent_revision,
+            grants,
+        })
+    }
+
+    pub(crate) fn prepare_subject_register_grant(
+        &self,
+        membership_id: &ratahq_identity::domain::MembershipId,
+        command: RegisterOwnerPresentationGrantCommand,
+    ) -> Result<PreparedConsumerOperation<RegisterOwnerPresentationGrantCommand>, ServiceError>
+    {
+        let membership = self
+            .identity()
+            .membership(membership_id)
+            .ok_or_else(super::subject_refused)?;
+        check_command(&command.idempotency_key, &command)?;
+        validate_projection_request(&OwnerPresentedProjectionRequest {
+            subject: command.subject.clone(),
+            sources: Vec::new(),
+            owner_presentation_grant_id: command.owner_presentation_grant_id.clone(),
+            purpose: command.purpose,
+            recipient: command.recipient.clone(),
+            period: command.period.clone(),
+            after_claim_id: None,
+            limit: None,
+        })?;
+        let workload = subject_grant_workload(membership, "subject-grant-register");
+        let fingerprint = fingerprint(&(
+            &command.owner_presentation_grant_id,
+            &command.subject,
+            command.purpose,
+            &command.recipient,
+            &command.period,
+        ))?;
+        let intent = ConsumerOperationIntent::new(
+            workload,
+            OwnerPresentationGrantResult::OPERATION_KIND,
+            &command.idempotency_key,
+            fingerprint,
+        );
+        Ok(PreparedConsumerOperation {
+            command,
+            intent,
+            replay_fingerprint: None,
+        })
+    }
+
+    pub(crate) fn prepare_subject_narrow_grant(
+        &self,
+        membership_id: &ratahq_identity::domain::MembershipId,
+        command: NarrowOwnerPresentationGrantCommand,
+    ) -> Result<PreparedConsumerOperation<NarrowOwnerPresentationGrantCommand>, ServiceError> {
+        let membership = self
+            .identity()
+            .membership(membership_id)
+            .ok_or_else(super::subject_refused)?;
+        check_command(&command.idempotency_key, &command)?;
+        validate_owner_grant_field(
+            "owner_presentation_grant_id",
+            &command.owner_presentation_grant_id,
+        )?;
+        let workload = subject_grant_workload(membership, "subject-grant-narrow");
+        let fingerprint = fingerprint(&(
+            &command.owner_presentation_grant_id,
+            &command.subject,
+            &command.period,
+            command.expected_consent_revision,
+        ))?;
+        let intent = ConsumerOperationIntent::new(
+            workload,
+            OwnerPresentationGrantNarrowedResult::OPERATION_KIND,
+            &command.idempotency_key,
+            fingerprint,
+        );
+        Ok(PreparedConsumerOperation {
+            command,
+            intent,
+            replay_fingerprint: None,
+        })
+    }
+
+    pub(crate) fn prepare_subject_withdraw_grant(
+        &self,
+        membership_id: &ratahq_identity::domain::MembershipId,
+        command: WithdrawOwnerPresentationGrantCommand,
+    ) -> Result<PreparedConsumerOperation<WithdrawOwnerPresentationGrantCommand>, ServiceError>
+    {
+        let membership = self
+            .identity()
+            .membership(membership_id)
+            .ok_or_else(super::subject_refused)?;
+        check_command(&command.idempotency_key, &command)?;
+        validate_owner_grant_field(
+            "owner_presentation_grant_id",
+            &command.owner_presentation_grant_id,
+        )?;
+        let workload = subject_grant_workload(membership, "subject-grant-withdraw");
+        let fingerprint = fingerprint(&(
+            &command.owner_presentation_grant_id,
+            &command.subject,
+            command.expected_consent_revision,
+        ))?;
+        let intent = ConsumerOperationIntent::new(
+            workload,
+            OwnerPresentationGrantWithdrawResult::OPERATION_KIND,
+            &command.idempotency_key,
+            fingerprint,
+        );
+        Ok(PreparedConsumerOperation {
+            command,
+            intent,
+            replay_fingerprint: None,
+        })
+    }
+}
+
+/// The subject's view of all live presentation grants on their current membership.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubjectGrantsView {
+    pub consent_revision: u64,
+    pub grants: Vec<OwnerPresentationGrantTerms>,
+}
+
+fn subject_grant_workload(
+    membership: &ratahq_identity::MembershipRecord,
+    purpose: &str,
+) -> crate::client_auth::AuthorizedWorkload {
+    crate::client_auth::AuthorizedWorkload {
+        client_id: super::SUBJECT_ACTOR_CLIENT_ID.to_owned(),
+        workload_id: super::SUBJECT_ACTOR_CLIENT_ID.to_owned(),
+        application_id: membership.application.to_string(),
+        tenant_id: membership.tenant.to_string(),
+        environment: "subject".to_owned(),
+        audience: "subject".to_owned(),
+        purpose: purpose.to_owned(),
+        scope: "subject".to_owned(),
+    }
 }
 
 /// Map a grant-ledger failure onto the public refusal surface: capacity and stale

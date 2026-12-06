@@ -971,8 +971,40 @@ async fn a_zero_configuration_opinion_answers_its_exact_body() {
         values.is_object(),
         "the scenario publishes values: {engine}"
     );
+    let platform = platform_handle();
+    let platform_handle = platform.as_str();
+    let mut normalized_answer = answer.clone();
+    let referees = normalized_answer["result"]["explanation"]["referees"]
+        .as_array_mut()
+        .expect("explanation carries referees");
+    assert!(
+        referees.iter().any(|r| {
+            r["member"].as_str() == Some(platform_handle) && r["is_platform"] == json!(true)
+        }),
+        "platform referee must carry is_platform: true: {answer}"
+    );
+    for referee in referees {
+        let obj = referee.as_object_mut().expect("referee is an object");
+        let is_plat_member = obj.get("member").and_then(Value::as_str) == Some(platform_handle);
+        assert_eq!(
+            obj.remove("is_platform") == Some(json!(true)),
+            is_plat_member,
+            "referee is_platform attribution must match platform handle"
+        );
+        if let Some(path) = obj.get_mut("path").and_then(Value::as_object_mut) {
+            let has_plat = path
+                .get("members")
+                .and_then(Value::as_array)
+                .is_some_and(|members| members.iter().any(|m| m.as_str() == Some(platform_handle)));
+            assert_eq!(
+                path.remove("is_platform") == Some(json!(true)),
+                has_plat,
+                "path is_platform attribution must match platform handle presence"
+            );
+        }
+    }
     assert_eq!(
-        answer,
+        normalized_answer,
         json!({"result": {
             "subject": target,
             "area": CONTEXT,
@@ -1010,4 +1042,25 @@ async fn a_zero_configuration_opinion_answers_its_exact_body() {
     ] {
         assert_eq!(example["result"][field], answer["result"][field], "{field}");
     }
+}
+
+#[tokio::test]
+async fn cross_app_sources_wire_contract_accepts_empty_and_refuses_unauthorized_source() {
+    let fixture = fixture().await;
+    let service = PersistedService::start(service_config(Vec::new()), fixture.store.clone())
+        .await
+        .unwrap();
+    let app = router(service).await;
+    let [_, _, target, ..] = &fixture.members;
+
+    let mut req_empty = body(&fixture, target, None, CONTEXT);
+    req_empty["sources"] = json!([]);
+    let (status, _, empty_answer) = send(&app, post(Some(&fixture.consumer), &req_empty)).await;
+    assert_eq!(status, StatusCode::OK, "{empty_answer}");
+
+    let mut req_unauth = body(&fixture, target, None, CONTEXT);
+    req_unauth["sources"] = json!(["application-unauthorized-source"]);
+    let (status, _, refused) = send(&app, post(Some(&fixture.consumer), &req_unauth)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    assert_eq!(refused["code"], json!("owner-presentation-refused"));
 }

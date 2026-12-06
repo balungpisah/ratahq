@@ -12,10 +12,11 @@ use axum::{
 
 static ME_HTML: &str = include_str!("../static/me.html");
 static ME_JS: &str = include_str!("../static/me.js");
+static ME_CSS: &str = include_str!("../static/me.css");
 
-/// Strict document policy: same-origin script and fetches only, no inline code, no framing.
-pub const ME_CSP: &str = "default-src 'none'; script-src 'self'; connect-src 'self'; \
-    base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+/// Strict document policy: same-origin script, styles and fetches only, no inline code, no framing.
+pub const ME_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; \
+    connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
 fn document(body: &'static str, content_type: &'static str) -> Response {
     let mut response = (StatusCode::OK, body).into_response();
@@ -36,8 +37,37 @@ async fn me_js() -> Response {
     document(ME_JS, "application/javascript; charset=utf-8")
 }
 
+async fn me_css() -> Response {
+    document(ME_CSS, "text/css; charset=utf-8")
+}
+
 pub(crate) fn router<S: Clone + Send + Sync + 'static>() -> Router<S> {
     Router::new()
         .route("/me", get(me_page))
         .route("/static/me.js", get(me_js))
+        .route("/static/me.css", get(me_css))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn me_css_is_served_and_linked_under_strict_csp() {
+        let response = me_css().await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(header::CONTENT_TYPE),
+            Some(&HeaderValue::from_static("text/css; charset=utf-8"))
+        );
+        let csp = response
+            .headers()
+            .get("content-security-policy")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("");
+        assert!(csp.contains("style-src 'self'"), "{csp}");
+        assert!(!csp.contains("unsafe"), "{csp}");
+        assert!(ME_HTML.contains(r#"<link rel="stylesheet" href="/static/me.css">"#));
+        assert!(ME_JS.contains(r#""recovery-codes":"#));
+    }
 }

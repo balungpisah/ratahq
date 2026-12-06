@@ -255,6 +255,20 @@ async fn erasure_requires_its_stored_transition_and_tombstones_without_reconstru
 }
 
 #[tokio::test]
+async fn evidence_keyset_pages_and_snapshot_cut() {
+    conformance::check_evidence_keyset_pages_and_snapshot_cut(&InMemoryStore::new())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn tenant_journal_high_water_since_verifies_deltas() {
+    conformance::check_tenant_journal_high_water_since(&InMemoryStore::new())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn remediation_persist_06_memory_adapter_shape_cas_and_conflict() {
     let store = InMemoryStore::new();
     conformance::check_continuity_signature_store_conformance(&store, &store)

@@ -159,6 +159,100 @@ impl WorkPhase {
     }
 }
 
+/// Closed evidence intake kind label for `ratahq_evidence_intake_total`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EvidenceIntakeKind {
+    Record,
+    Transition,
+}
+
+impl EvidenceIntakeKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Record => "record",
+            Self::Transition => "transition",
+        }
+    }
+
+    const ALL: [Self; 2] = [Self::Record, Self::Transition];
+}
+
+/// Closed evidence intake outcome label for `ratahq_evidence_intake_total`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EvidenceIntakeOutcome {
+    Accepted,
+    Replayed,
+    Refused,
+}
+
+impl EvidenceIntakeOutcome {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Accepted => "accepted",
+            Self::Replayed => "replayed",
+            Self::Refused => "refused",
+        }
+    }
+
+    const ALL: [Self; 3] = [Self::Accepted, Self::Replayed, Self::Refused];
+}
+
+/// Closed cache outcome label for `ratahq_evidence_cut_cache_total`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CacheOutcome {
+    Hit,
+    Miss,
+}
+
+impl CacheOutcome {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Hit => "hit",
+            Self::Miss => "miss",
+        }
+    }
+
+    const ALL: [Self; 2] = [Self::Hit, Self::Miss];
+}
+
+/// Closed trust opinion view label for `ratahq_trust_opinion_total`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TrustOpinionView {
+    Community,
+    Personal,
+}
+
+impl TrustOpinionView {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Community => "community",
+            Self::Personal => "personal",
+        }
+    }
+
+    const ALL: [Self; 2] = [Self::Community, Self::Personal];
+}
+
+/// Closed trust opinion outcome label for `ratahq_trust_opinion_total`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TrustOpinionOutcome {
+    Computed,
+    Abstained,
+    Refused,
+}
+
+impl TrustOpinionOutcome {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Computed => "computed",
+            Self::Abstained => "abstained",
+            Self::Refused => "refused",
+        }
+    }
+
+    const ALL: [Self; 3] = [Self::Computed, Self::Abstained, Self::Refused];
+}
+
 #[derive(Default)]
 struct RequestTables {
     requests: BTreeMap<(String, &'static str, u16), u64>,
@@ -174,6 +268,11 @@ pub struct Metrics {
     clock_drift_millis: AtomicI64,
     clock_steps_backward: AtomicU64,
     clock_steps_forward: AtomicU64,
+    evidence_intake: [[AtomicU64; EvidenceIntakeOutcome::ALL.len()]; EvidenceIntakeKind::ALL.len()],
+    evidence_cut_cache: [AtomicU64; CacheOutcome::ALL.len()],
+    trust_opinion: [[AtomicU64; TrustOpinionOutcome::ALL.len()]; TrustOpinionView::ALL.len()],
+    store_ssi_retries: AtomicU64,
+    subject_rate_limited: AtomicU64,
     process_start_seconds: f64,
 }
 
@@ -185,6 +284,11 @@ impl Metrics {
             clock_drift_millis: AtomicI64::new(0),
             clock_steps_backward: AtomicU64::new(0),
             clock_steps_forward: AtomicU64::new(0),
+            evidence_intake: Default::default(),
+            evidence_cut_cache: Default::default(),
+            trust_opinion: Default::default(),
+            store_ssi_retries: AtomicU64::new(0),
+            subject_rate_limited: AtomicU64::new(0),
             process_start_seconds: unix_seconds_f64(),
         }
     }
@@ -219,6 +323,26 @@ impl Metrics {
 
     pub fn record_work_duration(&self, phase: WorkPhase, elapsed: Duration) {
         self.tables().work_durations[phase as usize].observe(elapsed.as_secs_f64());
+    }
+
+    pub fn record_evidence_intake(&self, kind: EvidenceIntakeKind, outcome: EvidenceIntakeOutcome) {
+        self.evidence_intake[kind as usize][outcome as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_evidence_cut_cache(&self, outcome: CacheOutcome) {
+        self.evidence_cut_cache[outcome as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_trust_opinion(&self, view: TrustOpinionView, outcome: TrustOpinionOutcome) {
+        self.trust_opinion[view as usize][outcome as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_store_ssi_retry(&self) {
+        self.store_ssi_retries.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_subject_rate_limited(&self) {
+        self.subject_rate_limited.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn set_readiness(&self, component: Component, healthy: bool) {
@@ -324,6 +448,62 @@ impl Metrics {
                 &format!("phase=\"{}\"", phase.label()),
             );
         }
+        drop(tables);
+
+        let _ = writeln!(
+            out,
+            "# HELP ratahq_evidence_intake_total Platform evidence intake requests by kind and outcome.\n# TYPE ratahq_evidence_intake_total counter"
+        );
+        for kind in EvidenceIntakeKind::ALL {
+            for outcome in EvidenceIntakeOutcome::ALL {
+                let count =
+                    self.evidence_intake[kind as usize][outcome as usize].load(Ordering::Relaxed);
+                let _ = writeln!(
+                    out,
+                    "ratahq_evidence_intake_total{{kind=\"{}\",outcome=\"{}\"}} {count}",
+                    kind.label(),
+                    outcome.label()
+                );
+            }
+        }
+        let _ = writeln!(
+            out,
+            "# HELP ratahq_evidence_cut_cache_total Evidence cut cache lookups by outcome.\n# TYPE ratahq_evidence_cut_cache_total counter"
+        );
+        for outcome in CacheOutcome::ALL {
+            let count = self.evidence_cut_cache[outcome as usize].load(Ordering::Relaxed);
+            let _ = writeln!(
+                out,
+                "ratahq_evidence_cut_cache_total{{outcome=\"{}\"}} {count}",
+                outcome.label()
+            );
+        }
+        let _ = writeln!(
+            out,
+            "# HELP ratahq_trust_opinion_total Trust opinion evaluations by view and outcome.\n# TYPE ratahq_trust_opinion_total counter"
+        );
+        for view in TrustOpinionView::ALL {
+            for outcome in TrustOpinionOutcome::ALL {
+                let count =
+                    self.trust_opinion[view as usize][outcome as usize].load(Ordering::Relaxed);
+                let _ = writeln!(
+                    out,
+                    "ratahq_trust_opinion_total{{view=\"{}\",outcome=\"{}\"}} {count}",
+                    view.label(),
+                    outcome.label()
+                );
+            }
+        }
+        let _ = writeln!(
+            out,
+            "# HELP ratahq_store_ssi_retries_total PostgreSQL 40001 serialization retries.\n# TYPE ratahq_store_ssi_retries_total counter\nratahq_store_ssi_retries_total {}",
+            self.store_ssi_retries.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "# HELP ratahq_subject_rate_limited_total End-person subject requests rejected by rate limiting.\n# TYPE ratahq_subject_rate_limited_total counter\nratahq_subject_rate_limited_total {}",
+            self.subject_rate_limited.load(Ordering::Relaxed)
+        );
         out
     }
 }
@@ -585,5 +765,47 @@ mod tests {
                 .unwrap()
                 .contains("ratahq_build_info")
         );
+    }
+
+    #[test]
+    fn domain_counters_render_with_closed_labels() {
+        let registry = Metrics::new();
+        registry
+            .record_evidence_intake(EvidenceIntakeKind::Record, EvidenceIntakeOutcome::Accepted);
+        registry.record_evidence_intake(
+            EvidenceIntakeKind::Transition,
+            EvidenceIntakeOutcome::Refused,
+        );
+        registry.record_evidence_cut_cache(CacheOutcome::Hit);
+        registry.record_evidence_cut_cache(CacheOutcome::Miss);
+        registry.record_evidence_cut_cache(CacheOutcome::Miss);
+        registry.record_trust_opinion(TrustOpinionView::Community, TrustOpinionOutcome::Abstained);
+        registry.record_trust_opinion(TrustOpinionView::Personal, TrustOpinionOutcome::Computed);
+        registry.record_store_ssi_retry();
+        registry.record_subject_rate_limited();
+        registry.record_subject_rate_limited();
+
+        let rendered = registry.render();
+        assert!(
+            rendered
+                .contains("ratahq_evidence_intake_total{kind=\"record\",outcome=\"accepted\"} 1")
+        );
+        assert!(
+            rendered.contains(
+                "ratahq_evidence_intake_total{kind=\"transition\",outcome=\"refused\"} 1"
+            )
+        );
+        assert!(rendered.contains("ratahq_evidence_cut_cache_total{outcome=\"hit\"} 1"));
+        assert!(rendered.contains("ratahq_evidence_cut_cache_total{outcome=\"miss\"} 2"));
+        assert!(
+            rendered
+                .contains("ratahq_trust_opinion_total{view=\"community\",outcome=\"abstained\"} 1")
+        );
+        assert!(
+            rendered
+                .contains("ratahq_trust_opinion_total{view=\"personal\",outcome=\"computed\"} 1")
+        );
+        assert!(rendered.contains("ratahq_store_ssi_retries_total 1"));
+        assert!(rendered.contains("ratahq_subject_rate_limited_total 2"));
     }
 }

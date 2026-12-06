@@ -34,6 +34,8 @@ pub(crate) const TERM_KEY_INFO: &[u8] = b"ratahq:authority-integrity:term-key:v1
 pub(crate) const HEAD_KEY_INFO: &[u8] = b"ratahq:authority-integrity:head-key:v1";
 pub(crate) const TOKEN_KEY_INFO: &[u8] = b"ratahq:authority-integrity:token-key:v1";
 pub(crate) const WITNESS_KEY_INFO: &[u8] = b"ratahq:authority-integrity:witness-key:v1";
+pub(crate) const RECEIPT_KEY_INFO: &[u8] = b"ratahq:authority:receipt-mac:v1";
+pub(crate) const HISTORY_KEY_INFO: &[u8] = b"ratahq:authority:history-mac:v1";
 
 pub(crate) const ENTITY_ROW_DOMAIN: &str = "ratahq:authority:entity-row:v1";
 pub(crate) const SET_TERM_DOMAIN: &str = "ratahq:authority:set-term:v1";
@@ -41,6 +43,8 @@ pub(crate) const HEAD_TAG_DOMAIN: &str = "ratahq:authority:head-tag:v1";
 pub(crate) const HEAD_SIGNATURE_DOMAIN: &str = "ratahq:service:authority-head:v1";
 pub(crate) const TOKEN_ROW_DOMAIN: &str = "ratahq:authority:token-row:v1";
 pub(crate) const WITNESS_INDEX_DOMAIN: &str = "ratahq:authority:witness-index:v1";
+pub(crate) const RECEIPT_MAC_DOMAIN: &str = "ratahq:authority:receipt-mac:v1";
+pub(crate) const HISTORY_MAC_DOMAIN: &str = "ratahq:authority:history-mac:v1";
 
 /// The head row's `format_version`. Format 10 is the legacy sealed composite.
 pub(crate) const AUTHORITY_HEAD_FORMAT_VERSION: u32 = 11;
@@ -90,13 +94,15 @@ pub(crate) fn tags_equal(left: &Mac, right: &Mac) -> bool {
     bool::from(left.ct_eq(right))
 }
 
-/// The five sub-keys of the `authority_integrity` custody secret. Not `Clone`; `Debug` redacts.
+/// The sub-keys of the `authority_integrity` custody secret. Not `Clone`; `Debug` redacts.
 pub(crate) struct AuthorityIntegrityKeys {
     row: PrecomputedHmac,
     term: PrecomputedHmac,
     head: PrecomputedHmac,
     token: PrecomputedHmac,
     witness: PrecomputedHmac,
+    receipt: PrecomputedHmac,
+    history: PrecomputedHmac,
     /// Only [`Self::process_local`], a unit-test constructor, sets this: production keys always
     /// come from the configured custody secret.
     ephemeral: bool,
@@ -121,14 +127,16 @@ impl AuthorityIntegrityKeys {
             head: derive(HEAD_KEY_INFO),
             token: derive(TOKEN_KEY_INFO),
             witness: derive(WITNESS_KEY_INFO),
+            receipt: derive(RECEIPT_KEY_INFO),
+            history: derive(HISTORY_KEY_INFO),
             ephemeral: false,
         }
     }
 
-    /// Unit tests only: each of the five sub-keys' HMAC over `message`, in field order (row,
-    /// term, head, token, witness). Two sub-keys tag a fixed message alike exactly when they
-    /// are the same key, so this compares the keys [`Self::from_secret`] derived without
-    /// exposing them.
+    /// Unit tests only: each of the five core authority-row sub-keys' HMAC over `message`, in
+    /// field order (row, term, head, token, witness). Two sub-keys tag a fixed message alike
+    /// exactly when they are the same key, so this compares the keys [`Self::from_secret`]
+    /// derived without exposing them.
     #[cfg(test)]
     pub(crate) fn sub_key_tags_for_test(&self, message: &[u8]) -> [Mac; 5] {
         [
@@ -138,6 +146,12 @@ impl AuthorityIntegrityKeys {
             self.token.tag(message),
             self.witness.tag(message),
         ]
+    }
+
+    /// Unit tests only: HMAC tags for the `receipt` and `history` sub-keys over `message`.
+    #[cfg(test)]
+    pub(crate) fn receipt_and_history_key_tags_for_test(&self, message: &[u8]) -> [Mac; 2] {
+        [self.receipt.tag(message), self.history.tag(message)]
     }
 
     /// Unit tests only: a process-local random key. Rows MACed under it can never be written
@@ -246,6 +260,101 @@ impl AuthorityIntegrityKeys {
                 scalars.contribution_chain_head_sha256.as_bytes(),
             ],
         ))
+    }
+
+    /// The 32-byte HMAC over an operation receipt, bound to `operator` and every field of
+    /// [`ratahq_store::OperationRecord`] (excluding `receipt_mac` itself).
+    pub(crate) fn receipt_mac(
+        &self,
+        operator: &str,
+        record: &ratahq_store::OperationRecord,
+    ) -> Mac {
+        self.receipt.tag(&signing_message(
+            RECEIPT_MAC_DOMAIN,
+            [
+                operator.as_bytes(),
+                record.key.client_id.as_bytes(),
+                record.key.application_id.as_bytes(),
+                record.key.tenant_id.as_bytes(),
+                record.key.api_major.as_bytes(),
+                record.key.operation_kind.as_bytes(),
+                record.key.idempotency_key.as_bytes(),
+                record.operation_id.as_bytes(),
+                record.semantic_fingerprint_sha256.as_bytes(),
+                &record.created_at_unix_seconds.to_be_bytes(),
+                &ratahq_canonical::sha256(&record.result_bytes),
+            ],
+        ))
+    }
+
+    /// Fail-closed verification of a stored operation receipt's MAC.
+    pub(crate) fn verify_receipt_mac(
+        &self,
+        operator: &str,
+        record: &ratahq_store::OperationRecord,
+    ) -> Result<(), IntegrityError> {
+        let Some(stored) = record.receipt_mac else {
+            return Err(IntegrityError::ReceiptMacMissing {
+                operation_id: record.operation_id.clone(),
+            });
+        };
+        let expected = self.receipt_mac(operator, record);
+        if tags_equal(&stored, &expected) {
+            Ok(())
+        } else {
+            Err(IntegrityError::ReceiptMacInvalid {
+                operation_id: record.operation_id.clone(),
+            })
+        }
+    }
+
+    /// The 32-byte HMAC over a business-history event, bound to `operator`, `event_id`,
+    /// `service_revision`, and the canonical encoding of the event (excluding the store-assigned
+    /// `event_position` and `history_mac` itself).
+    pub(crate) fn history_mac(
+        &self,
+        operator: &str,
+        event: &ratahq_store::BusinessHistoryEvent,
+    ) -> Result<Mac, IntegrityError> {
+        let mut normalized = event.clone();
+        normalized.event_position = 0;
+        normalized.history_mac = None;
+        let encoded = serde_json::to_vec(&normalized).map_err(|error| {
+            IntegrityError::HistoryMacMalformed {
+                event_id: event.event_id.clone(),
+                detail: error.to_string(),
+            }
+        })?;
+        Ok(self.history.tag(&signing_message(
+            HISTORY_MAC_DOMAIN,
+            [
+                operator.as_bytes(),
+                event.event_id.as_bytes(),
+                &event.service_revision.to_be_bytes(),
+                &ratahq_canonical::sha256(&encoded),
+            ],
+        )))
+    }
+
+    /// Fail-closed verification of a stored business-history event's MAC.
+    pub(crate) fn verify_history_mac(
+        &self,
+        operator: &str,
+        event: &ratahq_store::BusinessHistoryEvent,
+    ) -> Result<(), IntegrityError> {
+        let Some(stored) = event.history_mac else {
+            return Err(IntegrityError::HistoryMacMissing {
+                event_id: event.event_id.clone(),
+            });
+        };
+        let expected = self.history_mac(operator, event)?;
+        if tags_equal(&stored, &expected) {
+            Ok(())
+        } else {
+            Err(IntegrityError::HistoryMacInvalid {
+                event_id: event.event_id.clone(),
+            })
+        }
     }
 }
 
@@ -689,6 +798,16 @@ pub(crate) enum IntegrityError {
     TokensOutOfOrder { client_id: String },
     #[error("a token row of client {client_id} is refused by its loader: {detail}")]
     TokenRefusedByLoader { client_id: String, detail: String },
+    #[error("operation receipt {operation_id} is missing its integrity MAC")]
+    ReceiptMacMissing { operation_id: String },
+    #[error("operation receipt {operation_id} fails its integrity MAC")]
+    ReceiptMacInvalid { operation_id: String },
+    #[error("business history event {event_id} could not be encoded for MAC: {detail}")]
+    HistoryMacMalformed { event_id: String, detail: String },
+    #[error("business history event {event_id} is missing its integrity MAC")]
+    HistoryMacMissing { event_id: String },
+    #[error("business history event {event_id} fails its integrity MAC")]
+    HistoryMacInvalid { event_id: String },
 }
 
 impl From<IntegrityError> for ServiceError {
@@ -1325,6 +1444,10 @@ impl IntegrityError {
             Self::TokenValueDisagrees { .. } => "token-value",
             Self::TokensOutOfOrder { .. } => "token-order",
             Self::TokenRefusedByLoader { .. } => "token-loader",
+            Self::ReceiptMacMissing { .. } | Self::ReceiptMacInvalid { .. } => "receipt-mac",
+            Self::HistoryMacMalformed { .. }
+            | Self::HistoryMacMissing { .. }
+            | Self::HistoryMacInvalid { .. } => "history-mac",
         }
     }
 }

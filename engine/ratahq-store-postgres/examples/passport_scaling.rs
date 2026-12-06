@@ -251,6 +251,7 @@ impl Writer {
             semantic_fingerprint_sha256: bytes_sha256(id.as_bytes()),
             created_at_unix_seconds: 1,
             result_bytes: id.into_bytes(),
+            receipt_mac: None,
         };
         let result = self
             .store

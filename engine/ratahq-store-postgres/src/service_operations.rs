@@ -34,6 +34,17 @@ fn operation_row(
     let result_bytes: Vec<u8> = row.try_get("result_bytes").map_err(read_failed)?;
     let result_sha256: String = row.try_get("result_sha256").map_err(read_failed)?;
     verify_bytes_digest(&result_bytes, &result_sha256, "operation result")?;
+    let receipt_mac = row
+        .try_get::<Option<Vec<u8>>, _>("receipt_mac")
+        .map_err(read_failed)?
+        .map(|bytes| {
+            bytes
+                .try_into()
+                .map_err(|bytes: Vec<u8>| StoreError::Backend {
+                    reason: format!("stored operation receipt MAC is {} bytes", bytes.len()),
+                })
+        })
+        .transpose()?;
     let operation = OperationRecord {
         key,
         operation_id: row.try_get("operation_id").map_err(read_failed)?,
@@ -48,6 +59,7 @@ fn operation_row(
             reason: "stored operation creation time is negative".to_owned(),
         })?,
         result_bytes,
+        receipt_mac,
     };
     check_operation(&operation).map_err(|error| StoreError::Backend {
         reason: format!("stored operation row is invalid: {error}"),
@@ -107,7 +119,7 @@ async fn read_operation_disposition(
              SELECT operation_id FROM operations WHERE operator_principal = $1 \
              AND operation_id = $9 AND created_at_unix_seconds >= $8 FOR UPDATE), \
          existing AS ( \
-             SELECT operation_id, semantic_fingerprint_sha256, created_at_unix_seconds, result_bytes, result_sha256 \
+             SELECT operation_id, semantic_fingerprint_sha256, created_at_unix_seconds, result_bytes, result_sha256, receipt_mac \
              FROM operations WHERE operator_principal = $1 AND client_id = $2 AND application_id = $3 \
              AND tenant_id = $4 AND api_major = $5 AND operation_kind = $6 AND idempotency_key = $7 \
              AND created_at_unix_seconds >= $8 FOR UPDATE), \
@@ -172,6 +184,11 @@ async fn read_operation_disposition(
             }));
         }
         let existing = operation_row(&disposition, key.clone())?;
+        if operation.receipt_mac.is_some() && existing.receipt_mac.is_none() {
+            return Err(AttemptError::Refused(StoreError::Backend {
+                reason: "stored operation receipt is missing its integrity MAC".to_owned(),
+            }));
+        }
         let revision = current.ok_or_else(|| StoreError::Backend {
             reason: "operation exists without an operator service revision".to_owned(),
         })?;
@@ -443,10 +460,11 @@ async fn insert_operation_and_ledger(
 ) -> Result<(), AttemptError> {
     let key = &operation.key;
     let service_revision = revision_for_row(revision)?;
+    let receipt_mac = operation.receipt_mac.as_ref().map(|mac| mac.as_slice());
     let inserted = if batch.sequences.is_empty() {
         sqlx::query(
-            "INSERT INTO operations (operator_principal, client_id, application_id, tenant_id, api_major, operation_kind, idempotency_key, operation_id, semantic_fingerprint_sha256, created_at_unix_seconds, result_bytes, result_sha256, service_revision) \
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)",
+            "INSERT INTO operations (operator_principal, client_id, application_id, tenant_id, api_major, operation_kind, idempotency_key, operation_id, semantic_fingerprint_sha256, created_at_unix_seconds, result_bytes, result_sha256, service_revision, receipt_mac) \
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)",
         )
         .bind(operator)
         .bind(&key.client_id)
@@ -461,6 +479,7 @@ async fn insert_operation_and_ledger(
         .bind(&operation.result_bytes)
         .bind(result_digest)
         .bind(service_revision)
+        .bind(receipt_mac)
         .execute(connection)
         .await
     } else {
@@ -468,8 +487,8 @@ async fn insert_operation_and_ledger(
             r#"WITH operation AS (
                 INSERT INTO operations (operator_principal, client_id, application_id, tenant_id, api_major,
                     operation_kind, idempotency_key, operation_id, semantic_fingerprint_sha256,
-                    created_at_unix_seconds, result_bytes, result_sha256, service_revision)
-                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+                    created_at_unix_seconds, result_bytes, result_sha256, service_revision, receipt_mac)
+                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
                 RETURNING operator_principal)
             INSERT INTO contribution_records
                 (operator_principal, sequence, kind, record_key, scope_key, record_bytes,
@@ -480,9 +499,9 @@ async fn insert_operation_and_ledger(
                 record_sha256, chain_sha256, grant_id, purpose, recipient,
                 consent_start::numeric, consent_end::numeric, activity_at::numeric,
                 confidential, signal_type, state
-            FROM operation, unnest($14::bigint[], $15::text[], $16::text[], $17::text[], $18::bytea[],
-                $19::text[], $20::text[], $21::text[], $22::text[], $23::text[],
-                $24::text[], $25::text[], $26::text[], $27::boolean[], $28::text[], $29::text[])
+            FROM operation, unnest($15::bigint[], $16::text[], $17::text[], $18::text[], $19::bytea[],
+                $20::text[], $21::text[], $22::text[], $23::text[], $24::text[],
+                $25::text[], $26::text[], $27::text[], $28::boolean[], $29::text[], $30::text[])
             AS batch(sequence, kind, record_key, scope_key, record_bytes, record_sha256,
                 chain_sha256, grant_id, purpose, recipient, consent_start, consent_end,
                 activity_at, confidential, signal_type, state)"#,
@@ -500,6 +519,7 @@ async fn insert_operation_and_ledger(
         .bind(&operation.result_bytes)
         .bind(result_digest)
         .bind(service_revision)
+        .bind(receipt_mac)
         .bind(&batch.sequences)
         .bind(records.iter().map(|(record, _)| contribution_kind_name(record.kind)).collect::<Vec<_>>())
         .bind(records.iter().map(|(record, _)| record.record_key.as_str()).collect::<Vec<_>>())
@@ -857,7 +877,7 @@ impl ServiceStateStore for PostgresStore {
         // Writer pool: the idempotency pre-check and exact readback of the single writer.
         // Receipt reads by opaque id (`get_operation_by_id`) stay on the serving pool.
         let row = sqlx::query(
-            "SELECT operation_id, semantic_fingerprint_sha256, created_at_unix_seconds, result_bytes, result_sha256 \
+            "SELECT operation_id, semantic_fingerprint_sha256, created_at_unix_seconds, result_bytes, result_sha256, receipt_mac \
              FROM operations WHERE operator_principal = $1 AND client_id = $2 AND application_id = $3 AND tenant_id = $4 \
              AND api_major = $5 AND operation_kind = $6 AND idempotency_key = $7",
         )
@@ -885,7 +905,7 @@ impl ServiceStateStore for PostgresStore {
         check_store_key(operation_id, "operation id")?;
         let row = sqlx::query(
             "SELECT client_id, application_id, tenant_id, api_major, operation_kind, idempotency_key, \
-             operation_id, semantic_fingerprint_sha256, created_at_unix_seconds, result_bytes, result_sha256 \
+             operation_id, semantic_fingerprint_sha256, created_at_unix_seconds, result_bytes, result_sha256, receipt_mac \
              FROM operations WHERE operator_principal = $1 AND operation_id = $2",
         )
         .bind(operator.as_str())
@@ -913,6 +933,7 @@ impl ServiceStateStore for PostgresStore {
         Arc::new(Self {
             pool: self.writer.clone(),
             writer: self.writer.clone(),
+            evidence_writer: self.evidence_writer.clone(),
         })
     }
 

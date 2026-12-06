@@ -822,6 +822,7 @@ fn history_row(id: &str) -> BusinessHistoryEvent {
         coverage_revision: 0,
         service_revision: 0,
         event_position: 0,
+        history_mac: None,
     }
 }
 
@@ -902,6 +903,7 @@ async fn a_pre_genesis_store_with_a_receipt_refuses() {
             semantic_fingerprint_sha256: format!("sha256:{}", "ab".repeat(32)),
             created_at_unix_seconds: NOW,
             result_bytes: b"{}".to_vec(),
+            receipt_mac: None,
         })
         .await
         .unwrap();
@@ -1170,6 +1172,7 @@ async fn a_receipt_that_appears_after_the_first_probe_refuses_a_headless_start()
             semantic_fingerprint_sha256: format!("sha256:{}", "ab".repeat(32)),
             created_at_unix_seconds: NOW,
             result_bytes: b"{}".to_vec(),
+            receipt_mac: None,
         })
         .await
         .unwrap();
@@ -1264,6 +1267,7 @@ async fn a_head_that_moves_before_every_deciding_probe_refuses_store_moved() {
             semantic_fingerprint_sha256: format!("sha256:{}", "ab".repeat(32)),
             created_at_unix_seconds: NOW,
             result_bytes: b"{}".to_vec(),
+            receipt_mac: None,
         })
         .await
         .unwrap();

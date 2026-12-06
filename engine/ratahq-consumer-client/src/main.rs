@@ -21,6 +21,7 @@ const MAX_INPUT_BYTES: u64 = 4 * 1024 * 1024;
 const USAGE: &str = r#"usage:
   ratahq-consumer enrol-member --base-url <origin> --credential <file> --account-ref <id> [--idempotency-key <key>]
   ratahq-consumer get-membership --base-url <origin> --credential <file> --membership-handle <handle>
+  ratahq-consumer issue-membership-invitation --base-url <origin> --credential <file> --membership-handle <handle> --input <file|-> [--idempotency-key <key>]
   ratahq-consumer key generate --client-id <id> --key-id <id> --output <file>
   ratahq-consumer key public --credential <file>
   ratahq-consumer onboard --base-url <origin> --credential <file> --application-id <id> [--idempotency-key <key>] [--prepared-request <file>]
@@ -43,6 +44,7 @@ const USAGE: &str = r#"usage:
   ratahq-consumer narrow-grant --base-url <origin> --credential <file> --input <file|-> --owner-presentation-grant-id <id> [--idempotency-key <key>]
   ratahq-consumer derive-reliability --base-url <origin> --credential <file> --input <file|->
   ratahq-consumer project-room-moderation --base-url <origin> --credential <file> --input <file|->
+  ratahq-consumer get-trust-opinion --base-url <origin> --credential <file> --input <file|->
   ratahq-consumer get-passport-projection --base-url <origin> --credential <file> --subject <handle> --owner-presentation-grant-id <id> --purpose <purpose> --recipient <text> --period-start <unix> --period-end <unix> [--after-claim-id <cursor>] [--sources <app-id,app-id,...>] [--limit <1..200>]
   ratahq-consumer get-management-operation --base-url <origin> --credential <file> --operation-id <id>
   ratahq-consumer get-history --base-url <origin> --credential <file> [--input <file|->]
@@ -206,6 +208,17 @@ async fn dispatch(args: &[String], stdin: &mut impl Read) -> Result<Value, Strin
             .get_membership(req(&flags, "membership-handle")?)
             .await
             .map_err(|e| e.to_string()),
+        Command::IssueMembershipInvitation => {
+            let body = read_json_input(&flags, stdin)?;
+            client(&flags, credential()?)?
+                .issue_membership_invitation(
+                    req(&flags, "membership-handle")?,
+                    &body,
+                    flags.get("idempotency-key").map(String::as_str),
+                )
+                .await
+                .map_err(|e| e.to_string())
+        }
         Command::SubmitEvidenceRecord | Command::SubmitEvidenceTransition => {
             let unsigned = read_json_input(&flags, stdin)?;
             let client = client(&flags, credential()?)?;
@@ -285,13 +298,15 @@ async fn dispatch(args: &[String], stdin: &mut impl Read) -> Result<Value, Strin
             }
             .map_err(|e| e.to_string())
         }
-        Command::DeriveReliability | Command::ProjectRoomModeration => {
+        Command::DeriveReliability | Command::ProjectRoomModeration | Command::GetTrustOpinion => {
             let body = read_json_input(&flags, stdin)?;
             let client = client(&flags, credential()?)?;
-            if command == Command::DeriveReliability {
-                client.derive_passport_reliability(&body).await
-            } else {
-                client.project_passport_room_moderation(&body).await
+            match command {
+                Command::DeriveReliability => client.derive_passport_reliability(&body).await,
+                Command::ProjectRoomModeration => {
+                    client.project_passport_room_moderation(&body).await
+                }
+                _ => client.get_trust_opinion(&body).await,
             }
             .map_err(|e| e.to_string())
         }

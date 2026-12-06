@@ -1050,3 +1050,139 @@ fn an_ephemeral_advance_cannot_be_converted_to_durable_rows() {
         .unwrap();
     assert!(durable.durable_writes(&self::keys()).is_ok());
 }
+
+#[test]
+fn receipt_and_history_sub_keys_are_distinct_from_all_other_sub_keys() {
+    const PROBE: &[u8] = b"ratahq:authority-integrity-test:seven-sub-keys";
+    let keys = keys();
+    let mut tags = keys.sub_key_tags_for_test(PROBE).to_vec();
+    tags.extend_from_slice(&keys.receipt_and_history_key_tags_for_test(PROBE));
+    assert_eq!(tags.len(), 7);
+    for (index, tag) in tags.iter().enumerate() {
+        for other in tags.iter().skip(index + 1) {
+            assert_ne!(tag, other, "two authority integrity sub-keys coincide");
+        }
+    }
+}
+
+#[test]
+fn receipt_mac_authenticates_all_fields_and_fails_closed_when_absent_or_tampered() {
+    let keys = keys();
+    let mut record = ratahq_store::OperationRecord {
+        key: ratahq_store::OperationKey {
+            client_id: "client-1".to_owned(),
+            application_id: "app-1".to_owned(),
+            tenant_id: "tenant-1".to_owned(),
+            api_major: "v1".to_owned(),
+            operation_kind: "consumer-submission".to_owned(),
+            idempotency_key: "idem-key-0123456789012345678901".to_owned(),
+        },
+        operation_id: "op-1".to_owned(),
+        semantic_fingerprint_sha256: format!("sha256:{}", "a".repeat(64)),
+        created_at_unix_seconds: 1_700_000_000,
+        result_bytes: br#"{"ok":true}"#.to_vec(),
+        receipt_mac: None,
+    };
+
+    assert!(matches!(
+        keys.verify_receipt_mac(OPERATOR, &record),
+        Err(IntegrityError::ReceiptMacMissing { .. })
+    ));
+
+    record.receipt_mac = Some(keys.receipt_mac(OPERATOR, &record));
+    assert!(keys.verify_receipt_mac(OPERATOR, &record).is_ok());
+
+    // Wrong operator must fail closed.
+    assert!(matches!(
+        keys.verify_receipt_mac("other-operator", &record),
+        Err(IntegrityError::ReceiptMacInvalid { .. })
+    ));
+
+    // Tampering with result_bytes must fail closed.
+    let mut tampered = record.clone();
+    tampered.result_bytes = br#"{"ok":false}"#.to_vec();
+    assert!(matches!(
+        keys.verify_receipt_mac(OPERATOR, &tampered),
+        Err(IntegrityError::ReceiptMacInvalid { .. })
+    ));
+
+    // Tampering with created_at_unix_seconds must fail closed.
+    let mut tampered_time = record.clone();
+    tampered_time.created_at_unix_seconds += 1;
+    assert!(matches!(
+        keys.verify_receipt_mac(OPERATOR, &tampered_time),
+        Err(IntegrityError::ReceiptMacInvalid { .. })
+    ));
+
+    // Tampering with the key must fail closed.
+    let mut tampered_key = record.clone();
+    tampered_key.key.tenant_id = "tenant-2".to_owned();
+    assert!(matches!(
+        keys.verify_receipt_mac(OPERATOR, &tampered_key),
+        Err(IntegrityError::ReceiptMacInvalid { .. })
+    ));
+}
+
+#[test]
+fn history_mac_survives_position_assignment_and_fails_closed_when_absent_or_tampered() {
+    let keys = keys();
+    let mut event = ratahq_store::BusinessHistoryEvent {
+        event_id: "history-op-1".to_owned(),
+        schema_version: 1,
+        scope: ratahq_store::HistoryScope::Workload {
+            client_id: "client-1".to_owned(),
+            application_id: "app-1".to_owned(),
+            tenant_id: "tenant-1".to_owned(),
+        },
+        actor_client_id: "client-1".to_owned(),
+        kind: ratahq_store::BusinessEventKind::ClaimSubmitted,
+        target: ratahq_store::HistoryTarget {
+            resource_type: "claim".to_owned(),
+            resource_id: "claim-1".to_owned(),
+            secondary_id: None,
+        },
+        operation_id: Some("op-1".to_owned()),
+        recorded_at_unix_seconds: 1_700_000_000,
+        result_state: "committed".to_owned(),
+        summary: ratahq_store::BusinessEventSummary::default(),
+        provenance: "atomic-operation".to_owned(),
+        coverage_revision: 5,
+        service_revision: 5,
+        event_position: 0,
+        history_mac: None,
+    };
+
+    assert!(matches!(
+        keys.verify_history_mac(OPERATOR, &event),
+        Err(IntegrityError::HistoryMacMissing { .. })
+    ));
+
+    event.history_mac = Some(keys.history_mac(OPERATOR, &event).unwrap());
+    assert!(keys.verify_history_mac(OPERATOR, &event).is_ok());
+
+    // Store assigns event_position during commit; MAC must still verify.
+    event.event_position = 42;
+    assert!(keys.verify_history_mac(OPERATOR, &event).is_ok());
+
+    // Wrong operator must fail closed.
+    assert!(matches!(
+        keys.verify_history_mac("other-operator", &event),
+        Err(IntegrityError::HistoryMacInvalid { .. })
+    ));
+
+    // Tampering with service_revision must fail closed.
+    let mut tampered_rev = event.clone();
+    tampered_rev.service_revision = 4;
+    assert!(matches!(
+        keys.verify_history_mac(OPERATOR, &tampered_rev),
+        Err(IntegrityError::HistoryMacInvalid { .. })
+    ));
+
+    // Tampering with result_state must fail closed.
+    let mut tampered_state = event.clone();
+    tampered_state.result_state = "withdrawn".to_owned();
+    assert!(matches!(
+        keys.verify_history_mac(OPERATOR, &tampered_state),
+        Err(IntegrityError::HistoryMacInvalid { .. })
+    ));
+}

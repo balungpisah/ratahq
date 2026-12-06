@@ -19,10 +19,12 @@ use std::{
 };
 
 use ratahq_store::{
-    EvidenceDeliveryKey, EvidenceErasureRequest, EvidencePutOutcome, EvidenceRecordEnvelope,
-    EvidenceTransitionEnvelope, EvidenceV2Store, SealedContinuityRoster, SnapshotRevision,
-    StoreError, StoredContinuityRoster, StoredEvidenceRecord, StoredEvidenceRecordCoordinate,
-    StoredEvidenceTransition, StoredEvidenceTransitionCoordinate, TenantJournalRecord,
+    EvidenceDeliveryKey, EvidenceDeliveryPage, EvidenceErasureRequest, EvidencePutOutcome,
+    EvidenceRecordEnvelope, EvidenceRecordKey, EvidenceRecordPage, EvidenceSnapshotCut,
+    EvidenceTransitionEnvelope, EvidenceTransitionPage, EvidenceV2Store, SealedContinuityRoster,
+    SnapshotRevision, StoreError, StoredContinuityRoster, StoredEvidenceRecord,
+    StoredEvidenceRecordCoordinate, StoredEvidenceTransition, StoredEvidenceTransitionCoordinate,
+    TenantJournalRecord,
 };
 use ratahq_tenancy::domain::TenantId;
 use serde::Serialize;
@@ -39,6 +41,10 @@ use crate::{
         TransitionSubmission,
     },
 };
+
+/// Default maximum number of tenant ledger handles retained in memory by [`EvidenceIntake`].
+/// Least-recently-used idle handles are evicted above this cap so tenant RAM stays bounded.
+pub const DEFAULT_MAX_CACHED_LEDGER_TENANTS: usize = 256;
 
 /// One record submission in the operator bundle's shape: the signed wire plus the Section 6
 /// field classes the ledger persists with it.
@@ -83,11 +89,71 @@ enum HeldLedger<S: EvidenceV2Store> {
     Open(Box<TenantLedger<S>>),
 }
 
+struct CachedLedgerSlot<S: EvidenceV2Store> {
+    slot: LedgerSlot<S>,
+    last_used: u64,
+}
+
+struct LedgerSlotCache<S: EvidenceV2Store> {
+    entries: BTreeMap<TenantId, CachedLedgerSlot<S>>,
+    tick: u64,
+    max_tenants: usize,
+}
+
+impl<S: EvidenceV2Store> LedgerSlotCache<S> {
+    fn new(max_tenants: usize) -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            tick: 0,
+            max_tenants: max_tenants.max(1),
+        }
+    }
+
+    fn get_or_insert(&mut self, tenant: &TenantId) -> LedgerSlot<S> {
+        self.tick = self.tick.saturating_add(1);
+        let tick = self.tick;
+        if let Some(entry) = self.entries.get_mut(tenant) {
+            entry.last_used = tick;
+            return Arc::clone(&entry.slot);
+        }
+        let slot = Arc::new(tokio::sync::Mutex::new(HeldLedger::Closed));
+        self.entries.insert(
+            tenant.clone(),
+            CachedLedgerSlot {
+                slot: Arc::clone(&slot),
+                last_used: tick,
+            },
+        );
+        while self.entries.len() > self.max_tenants {
+            // Prefer evicting the least-recently-used idle handle (not currently held by any
+            // in-flight request); fall back to the overall LRU entry (other than `tenant`) so
+            // map size stays strictly bounded while in-flight callers keep their Arc alive.
+            let victim = self
+                .entries
+                .iter()
+                .filter(|(id, entry)| *id != tenant && Arc::strong_count(&entry.slot) == 1)
+                .min_by_key(|(_, entry)| entry.last_used)
+                .or_else(|| {
+                    self.entries
+                        .iter()
+                        .filter(|(id, _)| *id != tenant)
+                        .min_by_key(|(_, entry)| entry.last_used)
+                })
+                .map(|(id, _)| id.clone());
+            let Some(victim) = victim else {
+                break;
+            };
+            self.entries.remove(&victim);
+        }
+        slot
+    }
+}
+
 pub struct EvidenceIntake<S: EvidenceV2Store> {
     store: Arc<S>,
     keys: Option<EvidenceKeyRegistry>,
     clock: EvidenceClock,
-    ledgers: Mutex<BTreeMap<TenantId, LedgerSlot<S>>>,
+    ledgers: Mutex<LedgerSlotCache<S>>,
 }
 
 impl<S: EvidenceV2Store> std::fmt::Debug for EvidenceIntake<S> {
@@ -103,12 +169,32 @@ impl<S: EvidenceV2Store> EvidenceIntake<S> {
     /// `keys` is `None` when no evidence custody or catalog is configured; the intake then
     /// refuses every submission.
     pub fn new(store: Arc<S>, keys: Option<EvidenceKeyRegistry>, clock: EvidenceClock) -> Self {
+        Self::with_max_tenants(store, keys, clock, DEFAULT_MAX_CACHED_LEDGER_TENANTS)
+    }
+
+    /// Construct an intake with an explicit bound on cached tenant ledger handles.
+    pub fn with_max_tenants(
+        store: Arc<S>,
+        keys: Option<EvidenceKeyRegistry>,
+        clock: EvidenceClock,
+        max_tenants: usize,
+    ) -> Self {
         Self {
             store,
             keys,
             clock,
-            ledgers: Mutex::new(BTreeMap::new()),
+            ledgers: Mutex::new(LedgerSlotCache::new(max_tenants)),
         }
+    }
+
+    /// Number of tenant ledger handles currently retained in memory.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn cached_tenant_count(&self) -> usize {
+        self.ledgers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entries
+            .len()
     }
 
     /// Every ledger mutation is attested under the service-held secret, so intake without one
@@ -216,7 +302,7 @@ impl<S: EvidenceV2Store + 'static> EvidenceIntake<S> {
             .ledgers
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        Arc::clone(ledgers.entry(tenant.clone()).or_default())
+        ledgers.get_or_insert(tenant)
     }
 
     /// The open handle in `held`, opening it first when needed. The open itself is a spawned
@@ -532,7 +618,87 @@ impl<S: EvidenceV2Store> EvidenceV2Store for SharedEvidenceStore<S> {
         self.0.tenant_journal_high_water(tenant_id).await
     }
 
+    async fn tenant_journal_high_water_since(
+        &self,
+        tenant_id: &str,
+        verified_floor: u64,
+    ) -> Result<u64, StoreError> {
+        self.0
+            .tenant_journal_high_water_since(tenant_id, verified_floor)
+            .await
+    }
+
     async fn tenant_journal_head(&self, tenant_id: &str) -> Result<u64, StoreError> {
         self.0.tenant_journal_head(tenant_id).await
+    }
+
+    async fn evidence_records_page(
+        &self,
+        tenant_id: &str,
+        after: Option<&EvidenceRecordKey>,
+        limit: usize,
+    ) -> Result<EvidenceRecordPage, StoreError> {
+        self.0.evidence_records_page(tenant_id, after, limit).await
+    }
+
+    async fn evidence_transitions_page(
+        &self,
+        tenant_id: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<EvidenceTransitionPage, StoreError> {
+        self.0
+            .evidence_transitions_page(tenant_id, after, limit)
+            .await
+    }
+
+    async fn evidence_deliveries_page(
+        &self,
+        tenant_id: &str,
+        after: Option<&EvidenceDeliveryKey>,
+        limit: usize,
+    ) -> Result<EvidenceDeliveryPage, StoreError> {
+        self.0
+            .evidence_deliveries_page(tenant_id, after, limit)
+            .await
+    }
+
+    async fn evidence_snapshot_cut(
+        &self,
+        tenant_id: &str,
+    ) -> Result<EvidenceSnapshotCut, StoreError> {
+        self.0.evidence_snapshot_cut(tenant_id).await
+    }
+}
+
+#[cfg(test)]
+mod lru_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use ratahq_store::InMemoryStore;
+
+    #[tokio::test]
+    async fn intake_evicts_lru_tenant_slots_beyond_configured_cap() {
+        let store = Arc::new(InMemoryStore::new());
+        let mut keys = EvidenceKeyRegistry::new();
+        let secret: [u8; 32] = core::array::from_fn(|i| (i as u8).wrapping_mul(11).wrapping_add(5));
+        keys.establish_attestation_secret(secret).unwrap();
+        let intake = EvidenceIntake::with_max_tenants(
+            store,
+            Some(keys),
+            Arc::new(|| 1_000_u64) as EvidenceClock,
+            2,
+        );
+        let t1 = TenantId::new("tenant-lru-1").unwrap();
+        let t2 = TenantId::new("tenant-lru-2").unwrap();
+        let t3 = TenantId::new("tenant-lru-3").unwrap();
+        intake.prepare_tenant(&t1).await.unwrap();
+        intake.prepare_tenant(&t2).await.unwrap();
+        assert_eq!(intake.cached_tenant_count(), 2);
+        // Touch t1 so t2 becomes the LRU victim when t3 is prepared.
+        intake.prepare_tenant(&t1).await.unwrap();
+        intake.prepare_tenant(&t3).await.unwrap();
+        assert_eq!(intake.cached_tenant_count(), 2);
     }
 }

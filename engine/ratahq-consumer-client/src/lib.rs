@@ -1251,6 +1251,220 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn contextual_passport_reads_post_without_idempotency() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let reliability_body = json!({"key":{"subject":"00112233445566778899aabbccddeeff"}});
+        let moderation_body = json!({"room_id":"room-1"});
+        let expected_rel = reliability_body.clone();
+        let expected_mod = moderation_body.clone();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let (headers, _) = read_request(&stream);
+            assert!(headers.starts_with("POST /api/v1/token HTTP/1.1"));
+            respond(stream, "200 OK", token_body("rt_ctx_read", 600));
+
+            let (stream, _) = listener.accept().unwrap();
+            let (headers, received) = read_request(&stream);
+            assert!(headers.starts_with("POST /api/v1/passport/reliability-derivation HTTP/1.1"));
+            let lower = headers.to_ascii_lowercase();
+            assert!(lower.contains("authorization: bearer rt_ctx_read\r\n"));
+            assert!(!lower.contains("idempotency-key:"));
+            assert_eq!(received, expected_rel);
+            respond(stream, "200 OK", json!({"result":{"status":"derived"}}));
+
+            let (stream, _) = listener.accept().unwrap();
+            let (headers, received) = read_request(&stream);
+            assert!(
+                headers.starts_with("POST /api/v1/passport/room-moderation-projection HTTP/1.1")
+            );
+            let lower = headers.to_ascii_lowercase();
+            assert!(lower.contains("authorization: bearer rt_ctx_read\r\n"));
+            assert!(!lower.contains("idempotency-key:"));
+            assert_eq!(received, expected_mod);
+            respond(stream, "200 OK", json!({"result":{"status":"projected"}}));
+        });
+        let client = ConsumerClient::new(
+            &format!("http://{address}"),
+            None,
+            Credential::generate("client-ctx", "key-ctx").unwrap(),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(
+            client
+                .derive_passport_reliability(&reliability_body)
+                .await
+                .unwrap()["result"]["status"],
+            "derived"
+        );
+        assert_eq!(
+            client
+                .project_passport_room_moderation(&moderation_body)
+                .await
+                .unwrap()["result"]["status"],
+            "projected"
+        );
+        server.join().unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn issue_membership_invitation_posts_with_idempotency() {
+        let handle = "00112233445566778899aabbccddeeff";
+        let body = json!({"created_at_unix_seconds": 1_700_000_000_u64});
+        for supplied_assertion in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let expected = body.clone();
+            let server = std::thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                let (headers, _) = read_request(&stream);
+                assert!(headers.starts_with("POST /api/v1/token HTTP/1.1"));
+                respond(stream, "200 OK", token_body("rt_invite", 600));
+
+                let (stream, _) = listener.accept().unwrap();
+                let (headers, received) = read_request(&stream);
+                assert!(headers.starts_with(&format!(
+                    "POST /api/v1/memberships/{handle}/invitations HTTP/1.1"
+                )));
+                let lower = headers.to_ascii_lowercase();
+                assert!(lower.contains("authorization: bearer rt_invite\r\n"));
+                assert!(lower.contains("idempotency-key: invitation-key-0000000001\r\n"));
+                assert_eq!(received, expected);
+                respond(
+                    stream,
+                    "200 OK",
+                    json!({"result":{"membership_handle":handle,"invitation":"inv_secret"}}),
+                );
+            });
+            let origin = format!("http://{address}");
+            let response = if supplied_assertion {
+                AssertionBearer::new(&origin, Duration::from_secs(5))
+                    .unwrap()
+                    .issue_membership_invitation(
+                        "client-invite",
+                        "header.claims.signature",
+                        handle,
+                        &body,
+                        Some("invitation-key-0000000001"),
+                    )
+                    .await
+                    .unwrap()
+            } else {
+                ConsumerClient::new(
+                    &origin,
+                    None,
+                    Credential::generate("client-invite", "key-invite").unwrap(),
+                    Duration::from_secs(5),
+                )
+                .unwrap()
+                .issue_membership_invitation(handle, &body, Some("invitation-key-0000000001"))
+                .await
+                .unwrap()
+            };
+            assert_eq!(response["result"]["invitation"], "inv_secret");
+            server.join().unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn recovery_complete_and_provider_route_methods_hit_management_identity_routes() {
+        let expected = vec![
+            (
+                "POST",
+                "/api/v1/management/identity/persons/subject-one/recovery/complete",
+            ),
+            (
+                "POST",
+                "/api/v1/management/identity/applications/app-one/provider-routes",
+            ),
+            (
+                "GET",
+                "/api/v1/management/identity/applications/app-one/provider-routes/route-1",
+            ),
+            (
+                "POST",
+                "/api/v1/management/identity/applications/app-one/provider-routes/route-1/keys",
+            ),
+            (
+                "POST",
+                "/api/v1/management/identity/applications/app-one/provider-routes/route-1/withdraw",
+            ),
+        ];
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let routes = expected.clone();
+        let server = std::thread::spawn(move || {
+            let (token_stream, _) = listener.accept().unwrap();
+            let (token_headers, _) = read_request(&token_stream);
+            assert!(token_headers.starts_with("POST /api/v1/token HTTP/1.1"));
+            respond(token_stream, "200 OK", token_body("rt1_mgmt_id", 600));
+            fn read_head(mut stream: &TcpStream) -> String {
+                let mut bytes = Vec::new();
+                let mut buffer = [0_u8; 4096];
+                while !bytes.windows(4).any(|part| part == b"\r\n\r\n") {
+                    let count = stream.read(&mut buffer).unwrap();
+                    assert_ne!(count, 0, "request ended before its headers");
+                    bytes.extend_from_slice(&buffer[..count]);
+                }
+                String::from_utf8_lossy(&bytes).into_owned()
+            }
+            for (method, path) in routes {
+                let (stream, _) = listener.accept().unwrap();
+                let head = if method == "GET" {
+                    read_head(&stream)
+                } else {
+                    read_request(&stream).0
+                };
+                assert!(
+                    head.starts_with(&format!("{method} {path} HTTP/1.1")),
+                    "expected {method} {path}, got {head}"
+                );
+                respond(stream, "200 OK", json!({"ok": true}));
+            }
+        });
+        let client = ConsumerClient::new(
+            &format!("http://{address}"),
+            None,
+            Credential::generate("client-mgmt", "key-mgmt").unwrap(),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let body = json!({"reason": "verified"});
+        client
+            .complete_identity_recovery("subject-one", &body, Some("key-recovery-complete-0001"))
+            .await
+            .unwrap();
+        client
+            .register_provider_route("app-one", &body, Some("key-provider-register-0001"))
+            .await
+            .unwrap();
+        client
+            .get_provider_route("app-one", "route-1")
+            .await
+            .unwrap();
+        client
+            .rotate_provider_route_keys(
+                "app-one",
+                "route-1",
+                &body,
+                Some("key-provider-rotate-00001"),
+            )
+            .await
+            .unwrap();
+        client
+            .withdraw_provider_route(
+                "app-one",
+                "route-1",
+                &body,
+                Some("key-provider-withdraw-001"),
+            )
+            .await
+            .unwrap();
+        server.join().unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn identity_adjudication_methods_hit_the_management_identity_routes() {
         let proposal = "a".repeat(64);
         let expected = vec![

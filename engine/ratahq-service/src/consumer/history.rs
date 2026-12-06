@@ -156,6 +156,7 @@ pub(super) fn build_operation_history_event(
         coverage_revision: 0,
         service_revision: 0,
         event_position: 0,
+        history_mac: None,
     }
 }
 

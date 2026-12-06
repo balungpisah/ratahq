@@ -784,6 +784,43 @@ impl ProofClass {
     }
 }
 
+/// The claim state of an application membership.
+///
+/// - [`Self::Unclaimed`]: declared by an application workload (`ProofClass::ApplicationDeclaration`),
+///   not yet claimed by a human via a RataHQ-level claim ceremony.
+/// - [`Self::OperatorDeclared`]: provisioned directly by an operator or direct signup without an
+///   unverified workload declaration.
+/// - [`Self::Claimed`]: claimed by a human via the two-sided RataHQ-level claim ceremony
+///   (workload-initiated claim link accepted by a RataHQ-core authenticated human on `/me`).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum MembershipClaimState {
+    Unclaimed,
+    OperatorDeclared,
+    Claimed {
+        claimed_at: u64,
+        ceremony_id: String,
+    },
+}
+
+impl MembershipClaimState {
+    pub fn as_token(&self) -> &'static str {
+        match self {
+            Self::Unclaimed => "unclaimed",
+            Self::OperatorDeclared => "operator-declared",
+            Self::Claimed { .. } => "claimed",
+        }
+    }
+
+    pub fn is_claimed(&self) -> bool {
+        matches!(self, Self::Claimed { .. })
+    }
+
+    pub fn is_unclaimed(&self) -> bool {
+        matches!(self, Self::Unclaimed)
+    }
+}
+
 /// Bounded control of one presented principal or account, scoped to one application.
 ///
 /// This is the complete output of authentication. It carries no canonical subject, no

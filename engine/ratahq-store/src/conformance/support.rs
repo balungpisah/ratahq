@@ -67,6 +67,7 @@ pub fn operation(
         semantic_fingerprint_sha256: digest(fingerprint),
         created_at_unix_seconds,
         result_bytes: format!("result-{operation_id}").into_bytes(),
+        receipt_mac: None,
     }
 }
 
@@ -211,6 +212,7 @@ pub fn history_event(
         coverage_revision: 0,
         service_revision: 0,
         event_position: 0,
+        history_mac: None,
     }
 }
 

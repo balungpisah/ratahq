@@ -1128,9 +1128,8 @@ async fn withheld_declaration_is_refused() {
 
 #[tokio::test]
 async fn admitted_but_uncomputable_parameter_set_abstains() {
-    // prior_strength 5 is inside the admitted catalogue, but one corroborated trial gives
-    // posterior Beta(7/2, 5/2) — outside the certified closed-form shapes. The snapshot must
-    // arrive abstained, not fail the request.
+    // prior_strength 5 with one corroborated trial gives posterior Beta(7/2, 5/2), which now
+    // publishes certified quantile bounds via `ratahq_engine::beta::beta_quantile_bounds`.
     let mut content = parameters().content;
     content.prior_strength = Rational::new(5, 1);
     let fixture =
@@ -1144,12 +1143,40 @@ async fn admitted_but_uncomputable_parameter_set_abstains() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let content = &body["content"];
-    assert_eq!(content["reliability"]["state"], "abstained", "{body}");
-    let reasons = content["reliability"]["reasons"].as_array().unwrap();
-    assert!(
-        reasons
-            .iter()
-            .any(|reason| reason.as_str() == Some("arithmetic-unavailable")),
-        "{body}"
-    );
+    assert_eq!(content["reliability"]["state"], "published", "{body}");
+    let estimate = &content["reliability"]["estimate"];
+    assert_eq!(estimate["posterior_mean"], "7/12", "{body}");
+    let lower: Rational =
+        serde_json::from_value(estimate["conservative_lower_quantile"].clone()).unwrap();
+    let central_lower: Rational =
+        serde_json::from_value(estimate["central_interval_lower"].clone()).unwrap();
+    let central_upper: Rational =
+        serde_json::from_value(estimate["central_interval_upper"].clone()).unwrap();
+    let alpha = Rational::new(7, 2);
+    let beta_shape = Rational::new(5, 2);
+    let limits = ratahq_engine::beta::BetaLimits::default();
+    let at_lower = ratahq_engine::beta::regularized_incomplete_beta_bounds(
+        &alpha,
+        &beta_shape,
+        &lower,
+        &limits,
+    )
+    .unwrap();
+    assert!(at_lower.0 <= Rational::new(1, 20), "{body}");
+    let at_central_lower = ratahq_engine::beta::regularized_incomplete_beta_bounds(
+        &alpha,
+        &beta_shape,
+        &central_lower,
+        &limits,
+    )
+    .unwrap();
+    assert!(at_central_lower.0 <= Rational::new(1, 40), "{body}");
+    let at_central_upper = ratahq_engine::beta::regularized_incomplete_beta_bounds(
+        &alpha,
+        &beta_shape,
+        &central_upper,
+        &limits,
+    )
+    .unwrap();
+    assert!(at_central_upper.1 >= Rational::new(39, 40), "{body}");
 }

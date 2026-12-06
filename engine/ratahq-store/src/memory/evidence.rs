@@ -1,16 +1,18 @@
 use std::collections::BTreeMap;
+use std::ops::Bound;
 
 use super::{InMemoryStore, State, append};
 
 use crate::{
-    EvidenceDeliveryKey, EvidenceErasureRequest, EvidencePayload, EvidencePutOutcome,
-    EvidenceRecordEnvelope, EvidenceTransitionEnvelope, EvidenceV2Store,
+    EvidenceDeliveryKey, EvidenceDeliveryPage, EvidenceErasureRequest, EvidencePayload,
+    EvidencePutOutcome, EvidenceRecordEnvelope, EvidenceRecordKey, EvidenceRecordPage,
+    EvidenceSnapshotCut, EvidenceTransitionEnvelope, EvidenceTransitionPage, EvidenceV2Store,
     MAX_EVIDENCE_LIFECYCLE_REVISION, MAX_JOURNAL_PAGE, SealedContinuityRoster, SnapshotRevision,
     StoreError, StoreEvent, StoredContinuityRoster, StoredEvidenceRecord,
     StoredEvidenceRecordCoordinate, StoredEvidenceTransition, StoredEvidenceTransitionCoordinate,
     TenantJournalRecord, bytes_sha256, check_continuity_roster, check_evidence_delivery_key,
-    check_evidence_erasure_request, check_evidence_record_envelope,
-    check_evidence_transition_envelope, check_sha256, check_store_key,
+    check_evidence_erasure_request, check_evidence_page_limit, check_evidence_record_envelope,
+    check_evidence_record_key, check_evidence_transition_envelope, check_sha256, check_store_key,
     evidence_transition_witness_mismatch, stored_evidence_record_witness_mismatch,
 };
 
@@ -586,6 +588,233 @@ impl EvidenceV2Store for InMemoryStore {
                 .get(tenant_id)
                 .and_then(|stream| stream.last_key_value())
                 .map_or(0, |(tail, _)| *tail))
+        })?
+    }
+
+    async fn tenant_journal_high_water_since(
+        &self,
+        tenant_id: &str,
+        verified_floor: u64,
+    ) -> Result<u64, StoreError> {
+        crate::check_key(tenant_id, "evidence tenant id")?;
+        self.with_state(|state| {
+            let Some(stream) = state.tenant_journal.get(tenant_id) else {
+                return if verified_floor == 0 {
+                    Ok(0)
+                } else {
+                    Err(StoreError::JournalNotGapless {
+                        rows: 0,
+                        high_water: verified_floor,
+                    })
+                };
+            };
+            let tail_count = stream
+                .range((Bound::Excluded(verified_floor), Bound::Unbounded))
+                .count() as u64;
+            let high_water = stream.last_key_value().map_or(0, |(tail, _)| *tail);
+            if high_water < verified_floor {
+                return Err(StoreError::JournalNotGapless {
+                    rows: high_water,
+                    high_water: verified_floor,
+                });
+            }
+            let expected = verified_floor.saturating_add(tail_count);
+            if expected == high_water {
+                Ok(high_water)
+            } else {
+                Err(StoreError::JournalNotGapless {
+                    rows: expected,
+                    high_water,
+                })
+            }
+        })?
+    }
+
+    async fn evidence_records_page(
+        &self,
+        tenant_id: &str,
+        after: Option<&EvidenceRecordKey>,
+        limit: usize,
+    ) -> Result<EvidenceRecordPage, StoreError> {
+        crate::check_key(tenant_id, "evidence tenant id")?;
+        check_evidence_page_limit(limit)?;
+        if let Some(cursor) = after {
+            check_evidence_record_key(cursor)?;
+        }
+        let tenant = tenant_id.to_owned();
+        let start = match after {
+            Some(cursor) => Bound::Excluded((
+                tenant.clone(),
+                cursor.record_kind.clone(),
+                cursor.record_id.clone(),
+            )),
+            None => Bound::Included((tenant.clone(), String::new(), String::new())),
+        };
+        self.with_state(|state| {
+            let journal_head = state
+                .tenant_journal
+                .get(tenant_id)
+                .and_then(|stream| stream.last_key_value())
+                .map_or(0, |(tail, _)| *tail);
+            let rows = state
+                .evidence_records
+                .range((start, Bound::Unbounded))
+                .take_while(|((owner, _, _), _)| *owner == tenant)
+                .take(limit)
+                .map(|(_, stored)| {
+                    verify_evidence_record_digests(stored)?;
+                    Ok(stored.clone())
+                })
+                .collect::<Result<Vec<_>, StoreError>>()?;
+            Ok(EvidenceRecordPage { rows, journal_head })
+        })?
+    }
+
+    async fn evidence_transitions_page(
+        &self,
+        tenant_id: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<EvidenceTransitionPage, StoreError> {
+        crate::check_key(tenant_id, "evidence tenant id")?;
+        check_evidence_page_limit(limit)?;
+        if let Some(cursor) = after {
+            crate::check_key(cursor, "evidence transition id")?;
+        }
+        let tenant = tenant_id.to_owned();
+        let start = match after {
+            Some(cursor) => Bound::Excluded((tenant.clone(), cursor.to_owned())),
+            None => Bound::Included((tenant.clone(), String::new())),
+        };
+        self.with_state(|state| {
+            let journal_head = state
+                .tenant_journal
+                .get(tenant_id)
+                .and_then(|stream| stream.last_key_value())
+                .map_or(0, |(tail, _)| *tail);
+            let rows = state
+                .evidence_transitions
+                .range((start, Bound::Unbounded))
+                .take_while(|((owner, _), _)| *owner == tenant)
+                .take(limit)
+                .map(|(_, stored)| {
+                    verify_evidence_transition_digests(stored)?;
+                    Ok(stored.clone())
+                })
+                .collect::<Result<Vec<_>, StoreError>>()?;
+            Ok(EvidenceTransitionPage { rows, journal_head })
+        })?
+    }
+
+    async fn evidence_deliveries_page(
+        &self,
+        tenant_id: &str,
+        after: Option<&EvidenceDeliveryKey>,
+        limit: usize,
+    ) -> Result<EvidenceDeliveryPage, StoreError> {
+        crate::check_key(tenant_id, "evidence tenant id")?;
+        check_evidence_page_limit(limit)?;
+        if let Some(cursor) = after {
+            check_evidence_delivery_key(cursor)?;
+            if cursor.tenant_id != tenant_id {
+                return Err(StoreError::RecordRefused {
+                    reason: "evidence delivery cursor belongs to another tenant".to_owned(),
+                });
+            }
+        }
+        let start = match after {
+            Some(cursor) => Bound::Excluded(cursor.clone()),
+            None => Bound::Included(EvidenceDeliveryKey {
+                tenant_id: tenant_id.to_owned(),
+                key_epoch: 0,
+                idempotency_key: String::new(),
+            }),
+        };
+        self.with_state(|state| {
+            let journal_head = state
+                .tenant_journal
+                .get(tenant_id)
+                .and_then(|stream| stream.last_key_value())
+                .map_or(0, |(tail, _)| *tail);
+            let mut rows = Vec::new();
+            for (key, bound) in state
+                .evidence_deliveries
+                .range((start, Bound::Unbounded))
+                .take_while(|(key, _)| key.tenant_id == tenant_id)
+                .take(limit)
+            {
+                check_evidence_delivery_key(key).map_err(|error| StoreError::Backend {
+                    reason: format!("stored evidence delivery key is corrupt: {error}"),
+                })?;
+                check_sha256(bound, "evidence delivery bound digest").map_err(|error| {
+                    StoreError::Backend {
+                        reason: format!("stored evidence delivery digest is corrupt: {error}"),
+                    }
+                })?;
+                rows.push((key.clone(), bound.clone()));
+            }
+            Ok(EvidenceDeliveryPage { rows, journal_head })
+        })?
+    }
+
+    async fn evidence_snapshot_cut(
+        &self,
+        tenant_id: &str,
+    ) -> Result<EvidenceSnapshotCut, StoreError> {
+        crate::check_key(tenant_id, "evidence tenant id")?;
+        self.with_state(|state| {
+            let journal_high_water = match state.tenant_journal.get(tenant_id) {
+                None => 0,
+                Some(stream) => {
+                    let rows = stream.len() as u64;
+                    let high_water = stream.last_key_value().map_or(0, |(tail, _)| *tail);
+                    if rows != high_water {
+                        return Err(StoreError::JournalNotGapless { rows, high_water });
+                    }
+                    high_water
+                }
+            };
+            let records = tenant_records(state, tenant_id)
+                .map(|stored| {
+                    verify_evidence_record_digests(stored)?;
+                    Ok(stored.clone())
+                })
+                .collect::<Result<Vec<_>, StoreError>>()?;
+            let transitions = tenant_transitions(state, tenant_id)
+                .map(|stored| {
+                    verify_evidence_transition_digests(stored)?;
+                    Ok(stored.clone())
+                })
+                .collect::<Result<Vec<_>, StoreError>>()?;
+            let mut deliveries = BTreeMap::new();
+            let first = EvidenceDeliveryKey {
+                tenant_id: tenant_id.to_owned(),
+                key_epoch: 0,
+                idempotency_key: String::new(),
+            };
+            for (key, bound) in state
+                .evidence_deliveries
+                .range(first..)
+                .take_while(|(key, _)| key.tenant_id == tenant_id)
+            {
+                check_evidence_delivery_key(key).map_err(|error| StoreError::Backend {
+                    reason: format!("stored evidence delivery key is corrupt: {error}"),
+                })?;
+                check_sha256(bound, "evidence delivery bound digest").map_err(|error| {
+                    StoreError::Backend {
+                        reason: format!("stored evidence delivery digest is corrupt: {error}"),
+                    }
+                })?;
+                deliveries.insert(key.clone(), bound.clone());
+            }
+            let continuity_roster = state.continuity_rosters.get(tenant_id).cloned();
+            Ok(EvidenceSnapshotCut {
+                journal_high_water,
+                records,
+                transitions,
+                deliveries,
+                continuity_roster,
+            })
         })?
     }
 }

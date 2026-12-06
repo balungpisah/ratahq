@@ -700,6 +700,24 @@ impl RataHqService {
         self.touch_identity().unlink_binding(cap, binding)
     }
 
+    /// The subject accepts a workload-initiated claim link from a RataHQ-core OIDC session,
+    /// re-parenting an `Unclaimed` membership onto the signed-in human's canonical subject
+    /// without changing its membership handle.
+    pub(crate) fn subject_claim_membership(
+        &mut self,
+        cap: &ratahq_identity::SubjectCapability,
+        target_membership_id: &ratahq_identity::domain::MembershipId,
+        ceremony_id: &str,
+        now: u64,
+    ) -> Result<ratahq_identity::MembershipRecord, ratahq_identity::IdentityError> {
+        self.touch_identity().claim_unclaimed_membership(
+            cap,
+            target_membership_id,
+            ceremony_id,
+            now,
+        )
+    }
+
     fn membership_consent_scope(
         &self,
         membership_id: &ratahq_identity::domain::MembershipId,

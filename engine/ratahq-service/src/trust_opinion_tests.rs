@@ -660,6 +660,7 @@ fn request(fixture: &Fixture, view: TrustOpinionView, viewer: Option<&str>) -> T
         context_id: ContextId::new(CONTEXT).unwrap(),
         view,
         viewer: viewer.map(str::to_owned),
+        sources: Vec::new(),
         owner_presentation_grant_id: GRANT.to_owned(),
         purpose: ContributionPurpose::StandingEvidence,
         recipient: RECIPIENT.to_owned(),
@@ -1265,6 +1266,7 @@ fn key_for(head: u64, release: &str, bucket: Option<u64>) -> AreaKey {
         bucket,
         journal_head: head,
         excluded_sources: Vec::new(),
+        cross_app_sources: Vec::new(),
     }
 }
 

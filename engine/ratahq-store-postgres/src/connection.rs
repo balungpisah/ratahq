@@ -438,6 +438,32 @@ const WRITER_POOL_MAX_CONNECTIONS: u32 = 3;
 /// Writer-pool connections opened eagerly at build, so the first write does not handshake.
 const WRITER_POOL_MIN_WARM_CONNECTIONS: u32 = 1;
 
+/// Dedicated evidence-writer pool ceiling: multi-tenant evidence intake and continuity roster
+/// writes run here so bursts across tenants cannot starve `authority_writer` or `/readyz`.
+const EVIDENCE_WRITER_POOL_MAX_CONNECTIONS: u32 = 8;
+
+/// Evidence-writer connections opened eagerly at build.
+const EVIDENCE_WRITER_POOL_MIN_WARM_CONNECTIONS: u32 = 1;
+
+/// Configurable connection ceilings for the three runtime pools (`serving`, `writer`,
+/// `evidence_writer`). Zero values fall back to the built-in defaults.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PostgresPoolConfig {
+    pub serving_max_connections: u32,
+    pub writer_max_connections: u32,
+    pub evidence_writer_max_connections: u32,
+}
+
+impl Default for PostgresPoolConfig {
+    fn default() -> Self {
+        Self {
+            serving_max_connections: POOL_MAX_CONNECTIONS,
+            writer_max_connections: WRITER_POOL_MAX_CONNECTIONS,
+            evidence_writer_max_connections: EVIDENCE_WRITER_POOL_MAX_CONNECTIONS,
+        }
+    }
+}
+
 /// SQLx validates and drains every connection before returning it to the idle pool.
 /// Reuse that result briefly on the reserved writer path; check again after idle time.
 /// This does not change on-release validation, cancellation draining, or error semantics.
@@ -448,18 +474,28 @@ const WRITER_IDLE_PROBE_INTERVAL: Duration = Duration::from_secs(1);
 /// on an advisory lock, so its sessions keep PostgreSQL's unbounded statement, lock and idle
 /// defaults; only connection acquisition is bounded.
 ///
-/// `Writer` pools carry exactly the serving session bounds and acquire timeout; they differ
-/// only in size, and serve mutations, their pre-read probes and reconciliation reads.
+/// `Writer` and `EvidenceWriter` pools carry the serving session bounds and acquire timeout;
+/// `EvidenceWriter` isolates multi-tenant evidence writes from the single-writer authority path
+/// and `/readyz`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PoolPurpose {
     Serving,
     Writer,
+    EvidenceWriter,
     Migration,
 }
 
 pub(crate) async fn connect_pool(
     options: PgConnectOptions,
     purpose: PoolPurpose,
+) -> Result<PgPool, StoreError> {
+    connect_pool_with_limit(options, purpose, None).await
+}
+
+pub(crate) async fn connect_pool_with_limit(
+    options: PgConnectOptions,
+    purpose: PoolPurpose,
+    max_connections_override: Option<u32>,
 ) -> Result<PgPool, StoreError> {
     // Wide temporal covers can trigger LLVM compilation from cost estimates alone.
     // This OLTP pool uses bounded indexed probes, not JIT-worthy analytical scans.
@@ -472,19 +508,27 @@ pub(crate) async fn connect_pool(
     // loopback: first 8-read burst median 66 ms cold vs 43 ms warmed over
     // eight alternating fresh servers). Migration pools stay lazy: one-shot
     // DDL under deployment authority gains nothing from idle connections.
-    let (max_connections, min_connections) = match purpose {
+    let (default_max, default_min) = match purpose {
         PoolPurpose::Serving => (POOL_MAX_CONNECTIONS, POOL_MIN_WARM_CONNECTIONS),
         PoolPurpose::Writer => (
             WRITER_POOL_MAX_CONNECTIONS,
             WRITER_POOL_MIN_WARM_CONNECTIONS,
         ),
+        PoolPurpose::EvidenceWriter => (
+            EVIDENCE_WRITER_POOL_MAX_CONNECTIONS,
+            EVIDENCE_WRITER_POOL_MIN_WARM_CONNECTIONS,
+        ),
         PoolPurpose::Migration => (POOL_MAX_CONNECTIONS, 0),
     };
+    let max_connections = max_connections_override
+        .filter(|value| *value > 0)
+        .unwrap_or(default_max);
+    let min_connections = default_min.min(max_connections);
     let mut pool = PgPoolOptions::new()
         .max_connections(max_connections)
         .min_connections(min_connections)
         .acquire_timeout(POOL_ACQUIRE_TIMEOUT);
-    if purpose == PoolPurpose::Writer {
+    if matches!(purpose, PoolPurpose::Writer | PoolPurpose::EvidenceWriter) {
         pool = pool
             .test_before_acquire(false)
             .before_acquire(|connection, metadata| {

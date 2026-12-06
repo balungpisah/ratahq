@@ -112,16 +112,20 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ratahq_engine::{
-    SubjectId,
-    trust::signal::{
-        AreaEvidence, AreaId, BudgetKey, Dependency, EvidenceAtom, EvidenceClass, JudgementOutcome,
-        JudgementRecord, Member, MemberControl, Polarity,
+    Rational, SubjectId,
+    trust::{
+        parameters::AreaMapping,
+        signal::{
+            AreaEvidence, AreaId, BudgetKey, Dependency, EvidenceAtom, EvidenceClass,
+            JudgementEndorsement, JudgementOutcome, JudgementRecord, Member, MemberControl,
+            Polarity,
+        },
     },
 };
 use ratahq_tenancy::domain::ApplicationId;
 
 use crate::{
-    context_contracts::ContextId,
+    context_contracts::{ContextId, MappingSet, VocabularyConceptId, VocabularyRelationKind},
     evidence_contracts::{
         AssessmentContent, AssessmentDirection, AssessmentId, AssessmentMeaning, EvidenceRecordRef,
         LifecycleStatus, MembershipHandle, ResolutionBearing, ResolutionWire,
@@ -238,6 +242,7 @@ impl MappedExclusions {
 #[derive(Clone, Debug)]
 pub(crate) struct MappedArea {
     pub area: AreaId,
+    pub platform: MembershipHandle,
     pub evidence: AreaEvidence,
     pub members: MemberIds,
     pub exclusions: MappedExclusions,
@@ -506,13 +511,202 @@ pub(crate) fn area_sources(
     sources.into_iter().cloned().collect()
 }
 
-/// Maps the cut under `selection` (module docs).
+/// Derive engine [`AreaMapping`] entries from a governed [`MappingSet`] with bounded hop
+/// attenuation. Only mappings active at `now` that authorize [`MappingUse::ReliabilityTransfer`]
+/// are admitted; `ExactEquivalent` passes at factor 1, `Narrower` attenuates by `hop_attenuation`,
+/// `Broader`/`PartialOverlap`/`Related` attenuate by `hop_attenuation^2`, and
+/// `Prerequisite`/`Incompatible` are excluded.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn area_mapping_from_mapping_set(
+    mapping_set: &MappingSet,
+    concept_to_context: &BTreeMap<VocabularyConceptId, ContextId>,
+    now: u64,
+    hop_attenuation: &Rational,
+) -> Result<Vec<AreaMapping>, MappingDefect> {
+    if !hop_attenuation.checked_unit_interval() || hop_attenuation.is_zero() {
+        return Ok(Vec::new());
+    }
+    let two_hop = hop_attenuation * hop_attenuation;
+    let mut best: BTreeMap<(AreaId, AreaId), Rational> = BTreeMap::new();
+    for mapping in mapping_set.wire().mappings.values() {
+        if now < mapping.effective_at || now >= mapping.expires_at {
+            continue;
+        }
+        if mapping.allowed_uses.is_empty() {
+            continue;
+        }
+        let Some(from_ctx) = concept_to_context.get(&mapping.source_concept_id) else {
+            continue;
+        };
+        let Some(to_ctx) = concept_to_context.get(&mapping.target_concept_id) else {
+            continue;
+        };
+        if from_ctx == to_ctx {
+            continue;
+        }
+        let factor = match mapping.relation {
+            VocabularyRelationKind::ExactEquivalent => Rational::one(),
+            VocabularyRelationKind::Narrower => hop_attenuation.clone(),
+            VocabularyRelationKind::Broader
+            | VocabularyRelationKind::PartialOverlap
+            | VocabularyRelationKind::Related => two_hop.clone(),
+            VocabularyRelationKind::Prerequisite | VocabularyRelationKind::Incompatible => {
+                continue;
+            }
+        };
+        if factor.is_zero() {
+            continue;
+        }
+        let from_area = engine_area_id(from_ctx)?;
+        let to_area = engine_area_id(to_ctx)?;
+        best.entry((from_area, to_area))
+            .and_modify(|existing| {
+                if factor > *existing {
+                    *existing = factor.clone();
+                }
+            })
+            .or_insert(factor);
+    }
+    Ok(best
+        .into_iter()
+        .map(|((from, to), factor)| AreaMapping { from, to, factor })
+        .collect())
+}
+
+/// Resolve the engine [`AreaId`] under which `record` enters the target `area`: direct match on
+/// `selection_context` wins immediately; otherwise the mapped source context with the strongest
+/// positive factor in `incoming_factors` is chosen.
+fn resolve_record_area(
+    record: &PersistedRecord,
+    selection_context: &ContextId,
+    target_area: &AreaId,
+    incoming_factors: &BTreeMap<AreaId, Rational>,
+) -> Result<Option<AreaId>, MappingDefect> {
+    if in_context(record, selection_context) {
+        return Ok(Some(target_area.clone()));
+    }
+    if incoming_factors.is_empty() {
+        return Ok(None);
+    }
+    let mut best: Option<(AreaId, &Rational)> = None;
+    for reference in &record.envelope().contexts {
+        let candidate = engine_area_id(&reference.context_id)?;
+        if let Some(factor) = incoming_factors.get(&candidate)
+            && !factor.is_zero()
+            && best.as_ref().is_none_or(|(_, prev)| factor > *prev)
+        {
+            best = Some((candidate, factor));
+        }
+    }
+    Ok(best.map(|(area, _)| area))
+}
+
+/// Cross-application portable evidence source authorized for the target subject.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct CrossAppSource {
+    pub application: ApplicationId,
+    pub source_subject: MembershipHandle,
+    pub local_subject: MembershipHandle,
+}
+
+const CROSS_APP_AREA_DOMAIN: &str = "ratahq-trust-cross-app-area/1";
+const CROSS_APP_BUDGET_DOMAIN: &str = "ratahq-trust-cross-app-budget/1";
+
+pub(crate) fn cross_app_engine_area_id(
+    application: &ApplicationId,
+    context: &ContextId,
+) -> Result<AreaId, MappingDefect> {
+    AreaId::new(hashed(
+        "x",
+        CROSS_APP_AREA_DOMAIN,
+        &[application.as_str(), context.as_str()],
+    ))
+    .map_err(defect)
+}
+
+/// Conservative cross-application discount factor (`1/2`) applied via engine `AreaMapping` so
+/// portable evidence from another application enters at discounted weight without leaking foreign
+/// continuity roster partitions (`M1`).
+pub(crate) fn cross_app_area_mappings(
+    context: &ContextId,
+    sources: &[(ApplicationId, MembershipHandle)],
+) -> Result<Vec<AreaMapping>, MappingDefect> {
+    let target_area = engine_area_id(context)?;
+    let discount = Rational::new(1, 2);
+    let mut mappings = Vec::with_capacity(sources.len());
+    let mut seen = BTreeSet::new();
+    for (application, _) in sources {
+        if !seen.insert(application) {
+            continue;
+        }
+        mappings.push(AreaMapping {
+            from: cross_app_engine_area_id(application, context)?,
+            to: target_area.clone(),
+            factor: discount.clone(),
+        });
+    }
+    Ok(mappings)
+}
+
+fn cross_app_bridge_handle(application: &ApplicationId) -> Result<MembershipHandle, MappingDefect> {
+    MembershipHandle::new(format!("cross-app:{}", application.as_str())).map_err(defect)
+}
+
+fn cross_app_bridge_member(
+    bridge: &MembershipHandle,
+    application: &ApplicationId,
+) -> Result<Member, MappingDefect> {
+    Ok(Member {
+        id: engine_member_id(bridge)?,
+        budget_key: BudgetKey::new(hashed(
+            "x",
+            CROSS_APP_BUDGET_DOMAIN,
+            &[application.as_str()],
+        ))
+        .map_err(defect)?,
+        budget_class: MemberControl::Provisional,
+    })
+}
+
+/// Maps the cut under `selection` (module docs) with no cross-area mappings or cross-app sources.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn map_area(
     records: &[DerivationLedgerRecord],
     roster: Option<&CanonicalContinuityRosterWire>,
     selection: &AreaSelection<'_>,
 ) -> Result<MappedArea, MappingDefect> {
+    map_area_with_cross_app(records, roster, selection, &[], &[])
+}
+
+/// Maps the cut under `selection` (module docs), also admitting records from contexts that map
+/// into `selection.context` via `area_mapping` so the engine applies bounded hop attenuation.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn map_area_with_mappings(
+    records: &[DerivationLedgerRecord],
+    roster: Option<&CanonicalContinuityRosterWire>,
+    selection: &AreaSelection<'_>,
+    area_mapping: &[AreaMapping],
+) -> Result<MappedArea, MappingDefect> {
+    map_area_with_cross_app(records, roster, selection, area_mapping, &[])
+}
+
+/// Maps the cut under `selection`, also admitting cross-area mapped records and discounted
+/// portable evidence (`PortableClaim` and `Assessment`) from authorized `cross_app_sources`
+/// under isolated provisional budgets (never consulting the continuity roster for foreign
+/// actors, preserving `M1`).
+pub(crate) fn map_area_with_cross_app(
+    records: &[DerivationLedgerRecord],
+    roster: Option<&CanonicalContinuityRosterWire>,
+    selection: &AreaSelection<'_>,
+    area_mapping: &[AreaMapping],
+    cross_app_sources: &[CrossAppSource],
+) -> Result<MappedArea, MappingDefect> {
     let area = engine_area_id(selection.context)?;
+    let incoming_factors: BTreeMap<AreaId, Rational> = area_mapping
+        .iter()
+        .filter(|mapping| mapping.to == area && !mapping.factor.is_zero())
+        .map(|mapping| (mapping.from.clone(), mapping.factor.clone()))
+        .collect();
     let own: Vec<&DerivationLedgerRecord> = records
         .iter()
         .filter(|record| record.record.envelope().application_id == *selection.application)
@@ -523,12 +717,16 @@ pub(crate) fn map_area(
 
     let mut members = MemberIds::default();
     let mut atoms = Vec::new();
+    let mut endorsements = Vec::new();
     let mut judgements = Vec::new();
     let mut exclusions = MappedExclusions::default();
     for record in &own {
-        if !in_context(&record.record, selection.context) {
+        let Some(record_area) =
+            resolve_record_area(&record.record, selection.context, &area, &incoming_factors)?
+        else {
             continue;
-        }
+        };
+        let is_direct_area = record_area == area;
         let subject = input_subject(&record.record);
         if record.status != LifecycleStatus::Active {
             if let Some(subject) = subject
@@ -558,7 +756,7 @@ pub(crate) fn map_area(
             Ok(EvidenceAtom {
                 source: members.insert(source)?,
                 target: members.insert(target)?,
-                area: area.clone(),
+                area: record_area.clone(),
                 polarity,
                 class,
                 dependency,
@@ -571,6 +769,18 @@ pub(crate) fn map_area(
                 let dependency =
                     engine_dependency("upstream-fact", content.upstream_fact.as_str())?;
                 let polarity = polarity(content.direction);
+                if content.meaning == AssessmentMeaning::JudgementEndorsement {
+                    if polarity == Polarity::Favourable {
+                        endorsements.push(JudgementEndorsement {
+                            source: members.insert(source)?,
+                            referee: members.insert(&content.subject_handle)?,
+                            area: record_area.clone(),
+                            dependency,
+                            observed_at,
+                        });
+                    }
+                    continue;
+                }
                 let class = match content.meaning {
                     AssessmentMeaning::Observation if source == selection.platform => {
                         EvidenceClass::OutcomeVerified
@@ -583,21 +793,26 @@ pub(crate) fn map_area(
                                 EvidenceClass::ActivityAttested
                             }
                             Verification::Corroborated => {
-                                judgements.push(JudgementRecord {
-                                    assessor: members.insert(source)?,
-                                    area: area.clone(),
-                                    outcome: JudgementOutcome::Corroborated,
-                                    dependency: dependency.clone(),
-                                });
+                                // Judgement records count only for their own area (§3, §4.5).
+                                if is_direct_area {
+                                    judgements.push(JudgementRecord {
+                                        assessor: members.insert(source)?,
+                                        area: area.clone(),
+                                        outcome: JudgementOutcome::Corroborated,
+                                        dependency: dependency.clone(),
+                                    });
+                                }
                                 EvidenceClass::OutcomeVerified
                             }
                             Verification::Contradicted => {
-                                judgements.push(JudgementRecord {
-                                    assessor: members.insert(source)?,
-                                    area: area.clone(),
-                                    outcome: JudgementOutcome::Contradicted,
-                                    dependency,
-                                });
+                                if is_direct_area {
+                                    judgements.push(JudgementRecord {
+                                        assessor: members.insert(source)?,
+                                        area: area.clone(),
+                                        outcome: JudgementOutcome::Contradicted,
+                                        dependency,
+                                    });
+                                }
                                 exclusions.contradicted += 1;
                                 continue;
                             }
@@ -605,6 +820,8 @@ pub(crate) fn map_area(
                     }
                     AssessmentMeaning::InferredCapability
                     | AssessmentMeaning::CollaborationWillingness => EvidenceClass::Vouch,
+                    AssessmentMeaning::Hearsay => EvidenceClass::Hearsay,
+                    AssessmentMeaning::JudgementEndorsement => unreachable!(),
                 };
                 atoms.push(atom(
                     &content.subject_handle,
@@ -644,18 +861,109 @@ pub(crate) fn map_area(
             PersistedRecord::Outcome { .. } | PersistedRecord::Resolution { .. } => {}
         }
     }
+    let mut cross_app_bridges: BTreeMap<MembershipHandle, ApplicationId> = BTreeMap::new();
+    for source in cross_app_sources {
+        let cross_area = cross_app_engine_area_id(&source.application, selection.context)?;
+        let bridge = cross_app_bridge_handle(&source.application)?;
+        let mut earliest_observed_at: Option<u64> = None;
+        for record in records {
+            if record.status != LifecycleStatus::Active {
+                continue;
+            }
+            let envelope = record.record.envelope();
+            if envelope.application_id != source.application
+                || !in_context(&record.record, selection.context)
+            {
+                continue;
+            }
+            if envelope.occurred_at > selection.cutoff {
+                continue;
+            }
+            let (polarity, class, dependency) = match &record.record {
+                PersistedRecord::PortableClaim { wire }
+                    if wire.content.subject_handle == source.source_subject =>
+                {
+                    (
+                        Polarity::Favourable,
+                        EvidenceClass::Vouch,
+                        engine_dependency(
+                            "cross-app-portable-claim",
+                            wire.content.portable_claim_id.as_str(),
+                        )?,
+                    )
+                }
+                PersistedRecord::Assessment { wire }
+                    if wire.content.subject_handle == source.source_subject
+                        && wire.content.meaning != AssessmentMeaning::JudgementEndorsement =>
+                {
+                    let class = match wire.content.meaning {
+                        AssessmentMeaning::Hearsay => EvidenceClass::Hearsay,
+                        AssessmentMeaning::Observation => EvidenceClass::ActivityAttested,
+                        AssessmentMeaning::InferredCapability
+                        | AssessmentMeaning::CollaborationWillingness => EvidenceClass::Vouch,
+                        AssessmentMeaning::JudgementEndorsement => continue,
+                    };
+                    (
+                        polarity(wire.content.direction),
+                        class,
+                        engine_dependency(
+                            "cross-app-assessment",
+                            wire.content.assessment_id.as_str(),
+                        )?,
+                    )
+                }
+                _ => continue,
+            };
+            let observed_at = envelope.occurred_at;
+            earliest_observed_at =
+                Some(earliest_observed_at.map_or(observed_at, |prev| prev.min(observed_at)));
+            atoms.push(EvidenceAtom {
+                source: members.insert(&bridge)?,
+                target: members.insert(&source.local_subject)?,
+                area: cross_area.clone(),
+                polarity,
+                class,
+                dependency,
+                observed_at,
+            });
+        }
+        if let Some(observed_at) = earliest_observed_at {
+            cross_app_bridges.insert(bridge.clone(), source.application.clone());
+            let bridge_id = members.insert(&bridge)?;
+            let dep = engine_dependency("cross-app-source", source.application.as_str())?;
+            for anchor in &selection.anchors {
+                atoms.push(EvidenceAtom {
+                    source: members.insert(anchor)?,
+                    target: bridge_id.clone(),
+                    area: area.clone(),
+                    polarity: Polarity::Favourable,
+                    class: EvidenceClass::OutcomeVerified,
+                    dependency: dep.clone(),
+                    observed_at,
+                });
+            }
+        }
+    }
+
     for anchor in &selection.anchors {
         members.insert(anchor)?;
     }
 
     let mut group_sizes: BTreeMap<&str, usize> = BTreeMap::new();
     for handle in members.handles() {
+        if cross_app_bridges.contains_key(handle) {
+            continue;
+        }
         if let Some(group) = groups.get(handle) {
             *group_sizes.entry(group).or_insert(0) += 1;
         }
     }
     let mut engine_members = Vec::new();
     for handle in members.handles() {
+        if let Some(src_app) = cross_app_bridges.get(handle) {
+            engine_members.push(cross_app_bridge_member(handle, src_app)?);
+            continue;
+        }
         if handle == selection.platform {
             engine_members.push(platform_member(selection.platform, selection.application)?);
             continue;
@@ -680,6 +988,7 @@ pub(crate) fn map_area(
         (
             &left.source,
             &left.target,
+            &left.area,
             &left.dependency,
             left.polarity,
             left.class,
@@ -688,9 +997,26 @@ pub(crate) fn map_area(
             .cmp(&(
                 &right.source,
                 &right.target,
+                &right.area,
                 &right.dependency,
                 right.polarity,
                 right.class,
+                right.observed_at,
+            ))
+    });
+    endorsements.sort_by(|left, right| {
+        (
+            &left.source,
+            &left.referee,
+            &left.area,
+            &left.dependency,
+            left.observed_at,
+        )
+            .cmp(&(
+                &right.source,
+                &right.referee,
+                &right.area,
+                &right.dependency,
                 right.observed_at,
             ))
     });
@@ -703,10 +1029,11 @@ pub(crate) fn map_area(
     });
     Ok(MappedArea {
         area,
+        platform: selection.platform.clone(),
         evidence: AreaEvidence {
             members: engine_members,
             atoms,
-            endorsements: Vec::new(),
+            endorsements,
             judgements,
         },
         members,
@@ -739,3 +1066,247 @@ pub(crate) fn all_established(
 #[cfg(test)]
 #[path = "trust_evidence_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod ontology_and_hearsay_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use crate::{
+        context_contracts::{
+            PortabilityDefault, RegisteredPurposeId, VisibilityDefault, VocabularyPackId,
+        },
+        evidence_contracts::{
+            ASSESSMENT_SCHEMA, AssessmentId, AssessmentWire, EvidenceContextRef, EvidenceEnvelope,
+            IdempotencyKey, UpstreamFactId,
+        },
+        evidence_persistence::{
+            EvidenceProvenance, ObservationOpportunityId, ProvenanceChannel,
+            RecordAuthorityDeclaration,
+        },
+    };
+    use ratahq_tenancy::domain::TenantId;
+
+    fn make_assessment(
+        id_str: &str,
+        actor: &str,
+        subject: &str,
+        context: &str,
+        meaning: AssessmentMeaning,
+        direction: AssessmentDirection,
+    ) -> DerivationLedgerRecord {
+        let mut contexts = BTreeSet::new();
+        contexts.insert(EvidenceContextRef {
+            context_id: ContextId::new(context).unwrap(),
+            vocabulary_pack_id: VocabularyPackId::new("pack-1").unwrap(),
+            vocabulary_pack_version: 1,
+        });
+        let content = AssessmentContent {
+            assessment_id: AssessmentId::new(id_str).unwrap(),
+            envelope: EvidenceEnvelope {
+                tenant_id: TenantId::new("tenant-1").unwrap(),
+                application_id: ApplicationId::new("app-1").unwrap(),
+                actor_handle: MembershipHandle::new(actor).unwrap(),
+                idempotency_key: IdempotencyKey::new(format!("idem-{id_str}")).unwrap(),
+                key_epoch: 1,
+                contexts,
+                visibility: VisibilityDefault::ApplicationLocal,
+                portability: PortabilityDefault::ApplicationLocal,
+                occurred_at: 100,
+                expires_at: 10_000,
+            },
+            subject_handle: MembershipHandle::new(subject).unwrap(),
+            meaning,
+            direction,
+            upstream_fact: UpstreamFactId::new(format!("fact-{id_str}")).unwrap(),
+        };
+        let bytes = serde_json::to_vec(&content).unwrap();
+        let digest = ratahq_canonical::sha256_digest(&bytes);
+        DerivationLedgerRecord {
+            ingested_at_unix_seconds: 100,
+            provenance: EvidenceProvenance {
+                channel: ProvenanceChannel::DirectObservation,
+                source_application_id: ApplicationId::new("app-1").unwrap(),
+                observation_opportunity_id: ObservationOpportunityId::new("opp-1").unwrap(),
+            },
+            authority: RecordAuthorityDeclaration {
+                purposes: BTreeSet::from([RegisteredPurposeId::new("purpose-1").unwrap()]),
+                conflicts: BTreeSet::new(),
+                independence_dependencies: BTreeSet::new(),
+            },
+            protected_references: Vec::new(),
+            record: PersistedRecord::Assessment {
+                wire: AssessmentWire {
+                    schema_version: ASSESSMENT_SCHEMA.to_owned(),
+                    content,
+                    signature_sha256: format!("sha256:{}", "0".repeat(64)),
+                    content_digest: digest,
+                },
+            },
+            status: LifecycleStatus::Active,
+        }
+    }
+
+    #[test]
+    fn maps_hearsay_endorsements_and_cross_area_mapped_records() {
+        let app = ApplicationId::new("app-1").unwrap();
+        let target_ctx = ContextId::new("ctx-target").unwrap();
+        let source_ctx = ContextId::new("ctx-source").unwrap();
+        let platform = MembershipHandle::new("f".repeat(32)).unwrap();
+        let excluded = BTreeSet::new();
+
+        let records = vec![
+            make_assessment(
+                "a-hearsay",
+                &"1".repeat(32),
+                &"2".repeat(32),
+                "ctx-target",
+                AssessmentMeaning::Hearsay,
+                AssessmentDirection::Favorable,
+            ),
+            make_assessment(
+                "a-endorse",
+                &"1".repeat(32),
+                &"3".repeat(32),
+                "ctx-target",
+                AssessmentMeaning::JudgementEndorsement,
+                AssessmentDirection::Favorable,
+            ),
+            make_assessment(
+                "a-mapped",
+                &"3".repeat(32),
+                &"2".repeat(32),
+                "ctx-source",
+                AssessmentMeaning::InferredCapability,
+                AssessmentDirection::Favorable,
+            ),
+        ];
+        let mappings = vec![AreaMapping {
+            from: engine_area_id(&source_ctx).unwrap(),
+            to: engine_area_id(&target_ctx).unwrap(),
+            factor: Rational::new(1, 2),
+        }];
+        let mapped = map_area_with_mappings(
+            &records,
+            None,
+            &AreaSelection {
+                application: &app,
+                context: &target_ctx,
+                platform: &platform,
+                anchors: vec![&platform],
+                verifiers: BTreeSet::from([&platform]),
+                excluded_sources: &excluded,
+                cutoff: 1_000,
+            },
+            &mappings,
+        )
+        .unwrap();
+        assert_eq!(mapped.platform, platform);
+        assert_eq!(mapped.evidence.endorsements.len(), 1);
+        assert_eq!(mapped.evidence.atoms.len(), 2);
+        assert!(
+            mapped
+                .evidence
+                .atoms
+                .iter()
+                .any(|a| a.class == EvidenceClass::Hearsay)
+        );
+        let source_area = engine_area_id(&source_ctx).unwrap();
+        assert!(
+            mapped
+                .evidence
+                .atoms
+                .iter()
+                .any(|a| a.area == source_area && a.class == EvidenceClass::Vouch)
+        );
+    }
+
+    #[test]
+    fn area_mapping_from_mapping_set_applies_bounded_hop_attenuation() {
+        use crate::context_contracts::{
+            GovernedMapping, MAPPING_SET_SCHEMA, MappingId, MappingSetId, MappingSetWire,
+            MappingUse, StewardId, VOCABULARY_PACK_SCHEMA, VocabularyConcept, VocabularyPack,
+            VocabularyPackKind, VocabularyPackWire,
+        };
+        let pack = |pack_id: &str, concept: &str| {
+            let mut concepts = BTreeMap::new();
+            let cid = VocabularyConceptId::new(concept).unwrap();
+            concepts.insert(
+                cid.clone(),
+                VocabularyConcept {
+                    concept_id: cid,
+                    preferred_label: concept.to_owned(),
+                    source_uri: None,
+                },
+            );
+            VocabularyPack::admit(
+                VocabularyPackWire {
+                    schema_version: VOCABULARY_PACK_SCHEMA.to_owned(),
+                    pack_id: VocabularyPackId::new(pack_id).unwrap(),
+                    version: 1,
+                    kind: VocabularyPackKind::Esco,
+                    upstream_version: Some("1.0".to_owned()),
+                    source_sha256: format!("sha256:{}", "b".repeat(64)),
+                    steward_id: StewardId::new("steward-1").unwrap(),
+                    concepts,
+                    relations: BTreeSet::new(),
+                    effective_at: 10,
+                    expires_at: 10_000,
+                },
+                100,
+            )
+            .unwrap()
+        };
+        let src_pack = pack("src-pack", "c.src");
+        let dst_pack = pack("dst-pack", "c.dst");
+        let mut mappings = BTreeMap::new();
+        mappings.insert(
+            MappingId::new("m-1").unwrap(),
+            GovernedMapping {
+                mapping_id: MappingId::new("m-1").unwrap(),
+                source_concept_id: VocabularyConceptId::new("c.src").unwrap(),
+                target_concept_id: VocabularyConceptId::new("c.dst").unwrap(),
+                relation: VocabularyRelationKind::Narrower,
+                allowed_uses: BTreeSet::from([MappingUse::Discovery]),
+                allowed_purposes: BTreeSet::from([RegisteredPurposeId::new("purpose-1").unwrap()]),
+                evidence_sha256: format!("sha256:{}", "a".repeat(64)),
+                proposer_id: StewardId::new("steward-1").unwrap(),
+                approver_id: StewardId::new("steward-2").unwrap(),
+                effective_at: 10,
+                expires_at: 10_000,
+            },
+        );
+        let set = MappingSet::admit(
+            MappingSetWire {
+                schema_version: MAPPING_SET_SCHEMA.to_owned(),
+                mapping_set_id: MappingSetId::new("ms-1").unwrap(),
+                version: 1,
+                source_pack_id: VocabularyPackId::new("src-pack").unwrap(),
+                source_pack_version: 1,
+                target_pack_id: VocabularyPackId::new("dst-pack").unwrap(),
+                target_pack_version: 1,
+                mappings,
+                effective_at: 10,
+                expires_at: 10_000,
+            },
+            &src_pack,
+            &dst_pack,
+            100,
+        )
+        .unwrap();
+        let mut concept_to_context = BTreeMap::new();
+        concept_to_context.insert(
+            VocabularyConceptId::new("c.src").unwrap(),
+            ContextId::new("ctx-src").unwrap(),
+        );
+        concept_to_context.insert(
+            VocabularyConceptId::new("c.dst").unwrap(),
+            ContextId::new("ctx-dst").unwrap(),
+        );
+        let derived =
+            area_mapping_from_mapping_set(&set, &concept_to_context, 100, &Rational::new(1, 2))
+                .unwrap();
+        assert_eq!(derived.len(), 1);
+        assert_eq!(derived[0].factor, Rational::new(1, 2));
+    }
+}

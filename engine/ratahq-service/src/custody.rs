@@ -19,10 +19,33 @@ use sha2::{Digest, Sha256};
 
 use std::{collections::BTreeMap, sync::Arc};
 
+pub use crate::state_binding::{CustodySigner, InMemoryEd25519Signer};
 use crate::{
     error::ServiceError,
     state_binding::{StateBindingSigner, StateBindingVerifyingKey},
 };
+
+/// Overwrite secret bytes in place with zeros, using [`core::hint::black_box`] to inhibit
+/// dead-store elimination without `unsafe`.
+pub(crate) fn zeroize_bytes(bytes: &mut [u8]) {
+    for byte in bytes.iter_mut() {
+        *byte = 0;
+    }
+    core::hint::black_box(bytes);
+}
+
+pub(crate) fn zeroize_option_key(secret: &mut Option<[u8; 32]>) {
+    if let Some(bytes) = secret.as_mut() {
+        zeroize_bytes(bytes);
+    }
+}
+
+/// True when an evidence attestation or master secret is weak: all zero or one repeated byte.
+/// Shared by [`ServiceCustody::establish`] and [`crate::EvidenceKeyRegistry`] so startup custody
+/// and ledger key-registry checks enforce the exact same rule (R5 C19).
+pub(crate) fn is_weak_evidence_secret(secret: &[u8; 32]) -> bool {
+    secret.iter().all(|byte| *byte == secret[0])
+}
 
 /// The independent secrets the service needs, supplied by the operator at startup.
 ///
@@ -46,6 +69,14 @@ pub struct CustodyMaterial {
     pub authority_integrity: Option<[u8; 32]>,
 }
 
+impl Drop for CustodyMaterial {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.history_cursor_secret);
+        zeroize_bytes(&mut self.state_binding);
+        zeroize_option_key(&mut self.authority_integrity);
+    }
+}
+
 /// One tenant's continuity-governor signing seed, supplied by the operator at startup.
 ///
 /// The service seals state manifests and authenticates derivation artifacts under this
@@ -55,6 +86,12 @@ pub struct CustodyMaterial {
 pub struct GovernorSeedMaterial {
     pub tenant_id: TenantId,
     pub seed: [u8; 32],
+}
+
+impl Drop for GovernorSeedMaterial {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.seed);
+    }
 }
 
 impl std::fmt::Debug for GovernorSeedMaterial {
@@ -74,14 +111,11 @@ impl std::fmt::Debug for GovernorSeedMaterial {
 /// verifies its continuity artifacts. A tenant without an explicit entry takes both from
 /// `master_secret`: HKDF-SHA-256 with the salt `ratahq:evidence-custody-hkdf-salt:v1` and the
 /// `info` `ratahq:evidence-attestation-secret:v1` or `ratahq:evidence-continuity-governor-seed:v1`,
-/// a zero byte, and the tenant id. An explicit entry always wins. An empty value disables the
-/// boundary: routes that need it then refuse as unconfigured instead of minting authority.
-///
-/// Which key admitted a tenant's ledger entries is not recorded: changing it — an explicit
-/// entry added for a tenant that ran on derived keys, an explicit entry removed, or a new
-/// master — is a key change. The tenant's stored entries then fail their MAC and its roster
-/// its governor signature, and every evidence and trust read of that tenant refuses until the
-/// earlier keys are configured again; nothing is re-keyed or re-verified under the new keys.
+/// a zero byte, and the tenant id. An explicit entry always wins for signing/writing, while
+/// [`crate::EvidenceKeyRegistry`] retains both active and master-derived (and any registered
+/// historical) verifying keys so adding an explicit entry or rotating a master never bricks
+/// historical evidence rows. An empty value disables the boundary: routes that need it then
+/// refuse as unconfigured instead of minting authority.
 #[derive(Clone, Default)]
 pub struct EvidenceCustodyMaterial {
     /// Service-held metadata attestation secret, 32 bytes, used for every tenant when set.
@@ -92,6 +126,13 @@ pub struct EvidenceCustodyMaterial {
     /// input of one domain-separated derivation per purpose and tenant. `None` means such a
     /// tenant has no evidence custody and its routes refuse as unconfigured.
     pub master_secret: Option<[u8; 32]>,
+}
+
+impl Drop for EvidenceCustodyMaterial {
+    fn drop(&mut self) {
+        zeroize_option_key(&mut self.attestation_secret);
+        zeroize_option_key(&mut self.master_secret);
+    }
 }
 
 impl EvidenceCustodyMaterial {
@@ -179,10 +220,31 @@ pub struct ServiceCustody {
     /// Held, not expanded at startup: tenants are onboarded while the service runs, and each
     /// derives its keys on first use.
     evidence_master: Option<[u8; 32]>,
+    /// Historical attestation secrets retained for verifying legacy evidence rows after rotation.
+    historical_evidence_attestations: Vec<[u8; 32]>,
+    /// Historical evidence masters retained for verifying legacy derived evidence rows/rosters.
+    historical_evidence_masters: Vec<[u8; 32]>,
+    /// Historical per-tenant governor verifying keys retained for verifying legacy rosters/seals.
+    historical_evidence_governors: BTreeMap<TenantId, Vec<[u8; 32]>>,
     /// `None` when the custody bundle carries no `authority_integrity` secret: a persisted
     /// service then refuses to start (`integrity-secret`), because the authority rows can be
     /// neither written nor verified without it.
     authority_integrity: Option<crate::authority_integrity::AuthorityIntegrityKeys>,
+}
+
+impl Drop for ServiceCustody {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.history_cursor_key);
+        zeroize_bytes(&mut self.subject_session_key);
+        zeroize_option_key(&mut self.evidence_attestation);
+        zeroize_option_key(&mut self.evidence_master);
+        for secret in &mut self.historical_evidence_attestations {
+            zeroize_bytes(secret);
+        }
+        for master in &mut self.historical_evidence_masters {
+            zeroize_bytes(master);
+        }
+    }
 }
 
 /// A capability for authenticating opaque consumer-history cursor material.
@@ -191,6 +253,12 @@ pub struct ServiceCustody {
 /// HTTP adapter receives this narrow MAC operation rather than an accessor for custody bytes.
 pub struct ConsumerHistoryCursorMac {
     key: [u8; 32],
+}
+
+impl Drop for ConsumerHistoryCursorMac {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.key);
+    }
 }
 
 impl ConsumerHistoryCursorMac {
@@ -227,7 +295,11 @@ pub(crate) fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
     let mut outer = Sha256::new();
     outer.update(opad);
     outer.update(inner_digest);
-    outer.finalize().into()
+    let out: [u8; 32] = outer.finalize().into();
+    zeroize_bytes(&mut key_block);
+    zeroize_bytes(&mut ipad);
+    zeroize_bytes(&mut opad);
+    out
 }
 
 impl std::fmt::Debug for ConsumerHistoryCursorMac {
@@ -242,10 +314,29 @@ impl std::fmt::Debug for ConsumerHistoryCursorMac {
 impl ServiceCustody {
     /// Build custody from operator-supplied material.
     ///
-    /// Refuses an all-zero secret and any secret reused across two domains. Both are operator
-    /// mistakes that silently weaken every signature the service later makes, so they are
-    /// refused at startup rather than diagnosed after a compromise.
+    /// Refuses an all-zero secret, weak single-repeated-byte evidence secrets (R5 C19), and any
+    /// secret reused across two domains. Both are operator mistakes that silently weaken every
+    /// signature the service later makes, so they are refused at startup rather than diagnosed
+    /// after a compromise.
     pub fn establish(material: CustodyMaterial) -> Result<Self, ServiceError> {
+        let state_binding = StateBindingSigner::from_custody_secret(material.state_binding);
+        Self::establish_with_state_binding(material, state_binding)
+    }
+
+    /// Build custody with an explicit [`CustodySigner`] for state bindings (e.g. a KMS/HSM
+    /// adapter), while keeping the same domain-separation and strength checks on all other
+    /// secrets.
+    pub fn establish_with_state_binding_signer(
+        material: CustodyMaterial,
+        signer: Arc<dyn CustodySigner>,
+    ) -> Result<Self, ServiceError> {
+        Self::establish_with_state_binding(material, StateBindingSigner::from_signer(signer))
+    }
+
+    fn establish_with_state_binding(
+        material: CustodyMaterial,
+        state_binding: StateBindingSigner,
+    ) -> Result<Self, ServiceError> {
         let mut secrets: Vec<(&'static str, [u8; 32])> = vec![
             ("history-cursor-secret", material.history_cursor_secret),
             ("state-binding", material.state_binding),
@@ -288,6 +379,19 @@ impl ServiceCustody {
             }
         }
 
+        for (domain, secret) in &secrets {
+            if matches!(*domain, "evidence-attestation" | "evidence-master")
+                && is_weak_evidence_secret(secret)
+            {
+                return Err(ServiceError::CustodyRefused {
+                    detail: format!(
+                        "the {domain} secret is weak (single repeated byte); \
+                         evidence attestation and master secrets require full entropy"
+                    ),
+                });
+            }
+        }
+
         let mut evidence_governors: BTreeMap<TenantId, Arc<SigningKey>> = BTreeMap::new();
         for governor_seed in &material.evidence.governor_signing_seeds {
             if evidence_governors
@@ -306,7 +410,6 @@ impl ServiceCustody {
             }
         }
 
-        let state_binding = StateBindingSigner::from_custody_secret(material.state_binding);
         let history_cursor_key = derive_history_cursor_key(material.history_cursor_secret);
         let subject_session_key = derive_subject_session_key(material.history_cursor_secret);
         let authority_integrity = material
@@ -321,8 +424,112 @@ impl ServiceCustody {
             evidence_attestation: material.evidence.attestation_secret,
             evidence_governors,
             evidence_master: material.evidence.master_secret,
+            historical_evidence_attestations: Vec::new(),
+            historical_evidence_masters: Vec::new(),
+            historical_evidence_governors: BTreeMap::new(),
             authority_integrity,
         })
+    }
+
+    /// Register a retired evidence attestation secret so historical evidence rows MACed under it
+    /// continue to verify after rotation.
+    pub fn register_historical_evidence_attestation(
+        &mut self,
+        secret: [u8; 32],
+    ) -> Result<(), ServiceError> {
+        if is_weak_evidence_secret(&secret) {
+            return Err(ServiceError::CustodyRefused {
+                detail: "historical evidence-attestation secret is weak".to_owned(),
+            });
+        }
+        if !self.historical_evidence_attestations.contains(&secret) {
+            self.historical_evidence_attestations.push(secret);
+        }
+        Ok(())
+    }
+
+    /// Register a retired evidence master secret so historical tenant rows and governor signatures
+    /// derived from it continue to verify after master rotation or explicit tenant overrides.
+    pub fn register_historical_evidence_master(
+        &mut self,
+        master: [u8; 32],
+    ) -> Result<(), ServiceError> {
+        if is_weak_evidence_secret(&master) {
+            return Err(ServiceError::CustodyRefused {
+                detail: "historical evidence-master secret is weak".to_owned(),
+            });
+        }
+        if !self.historical_evidence_masters.contains(&master) {
+            self.historical_evidence_masters.push(master);
+        }
+        Ok(())
+    }
+
+    /// Register a retired per-tenant continuity-governor verifying key so historical rosters,
+    /// manifests, and trust releases signed under it continue to verify after key rotation.
+    pub fn register_historical_evidence_governor(
+        &mut self,
+        tenant_id: TenantId,
+        verifying_key: [u8; 32],
+    ) -> Result<(), ServiceError> {
+        if verifying_key.iter().all(|byte| *byte == 0)
+            || ed25519_dalek::VerifyingKey::from_bytes(&verifying_key).is_err()
+        {
+            return Err(ServiceError::CustodyRefused {
+                detail: "historical evidence governor verifying key is not a canonical ed25519 key"
+                    .to_owned(),
+            });
+        }
+        let ring = self
+            .historical_evidence_governors
+            .entry(tenant_id)
+            .or_default();
+        if !ring.contains(&verifying_key) {
+            ring.push(verifying_key);
+        }
+        Ok(())
+    }
+
+    /// All verifying keys valid for `tenant_id`'s continuity governor: active explicit key,
+    /// active master-derived key (if configured), and all historical keys from both rings.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn evidence_governor_verifying_keys(&self, tenant_id: &TenantId) -> Vec<[u8; 32]> {
+        let mut keys = Vec::new();
+        if let Some(explicit) = self.evidence_governors.get(tenant_id) {
+            keys.push(explicit.verifying_key().to_bytes());
+        }
+        if let Some(master) = self.evidence_master {
+            let derived = SigningKey::from_bytes(&derive_tenant_evidence_key(
+                &master,
+                EvidenceKeyPurpose::GovernorSeed,
+                tenant_id,
+            ))
+            .verifying_key()
+            .to_bytes();
+            if !keys.contains(&derived) {
+                keys.push(derived);
+            }
+        }
+        if let Some(historical) = self.historical_evidence_governors.get(tenant_id) {
+            for key in historical {
+                if !keys.contains(key) {
+                    keys.push(*key);
+                }
+            }
+        }
+        for master in &self.historical_evidence_masters {
+            let derived = SigningKey::from_bytes(&derive_tenant_evidence_key(
+                master,
+                EvidenceKeyPurpose::GovernorSeed,
+                tenant_id,
+            ))
+            .verifying_key()
+            .to_bytes();
+            if !keys.contains(&derived) {
+                keys.push(derived);
+            }
+        }
+        keys
     }
 
     pub(crate) fn authority_integrity(
@@ -413,6 +620,24 @@ impl ServiceCustody {
         &self.evidence_governors
     }
 
+    /// Historical evidence attestation secrets for populating the ledger key registry.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn historical_evidence_attestations(&self) -> &[[u8; 32]] {
+        &self.historical_evidence_attestations
+    }
+
+    /// Historical evidence master secrets for populating the ledger key registry.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn historical_evidence_masters(&self) -> &[[u8; 32]] {
+        &self.historical_evidence_masters
+    }
+
+    /// Historical per-tenant evidence governor verifying keys for populating the ledger key registry.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn historical_evidence_governors(&self) -> &BTreeMap<TenantId, Vec<[u8; 32]>> {
+        &self.historical_evidence_governors
+    }
+
     /// The public verification keys, for an operator to record out of band.
     ///
     /// Public halves only. There is no accessor for any secret, and none may be added: a
@@ -485,8 +710,10 @@ fn derive_subject_session_key(history_cursor_secret: [u8; 32]) -> [u8; 32] {
 /// RFC 5869 HKDF-SHA-256 with one output block (L = 32): `PRK = HMAC(salt, ikm)`, then
 /// `OKM = HMAC(PRK, info || 0x01)`.
 pub(crate) fn hkdf_sha256(salt: &[u8], ikm: &[u8], info: &[u8]) -> [u8; 32] {
-    let pseudorandom = hmac_sha256(salt, ikm);
-    hmac_sha256(&pseudorandom, &[info, &[1_u8]].concat())
+    let mut pseudorandom = hmac_sha256(salt, ikm);
+    let okm = hmac_sha256(&pseudorandom, &[info, &[1_u8]].concat());
+    zeroize_bytes(&mut pseudorandom);
+    okm
 }
 
 /// What one key derived from the evidence master is for. Each purpose has its own `info`
@@ -788,10 +1015,8 @@ mod tests {
 
     #[test]
     fn the_key_registry_attests_with_the_explicit_secret_else_the_derived_one() {
-        let mut derived_only = EvidenceCustodyMaterial {
-            master_secret: Some(master()),
-            ..EvidenceCustodyMaterial::default()
-        };
+        let mut derived_only = EvidenceCustodyMaterial::default();
+        derived_only.master_secret = Some(master());
         assert!(
             derived_only
                 .key_registry()
@@ -828,6 +1053,97 @@ mod tests {
                 assert!(!rendered.contains(secret), "{rendered}");
             }
         }
+    }
+
+    #[test]
+    fn zeroize_bytes_overwrites_secret_buffer_with_zeros() {
+        let mut buf = [0xab_u8; 32];
+        zeroize_bytes(&mut buf);
+        assert_eq!(buf, [0_u8; 32]);
+    }
+
+    #[test]
+    fn single_repeated_byte_evidence_secrets_refuse_at_custody_establish() {
+        let mut weak_attest = material();
+        weak_attest.evidence.attestation_secret = Some([0x77_u8; 32]);
+        let err = ServiceCustody::establish(weak_attest).unwrap_err();
+        assert!(
+            matches!(err, ServiceError::CustodyRefused { ref detail } if detail.contains("evidence-attestation") && detail.contains("weak")),
+            "{err:?}"
+        );
+
+        let mut weak_master = material();
+        weak_master.evidence.master_secret = Some([0x88_u8; 32]);
+        let err = ServiceCustody::establish(weak_master).unwrap_err();
+        assert!(
+            matches!(err, ServiceError::CustodyRefused { ref detail } if detail.contains("evidence-master") && detail.contains("weak")),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn custom_custody_signer_drives_state_binding_signing_and_verification() {
+        let signer = Arc::new(InMemoryEd25519Signer::from_seed([0x42_u8; 32]));
+        let expected_hex = hex::encode(signer.verifying_key_bytes());
+        let custody =
+            ServiceCustody::establish_with_state_binding_signer(material(), signer).unwrap();
+        assert_eq!(
+            custody.published_verification_keys().state_binding_hex,
+            expected_hex
+        );
+        let msg = b"custom-signer-probe";
+        let sig = custody.state_binding_signer().sign_message(msg);
+        let vk = custody.state_binding_verifying_key().unwrap();
+        assert!(vk.verify_message(msg, &sig).is_ok());
+    }
+
+    #[test]
+    fn historical_evidence_key_ring_preserves_derived_and_rotated_verifying_keys() {
+        let explicit_seed = [33_u8; 32];
+        let mut custody = ServiceCustody::establish(with_master(Some(explicit_seed))).unwrap();
+        let t = tenant("tenant-explicit");
+        // Both explicit and master-derived verifying keys are present so adding an explicit
+        // tenant seed does not brick historical rows signed by the master-derived governor.
+        let keys = custody.evidence_governor_verifying_keys(&t);
+        assert_eq!(keys.len(), 2);
+        let explicit_vk = SigningKey::from_bytes(&explicit_seed)
+            .verifying_key()
+            .to_bytes();
+        let derived_vk = SigningKey::from_bytes(&derive_tenant_evidence_key(
+            &master(),
+            EvidenceKeyPurpose::GovernorSeed,
+            &t,
+        ))
+        .verifying_key()
+        .to_bytes();
+        assert!(keys.contains(&explicit_vk));
+        assert!(keys.contains(&derived_vk));
+
+        let old_master: [u8; 32] =
+            core::array::from_fn(|i| (i as u8).wrapping_mul(7).wrapping_add(3));
+        let old_attest: [u8; 32] =
+            core::array::from_fn(|i| (i as u8).wrapping_mul(5).wrapping_add(11));
+        custody
+            .register_historical_evidence_attestation(old_attest)
+            .unwrap();
+        custody
+            .register_historical_evidence_master(old_master)
+            .unwrap();
+        let old_vk = SigningKey::from_bytes(&[99_u8; 32])
+            .verifying_key()
+            .to_bytes();
+        custody
+            .register_historical_evidence_governor(t.clone(), old_vk)
+            .unwrap();
+        assert_eq!(custody.historical_evidence_attestations(), &[old_attest]);
+        assert_eq!(custody.historical_evidence_masters(), &[old_master]);
+        assert_eq!(
+            custody.historical_evidence_governors().get(&t),
+            Some(&vec![old_vk])
+        );
+        let rotated_keys = custody.evidence_governor_verifying_keys(&t);
+        assert_eq!(rotated_keys.len(), 4);
+        assert!(rotated_keys.contains(&old_vk));
     }
 }
 

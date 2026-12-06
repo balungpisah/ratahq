@@ -913,6 +913,11 @@ fn replay(
             key: operation.key.idempotency_key.clone(),
         });
     }
+    if operation.receipt_mac.is_some() && existing.receipt_mac.is_none() {
+        return Err(StoreError::Backend {
+            reason: "stored operation receipt is missing its integrity MAC".to_owned(),
+        });
+    }
     let revision = state
         .service_snapshots
         .get(operator)
@@ -1263,6 +1268,7 @@ mod tests {
             semantic_fingerprint_sha256: format!("sha256:{}", "a".repeat(64)),
             created_at_unix_seconds: 1,
             result_bytes: b"old-result".to_vec(),
+            receipt_mac: None,
         };
         let record = ContributionRecordWrite {
             kind: ContributionRecordKind::Claim,
@@ -1306,6 +1312,7 @@ mod tests {
             semantic_fingerprint_sha256: format!("sha256:{}", "b".repeat(64)),
             created_at_unix_seconds: 2,
             result_bytes: b"new-result".to_vec(),
+            receipt_mac: None,
         };
         assert!(matches!(
             commit_operation(
@@ -1403,6 +1410,7 @@ mod tests {
             semantic_fingerprint_sha256: format!("sha256:{}", "d".repeat(64)),
             created_at_unix_seconds: 1,
             result_bytes: b"result".to_vec(),
+            receipt_mac: None,
         };
         assert!(check_operation(&base).is_ok());
         for invalid in [0, i64::MAX as u64 + 1] {

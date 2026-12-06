@@ -524,8 +524,11 @@ pub struct SubjectRecordMembership {
 pub struct SubjectRecordProjection {
     pub claims: Vec<SubjectRecordClaim>,
     pub counts_by_type: BTreeMap<String, SubjectRecordCounts>,
-    /// More claims exist than one read lists ([`SELF_VIEW_CLAIM_LIMIT`]).
+    /// More claims exist than this page lists.
     pub truncated: bool,
+    /// Opaque claim cursor to pass as `after_claim_id` to fetch the next page, when truncated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -553,11 +556,13 @@ pub struct SubjectRecordClaim {
     pub confidential: bool,
 }
 
-/// Decode one membership's scope read into its self-view projection.
-pub(crate) fn self_view_projection(
+/// Decode one membership's scope read into a paginated self-view projection.
+/// `Final` claims are counted as `active` consistently with passport projections (`S5`).
+pub(crate) fn self_view_projection_page(
     rows: &[ratahq_store::StoredContributionRecord],
+    page_limit: u16,
 ) -> Result<SubjectRecordProjection, ServiceError> {
-    let limit = usize::from(SELF_VIEW_CLAIM_LIMIT);
+    let limit = usize::from(page_limit);
     let mut claims = Vec::new();
     let mut counts_by_type: BTreeMap<String, SubjectRecordCounts> = BTreeMap::new();
     for row in rows.iter().take(limit) {
@@ -569,7 +574,9 @@ pub(crate) fn self_view_projection(
         let claim = &stored.claim;
         let counts = counts_by_type.entry(claim.signal_type.clone()).or_default();
         match stored.state {
-            ContributionClaimState::Active => counts.active = counts.active.saturating_add(1),
+            ContributionClaimState::Active | ContributionClaimState::Final => {
+                counts.active = counts.active.saturating_add(1);
+            }
             ContributionClaimState::Disputed => {
                 counts.disputed = counts.disputed.saturating_add(1);
             }
@@ -589,9 +596,82 @@ pub(crate) fn self_view_projection(
         });
     }
     counts_by_type.retain(|_, counts| counts.active > 0 || counts.disputed > 0);
+    let truncated = rows.len() > limit;
+    let next_cursor = truncated
+        .then(|| claims.last().map(|claim| claim.claim_id.clone()))
+        .flatten();
     Ok(SubjectRecordProjection {
         claims,
         counts_by_type,
-        truncated: rows.len() > limit,
+        truncated,
+        next_cursor,
     })
+}
+
+impl ReadCore {
+    /// Prepare a direct subject-initiated `Dispute` lifecycle event on a claim naming the
+    /// session's membership, so the person can contest a claim on `/me` even if the platform's
+    /// external `contest_path` is unresponsive.
+    pub(crate) fn prepare_subject_claim_contest(
+        &self,
+        membership_id: &ratahq_identity::domain::MembershipId,
+        idempotency_key: &str,
+        claim_id: &str,
+        reason: &str,
+        participation_epoch: u64,
+        now: u64,
+    ) -> Result<PreparedConsumerOperation<super::SubmitLifecycleEventCommand>, ServiceError> {
+        let membership = self
+            .identity()
+            .membership(membership_id)
+            .ok_or_else(subject_refused)?;
+        let scoped_key =
+            subject_operation_key(membership_id, "subject-claim-contest", idempotency_key);
+        let event_digest = hex::encode(Sha256::digest(
+            format!("ratahq:subject-claim-dispute:v1:{membership_id}:{claim_id}:{idempotency_key}")
+                .as_bytes(),
+        ));
+        let event_id = format!("subj-dispute-{}", &event_digest[..24]);
+        let command = super::SubmitLifecycleEventCommand {
+            idempotency_key: scoped_key.clone(),
+            created_at_unix_seconds: now,
+            expected_participation_epoch: participation_epoch,
+            event: super::ContributionLifecycleEvent {
+                event_id,
+                target_claim_id: claim_id.to_owned(),
+                kind: super::ContributionLifecycleKind::Dispute,
+                reason: reason.to_owned(),
+                actor: membership.handle.as_str().to_owned(),
+                replacement_claim_id: None,
+                occurred_at_unix_seconds: now,
+            },
+        };
+        check_command(idempotency_key, &command)?;
+        let workload = AuthorizedWorkload {
+            client_id: SUBJECT_ACTOR_CLIENT_ID.to_owned(),
+            workload_id: SUBJECT_ACTOR_CLIENT_ID.to_owned(),
+            application_id: membership.application.to_string(),
+            tenant_id: membership.tenant.to_string(),
+            environment: "subject".to_owned(),
+            audience: "subject".to_owned(),
+            purpose: "subject-claim-contest".to_owned(),
+            scope: "subject".to_owned(),
+        };
+        let intent = ConsumerOperationIntent::new(
+            workload,
+            super::LifecycleEventResult::OPERATION_KIND,
+            &scoped_key,
+            fingerprint(&(
+                command.expected_participation_epoch,
+                &command.event.target_claim_id,
+                &command.event.kind,
+                &command.event.reason,
+            ))?,
+        );
+        Ok(PreparedConsumerOperation {
+            command,
+            intent,
+            replay_fingerprint: None,
+        })
+    }
 }

@@ -640,6 +640,7 @@ mod tests {
             semantic_fingerprint_sha256: format!("sha256:{}", "ab".repeat(32)),
             created_at_unix_seconds: 100,
             result_bytes: b"{}".to_vec(),
+            receipt_mac: None,
         };
         let history = ratahq_store::BusinessHistoryWrite {
             events: Vec::new(),

@@ -442,20 +442,18 @@ impl PostgresStore {
         token_page(&mut connection, operator.as_str(), after, limit).await
     }
 
-    /// One statement, so one snapshot. The newest history row is read by primary key
-    /// `(operator_principal, event_position)`: every writer stamps the head revision it fenced
-    /// or read in the same serializable transaction, the head revision only grows, and
-    /// positions come from the operator's high-water row, so revisions never decrease along
-    /// positions. The highest receipt revision is one backward step of
-    /// `operations_revision_idx` `(operator_principal, service_revision)`; a receipt exists
-    /// exactly when it has one.
+    /// One statement, so one snapshot. The highest history revision is computed as
+    /// `MAX(service_revision)` over the operator's `business_history` rows so an out-of-order or
+    /// tampered earlier row cannot hide behind a newer `event_position`. The highest receipt
+    /// revision is one backward step of `operations_revision_idx`
+    /// `(operator_principal, service_revision)`; a receipt exists exactly when it has one.
     pub(crate) async fn authority_start_probe_impl(
         &self,
         operator: &OperatorPrincipal,
     ) -> Result<AuthorityStartProbe, StoreError> {
         let row = sqlx::query(
-            "SELECT (SELECT service_revision FROM business_history \
-                     WHERE operator_principal = $1 ORDER BY event_position DESC LIMIT 1) \
+            "SELECT (SELECT MAX(service_revision) FROM business_history \
+                     WHERE operator_principal = $1) \
                  AS history_revision, \
                  (SELECT service_revision FROM operations \
                      WHERE operator_principal = $1 ORDER BY service_revision DESC LIMIT 1) \

@@ -139,9 +139,10 @@ mod transaction;
 #[cfg(test)]
 mod tests;
 
+pub use crate::connection::PostgresPoolConfig;
 use crate::connection::{
-    PoolPurpose, audit_runtime_pool, connect_pool, probe_writable_primary, run_migrations,
-    verify_runtime_migrations,
+    PoolPurpose, audit_runtime_pool, connect_pool, connect_pool_with_limit, probe_writable_primary,
+    run_migrations, verify_runtime_migrations,
 };
 use ratahq_store::StoreError;
 use sqlx::postgres::PgConnectOptions;
@@ -154,16 +155,16 @@ pub const MAX_TRANSACTION_ATTEMPTS: u32 = 5;
 
 /// PostgreSQL-backed implementation of [`Store`](ratahq_store::Store).
 ///
-/// Two pools share one set of connect options (same server, role, TLS and session bounds):
-/// `pool` serves concurrent lock-free reads. `writer` serves mutating transactions,
-/// mutation pre-read probes, snapshot/receipt readback, and public registration status
-/// writes. A writer-routed handle shares these same connections and database identity,
-/// not a separate pool. Serving saturation cannot consume writer capacity, but writer
-/// users can still queue behind each other within the acquire timeout.
+/// Three pools share one set of connect options (same server, role, TLS and session bounds):
+/// `pool` serves concurrent lock-free reads and `/readyz`. `writer` serves authority mutating
+/// transactions, mutation pre-read probes, snapshot/receipt readback, and public registration
+/// status writes. `evidence_writer` isolates multi-tenant evidence intake and continuity roster
+/// mutations so evidence bursts cannot starve `writer` or `/readyz`.
 #[derive(Clone, Debug)]
 pub struct PostgresStore {
     pool: PgPool,
     writer: PgPool,
+    evidence_writer: PgPool,
 }
 
 impl PostgresStore {
@@ -208,7 +209,15 @@ impl PostgresStore {
     pub async fn connect_runtime_with_options(
         options: PgConnectOptions,
     ) -> Result<Self, StoreError> {
-        let store = Self::connect_serving_pools(options).await?;
+        Self::connect_runtime_with_pool_config(options, PostgresPoolConfig::default()).await
+    }
+
+    /// Connect for normal serving with explicit pool size ceilings.
+    pub async fn connect_runtime_with_pool_config(
+        options: PgConnectOptions,
+        pool_config: PostgresPoolConfig,
+    ) -> Result<Self, StoreError> {
+        let store = Self::connect_serving_pools_with_config(options, pool_config).await?;
         if let Err(error) = verify_runtime_migrations(&store.pool).await {
             store.close().await;
             return Err(error);
@@ -222,27 +231,80 @@ impl PostgresStore {
     /// conveniently — principally tests, which pin a per-run `search_path`. It leaks the
     /// SQLx type deliberately rather than reimplementing a URL parser.
     pub async fn connect_with_options(options: PgConnectOptions) -> Result<Self, StoreError> {
-        Self::migrate_with_options(options.clone()).await?;
-        Self::connect_serving_pools(options).await
+        Self::connect_with_options_and_pool_config(options, PostgresPoolConfig::default()).await
     }
 
-    /// Build the serving read pool and the dedicated writer pool from identical options.
-    async fn connect_serving_pools(options: PgConnectOptions) -> Result<Self, StoreError> {
-        let pool = connect_pool(options.clone(), PoolPurpose::Serving).await?;
-        match connect_pool(options, PoolPurpose::Writer).await {
-            Ok(writer) => Ok(Self { pool, writer }),
+    /// Connect using explicit SQLx connect options and pool size ceilings, then run migrations.
+    pub async fn connect_with_options_and_pool_config(
+        options: PgConnectOptions,
+        pool_config: PostgresPoolConfig,
+    ) -> Result<Self, StoreError> {
+        Self::migrate_with_options(options.clone()).await?;
+        Self::connect_serving_pools_with_config(options, pool_config).await
+    }
+
+    /// Build the serving read pool, authority writer pool, and evidence writer pool from
+    /// identical connect options.
+    async fn connect_serving_pools_with_config(
+        options: PgConnectOptions,
+        pool_config: PostgresPoolConfig,
+    ) -> Result<Self, StoreError> {
+        let pool = connect_pool_with_limit(
+            options.clone(),
+            PoolPurpose::Serving,
+            Some(pool_config.serving_max_connections),
+        )
+        .await?;
+        let writer = match connect_pool_with_limit(
+            options.clone(),
+            PoolPurpose::Writer,
+            Some(pool_config.writer_max_connections),
+        )
+        .await
+        {
+            Ok(writer) => writer,
             Err(error) => {
                 pool.close().await;
-                Err(error)
+                return Err(error);
             }
+        };
+        let evidence_writer = match connect_pool_with_limit(
+            options,
+            PoolPurpose::EvidenceWriter,
+            Some(pool_config.evidence_writer_max_connections),
+        )
+        .await
+        {
+            Ok(evidence_writer) => evidence_writer,
+            Err(error) => {
+                writer.close().await;
+                pool.close().await;
+                return Err(error);
+            }
+        };
+        Ok(Self {
+            pool,
+            writer,
+            evidence_writer,
+        })
+    }
+
+    /// Handle whose serializable transactions acquire from the dedicated `evidence_writer` pool
+    /// so multi-tenant evidence writes never contend with `authority_writer` or `/readyz`.
+    pub(crate) fn evidence_writer_handle(&self) -> Self {
+        Self {
+            pool: self.pool.clone(),
+            writer: self.evidence_writer.clone(),
+            evidence_writer: self.evidence_writer.clone(),
         }
     }
 
-    /// Close both pools, waiting for checked-out connections to be returned. This waits on the
+    /// Close all pools, waiting for checked-out connections to be returned. This waits on the
     /// server; callers that must exit on a deadline bound it themselves.
     pub async fn close(&self) {
         self.pool.close().await;
         self.writer.close().await;
+        self.evidence_writer.close().await;
     }
 
     /// Verify that this already-migrated runtime connection is attached to a writable primary

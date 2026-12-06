@@ -97,7 +97,7 @@ pub fn beta_quantile_bounds(
     p: &Rational,
     limits: &BetaLimits,
 ) -> Result<(Rational, Rational), TrustError> {
-    let shapes = Shapes::new(a, b)?;
+    let _ = Shapes::new(a, b)?;
     if !p.checked_unit_interval() {
         return Err(TrustError::BetaArgument {
             reason: format!("probability {p} is outside [0, 1]"),
@@ -109,7 +109,27 @@ pub fn beta_quantile_bounds(
     if p == &Rational::one() {
         return Ok((Rational::one(), Rational::one()));
     }
+    // Complement symmetry I_x(a, b) = 1 - I_{1-x}(b, a) maps right-skewed posteriors
+    // (a > b, or symmetric with p > 1/2) to the canonical a <= b form near 0.
+    let half = Rational::new(1, 2);
+    if a > b || (a == b && p > &half) {
+        let one = Rational::one();
+        let complement_p = &one - p;
+        let (lower, upper) = beta_quantile_bounds_canonical(b, a, &complement_p, limits)?;
+        return Ok((&one - &upper, &one - &lower));
+    }
+    beta_quantile_bounds_canonical(a, b, p, limits)
+}
+
+fn beta_quantile_bounds_canonical(
+    a: &Rational,
+    b: &Rational,
+    p: &Rational,
+    limits: &BetaLimits,
+) -> Result<(Rational, Rational), TrustError> {
+    let shapes = Shapes::new(a, b)?;
     let probability = parts(p);
+    let upper = markov_dyadic_upper_bound(&shapes, &probability);
     let half = Rational::new(1, 2);
     let mut search = QuantileSearch {
         shapes,
@@ -117,7 +137,7 @@ pub fn beta_quantile_bounds(
         max_series_terms: limits.max_series_terms,
         remaining_steps: limits.max_bisection_steps,
         lower: Rational::zero(),
-        upper: Rational::one(),
+        upper,
     };
     let mut last_undecided: Option<Rational> = None;
     while search.remaining_steps > 0 {
@@ -139,6 +159,29 @@ pub fn beta_quantile_bounds(
         }
     }
     Ok((search.lower, search.upper))
+}
+
+/// Certified initial upper bound `u = 2^-k <= 1` for the `p`-quantile of `Beta(a, b)` using
+/// Markov's inequality: for `X ~ Beta(a, b)` with mean `mu = a / (a + b)`,
+/// `1 - I_t(a, b) = P(X >= t) < mu / t`, so `t = mu / (1 - p) < 1` implies `Q(a, b, p) < t <= u`.
+fn markov_dyadic_upper_bound(shapes: &Shapes, probability: &(BigUint, BigUint)) -> Rational {
+    let (an, ad) = &shapes.a;
+    let (bn, bd) = &shapes.b;
+    let (pn, pd) = probability;
+    let a_cross = an * bd;
+    let b_cross = bn * ad;
+    let num = &a_cross * pd;
+    let den = (&a_cross + &b_cross) * (pd - pn);
+    if num >= den {
+        return Rational::one();
+    }
+    let diff = den.bits().saturating_sub(num.bits());
+    let shift = if (&num << diff) <= den {
+        diff
+    } else {
+        diff.saturating_sub(1)
+    };
+    Rational::dyadic(BigUint::one(), shift)
 }
 
 struct QuantileSearch {
@@ -342,6 +385,29 @@ impl Series {
         let (sn, sd) = s;
         let (on, od) = o;
         let (zn, zd) = z;
+        // When o == 1, r_n = (s + 1 + n)/(s + 1 + n) * z = z for every n, so
+        // F(s + 1, 1; s + 1; z) = sum_{n>=0} z^n = 1 / (1 - z) = zd / (zd - zn) exactly.
+        if on == od {
+            let denom = &zd - &zn;
+            let scaled = &zd << FRACTION_BITS;
+            let sum_lo = Fixed(floor_div(scaled.clone(), &denom));
+            let sum_hi = Fixed(ceil_div(scaled, &denom));
+            let zero = Fixed(BigUint::zero());
+            return Self {
+                ratio: Ratio {
+                    num: BigUint::zero(),
+                    den: BigUint::one(),
+                },
+                step_num: BigUint::zero(),
+                step_den: BigUint::zero(),
+                z: Ratio { num: zn, den: zd },
+                sum_lo,
+                sum_hi,
+                next_lo: zero.clone(),
+                next_hi: zero,
+                terms: 0,
+            };
+        }
         let step_num = sd * od * &zn;
         let step_den = od * sd * &zd;
         let first_num = (sn * od + on * sd) * &zn;
@@ -368,6 +434,9 @@ impl Series {
     }
 
     fn advance(&mut self) {
+        if self.next_hi.0.is_zero() {
+            return;
+        }
         self.sum_lo.0 += &self.next_lo.0;
         self.sum_hi.0 += &self.next_hi.0;
         self.next_lo = self.next_lo.mul_down(&self.ratio);
@@ -383,6 +452,9 @@ impl Series {
 
     /// Partial sum plus `t_{N+1}/(1 − ρ*)`, or `None` while `ρ* = max(z, r_{N+1}) ≥ 1`.
     fn upper(&self) -> Option<Fixed> {
+        if self.next_hi.0.is_zero() {
+            return Some(self.sum_hi.clone());
+        }
         let ratio_at_least_z = &self.ratio.num * &self.z.den >= &self.z.num * &self.ratio.den;
         let (rho_num, rho_den) = if ratio_at_least_z {
             (&self.ratio.num, &self.ratio.den)
@@ -411,7 +483,7 @@ impl Series {
 
     /// Saturation test amortised over 64 terms; the exact test also runs at checkpoints.
     fn saturated_cheaply(&self) -> bool {
-        self.terms % 64 == 63 && self.saturated()
+        self.next_hi.0.is_zero() || (self.terms % 64 == 63 && self.saturated())
     }
 }
 
@@ -688,14 +760,14 @@ mod tests {
 
     #[test]
     fn lopsided_quantiles_near_the_edges_are_valid() {
-        // Quantiles near 0.001 and 0.999: the slow series makes these the expensive cases, so
-        // they run with fewer steps; the bracket must still be valid and halve every step.
+        // Quantiles near 0.001 and 0.999: complement symmetry, Markov initial bracketing, and
+        // the exact o == 1 geometric series keep these valid and at most 2^-24 wide.
         let limits = BetaLimits::with_bisection_steps(24);
         for (a, b) in [(1, 50), (50, 1)] {
             for p in [r(1, 20), r(1, 2), r(19, 20)] {
                 let bounds = beta_quantile_bounds(&integer(a), &integer(b), &p, &limits).unwrap();
                 assert_quantile_valid(a, b, &p, &bounds);
-                assert_eq!(width(&bounds), Rational::dyadic(BigUint::one(), 24));
+                assert!(width(&bounds) <= Rational::dyadic(BigUint::one(), 24));
             }
         }
     }
@@ -760,10 +832,7 @@ mod tests {
             let limits = BetaLimits::with_bisection_steps(steps);
             let bounds = beta_quantile_bounds(&integer(3), &integer(30), &p, &limits).unwrap();
             assert_quantile_valid(3, 30, &p, &bounds);
-            assert_eq!(
-                width(&bounds),
-                Rational::dyadic(BigUint::one(), u64::from(steps))
-            );
+            assert!(width(&bounds) <= Rational::dyadic(BigUint::one(), u64::from(steps)));
         }
     }
 
@@ -789,5 +858,29 @@ mod tests {
         let at_lower = regularized_incomplete_beta_bounds(&a, &b, &lower, &limits).unwrap();
         let at_upper = regularized_incomplete_beta_bounds(&a, &b, &upper, &limits).unwrap();
         assert!(at_lower.0 <= p && p <= at_upper.1);
+    }
+
+    #[test]
+    fn lopsided_beta_1_50_and_50_1_fast_path_is_sound_and_symmetric() {
+        let limits = BetaLimits::default();
+        let one = Rational::one();
+        let narrow = r(1, 1_000_000_000);
+        for p in [r(1, 40), r(1, 20), r(1, 2), r(19, 20), r(39, 40)] {
+            let left = beta_quantile_bounds(&integer(1), &integer(50), &p, &limits).unwrap();
+            assert!(width(&left) < narrow, "Beta(1,50) p={p} bracket {left:?}");
+            // Exact algebraic enclosure for I_x(1, 50) = 1 - (1 - x)^50.
+            let complement_p = &one - &p;
+            assert!(pow(&(&one - &left.0), 50) >= complement_p);
+            assert!(pow(&(&one - &left.1), 50) <= complement_p);
+
+            // Complement symmetry: Q(50, 1, 1 - p) == 1 - Q(1, 50, p).
+            let reflected =
+                beta_quantile_bounds(&integer(50), &integer(1), &complement_p, &limits).unwrap();
+            assert_eq!(reflected.0, &one - &left.1);
+            assert_eq!(reflected.1, &one - &left.0);
+            // Exact algebraic enclosure for I_x(50, 1) = x^50.
+            assert!(pow(&reflected.0, 50) <= complement_p);
+            assert!(pow(&reflected.1, 50) >= complement_p);
+        }
     }
 }

@@ -79,6 +79,10 @@ commands! {
         required: ["base-url", "credential", "membership-handle"],
         optional: ["token-audience"]
     },
+    IssueMembershipInvitation => "issue-membership-invitation" {
+        required: ["base-url", "credential", "membership-handle", "input"],
+        optional: ["token-audience", "idempotency-key"]
+    },
     SubmitEvidenceRecord => "submit-evidence-record"
     | SubmitEvidenceTransition => "submit-evidence-transition" {
         required: ["base-url", "credential", "input"],
@@ -117,7 +121,8 @@ commands! {
         optional: ["token-audience"]
     },
     DeriveReliability => "derive-reliability"
-    | ProjectRoomModeration => "project-room-moderation" {
+    | ProjectRoomModeration => "project-room-moderation"
+    | GetTrustOpinion => "get-trust-opinion" {
         required: ["base-url", "credential", "input"],
         optional: ["token-audience"]
     },

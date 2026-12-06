@@ -82,6 +82,9 @@ pub(crate) struct TrustOpinionPlan {
     pub frame: AnswerFrame,
     query: ratahq_store::ContributionProjectionQuery,
     consent: ConsentWitness,
+    /// Authorized cross-application source scopes `(source_application, source_subject_handle)`,
+    /// sorted and deduplicated. Empty when `request.sources` is empty.
+    pub cross_app_sources: Vec<(ApplicationId, MembershipHandle)>,
     pub serving: TrustServing,
     /// The trusted serving time at preparation; the decay bucket is chosen from it.
     pub prepared_at: u64,
@@ -112,7 +115,7 @@ impl ReadCore {
         }
         let projection = OwnerPresentedProjectionRequest {
             subject: request.subject.clone(),
-            sources: Vec::new(),
+            sources: request.sources.clone(),
             owner_presentation_grant_id: request.owner_presentation_grant_id.clone(),
             purpose: request.purpose,
             recipient: request.recipient.clone(),
@@ -120,7 +123,8 @@ impl ReadCore {
             after_claim_id: None,
             limit: None,
         };
-        let (query, _, consent) = self.prepare_passport_read(presented_token, &projection, now)?;
+        let (query, authorized_sources, consent) =
+            self.prepare_passport_read(presented_token, &projection, now)?;
         if !consent.standalone_matched {
             return consumer_refusal(
                 "owner-presentation-refused",
@@ -149,6 +153,24 @@ impl ReadCore {
         };
         let subject = admitted(&request.subject)?;
         let viewer = request.viewer.as_deref().map(admitted).transpose()?;
+        let mut cross_app_sources = Vec::with_capacity(authorized_sources.len());
+        for source in authorized_sources {
+            let app = ApplicationId::new(source.application_id).map_err(|_| {
+                ServiceError::ConsumerRefused {
+                    code: "owner-presentation-refused",
+                    detail: "a source application id is not canonical".to_owned(),
+                }
+            })?;
+            let handle = MembershipHandle::new(source.subject).map_err(|_| {
+                ServiceError::ConsumerRefused {
+                    code: "owner-presentation-refused",
+                    detail: "a source membership handle is not canonical".to_owned(),
+                }
+            })?;
+            cross_app_sources.push((app, handle));
+        }
+        cross_app_sources.sort();
+        cross_app_sources.dedup();
         let serving = self.trust_serving(&workload, &request, now)?;
         Ok(TrustOpinionPlan {
             frame: AnswerFrame {
@@ -162,6 +184,7 @@ impl ReadCore {
             request,
             query,
             consent,
+            cross_app_sources,
             serving,
             prepared_at: now,
         })
@@ -234,7 +257,7 @@ impl ReadCore {
                 detail: "trust opinion authorization changed its selection during fetch".to_owned(),
             });
         }
-        if fresh.consent != plan.consent {
+        if fresh.consent != plan.consent || fresh.cross_app_sources != plan.cross_app_sources {
             return consumer_refusal(
                 "owner-presentation-refused",
                 "consent or membership state changed during the read",

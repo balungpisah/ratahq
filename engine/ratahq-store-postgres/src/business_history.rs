@@ -40,11 +40,16 @@ pub(crate) async fn append_business_history_rows(
             event.coverage_revision = revision;
         }
     }
+    let history_macs: Vec<Option<Vec<u8>>> = persisted
+        .iter()
+        .map(|event| event.history_mac.map(|mac| mac.to_vec()))
+        .collect();
     let result = sqlx::query(include_str!("append_history.sql"))
         .bind(operator)
         .bind(count)
         .bind(i64::MAX - count)
         .bind(to_json(&persisted)?)
+        .bind(&history_macs)
         .fetch_one(connection)
         .await?;
     if result
@@ -111,7 +116,19 @@ fn business_history_row(row: &sqlx::postgres::PgRow) -> Result<BusinessHistoryEv
             reason: "stored business history recorded time disagrees with its key".to_owned(),
         });
     }
+    let history_mac = row
+        .try_get::<Option<Vec<u8>>, _>("history_mac")
+        .map_err(read_failed)?
+        .map(|bytes| {
+            bytes
+                .try_into()
+                .map_err(|bytes: Vec<u8>| StoreError::Backend {
+                    reason: format!("stored business history MAC is {} bytes", bytes.len()),
+                })
+        })
+        .transpose()?;
     event.event_position = position;
+    event.history_mac = history_mac;
     Ok(event)
 }
 
@@ -182,7 +199,7 @@ impl PostgresStore {
                ORDER BY event_position LIMIT $14
              ), matched AS (
                SELECT history.event_position, history.service_revision,
-                      history.recorded_at_unix_seconds, history.event
+                      history.recorded_at_unix_seconds, history.event, history.history_mac
                FROM scan_window
                JOIN business_history AS history
                  ON history.operator_principal = $1
@@ -202,7 +219,8 @@ impl PostgresStore {
                ORDER BY history.event_position LIMIT $13
              )
              SELECT bounds.examined, bounds.last_examined, matched.event_position,
-                    matched.service_revision, matched.recorded_at_unix_seconds, matched.event
+                    matched.service_revision, matched.recorded_at_unix_seconds, matched.event,
+                    matched.history_mac
              FROM (SELECT count(*) AS examined, max(event_position) AS last_examined
                    FROM scan_window) AS bounds
              LEFT JOIN matched ON true
@@ -288,7 +306,7 @@ impl PostgresStore {
             }
         })?;
         let row = sqlx::query(
-            "SELECT event_position, service_revision, recorded_at_unix_seconds, event
+            "SELECT event_position, service_revision, recorded_at_unix_seconds, event, history_mac
              FROM business_history
              WHERE operator_principal = $1 AND event_id = $2
                AND recorded_at_unix_seconds >= $3",

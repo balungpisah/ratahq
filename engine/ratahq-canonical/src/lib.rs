@@ -118,7 +118,8 @@ pub fn decode_hex_fixed<const N: usize>(text: &str) -> Result<[u8; N], Canonical
 }
 
 fn decode_into(text: &[u8], out: &mut [u8]) -> Result<(), CanonicalError> {
-    for (index, (slot, pair)) in out.iter_mut().zip(text.chunks_exact(2)).enumerate() {
+    let (chunks, _) = text.as_chunks::<2>();
+    for (index, (slot, pair)) in out.iter_mut().zip(chunks).enumerate() {
         let high = nibble(pair[0]).ok_or(CanonicalError::HexDigit {
             position: 2 * index,
         })?;

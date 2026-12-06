@@ -466,3 +466,242 @@ pub async fn check_erasure_requires_its_stored_transition_and_tombstones<
     ensure_only_tenant_journalled(store, baseline, "erasure").await?;
     Ok(())
 }
+
+/// Keyset-paginated evidence records, transitions, and deliveries return rows in byte order,
+/// enforce page bounds and tenant isolation, report the tenant journal head, and match
+/// [`EvidenceV2Store::evidence_snapshot_cut`].
+pub async fn check_evidence_keyset_pages_and_snapshot_cut<S: EvidenceV2Store>(
+    store: &S,
+) -> Outcome {
+    let empty_cut = store.evidence_snapshot_cut(TENANT).await.ctx("empty cut")?;
+    ensure_eq!(empty_cut.journal_high_water, 0, "empty tenant high water");
+    ensure!(empty_cut.records.is_empty(), "empty records");
+    ensure!(empty_cut.transitions.is_empty(), "empty transitions");
+    ensure!(empty_cut.deliveries.is_empty(), "empty deliveries");
+    ensure!(empty_cut.continuity_roster.is_none(), "empty roster");
+
+    // Page size bounds refuse 0 and above MAX_EVIDENCE_PAGE_ROWS.
+    for invalid in [0, crate::MAX_EVIDENCE_PAGE_ROWS + 1] {
+        ensure!(
+            matches!(
+                store.evidence_records_page(TENANT, None, invalid).await,
+                Err(StoreError::RecordRefused { .. })
+            ),
+            "records page limit {invalid} must refuse"
+        );
+        ensure!(
+            matches!(
+                store.evidence_transitions_page(TENANT, None, invalid).await,
+                Err(StoreError::RecordRefused { .. })
+            ),
+            "transitions page limit {invalid} must refuse"
+        );
+        ensure!(
+            matches!(
+                store.evidence_deliveries_page(TENANT, None, invalid).await,
+                Err(StoreError::RecordRefused { .. })
+            ),
+            "deliveries page limit {invalid} must refuse"
+        );
+    }
+
+    // Populate 3 records and 2 transitions in TENANT, plus 1 record in another tenant.
+    for (id, idem, body) in [
+        ("event-c", "idem-3", b"wire-c".as_slice()),
+        ("event-a", "idem-1", b"wire-a".as_slice()),
+        ("event-b", "idem-2", b"wire-b".as_slice()),
+    ] {
+        store
+            .put_evidence_record(&envelope(id, idem, body))
+            .await
+            .ctx("seed record")?;
+    }
+    store
+        .put_evidence_record(&EvidenceRecordEnvelope {
+            record_kind: KIND.to_owned(),
+            record_id: "foreign-event".to_owned(),
+            delivery: EvidenceDeliveryKey {
+                tenant_id: "tenant-other".to_owned(),
+                key_epoch: 1,
+                idempotency_key: "foreign-idem".to_owned(),
+            },
+            record_bytes: b"foreign-wire".to_vec(),
+        })
+        .await
+        .ctx("foreign record")?;
+    store
+        .put_evidence_transition(&transition("trans-2", "idem-t2", "event-b", 0, b"t2"))
+        .await
+        .ctx("transition 2")?;
+    store
+        .put_evidence_transition(&transition("trans-1", "idem-t1", "event-a", 0, b"t1"))
+        .await
+        .ctx("transition 1")?;
+
+    // Page records by 2: page 1 has [event-a, event-b], page 2 has [event-c], page 3 is empty.
+    let p1 = store
+        .evidence_records_page(TENANT, None, 2)
+        .await
+        .ctx("records page 1")?;
+    ensure_eq!(p1.journal_head, 5, "journal head on records page 1");
+    ensure_eq!(
+        p1.rows
+            .iter()
+            .map(|r| r.record_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["event-a", "event-b"],
+        "records page 1 order"
+    );
+    let cursor = p1.rows[1].key();
+    let p2 = store
+        .evidence_records_page(TENANT, Some(&cursor), 2)
+        .await
+        .ctx("records page 2")?;
+    ensure_eq!(p2.journal_head, 5, "journal head on records page 2");
+    ensure_eq!(
+        p2.rows
+            .iter()
+            .map(|r| r.record_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["event-c"],
+        "records page 2 order"
+    );
+    let cursor2 = p2.rows[0].key();
+    let p3 = store
+        .evidence_records_page(TENANT, Some(&cursor2), 2)
+        .await
+        .ctx("records page 3")?;
+    ensure!(p3.rows.is_empty(), "records page 3 empty");
+    ensure_eq!(p3.journal_head, 5, "journal head on empty records page");
+
+    // Page transitions by 1: [trans-1], then [trans-2].
+    let tp1 = store
+        .evidence_transitions_page(TENANT, None, 1)
+        .await
+        .ctx("transitions page 1")?;
+    ensure_eq!(tp1.rows.len(), 1, "transitions page 1 len");
+    ensure_eq!(tp1.rows[0].transition_id, "trans-1", "first transition");
+    ensure_eq!(tp1.journal_head, 5, "journal head on transitions page 1");
+    let tp2 = store
+        .evidence_transitions_page(TENANT, Some(&tp1.rows[0].transition_id), 1)
+        .await
+        .ctx("transitions page 2")?;
+    ensure_eq!(tp2.rows.len(), 1, "transitions page 2 len");
+    ensure_eq!(tp2.rows[0].transition_id, "trans-2", "second transition");
+
+    // Page deliveries by 2: 5 total deliveries in TENANT (3 records + 2 transitions).
+    let mut collected_deliveries = Vec::new();
+    let mut after_delivery: Option<EvidenceDeliveryKey> = None;
+    loop {
+        let page = store
+            .evidence_deliveries_page(TENANT, after_delivery.as_ref(), 2)
+            .await
+            .ctx("deliveries page")?;
+        ensure_eq!(page.journal_head, 5, "journal head on deliveries page");
+        let short = page.rows.len() < 2;
+        after_delivery = page.rows.last().map(|(key, _)| key.clone());
+        collected_deliveries.extend(page.rows);
+        if short {
+            break;
+        }
+    }
+    ensure_eq!(
+        collected_deliveries.len(),
+        5,
+        "all 5 tenant deliveries paged"
+    );
+
+    // Cross-tenant delivery cursor refuses.
+    let foreign_cursor = EvidenceDeliveryKey {
+        tenant_id: "tenant-other".to_owned(),
+        key_epoch: 1,
+        idempotency_key: "foreign-idem".to_owned(),
+    };
+    ensure!(
+        matches!(
+            store
+                .evidence_deliveries_page(TENANT, Some(&foreign_cursor), 2)
+                .await,
+            Err(StoreError::RecordRefused { .. })
+        ),
+        "foreign tenant delivery cursor must refuse"
+    );
+
+    // Snapshot cut matches paged totals.
+    let cut = store
+        .evidence_snapshot_cut(TENANT)
+        .await
+        .ctx("snapshot cut")?;
+    ensure_eq!(cut.journal_high_water, 5, "cut journal high water");
+    ensure_eq!(cut.records.len(), 3, "cut records count");
+    ensure_eq!(cut.transitions.len(), 2, "cut transitions count");
+    ensure_eq!(cut.deliveries.len(), 5, "cut deliveries count");
+    ensure!(cut.continuity_roster.is_none(), "cut roster none");
+    Ok(())
+}
+
+/// Incremental [`EvidenceV2Store::tenant_journal_high_water_since`] verifies gapless tails above
+/// `verified_floor` and refuses when `verified_floor` exceeds the stored stream head.
+pub async fn check_tenant_journal_high_water_since<S: EvidenceV2Store>(store: &S) -> Outcome {
+    ensure_eq!(
+        store
+            .tenant_journal_high_water_since(TENANT, 0)
+            .await
+            .ctx("empty floor 0")?,
+        0,
+        "empty tenant at floor 0"
+    );
+    ensure!(
+        matches!(
+            store.tenant_journal_high_water_since(TENANT, 1).await,
+            Err(StoreError::JournalNotGapless { .. })
+        ),
+        "floor above empty stream must refuse"
+    );
+
+    store
+        .put_evidence_record(&envelope("seq-1", "idem-s1", b"one"))
+        .await
+        .ctx("seq 1")?;
+    store
+        .put_evidence_record(&envelope("seq-2", "idem-s2", b"two"))
+        .await
+        .ctx("seq 2")?;
+    ensure_eq!(
+        store
+            .tenant_journal_high_water_since(TENANT, 0)
+            .await
+            .ctx("floor 0 at 2")?,
+        2,
+        "floor 0 sees 2"
+    );
+    ensure_eq!(
+        store
+            .tenant_journal_high_water_since(TENANT, 2)
+            .await
+            .ctx("floor 2 at 2")?,
+        2,
+        "floor == head sees 2"
+    );
+
+    store
+        .put_evidence_record(&envelope("seq-3", "idem-s3", b"three"))
+        .await
+        .ctx("seq 3")?;
+    ensure_eq!(
+        store
+            .tenant_journal_high_water_since(TENANT, 2)
+            .await
+            .ctx("floor 2 at 3")?,
+        3,
+        "incremental delta sees 3"
+    );
+    ensure!(
+        matches!(
+            store.tenant_journal_high_water_since(TENANT, 4).await,
+            Err(StoreError::JournalNotGapless { .. })
+        ),
+        "floor above current head must refuse"
+    );
+    Ok(())
+}

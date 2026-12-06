@@ -128,8 +128,8 @@ pub fn map_client_error(error: ClientError) -> (StatusCode, String, String) {
 
 fn upstream_unavailable() -> (StatusCode, String, String) {
     (
-        StatusCode::BAD_GATEWAY,
-        "upstream-unavailable".to_owned(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "dependency-unavailable".to_owned(),
         "upstream is unavailable".to_owned(),
     )
 }
@@ -250,8 +250,8 @@ mod tests {
             retry_after: None,
         };
         let (status, code, detail) = map_client_error(error);
-        assert_eq!(status, StatusCode::BAD_GATEWAY);
-        assert_eq!(code, "upstream-unavailable");
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(code, "dependency-unavailable");
         assert!(!detail.contains("must not become public"));
     }
 
@@ -266,7 +266,7 @@ mod tests {
         let (status, code, _) = map_client_error(error);
         assert_eq!(
             (status, code.as_str()),
-            (StatusCode::BAD_GATEWAY, "upstream-unavailable")
+            (StatusCode::SERVICE_UNAVAILABLE, "dependency-unavailable")
         );
     }
 
@@ -301,7 +301,7 @@ mod tests {
             (Duration::from_millis(1_001), "2"),
             (Duration::from_secs(600), "600"),
         ] {
-            let limited = rate_limited("operation-capacity-exhausted", "busy", wait, "rqh-test");
+            let limited = rate_limited("registration-queue-exhausted", "busy", wait, "rqh-test");
             assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
             assert_eq!(limited.headers()[header::RETRY_AFTER], seconds, "{wait:?}");
         }
@@ -404,7 +404,7 @@ mod tests {
             } else {
                 assert_eq!(
                     (status, code.as_str()),
-                    (StatusCode::BAD_GATEWAY, "upstream-unavailable"),
+                    (StatusCode::SERVICE_UNAVAILABLE, "dependency-unavailable"),
                     "{label}"
                 );
             }

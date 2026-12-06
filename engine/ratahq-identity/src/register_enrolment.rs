@@ -131,11 +131,296 @@ impl IdentityRegister {
         }
         None
     }
+}
+
+const CLAIMED_ROLE_PREFIX: &str = "ratahq.claimed.";
+
+fn parse_claimed_marker(membership: &MembershipRecord) -> Option<(u64, String)> {
+    for role in &membership.application_asserted_roles {
+        if let Some(rest) = role.as_str().strip_prefix(CLAIMED_ROLE_PREFIX)
+            && let Some((ts, ceremony_id)) = rest.split_once('.')
+            && let Ok(claimed_at) = ts.parse::<u64>()
+            && !ceremony_id.is_empty()
+        {
+            return Some((claimed_at, ceremony_id.to_owned()));
+        }
+    }
+    None
+}
+
+impl IdentityRegister {
+    /// The typed claim state of one membership:
+    /// - [`MembershipClaimState::Claimed`] when claimed by a human via the two-sided
+    ///   RataHQ-core claim ceremony.
+    /// - [`MembershipClaimState::Unclaimed`] when created by a workload declaration and not
+    ///   yet claimed via that ceremony (application-route logins and invitations never claim).
+    /// - [`MembershipClaimState::OperatorDeclared`] when provisioned directly by an operator.
+    pub fn membership_claim_state(
+        &self,
+        membership: &MembershipId,
+    ) -> Option<crate::domain::MembershipClaimState> {
+        let record = self.memberships.get(membership)?;
+        if let Some((claimed_at, ceremony_id)) = parse_claimed_marker(record) {
+            return Some(crate::domain::MembershipClaimState::Claimed {
+                claimed_at,
+                ceremony_id,
+            });
+        }
+        if self.membership_claim(membership).is_some() {
+            Some(crate::domain::MembershipClaimState::Unclaimed)
+        } else {
+            Some(crate::domain::MembershipClaimState::OperatorDeclared)
+        }
+    }
+
+    /// Register a RataHQ-core OIDC provider route (`ProviderScope::RataHqCore`), distinct from
+    /// application-owned routes. Only sessions authenticated through a RataHQ-core route may
+    /// complete the two-sided claim ceremony.
+    pub fn register_ratahq_core_provider_route(
+        &mut self,
+        cap: &RoleCapability,
+        caller_tenant: &TenantId,
+        config: crate::provider_route::ProviderRouteConfig,
+    ) -> Result<(), IdentityError> {
+        self.preflighted(|register| {
+            require_capability(
+                cap,
+                &[
+                    IdentityActorRole::TenantAdministrator,
+                    IdentityActorRole::ConstitutionalPolicyAuthority,
+                ],
+                "register-ratahq-core-provider-route",
+            )?;
+            let tenant = register.owning_tenant(&config.application)?;
+            if tenant != *caller_tenant {
+                return Err(IdentityError::ApplicationTenantImmutable {
+                    application: config.application.to_string(),
+                    owning_tenant: tenant.to_string(),
+                    attempted_tenant: caller_tenant.to_string(),
+                });
+            }
+            let key = ProviderRoute::registry_key(&config.application, &config.route);
+            if register.provider_routes.contains_key(&key) {
+                return Err(IdentityError::ProviderRouteConflict {
+                    reason: "the route id is already registered for this application",
+                });
+            }
+            let route = ProviderRoute::from_config_with_scope(
+                config,
+                tenant.clone(),
+                crate::provider_route::ProviderScope::RataHqCore,
+            )?;
+            register.require_sequence_headroom(1)?;
+            let kind = IdentityEventKind::ProviderRouteRegistered {
+                route: route.route().to_string(),
+                canonical_issuer: route.canonical_issuer().clone(),
+                namespace_scope_kind: route.namespace_scope_kind(),
+                namespace_version: route.namespace_version().clone(),
+                key_set_version: route.key_set_version(),
+                key_ids: route.key_ids(),
+            };
+            let application = route.application().clone();
+            register.provider_routes.insert(key, route);
+            register.append(
+                cap,
+                kind,
+                EventRefs {
+                    application: Some(application),
+                    tenant: Some(tenant),
+                    ..EventRefs::default()
+                },
+                "ratahq-core-provider-route-registered",
+                DependencyFence::NONE,
+            )
+        })
+    }
+
+    /// Whether `cap` represents an ordinary provider-login session authenticated through a
+    /// live `ProviderScope::RataHqCore` OIDC route (and never an application-owned route or
+    /// recovery-code session).
+    pub fn is_ratahq_core_session(&self, cap: &SubjectCapability) -> bool {
+        if cap.class != SubjectSessionClass::Ordinary
+            || cap.origin != crate::subject::SubjectOrigin::ProviderLogin
+        {
+            return false;
+        }
+        let Some(relation) = cap.relation.as_ref() else {
+            return false;
+        };
+        let Some(binding_id) = relation.binding.as_ref() else {
+            return false;
+        };
+        let Some(binding) = self.bindings.get(binding_id) else {
+            return false;
+        };
+        let BindingKey::ExternalPrincipal(principal) = &binding.key else {
+            return false;
+        };
+        self.provider_routes.unordered_iter().any(|(_, route)| {
+            !route.is_withdrawn()
+                && route.is_ratahq_core()
+                && route.application() == &relation.application
+                && route.canonical_issuer() == principal.canonical_issuer()
+        })
+    }
+
+    /// Execute the person-consented half of the two-sided claim ceremony: re-parent an
+    /// `Unclaimed` workload-enrolled membership onto the signed-in human's canonical
+    /// [`SubjectId`] WITHOUT changing its [`MembershipHandle`], transitioning its claim state
+    /// to [`MembershipClaimState::Claimed`].
+    ///
+    /// Enforces:
+    /// - `cap` must be a live `Ordinary` session authenticated through a
+    ///   `ProviderScope::RataHqCore` OIDC route (application-route logins and invitations
+    ///   never transition a membership to `Claimed`).
+    /// - The canonical person must be `Canonical`, currently controlled, free of uncertainty,
+    ///   and on an `Active` participation epoch.
+    /// - `target_membership_id` must be `Active`, in the same tenant, currently `Unclaimed`,
+    ///   and not already owned by `cap.subject`.
+    /// - `cap.subject` must not already hold a pair-reserving membership in the target
+    ///   membership's application.
+    pub fn claim_unclaimed_membership(
+        &mut self,
+        cap: &SubjectCapability,
+        target_membership_id: &MembershipId,
+        ceremony_id: &str,
+        now: u64,
+    ) -> Result<MembershipRecord, IdentityError> {
+        self.preflighted(|register| {
+            register.transact(|working| {
+                working.require_subject(cap, "claim-membership", &cap.subject)?;
+                if !working.is_ratahq_core_session(cap) {
+                    return Err(IdentityError::SubjectCapabilityRefused {
+                        reason: "claiming requires a RataHQ-core OIDC session",
+                    });
+                }
+                let session_membership_id = cap
+                    .relation
+                    .as_ref()
+                    .map(|relation| relation.membership.clone())
+                    .ok_or(IdentityError::SubjectCapabilityRefused {
+                        reason: "session has no membership relation",
+                    })?;
+                let session_tenant = working
+                    .memberships
+                    .get(&session_membership_id)
+                    .map(|m| m.tenant.clone())
+                    .ok_or_else(|| IdentityError::UnknownMembership {
+                        membership: session_membership_id.to_string(),
+                    })?;
+                let canonical_subject = cap.subject.clone();
+                let canonical_person =
+                    working.persons.get(&canonical_subject).ok_or_else(|| {
+                        IdentityError::UnknownSubject {
+                            subject: canonical_subject.to_string(),
+                        }
+                    })?;
+                if *canonical_person.disposition() != PersonDisposition::Canonical
+                    || !canonical_person.control().is_current()
+                    || canonical_person.uncertainty().is_some()
+                    || canonical_person.participation().status() != ParticipationEpochStatus::Active
+                {
+                    return Err(IdentityError::SubjectCapabilityRefused {
+                        reason: "canonical person is not eligible to claim memberships",
+                    });
+                }
+                let canonical_epoch = canonical_person.participation().epoch().clone();
+                let target = working
+                    .memberships
+                    .get(target_membership_id)
+                    .cloned()
+                    .ok_or_else(|| IdentityError::UnknownMembership {
+                        membership: target_membership_id.to_string(),
+                    })?;
+                if target.tenant != session_tenant {
+                    return Err(IdentityError::SubjectCapabilityRefused {
+                        reason: "target membership belongs to another tenant",
+                    });
+                }
+                if target.state != MembershipState::Active {
+                    return Err(IdentityError::SubjectCapabilityRefused {
+                        reason: "target membership is not active",
+                    });
+                }
+                if working.membership_claim_state(target_membership_id)
+                    != Some(crate::domain::MembershipClaimState::Unclaimed)
+                {
+                    return Err(IdentityError::SubjectCapabilityRefused {
+                        reason: "target membership is not unclaimed",
+                    });
+                }
+                if target.subject == canonical_subject {
+                    return Err(IdentityError::SubjectCapabilityRefused {
+                        reason: "target membership already belongs to this person",
+                    });
+                }
+                let new_pair = pair_key(&canonical_subject, &target.application);
+                if working.pair_reservations.contains_key(&new_pair) {
+                    return Err(IdentityError::SubjectCapabilityRefused {
+                        reason: "canonical person already holds a membership in this application",
+                    });
+                }
+                let claimed_marker = crate::domain::ApplicationRole::new(format!(
+                    "{CLAIMED_ROLE_PREFIX}{now}.{ceremony_id}"
+                ))?;
+                let next_epoch = checked_advance(target.membership_epoch, "membership-epoch")?;
+                working.require_sequence_headroom(1)?;
+
+                let old_pair = pair_key(&target.subject, &target.application);
+                let mut updated = target;
+                updated.subject = canonical_subject.clone();
+                updated.participation_epoch = canonical_epoch;
+                updated.membership_epoch = next_epoch;
+                updated.controller_confirmed = true;
+                updated.application_asserted_roles.insert(claimed_marker);
+
+                working.pair_reservations.remove(&old_pair);
+                working
+                    .pair_reservations
+                    .insert(new_pair, target_membership_id.clone());
+                working
+                    .memberships
+                    .insert(target_membership_id.clone(), updated.clone());
+                working.indexes = RegisterIndexes::rebuild(
+                    working.memberships.sorted_iter().map(|(_, v)| v),
+                    working.bindings.sorted_iter().map(|(_, v)| v),
+                    working.recovery_codes.sorted_iter().map(|(_, v)| v),
+                    working.merges.sorted_iter().map(|(_, v)| v),
+                );
+                working.append(
+                    &cap.role,
+                    IdentityEventKind::MembershipTransitioned {
+                        transition: MembershipTransition::Activate,
+                        before: MembershipState::Active.as_token().to_owned(),
+                        after: MembershipState::Active.as_token().to_owned(),
+                    },
+                    EventRefs {
+                        subject: Some(canonical_subject),
+                        application: Some(updated.application.clone()),
+                        tenant: Some(updated.tenant.clone()),
+                        membership: Some(target_membership_id.clone()),
+                        ..EventRefs::default()
+                    },
+                    "membership-claimed",
+                    DependencyFence::NONE,
+                )?;
+                Ok(updated)
+            })
+        })
+    }
 
     /// Historical application declaration, including revoked bindings. This is unclaimed
     /// provenance, never proof of a person claim; absence does not establish a claim.
     /// The returned binding may belong to a predecessor or an unrepaired merge origin.
+    /// Once claimed via [`Self::claim_unclaimed_membership`], this returns `None`.
     pub fn membership_claim(&self, membership: &MembershipId) -> Option<&BindingRecord> {
+        if self
+            .memberships
+            .get(membership)
+            .is_some_and(|record| parse_claimed_marker(record).is_some())
+        {
+            return None;
+        }
         let mut pending = vec![membership.clone()];
         let mut visited = BTreeSet::new();
         while let Some(id) = pending.pop() {
@@ -860,5 +1145,275 @@ mod tests {
                 )
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn claim_state_distinguishes_workload_unclaimed_operator_declared_and_ratahq_core_claimed() {
+        use crate::{
+            domain::MembershipClaimState,
+            provider_verify::test_tokens::{ed_header, ed_pinned, ed_token, route_config},
+        };
+
+        let mut harness = register();
+        let tenant = TenantId::new(TENANT).unwrap();
+        let tenant_admin = test_bootstrap()
+            .grant(
+                IdentityActorRole::TenantAdministrator,
+                ActorRef::new(TEST_ACTOR_REF).unwrap(),
+            )
+            .unwrap();
+
+        // 1. Operator-provisioned canonical human Alice in APP_B.
+        let alice_b = settled_person(&mut harness, "alice", APP_B, "alice-b");
+        assert_eq!(
+            harness.membership_claim_state(&alice_b),
+            Some(MembershipClaimState::OperatorDeclared)
+        );
+
+        // Register an application-owned OIDC route on APP_B and a RataHQ-core OIDC route on APP_B.
+        let app_issuer = "https://app-idp.example";
+        let app_client = "app-client";
+        let mut app_route_cfg = route_config(APP_B, "app-route");
+        app_route_cfg.issuer = app_issuer.to_owned();
+        app_route_cfg.client_id = app_client.to_owned();
+        app_route_cfg.authorization_endpoint = format!("{app_issuer}/authorize");
+        app_route_cfg.token_endpoint = format!("{app_issuer}/token");
+        app_route_cfg.keys = vec![ed_pinned("app-k1", 11)];
+        harness
+            .register_provider_route(&tenant_admin, &tenant, app_route_cfg)
+            .unwrap();
+
+        let core_issuer = "https://core-idp.example";
+        let core_client = "core-client";
+        let mut core_route_cfg = route_config(APP_B, "ratahq-core");
+        core_route_cfg.issuer = core_issuer.to_owned();
+        core_route_cfg.client_id = core_client.to_owned();
+        core_route_cfg.authorization_endpoint = format!("{core_issuer}/authorize");
+        core_route_cfg.token_endpoint = format!("{core_issuer}/token");
+        core_route_cfg.keys = vec![ed_pinned("core-k1", 22)];
+        harness
+            .register_ratahq_core_provider_route(&tenant_admin, &tenant, core_route_cfg)
+            .unwrap();
+
+        assert!(
+            !harness
+                .provider_route(
+                    &application(APP_B),
+                    &ProviderRouteId::new("app-route").unwrap()
+                )
+                .unwrap()
+                .is_ratahq_core()
+        );
+        assert!(
+            harness
+                .provider_route(
+                    &application(APP_B),
+                    &ProviderRouteId::new("ratahq-core").unwrap()
+                )
+                .unwrap()
+                .is_ratahq_core()
+        );
+
+        let now = 1_700_000_000_u64;
+        let mint = |issuer: &str, client: &str, kid: &str, seed: u8, sub: &str, nonce: &str| {
+            ed_token(
+                &ed_header(kid),
+                &serde_json::json!({
+                    "iss": issuer,
+                    "aud": client,
+                    "sub": sub,
+                    "iat": now - 5,
+                    "exp": now + 300,
+                    "auth_time": now - 2,
+                    "nonce": nonce,
+                }),
+                seed,
+            )
+        };
+
+        // Link both an application-route principal and a RataHQ-core principal onto Alice's APP_B membership.
+        let app_nonce = "nonce-app-0123456789abcdef";
+        let app_token = mint(
+            app_issuer,
+            app_client,
+            "app-k1",
+            11,
+            "alice-app-sub",
+            app_nonce,
+        );
+        let app_verified = harness
+            .verify_provider_login(
+                &application(APP_B),
+                &ProviderRouteId::new("app-route").unwrap(),
+                &app_token,
+                &crate::provider_verify::LoginExpectation {
+                    nonce: app_nonce,
+                    now_unix_seconds: now,
+                    max_age_seconds: Some(300),
+                },
+            )
+            .unwrap();
+        let alice_cap = harness
+            .test_subject_capability(
+                &subject("alice"),
+                Some(&application(APP_B)),
+                SubjectSessionClass::Ordinary,
+            )
+            .unwrap();
+        harness
+            .link_binding_from_login(&alice_cap, &subject("alice"), app_verified, now)
+            .unwrap();
+
+        let core_nonce = "nonce-core-0123456789abcdef";
+        let core_token = mint(
+            core_issuer,
+            core_client,
+            "core-k1",
+            22,
+            "alice-core-sub",
+            core_nonce,
+        );
+        let core_verified = harness
+            .verify_provider_login(
+                &application(APP_B),
+                &ProviderRouteId::new("ratahq-core").unwrap(),
+                &core_token,
+                &crate::provider_verify::LoginExpectation {
+                    nonce: core_nonce,
+                    now_unix_seconds: now,
+                    max_age_seconds: Some(300),
+                },
+            )
+            .unwrap();
+        let alice_cap2 = harness
+            .test_subject_capability(
+                &subject("alice"),
+                Some(&application(APP_B)),
+                SubjectSessionClass::Ordinary,
+            )
+            .unwrap();
+        harness
+            .link_binding_from_login(&alice_cap2, &subject("alice"), core_verified, now)
+            .unwrap();
+
+        // 2. Workload-enrol an Unclaimed membership in APP_A.
+        let unclaimed_id = harness
+            .register
+            .enrol_application_account(
+                &capability(EnrolmentOrigin::Workload),
+                ApplicationUserId::new("declared-alice").unwrap(),
+                subject("enr-0123456789abcdef0123456789abcdef"),
+                epoch("epoch-declared"),
+            )
+            .unwrap()
+            .membership
+            .unwrap();
+        let original_handle = harness.membership(&unclaimed_id).unwrap().handle.clone();
+        assert_eq!(
+            harness.membership_claim_state(&unclaimed_id),
+            Some(MembershipClaimState::Unclaimed)
+        );
+        assert!(harness.membership_claim(&unclaimed_id).is_some());
+
+        // 3. Application-route session MUST NOT be able to claim the membership!
+        let app_login_nonce = "nonce-login-app-0123456789abcdef";
+        let app_login_token = mint(
+            app_issuer,
+            app_client,
+            "app-k1",
+            11,
+            "alice-app-sub",
+            app_login_nonce,
+        );
+        let app_login = harness
+            .verify_provider_login(
+                &application(APP_B),
+                &ProviderRouteId::new("app-route").unwrap(),
+                &app_login_token,
+                &crate::provider_verify::LoginExpectation {
+                    nonce: app_login_nonce,
+                    now_unix_seconds: now,
+                    max_age_seconds: None,
+                },
+            )
+            .unwrap();
+        let app_session_cap = harness.login_session_capability(app_login, now).unwrap();
+        assert!(!harness.is_ratahq_core_session(&app_session_cap));
+        assert!(
+            harness
+                .claim_unclaimed_membership(&app_session_cap, &unclaimed_id, "ceremony-001", now)
+                .is_err()
+        );
+        // State stays Unclaimed!
+        assert_eq!(
+            harness.membership_claim_state(&unclaimed_id),
+            Some(MembershipClaimState::Unclaimed)
+        );
+
+        // 4. RataHQ-core session completes the two-sided claim ceremony!
+        let core_login_nonce = "nonce-login-core-0123456789abcdef";
+        let core_login_token = mint(
+            core_issuer,
+            core_client,
+            "core-k1",
+            22,
+            "alice-core-sub",
+            core_login_nonce,
+        );
+        let core_login = harness
+            .verify_provider_login(
+                &application(APP_B),
+                &ProviderRouteId::new("ratahq-core").unwrap(),
+                &core_login_token,
+                &crate::provider_verify::LoginExpectation {
+                    nonce: core_login_nonce,
+                    now_unix_seconds: now,
+                    max_age_seconds: None,
+                },
+            )
+            .unwrap();
+        let core_session_cap = harness.login_session_capability(core_login, now).unwrap();
+        assert!(harness.is_ratahq_core_session(&core_session_cap));
+
+        let claimed = harness
+            .claim_unclaimed_membership(&core_session_cap, &unclaimed_id, "ceremony-001", now)
+            .unwrap();
+        // Re-parented onto Alice's canonical SubjectId WITHOUT changing membership_handle!
+        assert_eq!(claimed.subject, subject("alice"));
+        assert_eq!(claimed.handle, original_handle);
+        assert_eq!(
+            harness.membership_claim_state(&unclaimed_id),
+            Some(MembershipClaimState::Claimed {
+                claimed_at: now,
+                ceremony_id: "ceremony-001".to_owned(),
+            })
+        );
+        assert!(harness.membership_claim(&unclaimed_id).is_none());
+        assert_eq!(
+            harness
+                .pair_reserving_membership(&subject("alice"), &application(APP_A))
+                .unwrap()
+                .membership_id,
+            unclaimed_id
+        );
+
+        // Double-claim is refused!
+        assert!(
+            harness
+                .claim_unclaimed_membership(&core_session_cap, &unclaimed_id, "ceremony-002", now)
+                .is_err()
+        );
+
+        // Survives full row roundtrip!
+        let restored = rows_roundtrip(&harness.register);
+        assert_whole_state_eq(&restored, &harness.register);
+        assert_eq!(
+            restored.membership_claim_state(&unclaimed_id),
+            Some(MembershipClaimState::Claimed {
+                claimed_at: now,
+                ceremony_id: "ceremony-001".to_owned(),
+            })
+        );
+        assert!(restored.membership_claim(&unclaimed_id).is_none());
     }
 }

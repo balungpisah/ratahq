@@ -14,6 +14,11 @@ pub const HTTP_REQUEST_DURATION_SECONDS_BUCKET: &str =
 pub const HTTP_REQUEST_DURATION_SECONDS_SUM: &str = "ratahq_http_request_duration_seconds_sum";
 pub const HTTP_REQUEST_DURATION_SECONDS_COUNT: &str = "ratahq_http_request_duration_seconds_count";
 pub const WORK_DURATION_SECONDS: &str = "ratahq_work_duration_seconds";
+pub const EVIDENCE_INTAKE_TOTAL: &str = "ratahq_evidence_intake_total";
+pub const EVIDENCE_CUT_CACHE_TOTAL: &str = "ratahq_evidence_cut_cache_total";
+pub const TRUST_OPINION_TOTAL: &str = "ratahq_trust_opinion_total";
+pub const STORE_SSI_RETRIES_TOTAL: &str = "ratahq_store_ssi_retries_total";
+pub const SUBJECT_RATE_LIMITED_TOTAL: &str = "ratahq_subject_rate_limited_total";
 
 /// Request-duration histogram bucket upper bounds in seconds (`+Inf` is implicit).
 pub const DURATION_BUCKETS: [f64; 13] = [
@@ -43,5 +48,19 @@ mod tests {
                 .all(|bound| bound.is_finite() && *bound > 0.0)
         );
         assert!(DURATION_BUCKETS.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
+    #[test]
+    fn domain_counter_names_are_prefixed_and_distinct() {
+        let names = [
+            EVIDENCE_INTAKE_TOTAL,
+            EVIDENCE_CUT_CACHE_TOTAL,
+            TRUST_OPINION_TOTAL,
+            STORE_SSI_RETRIES_TOTAL,
+            SUBJECT_RATE_LIMITED_TOTAL,
+        ];
+        let unique: std::collections::BTreeSet<&str> = names.into_iter().collect();
+        assert_eq!(unique.len(), names.len());
+        assert!(names.iter().all(|name| name.starts_with("ratahq_")));
     }
 }

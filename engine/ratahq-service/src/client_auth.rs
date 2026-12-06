@@ -47,8 +47,6 @@ pub const DEFAULT_MAX_LIVE_ASSERTIONS_PER_CLIENT: usize = 512;
 /// Expired token or replay entries removed per commit and collection (a per-request bound).
 /// An expired entry is refused whether or not it is still retained.
 const PRUNE_BATCH: usize = 64;
-/// Expiry seconds one prune walks at most, so an idle gap costs a bounded walk per commit.
-const PRUNE_SECONDS_PER_COMMIT: u64 = 4_096;
 /// Pending self-service registration requests one authority may hold. Filing past this
 /// refuses until the operator decides requests or they lapse.
 pub(crate) const MAX_PENDING_REGISTRATION_REQUESTS: usize = 100;
@@ -636,6 +634,8 @@ struct ClientAuthIndexes {
     token_oldest: u64,
     replay_expiry: CowMap<u64, BTreeSet<String>>,
     replay_oldest: u64,
+    client_token_expiry: CowMap<String, CowMap<u64, BTreeSet<String>>>,
+    client_replay_expiry: CowMap<String, CowMap<u64, BTreeSet<String>>>,
     tokens_by_client: CowMap<String, usize>,
     replays_by_client: CowMap<String, usize>,
     /// application id → `(tenant, client)` of each registration that holds it.
@@ -649,6 +649,8 @@ impl Default for ClientAuthIndexes {
             token_oldest: 0,
             replay_expiry: CowMap::with_depth(Depth::Two),
             replay_oldest: 0,
+            client_token_expiry: CowMap::with_depth(Depth::Two),
+            client_replay_expiry: CowMap::with_depth(Depth::Two),
             tokens_by_client: CowMap::with_depth(Depth::Two),
             replays_by_client: CowMap::with_depth(Depth::Two),
             applications: CowMap::with_depth(Depth::Three),
@@ -669,6 +671,34 @@ fn bucket_remove(buckets: &mut CowMap<u64, BTreeSet<String>>, second: u64, key: 
     });
     if emptied {
         buckets.remove(&second);
+    }
+}
+
+fn client_bucket_insert(
+    by_client: &mut CowMap<String, CowMap<u64, BTreeSet<String>>>,
+    client_id: &str,
+    second: u64,
+    key: &str,
+) {
+    let buckets =
+        by_client.get_or_insert_with(client_id.to_owned(), || CowMap::with_depth(Depth::One));
+    bucket_insert(buckets, second, key);
+    buckets.take_dirty();
+}
+
+fn client_bucket_remove(
+    by_client: &mut CowMap<String, CowMap<u64, BTreeSet<String>>>,
+    client_id: &str,
+    second: u64,
+    key: &str,
+) {
+    let emptied = by_client.get_mut(client_id).is_some_and(|buckets| {
+        bucket_remove(buckets, second, key);
+        buckets.take_dirty();
+        buckets.is_empty()
+    });
+    if emptied {
+        by_client.remove(client_id);
     }
 }
 
@@ -718,23 +748,47 @@ impl ClientAuthIndexes {
 
     fn add_token(&mut self, verifier: &str, token: &TokenRecord) {
         bucket_insert(&mut self.token_expiry, token.expires_at, verifier);
+        client_bucket_insert(
+            &mut self.client_token_expiry,
+            &token.client_id,
+            token.expires_at,
+            verifier,
+        );
         self.token_oldest = self.token_oldest.min(token.expires_at);
         count_up(&mut self.tokens_by_client, &token.client_id);
     }
 
     fn remove_token(&mut self, verifier: &str, token: &TokenRecord) {
         bucket_remove(&mut self.token_expiry, token.expires_at, verifier);
+        client_bucket_remove(
+            &mut self.client_token_expiry,
+            &token.client_id,
+            token.expires_at,
+            verifier,
+        );
         count_down(&mut self.tokens_by_client, &token.client_id);
     }
 
     fn add_replay(&mut self, key: &str, replay: &ReplayRecord) {
         bucket_insert(&mut self.replay_expiry, replay.expires_at, key);
+        client_bucket_insert(
+            &mut self.client_replay_expiry,
+            &replay.client_id,
+            replay.expires_at,
+            key,
+        );
         self.replay_oldest = self.replay_oldest.min(replay.expires_at);
         count_up(&mut self.replays_by_client, &replay.client_id);
     }
 
     fn remove_replay(&mut self, key: &str, replay: &ReplayRecord) {
         bucket_remove(&mut self.replay_expiry, replay.expires_at, key);
+        client_bucket_remove(
+            &mut self.client_replay_expiry,
+            &replay.client_id,
+            replay.expires_at,
+            key,
+        );
         count_down(&mut self.replays_by_client, &replay.client_id);
     }
 
@@ -759,6 +813,8 @@ impl ClientAuthIndexes {
     fn forget_touches(&mut self) {
         self.token_expiry.take_dirty();
         self.replay_expiry.take_dirty();
+        self.client_token_expiry.take_dirty();
+        self.client_replay_expiry.take_dirty();
         self.tokens_by_client.take_dirty();
         self.replays_by_client.take_dirty();
         self.applications.take_dirty();
@@ -1890,8 +1946,7 @@ impl ClientAuthAuthority {
             .ok_or(ClientAuthError::RetentionPolicyMissing)
     }
 
-    /// Remove up to [`PRUNE_BATCH`] tokens expired at `now`, oldest expiry first, walking at
-    /// most [`PRUNE_SECONDS_PER_COMMIT`] expiry seconds.
+    /// Remove up to [`PRUNE_BATCH`] tokens expired at `now`, oldest expiry first.
     fn prune_expired_tokens(&mut self, now: u64) {
         let (second, doomed) = expired_batch(
             &self.indexes.token_expiry,
@@ -1919,6 +1974,29 @@ impl ClientAuthAuthority {
         self.indexes.replay_oldest = second;
     }
 
+    /// Remove up to [`PRUNE_BATCH`] expired tokens belonging to `client_id` at `now`, oldest
+    /// expiry first, so another client's expired entries cannot hold `client_id` at capacity.
+    fn prune_expired_tokens_for_client(&mut self, client_id: &str, now: u64) {
+        let Some(buckets) = self.indexes.client_token_expiry.get(client_id) else {
+            return;
+        };
+        let (_, doomed) = expired_batch(buckets, 0, buckets.is_empty(), now);
+        for verifier in doomed {
+            self.remove_token(&verifier);
+        }
+    }
+
+    /// As [`Self::prune_expired_tokens_for_client`], for assertion-replay entries.
+    fn prune_expired_replays_for_client(&mut self, client_id: &str, now: u64) {
+        let Some(buckets) = self.indexes.client_replay_expiry.get(client_id) else {
+            return;
+        };
+        let (_, doomed) = expired_batch(buckets, 0, buckets.is_empty(), now);
+        for key in doomed {
+            self.remove_replay(&key);
+        }
+    }
+
     fn insert_token(&mut self, verifier: String, token: TokenRecord) {
         self.indexes.add_token(&verifier, &token);
         self.state.tokens.insert(verifier, token);
@@ -1943,10 +2021,15 @@ impl ClientAuthAuthority {
     }
 
     /// Refuse a new token for `client_id` at its own bound, the only token bound.
-    fn check_token_capacity(&self, client_id: &str) -> Result<(), ClientAuthError> {
-        let policy = self.retention_policy()?;
-        if self.indexes.retained_tokens_of(client_id) >= policy.max_live_tokens_per_client {
-            return Err(ClientAuthError::TokenCapacity);
+    /// Evicts expired tokens belonging to `client_id` first so expired entries of another
+    /// client cannot lock out this client on rollback.
+    fn check_token_capacity(&mut self, client_id: &str, now: u64) -> Result<(), ClientAuthError> {
+        let max_tokens = self.retention_policy()?.max_live_tokens_per_client;
+        if self.indexes.retained_tokens_of(client_id) >= max_tokens {
+            self.prune_expired_tokens_for_client(client_id, now);
+            if self.indexes.retained_tokens_of(client_id) >= max_tokens {
+                return Err(ClientAuthError::TokenCapacity);
+            }
         }
         Ok(())
     }
@@ -2097,11 +2180,17 @@ impl ClientAuthAuthority {
             Some(_) => self.remove_replay(&replay_key),
             None => {}
         }
-        if let Some(policy) = self.state.retention_policy.as_ref()
-            && self.indexes.retained_replays_of(&registered.client_id)
-                >= policy.max_live_assertions_per_client
+        if let Some(max_replays) = self
+            .state
+            .retention_policy
+            .as_ref()
+            .map(|policy| policy.max_live_assertions_per_client)
+            && self.indexes.retained_replays_of(&registered.client_id) >= max_replays
         {
-            return Err(ClientAuthError::ReplayCapacity);
+            self.prune_expired_replays_for_client(&registered.client_id, now);
+            if self.indexes.retained_replays_of(&registered.client_id) >= max_replays {
+                return Err(ClientAuthError::ReplayCapacity);
+            }
         }
         // `&mut self` makes check-and-insert one indivisible authority operation. A durable caller
         // must commit `snapshot()` before acknowledging authentication.
@@ -2143,7 +2232,7 @@ impl ClientAuthAuthority {
         if self.state.retention_policy.is_some() {
             self.observe_time(now)?;
             self.prune_expired_tokens(now);
-            self.check_token_capacity(&grant.client_id)?;
+            self.check_token_capacity(&grant.client_id, now)?;
         }
         ensure_current_authentication(authenticated, current.registration)?;
         validate_grant(grant, current, now)?;
@@ -2245,7 +2334,9 @@ impl ClientAuthAuthority {
 
 /// The keys a bounded prune removes, oldest expiry first (each bucket in key order), and the new
 /// lower bound for the buckets left. `oldest` is a lower bound on every bucket key; every entry
-/// inserted later expires after `now`, so an empty collection moves the bound to `now + 1`.
+/// inserted later expires after `now`, so an empty collection or fully drained expired range
+/// moves the bound to `now + 1`. Occupied buckets are scanned directly so empty idle gaps are
+/// skipped without stepping second by second.
 fn expired_batch(
     buckets: &CowMap<u64, BTreeSet<String>>,
     oldest: u64,
@@ -2255,27 +2346,32 @@ fn expired_batch(
     if empty {
         return (oldest.max(now.saturating_add(1)), Vec::new());
     }
-    let last = now.min(oldest.saturating_add(PRUNE_SECONDS_PER_COMMIT - 1));
+    if oldest > now {
+        return (oldest, Vec::new());
+    }
+    let mut expired: Vec<(u64, &BTreeSet<String>)> = buckets
+        .unordered_iter()
+        .filter(|(second, _)| **second <= now)
+        .map(|(second, bucket)| (*second, bucket))
+        .collect();
+    expired.sort_unstable_by_key(|(second, _)| *second);
+
     let mut doomed = Vec::new();
-    let mut second = oldest;
-    while second <= last {
-        if let Some(bucket) = buckets.get(&second) {
-            let room = PRUNE_BATCH - doomed.len();
-            if room == 0 {
-                break;
-            }
-            let drained = bucket.len() <= room;
-            doomed.extend(bucket.iter().take(room).cloned());
-            if !drained {
-                break;
-            }
-        }
-        if second == u64::MAX {
+    let mut next_oldest = oldest.max(now.saturating_add(1));
+    for (second, bucket) in expired {
+        let room = PRUNE_BATCH - doomed.len();
+        if room == 0 {
+            next_oldest = second;
             break;
         }
-        second += 1;
+        let drained = bucket.len() <= room;
+        doomed.extend(bucket.iter().take(room).cloned());
+        if !drained {
+            next_oldest = second;
+            break;
+        }
     }
-    (second, doomed)
+    (next_oldest, doomed)
 }
 
 impl Default for ClientAuthAuthority {
@@ -3596,6 +3692,318 @@ mod retention_tests {
             authority.register(registration, grant).is_ok(),
             "a different application on the same tenant remains admissible"
         );
+    }
+
+    fn signed_test_assertion(
+        client_id: &str,
+        key_id: &str,
+        seed: u8,
+        jti: &str,
+        iat: u64,
+        exp: u64,
+    ) -> String {
+        use ed25519_dalek::{Signer, SigningKey};
+
+        let header = serde_json::json!({
+            "alg": "EdDSA",
+            "typ": "JWT",
+            "kid": key_id,
+        });
+        let claims = serde_json::json!({
+            "iss": client_id,
+            "sub": client_id,
+            "aud": "https://token.test",
+            "jti": jti,
+            "iat": iat,
+            "exp": exp,
+        });
+        let signing_input = format!(
+            "{}.{}",
+            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header).unwrap()),
+            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap()),
+        );
+        let signature = SigningKey::from_bytes(&[seed; 32]).sign(signing_input.as_bytes());
+        format!(
+            "{signing_input}.{}",
+            URL_SAFE_NO_PAD.encode(signature.to_bytes())
+        )
+    }
+
+    fn test_workload_pair(
+        client_id: &str,
+        application_id: &str,
+        seed: u8,
+        grant_expires_at: u64,
+    ) -> (RegisteredWorkloadClient, WorkloadGrant) {
+        let verifying_key = ed25519_dalek::SigningKey::from_bytes(&[seed; 32])
+            .verifying_key()
+            .to_bytes();
+        (
+            RegisteredWorkloadClient {
+                client_id: client_id.to_owned(),
+                token_endpoint_audience: "https://token.test".to_owned(),
+                key_id: format!("key-{client_id}"),
+                verifying_key,
+                enabled: true,
+                client_epoch: 1,
+                key_epoch: 1,
+                workload_id: format!("workload-{client_id}"),
+                application_id: application_id.to_owned(),
+                tenant_id: "tenant-one".to_owned(),
+                environment: "production".to_owned(),
+                credential_reference: format!("credential-{client_id}"),
+            },
+            WorkloadGrant {
+                client_id: client_id.to_owned(),
+                workload_id: format!("workload-{client_id}"),
+                application_id: application_id.to_owned(),
+                tenant_id: "tenant-one".to_owned(),
+                environment: "production".to_owned(),
+                audience: "consumer-api".to_owned(),
+                purpose: "submit".to_owned(),
+                scopes: vec!["trust-submit".to_owned()],
+                mandate_epoch: 1,
+                grant_epoch: 1,
+                policy_root_epoch: 1,
+                expires_at: grant_expires_at,
+            },
+        )
+    }
+
+    #[test]
+    fn cross_client_expired_tokens_do_not_lock_out_client_at_capacity() {
+        let mut bounded = policy();
+        bounded.max_live_tokens_per_client = 2;
+        let mut authority = ClientAuthAuthority::new();
+        authority.state.retention_policy = Some(bounded);
+
+        let (reg_a, grant_a) = test_workload_pair("client-a", "app-a", 11, 10_000);
+        let (reg_b, grant_b) = test_workload_pair("client-b", "app-b", 22, 10_000);
+        authority.register(reg_a, grant_a.clone()).unwrap();
+        authority.register(reg_b, grant_b.clone()).unwrap();
+
+        let make_token = |grant: &WorkloadGrant, expires_at: u64| TokenRecord {
+            client_id: grant.client_id.clone(),
+            workload_id: grant.workload_id.clone(),
+            application_id: grant.application_id.clone(),
+            tenant_id: grant.tenant_id.clone(),
+            environment: grant.environment.clone(),
+            audience: grant.audience.clone(),
+            purpose: grant.purpose.clone(),
+            scopes: grant.scopes.clone(),
+            client_epoch: 1,
+            key_epoch: 1,
+            mandate_epoch: grant.mandate_epoch,
+            grant_epoch: grant.grant_epoch,
+            policy_root_epoch: grant.policy_root_epoch,
+            expires_at,
+        };
+
+        // Client B holds more than PRUNE_BATCH earlier expired tokens.
+        for index in 0..(PRUNE_BATCH as u64 + 10) {
+            authority.insert_token(
+                encode_hex(&Sha256::digest(format!("client-b-{index}").as_bytes())),
+                make_token(&grant_b, 100),
+            );
+        }
+        // Client A is at its per-client cap with later expired tokens.
+        for index in 0..2_u64 {
+            authority.insert_token(
+                encode_hex(&Sha256::digest(format!("client-a-{index}").as_bytes())),
+                make_token(&grant_a, 200),
+            );
+        }
+
+        let auth_a = AuthenticatedClient {
+            client_id: "client-a".to_owned(),
+            assertion_jti: "jti-a-1".to_owned(),
+            client_epoch: 1,
+            key_epoch: 1,
+        };
+        let first = authority.issue_registered_token(
+            &auth_a,
+            TokenEntropy::from_csprng([1; 32]).unwrap(),
+            300,
+        );
+        assert!(
+            first.is_ok(),
+            "client-a must evict its own expired tokens rather than rolling back: {first:?}"
+        );
+        assert_eq!(authority.indexes.retained_tokens_of("client-a"), 1);
+        assert_eq!(
+            authority.indexes.client_token_expiry,
+            ClientAuthIndexes::rebuild(&authority.state).client_token_expiry
+        );
+
+        // Second live token fits within the cap of 2; third live token is still refused.
+        authority
+            .issue_registered_token(&auth_a, TokenEntropy::from_csprng([2; 32]).unwrap(), 300)
+            .unwrap();
+        assert_eq!(
+            authority
+                .issue_registered_token(&auth_a, TokenEntropy::from_csprng([3; 32]).unwrap(), 300)
+                .unwrap_err(),
+            ClientAuthError::TokenCapacity
+        );
+    }
+
+    #[test]
+    fn cross_client_expired_replays_do_not_lock_out_client_at_capacity() {
+        let mut bounded = policy();
+        bounded.max_live_assertions_per_client = 2;
+        let mut authority = ClientAuthAuthority::new();
+        authority.state.retention_policy = Some(bounded);
+
+        let (reg_a, grant_a) = test_workload_pair("client-a", "app-a", 33, 10_000);
+        let (reg_b, grant_b) = test_workload_pair("client-b", "app-b", 44, 10_000);
+        authority.register(reg_a, grant_a).unwrap();
+        authority.register(reg_b, grant_b).unwrap();
+
+        // Client B holds more than PRUNE_BATCH earlier expired replay entries.
+        for index in 0..(PRUNE_BATCH as u64 + 10) {
+            authority.insert_replay(
+                replay_key("client-b", &format!("old-b-{index}")),
+                ReplayRecord {
+                    client_id: "client-b".to_owned(),
+                    expires_at: 100,
+                },
+            );
+        }
+        // Client A is at its per-client replay cap with later expired entries.
+        for index in 0..2_u64 {
+            authority.insert_replay(
+                replay_key("client-a", &format!("old-a-{index}")),
+                ReplayRecord {
+                    client_id: "client-a".to_owned(),
+                    expires_at: 200,
+                },
+            );
+        }
+
+        let jwt_1 = signed_test_assertion("client-a", "key-client-a", 33, "fresh-1", 300, 400);
+        let auth_1 = authority.authenticate_registered(
+            ClientAssertionRequest {
+                client_id: "client-a",
+                client_assertion_type: CLIENT_ASSERTION_TYPE,
+                client_assertion: &jwt_1,
+            },
+            300,
+        );
+        assert!(
+            auth_1.is_ok(),
+            "client-a must evict its own expired replays rather than rolling back: {auth_1:?}"
+        );
+        assert_eq!(authority.indexes.retained_replays_of("client-a"), 1);
+        assert_eq!(
+            authority.indexes.client_replay_expiry,
+            ClientAuthIndexes::rebuild(&authority.state).client_replay_expiry
+        );
+
+        // Second live replay fits within cap of 2; third live replay is still refused.
+        let jwt_2 = signed_test_assertion("client-a", "key-client-a", 33, "fresh-2", 300, 400);
+        authority
+            .authenticate_registered(
+                ClientAssertionRequest {
+                    client_id: "client-a",
+                    client_assertion_type: CLIENT_ASSERTION_TYPE,
+                    client_assertion: &jwt_2,
+                },
+                300,
+            )
+            .unwrap();
+        let jwt_3 = signed_test_assertion("client-a", "key-client-a", 33, "fresh-3", 300, 400);
+        assert_eq!(
+            authority
+                .authenticate_registered(
+                    ClientAssertionRequest {
+                        client_id: "client-a",
+                        client_assertion_type: CLIENT_ASSERTION_TYPE,
+                        client_assertion: &jwt_3,
+                    },
+                    300,
+                )
+                .unwrap_err(),
+            ClientAuthError::ReplayCapacity
+        );
+    }
+
+    #[test]
+    fn idle_gap_over_4096_seconds_does_not_lock_out_tokens_or_replays() {
+        let mut bounded = policy();
+        bounded.max_live_tokens_per_client = 2;
+        bounded.max_live_assertions_per_client = 2;
+        let mut authority = ClientAuthAuthority::new();
+        authority.state.retention_policy = Some(bounded);
+
+        let (reg_a, grant_a) = test_workload_pair("client-a", "app-a", 55, 100_000);
+        authority.register(reg_a, grant_a).unwrap();
+
+        // Fill both replay and token caps at t = 1_000 (assertions expire at 1_200, tokens at 1_600).
+        // Start oldest cursors at 0 so the idle gap before the first occupied bucket is also >4_096s
+        // when we advance far past both the empty prefix and the expired buckets.
+        let start = 10_000_u64;
+        for index in 0..2_u8 {
+            let jwt = signed_test_assertion(
+                "client-a",
+                "key-client-a",
+                55,
+                &format!("pre-gap-{index}"),
+                start,
+                start + 200,
+            );
+            let authenticated = authority
+                .authenticate_registered(
+                    ClientAssertionRequest {
+                        client_id: "client-a",
+                        client_assertion_type: CLIENT_ASSERTION_TYPE,
+                        client_assertion: &jwt,
+                    },
+                    start,
+                )
+                .unwrap();
+            authority
+                .issue_registered_token(
+                    &authenticated,
+                    TokenEntropy::from_csprng([index + 1; 32]).unwrap(),
+                    start,
+                )
+                .unwrap();
+        }
+        assert_eq!(authority.indexes.retained_replays_of("client-a"), 2);
+        assert_eq!(authority.indexes.retained_tokens_of("client-a"), 2);
+
+        // Advance well beyond 4_096 seconds of idle time.
+        let after_gap = start + 50_000;
+        let jwt = signed_test_assertion(
+            "client-a",
+            "key-client-a",
+            55,
+            "post-gap-1",
+            after_gap,
+            after_gap + 200,
+        );
+        let authenticated = authority
+            .authenticate_registered(
+                ClientAssertionRequest {
+                    client_id: "client-a",
+                    client_assertion_type: CLIENT_ASSERTION_TYPE,
+                    client_assertion: &jwt,
+                },
+                after_gap,
+            )
+            .unwrap();
+        authority
+            .issue_registered_token(
+                &authenticated,
+                TokenEntropy::from_csprng([9; 32]).unwrap(),
+                after_gap,
+            )
+            .unwrap();
+
+        assert_eq!(authority.indexes.retained_replays_of("client-a"), 1);
+        assert_eq!(authority.indexes.retained_tokens_of("client-a"), 1);
+        assert!(authority.indexes.replay_oldest > after_gap);
+        assert!(authority.indexes.token_oldest > after_gap);
     }
 }
 

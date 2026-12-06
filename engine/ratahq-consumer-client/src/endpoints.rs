@@ -89,6 +89,11 @@ pub(crate) fn membership_url(origin: &Url, handle: &str) -> Result<Url, Error> {
     api_url_with_segments(origin, "api/v1/memberships/", &[handle])
 }
 
+pub(crate) fn membership_invitations_url(origin: &Url, handle: &str) -> Result<Url, Error> {
+    crate::validate::validate_membership_handle(handle)?;
+    api_url_with_segments(origin, "api/v1/memberships/", &[handle, "invitations"])
+}
+
 pub(crate) fn contribution_dispute_url(origin: &Url, claim_id: &str) -> Result<Url, Error> {
     validate_claim_identifier(claim_id)?;
     api_url_with_segments(

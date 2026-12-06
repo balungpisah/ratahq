@@ -1746,8 +1746,15 @@ fn beta_quantile_rounded(
     {
         return Err(ReliabilityDerivationError::ArithmeticUnavailable);
     }
-    let (lower, upper) = certified_beta_quantile(alpha, beta, probability, iterations)?;
+    let (lower, upper) =
+        certified_beta_quantile(alpha, beta, probability, decimal_places, iterations)?;
     if lower > upper {
+        return Err(ReliabilityDerivationError::ArithmeticUnavailable);
+    }
+    let grid_step = Rational::one()
+        .checked_div(&pow10(u32::from(decimal_places))?)
+        .ok_or(ReliabilityDerivationError::ArithmeticUnavailable)?;
+    if &upper - &lower > grid_step {
         return Err(ReliabilityDerivationError::ArithmeticUnavailable);
     }
     decimal_outward_rational(
@@ -1765,11 +1772,13 @@ fn certified_beta_quantile(
     alpha: &Rational,
     beta: &Rational,
     probability: &Rational,
+    decimal_places: u8,
     terms: u16,
 ) -> Result<(Rational, Rational), ReliabilityDerivationError> {
     let one = Rational::one();
-    // Closed forms only: Beta(1,1), Beta(a,1) with CDF x^a, Beta(1,b) with CDF 1-(1-x)^b.
-    // General incomplete-beta is refused unless a remainder bound is actually proven.
+    // Exact closed forms for Beta(1,1), Beta(a,1) with CDF x^a, and Beta(1,b) with CDF 1-(1-x)^b.
+    // General posteriors (alpha != 1 && beta != 1) delegate to the certified incomplete-beta
+    // quantile bracket in `ratahq_engine::beta::beta_quantile_bounds`.
     if shape_is_one(alpha) && shape_is_one(beta) {
         return Ok((probability.clone(), probability.clone()));
     }
@@ -1800,7 +1809,17 @@ fn certified_beta_quantile(
         }
         Ok((lower, upper))
     } else {
-        Err(ReliabilityDerivationError::ArithmeticUnavailable)
+        // 4*d + 4 bisection steps yields a bracket <= 2^-(4d+4) << 10^-d (e.g. 2^-40 for d=9)
+        // while avoiding unnecessary quadratic tail work in the hypergeometric series.
+        let target_steps = u32::from(decimal_places)
+            .saturating_mul(4)
+            .saturating_add(4)
+            .min(ratahq_engine::beta::DEFAULT_MAX_BISECTION_STEPS);
+        let limits = ratahq_engine::beta::BetaLimits::with_bisection_steps(
+            u32::from(terms).min(target_steps),
+        );
+        ratahq_engine::beta::beta_quantile_bounds(alpha, beta, probability, &limits)
+            .map_err(|_| ReliabilityDerivationError::ArithmeticUnavailable)
     }
 }
 
@@ -3176,10 +3195,21 @@ mod tests {
             input.clone(),
         )
         .unwrap();
-        assert!(
-            abstention_reasons(&honest)
-                .contains(&ReliabilityAbstentionReason::ArithmeticUnavailable)
-        );
+        let DerivedReliability::Published { estimate } = &honest.content.reliability else {
+            panic!("Beta(2, 2) mixed evidence must publish via certified beta quantile");
+        };
+        assert_eq!(honest.content.counts.raw_favorable, 1);
+        assert_eq!(honest.content.counts.raw_unfavorable, 1);
+        assert_eq!(estimate.posterior_mean, Rational::new(1, 2));
+        // For Beta(2, 2), I_x(2, 2) = 3x^2 - 2x^3 exactly.
+        let beta_2_2_cdf = |x: &Rational| {
+            let x2 = x * x;
+            let x3 = &x2 * x;
+            &(&Rational::new(3, 1) * &x2) - &(&Rational::new(2, 1) * &x3)
+        };
+        assert!(beta_2_2_cdf(&estimate.conservative_lower_quantile) <= Rational::new(1, 20));
+        assert!(beta_2_2_cdf(&estimate.central_interval_lower) <= Rational::new(1, 40));
+        assert!(beta_2_2_cdf(&estimate.central_interval_upper) >= Rational::new(39, 40));
         input.declarations[1].content.outcome_digest.clear();
         input.declarations[1].content.resolution_digest.clear();
         input.declarations[1].validate_digest().unwrap();
@@ -3268,9 +3298,9 @@ mod tests {
         }
     }
 
-    /// A11: an admitted parameter set whose posterior shape the certified closed-form quantile
-    /// cannot evaluate (Beta(2,2) here) abstains inside a valid snapshot rather than failing
-    /// the request — the designed abstention surface.
+    /// Mixed-evidence posterior Beta(2, 2) now publishes certified quantile bounds via
+    /// `ratahq_engine::beta::beta_quantile_bounds`, while brackets exceeding policy tolerance
+    /// still abstain conservatively with `ArithmeticUnavailable`.
     #[test]
     fn uncomputable_posterior_shape_abstains_inside_valid_snapshot() {
         let (mut records, mut roster, mut input) = exact_cut();
@@ -3292,10 +3322,42 @@ mod tests {
             input,
         )
         .unwrap();
+        let DerivedReliability::Published { estimate } = &snapshot.content.reliability else {
+            panic!("Beta(2, 2) must publish via certified beta quantile");
+        };
+        assert_eq!(estimate.posterior_mean, Rational::new(1, 2));
+        let grid_step = Rational::new(1, 1_000_000);
+        let beta_2_2_cdf = |x: &Rational| {
+            let x2 = x * x;
+            let x3 = &x2 * x;
+            &(&Rational::new(3, 1) * &x2) - &(&Rational::new(2, 1) * &x3)
+        };
+        assert!(beta_2_2_cdf(&estimate.conservative_lower_quantile) <= Rational::new(1, 20));
         assert!(
-            abstention_reasons(&snapshot)
-                .contains(&ReliabilityAbstentionReason::ArithmeticUnavailable)
+            beta_2_2_cdf(&(&estimate.conservative_lower_quantile + &grid_step))
+                >= Rational::new(1, 20)
         );
+        assert!(beta_2_2_cdf(&estimate.central_interval_lower) <= Rational::new(1, 40));
+        assert!(
+            beta_2_2_cdf(&(&estimate.central_interval_lower + &grid_step)) >= Rational::new(1, 40)
+        );
+        assert!(beta_2_2_cdf(&estimate.central_interval_upper) >= Rational::new(39, 40));
+        assert!(
+            beta_2_2_cdf(&(&estimate.central_interval_upper - &grid_step)) <= Rational::new(39, 40)
+        );
+        // Too few bisection iterations leaves a bracket wider than the 10^-6 grid step and
+        // must abstain conservatively.
+        assert!(matches!(
+            beta_quantile_rounded(
+                &Rational::new(2, 1),
+                &Rational::new(2, 1),
+                &Rational::new(1, 20),
+                6,
+                10,
+                false,
+            ),
+            Err(ReliabilityDerivationError::ArithmeticUnavailable)
+        ));
     }
 
     #[test]
@@ -4410,17 +4472,31 @@ mod tests {
                 );
             }
         }
-        assert!(matches!(
-            beta_quantile_rounded(
-                &Rational::new(3, 2),
-                &Rational::new(5, 2),
-                &Rational::new(1, 20),
-                9,
-                256,
-                false,
-            ),
-            Err(ReliabilityDerivationError::ArithmeticUnavailable)
-        ));
+        let mixed_alpha = Rational::new(3, 2);
+        let mixed_beta = Rational::new(5, 2);
+        let mixed_p = Rational::new(1, 20);
+        let mixed_lower =
+            beta_quantile_rounded(&mixed_alpha, &mixed_beta, &mixed_p, 9, 256, false).unwrap();
+        let mixed_upper =
+            beta_quantile_rounded(&mixed_alpha, &mixed_beta, &mixed_p, 9, 256, true).unwrap();
+        assert!(mixed_lower <= mixed_upper);
+        assert!(&mixed_upper - &mixed_lower <= Rational::new(2, 1_000_000_000));
+        let limits = ratahq_engine::beta::BetaLimits::default();
+        let cdf_lower = ratahq_engine::beta::regularized_incomplete_beta_bounds(
+            &mixed_alpha,
+            &mixed_beta,
+            &mixed_lower,
+            &limits,
+        )
+        .unwrap();
+        let cdf_upper = ratahq_engine::beta::regularized_incomplete_beta_bounds(
+            &mixed_alpha,
+            &mixed_beta,
+            &mixed_upper,
+            &limits,
+        )
+        .unwrap();
+        assert!(cdf_lower.0 <= mixed_p && mixed_p <= cdf_upper.1);
         assert!(exp_positive(&Rational::new(3, 1), 64).is_ok());
         assert!(matches!(
             exp_positive(&Rational::new(65, 1), 64),
@@ -4736,8 +4812,7 @@ mod tests {
         documented.baseline_mode = BaselineMode::DocumentedContext;
         documented.context_baseline = Rational::new(1, 10);
         let documented = PassportDerivationParameterSet::build(documented).unwrap();
-        // A11: an admitted set the certified closed-form quantile cannot evaluate abstains
-        // inside a valid snapshot rather than failing the request.
+        // Posterior Beta(6/5, 9/5) now publishes certified quantile bounds via beta_quantile_bounds.
         let snapshot = derive_from_cut(
             &records,
             &roster,
@@ -4747,10 +4822,29 @@ mod tests {
             input,
         )
         .unwrap();
-        assert!(
-            abstention_reasons(&snapshot)
-                .contains(&ReliabilityAbstentionReason::ArithmeticUnavailable)
-        );
+        let DerivedReliability::Published { estimate } = &snapshot.content.reliability else {
+            panic!("Beta(6/5, 9/5) must publish via certified beta quantile");
+        };
+        assert_eq!(estimate.posterior_mean, Rational::new(2, 5));
+        let alpha = Rational::new(6, 5);
+        let beta_shape = Rational::new(9, 5);
+        let limits = ratahq_engine::beta::BetaLimits::default();
+        let at_lower = ratahq_engine::beta::regularized_incomplete_beta_bounds(
+            &alpha,
+            &beta_shape,
+            &estimate.conservative_lower_quantile,
+            &limits,
+        )
+        .unwrap();
+        assert!(at_lower.0 <= Rational::new(1, 20));
+        let at_upper = ratahq_engine::beta::regularized_incomplete_beta_bounds(
+            &alpha,
+            &beta_shape,
+            &estimate.central_interval_upper,
+            &limits,
+        )
+        .unwrap();
+        assert!(at_upper.1 >= Rational::new(39, 40));
         let mut local_wrong = parameters().content;
         local_wrong.context_baseline = Rational::new(1, 10);
         assert!(PassportDerivationParameterSet::build(local_wrong).is_err());

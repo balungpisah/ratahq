@@ -167,6 +167,7 @@ pub(super) fn store_view_with_summary<T: Serialize + ConsumerOperationResult>(
             semantic_fingerprint_sha256: intent.fingerprint,
             created_at_unix_seconds,
             result_bytes: bytes.clone(),
+            receipt_mac: None,
         },
         prune_before_unix_seconds,
         records: Vec::new(),

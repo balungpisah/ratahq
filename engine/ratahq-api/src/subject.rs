@@ -162,10 +162,23 @@ fn egress_host_acceptable(url: &str, loopback_allowed: bool) -> bool {
         || (loopback_allowed && literal.is_loopback())
 }
 
-/// Server-side login transactions, their per-peer and per-route bounds, and the bounded
-/// egress client.
+/// Lifetime of one workload-initiated single-use claim link (15 minutes).
+pub const CLAIM_LINK_TTL_SECONDS: u64 = 15 * 60;
+/// Pending claim links held in memory at once.
+pub const MAX_PENDING_CLAIM_LINKS: usize = 4096;
+
+#[derive(Clone)]
+pub(crate) struct PendingClaimLink {
+    pub(crate) membership_id: ratahq_identity::domain::MembershipId,
+    pub(crate) ceremony_id: String,
+    pub(crate) expires_at: u64,
+}
+
+/// Server-side login transactions, single-use claim links, their per-peer and per-route
+/// bounds, and the bounded egress client.
 pub struct SubjectLogins {
     transactions: Mutex<HashMap<String, Transaction>>,
+    claim_links: Mutex<HashMap<[u8; 32], PendingClaimLink>>,
     starts: RateLimiter,
     route_starts: KeyedRateLimiter<(String, String)>,
     recovery_peers: RateLimiter,
@@ -203,6 +216,7 @@ impl SubjectLogins {
             .map_err(|_| "subject login HTTP client could not be built")?;
         Ok(Self {
             transactions: Mutex::new(HashMap::new()),
+            claim_links: Mutex::new(HashMap::new()),
             starts: RateLimiter::new(STARTS_PER_SECOND_PER_PEER, STARTS_BURST_PER_PEER, 10_000),
             route_starts: KeyedRateLimiter::new(
                 STARTS_PER_SECOND_PER_ROUTE,
@@ -235,6 +249,31 @@ impl SubjectLogins {
 
     pub(crate) fn peer_key(&self, peer: Option<PeerAddress>, headers: &HeaderMap) -> IpAddr {
         client_key(peer, headers, &self.trusted)
+    }
+
+    /// Store one single-use, short-lived claim link keyed by the SHA-256 digest of its token.
+    fn insert_claim_link(
+        &self,
+        token_digest: [u8; 32],
+        link: PendingClaimLink,
+        now: u64,
+    ) -> Result<(), ApiError> {
+        let mut links = self
+            .claim_links
+            .lock()
+            .map_err(|_| ApiError::DependencyUnavailable)?;
+        links.retain(|_, held| now < held.expires_at);
+        if links.len() >= MAX_PENDING_CLAIM_LINKS {
+            return Err(ApiError::DependencyUnavailable);
+        }
+        links.insert(token_digest, link);
+        Ok(())
+    }
+
+    /// Remove and return a live claim link by token digest: strictly single-use.
+    fn take_claim_link(&self, token_digest: &[u8; 32], now: u64) -> Option<PendingClaimLink> {
+        let link = self.claim_links.lock().ok()?.remove(token_digest)?;
+        (now < link.expires_at).then_some(link)
     }
 
     /// Admit one start for `peer`: its token bucket, then the per-peer, per-route and global
@@ -442,10 +481,17 @@ async fn start<S: Store + 'static>(
     )?;
     // Session rotation: this start is a same-site fetch, so a presented `SameSite=Strict`
     // session cookie is visible here (it is not on the provider's cross-site redirect back).
-    // It is revoked before the new sign-in can complete. A session-bound flow (step-up, link)
-    // continues that session instead; its callback rotates it.
+    // Verify via the lock-free read path that the cookie actually names an active session
+    // before acquiring the global writer mutex, so unauthenticated random cookies cannot
+    // serialize behind the writer lock. A session-bound flow (step-up, link) continues that
+    // session instead; its callback rotates it.
     let presented = cookie(headers, SESSION_COOKIE).filter(|_| !session_bound);
-    if let Some(handle) = presented.clone() {
+    if let Some(handle) = presented.clone()
+        && read
+            .has_active_subject_session(&handle)
+            .await
+            .map_err(|_| ApiError::DependencyUnavailable)?
+    {
         state
             .run_mutation(move |service, now| {
                 Box::pin(async move {
@@ -788,16 +834,11 @@ pub(crate) async fn session_info<S: Store + 'static>(
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let handle = cookie(&headers, SESSION_COOKIE).ok_or_else(refused)?;
-    let view = state
-        .run_mutation(move |service, now| {
-            Box::pin(async move {
-                service
-                    .subject_session(&handle, now)
-                    .await
-                    .map_err(|_| refused())
-            })
-        })
-        .await?;
+    let (read, now) = state.read_for_authorized_now()?;
+    let view = read
+        .subject_session(&handle, now)
+        .await
+        .map_err(|_| refused())?;
     let mut response = Json(view).into_response();
     no_store(&mut response);
     Ok(response)
@@ -879,7 +920,7 @@ pub(crate) async fn begin_step_up<S: Store + 'static>(
 ) -> Result<Response, ApiError> {
     let action = ratahq_identity::StepUpAction::from_token(&request.action).ok_or_else(|| {
         ApiError::MalformedRequest {
-            reason: "action must be leave, link or unlink".to_owned(),
+            reason: "action must be leave, link, unlink or recovery-codes".to_owned(),
         }
     })?;
     let (handle, csrf) = session_and_csrf(&headers)?;
@@ -939,22 +980,26 @@ pub(crate) async fn begin_link<S: Store + 'static>(
     .await
 }
 
-/// `GET /subject/record`: the person's own record (ordinary or rights session).
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubjectRecordQuery {
+    pub after_claim_id: Option<String>,
+    pub limit: Option<u16>,
+}
+
+/// `GET /subject/record`: the person's own record (ordinary or rights session), with
+/// optional cursor pagination (`after_claim_id`, `limit`).
 pub(crate) async fn record<S: Store + 'static>(
     State(state): State<ConsumerAppState<S>>,
     headers: HeaderMap,
+    Query(query): Query<SubjectRecordQuery>,
 ) -> Result<Response, ApiError> {
     let handle = cookie(&headers, SESSION_COOKIE).ok_or_else(refused)?;
-    let view = state
-        .run_mutation(move |service, now| {
-            Box::pin(async move {
-                service
-                    .subject_record(&handle, now)
-                    .await
-                    .map_err(map_protected_error)
-            })
-        })
-        .await?;
+    let (read, now) = state.read_for_authorized_now()?;
+    let view = read
+        .subject_record_page(&handle, query.after_claim_id.as_deref(), query.limit, now)
+        .await
+        .map_err(map_protected_error)?;
     Ok(json_no_store(view))
 }
 
@@ -965,16 +1010,11 @@ pub(crate) async fn bindings<S: Store + 'static>(
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let handle = cookie(&headers, SESSION_COOKIE).ok_or_else(refused)?;
-    let view = state
-        .run_mutation(move |service, now| {
-            Box::pin(async move {
-                service
-                    .subject_bindings(&handle, now)
-                    .await
-                    .map_err(map_protected_error)
-            })
-        })
-        .await?;
+    let (read, now) = state.read_for_authorized_now()?;
+    let view = read
+        .subject_bindings(&handle, now)
+        .await
+        .map_err(map_protected_error)?;
     Ok(json_no_store(view))
 }
 
@@ -1195,4 +1235,316 @@ pub(crate) async fn contest_recovery<S: Store + 'static>(
         response.headers_mut().append(header::SET_COOKIE, cleared);
     }
     Ok(response)
+}
+
+/// `POST /memberships/{handle}/claim-links`: workload initiates a short-lived, single-use
+/// claim link for an `Unclaimed` membership in its own application.
+pub(crate) async fn issue_claim_link<S: Store + 'static>(
+    State(state): State<ConsumerAppState<S>>,
+    token: crate::auth::BearerToken,
+    crate::extract::ApiPath(handle): crate::extract::ApiPath<String>,
+    _idempotency_key: IdempotencyKey,
+) -> Result<Response, ApiError> {
+    let (read, now) = state.read_for_authorized_now()?;
+    let prepared = read
+        .prepare_membership_claim_link(token.expose_to_service(), &handle, now)
+        .map_err(map_protected_error)?;
+    let claim_token = random_token()?;
+    let mut ceremony_bytes = [0_u8; 8];
+    getrandom::fill(&mut ceremony_bytes).map_err(|_| ApiError::DependencyUnavailable)?;
+    let mut ceremony_id = String::from("claim-");
+    for byte in ceremony_bytes {
+        use std::fmt::Write as _;
+        let _ = write!(ceremony_id, "{byte:02x}");
+    }
+    let expires_at = now.saturating_add(CLAIM_LINK_TTL_SECONDS);
+    state.subject.insert_claim_link(
+        digest(&claim_token),
+        PendingClaimLink {
+            membership_id: prepared.membership_id,
+            ceremony_id: ceremony_id.clone(),
+            expires_at,
+        },
+        now,
+    )?;
+    Ok(json_no_store(serde_json::json!({
+        "result": {
+            "membership_handle": prepared.membership_handle,
+            "claim_token": claim_token,
+            "ceremony_id": ceremony_id,
+            "expires_at_unix_seconds": expires_at,
+        }
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubjectClaimAcceptRequest {
+    pub claim_token: String,
+}
+
+/// `POST /subject/claims/accept`: signed-in subject (authenticated via a RataHQ-core OIDC
+/// route) accepts a workload-initiated claim link, re-parenting the `Unclaimed` membership
+/// onto their canonical `SubjectId` without changing `membership_handle`.
+pub(crate) async fn accept_claim_link<S: Store + 'static>(
+    State(state): State<ConsumerAppState<S>>,
+    headers: HeaderMap,
+    idempotency_key: IdempotencyKey,
+    StrictJson(request): StrictJson<SubjectClaimAcceptRequest>,
+) -> Result<Response, ApiError> {
+    if request.claim_token.is_empty() || request.claim_token.len() > 128 {
+        return Err(ApiError::MalformedRequest {
+            reason: "claim_token must be 1..=128 characters".to_owned(),
+        });
+    }
+    let (handle, csrf) = session_and_csrf(&headers)?;
+    let now = state.trusted_unix_now()?;
+    let link = state
+        .subject
+        .take_claim_link(&digest(&request.claim_token), now)
+        .ok_or_else(refused)?;
+    let key = idempotency_key.into_inner();
+    let view = state
+        .run_mutation(move |service, now| {
+            Box::pin(async move {
+                service
+                    .subject_accept_claim(
+                        &handle,
+                        &csrf,
+                        &key,
+                        link.membership_id,
+                        link.ceremony_id,
+                        now,
+                    )
+                    .await
+                    .map_err(map_protected_error)
+            })
+        })
+        .await?;
+    Ok(json_no_store(serde_json::json!({ "result": view.result })))
+}
+
+/// `GET /subject/grants`: list all live presentation grants on the subject's current membership.
+pub(crate) async fn list_grants<S: Store + 'static>(
+    State(state): State<ConsumerAppState<S>>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let handle = cookie(&headers, SESSION_COOKIE).ok_or_else(refused)?;
+    let (read, now) = state.read_for_authorized_now()?;
+    let view = read
+        .subject_grants(&handle, now)
+        .await
+        .map_err(map_protected_error)?;
+    Ok(json_no_store(view))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubjectCreateGrantRequest {
+    pub owner_presentation_grant_id: String,
+    pub purpose: ratahq_service::ContributionPurpose,
+    pub recipient: String,
+    pub period: ratahq_service::ContributionPeriod,
+    pub expected_consent_revision: u64,
+}
+
+/// `POST /subject/grants`: step-up gated subject-controlled presentation grant creation.
+pub(crate) async fn create_grant<S: Store + 'static>(
+    State(state): State<ConsumerAppState<S>>,
+    headers: HeaderMap,
+    idempotency_key: IdempotencyKey,
+    StrictJson(request): StrictJson<SubjectCreateGrantRequest>,
+) -> Result<Response, ApiError> {
+    let (handle, csrf) = session_and_csrf(&headers)?;
+    let key = idempotency_key.into_inner();
+    let (view, successor) = state
+        .run_mutation(move |service, now| {
+            Box::pin(async move {
+                service
+                    .subject_register_grant(
+                        &handle,
+                        &csrf,
+                        &key,
+                        request.owner_presentation_grant_id,
+                        request.purpose,
+                        request.recipient,
+                        request.period,
+                        request.expected_consent_revision,
+                        now,
+                    )
+                    .await
+                    .map_err(map_protected_error)
+            })
+        })
+        .await?;
+    let mut response = json_no_store(serde_json::json!({ "result": view.result }));
+    if let Some(issued) = successor {
+        set_session_cookie(&mut response, &issued.handle);
+    }
+    Ok(response)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubjectNarrowGrantRequest {
+    pub period: ratahq_service::ContributionPeriod,
+    pub expected_consent_revision: u64,
+}
+
+/// `POST /subject/grants/{grant_id}/narrow`: narrow an existing presentation grant on `/me`.
+pub(crate) async fn narrow_grant<S: Store + 'static>(
+    State(state): State<ConsumerAppState<S>>,
+    headers: HeaderMap,
+    crate::extract::ApiPath(grant_id): crate::extract::ApiPath<String>,
+    idempotency_key: IdempotencyKey,
+    StrictJson(request): StrictJson<SubjectNarrowGrantRequest>,
+) -> Result<Response, ApiError> {
+    let (handle, csrf) = session_and_csrf(&headers)?;
+    let key = idempotency_key.into_inner();
+    let view = state
+        .run_mutation(move |service, now| {
+            Box::pin(async move {
+                service
+                    .subject_narrow_grant(
+                        &handle,
+                        &csrf,
+                        &key,
+                        grant_id,
+                        request.period,
+                        request.expected_consent_revision,
+                        now,
+                    )
+                    .await
+                    .map_err(map_protected_error)
+            })
+        })
+        .await?;
+    Ok(json_no_store(serde_json::json!({ "result": view.result })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubjectWithdrawGrantRequest {
+    pub expected_consent_revision: u64,
+}
+
+/// `POST /subject/grants/{grant_id}/withdraw`: withdraw a presentation grant on `/me`.
+pub(crate) async fn withdraw_grant<S: Store + 'static>(
+    State(state): State<ConsumerAppState<S>>,
+    headers: HeaderMap,
+    crate::extract::ApiPath(grant_id): crate::extract::ApiPath<String>,
+    idempotency_key: IdempotencyKey,
+    StrictJson(request): StrictJson<SubjectWithdrawGrantRequest>,
+) -> Result<Response, ApiError> {
+    let (handle, csrf) = session_and_csrf(&headers)?;
+    let key = idempotency_key.into_inner();
+    let view = state
+        .run_mutation(move |service, now| {
+            Box::pin(async move {
+                service
+                    .subject_withdraw_grant(
+                        &handle,
+                        &csrf,
+                        &key,
+                        grant_id,
+                        request.expected_consent_revision,
+                        now,
+                    )
+                    .await
+                    .map_err(map_protected_error)
+            })
+        })
+        .await?;
+    Ok(json_no_store(serde_json::json!({ "result": view.result })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubjectContestClaimRequest {
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// `POST /subject/claims/{claim_id}/contest`: record a `Dispute` lifecycle event directly
+/// on a claim naming the signed-in subject's membership.
+pub(crate) async fn contest_claim<S: Store + 'static>(
+    State(state): State<ConsumerAppState<S>>,
+    headers: HeaderMap,
+    crate::extract::ApiPath(claim_id): crate::extract::ApiPath<String>,
+    idempotency_key: IdempotencyKey,
+    StrictJson(request): StrictJson<SubjectContestClaimRequest>,
+) -> Result<Response, ApiError> {
+    let reason = request
+        .reason
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "subject-direct-contestation".to_owned());
+    if reason.len() > 512 || reason.chars().any(char::is_control) {
+        return Err(ApiError::MalformedRequest {
+            reason: "reason must be bounded UTF-8 without control characters".to_owned(),
+        });
+    }
+    let (handle, csrf) = session_and_csrf(&headers)?;
+    let key = idempotency_key.into_inner();
+    let view = state
+        .run_mutation(move |service, now| {
+            Box::pin(async move {
+                service
+                    .subject_contest_claim(&handle, &csrf, &key, &claim_id, &reason, now)
+                    .await
+                    .map_err(map_protected_error)
+            })
+        })
+        .await?;
+    Ok(json_no_store(serde_json::json!({ "result": view.result })))
+}
+
+#[cfg(test)]
+mod claim_link_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    #[test]
+    fn claim_links_are_single_use_and_expire_at_ttl() {
+        let logins = SubjectLogins::new().unwrap();
+        let now = 1_700_000_000_u64;
+        let token_digest = digest("claim-secret-token-0001");
+        let membership_id = ratahq_identity::MembershipId::new("mem-0001").unwrap();
+        logins
+            .insert_claim_link(
+                token_digest,
+                PendingClaimLink {
+                    membership_id: membership_id.clone(),
+                    ceremony_id: "claim-0123456789abcdef".to_owned(),
+                    expires_at: now + CLAIM_LINK_TTL_SECONDS,
+                },
+                now,
+            )
+            .unwrap();
+        let taken = logins.take_claim_link(&token_digest, now + 10).unwrap();
+        assert_eq!(taken.membership_id, membership_id);
+        assert_eq!(taken.ceremony_id, "claim-0123456789abcdef");
+        // Strictly single-use: second take returns None.
+        assert!(logins.take_claim_link(&token_digest, now + 11).is_none());
+
+        // Expired claim links are refused.
+        let expired_digest = digest("claim-secret-token-0002");
+        logins
+            .insert_claim_link(
+                expired_digest,
+                PendingClaimLink {
+                    membership_id,
+                    ceremony_id: "claim-fedcba9876543210".to_owned(),
+                    expires_at: now + CLAIM_LINK_TTL_SECONDS,
+                },
+                now,
+            )
+            .unwrap();
+        assert!(
+            logins
+                .take_claim_link(&expired_digest, now + CLAIM_LINK_TTL_SECONDS)
+                .is_none()
+        );
+    }
 }

@@ -270,9 +270,9 @@ async fn mutation_requires_csrf_with_cookie() {
         .send()
         .await
         .unwrap();
-    assert_eq!(passed.status().as_u16(), 502);
+    assert_eq!(passed.status().as_u16(), 503);
     let passed_body: serde_json::Value = passed.json().await.unwrap();
-    assert_eq!(passed_body["code"], "upstream-unavailable");
+    assert_eq!(passed_body["code"], "dependency-unavailable");
 }
 
 #[tokio::test]
@@ -288,9 +288,9 @@ async fn bearer_still_works_without_csrf() {
         .send()
         .await
         .unwrap();
-    assert_eq!(response.status().as_u16(), 502);
+    assert_eq!(response.status().as_u16(), 503);
     let body: serde_json::Value = response.json().await.unwrap();
-    assert_eq!(body["code"], "upstream-unavailable");
+    assert_eq!(body["code"], "dependency-unavailable");
 }
 
 #[tokio::test]
@@ -334,7 +334,7 @@ async fn login_is_rate_limited() {
     }
     let (status, _, body) = login(&shell, "wrong-token-value-0000").await;
     assert_eq!(status, 429, "{body}");
-    assert_eq!(body["code"], "operation-capacity-exhausted");
+    assert_eq!(body["code"], "access-token-capacity-exhausted");
 }
 
 /// The 429's `Retry-After` is the limiter's real wait: one token at the login refill rate.

@@ -551,6 +551,7 @@ async fn ask_result(
             TrustOpinionView::Community
         },
         viewer: viewer.map(|viewer| world.h(viewer).to_owned()),
+        sources: Vec::new(),
         owner_presentation_grant_id: format!("grant-scenario-subject-{target}"),
         purpose: ContributionPurpose::StandingEvidence,
         recipient: RECIPIENT.to_owned(),
@@ -753,8 +754,22 @@ fn assert_matches(served: &TrustOpinionAnswer, engine: &Value, label: &str) {
         let expected = values.get(field).cloned().unwrap_or(Value::Null);
         assert_eq!(served[field], expected, "{label}: {field}");
     }
+    let mut served_explanation = served["explanation"].clone();
+    if let Some(referees) = served_explanation
+        .get_mut("referees")
+        .and_then(Value::as_array_mut)
+    {
+        for referee in referees {
+            if let Some(obj) = referee.as_object_mut() {
+                obj.remove("is_platform");
+                if let Some(path) = obj.get_mut("path").and_then(Value::as_object_mut) {
+                    path.remove("is_platform");
+                }
+            }
+        }
+    }
     assert_eq!(
-        served["explanation"], engine["explanation"],
+        served_explanation, engine["explanation"],
         "{label}: explanation"
     );
 }
@@ -1754,5 +1769,278 @@ async fn scenario_derived_custody_and_members_without_a_roster_entry() {
             })
         ),
         "{refused:?}"
+    );
+}
+
+/// Wave 3 (Phase 6 — Cross-Application Trust Portability):
+/// - Empty `sources` preserves local-only behavior (no foreign evidence enters).
+/// - An authorized `OperatorDeclared` cross-app source contributes discounted portable evidence
+///   under an isolated provisional budget without leaking foreign roster partitions (`M1`), and
+///   its `TrustAreaCache` entry does not collide with the local-only graph.
+/// - An `Unclaimed` workload-enrolled cross-app source is refused with `owner-presentation-refused`.
+#[tokio::test]
+async fn scenario_cross_application_portable_evidence_and_unclaimed_refusal() {
+    let mut world = world_under(master_only(master(51)), &["local-ref"], &["foreign-peer"]).await;
+
+    // Provision one canonical person in BOTH applications (OperatorDeclared).
+    let local_target = world
+        .service
+        .commit(|owner| {
+            owner.provision_identity_membership(crate::IdentityMembershipProvisioning {
+                application: CONSUMER_APPLICATION.to_owned(),
+                tenant: TENANT.to_owned(),
+                subject: "scenario-portable-person".to_owned(),
+                participation_epoch: "epoch-local-portable".to_owned(),
+                account_user: "user-local-portable".to_owned(),
+            })
+        })
+        .await
+        .unwrap()
+        .handle;
+    let foreign_target = world
+        .service
+        .commit(|owner| {
+            owner.provision_identity_membership(crate::IdentityMembershipProvisioning {
+                application: SECOND_APPLICATION.to_owned(),
+                tenant: TENANT.to_owned(),
+                subject: "scenario-portable-person".to_owned(),
+                participation_epoch: "epoch-foreign-portable".to_owned(),
+                account_user: "user-foreign-portable".to_owned(),
+            })
+        })
+        .await
+        .unwrap()
+        .handle;
+    world.handles.insert("local-target", local_target.clone());
+    world.platforms.insert("local-target", FIRST);
+    world
+        .handles
+        .insert("foreign-target", foreign_target.clone());
+    world.platforms.insert("foreign-target", SECOND);
+
+    // Register the same owner-presentation grant in BOTH applications.
+    let grant_id = "grant-cross-app-portable-1";
+    for (tok, handle, suffix) in [
+        (&world.consumer, &local_target, "local"),
+        (&world.second, &foreign_target, "foreign"),
+    ] {
+        world
+            .service
+            .register_owner_presentation_grant(
+                tok,
+                RegisterOwnerPresentationGrantCommand {
+                    idempotency_key: key(&format!("grant-xapp-{suffix}")),
+                    created_at_unix_seconds: NOW,
+                    owner_presentation_grant_id: grant_id.to_owned(),
+                    subject: handle.clone(),
+                    purpose: ContributionPurpose::StandingEvidence,
+                    recipient: RECIPIENT.to_owned(),
+                    period: ContributionPeriod {
+                        starts_at_unix_seconds: GRANT_PERIOD.0,
+                        ends_at_unix_seconds: GRANT_PERIOD.1,
+                    },
+                    expected_consent_revision: 0,
+                },
+                NOW,
+            )
+            .await
+            .unwrap();
+    }
+
+    // Submit favourable portable evidence in SECOND_APPLICATION about `foreign-target` (enough
+    // independent facts to cross the default publication floor after the 1/2 cross-app discount).
+    let foreign_facts: Vec<Fact<'static>> = [
+        "xapp-obs-01",
+        "xapp-obs-02",
+        "xapp-obs-03",
+        "xapp-obs-04",
+        "xapp-obs-05",
+        "xapp-obs-06",
+        "xapp-obs-07",
+        "xapp-obs-08",
+        "xapp-obs-09",
+        "xapp-obs-10",
+        "xapp-obs-11",
+        "xapp-obs-12",
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, id)| observe(id, "foreign-peer", "foreign-target", AT + i as u64))
+    .collect();
+    feed(&mut world, &foreign_facts).await;
+
+    let make_req = |subject: &str, grant: &str, sources: Vec<String>| TrustOpinionRequest {
+        subject: subject.to_owned(),
+        context_id: ContextId::new(CONTEXT).unwrap(),
+        view: TrustOpinionView::Community,
+        viewer: None,
+        sources,
+        owner_presentation_grant_id: grant.to_owned(),
+        purpose: ContributionPurpose::StandingEvidence,
+        recipient: RECIPIENT.to_owned(),
+        period: ContributionPeriod {
+            starts_at_unix_seconds: GRANT_PERIOD.0,
+            ends_at_unix_seconds: GRANT_PERIOD.1,
+        },
+        explain: true,
+    };
+
+    // 1. Empty `sources`: 100% local-only behavior (platform has not attested locally).
+    let local_only = {
+        let fetched = world
+            .service
+            .read_authority()
+            .prepare_trust_opinion(
+                &world.consumer,
+                make_req(&local_target, grant_id, Vec::new()),
+                NOW,
+            )
+            .unwrap()
+            .fetch()
+            .await;
+        world
+            .service
+            .read_authority()
+            .finalize_trust_opinion(fetched, NOW)
+            .unwrap()
+    };
+    assert_eq!(
+        local_only.abstentions,
+        vec![TrustAbstention::NoPlatformAttestation],
+        "empty sources must preserve local-only behavior: {local_only:?}"
+    );
+    assert!(local_only.favourable.is_none());
+
+    // 2. Authorized cross-app source: discounted portable evidence enters community opinion.
+    let cross_app = {
+        let fetched = world
+            .service
+            .read_authority()
+            .prepare_trust_opinion(
+                &world.consumer,
+                make_req(&local_target, grant_id, vec![SECOND_APPLICATION.to_owned()]),
+                NOW,
+            )
+            .unwrap()
+            .fetch()
+            .await;
+        world
+            .service
+            .read_authority()
+            .finalize_trust_opinion(fetched, NOW)
+            .unwrap()
+    };
+    assert!(
+        cross_app.abstentions.is_empty(),
+        "authorized cross-app source must publish discounted portable evidence: {cross_app:?}"
+    );
+    assert!(cross_app.favourable.is_some() && cross_app.expected.is_some());
+    assert_eq!(cross_app.contributing_referees, Some(1));
+    assert_eq!(cross_app.distinct_dependencies, Some(12));
+    assert!(
+        cross_app.explanation.as_ref().is_some_and(|exp| {
+            exp.referees
+                .iter()
+                .any(|r| r.member == format!("cross-app:{SECOND_APPLICATION}"))
+        }),
+        "explanation must attribute cross-app evidence to isolated bridge member: {cross_app:?}"
+    );
+
+    // 3. Unclaimed workload-enrolled cross-app source is refused with `owner-presentation-refused`.
+    let unclaimed_handle = world
+        .service
+        .enrol_member(
+            &world.second,
+            crate::consumer::EnrolMemberCommand {
+                idempotency_key: key("enrol-unclaimed-second"),
+                account_ref: "acct-unclaimed-second".to_owned(),
+                created_at_unix_seconds: NOW,
+            },
+            NOW,
+        )
+        .await
+        .unwrap()
+        .result
+        .membership_handle;
+    let unclaimed_grant = "grant-unclaimed-cross-app-1";
+    world
+        .service
+        .register_owner_presentation_grant(
+            &world.second,
+            RegisterOwnerPresentationGrantCommand {
+                idempotency_key: key("grant-unclaimed-second"),
+                created_at_unix_seconds: NOW,
+                owner_presentation_grant_id: unclaimed_grant.to_owned(),
+                subject: unclaimed_handle.clone(),
+                purpose: ContributionPurpose::StandingEvidence,
+                recipient: RECIPIENT.to_owned(),
+                period: ContributionPeriod {
+                    starts_at_unix_seconds: GRANT_PERIOD.0,
+                    ends_at_unix_seconds: GRANT_PERIOD.1,
+                },
+                expected_consent_revision: 0,
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    // Same person also has a local membership in CONSUMER_APPLICATION.
+    let unclaimed_subject_id = world
+        .service
+        .read_authority()
+        .core_identity_subject_for_handle_test(SECOND_APPLICATION, &unclaimed_handle);
+    let local_for_unclaimed = world
+        .service
+        .commit(|owner| {
+            owner.provision_identity_membership(crate::IdentityMembershipProvisioning {
+                application: CONSUMER_APPLICATION.to_owned(),
+                tenant: TENANT.to_owned(),
+                subject: unclaimed_subject_id,
+                participation_epoch: "epoch-local-unclaimed".to_owned(),
+                account_user: "user-local-unclaimed".to_owned(),
+            })
+        })
+        .await
+        .unwrap()
+        .handle;
+    world
+        .service
+        .register_owner_presentation_grant(
+            &world.consumer,
+            RegisterOwnerPresentationGrantCommand {
+                idempotency_key: key("grant-unclaimed-local"),
+                created_at_unix_seconds: NOW,
+                owner_presentation_grant_id: unclaimed_grant.to_owned(),
+                subject: local_for_unclaimed.clone(),
+                purpose: ContributionPurpose::StandingEvidence,
+                recipient: RECIPIENT.to_owned(),
+                period: ContributionPeriod {
+                    starts_at_unix_seconds: GRANT_PERIOD.0,
+                    ends_at_unix_seconds: GRANT_PERIOD.1,
+                },
+                expected_consent_revision: 0,
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    let refused_unclaimed = world.service.read_authority().prepare_trust_opinion(
+        &world.consumer,
+        make_req(
+            &local_for_unclaimed,
+            unclaimed_grant,
+            vec![SECOND_APPLICATION.to_owned()],
+        ),
+        NOW,
+    );
+    assert!(
+        matches!(
+            refused_unclaimed,
+            Err(ServiceError::ConsumerRefused {
+                code: "owner-presentation-refused",
+                ..
+            })
+        ),
+        "Unclaimed cross-app source must be refused with owner-presentation-refused"
     );
 }

@@ -1651,7 +1651,6 @@ async function loadHistory(event, mode = "first") {
   }
   setResponseTools(el.historyCopy, el.historyDownload, "history", result.data);
   markDone("reconcile.load");
-  markDone("reconcile.detail");
   if (mode === "first") goToStep("reconcile", "reconcile.detail");
 }
 
@@ -1679,6 +1678,7 @@ async function viewHistoryDetail(eventId, item) {
   pre.textContent = formatJson(result.data);
   details.append(summary, pre);
   item.appendChild(details);
+  markDone("reconcile.detail");
 }
 
 function wireResponseTools(copyNode, downloadNode, kind, filename) {
@@ -1728,12 +1728,295 @@ function boot() {
   wireResponseTools(el.eventCopy, el.eventDownload, "lifecycle", "ratahq-lifecycle-response.json");
   wireResponseTools(el.projectionCopy, el.projectionDownload, "projection", "ratahq-projection-response.json");
   wireResponseTools(el.historyCopy, el.historyDownload, "history", "ratahq-history-response.json");
+  wireExtendedSurface();
   if (has(el.periodStart) && !el.periodStart.value) el.periodStart.value = todayUTC(-30);
   if (has(el.periodEnd) && !el.periodEnd.value) el.periodEnd.value = todayUTC();
   if (has(el.eventOccurred) && !el.eventOccurred.value) el.eventOccurred.value = todayUTC();
   updateReplacementVisibility();
   setLocked(true);
   renderResult(el.overviewStatus, "degraded", "Locked until an approved credential is verified.", [["Next", "Choose the downloaded credential file above."]]);
+}
+
+const EVIDENCE_SCHEMA_VERSIONS = Object.freeze({
+  event: "ratahq-typed-interaction-event/1",
+  assessment: "ratahq-assessment/1",
+  outcome: "ratahq-outcome/1",
+  resolution: "ratahq-resolution/1",
+  "boundary-action": "ratahq-boundary-action/1",
+  "safety-report": "ratahq-safety-report/1",
+  "portable-claim": "ratahq-portable-claim/1",
+  transition: "ratahq-evidence-lifecycle-transition/1",
+});
+
+async function signEvidenceInBrowser(route, payload) {
+  if (payload && typeof payload === "object" && typeof payload.signature_hex === "string") {
+    return payload;
+  }
+  const wire = globalThis.ratahqWire;
+  if (!wire || typeof wire.signEd25519 !== "function" || typeof wire.sha256Digest !== "function") {
+    throw new Error("In-browser Ed25519 signing is unavailable.");
+  }
+  if (!credential.seed) throw new Error("Unlock a credential before signing evidence.");
+  const utf8 = new TextEncoder();
+  if (route === "record") {
+    const kind = payload?.kind;
+    const schemaVersion = typeof kind === "string" ? EVIDENCE_SCHEMA_VERSIONS[kind] : null;
+    if (!schemaVersion) throw new Error("Unknown evidence record kind.");
+    const contentBytes = utf8.encode(JSON.stringify(payload.content));
+    const contentDigest = await wire.sha256Digest(contentBytes);
+    const { signatureHex, signatureSha256 } = await wire.signEd25519(contentBytes, credential.seed);
+    return {
+      record: {
+        kind,
+        wire: {
+          schema_version: schemaVersion,
+          content: payload.content,
+          signature_sha256: signatureSha256,
+          content_digest: contentDigest,
+        },
+      },
+      signature_hex: signatureHex,
+      provenance: payload.provenance,
+      authority: payload.authority,
+      protected_references: payload.protected_references ?? [],
+      retention: payload.retention,
+    };
+  }
+  const contentBytes = utf8.encode(JSON.stringify(payload.content));
+  const contentDigest = await wire.sha256Digest(contentBytes);
+  const { signatureHex, signatureSha256 } = await wire.signEd25519(contentBytes, credential.seed);
+  return {
+    transition: {
+      schema_version: EVIDENCE_SCHEMA_VERSIONS.transition,
+      content: payload.content,
+      signature_sha256: signatureSha256,
+      content_digest: contentDigest,
+    },
+    signature_hex: signatureHex,
+    provenance: payload.provenance,
+  };
+}
+
+function trustOpinionSummaryRows(data) {
+  const result = data && typeof data === "object" && data.result && typeof data.result === "object" ? data.result : data;
+  const rows = [];
+  const abstentions = Array.isArray(result?.abstentions) ? result.abstentions : [];
+  if (abstentions.length > 0) {
+    rows.push(["Abstentions", abstentions.join(", ")]);
+    rows.push(["Values", "Withheld by abstention (absent fields are not zero)"]);
+  } else {
+    rows.push(["Abstentions", "none"]);
+  }
+  if (result && typeof result === "object") {
+    for (const [label, key] of [
+      ["View", "view"],
+      ["Context", "context_id"],
+      ["Subject", "subject"],
+      ["Rule set", "rule_set"],
+    ]) {
+      if (typeof result[key] === "string" && result[key] !== "") rows.push([label, result[key]]);
+    }
+    if (result.opinion && typeof result.opinion === "object") {
+      for (const [k, v] of Object.entries(result.opinion)) {
+        if (v !== null && v !== undefined) rows.push([`Opinion · ${k}`, typeof v === "object" ? JSON.stringify(v) : String(v)]);
+      }
+    }
+  }
+  return rows;
+}
+
+function wireExtendedSurface() {
+  const enrolForm = document.getElementById("consumer-enrol-form");
+  const inspectMemberForm = document.getElementById("consumer-member-inspect-form");
+  const memberResult = document.getElementById("consumer-member-result");
+  enrolForm?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (!requireUnlocked(memberResult)) return;
+    const accountRef = document.getElementById("consumer-member-account-ref")?.value.trim() || "";
+    if (!accountRef) {
+      renderResult(memberResult, "refused", "Enter a local account reference.", []);
+      return;
+    }
+    const generation = credential.generation;
+    const controller = newAbortController();
+    const signed = await signedReadBody(generation, { account_ref: accountRef, idempotency_key: newIdempotencyKey() }, controller);
+    if (signed.stale) return;
+    if (signed.error) {
+      renderResult(memberResult, "degraded", "Request was not signed.", [["Reason", String(signed.error)]]);
+      return;
+    }
+    const result = await api("/consumer/memberships", signed.body, { controller });
+    if (!currentGeneration(generation)) return;
+    if (!result.ok) {
+      renderResult(memberResult, result.network ? "degraded" : "refused", "Enrolment was refused.", problemRows(result));
+      return;
+    }
+    const handle = result.data?.result?.membership_handle;
+    if (typeof handle === "string") {
+      const handleInput = document.getElementById("consumer-member-handle");
+      if (handleInput) handleInput.value = handle;
+    }
+    renderComplete(memberResult, "ok", "Member enrolled.", [["Membership handle", handle || "see JSON"]], result.data);
+  });
+
+  inspectMemberForm?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (!requireUnlocked(memberResult)) return;
+    const handle = document.getElementById("consumer-member-handle")?.value.trim() || "";
+    if (!handle) {
+      renderResult(memberResult, "refused", "Enter a 32-hex membership handle.", []);
+      return;
+    }
+    const generation = credential.generation;
+    const controller = newAbortController();
+    const signed = await signedReadBody(generation, { membership_handle: handle }, controller);
+    if (signed.stale) return;
+    if (signed.error) {
+      renderResult(memberResult, "degraded", "Request was not signed.", [["Reason", String(signed.error)]]);
+      return;
+    }
+    const result = await api("/consumer/memberships/inspect", signed.body, { controller });
+    if (!currentGeneration(generation)) return;
+    if (!result.ok) {
+      renderResult(memberResult, result.network ? "degraded" : "refused", "Membership lookup was refused.", problemRows(result));
+      return;
+    }
+    renderComplete(memberResult, "ok", "Membership state loaded.", [["Membership handle", handle]], result.data);
+  });
+
+  const platformBtn = document.getElementById("consumer-platform-handle-load");
+  const platformResult = document.getElementById("consumer-platform-handle-result");
+  platformBtn?.addEventListener("click", async () => {
+    if (!requireUnlocked(platformResult)) return;
+    const generation = credential.generation;
+    const controller = newAbortController();
+    const signed = await signedReadBody(generation, {}, controller);
+    if (signed.stale) return;
+    if (signed.error) {
+      renderResult(platformResult, "degraded", "Request was not signed.", [["Reason", String(signed.error)]]);
+      return;
+    }
+    const result = await api("/consumer/evidence/platform-handle", signed.body, { controller });
+    if (!currentGeneration(generation)) return;
+    if (!result.ok) {
+      renderResult(platformResult, result.network ? "degraded" : "refused", "Platform handle lookup was refused.", problemRows(result));
+      return;
+    }
+    const ph = result.data?.result?.platform_handle || result.data?.platform_handle || "see JSON";
+    renderComplete(platformResult, "ok", "Platform handle loaded.", [["Platform handle", ph]], result.data);
+  });
+
+  const evidenceForm = document.getElementById("consumer-evidence-form");
+  const evidenceResult = document.getElementById("consumer-evidence-result");
+  evidenceForm?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (!requireUnlocked(evidenceResult)) return;
+    const route = document.getElementById("consumer-evidence-route")?.value === "transition" ? "transition" : "record";
+    const raw = document.getElementById("consumer-evidence-json")?.value || "";
+    const parsed = parseJsonObject(raw);
+    if (parsed.error !== null) {
+      renderResult(evidenceResult, "refused", "Evidence JSON is invalid.", [["Reason", parsed.error]]);
+      return;
+    }
+    let signedPayload;
+    try {
+      signedPayload = await signEvidenceInBrowser(route, parsed.value);
+    } catch (error) {
+      renderResult(evidenceResult, "refused", "Evidence signing failed.", [["Reason", error instanceof Error ? error.message : String(error)]]);
+      return;
+    }
+    const generation = credential.generation;
+    const controller = newAbortController();
+    const signed = await signedReadBody(generation, { signed: signedPayload }, controller);
+    if (signed.stale) return;
+    if (signed.error) {
+      renderResult(evidenceResult, "degraded", "Request was not signed.", [["Reason", String(signed.error)]]);
+      return;
+    }
+    const path = route === "transition" ? "/consumer/evidence/transitions" : "/consumer/evidence/records";
+    const result = await api(path, signed.body, { controller });
+    if (!currentGeneration(generation)) return;
+    if (!result.ok) {
+      renderResult(evidenceResult, result.network ? "degraded" : "refused", "Evidence submission was refused.", problemRows(result));
+      return;
+    }
+    renderComplete(evidenceResult, "ok", `Evidence ${route} accepted.`, [["Route", path]], result.data);
+  });
+
+  const grantForm = document.getElementById("consumer-grant-form");
+  const grantResult = document.getElementById("consumer-grant-result");
+  grantForm?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (!requireUnlocked(grantResult)) return;
+    const action = document.getElementById("consumer-grant-action")?.value || "inspect";
+    const grantId = document.getElementById("consumer-grant-id")?.value.trim() || "";
+    const subject = document.getElementById("consumer-grant-subject")?.value.trim() || "";
+    if (!grantId) {
+      renderResult(grantResult, "refused", "Enter an owner presentation grant ID.", []);
+      return;
+    }
+    const generation = credential.generation;
+    const controller = newAbortController();
+    let path;
+    let extra;
+    if (action === "inspect") {
+      if (!subject) {
+        renderResult(grantResult, "refused", "Enter the 32-hex subject handle to inspect a grant.", []);
+        return;
+      }
+      path = "/consumer/passport/grants/inspect";
+      extra = { owner_presentation_grant_id: grantId, subject };
+    } else {
+      const parsed = parseJsonObject(document.getElementById("consumer-grant-json")?.value || "");
+      if (parsed.error !== null) {
+        renderResult(grantResult, "refused", "Grant JSON is invalid.", [["Reason", parsed.error]]);
+        return;
+      }
+      path = action === "register" ? "/consumer/passport/grants" : `/consumer/passport/grants/${action}`;
+      extra = { owner_presentation_grant_id: grantId, body: parsed.value, idempotency_key: newIdempotencyKey() };
+    }
+    const signed = await signedReadBody(generation, extra, controller);
+    if (signed.stale) return;
+    if (signed.error) {
+      renderResult(grantResult, "degraded", "Request was not signed.", [["Reason", String(signed.error)]]);
+      return;
+    }
+    const result = await api(path, signed.body, { controller });
+    if (!currentGeneration(generation)) return;
+    if (!result.ok) {
+      renderResult(grantResult, result.network ? "degraded" : "refused", `Grant ${action} was refused.`, problemRows(result));
+      return;
+    }
+    renderComplete(grantResult, "ok", `Grant ${action} succeeded.`, [["Grant ID", grantId]], result.data);
+  });
+
+  const trustForm = document.getElementById("consumer-trust-opinion-form");
+  const trustResult = document.getElementById("consumer-trust-opinion-result");
+  trustForm?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (!requireUnlocked(trustResult)) return;
+    const parsed = parseJsonObject(document.getElementById("consumer-trust-opinion-json")?.value || "");
+    if (parsed.error !== null) {
+      renderResult(trustResult, "refused", "Trust opinion request JSON is invalid.", [["Reason", parsed.error]]);
+      return;
+    }
+    const generation = credential.generation;
+    const controller = newAbortController();
+    const signed = await signedReadBody(generation, { request: parsed.value }, controller);
+    if (signed.stale) return;
+    if (signed.error) {
+      renderResult(trustResult, "degraded", "Request was not signed.", [["Reason", String(signed.error)]]);
+      return;
+    }
+    const result = await api("/consumer/passport/trust-opinion", signed.body, { controller });
+    if (!currentGeneration(generation)) return;
+    if (!result.ok) {
+      renderResult(trustResult, result.network ? "degraded" : "refused", "Trust opinion read was refused.", problemRows(result));
+      return;
+    }
+    const rows = trustOpinionSummaryRows(result.data);
+    renderComplete(trustResult, "ok", "Trust opinion loaded.", rows, result.data);
+  });
 }
 
 boot();

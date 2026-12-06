@@ -16,6 +16,7 @@
       leave: "Confirmed. You can now leave (for five minutes).",
       link: "Confirmed. Now sign in with the account you want to link.",
       unlink: "Confirmed. You can now remove a sign-in method (for five minutes).",
+      "recovery-codes": "Confirmed. You can now create recovery codes (for five minutes).",
       failed: "Confirmation could not be completed. Nothing was changed.",
     },
     link: {
@@ -41,6 +42,8 @@
   $("me-route-id").value = window.localStorage.getItem("ratahq-me-route") || "primary";
   let session = null;
   let pending = null;
+  let grantsConsentRevision = 0;
+  let nextRecordCursor = null;
 
   function say(message) {
     $("me-outcome").textContent = message;
@@ -117,6 +120,11 @@
       && session.step_up_expires_at_unix_seconds * 1000 > Date.now();
   }
 
+  function steppedUpAny() {
+    return session && Boolean(session.step_up_action)
+      && session.step_up_expires_at_unix_seconds * 1000 > Date.now();
+  }
+
   async function act(path, body) {
     const init = {
       method: "POST",
@@ -141,9 +149,9 @@
     return response.ok ? answer : null;
   }
 
-  function confirm(text, run) {
+  function confirm(textMessage, run) {
     pending = run;
-    $("me-confirm-text").textContent = text;
+    $("me-confirm-text").textContent = textMessage;
     $("me-confirm-check").checked = false;
     $("me-confirm").hidden = false;
   }
@@ -165,9 +173,10 @@
     return node;
   }
 
-  function renderRecord(record) {
+  function renderRecord(record, append) {
     const container = $("me-record");
-    container.replaceChildren();
+    if (!append) container.replaceChildren();
+    nextRecordCursor = null;
     for (const membership of record.memberships) {
       const block = document.createElement("article");
       block.append(text("h3", `${membership.application}${membership.current_session ? " (this session)" : ""}`));
@@ -185,19 +194,67 @@
             const contest = document.createElement("a");
             contest.href = claim.contest_path;
             contest.rel = "noopener noreferrer";
-            contest.textContent = "contest this";
+            contest.textContent = "contest at platform";
             item.append(contest);
           } else {
             item.append(text("span", `contest at: ${claim.contest_path}`));
           }
+          if (!claim.finalized && claim.state !== "disputed") {
+            item.append(text("span", " · "));
+            const directContest = text("button", "Contest directly");
+            directContest.type = "button";
+            directContest.addEventListener("click", () => {
+              confirm(`Record a dispute directly on claim ${claim.claim_id}?`, async () => {
+                const answer = await act(
+                  `/api/v1/subject/claims/${encodeURIComponent(claim.claim_id)}/contest`,
+                  { reason: "subject-direct-contestation" },
+                );
+                if (answer) say(`Dispute recorded for claim ${claim.claim_id}.`);
+              });
+            });
+            item.append(directContest);
+          }
           list.append(item);
         }
         block.append(list);
-        if (membership.projection.truncated) {
+        if (membership.projection.truncated && membership.projection.next_cursor) {
+          nextRecordCursor = membership.projection.next_cursor;
           block.append(text("p", "More records exist than are shown here."));
         }
       }
       container.append(block);
+    }
+    $("me-record-pagination").hidden = !nextRecordCursor;
+  }
+
+  function renderGrants(view) {
+    grantsConsentRevision = view.consent_revision || 0;
+    $("me-grants-revision").textContent = `Consent revision: ${grantsConsentRevision}`;
+    const list = $("me-grants-list");
+    list.replaceChildren();
+    if (!view.grants || view.grants.length === 0) {
+      list.append(text("li", "No active presentation grants."));
+      return;
+    }
+    for (const grant of view.grants) {
+      const item = document.createElement("li");
+      item.append(text(
+        "span",
+        `${grant.grant_id} · ${grant.purpose} · recipient ${grant.recipient} · ${grant.period_starts_at_unix_seconds}..${grant.period_ends_at_unix_seconds} `,
+      ));
+      const withdraw = text("button", "Withdraw");
+      withdraw.type = "button";
+      withdraw.addEventListener("click", () => {
+        confirm(`Withdraw presentation grant ${grant.grant_id}?`, async () => {
+          const answer = await act(
+            `/api/v1/subject/grants/${encodeURIComponent(grant.grant_id)}/withdraw`,
+            { expected_consent_revision: grantsConsentRevision },
+          );
+          if (answer) say(`Withdrew grant ${grant.grant_id}.`);
+        });
+      });
+      item.append(withdraw);
+      list.append(item);
     }
   }
 
@@ -224,6 +281,49 @@
       list.append(item);
     }
   }
+
+  $("me-record-next").addEventListener("click", async () => {
+    if (!nextRecordCursor) return;
+    const response = await fetch(
+      `/api/v1/subject/record?after_claim_id=${encodeURIComponent(nextRecordCursor)}`,
+      { credentials: "same-origin" },
+    );
+    if (response.ok) renderRecord(await response.json(), true);
+  });
+
+  $("me-claim-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const token = $("me-claim-token").value.trim();
+    $("me-claim-token").value = "";
+    if (!token) return;
+    const answer = await act("/api/v1/subject/claims/accept", { claim_token: token });
+    if (answer) say("Membership claimed.");
+  });
+
+  $("me-grant-create").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (!steppedUpAny()) {
+      stepUp("link");
+      return;
+    }
+    const grantId = $("me-grant-id").value.trim();
+    const recipient = $("me-grant-recipient").value.trim();
+    const purpose = $("me-grant-purpose").value;
+    const start = Number.parseInt($("me-grant-start").value, 10);
+    const end = Number.parseInt($("me-grant-end").value, 10);
+    const answer = await act("/api/v1/subject/grants", {
+      owner_presentation_grant_id: grantId,
+      purpose,
+      recipient,
+      period: { starts_at_unix_seconds: start, ends_at_unix_seconds: end },
+      expected_consent_revision: grantsConsentRevision,
+    });
+    if (answer) {
+      $("me-grant-id").value = "";
+      $("me-grant-recipient").value = "";
+      say(`Created presentation grant ${grantId}.`);
+    }
+  });
 
   $("me-link").addEventListener("click", () => stepUp("link"));
   $("me-codes").addEventListener("click", async () => {
@@ -263,7 +363,18 @@
   });
 
   function hideAll() {
-    for (const id of ["me-session", "me-logout", "me-record-panel", "me-signins-panel", "me-leave-panel", "me-departure-panel", "me-recovery-panel", "me-codes-panel"]) {
+    for (const id of [
+      "me-session",
+      "me-logout",
+      "me-record-panel",
+      "me-claim-panel",
+      "me-grants-panel",
+      "me-signins-panel",
+      "me-leave-panel",
+      "me-departure-panel",
+      "me-recovery-panel",
+      "me-codes-panel",
+    ]) {
       $(id).hidden = true;
     }
   }
@@ -286,6 +397,7 @@
     $("me-session").hidden = false;
     $("me-logout").hidden = false;
     const ordinary = session.class === "ordinary";
+    $("me-claim-panel").hidden = !ordinary;
     $("me-signins-panel").hidden = !ordinary;
     $("me-leave-panel").hidden = !ordinary;
     $("me-departure-panel").hidden = session.class !== "departure";
@@ -304,11 +416,17 @@
     if (ordinary || session.class === "rights-recovery") {
       const record = await fetch("/api/v1/subject/record", { credentials: "same-origin" });
       if (record.ok) {
-        renderRecord(await record.json());
+        renderRecord(await record.json(), false);
         $("me-record-panel").hidden = false;
+      }
+      const grants = await fetch("/api/v1/subject/grants", { credentials: "same-origin" });
+      if (grants.ok) {
+        renderGrants(await grants.json());
+        $("me-grants-panel").hidden = false;
       }
     } else {
       $("me-record-panel").hidden = true;
+      $("me-grants-panel").hidden = true;
     }
     if (ordinary) {
       const bindings = await fetch("/api/v1/subject/bindings", { credentials: "same-origin" });

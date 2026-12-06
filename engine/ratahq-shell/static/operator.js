@@ -2688,6 +2688,9 @@ identity.personForm.addEventListener("submit", (event) => {
 identity.canonicalize.addEventListener("click", () => {
   void personWrite("identity-person-canonicalize", "canonicalize", "Canonicalize");
 });
+$("identity-complete-recovery")?.addEventListener("click", () => {
+  void personWrite("identity-person-recovery-complete", "recovery/complete", "Complete recovery");
+});
 identity.compromise.addEventListener("click", () => {
   const subject = identity.subject.value.trim();
   const reason = identity.reason.value.trim();
@@ -2706,6 +2709,43 @@ identity.compromise.addEventListener("click", () => {
 identity.confirmDialog.addEventListener("close", () => {
   if (identity.confirmDialog.returnValue === "confirm") {
     void personWrite("identity-person-compromise", "compromise", "Compromise");
+  }
+});
+
+const rosterForm = $("roster-form");
+const rosterApplication = $("roster-application");
+const rosterSubmit = $("roster-submit");
+const rosterResult = $("roster-result");
+rosterForm?.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const applicationId = rosterApplication ? rosterApplication.value.trim() : "";
+  if (applicationId === "") {
+    renderResult(rosterResult, "refused", "Not sent", [["Reason", "Enter the application ID."]]);
+    rosterApplication?.focus();
+    return;
+  }
+  if (rosterSubmit) rosterSubmit.disabled = true;
+  try {
+    const result = await api(`/operator/applications/${encodeURIComponent(applicationId)}/roster`);
+    const reaction = await gateReaction(result);
+    if (reaction === "absent") {
+      showView("absent", "The operator role disappeared while you were working.");
+      return;
+    }
+    if (reaction === "unauthorized") {
+      lock("The session ended. Log in again.");
+      return;
+    }
+    if (result.ok) {
+      renderResult(rosterResult, "ok", "Application roster", [
+        ["Application", applicationId],
+        ["Request", result.requestId],
+      ], result.data);
+    } else {
+      renderProblemResult(rosterResult, "Roster lookup refused", result);
+    }
+  } finally {
+    if (rosterSubmit) rosterSubmit.disabled = false;
   }
 });
 identity.caseForm.addEventListener("submit", (event) => {

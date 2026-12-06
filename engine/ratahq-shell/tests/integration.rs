@@ -1126,7 +1126,7 @@ async fn join_filing_is_strictly_rate_limited() {
     assert_eq!(response.status(), 429);
     assert_eq!(response.headers()["retry-after"], "600");
     let problem: serde_json::Value = response.json().await.unwrap();
-    assert_eq!(problem["code"], "operation-capacity-exhausted");
+    assert_eq!(problem["code"], "registration-queue-exhausted");
 }
 
 #[tokio::test]
@@ -1188,7 +1188,7 @@ async fn applicant_status_routes_are_separate_and_fail_closed() {
         if response.status() == 429 {
             assert_eq!(response.headers()["retry-after"], "30");
             let problem: serde_json::Value = response.json().await.unwrap();
-            assert_eq!(problem["code"], "status-capacity-exhausted");
+            assert_eq!(problem["code"], "registration-status-capacity-exhausted");
             limited = true;
             break;
         }

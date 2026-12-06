@@ -208,6 +208,61 @@ pub struct StoredEvidenceRecord {
     pub tombstone_sha256: Option<String>,
 }
 
+/// Greatest number of rows one keyset-paginated evidence page may request.
+pub const MAX_EVIDENCE_PAGE_ROWS: usize = 1_024;
+
+/// Keyset cursor for [`EvidenceV2Store::evidence_records_page`], ordered in byte order.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct EvidenceRecordKey {
+    pub record_kind: String,
+    pub record_id: String,
+}
+
+impl StoredEvidenceRecord {
+    /// The keyset coordinate of this record within its tenant partition.
+    pub fn key(&self) -> EvidenceRecordKey {
+        EvidenceRecordKey {
+            record_kind: self.record_kind.clone(),
+            record_id: self.record_id.clone(),
+        }
+    }
+}
+
+/// One keyset page of stored evidence records together with the tenant journal head observed
+/// in the same snapshot.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct EvidenceRecordPage {
+    pub rows: Vec<StoredEvidenceRecord>,
+    pub journal_head: u64,
+}
+
+/// One keyset page of stored evidence transitions together with the tenant journal head
+/// observed in the same snapshot.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct EvidenceTransitionPage {
+    pub rows: Vec<StoredEvidenceTransition>,
+    pub journal_head: u64,
+}
+
+/// One keyset page of stored evidence delivery bindings together with the tenant journal head
+/// observed in the same snapshot.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct EvidenceDeliveryPage {
+    pub rows: Vec<(EvidenceDeliveryKey, String)>,
+    pub journal_head: u64,
+}
+
+/// One consistent multi-table snapshot cut of a tenant's evidence state (PostgreSQL: one
+/// `REPEATABLE READ READ ONLY` transaction; in-memory: one state lock).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct EvidenceSnapshotCut {
+    pub journal_high_water: u64,
+    pub records: Vec<StoredEvidenceRecord>,
+    pub transitions: Vec<StoredEvidenceTransition>,
+    pub deliveries: BTreeMap<EvidenceDeliveryKey, String>,
+    pub continuity_roster: Option<StoredContinuityRoster>,
+}
+
 /// One v2 evidence lifecycle transition presented for storage. The target record must
 /// already be stored. `expected_lifecycle_revision` is required: exact duplicate delivery
 /// replays are judged first without consulting it; every novel transition atomically compares
@@ -530,6 +585,153 @@ pub trait EvidenceV2Store: Send + Sync {
     ) -> impl Future<Output = Result<u64, StoreError>> + Send {
         async move { self.tenant_journal_high_water(tenant_id).await }
     }
+
+    /// Verify that `tenant_id`'s journal stream is gapless above `verified_floor` (an earlier
+    /// verified high water), returning the current high water without scanning rows at or below
+    /// `verified_floor`. When `verified_floor == 0`, this is equivalent to
+    /// [`EvidenceV2Store::tenant_journal_high_water`]. If the stream's head is below
+    /// `verified_floor` or any sequence in `(verified_floor, high_water]` is missing, returns
+    /// [`StoreError::JournalNotGapless`].
+    fn tenant_journal_high_water_since(
+        &self,
+        tenant_id: &str,
+        verified_floor: u64,
+    ) -> impl Future<Output = Result<u64, StoreError>> + Send {
+        async move {
+            let high_water = self.tenant_journal_high_water(tenant_id).await?;
+            if high_water < verified_floor {
+                return Err(StoreError::JournalNotGapless {
+                    rows: high_water,
+                    high_water: verified_floor,
+                });
+            }
+            Ok(high_water)
+        }
+    }
+
+    /// One keyset page of stored evidence records in `tenant_id`'s partition after `after`, in
+    /// `(record_kind, record_id)` byte order, together with the tenant journal head read in the
+    /// same snapshot. `limit` must be in `1..=MAX_EVIDENCE_PAGE_ROWS`.
+    fn evidence_records_page(
+        &self,
+        tenant_id: &str,
+        after: Option<&EvidenceRecordKey>,
+        limit: usize,
+    ) -> impl Future<Output = Result<EvidenceRecordPage, StoreError>> + Send {
+        async move {
+            check_key(tenant_id, "evidence tenant id")?;
+            check_evidence_page_limit(limit)?;
+            if let Some(cursor) = after {
+                check_evidence_record_key(cursor)?;
+            }
+            let journal_head = self.tenant_journal_head(tenant_id).await?;
+            let rows = self
+                .list_evidence_records(tenant_id)
+                .await?
+                .into_iter()
+                .filter(|row| after.is_none_or(|cursor| row.key() > *cursor))
+                .take(limit)
+                .collect();
+            Ok(EvidenceRecordPage { rows, journal_head })
+        }
+    }
+
+    /// One keyset page of stored evidence transitions in `tenant_id`'s partition after `after`,
+    /// in `transition_id` byte order, together with the tenant journal head read in the same
+    /// snapshot. `limit` must be in `1..=MAX_EVIDENCE_PAGE_ROWS`.
+    fn evidence_transitions_page(
+        &self,
+        tenant_id: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> impl Future<Output = Result<EvidenceTransitionPage, StoreError>> + Send {
+        async move {
+            check_key(tenant_id, "evidence tenant id")?;
+            check_evidence_page_limit(limit)?;
+            if let Some(cursor) = after {
+                check_key(cursor, "evidence transition id")?;
+            }
+            let journal_head = self.tenant_journal_head(tenant_id).await?;
+            let rows = self
+                .list_evidence_transitions(tenant_id)
+                .await?
+                .into_iter()
+                .filter(|row| after.is_none_or(|cursor| row.transition_id.as_str() > cursor))
+                .take(limit)
+                .collect();
+            Ok(EvidenceTransitionPage { rows, journal_head })
+        }
+    }
+
+    /// One keyset page of stored evidence delivery bindings in `tenant_id`'s partition after
+    /// `after`, in `(key_epoch, idempotency_key)` byte order, together with the tenant journal
+    /// head read in the same snapshot. `limit` must be in `1..=MAX_EVIDENCE_PAGE_ROWS`.
+    fn evidence_deliveries_page(
+        &self,
+        tenant_id: &str,
+        after: Option<&EvidenceDeliveryKey>,
+        limit: usize,
+    ) -> impl Future<Output = Result<EvidenceDeliveryPage, StoreError>> + Send {
+        async move {
+            check_key(tenant_id, "evidence tenant id")?;
+            check_evidence_page_limit(limit)?;
+            if let Some(cursor) = after {
+                check_evidence_delivery_key(cursor)?;
+                if cursor.tenant_id != tenant_id {
+                    return refused("evidence delivery cursor belongs to another tenant");
+                }
+            }
+            let journal_head = self.tenant_journal_head(tenant_id).await?;
+            let rows = self
+                .list_evidence_deliveries(tenant_id)
+                .await?
+                .into_iter()
+                .filter(|(key, _)| after.is_none_or(|cursor| key > cursor))
+                .take(limit)
+                .collect();
+            Ok(EvidenceDeliveryPage { rows, journal_head })
+        }
+    }
+
+    /// Read one consistent multi-table snapshot cut of `tenant_id`'s evidence state (journal
+    /// high water, records, transitions, deliveries, and continuity roster). PostgreSQL runs
+    /// this inside a single `REPEATABLE READ READ ONLY` transaction using keyset pagination.
+    fn evidence_snapshot_cut(
+        &self,
+        tenant_id: &str,
+    ) -> impl Future<Output = Result<EvidenceSnapshotCut, StoreError>> + Send {
+        async move {
+            check_key(tenant_id, "evidence tenant id")?;
+            let journal_high_water = self.tenant_journal_high_water(tenant_id).await?;
+            let records = self.list_evidence_records(tenant_id).await?;
+            let transitions = self.list_evidence_transitions(tenant_id).await?;
+            let deliveries = self.list_evidence_deliveries(tenant_id).await?;
+            let continuity_roster = self.get_continuity_roster(tenant_id).await?;
+            Ok(EvidenceSnapshotCut {
+                journal_high_water,
+                records,
+                transitions,
+                deliveries,
+                continuity_roster,
+            })
+        }
+    }
+}
+
+/// Gate for keyset-paginated evidence reads: `1..=MAX_EVIDENCE_PAGE_ROWS`.
+pub fn check_evidence_page_limit(limit: usize) -> Result<(), StoreError> {
+    if limit == 0 || limit > MAX_EVIDENCE_PAGE_ROWS {
+        return refused(format!(
+            "evidence page size must be between 1 and {MAX_EVIDENCE_PAGE_ROWS}"
+        ));
+    }
+    Ok(())
+}
+
+/// Gate for an evidence record keyset cursor.
+pub fn check_evidence_record_key(key: &EvidenceRecordKey) -> Result<(), StoreError> {
+    check_key(&key.record_kind, "evidence record kind")?;
+    check_key(&key.record_id, "evidence record id")
 }
 
 /// The gate every implementation applies to a v2 evidence delivery identity before

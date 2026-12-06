@@ -13,7 +13,8 @@ use crate::{
     evidence_contracts::MembershipHandle,
     service::ReadCore,
     trust_evidence::{
-        AreaSelection, all_established, area_sources, declares_unknown_control, map_area,
+        AreaSelection, CrossAppSource, all_established, area_sources, cross_app_area_mappings,
+        declares_unknown_control, map_area_with_cross_app,
     },
     trust_opinion::{
         AreaKey, AreaScope, CachedArea, ParameterSource, TRUST_OPINION_METHOD_ID, TrustAbstention,
@@ -229,6 +230,21 @@ async fn answer<S: Store>(
         .map_err(compute_refused)?
     };
 
+    let cross_app_sources = plan.cross_app_sources.clone();
+    let effective_parameters: Arc<ratahq_engine::trust::parameters::TrustParameters> =
+        if cross_app_sources.is_empty() {
+            Arc::new(governance.parameters().clone())
+        } else {
+            let mut set = governance.parameters().set().clone();
+            let extra = cross_app_area_mappings(&parts.context, &cross_app_sources)
+                .map_err(crate::trust_opinion::TrustComputeError::from)?;
+            set.area_mapping.extend(extra);
+            Arc::new(
+                set.validate()
+                    .map_err(crate::trust_opinion::TrustComputeError::from)?,
+            )
+        };
+
     let key = AreaKey {
         scope: AreaScope {
             tenant: parts.tenant.clone(),
@@ -239,12 +255,15 @@ async fn answer<S: Store>(
         bucket,
         journal_head: head,
         excluded_sources: excluded_sources.clone(),
+        cross_app_sources: cross_app_sources.clone(),
     };
+    let local_subject = frame.subject.clone();
     let area = parts
         .areas
         .get_or_build(key, || {
             let cut = Arc::clone(&cut);
             let governance = Arc::clone(&governance);
+            let effective_parameters = Arc::clone(&effective_parameters);
             let application = parts.application.clone();
             let context = parts.context.clone();
             let platform = parts.platform.clone();
@@ -252,7 +271,15 @@ async fn answer<S: Store>(
                 let built = compute_trust(move || {
                     let excluded: BTreeSet<MembershipHandle> =
                         excluded_sources.into_iter().collect();
-                    let mapped = map_area(
+                    let cross_sources: Vec<CrossAppSource> = cross_app_sources
+                        .into_iter()
+                        .map(|(src_app, src_subject)| CrossAppSource {
+                            application: src_app,
+                            source_subject: src_subject,
+                            local_subject: local_subject.clone(),
+                        })
+                        .collect();
+                    let mapped = map_area_with_cross_app(
                         &cut.records,
                         cut.roster.as_ref(),
                         &AreaSelection {
@@ -264,8 +291,10 @@ async fn answer<S: Store>(
                             excluded_sources: &excluded,
                             cutoff: now,
                         },
+                        &effective_parameters.set().area_mapping,
+                        &cross_sources,
                     )?;
-                    build_area(mapped, governance.parameters(), now)
+                    build_area(mapped, &effective_parameters, now)
                 })
                 .await
                 .map_err(compute_refused)??;
@@ -283,6 +312,7 @@ async fn answer<S: Store>(
     let computed = {
         let area: Arc<CachedArea> = Arc::clone(&area);
         let governance = Arc::clone(&governance);
+        let effective_parameters = Arc::clone(&effective_parameters);
         let target = frame.subject.clone();
         let viewer = frame.viewer.clone();
         let explain = frame.explain;
@@ -291,7 +321,7 @@ async fn answer<S: Store>(
                 Some(viewer) => ViewRequest::Personal(viewer),
                 None => ViewRequest::Community(governance.anchors()),
             };
-            opinion(&area, governance.parameters(), now, &target, view, explain)
+            opinion(&area, &effective_parameters, now, &target, view, explain)
         })
         .await
         .map_err(compute_refused)??
@@ -315,5 +345,24 @@ impl<S: Store> ReadAuthority<S> {
             0,
             crate::contextual_evidence::ContextualEvidence::trust_community_runs,
         )
+    }
+
+    /// Resolve a membership handle's canonical subject id for cross-application tests.
+    #[allow(clippy::unwrap_used)]
+    pub(crate) fn core_identity_subject_for_handle_test(
+        &self,
+        application: &str,
+        handle: &str,
+    ) -> String {
+        let app = ratahq_identity::ApplicationId::new(application.to_owned()).unwrap();
+        let handle: ratahq_identity::MembershipHandle =
+            serde_json::from_value(serde_json::json!(handle)).unwrap();
+        self.core
+            .identity()
+            .membership_by_handle(&app, &handle)
+            .unwrap()
+            .subject
+            .as_str()
+            .to_owned()
     }
 }

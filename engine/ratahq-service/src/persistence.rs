@@ -1135,7 +1135,11 @@ impl<S: Store> ReadAuthority<S> {
                 detail: "history authorization changed its workload during fetch".to_owned(),
             });
         }
+        let keys = crate::authority_rows::integrity_keys(self.core.custody())?;
         let page = fetched.outcome?;
+        for event in &page.events {
+            keys.verify_history_mac(self.operator.as_str(), event)?;
+        }
         Ok(BusinessHistoryPageView {
             events: page.events,
             next_cursor_position: page.next_cursor_position,
@@ -1174,7 +1178,12 @@ impl<S: Store> ReadAuthority<S> {
                 detail: "history detail authorization changed its workload during fetch".to_owned(),
             });
         }
-        fetched.outcome
+        let keys = crate::authority_rows::integrity_keys(self.core.custody())?;
+        let event = fetched.outcome?;
+        if let Some(event) = event.as_ref() {
+            keys.verify_history_mac(self.operator.as_str(), event)?;
+        }
+        Ok(event)
     }
 
     pub fn management_client_inventory(
@@ -1303,18 +1312,22 @@ impl<S: Store> ReadAuthority<S> {
             });
         }
         let replay_cutoff = self.core.client_authority().operation_replay_cutoff(now)?;
-        fetched
+        let keys = crate::authority_rows::integrity_keys(self.core.custody())?;
+        let Some(record) = fetched
             .outcome?
-            .filter(|record| {
-                // An expired row the amortized purge has not reached yet reads as absent.
-                record.created_at_unix_seconds >= replay_cutoff
-                    && record.key.client_id == workload.client_id
-                    && record.key.application_id == workload.application_id
-                    && record.key.tenant_id == workload.tenant_id
-                    && record.key.operation_kind == T::OPERATION_KIND
-            })
-            .map(|record| crate::consumer::decode_operation_view(record.result_bytes))
-            .transpose()
+            .filter(|record| record.created_at_unix_seconds >= replay_cutoff)
+        else {
+            return Ok(None);
+        };
+        keys.verify_receipt_mac(self.operator.as_str(), &record)?;
+        if record.key.client_id != workload.client_id
+            || record.key.application_id != workload.application_id
+            || record.key.tenant_id != workload.tenant_id
+            || record.key.operation_kind != T::OPERATION_KIND
+        {
+            return Ok(None);
+        }
+        crate::consumer::decode_operation_view(record.result_bytes).map(Some)
     }
 
     /// Prepare against this publication, fetch without it, then finalize against a freshly
@@ -3661,6 +3674,8 @@ impl<S: Store> PersistedService<S> {
             // retained history identity and is refused before publication.
             .filter(|original| original.created_at_unix_seconds >= replay_cutoff)
         {
+            let keys = crate::authority_rows::integrity_keys(self.service.core.custody())?;
+            keys.verify_receipt_mac(self.operator.as_str(), &original)?;
             let same_registration_retry =
                 prepared.key().operation_kind.starts_with("registration-")
                     && prepared.fingerprint_with_created_at(original.created_at_unix_seconds)?
@@ -3841,7 +3856,9 @@ impl<S: Store> PersistedService<S> {
                 .map_err(|error| ServiceError::DurableStateUnreadable {
                     detail: error.to_string(),
                 })?;
-            if existing.is_some() {
+            if let Some(existing) = existing {
+                let keys = crate::authority_rows::integrity_keys(self.service.core.custody())?;
+                keys.verify_history_mac(self.operator.as_str(), &existing)?;
                 return Err(ServiceError::ConsumerRefused {
                     code: "idempotency-conflict",
                     detail: format!(
@@ -3862,7 +3879,9 @@ impl<S: Store> PersistedService<S> {
         current_revision: SnapshotRevision,
         candidate_revision: SnapshotRevision,
     ) -> Result<SnapshotRevision, ServiceError> {
-        let operation = &pending.record;
+        let keys = crate::authority_rows::integrity_keys(self.service.core.custody())?;
+        let mut operation = pending.record.clone();
+        operation.receipt_mac = Some(keys.receipt_mac(self.operator.as_str(), &operation));
         // The synchronous domain service does not own the persistence partition or the
         // candidate revision. Bind both at the final write seam so a staged archive cannot be
         // copied into another operator's partition or claim an uncommitted coverage revision.
@@ -3870,6 +3889,13 @@ impl<S: Store> PersistedService<S> {
         if let Some(archive) = history.registration_archive.as_mut() {
             archive.operator_principal = self.operator.to_string();
             archive.coverage_revision = candidate_revision.0;
+        }
+        for event in &mut history.events {
+            event.service_revision = candidate_revision.0;
+            if event.coverage_revision == 0 {
+                event.coverage_revision = candidate_revision.0;
+            }
+            event.history_mac = Some(keys.history_mac(self.operator.as_str(), event)?);
         }
         let mut last_error = String::new();
         // Set once any attempt failed after it may have sent COMMIT.
@@ -3883,7 +3909,7 @@ impl<S: Store> PersistedService<S> {
                         stored,
                         Some(current_revision),
                         Some(OperationCommit {
-                            operation,
+                            operation: &operation,
                             prune_before_unix_seconds: pending.prune_before_unix_seconds,
                             records: &pending.records,
                             expected_record_count: pending.expected_record_count,
@@ -3901,7 +3927,7 @@ impl<S: Store> PersistedService<S> {
                     return self
                         .reconcile_existing_operation(
                             (stored, rows),
-                            operation,
+                            &operation,
                             original.as_ref(),
                             current_revision,
                             candidate_revision,
@@ -3965,7 +3991,7 @@ impl<S: Store> PersistedService<S> {
             });
             match (observed_operation, observed_snapshot) {
                 (Ok(Some(original)), Ok(Some(found)))
-                    if original == *operation
+                    if original == operation
                         && found.revision == candidate_revision
                         && found.snapshot.snapshot_bytes == stored.snapshot_bytes =>
                 {
@@ -4024,6 +4050,8 @@ impl<S: Store> PersistedService<S> {
         candidate_revision: SnapshotRevision,
         revision: SnapshotRevision,
     ) -> Result<SnapshotRevision, ServiceError> {
+        let keys = crate::authority_rows::integrity_keys(self.service.core.custody())?;
+        keys.verify_receipt_mac(self.operator.as_str(), original)?;
         if original != operation {
             return Err(ServiceError::PersistenceConflict {
                 detail: "the immutable operation row differs from the staged exact replay"
@@ -4910,6 +4938,580 @@ mod verifier_predecessor_tests {
         assert_eq!(
             verifier_predecessor(&format!("{}1", "0".repeat(63))),
             Some("0".repeat(64))
+        );
+    }
+}
+
+#[cfg(test)]
+mod multi_page_token_movement_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use crate::test_fixtures::{
+        ATTEMPT, MANAGEMENT_CLIENT, MANAGEMENT_KEY, MANAGEMENT_SEED, NOW, OPERATOR, assertion,
+        config, initial_management_authority, plan,
+    };
+    use ratahq_store::{
+        AuthorityEntityPage, AuthoritySnapshot, AuthoritySnapshotLimits, AuthoritySnapshotRead,
+        AuthorityStartProbe, AuthorityTokenPage, ContributionLedgerStore, EvidenceV2Store,
+        InMemoryStore, ServiceStateStore,
+    };
+    use std::sync::Mutex;
+
+    struct MovingState {
+        views: Vec<AuthoritySnapshot>,
+        current: usize,
+        moves_remaining: usize,
+        tokens: Vec<TokenRow>,
+        page2_calls: usize,
+    }
+
+    #[derive(Clone)]
+    struct MultiPageTokenMovingStore {
+        inner: InMemoryStore,
+        state: Arc<Mutex<MovingState>>,
+    }
+
+    impl ServiceStateStore for MultiPageTokenMovingStore {
+        async fn get_service_snapshot(
+            &self,
+            _operator: &ratahq_engine::OperatorPrincipal,
+        ) -> Result<Option<ratahq_store::StoredServiceSnapshot>, StoreError> {
+            let guard = self.state.lock().unwrap();
+            Ok(guard.views[guard.current].head.clone())
+        }
+
+        async fn commit_authority(
+            &self,
+            operator: &ratahq_engine::OperatorPrincipal,
+            commit: AuthorityCommit<'_>,
+        ) -> Result<AtomicServiceOperationOutcome, StoreError> {
+            self.inner.commit_authority(operator, commit).await
+        }
+
+        async fn authority_entities_page(
+            &self,
+            _operator: &ratahq_engine::OperatorPrincipal,
+            after: Option<&ratahq_store::EntityKey>,
+            limit: usize,
+        ) -> Result<AuthorityEntityPage, StoreError> {
+            let guard = self.state.lock().unwrap();
+            let view = &guard.views[guard.current];
+            let rows = view
+                .entities
+                .iter()
+                .filter(|row| after.is_none_or(|key| row.key() > *key))
+                .take(limit)
+                .cloned()
+                .collect();
+            Ok(AuthorityEntityPage {
+                rows,
+                revision: view.head.as_ref().map(|head| head.revision),
+            })
+        }
+
+        async fn authority_tokens_page(
+            &self,
+            _operator: &ratahq_engine::OperatorPrincipal,
+            after: Option<&str>,
+            limit: usize,
+        ) -> Result<AuthorityTokenPage, StoreError> {
+            let mut guard = self.state.lock().unwrap();
+            if after.is_some() {
+                guard.page2_calls += 1;
+                if guard.moves_remaining > 0 && guard.current + 1 < guard.views.len() {
+                    guard.moves_remaining -= 1;
+                    guard.current += 1;
+                }
+            }
+            let revision = guard.views[guard.current]
+                .head
+                .as_ref()
+                .map(|head| head.revision);
+            let rows = guard
+                .tokens
+                .iter()
+                .filter(|row| after.is_none_or(|cursor| row.verifier.as_str() > cursor))
+                .take(limit)
+                .cloned()
+                .collect();
+            Ok(AuthorityTokenPage { rows, revision })
+        }
+
+        async fn authority_snapshot(
+            &self,
+            operator: &ratahq_engine::OperatorPrincipal,
+            limits: AuthoritySnapshotLimits,
+        ) -> Result<AuthoritySnapshotRead, StoreError> {
+            self.inner.authority_snapshot(operator, limits).await
+        }
+
+        async fn authority_start_probe(
+            &self,
+            _operator: &ratahq_engine::OperatorPrincipal,
+        ) -> Result<AuthorityStartProbe, StoreError> {
+            Ok(AuthorityStartProbe::default())
+        }
+
+        async fn get_operation(
+            &self,
+            operator: &ratahq_engine::OperatorPrincipal,
+            key: &ratahq_store::OperationKey,
+        ) -> Result<Option<OperationRecord>, StoreError> {
+            self.inner.get_operation(operator, key).await
+        }
+
+        async fn get_operation_by_id(
+            &self,
+            operator: &ratahq_engine::OperatorPrincipal,
+            operation_id: &str,
+        ) -> Result<Option<OperationRecord>, StoreError> {
+            self.inner.get_operation_by_id(operator, operation_id).await
+        }
+
+        async fn business_history(
+            &self,
+            operator: &ratahq_engine::OperatorPrincipal,
+            query: &ratahq_store::BusinessHistoryQuery,
+        ) -> Result<ratahq_store::BusinessHistoryPage, StoreError> {
+            self.inner.business_history(operator, query).await
+        }
+
+        async fn business_history_detail(
+            &self,
+            operator: &ratahq_engine::OperatorPrincipal,
+            scope: &ratahq_store::HistoryScope,
+            event_id: &str,
+            retention_before_unix_seconds: u64,
+        ) -> Result<Option<ratahq_store::BusinessHistoryEvent>, StoreError> {
+            self.inner
+                .business_history_detail(operator, scope, event_id, retention_before_unix_seconds)
+                .await
+        }
+
+        async fn get_registration_archive(
+            &self,
+            operator: &ratahq_engine::OperatorPrincipal,
+            request_id: &str,
+        ) -> Result<Option<ratahq_store::RegistrationArchiveRecord>, StoreError> {
+            self.inner
+                .get_registration_archive(operator, request_id)
+                .await
+        }
+
+        async fn registration_archives(
+            &self,
+            operator: &ratahq_engine::OperatorPrincipal,
+            application_id: &str,
+            key_id: &str,
+            verifying_key: &[u8; 32],
+        ) -> Result<Vec<ratahq_store::RegistrationArchiveRecord>, StoreError> {
+            self.inner
+                .registration_archives(operator, application_id, key_id, verifying_key)
+                .await
+        }
+
+        async fn put_status_challenge(
+            &self,
+            operator: &ratahq_engine::OperatorPrincipal,
+            challenge: &ratahq_store::StatusChallengeRecord,
+        ) -> Result<(), StoreError> {
+            self.inner.put_status_challenge(operator, challenge).await
+        }
+
+        async fn consume_status_challenge(
+            &self,
+            operator: &ratahq_engine::OperatorPrincipal,
+            challenge_id: &str,
+            now_unix_seconds: u64,
+        ) -> Result<Option<ratahq_store::StatusChallengeRecord>, StoreError> {
+            self.inner
+                .consume_status_challenge(operator, challenge_id, now_unix_seconds)
+                .await
+        }
+
+        async fn get_status_challenge(
+            &self,
+            operator: &ratahq_engine::OperatorPrincipal,
+            challenge_id: &str,
+        ) -> Result<Option<ratahq_store::StatusChallengeRecord>, StoreError> {
+            self.inner
+                .get_status_challenge(operator, challenge_id)
+                .await
+        }
+
+        async fn put_subject_session(
+            &self,
+            operator: &ratahq_engine::OperatorPrincipal,
+            session: &ratahq_store::SubjectSessionRecord,
+        ) -> Result<(), StoreError> {
+            self.inner.put_subject_session(operator, session).await
+        }
+
+        async fn get_subject_session(
+            &self,
+            operator: &ratahq_engine::OperatorPrincipal,
+            verifier: &str,
+        ) -> Result<Option<ratahq_store::SubjectSessionRecord>, StoreError> {
+            self.inner.get_subject_session(operator, verifier).await
+        }
+
+        async fn touch_subject_session(
+            &self,
+            operator: &ratahq_engine::OperatorPrincipal,
+            verifier: &str,
+            last_used_at_unix_seconds: u64,
+        ) -> Result<bool, StoreError> {
+            self.inner
+                .touch_subject_session(operator, verifier, last_used_at_unix_seconds)
+                .await
+        }
+
+        async fn revoke_subject_session(
+            &self,
+            operator: &ratahq_engine::OperatorPrincipal,
+            verifier: &str,
+            reason: &str,
+            now_unix_seconds: u64,
+        ) -> Result<bool, StoreError> {
+            self.inner
+                .revoke_subject_session(operator, verifier, reason, now_unix_seconds)
+                .await
+        }
+
+        async fn revoke_subject_session_family(
+            &self,
+            operator: &ratahq_engine::OperatorPrincipal,
+            family: &str,
+            reason: &str,
+            now_unix_seconds: u64,
+        ) -> Result<u64, StoreError> {
+            self.inner
+                .revoke_subject_session_family(operator, family, reason, now_unix_seconds)
+                .await
+        }
+
+        async fn purge_subject_sessions(
+            &self,
+            operator: &ratahq_engine::OperatorPrincipal,
+            before_unix_seconds: u64,
+        ) -> Result<u64, StoreError> {
+            self.inner
+                .purge_subject_sessions(operator, before_unix_seconds)
+                .await
+        }
+    }
+
+    impl ContributionLedgerStore for MultiPageTokenMovingStore {
+        async fn contribution_projection(
+            &self,
+            operator: &ratahq_engine::OperatorPrincipal,
+            query: &ratahq_store::ContributionProjectionQuery,
+        ) -> Result<ratahq_store::ContributionProjectionPage, StoreError> {
+            self.inner.contribution_projection(operator, query).await
+        }
+
+        async fn list_contribution_records(
+            &self,
+            operator: &ratahq_engine::OperatorPrincipal,
+        ) -> Result<Vec<ratahq_store::StoredContributionRecord>, StoreError> {
+            self.inner.list_contribution_records(operator).await
+        }
+
+        async fn contribution_chain_head(
+            &self,
+            operator: &ratahq_engine::OperatorPrincipal,
+        ) -> Result<Option<ContributionChainHead>, StoreError> {
+            self.inner.contribution_chain_head(operator).await
+        }
+
+        async fn latest_contribution_record(
+            &self,
+            operator: &ratahq_engine::OperatorPrincipal,
+            kind: ContributionRecordKind,
+            record_key: &str,
+        ) -> Result<Option<ratahq_store::StoredContributionRecord>, StoreError> {
+            self.inner
+                .latest_contribution_record(operator, kind, record_key)
+                .await
+        }
+
+        async fn first_contribution_record_in_scope(
+            &self,
+            operator: &ratahq_engine::OperatorPrincipal,
+            kind: ContributionRecordKind,
+            scope_key: &str,
+        ) -> Result<Option<ratahq_store::StoredContributionRecord>, StoreError> {
+            self.inner
+                .first_contribution_record_in_scope(operator, kind, scope_key)
+                .await
+        }
+
+        async fn contribution_scope_claims(
+            &self,
+            operator: &ratahq_engine::OperatorPrincipal,
+            scope_key: &str,
+            limit: u16,
+        ) -> Result<Vec<ratahq_store::StoredContributionRecord>, StoreError> {
+            self.inner
+                .contribution_scope_claims(operator, scope_key, limit)
+                .await
+        }
+    }
+
+    impl EvidenceV2Store for MultiPageTokenMovingStore {
+        async fn put_evidence_record(
+            &self,
+            envelope: &ratahq_store::EvidenceRecordEnvelope,
+        ) -> Result<ratahq_store::EvidencePutOutcome, StoreError> {
+            self.inner.put_evidence_record(envelope).await
+        }
+
+        async fn get_evidence_record(
+            &self,
+            tenant_id: &str,
+            record_kind: &str,
+            record_id: &str,
+        ) -> Result<Option<ratahq_store::StoredEvidenceRecord>, StoreError> {
+            self.inner
+                .get_evidence_record(tenant_id, record_kind, record_id)
+                .await
+        }
+
+        async fn list_evidence_records(
+            &self,
+            tenant_id: &str,
+        ) -> Result<Vec<ratahq_store::StoredEvidenceRecord>, StoreError> {
+            self.inner.list_evidence_records(tenant_id).await
+        }
+
+        async fn list_evidence_record_coordinates(
+            &self,
+            tenant_id: &str,
+        ) -> Result<Vec<ratahq_store::StoredEvidenceRecordCoordinate>, StoreError> {
+            self.inner.list_evidence_record_coordinates(tenant_id).await
+        }
+
+        async fn put_evidence_transition(
+            &self,
+            envelope: &ratahq_store::EvidenceTransitionEnvelope,
+        ) -> Result<ratahq_store::EvidencePutOutcome, StoreError> {
+            self.inner.put_evidence_transition(envelope).await
+        }
+
+        async fn get_evidence_transition(
+            &self,
+            tenant_id: &str,
+            transition_id: &str,
+        ) -> Result<Option<ratahq_store::StoredEvidenceTransition>, StoreError> {
+            self.inner
+                .get_evidence_transition(tenant_id, transition_id)
+                .await
+        }
+
+        async fn list_evidence_transitions(
+            &self,
+            tenant_id: &str,
+        ) -> Result<Vec<ratahq_store::StoredEvidenceTransition>, StoreError> {
+            self.inner.list_evidence_transitions(tenant_id).await
+        }
+
+        async fn list_evidence_transition_coordinates(
+            &self,
+            tenant_id: &str,
+        ) -> Result<Vec<ratahq_store::StoredEvidenceTransitionCoordinate>, StoreError> {
+            self.inner
+                .list_evidence_transition_coordinates(tenant_id)
+                .await
+        }
+
+        async fn erase_evidence_record(
+            &self,
+            request: &ratahq_store::EvidenceErasureRequest,
+        ) -> Result<(), StoreError> {
+            self.inner.erase_evidence_record(request).await
+        }
+
+        async fn get_evidence_delivery(
+            &self,
+            delivery: &ratahq_store::EvidenceDeliveryKey,
+        ) -> Result<Option<String>, StoreError> {
+            self.inner.get_evidence_delivery(delivery).await
+        }
+
+        async fn list_evidence_deliveries(
+            &self,
+            tenant_id: &str,
+        ) -> Result<std::collections::BTreeMap<ratahq_store::EvidenceDeliveryKey, String>, StoreError>
+        {
+            self.inner.list_evidence_deliveries(tenant_id).await
+        }
+
+        async fn put_continuity_roster(
+            &self,
+            tenant_id: &str,
+            roster: &ratahq_store::SealedContinuityRoster,
+            expected: Option<SnapshotRevision>,
+        ) -> Result<SnapshotRevision, StoreError> {
+            self.inner
+                .put_continuity_roster(tenant_id, roster, expected)
+                .await
+        }
+
+        async fn get_continuity_roster(
+            &self,
+            tenant_id: &str,
+        ) -> Result<Option<ratahq_store::StoredContinuityRoster>, StoreError> {
+            self.inner.get_continuity_roster(tenant_id).await
+        }
+
+        async fn tenant_journal(
+            &self,
+            tenant_id: &str,
+            after_tenant_sequence: u64,
+            limit: usize,
+        ) -> Result<Vec<ratahq_store::TenantJournalRecord>, StoreError> {
+            self.inner
+                .tenant_journal(tenant_id, after_tenant_sequence, limit)
+                .await
+        }
+
+        async fn tenant_journal_high_water(&self, tenant_id: &str) -> Result<u64, StoreError> {
+            self.inner.tenant_journal_high_water(tenant_id).await
+        }
+
+        async fn tenant_journal_head(&self, tenant_id: &str) -> Result<u64, StoreError> {
+            self.inner.tenant_journal_head(tenant_id).await
+        }
+    }
+
+    async fn snapshot_of(
+        store: &InMemoryStore,
+        operator: &ratahq_engine::OperatorPrincipal,
+    ) -> AuthoritySnapshot {
+        match store
+            .authority_snapshot(
+                operator,
+                AuthoritySnapshotLimits {
+                    max_entity_rows: u64::MAX,
+                    max_token_rows: u64::MAX,
+                },
+            )
+            .await
+            .unwrap()
+        {
+            AuthoritySnapshotRead::Complete(snapshot) => snapshot,
+            other => panic!("unexpected snapshot read: {other:?}"),
+        }
+    }
+
+    /// Regression test: store revision movement between token page 1 (`after == None`, full
+    /// `START_PAGE_ROWS` page) and token page 2 (`after == Some(..)`) during
+    /// [`PersistedService::start`] restarts from the newer head and succeeds once settled, and
+    /// refuses `store-moved` after [`MAX_AUTHORITY_LOAD_ATTEMPTS`] consecutive moves.
+    #[tokio::test]
+    async fn start_restarts_and_refuses_when_revision_moves_between_token_page_1_and_page_2() {
+        let store = InMemoryStore::new_with_clock(NOW);
+        let operator = ratahq_engine::OperatorPrincipal::new(OPERATOR).unwrap();
+        let mut service = PersistedService::start(config(), store.clone())
+            .await
+            .unwrap();
+        service
+            .genesis(plan(), AttemptId::new(ATTEMPT).unwrap(), UnixSeconds(NOW))
+            .await
+            .unwrap();
+        let mut authority = initial_management_authority();
+        authority.retention_policy.max_live_tokens_per_client = 2_048;
+        service
+            .commit(|owner| owner.install_initial_management_authority(authority))
+            .await
+            .unwrap();
+
+        let mut views = Vec::new();
+        for index in 0..4 {
+            let jwt = assertion(
+                MANAGEMENT_CLIENT,
+                MANAGEMENT_KEY,
+                MANAGEMENT_SEED,
+                &format!("multi-page-token-jti-{index}"),
+            );
+            service
+                .exchange_client_assertion(
+                    crate::client_auth::ClientAssertionRequest {
+                        client_id: MANAGEMENT_CLIENT,
+                        client_assertion_type: crate::client_auth::CLIENT_ASSERTION_TYPE,
+                        client_assertion: &jwt,
+                    },
+                    crate::client_auth::TokenEntropy::from_csprng([10 + index as u8; 32]).unwrap(),
+                    NOW,
+                )
+                .await
+                .unwrap();
+            views.push(snapshot_of(&store, &operator).await);
+        }
+        drop(service);
+
+        let template = views[0].tokens[0].clone();
+        let keys = crate::authority_integrity::AuthorityIntegrityKeys::from_secret(&[0xa1; 32]);
+        let tokens: Vec<TokenRow> = (0..=START_PAGE_ROWS)
+            .map(|index| {
+                let mut row = template.clone();
+                row.verifier = format!("{index:064x}");
+                row.issued_revision = views[0].head.as_ref().unwrap().revision;
+                row.row_mac = keys.token_mac(OPERATOR, &row);
+                row
+            })
+            .collect();
+
+        // Case 1: revision moves once between token page 1 and token page 2; start restarts and
+        // loads cleanly at the newer revision.
+        let single_move = MultiPageTokenMovingStore {
+            inner: store.clone(),
+            state: Arc::new(Mutex::new(MovingState {
+                views: views.clone(),
+                current: 0,
+                moves_remaining: 1,
+                tokens: tokens.clone(),
+                page2_calls: 0,
+            })),
+        };
+        let started = PersistedService::start(config(), single_move.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            started.revision(),
+            views[1].head.as_ref().map(|head| head.revision)
+        );
+        assert_eq!(single_move.state.lock().unwrap().page2_calls, 2);
+        drop(started);
+
+        // Case 2: revision moves between token page 1 and token page 2 on every attempt;
+        // start refuses with `store-moved` after MAX_AUTHORITY_LOAD_ATTEMPTS.
+        let persistent_move = MultiPageTokenMovingStore {
+            inner: store,
+            state: Arc::new(Mutex::new(MovingState {
+                views,
+                current: 0,
+                moves_remaining: MAX_AUTHORITY_LOAD_ATTEMPTS,
+                tokens,
+                page2_calls: 0,
+            })),
+        };
+        let error = PersistedService::start(config(), persistent_move.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                ServiceError::AuthorityRowsRefused {
+                    check: "store-moved",
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+        assert_eq!(
+            persistent_move.state.lock().unwrap().page2_calls,
+            MAX_AUTHORITY_LOAD_ATTEMPTS
         );
     }
 }

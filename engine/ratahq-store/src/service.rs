@@ -45,6 +45,10 @@ pub struct OperationRecord {
     pub created_at_unix_seconds: u64,
     /// Exact canonical result bytes. Result meaning and decoding remain service-owned.
     pub result_bytes: Vec<u8>,
+    /// Service-computed 32-byte HMAC over the operation receipt fields. Stored in `receipt_mac`
+    /// and never serialized onto consumer wire responses.
+    #[serde(skip)]
+    pub receipt_mac: Option<[u8; 32]>,
 }
 
 /// The scope in which a committed business event may be read.  Scopes are structural
@@ -198,6 +202,10 @@ pub struct BusinessHistoryEvent {
     pub service_revision: u64,
     #[serde(default)]
     pub event_position: u64,
+    /// Service-computed 32-byte HMAC over the business history row fields. Stored in
+    /// `history_mac` and never serialized into the event JSONB or HTTP responses.
+    #[serde(skip)]
+    pub history_mac: Option<[u8; 32]>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

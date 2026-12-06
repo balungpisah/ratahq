@@ -139,6 +139,14 @@ pub(super) fn compute_state_coordinates(
     transitions: &[ratahq_store::StoredEvidenceTransitionCoordinate],
     deliveries: &BTreeMap<EvidenceDeliveryKey, String>,
 ) -> Result<StateCoordinates, EvidencePersistenceError> {
+    if deliveries.len() != records.len() + transitions.len() {
+        return Err(corrupt(format!(
+            "stored evidence delivery bindings count ({}) disagrees with records ({}) + transitions ({})",
+            deliveries.len(),
+            records.len(),
+            transitions.len()
+        )));
+    }
     let mut record_coordinates: Vec<(String, String, String, u64, String, Option<String>)> =
         Vec::with_capacity(records.len());
     let mut transition_coordinates: Vec<(String, String)> = Vec::with_capacity(transitions.len());
@@ -399,10 +407,11 @@ pub async fn publish_continuity_roster<S: EvidenceV2Store>(
         .get_continuity_roster(wire.content.tenant_id.as_str())
         .await?;
     let expected = stored.as_ref().map(|row| row.revision);
-    if let Some(current) = open_continuity_roster(store, keys, &wire.content.tenant_id).await?
-        && wire.content.roster_version <= current.content.roster_version
-    {
-        return Err(EvidencePersistenceError::RosterVersionRefused);
+    if let Some(row) = &stored {
+        let current = decode_and_verify_stored_roster(keys, row)?;
+        if wire.content.roster_version <= current.content.roster_version {
+            return Err(EvidencePersistenceError::RosterVersionRefused);
+        }
     }
     let roster_bytes = serde_json::to_vec(&wire).map_err(serialization_error)?;
     store
@@ -418,20 +427,69 @@ pub async fn publish_continuity_roster<S: EvidenceV2Store>(
     Ok(())
 }
 
-/// Read one tenant's sealed canonical continuity roster, re-authenticating its governor
-/// signature and re-checking its schema, content digest, and handle uniqueness. Returns `None`
-/// when the tenant has no roster. Governance-internal: the roster discloses the full handle
-/// partition, so it is not a public surface — callers outside this crate answer through the
-/// counts-only [`shared_control_budget`] instead.
+/// Bind a stored continuity roster to the latest journaled `ContinuityRosterReplaced`
+/// `roster_sha256` (R5 C5), catching stale, rolled-back, or unjournaled roster rows.
+pub(crate) fn verify_continuity_roster_freshness(
+    stored: Option<&StoredContinuityRoster>,
+    latest_journaled_sha256: Option<&str>,
+) -> Result<(), EvidencePersistenceError> {
+    match (stored, latest_journaled_sha256) {
+        (None, None) => Ok(()),
+        (None, Some(expected)) => Err(corrupt(format!(
+            "journal records continuity roster {expected} with no stored row"
+        ))),
+        (Some(_), None) => Err(corrupt(
+            "stored continuity roster has no journal event".to_owned(),
+        )),
+        (Some(row), Some(expected)) => {
+            let actual = bytes_sha256(&row.roster.roster_bytes);
+            if actual != expected {
+                return Err(corrupt(format!(
+                    "stored continuity roster digest {actual} disagrees with latest journaled \
+                     roster_sha256 {expected}"
+                )));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Read one tenant's sealed canonical continuity roster and verify its freshness against a
+/// caller-supplied journal witness `latest_journaled_sha256`, re-authenticating its governor
+/// signature and re-checking its schema, content digest, and handle uniqueness.
+pub(crate) async fn open_continuity_roster_with_witness<S: EvidenceV2Store>(
+    store: &S,
+    keys: &EvidenceKeyRegistry,
+    tenant_id: &TenantId,
+    latest_journaled_sha256: Option<&str>,
+) -> Result<Option<CanonicalContinuityRosterWire>, EvidencePersistenceError> {
+    let stored = store.get_continuity_roster(tenant_id.as_str()).await?;
+    verify_continuity_roster_freshness(stored.as_ref(), latest_journaled_sha256)?;
+    let Some(stored) = stored else {
+        return Ok(None);
+    };
+    Ok(Some(decode_and_verify_stored_roster(keys, &stored)?))
+}
+
+/// Read one tenant's sealed canonical continuity roster, binding its freshness to the latest
+/// journaled `roster_sha256` (R5 C5), re-authenticating its governor signature and re-checking
+/// its schema, content digest, and handle uniqueness. Returns `None` when the tenant has no
+/// roster. Governance-internal: the roster discloses the full handle partition, so it is not a
+/// public surface — callers outside this crate answer through the counts-only
+/// [`shared_control_budget`] instead.
 pub(crate) async fn open_continuity_roster<S: EvidenceV2Store>(
     store: &S,
     keys: &EvidenceKeyRegistry,
     tenant_id: &TenantId,
 ) -> Result<Option<CanonicalContinuityRosterWire>, EvidencePersistenceError> {
-    let Some(stored) = store.get_continuity_roster(tenant_id.as_str()).await? else {
-        return Ok(None);
-    };
-    Ok(Some(decode_and_verify_stored_roster(keys, &stored)?))
+    let witnesses = read_journal_witnesses(store, tenant_id).await?;
+    open_continuity_roster_with_witness(
+        store,
+        keys,
+        tenant_id,
+        witnesses.latest_roster_sha256.as_deref(),
+    )
+    .await
 }
 
 /// Answer only *how many* distinct influence budgets a set of handles occupies. Any handle that

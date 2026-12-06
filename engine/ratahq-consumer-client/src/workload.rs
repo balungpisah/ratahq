@@ -84,6 +84,18 @@ impl ConsumerClient {
         self.get_with_retry(&url).await
     }
 
+    /// Issue a first-binding invitation for an unclaimed membership in this application.
+    /// The body carries `{created_at_unix_seconds}` and idempotency stays in its header.
+    pub async fn issue_membership_invitation(
+        &self,
+        handle: &str,
+        body: &Value,
+        idempotency: Option<&str>,
+    ) -> Result<Value, Error> {
+        let url = endpoints::membership_invitations_url(&self.origin, handle)?;
+        self.post_url(&url, body, idempotency, None, None).await
+    }
+
     /// Sign one evidence record with this client's credential and submit it. `unsigned` is
     /// `{kind, content, provenance, authority, protected_references, retention}`; the
     /// `Idempotency-Key` is the content's own `envelope.idempotency_key`.
@@ -201,7 +213,7 @@ impl ConsumerClient {
     /// manifest governor are service-held governed configuration.
     pub async fn derive_passport_reliability(&self, body: &Value) -> Result<Value, Error> {
         let url = endpoints::passport_reliability_derivation_url(&self.origin)?;
-        self.post_url(&url, body, None, None, None).await
+        self.post_read_url(&url, body).await
     }
 
     /// Project Contextual Passport v2 room moderation. The body is
@@ -209,7 +221,7 @@ impl ConsumerClient {
     /// catalog-owned, and the grouping must name the caller's own tenant/application/room.
     pub async fn project_passport_room_moderation(&self, body: &Value) -> Result<Value, Error> {
         let url = endpoints::passport_room_moderation_url(&self.origin)?;
-        self.post_url(&url, body, None, None, None).await
+        self.post_read_url(&url, body).await
     }
 
     pub async fn get_passport_projection(&self, query: &PassportQuery<'_>) -> Result<Value, Error> {

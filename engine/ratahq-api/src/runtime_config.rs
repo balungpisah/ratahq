@@ -696,7 +696,8 @@ fn decode_secret(value: &str, label: &'static str) -> Result<[u8; 32], RuntimeCo
         return Err(secret_error(label));
     }
     let mut output = [0_u8; 32];
-    for (index, pair) in value.as_bytes().chunks_exact(2).enumerate() {
+    let (chunks, _) = value.as_bytes().as_chunks::<2>();
+    for (index, pair) in chunks.iter().enumerate() {
         let high = decode_nibble(pair[0]).ok_or_else(|| secret_error(label))?;
         let low = decode_nibble(pair[1]).ok_or_else(|| secret_error(label))?;
         output[index] = (high << 4) | low;

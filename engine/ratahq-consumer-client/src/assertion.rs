@@ -142,6 +142,31 @@ impl AssertionBearer {
         self.get_once(client_id, assertion, &url).await
     }
 
+    /// Issue a first-binding invitation for an unclaimed membership with the supplied assertion.
+    pub async fn issue_membership_invitation(
+        &self,
+        client_id: &str,
+        assertion: &str,
+        handle: &str,
+        body: &Value,
+        idempotency: Option<&str>,
+    ) -> Result<Value, Error> {
+        let url = endpoints::membership_invitations_url(&self.origin, handle)?;
+        let key = write_key(idempotency)?;
+        self.post_once(
+            client_id,
+            assertion,
+            &url,
+            body,
+            PostHeaders {
+                idempotency_key: Some(&key),
+                expected_epoch: None,
+                owner_presentation_grant_id: None,
+            },
+        )
+        .await
+    }
+
     /// Submit an evidence record signed where the seed lives (see
     /// [`SignedEvidence::from_signed_record`]). One exchange, one request, no retry.
     pub async fn submit_evidence_record(
@@ -195,6 +220,16 @@ impl AssertionBearer {
         .await
     }
 
+    /// `GET /api/v1/evidence/platform-handle` with a caller-supplied assertion.
+    pub async fn get_platform_handle(
+        &self,
+        client_id: &str,
+        assertion: &str,
+    ) -> Result<Value, Error> {
+        let url = endpoints::evidence_platform_handle_url(&self.origin)?;
+        self.get_once(client_id, assertion, &url).await
+    }
+
     pub async fn get_dispute_state(
         &self,
         client_id: &str,
@@ -213,6 +248,133 @@ impl AssertionBearer {
     ) -> Result<Value, Error> {
         let url = endpoints::passport_projection_url(&self.origin, query)?;
         self.get_once(client_id, assertion, &url).await
+    }
+
+    /// Register a standalone owner presentation grant using a caller-supplied assertion.
+    pub async fn register_owner_presentation_grant(
+        &self,
+        client_id: &str,
+        assertion: &str,
+        body: &Value,
+        owner_presentation_grant_id: &str,
+        idempotency: Option<&str>,
+    ) -> Result<Value, Error> {
+        crate::validate::validate_idempotency_key(owner_presentation_grant_id)
+            .map_err(|_| Error::InvalidProjectionBinding)?;
+        let url = endpoints::passport_grants_url(&self.origin)?;
+        let key = write_key(idempotency)?;
+        self.post_once(
+            client_id,
+            assertion,
+            &url,
+            body,
+            PostHeaders {
+                idempotency_key: Some(&key),
+                expected_epoch: None,
+                owner_presentation_grant_id: Some(owner_presentation_grant_id),
+            },
+        )
+        .await
+    }
+
+    /// Read one owner presentation grant for a membership using a caller-supplied assertion.
+    pub async fn inspect_owner_presentation_grant(
+        &self,
+        client_id: &str,
+        assertion: &str,
+        owner_presentation_grant_id: &str,
+        subject: &str,
+    ) -> Result<Value, Error> {
+        let mut url =
+            endpoints::passport_grant_url(&self.origin, owner_presentation_grant_id, None)?;
+        url.query_pairs_mut().append_pair("subject", subject);
+        self.get_once(client_id, assertion, &url).await
+    }
+
+    /// Withdraw one owner presentation grant using a caller-supplied assertion.
+    pub async fn withdraw_owner_presentation_grant(
+        &self,
+        client_id: &str,
+        assertion: &str,
+        body: &Value,
+        owner_presentation_grant_id: &str,
+        idempotency: Option<&str>,
+    ) -> Result<Value, Error> {
+        self.post_owner_grant_lifecycle(
+            client_id,
+            assertion,
+            "withdraw",
+            body,
+            owner_presentation_grant_id,
+            idempotency,
+        )
+        .await
+    }
+
+    /// Supersede one owner presentation grant using a caller-supplied assertion.
+    pub async fn supersede_owner_presentation_grant(
+        &self,
+        client_id: &str,
+        assertion: &str,
+        body: &Value,
+        owner_presentation_grant_id: &str,
+        idempotency: Option<&str>,
+    ) -> Result<Value, Error> {
+        self.post_owner_grant_lifecycle(
+            client_id,
+            assertion,
+            "supersede",
+            body,
+            owner_presentation_grant_id,
+            idempotency,
+        )
+        .await
+    }
+
+    /// Narrow one owner presentation grant using a caller-supplied assertion.
+    pub async fn narrow_owner_presentation_grant(
+        &self,
+        client_id: &str,
+        assertion: &str,
+        body: &Value,
+        owner_presentation_grant_id: &str,
+        idempotency: Option<&str>,
+    ) -> Result<Value, Error> {
+        self.post_owner_grant_lifecycle(
+            client_id,
+            assertion,
+            "narrow",
+            body,
+            owner_presentation_grant_id,
+            idempotency,
+        )
+        .await
+    }
+
+    async fn post_owner_grant_lifecycle(
+        &self,
+        client_id: &str,
+        assertion: &str,
+        action: &str,
+        body: &Value,
+        owner_presentation_grant_id: &str,
+        idempotency: Option<&str>,
+    ) -> Result<Value, Error> {
+        let url =
+            endpoints::passport_grant_url(&self.origin, owner_presentation_grant_id, Some(action))?;
+        let key = write_key(idempotency)?;
+        self.post_once(
+            client_id,
+            assertion,
+            &url,
+            body,
+            PostHeaders {
+                idempotency_key: Some(&key),
+                expected_epoch: None,
+                owner_presentation_grant_id: Some(owner_presentation_grant_id),
+            },
+        )
+        .await
     }
 
     /// Read the authenticated workload's committed business history. One supplied assertion is

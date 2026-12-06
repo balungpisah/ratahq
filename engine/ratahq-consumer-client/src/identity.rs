@@ -79,6 +79,107 @@ impl ConsumerClient {
         self.post_url(&url, body, idempotency, None, None).await
     }
 
+    /// Complete a begun identity recovery after its quarantine period.
+    pub async fn complete_identity_recovery(
+        &self,
+        subject: &str,
+        body: &Value,
+        idempotency: Option<&str>,
+    ) -> Result<Value, Error> {
+        let url = endpoints::identity_url(
+            &self.origin,
+            &[
+                "persons",
+                identity_segment(subject)?,
+                "recovery",
+                "complete",
+            ],
+        )?;
+        self.post_url(&url, body, idempotency, None, None).await
+    }
+
+    /// Register an OIDC provider route for one application within the manager's tenant.
+    pub async fn register_provider_route(
+        &self,
+        application_id: &str,
+        body: &Value,
+        idempotency: Option<&str>,
+    ) -> Result<Value, Error> {
+        crate::validate::validate_consumer_identifier(application_id)
+            .map_err(|_| Error::InvalidApplicationId)?;
+        let url = endpoints::identity_url(
+            &self.origin,
+            &["applications", application_id, "provider-routes"],
+        )?;
+        self.post_url(&url, body, idempotency, None, None).await
+    }
+
+    /// Read one registered OIDC provider route for an application.
+    pub async fn get_provider_route(
+        &self,
+        application_id: &str,
+        route: &str,
+    ) -> Result<Value, Error> {
+        crate::validate::validate_consumer_identifier(application_id)
+            .map_err(|_| Error::InvalidApplicationId)?;
+        let url = endpoints::identity_url(
+            &self.origin,
+            &[
+                "applications",
+                application_id,
+                "provider-routes",
+                identity_segment(route)?,
+            ],
+        )?;
+        self.get_with_retry(&url).await
+    }
+
+    /// Rotate the verification keys of one registered OIDC provider route.
+    pub async fn rotate_provider_route_keys(
+        &self,
+        application_id: &str,
+        route: &str,
+        body: &Value,
+        idempotency: Option<&str>,
+    ) -> Result<Value, Error> {
+        crate::validate::validate_consumer_identifier(application_id)
+            .map_err(|_| Error::InvalidApplicationId)?;
+        let url = endpoints::identity_url(
+            &self.origin,
+            &[
+                "applications",
+                application_id,
+                "provider-routes",
+                identity_segment(route)?,
+                "keys",
+            ],
+        )?;
+        self.post_url(&url, body, idempotency, None, None).await
+    }
+
+    /// Withdraw one registered OIDC provider route.
+    pub async fn withdraw_provider_route(
+        &self,
+        application_id: &str,
+        route: &str,
+        body: &Value,
+        idempotency: Option<&str>,
+    ) -> Result<Value, Error> {
+        crate::validate::validate_consumer_identifier(application_id)
+            .map_err(|_| Error::InvalidApplicationId)?;
+        let url = endpoints::identity_url(
+            &self.origin,
+            &[
+                "applications",
+                application_id,
+                "provider-routes",
+                identity_segment(route)?,
+                "withdraw",
+            ],
+        )?;
+        self.post_url(&url, body, idempotency, None, None).await
+    }
+
     /// File a dual-control `merge` or `split` proposal.
     pub async fn propose_identity_change(
         &self,

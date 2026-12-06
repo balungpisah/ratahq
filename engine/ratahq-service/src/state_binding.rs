@@ -11,33 +11,83 @@
 //! below is test-only: it is the attack input proving an old composite signature by the same
 //! key cannot authenticate a head.
 
+use std::sync::Arc;
+
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 
-use crate::error::ServiceError;
+use crate::{custody::zeroize_bytes, error::ServiceError};
 
 const VERIFICATION_KEY_BYTES: usize = 32;
 const SIGNATURE_BYTES: usize = 64;
 
+/// Signing boundary for custody-held Ed25519 keys.
+///
+/// The default implementation ([`InMemoryEd25519Signer`]) holds the Ed25519 key in process
+/// memory; an external KMS or HSM adapter can implement this trait without changing callers.
+pub trait CustodySigner: Send + Sync + std::fmt::Debug {
+    /// Sign `message` and return the 64-byte Ed25519 signature.
+    fn sign(&self, message: &[u8]) -> [u8; SIGNATURE_BYTES];
+
+    /// The 32-byte compressed Ed25519 verifying key.
+    fn verifying_key_bytes(&self) -> [u8; VERIFICATION_KEY_BYTES];
+}
+
+/// Default in-memory Ed25519 implementation of [`CustodySigner`].
+pub struct InMemoryEd25519Signer {
+    key: SigningKey,
+}
+
+impl InMemoryEd25519Signer {
+    pub fn from_seed(mut seed: [u8; 32]) -> Self {
+        let key = SigningKey::from_bytes(&seed);
+        zeroize_bytes(&mut seed);
+        Self { key }
+    }
+}
+
+impl CustodySigner for InMemoryEd25519Signer {
+    fn sign(&self, message: &[u8]) -> [u8; SIGNATURE_BYTES] {
+        self.key.sign(message).to_bytes()
+    }
+
+    fn verifying_key_bytes(&self) -> [u8; VERIFICATION_KEY_BYTES] {
+        self.key.verifying_key().to_bytes()
+    }
+}
+
+impl std::fmt::Debug for InMemoryEd25519Signer {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("InMemoryEd25519Signer")
+            .field("key", &"<redacted>")
+            .finish()
+    }
+}
+
 /// Custody-held signing key for state bindings.
 pub struct StateBindingSigner {
-    key: SigningKey,
+    signer: Arc<dyn CustodySigner>,
 }
 
 impl StateBindingSigner {
     pub fn from_custody_secret(secret: [u8; 32]) -> Self {
-        Self {
-            key: SigningKey::from_bytes(&secret),
-        }
+        Self::from_signer(Arc::new(InMemoryEd25519Signer::from_seed(secret)))
+    }
+
+    /// Build a state-binding signer backed by a custom [`CustodySigner`] (for example a KMS/HSM
+    /// adapter).
+    pub fn from_signer(signer: Arc<dyn CustodySigner>) -> Self {
+        Self { signer }
     }
 
     /// The public half, as lowercase hex for verification configuration.
     pub fn verification_key_hex(&self) -> String {
-        encode_hex(self.key.verifying_key().as_bytes())
+        encode_hex(&self.signer.verifying_key_bytes())
     }
 
     /// Sign a pre-built state-binding message.
     pub(crate) fn sign_message(&self, message: &[u8]) -> String {
-        encode_hex(&self.key.sign(message).to_bytes())
+        encode_hex(&self.signer.sign(message))
     }
 }
 
@@ -143,7 +193,8 @@ fn decode_hex<const N: usize>(value: &str) -> Option<[u8; N]> {
         return None;
     }
     let mut out = [0_u8; N];
-    for (index, pair) in bytes.chunks_exact(2).enumerate() {
+    let (chunks, _) = bytes.as_chunks::<2>();
+    for (index, pair) in chunks.iter().enumerate() {
         out[index] = (hex_nibble(pair[0])? << 4) | hex_nibble(pair[1])?;
     }
     Some(out)

@@ -143,6 +143,39 @@ pub struct ProviderRouteConfig {
     pub keys: Vec<PinnedKey>,
 }
 
+/// Whether a provider route is owned by an application (scoped to that application's local
+/// sign-ins; never authorizes a RataHQ-level claim ceremony) or is a RataHQ-core route
+/// (authenticates the human at the RataHQ level, enabling independent membership claiming).
+#[derive(
+    Clone, Copy, Debug, Default, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProviderScope {
+    /// Application-owned OIDC route (default).
+    #[default]
+    Application,
+    /// RataHQ-core OIDC route.
+    #[serde(rename = "ratahq-core")]
+    RataHqCore,
+}
+
+impl ProviderScope {
+    pub fn as_token(self) -> &'static str {
+        match self {
+            Self::Application => "application",
+            Self::RataHqCore => "ratahq-core",
+        }
+    }
+
+    pub fn is_application(&self) -> bool {
+        matches!(self, Self::Application)
+    }
+
+    pub fn is_ratahq_core(self) -> bool {
+        matches!(self, Self::RataHqCore)
+    }
+}
+
 /// A registered, validated route. Fields are private, it has no public constructor and it
 /// does not derive `Deserialize`; rehydration goes through the crate-private
 /// `StoredProviderRoute` and revalidates every field.
@@ -162,6 +195,8 @@ pub struct ProviderRoute {
     key_set_version: u64,
     keys: Vec<PinnedKey>,
     withdrawn: bool,
+    #[serde(default, skip_serializing_if = "ProviderScope::is_application")]
+    scope: ProviderScope,
 }
 
 /// Crate-private deserialization mirror of [`ProviderRoute`] for store rehydration only.
@@ -182,13 +217,15 @@ pub(crate) struct StoredProviderRoute {
     key_set_version: u64,
     keys: Vec<PinnedKey>,
     withdrawn: bool,
+    #[serde(default)]
+    scope: ProviderScope,
 }
 
 impl StoredProviderRoute {
     /// Rebuild through the same validation as registration, then check the stored derived
     /// issuer key and version against what the declaration implies.
     pub(crate) fn into_route(self) -> Result<ProviderRoute, IdentityError> {
-        let mut route = ProviderRoute::from_config(
+        let mut route = ProviderRoute::from_config_with_scope(
             ProviderRouteConfig {
                 route: self.route,
                 application: self.application,
@@ -202,6 +239,7 @@ impl StoredProviderRoute {
                 keys: self.keys,
             },
             self.tenant,
+            self.scope,
         )?;
         if route.canonical_issuer != self.canonical_issuer || self.key_set_version == 0 {
             return refuse("stored route does not match its own declaration");
@@ -216,6 +254,14 @@ impl ProviderRoute {
     pub(crate) fn from_config(
         config: ProviderRouteConfig,
         tenant: TenantId,
+    ) -> Result<Self, IdentityError> {
+        Self::from_config_with_scope(config, tenant, ProviderScope::Application)
+    }
+
+    pub(crate) fn from_config_with_scope(
+        config: ProviderRouteConfig,
+        tenant: TenantId,
+        scope: ProviderScope,
     ) -> Result<Self, IdentityError> {
         validate_url("issuer", &config.issuer, false)?;
         validate_text("client id", &config.client_id)?;
@@ -249,11 +295,20 @@ impl ProviderRoute {
             key_set_version: 1,
             keys: config.keys,
             withdrawn: false,
+            scope,
         })
     }
 
     pub(crate) fn registry_key(application: &ApplicationId, route: &ProviderRouteId) -> String {
         format!("{application}|{route}")
+    }
+
+    pub fn scope(&self) -> ProviderScope {
+        self.scope
+    }
+
+    pub fn is_ratahq_core(&self) -> bool {
+        self.scope.is_ratahq_core()
     }
 
     pub fn route(&self) -> &ProviderRouteId {
@@ -763,5 +818,32 @@ mod tests {
         route.withdraw().unwrap();
         assert!(route.withdraw().is_err());
         assert!(route.rotate(vec![ed_key("k3")]).is_err());
+    }
+
+    #[test]
+    fn provider_scope_defaults_to_application_and_roundtrips_ratahq_core() {
+        let app_route = ProviderRoute::from_config(config(), tenant()).unwrap();
+        assert_eq!(app_route.scope(), ProviderScope::Application);
+        assert!(!app_route.is_ratahq_core());
+        let app_json = serde_json::to_value(&app_route).unwrap();
+        assert!(app_json.get("scope").is_none());
+        let restored_app: StoredProviderRoute = serde_json::from_value(app_json).unwrap();
+        assert_eq!(
+            restored_app.into_route().unwrap().scope(),
+            ProviderScope::Application
+        );
+
+        let core_route =
+            ProviderRoute::from_config_with_scope(config(), tenant(), ProviderScope::RataHqCore)
+                .unwrap();
+        assert_eq!(core_route.scope(), ProviderScope::RataHqCore);
+        assert!(core_route.is_ratahq_core());
+        let core_json = serde_json::to_value(&core_route).unwrap();
+        assert_eq!(core_json["scope"], "ratahq-core");
+        let restored_core: StoredProviderRoute = serde_json::from_value(core_json).unwrap();
+        assert_eq!(
+            restored_core.into_route().unwrap().scope(),
+            ProviderScope::RataHqCore
+        );
     }
 }

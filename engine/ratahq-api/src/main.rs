@@ -725,14 +725,11 @@ async fn wait_for_stop(
     }
 }
 
-/// Serve HTTP/1.1 like `axum::serve`, but with hyper's header-read timer armed and keep-alive off.
-/// hyper's header-read timer also bounds the idle wait for a next request and hyper has no
-/// separate idle timeout, so a kept-alive connection would be closed after `HEADER_READ_TIMEOUT`
-/// idle; a pooling proxy with a longer idle timeout could then send a non-replayable request on a
-/// connection this side is closing and surface a 502. Every response therefore carries
-/// `Connection: close` and each connection serves exactly one request. On shutdown the
-/// listener stops accepting, every connection is asked to finish its in-flight request and close,
-/// and this returns once all connections are gone (the caller bounds that wait).
+/// Serve HTTP/1.1 like `axum::serve`, with keep-alive enabled and hyper's header-read timer armed.
+/// `header_read_timeout` bounds both stalled request heads and idle keep-alive waits so sockets
+/// cannot linger indefinitely. On shutdown the listener stops accepting, every connection is asked
+/// to finish its in-flight request and close, and this returns once all connections are gone (the
+/// caller bounds that wait).
 async fn serve_http(
     listener: tokio::net::TcpListener,
     app: axum::Router,
@@ -794,7 +791,7 @@ async fn serve_http_bounded(
         connections.spawn(async move {
             let mut builder = hyper::server::conn::http1::Builder::new();
             builder
-                .keep_alive(false)
+                .keep_alive(true)
                 .timer(hyper_util::rt::TokioTimer::new())
                 .header_read_timeout(header_read_timeout);
             let connection =
@@ -1121,9 +1118,9 @@ mod tests {
         assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
         assert!(response.ends_with("ok"), "{response}");
 
-        // Keep-alive is off, so no connection is ever reused and none can be closed idle under a
-        // pooling proxy: two pipelined requests get exactly one response, marked close.
-        let (_, response) = tokio::task::spawn_blocking(move || {
+        // Keep-alive is on, so one connection serves multiple sequential requests without forcing
+        // `Connection: close`, and still closes cleanly once the idle header-read timer elapses.
+        let (elapsed, response) = tokio::task::spawn_blocking(move || {
             exchange_raw(
                 address,
                 b"GET / HTTP/1.1\r\nHost: test\r\n\r\nGET / HTTP/1.1\r\nHost: test\r\n\r\n",
@@ -1131,10 +1128,14 @@ mod tests {
         })
         .await
         .unwrap();
-        assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
-        assert_eq!(response.matches("HTTP/1.1 ").count(), 1, "{response}");
         assert!(
-            response
+            elapsed < Duration::from_secs(5),
+            "idle keep-alive connection stayed open for {elapsed:?}"
+        );
+        assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+        assert_eq!(response.matches("HTTP/1.1 200 OK").count(), 2, "{response}");
+        assert!(
+            !response
                 .to_ascii_lowercase()
                 .contains("connection: close\r\n"),
             "{response}"
@@ -1180,7 +1181,10 @@ mod tests {
             receiver,
         ));
         let first = tokio::task::spawn_blocking(move || {
-            exchange_raw(address, b"GET / HTTP/1.1\r\nHost: test\r\n\r\n")
+            exchange_raw(
+                address,
+                b"GET / HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n",
+            )
         });
         tokio::time::timeout(Duration::from_secs(5), entered.acquire())
             .await
@@ -1188,7 +1192,10 @@ mod tests {
             .unwrap()
             .forget();
         let excess = tokio::task::spawn_blocking(move || {
-            exchange_raw(address, b"GET / HTTP/1.1\r\nHost: test\r\n\r\n")
+            exchange_raw(
+                address,
+                b"GET / HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n",
+            )
         });
         let (_, response) = tokio::time::timeout(Duration::from_secs(5), excess)
             .await
@@ -1203,7 +1210,10 @@ mod tests {
         assert!(response.starts_with("HTTP/1.1 200 OK"));
         release.add_permits(1);
         let (_, response) = tokio::task::spawn_blocking(move || {
-            exchange_raw(address, b"GET / HTTP/1.1\r\nHost: test\r\n\r\n")
+            exchange_raw(
+                address,
+                b"GET / HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n",
+            )
         })
         .await
         .unwrap();

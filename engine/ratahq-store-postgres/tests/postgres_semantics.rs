@@ -233,7 +233,7 @@ impl ReceiptWitness for Witnessed {
 
 /// The columns of `operations` the receipt witness reads. `SELECT *` must return exactly these,
 /// so a column added later is not silently left out of the comparison.
-const OPERATION_COLUMNS: [&str; 13] = [
+const OPERATION_COLUMNS: [&str; 14] = [
     "operator_principal",
     "client_id",
     "application_id",
@@ -247,6 +247,7 @@ const OPERATION_COLUMNS: [&str; 13] = [
     "result_bytes",
     "result_sha256",
     "service_revision",
+    "receipt_mac",
 ];
 
 /// Every stored operation receipt of `schema` with every column, through the administrative
@@ -283,6 +284,15 @@ async fn admin_operation_rows(
                     "operations columns changed; extend the receipt witness: {columns:?}"
                 ));
             }
+            let receipt_mac = row
+                .try_get::<Option<Vec<u8>>, _>("receipt_mac")
+                .map_err(|error| format!("receipt_mac: {error}"))?
+                .map(|bytes| {
+                    bytes
+                        .try_into()
+                        .map_err(|bytes: Vec<u8>| format!("receipt_mac: {} bytes", bytes.len()))
+                })
+                .transpose()?;
             Ok(OperationRowForTest {
                 operator_principal: text(row, "operator_principal")?,
                 record: OperationRecord {
@@ -300,6 +310,7 @@ async fn admin_operation_rows(
                     result_bytes: row
                         .try_get("result_bytes")
                         .map_err(|error| format!("result_bytes: {error}"))?,
+                    receipt_mac,
                 },
                 result_sha256: text(row, "result_sha256")?,
                 service_revision: unsigned(row, "service_revision")?,
@@ -1842,6 +1853,7 @@ fn operation() -> OperationRecord {
         semantic_fingerprint_sha256: digest('b'),
         created_at_unix_seconds: 100,
         result_bytes: b"exact-result-v1".to_vec(),
+        receipt_mac: None,
     }
 }
 
@@ -1880,6 +1892,7 @@ fn history_event(
         coverage_revision: 0,
         service_revision: 0,
         event_position: 0,
+        history_mac: None,
     }
 }
 

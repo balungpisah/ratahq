@@ -287,7 +287,14 @@ pub async fn close_case(
     .await
 }
 
-/// Canonicalize (`compromise == false`) or record a compromise of one person.
+#[derive(Clone, Copy)]
+enum PersonWriteKind {
+    Canonicalize,
+    Compromise,
+    CompleteRecovery,
+}
+
+/// Canonicalize, record a compromise, or complete a begun recovery for one person.
 async fn person_write(
     state: &ShellState,
     request_id: &RequestId,
@@ -295,7 +302,7 @@ async fn person_write(
     adjudicator: &Adjudicator,
     subject: &str,
     body: &[u8],
-    compromise: bool,
+    kind: PersonWriteKind,
 ) -> Response {
     let client = &adjudicator.client;
     let parsed: ReasonBody = match parse_body(headers, body, request_id, |b: &ReasonBody| {
@@ -309,26 +316,40 @@ async fn person_write(
         "reason_class": parsed.reason_class,
     });
     let key = parsed.idempotency_key;
-    if compromise {
-        journaled(
-            state,
-            request_id,
-            "identity-person-compromise",
-            (PERSON_JOURNAL_SUBJECT, PERSON_JOURNAL_SUBJECT),
-            None,
-            || client.compromise_identity_person(subject, &upstream, Some(&key)),
-        )
-        .await
-    } else {
-        journaled(
-            state,
-            request_id,
-            "identity-person-canonicalize",
-            (PERSON_JOURNAL_SUBJECT, PERSON_JOURNAL_SUBJECT),
-            None,
-            || client.canonicalize_identity_person(subject, &upstream, Some(&key)),
-        )
-        .await
+    match kind {
+        PersonWriteKind::Compromise => {
+            journaled(
+                state,
+                request_id,
+                "identity-person-compromise",
+                (PERSON_JOURNAL_SUBJECT, PERSON_JOURNAL_SUBJECT),
+                None,
+                || client.compromise_identity_person(subject, &upstream, Some(&key)),
+            )
+            .await
+        }
+        PersonWriteKind::Canonicalize => {
+            journaled(
+                state,
+                request_id,
+                "identity-person-canonicalize",
+                (PERSON_JOURNAL_SUBJECT, PERSON_JOURNAL_SUBJECT),
+                None,
+                || client.canonicalize_identity_person(subject, &upstream, Some(&key)),
+            )
+            .await
+        }
+        PersonWriteKind::CompleteRecovery => {
+            journaled(
+                state,
+                request_id,
+                "identity-person-recovery-complete",
+                (PERSON_JOURNAL_SUBJECT, PERSON_JOURNAL_SUBJECT),
+                None,
+                || client.complete_identity_recovery(subject, &upstream, Some(&key)),
+            )
+            .await
+        }
     }
 }
 
@@ -347,7 +368,7 @@ pub async fn canonicalize(
         &adjudicator,
         &subject,
         &body,
-        false,
+        PersonWriteKind::Canonicalize,
     )
     .await
 }
@@ -367,7 +388,27 @@ pub async fn compromise(
         &adjudicator,
         &subject,
         &body,
-        true,
+        PersonWriteKind::Compromise,
+    )
+    .await
+}
+
+pub async fn complete_recovery(
+    State(state): State<ShellState>,
+    request_id: RequestId,
+    headers: HeaderMap,
+    AdjudicatorWrite(adjudicator): AdjudicatorWrite,
+    ShellPath(subject): ShellPath<String>,
+    ShellBody(body): ShellBody,
+) -> Response {
+    person_write(
+        &state,
+        &request_id,
+        &headers,
+        &adjudicator,
+        &subject,
+        &body,
+        PersonWriteKind::CompleteRecovery,
     )
     .await
 }

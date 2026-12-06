@@ -52,11 +52,39 @@
     return `${input}.${base64urlEncode(signature)}`;
   }
 
+  function bytesToHex(bytes) {
+    return [...bytes].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+  }
+
+  async function sha256Digest(bytes) {
+    const subtle = globalThis.crypto?.subtle;
+    if (!subtle || typeof subtle.digest !== "function") {
+      throw new Error("Web Crypto SHA-256 is unavailable");
+    }
+    const digest = new Uint8Array(await subtle.digest("SHA-256", bytes));
+    return `sha256:${bytesToHex(digest)}`;
+  }
+
+  // Raw Ed25519 signature over `bytes` with 32-byte `seed`, returning both hex and `sha256:` digest
+  // of the raw 64-byte signature (matching `ratahq-consumer-client` evidence signing).
+  async function signEd25519(bytes, seed) {
+    const ed = globalThis.nobleEd25519 || globalThis.window?.nobleEd25519;
+    if (!ed || typeof ed.sign !== "function") throw new Error("noble-ed25519 is unavailable");
+    const signature = new Uint8Array(await ed.sign(bytes, seed));
+    return {
+      signatureHex: bytesToHex(signature),
+      signatureSha256: await sha256Digest(signature),
+    };
+  }
+
   const api = Object.freeze({
     base64urlEncode,
     base64urlDecode,
+    bytesToHex,
     randomHex,
     newIdempotencyKey,
+    sha256Digest,
+    signEd25519,
     signCompactJws,
   });
   globalThis.ratahqWire = api;

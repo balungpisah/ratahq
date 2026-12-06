@@ -600,7 +600,7 @@ async fn identity_writes_validate_bodies_and_map_upstream_errors() {
     .await;
     assert_eq!(
         (status, problem["code"].as_str()),
-        (502, Some("upstream-unavailable"))
+        (503, Some("dependency-unavailable"))
     );
     // A decision forwards the optional digest; a mismatch is the registered 409.
     let (status, problem) = call(

@@ -280,6 +280,11 @@ pub struct ProcessMetrics {
     pub requests: Vec<RequestCount>,
     pub problems: Vec<ProblemCount>,
     pub latency: Vec<LatencyView>,
+    pub evidence_intake_refused: u64,
+    pub evidence_cut_cache_miss: u64,
+    pub trust_opinion_abstained: u64,
+    pub store_ssi_retries: u64,
+    pub subject_rate_limited: u64,
 }
 
 impl ProcessMetrics {
@@ -1269,6 +1274,42 @@ pub fn process_metrics(samples: &[MetricSample]) -> Option<ProcessMetrics> {
                     histograms.entry(route.to_owned()).or_default().count = finite(sample.value);
                 }
             }
+            metrics::EVIDENCE_INTAKE_TOTAL => {
+                known = true;
+                if sample.label("outcome") == Some("refused") {
+                    metrics.evidence_intake_refused = metrics
+                        .evidence_intake_refused
+                        .saturating_add(count(sample.value));
+                }
+            }
+            metrics::EVIDENCE_CUT_CACHE_TOTAL => {
+                known = true;
+                if sample.label("outcome") == Some("miss") {
+                    metrics.evidence_cut_cache_miss = metrics
+                        .evidence_cut_cache_miss
+                        .saturating_add(count(sample.value));
+                }
+            }
+            metrics::TRUST_OPINION_TOTAL => {
+                known = true;
+                if sample.label("outcome") == Some("abstained") {
+                    metrics.trust_opinion_abstained = metrics
+                        .trust_opinion_abstained
+                        .saturating_add(count(sample.value));
+                }
+            }
+            metrics::STORE_SSI_RETRIES_TOTAL => {
+                known = true;
+                metrics.store_ssi_retries = metrics
+                    .store_ssi_retries
+                    .saturating_add(count(sample.value));
+            }
+            metrics::SUBJECT_RATE_LIMITED_TOTAL => {
+                known = true;
+                metrics.subject_rate_limited = metrics
+                    .subject_rate_limited
+                    .saturating_add(count(sample.value));
+            }
             _ => {}
         }
     }
@@ -1346,6 +1387,16 @@ enum CounterSelector {
     ProblemCodeSuffix(&'static str),
     /// `ratahq_http_requests_total{status=~"5.."}`.
     ServerErrorStatus,
+    /// `ratahq_evidence_intake_total{outcome="refused"}`.
+    EvidenceIntakeRefused,
+    /// `ratahq_evidence_cut_cache_total{outcome="miss"}`.
+    EvidenceCutCacheMiss,
+    /// `ratahq_trust_opinion_total{outcome="abstained"}`.
+    TrustOpinionAbstained,
+    /// `ratahq_store_ssi_retries_total`.
+    StoreSsiRetries,
+    /// `ratahq_subject_rate_limited_total`.
+    SubjectRateLimited,
 }
 
 impl CounterSelector {
@@ -1367,6 +1418,11 @@ impl CounterSelector {
                 .iter()
                 .filter(|request| (500..=599).contains(&request.status))
                 .fold(0, |sum, request| sum.saturating_add(request.count)),
+            Self::EvidenceIntakeRefused => metrics.evidence_intake_refused,
+            Self::EvidenceCutCacheMiss => metrics.evidence_cut_cache_miss,
+            Self::TrustOpinionAbstained => metrics.trust_opinion_abstained,
+            Self::StoreSsiRetries => metrics.store_ssi_retries,
+            Self::SubjectRateLimited => metrics.subject_rate_limited,
         }
     }
 }
@@ -1586,6 +1642,66 @@ pub static RULES: &[Rule] = &[
         eval: Eval::SlowRequests {
             window: WINDOW_5M,
             quantile: 0.99,
+        },
+    },
+    Rule {
+        id: "RataHQEvidenceIntakeRefusalSurge",
+        severity: "warn",
+        summary: "Sustained evidence intake refusals",
+        runbook: None,
+        for_duration: Duration::from_secs(600),
+        eval: Eval::Rate {
+            selector: CounterSelector::EvidenceIntakeRefused,
+            window: WINDOW_5M,
+            per_second: 0.5,
+        },
+    },
+    Rule {
+        id: "RataHQEvidenceCutCacheMissSurge",
+        severity: "warn",
+        summary: "Sustained evidence cut cache misses",
+        runbook: None,
+        for_duration: Duration::from_secs(600),
+        eval: Eval::Rate {
+            selector: CounterSelector::EvidenceCutCacheMiss,
+            window: WINDOW_5M,
+            per_second: 5.0,
+        },
+    },
+    Rule {
+        id: "RataHQTrustOpinionAbstentionSurge",
+        severity: "warn",
+        summary: "Sustained trust opinion abstentions",
+        runbook: None,
+        for_duration: Duration::from_secs(600),
+        eval: Eval::Rate {
+            selector: CounterSelector::TrustOpinionAbstained,
+            window: WINDOW_5M,
+            per_second: 1.0,
+        },
+    },
+    Rule {
+        id: "RataHQStoreSsiRetrySurge",
+        severity: "warn",
+        summary: "Sustained PostgreSQL 40001 serialization retries",
+        runbook: None,
+        for_duration: Duration::from_secs(300),
+        eval: Eval::Rate {
+            selector: CounterSelector::StoreSsiRetries,
+            window: WINDOW_5M,
+            per_second: 0.5,
+        },
+    },
+    Rule {
+        id: "RataHQSubjectRateLimitedSurge",
+        severity: "warn",
+        summary: "Sustained subject rate-limit rejections",
+        runbook: None,
+        for_duration: Duration::from_secs(300),
+        eval: Eval::Rate {
+            selector: CounterSelector::SubjectRateLimited,
+            window: WINDOW_5M,
+            per_second: 1.0,
         },
     },
 ];
@@ -1892,6 +2008,17 @@ ratahq_http_request_duration_seconds_count{route="/slow"} 10
             CounterSelector::ServerErrorStatus => {
                 "ratahq_http_requests_total{status=~\"5..\"}".to_owned()
             }
+            CounterSelector::EvidenceIntakeRefused => {
+                "ratahq_evidence_intake_total{outcome=\"refused\"}".to_owned()
+            }
+            CounterSelector::EvidenceCutCacheMiss => {
+                "ratahq_evidence_cut_cache_total{outcome=\"miss\"}".to_owned()
+            }
+            CounterSelector::TrustOpinionAbstained => {
+                "ratahq_trust_opinion_total{outcome=\"abstained\"}".to_owned()
+            }
+            CounterSelector::StoreSsiRetries => "ratahq_store_ssi_retries_total".to_owned(),
+            CounterSelector::SubjectRateLimited => "ratahq_subject_rate_limited_total".to_owned(),
         }
     }
 

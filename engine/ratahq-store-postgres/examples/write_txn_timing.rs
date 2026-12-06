@@ -63,6 +63,7 @@ fn operation(index: u64) -> OperationRecord {
         semantic_fingerprint_sha256: bytes_sha256(id.as_bytes()),
         created_at_unix_seconds: 2_000,
         result_bytes: vec![b'r'; 256],
+        receipt_mac: None,
     }
 }
 

@@ -449,19 +449,19 @@ struct RateLimit {
 
 const DEMO_LIMIT: RateLimit = RateLimit {
     limiter: |state| &state.inner.rate_limiter,
-    code: "operation-capacity-exhausted",
+    code: "access-token-capacity-exhausted",
     detail: "demo request capacity is exhausted",
 };
 const JOIN_LIMIT: RateLimit = RateLimit {
     limiter: |state| &state.inner.join_limiter,
-    code: "operation-capacity-exhausted",
+    code: "registration-queue-exhausted",
     detail: "registration filing capacity is exhausted",
 };
 /// Applicant status has its own bucket so an applicant can poll a pending request without
 /// consuming the filing bucket.
 const STATUS_LIMIT: RateLimit = RateLimit {
     limiter: |state| &state.inner.status_limiter,
-    code: "status-capacity-exhausted",
+    code: "registration-status-capacity-exhausted",
     detail: "status checks are temporarily limited",
 };
 
@@ -551,6 +551,10 @@ pub fn build_router(state: ShellState) -> axum::Router {
             get(operator::dispute),
         )
         .route(
+            "/applications/{application_id}/roster",
+            get(operator::application_roster),
+        )
+        .route(
             "/registration-requests",
             get(operator::registration_requests),
         )
@@ -585,6 +589,10 @@ pub fn build_router(state: ShellState) -> axum::Router {
         .route(
             "/identity/persons/{subject}/compromise",
             post(crate::identity::compromise),
+        )
+        .route(
+            "/identity/persons/{subject}/recovery/complete",
+            post(crate::identity::complete_recovery),
         )
         .route(
             "/identity/merge-proposals",
@@ -657,6 +665,44 @@ pub fn build_router(state: ShellState) -> axum::Router {
             .route("/dispute-state", post(crate::consumer::dispute_state))
             .route("/history", post(crate::consumer::history))
             .route("/history/detail", post(crate::consumer::history_detail))
+            .route("/memberships", post(crate::consumer::enrol_member))
+            .route(
+                "/memberships/inspect",
+                post(crate::consumer::get_membership),
+            )
+            .route(
+                "/evidence/platform-handle",
+                post(crate::consumer::platform_handle),
+            )
+            .route(
+                "/evidence/records",
+                post(crate::consumer::submit_evidence_record),
+            )
+            .route(
+                "/evidence/transitions",
+                post(crate::consumer::submit_evidence_transition),
+            )
+            .route("/passport/grants", post(crate::consumer::register_grant))
+            .route(
+                "/passport/grants/inspect",
+                post(crate::consumer::inspect_grant),
+            )
+            .route(
+                "/passport/grants/withdraw",
+                post(crate::consumer::withdraw_grant),
+            )
+            .route(
+                "/passport/grants/supersede",
+                post(crate::consumer::supersede_grant),
+            )
+            .route(
+                "/passport/grants/narrow",
+                post(crate::consumer::narrow_grant),
+            )
+            .route(
+                "/passport/trust-opinion",
+                post(crate::consumer::trust_opinion),
+            )
             .route_layer(axum::extract::DefaultBodyLimit::max(MAX_DEMO_BODY_BYTES)),
         &state,
         DEMO_LIMIT,
@@ -1263,7 +1309,7 @@ mod tests {
             }
         }
         let sample = sample.expect("demo rate limiter should refuse after the burst is spent");
-        assert_correlated(&sample, 429, "operation-capacity-exhausted");
+        assert_correlated(&sample, 429, "access-token-capacity-exhausted");
     }
 
     #[tokio::test]

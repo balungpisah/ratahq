@@ -218,7 +218,7 @@ pub const MAX_JOURNAL_PAGE: usize = 10_000;
 /// Pruning is amortized: a backlog older than the service horizon drains oldest-first
 /// over later commits instead of stalling one commit, while expiry still releases
 /// operation identifiers immediately (see [`ServiceStateStore::commit_authority`]).
-pub const MAX_OPERATION_PURGE_PER_COMMIT: usize = 1_000;
+pub const MAX_OPERATION_PURGE_PER_COMMIT: usize = 64;
 
 /// The largest v2 evidence record or lifecycle transition payload this store will hold.
 ///
