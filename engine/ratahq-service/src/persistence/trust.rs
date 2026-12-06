@@ -13,8 +13,8 @@ use crate::{
     evidence_contracts::MembershipHandle,
     service::ReadCore,
     trust_evidence::{
-        AreaSelection, CrossAppSource, all_established, area_sources, cross_app_area_mappings,
-        declares_unknown_control, map_area_with_cross_app,
+        AreaSelection, CrossAppSource, all_established, area_sources, declares_unknown_control,
+        effective_cross_app_parameters, map_area_with_cross_app,
     },
     trust_opinion::{
         AreaKey, AreaScope, CachedArea, ParameterSource, TRUST_OPINION_METHOD_ID, TrustAbstention,
@@ -231,20 +231,6 @@ async fn answer<S: Store>(
     };
 
     let cross_app_sources = plan.cross_app_sources.clone();
-    let effective_parameters: Arc<ratahq_engine::trust::parameters::TrustParameters> =
-        if cross_app_sources.is_empty() {
-            Arc::new(governance.parameters().clone())
-        } else {
-            let mut set = governance.parameters().set().clone();
-            let extra = cross_app_area_mappings(&parts.context, &cross_app_sources)
-                .map_err(crate::trust_opinion::TrustComputeError::from)?;
-            set.area_mapping.extend(extra);
-            Arc::new(
-                set.validate()
-                    .map_err(crate::trust_opinion::TrustComputeError::from)?,
-            )
-        };
-
     let key = AreaKey {
         scope: AreaScope {
             tenant: parts.tenant.clone(),
@@ -258,12 +244,12 @@ async fn answer<S: Store>(
         cross_app_sources: cross_app_sources.clone(),
     };
     let local_subject = frame.subject.clone();
+    let cross_app_sources_for_build = cross_app_sources.clone();
     let area = parts
         .areas
         .get_or_build(key, || {
             let cut = Arc::clone(&cut);
             let governance = Arc::clone(&governance);
-            let effective_parameters = Arc::clone(&effective_parameters);
             let application = parts.application.clone();
             let context = parts.context.clone();
             let platform = parts.platform.clone();
@@ -271,11 +257,11 @@ async fn answer<S: Store>(
                 let built = compute_trust(move || {
                     let excluded: BTreeSet<MembershipHandle> =
                         excluded_sources.into_iter().collect();
-                    let cross_sources: Vec<CrossAppSource> = cross_app_sources
-                        .into_iter()
+                    let cross_sources: Vec<CrossAppSource> = cross_app_sources_for_build
+                        .iter()
                         .map(|(src_app, src_subject)| CrossAppSource {
-                            application: src_app,
-                            source_subject: src_subject,
+                            application: src_app.clone(),
+                            source_subject: src_subject.clone(),
                             local_subject: local_subject.clone(),
                         })
                         .collect();
@@ -291,8 +277,15 @@ async fn answer<S: Store>(
                             excluded_sources: &excluded,
                             cutoff: now,
                         },
-                        &effective_parameters.set().area_mapping,
+                        &governance.parameters().set().area_mapping,
                         &cross_sources,
+                    )?;
+                    let effective_parameters = effective_cross_app_parameters(
+                        &mapped,
+                        &context,
+                        &local_subject,
+                        &cross_app_sources_for_build,
+                        governance.parameters(),
                     )?;
                     build_area(mapped, &effective_parameters, now)
                 })
@@ -312,11 +305,18 @@ async fn answer<S: Store>(
     let computed = {
         let area: Arc<CachedArea> = Arc::clone(&area);
         let governance = Arc::clone(&governance);
-        let effective_parameters = Arc::clone(&effective_parameters);
+        let context = parts.context.clone();
         let target = frame.subject.clone();
         let viewer = frame.viewer.clone();
         let explain = frame.explain;
         compute_trust(move || {
+            let effective_parameters = effective_cross_app_parameters(
+                &area.mapped,
+                &context,
+                &target,
+                &cross_app_sources,
+                governance.parameters(),
+            )?;
             let view = match &viewer {
                 Some(viewer) => ViewRequest::Personal(viewer),
                 None => ViewRequest::Community(governance.anchors()),

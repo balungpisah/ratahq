@@ -114,7 +114,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use ratahq_engine::{
     Rational, SubjectId,
     trust::{
-        parameters::AreaMapping,
+        direct_experience::{DirectExperiencePolicy, borrowed_trust_factor},
+        parameters::{AreaMapping, TrustParameters},
         signal::{
             AreaEvidence, AreaId, BudgetKey, Dependency, EvidenceAtom, EvidenceClass,
             JudgementEndorsement, JudgementOutcome, JudgementRecord, Member, MemberControl,
@@ -624,15 +625,39 @@ pub(crate) fn cross_app_engine_area_id(
     .map_err(defect)
 }
 
-/// Conservative cross-application discount factor (`1/2`) applied via engine `AreaMapping` so
-/// portable evidence from another application enters at discounted weight without leaking foreign
+/// Computes a subject's local direct evidence mass in the target area: the exact sum of base
+/// class weights of active own-application atoms directly in `mapped.area` about `subject`
+/// (excluding any cross-application or cross-area atoms).
+pub(crate) fn local_direct_evidence_mass(
+    mapped: &MappedArea,
+    subject: &MembershipHandle,
+    parameters: &TrustParameters,
+) -> Rational {
+    let Some(subject_id) = mapped.members.engine_id(subject) else {
+        return Rational::zero();
+    };
+    let weights = &parameters.set().class_weights;
+    let mut total = Rational::zero();
+    for atom in &mapped.evidence.atoms {
+        if atom.area == mapped.area && atom.target == *subject_id {
+            total = &total + weights.get(atom.class);
+        }
+    }
+    total
+}
+
+/// Cross-application discount factor applied via engine [`AreaMapping`] so portable evidence
+/// from another application enters at discounted weight (Founding Law 8: `1/2` at zero local
+/// experience, strictly yielding as `local_direct_mass` accumulates) without leaking foreign
 /// continuity roster partitions (`M1`).
 pub(crate) fn cross_app_area_mappings(
     context: &ContextId,
     sources: &[(ApplicationId, MembershipHandle)],
+    local_direct_mass: &Rational,
 ) -> Result<Vec<AreaMapping>, MappingDefect> {
     let target_area = engine_area_id(context)?;
-    let discount = Rational::new(1, 2);
+    let policy = DirectExperiencePolicy::default();
+    let discount = borrowed_trust_factor(&policy, local_direct_mass);
     let mut mappings = Vec::with_capacity(sources.len());
     let mut seen = BTreeSet::new();
     for (application, _) in sources {
@@ -646,6 +671,26 @@ pub(crate) fn cross_app_area_mappings(
         });
     }
     Ok(mappings)
+}
+
+/// Builds the effective [`TrustParameters`] for a mapped area with optional cross-application
+/// sources, applying Founding Law 8's [`borrowed_trust_factor`] based on the subject's local
+/// direct evidence mass.
+pub(crate) fn effective_cross_app_parameters(
+    mapped: &MappedArea,
+    context: &ContextId,
+    local_subject: &MembershipHandle,
+    cross_app_sources: &[(ApplicationId, MembershipHandle)],
+    base: &TrustParameters,
+) -> Result<TrustParameters, crate::trust_opinion::TrustComputeError> {
+    if cross_app_sources.is_empty() {
+        return Ok(base.clone());
+    }
+    let local_mass = local_direct_evidence_mass(mapped, local_subject, base);
+    let mut set = base.set().clone();
+    let extra = cross_app_area_mappings(context, cross_app_sources, &local_mass)?;
+    set.area_mapping.extend(extra);
+    Ok(set.validate()?)
 }
 
 fn cross_app_bridge_handle(application: &ApplicationId) -> Result<MembershipHandle, MappingDefect> {

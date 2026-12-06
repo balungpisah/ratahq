@@ -39,8 +39,11 @@ use ratahq_engine::{
     FirstPartyControlRoster, MechanismManifest, ObservationSnapshot, Rational, SubjectId,
     TrustError, anchor_relative_scores, attribute, revoke_anchor,
     trust::{
+        advisor::{TrustParameterProposal, analyze_area_health, evaluate_parameter_proposal},
         number::Interval64,
+        parameters::TrustParameterSet,
         request::{AreaRequest, Arithmetic, assess},
+        simulate::{default_trust_parameter_set, run_adversarial_suite},
     },
     verify_residue_free,
 };
@@ -75,6 +78,9 @@ usage:
   ratahq-cli residue --artifact <file> --group <anchor-group>
   ratahq-cli verify-manifest --manifest <file>
   ratahq-cli trust --input <file> [--exact] [--explain]
+  ratahq-cli trust-health --input <file>
+  ratahq-cli trust-simulate [--params <file>]
+  ratahq-cli trust-shadow-diff --input <file> --proposal <file>
   ratahq-cli help
 
 commands:
@@ -92,6 +98,14 @@ commands:
                        10 referees per target; --exact computes in exact rationals instead
                        of the production Interval64 enclosures. An inadmissible parameter
                        set is a refusal (exit 1)
+  trust-health         emit a PII-free AreaHealthSnapshot JSON (graph summary, chain sinks,
+                       fairness metrics, and adversarial baseline) for one area request
+  trust-simulate       run the 6-scenario adversarial and fairness simulation suite against
+                       a parameter set (defaults to ratahq-trust-defaults/1 when --params
+                       is omitted)
+  trust-shadow-diff    validate a TrustParameterProposal against an area request and emit a
+                       deterministic ShadowDiffReport JSON; refuses on invalid parameters
+                       or base_parameter_digest mismatch (exit 1)
 
 Any <file> may be \"-\" to read that input from stdin; at most one input may do so.
 Artifact outputs always include `manifest_binding.status`: `unverified` without
@@ -191,6 +205,9 @@ fn dispatch<R: Read>(args: &[String], stdin: &mut R) -> Result<String, Failure> 
         Command::Residue => residue(&flags, &mut inputs),
         Command::VerifyManifest => verify_manifest(&flags, &mut inputs),
         Command::Trust => trust(&flags, &switches, &mut inputs),
+        Command::TrustHealth => trust_health(&flags, &mut inputs),
+        Command::TrustSimulate => trust_simulate(&flags, &mut inputs),
+        Command::TrustShadowDiff => trust_shadow_diff(&flags, &mut inputs),
     }
 }
 
@@ -287,6 +304,34 @@ fn trust<R: Read>(
         assess::<Interval64>(&request, Arithmetic::Interval64, explain)?
     };
     emit(&assessment)
+}
+
+fn trust_health<R: Read>(flags: &Flags, inputs: &mut Inputs<'_, R>) -> Result<String, Failure> {
+    let request: AreaRequest = inputs.read_json(require(flags, "input")?)?;
+    let snapshot = analyze_area_health(&request)?;
+    emit(&snapshot)
+}
+
+fn trust_simulate<R: Read>(flags: &Flags, inputs: &mut Inputs<'_, R>) -> Result<String, Failure> {
+    let parameter_set: TrustParameterSet = match flags.get("params") {
+        Some(path) => inputs.read_json(path)?,
+        None => default_trust_parameter_set(),
+    };
+    let parameters = parameter_set.validate()?;
+    let report = run_adversarial_suite(&parameters)?;
+    emit(&report)
+}
+
+fn trust_shadow_diff<R: Read>(
+    flags: &Flags,
+    inputs: &mut Inputs<'_, R>,
+) -> Result<String, Failure> {
+    let input_path = require(flags, "input")?;
+    let proposal_path = require(flags, "proposal")?;
+    let request: AreaRequest = inputs.read_json(input_path)?;
+    let proposal: TrustParameterProposal = inputs.read_json(proposal_path)?;
+    let report = evaluate_parameter_proposal(&request, &proposal)?;
+    emit(&report)
 }
 
 fn manifest_binding<'artifact, R: Read>(

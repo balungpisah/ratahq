@@ -2044,3 +2044,217 @@ async fn scenario_cross_application_portable_evidence_and_unclaimed_refusal() {
         "Unclaimed cross-app source must be refused with owner-presentation-refused"
     );
 }
+
+/// Wave 4 (Founding Law 8 — Direct-Experience Transition):
+/// - With zero local evidence in the target area, borrowed cross-app evidence enters at `1/2`
+///   and lifts a newcomer out of `no-evidence`.
+/// - As local direct evidence accumulates (`local_mass = 2`, then `local_mass = 8`), the
+///   borrowed cross-app bridge weight strictly decreases and yields to local direct experience.
+#[tokio::test]
+async fn scenario_cross_application_borrowed_trust_yields_to_local_direct_experience() {
+    let mut world = world_under(master_only(master(52)), &["local-peer"], &["foreign-peer"]).await;
+    let platform = platform_handle_of(
+        &tenant(),
+        &ApplicationId::new(CONSUMER_APPLICATION).unwrap(),
+    );
+    world
+        .handles
+        .insert("platform", platform.as_str().to_owned());
+    world.platforms.insert("platform", FIRST);
+
+    let local_target = world
+        .service
+        .commit(|owner| {
+            owner.provision_identity_membership(crate::IdentityMembershipProvisioning {
+                application: CONSUMER_APPLICATION.to_owned(),
+                tenant: TENANT.to_owned(),
+                subject: "scenario-transition-person".to_owned(),
+                participation_epoch: "epoch-local-transition".to_owned(),
+                account_user: "user-local-transition".to_owned(),
+            })
+        })
+        .await
+        .unwrap()
+        .handle;
+    let foreign_target = world
+        .service
+        .commit(|owner| {
+            owner.provision_identity_membership(crate::IdentityMembershipProvisioning {
+                application: SECOND_APPLICATION.to_owned(),
+                tenant: TENANT.to_owned(),
+                subject: "scenario-transition-person".to_owned(),
+                participation_epoch: "epoch-foreign-transition".to_owned(),
+                account_user: "user-foreign-transition".to_owned(),
+            })
+        })
+        .await
+        .unwrap()
+        .handle;
+    world.handles.insert("local-target", local_target.clone());
+    world.platforms.insert("local-target", FIRST);
+    world
+        .handles
+        .insert("foreign-target", foreign_target.clone());
+    world.platforms.insert("foreign-target", SECOND);
+
+    let grant_id = "grant-direct-exp-transition-1";
+    for (tok, handle, suffix) in [
+        (&world.consumer, &local_target, "local"),
+        (&world.second, &foreign_target, "foreign"),
+    ] {
+        world
+            .service
+            .register_owner_presentation_grant(
+                tok,
+                RegisterOwnerPresentationGrantCommand {
+                    idempotency_key: key(&format!("grant-trans-{suffix}")),
+                    created_at_unix_seconds: NOW,
+                    owner_presentation_grant_id: grant_id.to_owned(),
+                    subject: handle.clone(),
+                    purpose: ContributionPurpose::StandingEvidence,
+                    recipient: RECIPIENT.to_owned(),
+                    period: ContributionPeriod {
+                        starts_at_unix_seconds: GRANT_PERIOD.0,
+                        ends_at_unix_seconds: GRANT_PERIOD.1,
+                    },
+                    expected_consent_revision: 0,
+                },
+                NOW,
+            )
+            .await
+            .unwrap();
+    }
+
+    // Seed the local platform on an unrelated peer so `local-target` with zero local evidence
+    // abstains specifically with `NoEvidence` (not `NoPlatformAttestation`).
+    feed(
+        &mut world,
+        &[observe("seed-peer-1", "platform", "local-peer", AT)],
+    )
+    .await;
+
+    // Submit 12 favourable observations in SECOND_APPLICATION about `foreign-target`.
+    let foreign_facts: Vec<Fact<'static>> = [
+        "trans-xapp-01",
+        "trans-xapp-02",
+        "trans-xapp-03",
+        "trans-xapp-04",
+        "trans-xapp-05",
+        "trans-xapp-06",
+        "trans-xapp-07",
+        "trans-xapp-08",
+        "trans-xapp-09",
+        "trans-xapp-10",
+        "trans-xapp-11",
+        "trans-xapp-12",
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, id)| observe(id, "foreign-peer", "foreign-target", AT + i as u64))
+    .collect();
+    feed(&mut world, &foreign_facts).await;
+
+    let query = |world: &World, sources: Vec<String>| {
+        let req = TrustOpinionRequest {
+            subject: local_target.clone(),
+            context_id: ContextId::new(CONTEXT).unwrap(),
+            view: TrustOpinionView::Community,
+            viewer: None,
+            sources,
+            owner_presentation_grant_id: grant_id.to_owned(),
+            purpose: ContributionPurpose::StandingEvidence,
+            recipient: RECIPIENT.to_owned(),
+            period: ContributionPeriod {
+                starts_at_unix_seconds: GRANT_PERIOD.0,
+                ends_at_unix_seconds: GRANT_PERIOD.1,
+            },
+            explain: true,
+        };
+        let consumer = world.consumer.clone();
+        let auth = world.service.read_authority();
+        async move {
+            let fetched = auth
+                .prepare_trust_opinion(&consumer, req, NOW)
+                .unwrap()
+                .fetch()
+                .await;
+            auth.finalize_trust_opinion(fetched, NOW).unwrap()
+        }
+    };
+
+    let parse_decimal = |text: &str| -> u64 {
+        let (int_part, frac_part) = text.split_once('.').unwrap();
+        let whole: u64 = int_part.parse().unwrap();
+        let frac: u64 = frac_part.parse().unwrap();
+        whole * 10_u64.pow(frac_part.len() as u32) + frac
+    };
+
+    let bridge_member = format!("cross-app:{SECOND_APPLICATION}");
+    let referee_weight = |answer: &TrustOpinionAnswer, member: &str| -> u64 {
+        let exp = answer.explanation.as_ref().unwrap();
+        let entry = exp.referees.iter().find(|r| r.member == member).unwrap();
+        parse_decimal(&entry.weight)
+    };
+
+    // Stage 0: zero local evidence.
+    let local_only_0 = query(&world, Vec::new()).await;
+    assert_eq!(
+        local_only_0.abstentions,
+        vec![
+            TrustAbstention::NoEvidence,
+            TrustAbstention::InsufficientEvidence
+        ],
+        "newcomer with zero local evidence must abstain with no-evidence: {local_only_0:?}"
+    );
+
+    let stage_0 = query(&world, vec![SECOND_APPLICATION.to_owned()]).await;
+    assert!(
+        stage_0.abstentions.is_empty(),
+        "borrowed cross-app evidence at factor 1/2 must lift newcomer out of no-evidence: {stage_0:?}"
+    );
+    let bridge_0 = referee_weight(&stage_0, &bridge_member);
+    assert!(bridge_0 > 0);
+
+    // Stage 1: accumulate 2 OutcomeVerified local observations (local_mass = 2 -> factor 1/4).
+    feed(
+        &mut world,
+        &[
+            observe("local-direct-01", "platform", "local-target", AT + 20),
+            observe("local-direct-02", "platform", "local-target", AT + 21),
+        ],
+    )
+    .await;
+    let stage_2 = query(&world, vec![SECOND_APPLICATION.to_owned()]).await;
+    assert!(stage_2.abstentions.is_empty());
+    let bridge_2 = referee_weight(&stage_2, &bridge_member);
+    assert!(
+        bridge_2 < bridge_0,
+        "borrowed cross-app weight must strictly decrease as local mass reaches 2: {bridge_2} vs {bridge_0}"
+    );
+
+    // Stage 2: accumulate 6 more OutcomeVerified local observations (local_mass = 8 -> factor 1/10).
+    feed(
+        &mut world,
+        &[
+            observe("local-direct-03", "platform", "local-target", AT + 22),
+            observe("local-direct-04", "platform", "local-target", AT + 23),
+            observe("local-direct-05", "platform", "local-target", AT + 24),
+            observe("local-direct-06", "platform", "local-target", AT + 25),
+            observe("local-direct-07", "platform", "local-target", AT + 26),
+            observe("local-direct-08", "platform", "local-target", AT + 27),
+        ],
+    )
+    .await;
+    let stage_8 = query(&world, vec![SECOND_APPLICATION.to_owned()]).await;
+    assert!(stage_8.abstentions.is_empty());
+    let bridge_8 = referee_weight(&stage_8, &bridge_member);
+    let platform_8 = referee_weight(&stage_8, platform.as_str());
+    assert!(
+        bridge_8 < bridge_2,
+        "borrowed cross-app weight must strictly decrease again as local mass reaches 8: {bridge_8} vs {bridge_2}"
+    );
+    assert!(
+        platform_8 > bridge_8,
+        "local direct experience must dominate borrowed cross-app trust: platform={platform_8} vs bridge={bridge_8}"
+    );
+}

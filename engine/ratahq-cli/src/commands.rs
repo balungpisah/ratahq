@@ -40,4 +40,7 @@ commands! {
     Residue => "residue" ["artifact", "group"],
     VerifyManifest => "verify-manifest" ["manifest"],
     Trust => "trust" ["input"] {"exact", "explain"},
+    TrustHealth => "trust-health" ["input"],
+    TrustSimulate => "trust-simulate" ["params"],
+    TrustShadowDiff => "trust-shadow-diff" ["input", "proposal"],
 }

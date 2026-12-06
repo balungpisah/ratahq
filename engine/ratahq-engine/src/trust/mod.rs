@@ -7,7 +7,9 @@
 //! [`explain`] says why; [`request`] ties them together for one self-contained request; and
 //! [`number`] holds the two number systems every step is generic over (§7).
 
+pub mod advisor;
 pub mod chain;
+pub mod direct_experience;
 pub mod explain;
 pub mod graph;
 pub mod number;
@@ -15,6 +17,7 @@ pub mod opinion;
 pub mod parameters;
 pub mod request;
 pub mod signal;
+pub mod simulate;
 pub mod view;
 
 #[cfg(test)]
