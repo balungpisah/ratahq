@@ -3740,7 +3740,7 @@ async fn registration_management_is_scoped_before_decisions_and_receipt_replay()
             .get_operation(&operator, &legacy.key)
             .await
             .unwrap()
-            .expect("planted legacy receipt must be stored");
+            .unwrap();
         assert!(planted_legacy.receipt_mac.is_some());
         assert_eq!(
             service.revision(),
