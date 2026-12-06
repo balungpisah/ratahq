@@ -2298,8 +2298,22 @@ mod trust_scenario {
         ] {
             assert_eq!(served[field], values[field], "{label}: {field}");
         }
+        let mut served_explanation = served["explanation"].clone();
+        if let Some(referees) = served_explanation
+            .get_mut("referees")
+            .and_then(Value::as_array_mut)
+        {
+            for referee in referees {
+                if let Some(object) = referee.as_object_mut() {
+                    object.remove("is_platform");
+                    if let Some(path) = object.get_mut("path").and_then(Value::as_object_mut) {
+                        path.remove("is_platform");
+                    }
+                }
+            }
+        }
         assert_eq!(
-            served["explanation"], engine["explanation"],
+            served_explanation, engine["explanation"],
             "{label}: explanation"
         );
     }

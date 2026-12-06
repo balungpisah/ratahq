@@ -118,10 +118,40 @@ jobs:
       - name: Elixir SDK format, compile, and tests
         run: |
           docker run --rm \
-            -v "$GITHUB_WORKSPACE/sdk/elixir:/source:ro" -w /tmp \
+            -v "$GITHUB_WORKSPACE/sdk/elixir:/source:ro" \
+            -v "$GITHUB_WORKSPACE/api:/api:ro" -w /tmp \
             -e MIX_BUILD_PATH=/tmp/sdk-build -e MIX_HOME=/tmp/mix \
             elixir:1.20.4@sha256:86ff0019e9f70662462d7394406e8dee03ea399fe11825708614b2a5ce5368aa \
             sh -c 'mkdir /tmp/app && cp -R /source/lib /source/test /source/mix.exs /source/mix.lock /source/.formatter.exs /tmp/app/ && cd /tmp/app && mix local.hex 2.5.1 --force && mix deps.get --check-locked && mix format --check-formatted && mix compile --warnings-as-errors && mix test'
+
+  sdk-typescript:
+    needs: [app-network-isolation]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+          clean: true
+      - name: TypeScript SDK tests
+        run: node --test sdk/typescript/test/client.test.mjs
+
+  sdk-python:
+    needs: [app-network-isolation]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+          clean: true
+      - name: Python SDK tests
+        run: |
+          python3 -m venv .ci-sdk-py
+          .ci-sdk-py/bin/python -m pip install --disable-pip-version-check cryptography
+          PYTHONPATH=sdk/python .ci-sdk-py/bin/python -m unittest discover -s sdk/python/tests -v
 
   contextual-passport:
     needs: [app-network-isolation]
@@ -153,8 +183,9 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
           clean: true
-      - name: Install pinned Rust toolchain
+      - name: Install pinned Rust toolchain and ripgrep
         run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends ripgrep
           channel=$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*$/\1/p' engine/rust-toolchain.toml | head -n 1)
           rustup toolchain install "$channel" --profile minimal --component rustfmt,clippy
           rustup default "$channel"
@@ -186,8 +217,9 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
           clean: true
-      - name: Install pinned Rust toolchain
+      - name: Install pinned Rust toolchain and ripgrep
         run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends ripgrep
           channel=$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*$/\1/p' engine/rust-toolchain.toml | head -n 1)
           rustup toolchain install "$channel" --profile minimal --component rustfmt,clippy
           rustup default "$channel"
