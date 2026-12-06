@@ -186,9 +186,11 @@ servers.
 
 ## Status
 
-Supports the contribution, lifecycle, dispute-state, passport projection, contextual passport
-(reliability derivation / room-moderation projection), grant (register / inspect / withdraw /
-supersede / narrow), history and history-detail, evidence record / transition submission, management-operation,
-registration-request, and public registration-status endpoints of the v1 contract. Credential bootstrap (`generate` /
+Supports the membership (`enrol_member` / `membership` / `issue_membership_invitation`),
+contribution, lifecycle, dispute-state, passport projection, live trust opinions
+(`get_trust_opinion`), contextual passport (reliability derivation / room-moderation projection),
+grant (register / inspect / withdraw / supersede / narrow), history and history-detail, evidence
+record / transition submission and `platform_handle`, management-operation, registration-request,
+and public registration-status endpoints of the v1 contract. Credential bootstrap (`generate` /
 `verifying_key` / `save`) is pure Elixir — no Rust toolchain. Add routes through
 `Session.request/5` or extend the module as new consumers need them.

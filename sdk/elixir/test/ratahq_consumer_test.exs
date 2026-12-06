@@ -352,6 +352,41 @@ defmodule RatahqConsumerTest do
     refute Map.has_key?(result, "value")
   end
 
+  test "issue_membership_invitation posts to invitations with idempotency header" do
+    handle = "00112233445566778899aabbccddeeff"
+
+    transport = fn {:post, url, headers, body} ->
+      if String.ends_with?(url, "/api/v1/token") do
+        {:ok, {200, [], @token_body}}
+      else
+        assert String.ends_with?(url, "/api/v1/memberships/#{handle}/invitations")
+        assert {"idempotency-key", "invitation_key_0000000001"} in headers
+        assert :json.decode(body) == %{"created_at_unix_seconds" => 1_700_000_000}
+
+        {:ok,
+         {200, [],
+          :json.encode(%{
+            "result" => %{
+              "membership_handle" => handle,
+              "invitation" => "inv_once_secret"
+            }
+          })}}
+      end
+    end
+
+    assert {:ok,
+            %{
+              "result" => %{
+                "membership_handle" => ^handle,
+                "invitation" => "inv_once_secret"
+              }
+            }} =
+             Session.issue_membership_invitation(session(transport: transport), handle,
+               created_at_unix_seconds: 1_700_000_000,
+               idempotency_key: "invitation_key_0000000001"
+             )
+  end
+
   test "membership coordinates are refused locally" do
     transport = fn _ -> flunk("invalid membership coordinates must not send a request") end
     session = session(transport: transport)
@@ -361,6 +396,9 @@ defmodule RatahqConsumerTest do
 
     assert {:error, %Error{reason: :invalid_membership_handle}} =
              Session.get_membership(session, "A" <> String.duplicate("0", 31))
+
+    assert {:error, %Error{reason: :invalid_membership_handle}} =
+             Session.issue_membership_invitation(session, "A" <> String.duplicate("0", 31))
   end
 
   test "projection sends all five required bindings" do

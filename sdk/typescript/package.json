@@ -1,0 +1,25 @@
+{
+  "name": "@ratahq/consumer-sdk",
+  "version": "0.1.0",
+  "description": "First-party Node.js / TypeScript consumer SDK for RataHQ Production Consumer API v1",
+  "type": "module",
+  "main": "./src/index.mjs",
+  "types": "./src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "import": "./src/index.mjs"
+    }
+  },
+  "files": [
+    "src/",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "test": "node --test test/client.test.mjs"
+  },
+  "license": "Apache-2.0"
+}

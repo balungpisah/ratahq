@@ -460,6 +460,42 @@ defmodule RatahqConsumer.Session do
   end
 
   @doc """
+  Issues a first-binding invitation for an unclaimed membership in this
+  application (`POST /api/v1/memberships/{handle}/invitations`).
+
+  `opts` accepts `:created_at_unix_seconds` (defaults to current Unix time)
+  and `:idempotency_key` (defaults to a freshly generated key).
+  """
+  @spec issue_membership_invitation(GenServer.server(), String.t(), keyword()) ::
+          {:ok, map()} | {:error, Error.t()}
+  def issue_membership_invitation(session, handle, opts \\ [])
+
+  def issue_membership_invitation(session, handle, opts)
+      when is_binary(handle) and is_list(opts) do
+    if valid_membership_handle?(handle) do
+      created_at =
+        Keyword.get_lazy(opts, :created_at_unix_seconds, fn -> System.os_time(:second) end)
+
+      if is_integer(created_at) and created_at >= 0 do
+        request(
+          session,
+          :post,
+          "/api/v1/memberships/" <> encode_segment(handle) <> "/invitations",
+          [{"idempotency-key", Keyword.get(opts, :idempotency_key, idempotency_key())}],
+          %{"created_at_unix_seconds" => created_at}
+        )
+      else
+        {:error, Error.local(:invalid_created_at_unix_seconds)}
+      end
+    else
+      {:error, Error.local(:invalid_membership_handle)}
+    end
+  end
+
+  def issue_membership_invitation(_session, _handle, _opts),
+    do: {:error, Error.local(:invalid_membership_handle)}
+
+  @doc """
   Submits a typed claim. The contract requires all three headers: an
   idempotency key, the owner presentation grant id, and the expected
   participation epoch.
