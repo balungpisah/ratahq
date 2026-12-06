@@ -302,9 +302,11 @@ that are opaque (for example random). Opening a case whose id carries the subjec
 
 `POST …/persons/{subject}/compromise` is the adjudicator's emergency fence. It moves control to
 `compromised`, suspends every membership and quarantines every binding, and it is journalled
-with the caller's `reason_class`. Nothing reverses it through this API: recovery needs the
-subject's own authenticated recovery ceremony, which is still on the subject-authentication
-backlog. Until then the person stays fenced.
+with the caller's `reason_class`. Nothing reverses it through this API: recovery requires the
+subject's own authenticated P4 recovery ceremony (`POST /api/v1/subject/recovery/attempts`
+with an enrolled recovery code, followed by the 72-hour quarantine and completion via
+`POST /api/v1/subject/recovery/complete`, or contestation via
+`POST /api/v1/subject/recovery/contest`). Until then the person stays fenced.
 
 ### The operator console's identity section
 

@@ -171,8 +171,8 @@ control or an open uncertainty case earns a read-only `rights-recovery` session 
 ordinary one (never at compromised control). A sign-in by the account a leave fenced, while
 that membership is still `leaving`, earns only a `departure` session (so a lost leave response
 can still be closed); an ended membership earns none.
-Leave, close-departure, link and unlink need a **step-up** for exactly that action:
-`POST /subject/step-up` (`{route, action}`, `action` one of `leave | link | unlink`, with
+Leave, close-departure, link, unlink, and recovery-codes enrolment need a **step-up** for exactly that action:
+`POST /subject/step-up` (`{route, action}`, `action` one of `leave | link | unlink | recovery-codes`, with
 `x-csrf-token`) starts a sign-in with `prompt=login&max_age=0` bound to the live session; the
 callback requires `auth_time` present and no earlier than that start, answers
 `303 /me?stepup=<action>|failed` and rotates the session cookie. A step-up is **single use**
@@ -302,18 +302,12 @@ header identifies the owner's platform-declared consent grant. It is deliberatel
 
 Standalone grants enter through `POST /api/v1/passport/grants` and are keyed by tenant,
 application, and grant ID. Exact tuple replays are idempotent; conflicting reuse refuses.
-Admission refuses atomically with `422 owner-presentation-capacity` rather than evicting
-retained grants. Serialized grant state has separate bounded capacity:
+Admission is bounded per membership at 64 live grants per application and refuses atomically
+with `422 owner-presentation-capacity` rather than evicting retained grants.
 
-| State budget | Limit |
-| --- | --- |
-| Ordinary authority | 4 MiB |
-| All standalone grants | 1 MiB |
-| Grants in one tenant | 512 KiB |
-| Grants in one tenant/application | 256 KiB |
-
-Grant bytes do not consume the ordinary authority budget, and the combined seal preserves
-the remaining recovery reserve.
+First-party consumer SDKs implementing this contract live in `engine/ratahq-consumer-client`
+(Rust), `sdk/elixir` (Elixir), `sdk/typescript` (TypeScript / Node.js), and `sdk/python`
+(Python).
 
 Claim identifiers remain opaque bounded UTF-8 references, including URI-shaped values.
 HTTP clients must percent-encode each claim ID as one path segment. Claim and projection

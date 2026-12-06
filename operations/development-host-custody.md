@@ -12,7 +12,10 @@ fresh ledger and fresh custody; pre-retirement material is gone.
 | Material | Holder | Location |
 | --- | --- | --- |
 | `HandleDerivationKey` | Accountable operator of Contabo instance `vmi2681319`, OS user `sabrang` | `/opt/sabrang/ratahq/deploy/development/runtime/custody.json` field `handle_derivation_key` (mode `0400`, uid `65532`) |
-| Evidence attestation secret | Same operator. Not established as a named file on this host: the evidence store has zero records, and the running service does not load a separate attestation-secret file | Process memory only if later established; empty evidence tables on a fresh 2026-09-16 ledger |
+| `authority_integrity` | Same operator | `/opt/sabrang/ratahq/deploy/development/runtime/custody.json` field `authority_integrity` (mode `0400`, uid `65532`); mandatory MAC key for authority rows, operation receipts, and history records |
+| `evidence_master` | Same operator | `/opt/sabrang/ratahq/deploy/development/runtime/custody.json` field `evidence_master` (mode `0400`, uid `65532`); root secret for per-tenant evidence attestation keys |
+| `state_binding` | Same operator | `/opt/sabrang/ratahq/deploy/development/runtime/custody.json` field `state_binding` (mode `0400`, uid `65532`); Ed25519 signing seed for the durable authority head |
+| `history_cursor_secret` | Same operator | `/opt/sabrang/ratahq/deploy/development/runtime/custody.json` field `history_cursor_secret` (mode `0400`, uid `65532`); HMAC key for opaque consumer history pagination cursors |
 | Age backup identity (decrypt) | Same operator, **off the host** | Operator laptop `~/.config/sabrang/ratahq-backup.agekey` (mode `0600`). The host holds only `age-recipient.txt` |
 | Workload client seeds (manager, demo) | Same operator | `/opt/sabrang/ratahq/deploy/development/runtime/*-credential.json` (mode `0600`, uid `65532`) |
 

@@ -54,8 +54,9 @@ which means back off rather than mint new assertions; all base64url is
 unpadded.
 
 Reference in every supported language lives in the repo: the Rust client at
-`engine/ratahq-consumer-client/src/lib.rs` and the Elixir package at
-`sdk/elixir` implement exactly this ceremony. (Note: `engine/ratahq-cli` is
+`engine/ratahq-consumer-client/src/lib.rs`, the Elixir package at `sdk/elixir`,
+the TypeScript/Node.js package at `sdk/typescript`, and the Python package at
+`sdk/python` implement exactly this ceremony. (Note: `engine/ratahq-cli` is
 the engine's offline operator tool — manifests, rosters, scores — not the
 consumer client; `engine/ratahq-consumer-client` builds the `ratahq-consumer`
 binary.)
@@ -288,6 +289,9 @@ wait that many seconds first.
   signing, token cache with early refresh, typed calls, bounded responses.
   The reference implementation of this ceremony.
 - **Elixir**: `sdk/elixir` — the first-party Elixir client for this contract.
+- **TypeScript / Node.js**: `sdk/typescript` — zero-dependency ESM client
+  (Node 22+ native Ed25519 `node:crypto` + `fetch`, with `.d.ts` types).
+- **Python**: `sdk/python` — first-party Python 3.12+ client for this contract.
 - **Everything else**: generate the transport from `openapi.json`
   (openapi-generator or your stack's equivalent) and implement the ~30 lines of
   assertion signing per Step 1.

@@ -332,7 +332,7 @@
         "operationId": "withdrawOwnerPresentationGrant",
         "security": [{"workloadBearer": []}],
         "description": "Withdraw source-owned consent at the expected revision, reclaim its payload and invalidate prepared reads. Withdrawal is allowed while the membership is suspended or terminal.",
-        "parameters": [{"$ref": "#/components/parameters/GrantId"}, {"$ref": "#/components/parameters/IdempotencyKey"}],
+        "parameters": [{"$ref": "#/components/parameters/GrantId"}, {"$ref": "#/components/parameters/IdempotencyKey"}, {"$ref": "#/components/parameters/OptionalOwnerPresentationGrantId"}],
         "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "schemas/owner-presentation-grant-withdraw-request.schema.json"}}}},
         "responses": {
           "200": {"description": "Durable withdrawal receipt", "content": {"application/json": {"schema": {"$ref": "schemas/owner-presentation-grant-withdraw-response.schema.json"}}}},
@@ -353,7 +353,7 @@
         "operationId": "supersedeOwnerPresentationGrant",
         "security": [{"workloadBearer": []}],
         "description": "Replace the grant terms at the expected revision and bind them to the current active membership epochs. Reclaims the old payload without a live-grant eviction.",
-        "parameters": [{"$ref": "#/components/parameters/GrantId"}, {"$ref": "#/components/parameters/IdempotencyKey"}],
+        "parameters": [{"$ref": "#/components/parameters/GrantId"}, {"$ref": "#/components/parameters/IdempotencyKey"}, {"$ref": "#/components/parameters/OptionalOwnerPresentationGrantId"}],
         "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "schemas/owner-presentation-grant-request.schema.json"}}}},
         "responses": {
           "200": {"description": "Durable replacement receipt", "content": {"application/json": {"schema": {"$ref": "schemas/owner-presentation-grant-operation-response.schema.json"}}}},
@@ -374,7 +374,7 @@
         "operationId": "narrowOwnerPresentationGrant",
         "security": [{"workloadBearer": []}],
         "description": "Narrow the grant to a strict subinterval at the expected revision without changing purpose or recipient. Does not require membership re-admission or revive an invalidated grant.",
-        "parameters": [{"$ref": "#/components/parameters/GrantId"}, {"$ref": "#/components/parameters/IdempotencyKey"}],
+        "parameters": [{"$ref": "#/components/parameters/GrantId"}, {"$ref": "#/components/parameters/IdempotencyKey"}, {"$ref": "#/components/parameters/OptionalOwnerPresentationGrantId"}],
         "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "schemas/owner-presentation-grant-narrow-request.schema.json"}}}},
         "responses": {
           "200": {"description": "Durable narrowed-grant receipt", "content": {"application/json": {"schema": {"$ref": "schemas/owner-presentation-grant-operation-response.schema.json"}}}},
@@ -496,6 +496,7 @@
       "IdempotencyKey": {"name": "Idempotency-Key", "in": "header", "required": true, "description": "Opaque client-generated key with at least 128 bits from a CSPRNG; syntax alone cannot establish entropy.", "schema": {"type": "string", "minLength": 22, "maxLength": 128, "pattern": "^[A-Za-z0-9_-]+$"}},
       "ExpectedParticipationEpoch": {"name":"Expected-Participation-Epoch","in":"header","required":true,"description":"Current positive participation epoch for the subject claim stream.","schema":{"type":"integer","minimum":1,"maximum":18446744073709551615}},
       "OwnerPresentationGrantId": {"name":"Owner-Presentation-Grant-Id","in":"header","required":true,"description":"Opaque owner-controlled consent-grant identifier, distinct from the platform-declared entitlement that states why the source may make the claim.","schema":{"type":"string","minLength":22,"maxLength":128,"pattern":"^[A-Za-z0-9_-]+$"}},
+      "OptionalOwnerPresentationGrantId": {"name":"Owner-Presentation-Grant-Id","in":"header","required":false,"description":"Optional opaque owner-controlled consent-grant identifier; when present, must match the path grant_id.","schema":{"type":"string","minLength":22,"maxLength":128,"pattern":"^[A-Za-z0-9_-]+$"}},
       "GrantId": {"name": "grant_id", "in": "path", "required": true, "schema": {"type": "string", "minLength": 22, "maxLength": 128, "pattern": "^[A-Za-z0-9_-]+$"}},
       "ApplicationId": {"name": "application_id", "in": "path", "required": true, "schema": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$"}},
       "OperationId": {"name": "operation_id", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^[0-9a-f]{64}$"}},

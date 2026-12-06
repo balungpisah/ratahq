@@ -302,6 +302,30 @@ boundaries:
   sparse chain from the viewer per request. The default and release selection is specified in
   ([platform trust API](plans/2026-11-10-platform-trust-api.md) §4, §4a).
 
+## Authority-rows scale benchmark (R8 phase 7)
+
+Measured on a 2-vCPU, 7.8 GiB RAM Linux VM via
+`cargo run --manifest-path engine/Cargo.toml --release -p ratahq-service --example authority_scale -- --persons 100000`
+([`authority_scale.rs`](../engine/ratahq-service/examples/authority_scale.rs)):
+
+| Metric | Measured value |
+| --- | --- |
+| Total persons (`provision_identity_membership`) | `100,016` |
+| Persisted authority entity rows | `316,441` |
+| Cold `PersistedService::start` row load + MAC/set-digest verification | `13,636.28 ms` (~23,200 rows/s) |
+| `ReadAuthorityHandle::read_authority()` publication clone | `32.8 ns` (O(1) `Arc` clone) |
+| Single-person commit at 1,000 persons (with dev `authority-shadow-oracle`) | `19,754.0 us` median (`21,590.6 us` p95) |
+| Single-person commit at 100,000 persons (with dev `authority-shadow-oracle`) | `974,656.7 us` median (`1,097,843.4 us` p95) |
+| Peak RSS (`VmHWM`, `InMemoryStore` + dev shadow oracle) | `1,530.7 MiB` |
+
+Note: Cargo compiles `ratahq-service` examples with `[dev-dependencies]`, which enables the
+test-only `authority-shadow-oracle` feature (retaining a full shadow copy of all entity rows
+and cloning it on every commit to assert live-state parity). Production `ratahq-api` release
+builds forbid `authority-shadow-oracle` (`scripts/security/check_release_features.py`), so
+production commits omit the O(N) shadow copy and only stage and MAC the changed rows, while
+the cold-startup verification (`13.6 s` for `316,441` rows) and publication clone (`32.8 ns`)
+measure the exact production paths.
+
 ## Design vocabulary
 
 The conceptual layer lives in [`knowledge/architecture/`](../knowledge/architecture/)

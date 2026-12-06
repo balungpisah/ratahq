@@ -11,8 +11,10 @@ newest record, not the oldest checklist.
 | [`2026-09-08/`](2026-09-08/) | CLOSE-04 independent numerical review (Muse Code) and persist-07 measurements | Closed |
 | [`2026-09-24/`](2026-09-24/) | Concurrency lane and option-A measurements; consumer-review remediation record | Closed measurements |
 | [`2026-09-28/`](2026-09-28/) | Browser sweep, browser remediation (integration gates all checked) and system sweep | Closed campaigns |
-| [`2026-09-29/`](2026-09-29/) | Development-host deployment of `53feb67`, the `28a3ad9` shell redeploy, and the live browser resweep | **Current open work**: [`browser-resweep/REPORT.md`](2026-09-29/browser-resweep/REPORT.md) — R01–R02 (P2) and R03–R06 (P3) are open findings |
+| [`2026-09-29/`](2026-09-29/) | Development-host deployment of `53feb67`, the `28a3ad9` shell redeploy, and the live browser resweep | Superseded by [`2026-10-19-browser-sweep/FINDINGS.md`](2026-10-19-browser-sweep/FINDINGS.md): R02, R04, R05, and R06 were verified fixed in the 2026-10-19 sweep; remaining UX/discoverability items tracked under the newer sweep |
 | [`2026-09-30/codebase-sweep/`](2026-09-30/codebase-sweep/) | Codebase correctness sweep and repository remediation | **Closed S01 (P1) and S02 (P2)** — [`REMEDIATION.md`](2026-09-30/codebase-sweep/REMEDIATION.md); 1,500 Rust tests, real PostgreSQL/process checks, strict Clippy/formatting, Python, Elixir, and documentation gates passed |
+| [`2026-10-19-browser-sweep/`](2026-10-19-browser-sweep/) | End-to-end QA browser sweep across `/`, `/join`, `/consumer`, `/workbench`, and `/operator` | [`FINDINGS.md`](2026-10-19-browser-sweep/FINDINGS.md) — verified prior R02/R04/R05/R06 fixed; recorded F1–F3 (P2) and F4–F5 (P3) |
+| [`2026-10-24-crypto-bigint-public-verification.md`](2026-10-24-crypto-bigint-public-verification.md) | `RUSTSEC-2026-0387` (`crypto-bigint` 0.5.5 via `openidconnect` 4.0.1) exposure review and pinned dependency graph | Narrowly scoped non-exploitability exception for public ECDSA ID-token signature verification only; guarded by `scripts/security/check_crypto_bigint_exposure.py` |
 
 Older readiness ledgers live in [`gates/`](../gates/) — the root `gates/*.md` files are
 machine-marked `historical: true` and excluded from current readiness; the subdirectories are
