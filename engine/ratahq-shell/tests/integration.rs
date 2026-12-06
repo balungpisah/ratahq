@@ -988,8 +988,15 @@ async fn join_page_and_scripts_serve_with_document_csp() {
     let fx = fixture(false, false).await;
     let http = client();
     for (path, content_type, marker) in [
-        ("/join", "text/html", "Request a credential"),
-        ("/static/join.js", "application/javascript", "nobleEd25519"),
+        ("/join", "text/html", "/static/join.js"),
+        ("/static/ratahq.css", "text/css", ""),
+        ("/static/runtime.js", "application/javascript", ""),
+        (
+            "/static/signing.js",
+            "application/javascript",
+            "ratahqSigning",
+        ),
+        ("/static/join.js", "application/javascript", ""),
         (
             "/static/noble-ed25519.js",
             "application/javascript",
@@ -1429,11 +1436,17 @@ async fn consumer_page_and_script_serve_with_document_csp() {
     let fx = fixture(false, false).await;
     let http = client();
     for (path, content_type, marker) in [
-        ("/consumer", "text/html", "Act as your client."),
+        ("/consumer", "text/html", "/static/consumer.js"),
+        ("/static/consumer.js", "application/javascript", ""),
         (
-            "/static/consumer.js",
+            "/static/signing.js",
             "application/javascript",
-            "nobleEd25519",
+            "signClientAssertion",
+        ),
+        (
+            "/static/noble-ed25519.js",
+            "application/javascript",
+            "noble-ed25519",
         ),
     ] {
         let response = http
@@ -1667,14 +1680,15 @@ async fn join_surface_is_absent_without_demo_routes() {
 }
 
 #[tokio::test]
-async fn surface_switch_links_supported_surfaces_from_every_page() {
+async fn demo_surfaces_serve_clean_cut_documents_and_bundles_under_document_csp() {
     let fx = fixture(false, false).await;
     let http = client();
-    for (path, current, others) in [
-        ("/", "Home", &["/join", "/consumer"][..]),
-        ("/workbench", "Workbench", &["/", "/join", "/consumer"][..]),
-        ("/join", "Join", &["/", "/consumer"][..]),
-        ("/consumer", "Console", &["/", "/join"][..]),
+    let doc_csp = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+    for (path, bundle) in [
+        ("/", "/static/landing.js"),
+        ("/workbench", "/static/workbench.js"),
+        ("/join", "/static/join.js"),
+        ("/consumer", "/static/consumer.js"),
     ] {
         let response = http
             .get(format!("{}{path}", fx.shell_base))
@@ -1682,45 +1696,68 @@ async fn surface_switch_links_supported_surfaces_from_every_page() {
             .await
             .unwrap();
         assert_eq!(response.status(), 200, "{path}");
-        let body = response.text().await.unwrap();
-        assert!(
-            body.contains(&format!("<span aria-current=\"page\">{current}</span>")),
-            "{path} marks {current} current"
+        assert_eq!(
+            response.headers()["content-type"],
+            "text/html; charset=utf-8",
+            "{path}"
         );
-        for other in others {
-            assert!(
-                body.contains(&format!("href=\"{other}\"")),
-                "{path} links {other}"
-            );
-        }
+        assert_eq!(
+            response.headers()["content-security-policy"],
+            doc_csp,
+            "{path}"
+        );
+        let body = response.text().await.unwrap();
+        assert!(body.contains(r#"<meta property="csp-nonce""#), "{path}");
+        assert!(body.contains("/static/ratahq.css"), "{path}");
+        assert!(body.contains(bundle), "{path} loads {bundle}");
+
+        let js = http
+            .get(format!("{}{bundle}", fx.shell_base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(js.status(), 200, "{bundle}");
+        assert_eq!(
+            js.headers()["content-type"],
+            "application/javascript; charset=utf-8",
+            "{bundle}"
+        );
+        assert_eq!(js.headers()["content-security-policy"], doc_csp, "{bundle}");
     }
 }
 
 #[tokio::test]
-async fn landing_serves_without_scripts_under_document_csp() {
-    let fx = fixture(false, false).await;
-    let response = client()
-        .get(format!("{}/", fx.shell_base))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 200);
-    assert!(
-        response.headers()["content-type"]
-            .to_str()
-            .unwrap()
-            .starts_with("text/html")
-    );
-    assert_eq!(
-        response.headers()["content-security-policy"],
-        "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
-    );
-    let body = response.text().await.unwrap();
-    assert!(body.contains("Carry a scoped trust record into the next workflow."));
-    assert!(
-        !body.contains("<script"),
-        "the landing carries no scripts at all"
-    );
+async fn llms_handbooks_serve_under_demo_routes_and_hide_when_disabled() {
+    let enabled = fixture(false, false).await;
+    let disabled = fixture(false, true).await;
+    let http = client();
+    let doc_csp = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+    for (path, needle) in [
+        ("/llms.txt", "# RataHQ"),
+        ("/llms-full.txt", "Idempotency-Key"),
+    ] {
+        let ok = http
+            .get(format!("{}{path}", enabled.shell_base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), 200, "{path}");
+        assert_eq!(
+            ok.headers()["content-type"],
+            "text/plain; charset=utf-8",
+            "{path}"
+        );
+        assert_eq!(ok.headers()["content-security-policy"], doc_csp, "{path}");
+        let body = ok.text().await.unwrap();
+        assert!(body.contains(needle), "{path} missing {needle}");
+
+        let hidden = http
+            .get(format!("{}{path}", disabled.shell_base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(hidden.status(), 404, "{path} when demo routes disabled");
+    }
 }
 
 #[tokio::test]

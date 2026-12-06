@@ -29,7 +29,7 @@ const KEY_ID: &str = "key-harness-v1";
 const AUDIENCE: &str = "https://ratahq.internal/api/v1/token";
 const IAT: u64 = 1790333468;
 const UNLOCK_JTI: &str = "000102030405060708090a0b0c0d0e0f";
-const CLAIM_JTI: &str = "202122232425262728292a2b2c2d2e2f";
+const CLAIM_JTI: &str = "101112131415161718191a1b1c1d1e1f";
 
 fn manifest_dir() -> std::path::PathBuf {
     std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -98,9 +98,27 @@ async fn served_bundle_is_wrapped_vendor_bytes_with_a_lasting_exports() {
 }
 
 #[tokio::test]
-async fn noble_pages_carry_no_inline_script() {
-    for page in ["static/join.html", "static/consumer.html"] {
+async fn all_shell_pages_carry_csp_nonce_and_no_inline_code() {
+    for page in [
+        "static/landing.html",
+        "static/workbench.html",
+        "static/join.html",
+        "static/consumer.html",
+        "static/operator.html",
+    ] {
         let html = std::fs::read_to_string(manifest_dir().join(page)).unwrap();
+        assert!(
+            html.contains(r#"<meta property="csp-nonce""#),
+            "{page} must declare <meta property=\"csp-nonce\" for @ui-sdk CSSOM styles"
+        );
+        assert!(
+            !html.contains("<style"),
+            "{page} must not carry inline <style> tags under style-src 'self'"
+        );
+        assert!(
+            !html.contains("style=\""),
+            "{page} must not carry inline style attributes under style-src 'self'"
+        );
         for chunk in html.match_indices("<script") {
             let tag_end = html[chunk.0..]
                 .find('>')
@@ -197,56 +215,17 @@ import { join } from "node:path";
 import vm from "node:vm";
 
 const staticDir = process.argv[1];
-const elements = new Map();
-function makeElement() {
-  return {
-    dataset: {},
-    disabled: false,
-    value: "",
-    files: [],
-    hidden: false,
-    className: "",
-    textContent: "",
-    classList: { toggle() {}, add() {} },
-    addEventListener() {},
-    dispatchEvent() {},
-    appendChild() {},
-    replaceChildren() {},
-    setAttribute() {},
-    removeAttribute() {},
-    querySelector() { return null; },
-    closest() { return null; },
-    scrollIntoView() {},
-    focus() {},
-  };
-}
-const documentStub = {
-  getElementById(id) {
-    if (!elements.has(id)) elements.set(id, makeElement());
-    return elements.get(id);
-  },
-  createElement() { return makeElement(); },
-  querySelectorAll() { return []; },
-};
-const cryptoStub = {
-  getRandomValues(arr) {
-    for (let i = 0; i < arr.length; i += 1) arr[i] = i & 0xff;
-    return arr;
-  },
-};
 const sandbox = {
   console,
-  document: documentStub,
-  window: { confirm: () => true },
-  crypto: cryptoStub,
-  URL,
-  URLSearchParams,
-  Event: class { constructor(type) { this.type = type; } },
+  window: {},
+  btoa: globalThis.btoa.bind(globalThis),
+  atob: globalThis.atob.bind(globalThis),
 };
 vm.createContext(sandbox);
-vm.runInContext(readFileSync(join(staticDir, "crypto.js"), "utf8"), sandbox, { filename: "crypto.js" });
-vm.runInContext(readFileSync(join(staticDir, "ui.js"), "utf8"), sandbox, { filename: "ui.js" });
-vm.runInContext(readFileSync(join(staticDir, "app.js"), "utf8"), sandbox, { filename: "app.js" });
+vm.runInContext(readFileSync(join(staticDir, "signing.js"), "utf8"), sandbox, {
+  filename: "signing.js",
+});
+const { resolveBootstrapBindings } = sandbox.ratahqSigning;
 
 const handle = "bc1432c1d2cee0edfe4373a48d807a17";
 const baseSummary = {
@@ -263,81 +242,56 @@ const baseSummary = {
 };
 
 // Case 1: direct demo_subject_handle
-await sandbox.loadBindingsSummary({
-  text: async () => JSON.stringify({ ...baseSummary, demo_subject_handle: handle }),
-});
-const direct = {
-  captureSubject: documentStub.getElementById("capture-subject").value,
-  passportSubject: documentStub.getElementById("passport-subject").value,
-  note: documentStub.getElementById("capture-bindings-note").textContent,
-};
+const direct = resolveBootstrapBindings({ ...baseSummary, demo_subject_handle: handle });
 
 // Case 2: seeded_memberships fallback without demo_subject_handle
-documentStub.getElementById("capture-subject").value = "";
-documentStub.getElementById("passport-subject").value = "";
-await sandbox.loadBindingsSummary({
-  text: async () => JSON.stringify({
-    ...baseSummary,
-    seeded_memberships: [
-      {
-        application: "application-other",
-        subject: "subject-demo-alex",
-        tenant: "tenant-local-demo",
-        membership: "mem-other",
-        handle: "11111111111111111111111111111111",
-      },
-      {
-        application: "application-local-demo",
-        subject: "subject-demo-alex",
-        tenant: "tenant-local-demo",
-        membership: "mem-1",
-        handle,
-      },
-    ],
-  }),
+const fallback = resolveBootstrapBindings({
+  ...baseSummary,
+  seeded_memberships: [
+    {
+      application: "application-other",
+      subject: "subject-demo-alex",
+      tenant: "tenant-local-demo",
+      membership: "mem-other",
+      handle: "11111111111111111111111111111111",
+    },
+    {
+      application: "application-local-demo",
+      subject: "subject-demo-alex",
+      tenant: "tenant-local-demo",
+      membership: "mem-1",
+      handle,
+    },
+  ],
 });
-const fallback = {
-  captureSubject: documentStub.getElementById("capture-subject").value,
-  passportSubject: documentStub.getElementById("passport-subject").value,
-  note: documentStub.getElementById("capture-bindings-note").textContent,
-};
 
-// Case 3: foreign application/tenant memberships are never adopted
-documentStub.getElementById("capture-subject").value = "";
-documentStub.getElementById("passport-subject").value = "";
-await sandbox.loadBindingsSummary({
-  text: async () => JSON.stringify({
-    ...baseSummary,
-    seeded_memberships: [
-      {
-        application: "application-other",
-        subject: "subject-demo-alex",
-        tenant: "tenant-local-demo",
-        membership: "mem-other",
-        handle: "11111111111111111111111111111111",
-      },
-      {
-        application: "application-local-demo",
-        subject: "subject-demo-alex",
-        tenant: "tenant-foreign",
-        membership: "mem-foreign",
-        handle: "22222222222222222222222222222222",
-      },
-      {
-        application: "application-local-demo",
-        subject: "subject-other",
-        tenant: "tenant-local-demo",
-        membership: "mem-other-subject",
-        handle: "33333333333333333333333333333333",
-      },
-    ],
-  }),
+// Case 3: foreign application/tenant/subject memberships are never adopted
+const foreign = resolveBootstrapBindings({
+  ...baseSummary,
+  seeded_memberships: [
+    {
+      application: "application-other",
+      subject: "subject-demo-alex",
+      tenant: "tenant-local-demo",
+      membership: "mem-other",
+      handle: "11111111111111111111111111111111",
+    },
+    {
+      application: "application-local-demo",
+      subject: "subject-demo-alex",
+      tenant: "tenant-foreign",
+      membership: "mem-foreign",
+      handle: "22222222222222222222222222222222",
+    },
+    {
+      application: "application-local-demo",
+      subject: "subject-other",
+      tenant: "tenant-local-demo",
+      membership: "mem-other-subject",
+      handle: "33333333333333333333333333333333",
+    },
+  ],
 });
-const foreign = {
-  captureSubject: documentStub.getElementById("capture-subject").value,
-  passportSubject: documentStub.getElementById("passport-subject").value,
-  note: documentStub.getElementById("capture-bindings-note").textContent,
-};
 
 console.log(JSON.stringify({ direct, fallback, foreign }));
 "#;
@@ -356,12 +310,7 @@ console.log(JSON.stringify({ direct, fallback, foreign }));
     let parsed: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     for case in ["direct", "fallback"] {
         assert_eq!(
-            parsed[case]["captureSubject"].as_str(),
-            Some("bc1432c1d2cee0edfe4373a48d807a17"),
-            "{case}"
-        );
-        assert_eq!(
-            parsed[case]["passportSubject"].as_str(),
+            parsed[case]["subjectHandle"].as_str(),
             Some("bc1432c1d2cee0edfe4373a48d807a17"),
             "{case}"
         );
@@ -372,8 +321,7 @@ console.log(JSON.stringify({ direct, fallback, foreign }));
             "{case}: {note}"
         );
     }
-    assert_eq!(parsed["foreign"]["captureSubject"].as_str(), Some(""));
-    assert_eq!(parsed["foreign"]["passportSubject"].as_str(), Some(""));
+    assert_eq!(parsed["foreign"]["subjectHandle"].as_str(), Some(""));
     assert!(
         parsed["foreign"]["note"]
             .as_str()
