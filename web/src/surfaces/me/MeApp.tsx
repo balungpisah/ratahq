@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useState } from "react";
-import { SurfaceNav } from "../../components/SurfaceNav";
 import { AgentStatusPill } from "../../lib/agent-bridge";
 import { apiFetch, formatProblemSummary } from "../../lib/api";
 import { newIdempotencyKey } from "../../crypto/signing";
@@ -385,7 +384,23 @@ export function MeApp() {
 
   return (
     <div className="app-shell">
-      <SurfaceNav current="Me" rightSlot={<AgentStatusPill />} />
+      <header className="surface-header">
+        <div className="surface-header-inner">
+          <div className="brand-group">
+            <span className="brand-mark" aria-hidden="true">
+              R
+            </span>
+            <span className="brand-name">RataHQ</span>
+            <span className="brand-tag">Subject Portal</span>
+          </div>
+          <nav className="surface-nav" aria-label="Subject surface">
+            <span aria-current="page">Me</span>
+          </nav>
+          <div className="surface-header-right">
+            <AgentStatusPill />
+          </div>
+        </div>
+      </header>
       <main className="main-container is-narrow stack-lg">
         <div className="page-header">
           <p className="page-eyebrow">End-Subject Portal · Origin Isolated</p>

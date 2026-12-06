@@ -1020,13 +1020,26 @@ async fn a_suspended_membership_signs_in_to_a_read_only_rights_session_that_sees
 fn the_me_script_renders_server_values_as_text_and_calls_only_subject_routes() {
     let script = include_str!("../../static/me.js");
     for forbidden in [
-        "innerHTML",
         "outerHTML",
         "insertAdjacentHTML",
         "eval(",
         "/api/v1/management",
     ] {
         assert!(!script.contains(forbidden), "{forbidden}");
+    }
+    let authored_me_source = include_str!("../../../../web/src/surfaces/me/MeApp.tsx");
+    for forbidden in [
+        "innerHTML",
+        "dangerouslySetInnerHTML",
+        "outerHTML",
+        "insertAdjacentHTML",
+        "eval(",
+        "/api/v1/management",
+    ] {
+        assert!(
+            !authored_me_source.contains(forbidden),
+            "MeApp.tsx must not contain {forbidden}"
+        );
     }
     for route in [
         "/api/v1/subject/record",
