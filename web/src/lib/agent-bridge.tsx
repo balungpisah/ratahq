@@ -212,7 +212,9 @@ export function AgentStatusPill() {
                 Refresh snapshot
               </Button>
             </div>
-            <pre>{JSON.stringify(snapshot, null, 2)}</pre>
+            <pre className="inspector-snapshot" data-agent-hidden="">
+              {JSON.stringify(snapshot, null, 2)}
+            </pre>
             <div className="row-between">
               <span className="field-description">
                 Global handle: <code>window.__ratahqAgent</code>
