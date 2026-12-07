@@ -85,22 +85,24 @@ export function SimulationSuiteView({ report }: { report: SimulationReport }) {
         </div>
         <span className="field-description">{report.fairness_score_summary}</span>
       </div>
-      <div className="grid-3">
+      <div className="scenario-grid">
         {report.scenarios.map((scenario) => (
-          <article key={scenario.name} className="card-subtle stack-xs">
+          <article key={scenario.name} className="card-subtle stack-xs scenario-card">
             <div className="row-between">
-              <strong className="mono">{scenario.name}</strong>
+              <strong className="mono break-anywhere">{scenario.name}</strong>
               <Badge tone={scenario.passed ? "ok" : "danger"}>
                 {scenario.passed ? "PASS" : "FAIL"}
               </Badge>
             </div>
-            <Badge tone="neutral">{scenario.category}</Badge>
+            <div>
+              <Badge tone="neutral">{scenario.category}</Badge>
+            </div>
             <p className="field-description">{scenario.summary}</p>
-            <dl className="kv-list">
+            <dl className="metric-list">
               {Object.entries(scenario.metrics).map(([k, v]) => (
-                <div key={k} className="row-between">
-                  <dt>{k}</dt>
-                  <dd className="num">
+                <div key={k} className="metric-row">
+                  <dt className="break-anywhere">{k}</dt>
+                  <dd className="num break-anywhere">
                     <code>{v}</code>
                   </dd>
                 </div>

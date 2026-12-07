@@ -42,7 +42,7 @@ Integrate our Elixir/Phoenix application using \`sdk/elixir\`:
 4. Handle \`abstentions\` explicitly — never coerce withheld values to 0 or merge opinions into a universal score.`,
   },
   rust: {
-    label: "Rust (ratahq-consumer-client)",
+    label: "Rust · ratahq-consumer-client",
     install: "npx skills add balungpisah/ratahq --skill ratahq",
     prompt: `Read /llms-full.txt on this RataHQ instance (or install the skill with \`npx skills add balungpisah/ratahq --skill ratahq\`).
 Integrate our Rust service using \`engine/ratahq-consumer-client\`:
