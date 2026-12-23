@@ -134,6 +134,26 @@ impl PostgresStore {
     /// failure while awaiting `COMMIT` stays the ambiguous [`StoreError::Backend`].
     pub(crate) async fn in_serializable_transaction<T, F>(
         &self,
+        attempt: F,
+    ) -> Result<T, StoreError>
+    where
+        F: FnMut(&mut PgConnection) -> AttemptFuture<'_, T> + Send,
+        T: Send,
+    {
+        self.in_serializable_transaction_retrying_alone(None, attempt)
+            .await
+    }
+
+    /// [`Self::in_serializable_transaction`], where a retry first runs `retry_lock`, a
+    /// `LOCK TABLE` statement that excludes every other transaction of the same kind.
+    ///
+    /// Concurrent attempts can abort each other on every round, so waiting alone does not
+    /// guarantee that one gets through. `LOCK TABLE` takes no snapshot: the retry's snapshot is
+    /// taken after the others have ended, and none of them can commit until it has. The lock ends
+    /// with the transaction, and waiting for it is bounded by the session `lock_timeout`.
+    pub(crate) async fn in_serializable_transaction_retrying_alone<T, F>(
+        &self,
+        retry_lock: Option<&'static str>,
         mut attempt: F,
     ) -> Result<T, StoreError>
     where
@@ -143,7 +163,8 @@ impl PostgresStore {
         let mut attempts: u32 = 0;
         loop {
             attempts += 1;
-            match self.try_once(&mut attempt).await {
+            let lock = retry_lock.filter(|_| attempts > 1);
+            match self.try_once(lock, &mut attempt).await {
                 Ok(value) => return Ok(value),
                 // A refusal is a decided outcome of the domain contract (conflict, refused
                 // record, serialization). Retrying it would only produce it again.
@@ -180,7 +201,11 @@ impl PostgresStore {
         }
     }
 
-    async fn try_once<T, F>(&self, attempt: &mut F) -> Result<T, AttemptError>
+    async fn try_once<T, F>(
+        &self,
+        lock: Option<&'static str>,
+        attempt: &mut F,
+    ) -> Result<T, AttemptError>
     where
         F: FnMut(&mut PgConnection) -> AttemptFuture<'_, T> + Send,
         T: Send,
@@ -199,6 +224,9 @@ impl PostgresStore {
                 .await?;
 
         timing.mark("begin");
+        if let Some(lock) = lock {
+            sqlx::query(lock).execute(&mut *transaction).await?;
+        }
         let value = attempt(&mut transaction).await?;
 
         timing.mark("attempt");

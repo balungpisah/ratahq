@@ -4100,6 +4100,251 @@ async fn concurrent_partition_numbers_stay_unique() {
     harness.teardown().await;
 }
 
+/// A rival operator adds a partition during every attempt of one commit, so each attempt that
+/// lets the rival in is aborted. The commit must still get through within its attempts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_commit_gets_through_when_a_rival_operator_collides_with_every_attempt() {
+    let harness = required_harness().await;
+    let schema = &harness.schema;
+    let slow = OperatorPrincipal::new("collision-slow").unwrap();
+    let rival = OperatorPrincipal::new("collision-rival").unwrap();
+    for operator in [&slow, &rival] {
+        harness
+            .store
+            .publish_head(operator, &service_snapshot(b"genesis"), None)
+            .await
+            .unwrap();
+    }
+    // Attempt n of the slow commit stops inside its transaction until gate n opens. A sequence
+    // counts the attempts because it is not rolled back with them.
+    let namespace = i32::try_from(SCHEMA_COUNTER.fetch_add(1, Ordering::Relaxed)).unwrap() + 40_000;
+    for statement in [
+        format!("CREATE SEQUENCE \"{schema}\".slow_attempts"),
+        format!(
+            "CREATE FUNCTION \"{schema}\".slow_gate() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+             PERFORM pg_advisory_xact_lock({namespace}, nextval('\"{schema}\".slow_attempts')::int); \
+             RETURN NEW; END $$"
+        ),
+        format!(
+            "CREATE TRIGGER slow_gate BEFORE INSERT ON \"{schema}\".operations FOR EACH ROW \
+             WHEN (NEW.operator_principal = 'collision-slow') \
+             EXECUTE FUNCTION \"{schema}\".slow_gate()"
+        ),
+    ] {
+        sqlx::query(AssertSqlSafe(statement))
+            .execute(&harness.admin)
+            .await
+            .unwrap();
+    }
+    let attempts = i32::try_from(ratahq_store_postgres::MAX_TRANSACTION_ATTEMPTS).unwrap();
+    let mut gates = harness.admin.acquire().await.unwrap();
+    for attempt in 1..=attempts {
+        sqlx::query("SELECT pg_advisory_lock($1, $2)")
+            .bind(namespace)
+            .bind(attempt)
+            .execute(&mut *gates)
+            .await
+            .unwrap();
+    }
+
+    let commit = {
+        let (store, slow) = (harness.store.clone(), slow.clone());
+        tokio::spawn(async move {
+            append_projection_batch(
+                &store,
+                &slow,
+                1,
+                0,
+                &[projection_claim("slow", "scope", 100)],
+            )
+            .await;
+        })
+    };
+    let mut rivals = Vec::new();
+    for attempt in 1..=attempts {
+        // The slow attempt holds its snapshot once it waits at its gate.
+        let stopped = wait_until(
+            &harness.admin,
+            || commit.is_finished(),
+            move |admin| {
+                Box::pin(async move {
+                    sqlx::query_scalar(
+                        "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' \
+                     AND classid::bigint = $1 AND objid::bigint = $2 AND NOT granted)",
+                    )
+                    .bind(i64::from(namespace))
+                    .bind(i64::from(attempt))
+                    .fetch_one(admin)
+                    .await
+                    .unwrap()
+                })
+            },
+        )
+        .await;
+        if !stopped {
+            break;
+        }
+        let previous = rivals.pop();
+        let next = {
+            let (store, rival) = (harness.store.clone(), rival.clone());
+            let count = u64::try_from(attempt).unwrap();
+            tokio::spawn(async move {
+                if let Some(previous) = previous {
+                    let previous: tokio::task::JoinHandle<()> = previous;
+                    previous.await.unwrap();
+                }
+                let mut claim = projection_claim(&format!("rival-{count}"), "scope", 100);
+                claim.projection.as_mut().unwrap().grant_id = format!("rival-grant-{count}");
+                append_projection_batch(&store, &rival, count, count - 1, &[claim]).await;
+            })
+        };
+        // Open the gate once the rival has committed, or is shut out by the slow attempt.
+        let relation = format!("\"{schema}\".service_snapshots");
+        wait_until(
+            &harness.admin,
+            || next.is_finished(),
+            move |admin| {
+                let relation = relation.clone();
+                Box::pin(async move {
+                    sqlx::query_scalar(
+                        "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'relation' \
+                     AND relation = $1::regclass AND NOT granted)",
+                    )
+                    .bind(relation)
+                    .fetch_one(admin)
+                    .await
+                    .unwrap()
+                })
+            },
+        )
+        .await;
+        rivals.push(next);
+        sqlx::query("SELECT pg_advisory_unlock($1, $2)")
+            .bind(namespace)
+            .bind(attempt)
+            .execute(&mut *gates)
+            .await
+            .unwrap();
+    }
+    commit.await.unwrap();
+    for rival in rivals {
+        rival.await.unwrap();
+    }
+    let used: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT last_value FROM \"{schema}\".slow_attempts"
+    )))
+    .fetch_one(&harness.admin)
+    .await
+    .unwrap();
+    assert_eq!(
+        used, 2,
+        "the first attempt collides and the retry runs alone"
+    );
+    let rows = partition_rows(&harness.admin, schema).await;
+    assert_eq!(
+        rows.iter().map(|row| row.0).collect::<Vec<_>>(),
+        (1..=i32::try_from(rows.len()).unwrap()).collect::<Vec<_>>()
+    );
+    assert_eq!(rows.len(), 3);
+    sqlx::query("SELECT pg_advisory_unlock_all()")
+        .execute(&mut *gates)
+        .await
+        .unwrap();
+    drop(gates);
+    harness.teardown().await;
+}
+
+/// Poll the server until `observed` holds (`true`) or `finished` does (`false`).
+async fn wait_until(
+    admin: &PgPool,
+    finished: impl Fn() -> bool,
+    observed: impl for<'a> Fn(
+        &'a PgPool,
+    )
+        -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>>,
+) -> bool {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if finished() {
+                return false;
+            }
+            if observed(admin).await {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+/// When every attempt is aborted, the commit is refused after its last one and stores nothing.
+#[tokio::test]
+async fn a_commit_aborted_on_every_attempt_is_refused_as_not_committed() {
+    let harness = required_harness().await;
+    let schema = &harness.schema;
+    let operator = OperatorPrincipal::new("always-aborted").unwrap();
+    harness
+        .store
+        .publish_head(&operator, &service_snapshot(b"genesis"), None)
+        .await
+        .unwrap();
+    for statement in [
+        format!("CREATE SEQUENCE \"{schema}\".aborted_attempts"),
+        format!(
+            "CREATE FUNCTION \"{schema}\".always_abort() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+             PERFORM nextval('\"{schema}\".aborted_attempts'); \
+             RAISE EXCEPTION 'forced abort' USING ERRCODE = '40001'; END $$"
+        ),
+        format!(
+            "CREATE TRIGGER always_abort BEFORE INSERT ON \"{schema}\".operations \
+             FOR EACH ROW EXECUTE FUNCTION \"{schema}\".always_abort()"
+        ),
+    ] {
+        sqlx::query(AssertSqlSafe(statement))
+            .execute(&harness.admin)
+            .await
+            .unwrap();
+    }
+    let outcome = harness
+        .store
+        .commit_operation(
+            &operator,
+            OperationWrite {
+                head: &service_snapshot(b"never"),
+                expected: SnapshotRevision(1),
+                operation: &operation(),
+                prune_before_unix_seconds: 0,
+                records: &[projection_claim("never", "scope", 100)],
+                expected_record_count: 0,
+            },
+        )
+        .await;
+    assert!(
+        matches!(&outcome, Err(StoreError::NotCommitted { reason }) if reason.contains("40001")),
+        "{outcome:?}"
+    );
+    let used: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT last_value FROM \"{schema}\".aborted_attempts"
+    )))
+    .fetch_one(&harness.admin)
+    .await
+    .unwrap();
+    assert_eq!(
+        used,
+        i64::from(ratahq_store_postgres::MAX_TRANSACTION_ATTEMPTS)
+    );
+    let stored = harness
+        .store
+        .get_service_snapshot(&operator)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.revision, SnapshotRevision(1));
+    assert!(partition_rows(&harness.admin, schema).await.is_empty());
+    harness.teardown().await;
+}
+
 #[tokio::test]
 async fn grant_overlap_is_independent_of_eligibility_and_preserves_wide_identities() {
     let harness = required_harness().await;
