@@ -525,7 +525,8 @@ token, custody value or database URL, and the gate
   `startup-management-bootstrap-settled`, `listening` (with `startup_ms`),
   `database-health-changed`, `service-poisoned`, `mutation-task-failed`,
   `mutation-task-unsettled`, `mutation-deadline-expired`, `clock-stepped`, `backend-failure`,
-  `database-close-timed-out` (with `timeout_ms`),
+  `database-close-timed-out` (with `timeout_ms`), `provider-key-refresh` (with `outcome`,
+  `application`, `route`, and the `reason` of a failure or the new `key_set_version`),
   `shutdown-begin` (with `reason`), `shutdown-complete` (with `shutdown_ms` and `outcome`), and
   `process-refused`. Every consumer request logs one `http-request` event carrying
   `request_id`, `method`, the matched `route` template, `status`, the typed problem `code` when
@@ -537,7 +538,9 @@ token, custody value or database URL, and the gate
   `ratahq_clock_drift_seconds`, `ratahq_clock_steps_total{direction}`,
   `ratahq_http_requests_total{route,method,status}`, `ratahq_http_problems_total{code}` over the
   closed consumer problem vocabulary, the `ratahq_http_request_duration_seconds` histogram
-  by route, and `ratahq_work_duration_seconds{phase="service_lock_wait|mutation"}`.
+  by route, `ratahq_work_duration_seconds{phase="service_lock_wait|mutation"}`,
+  `ratahq_provider_key_refresh_total{outcome="changed|unchanged|failed"}` and
+  `ratahq_provider_key_routes{state="failing|expired"}`.
   Work duration distinguishes lock contention from execution, including timeout observations;
   it does not separate synchronous staging from database time. Buckets extend through 60 seconds.
   Unregistered codes collapse into one `unregistered` label so a caller cannot grow cardinality.
@@ -547,8 +550,26 @@ token, custody value or database URL, and the gate
 `deploy/observability/alerts.yaml` holds the alert rules bound to those series: target down,
 readiness withdrawn, database unhealthy, service poisoned, clock stepped or drifting,
 authentication/authorization/stale-authority refusal surges, idempotency conflicts, capacity
-exhaustion, oversized requests, dependency failures, 5xx responses and p99 latency. Load them
+exhaustion, oversized requests, dependency failures, 5xx responses, p99 latency, and sign-in
+provider keys that cannot be refreshed or ran out. Load them
 unchanged; extend them only with rules over exported series.
+
+### Sign-in provider keys
+
+The service refreshes the signing keys of every active provider route registered with a
+`jwks_uri`, from that address only: hourly, five minutes after a failure, and at a sign-in whose
+token names a key the route does not hold (at most once a minute per route). A changed set is
+journalled as a new key-set version. The last confirmation is journalled at most once a day.
+
+- `RataHQSignInProviderKeyRefreshFailing`: find the route in the `provider-key-refresh` events. The
+  `reason` is `address-refused` (the address may not be contacted), `provider-unreachable`,
+  `answer-refused` (not a `200` answer of at most 64 KiB), `keys-unusable`, or `not-recorded` (the
+  service could not commit). Sign-in continues with the current keys for up to seven days after
+  the provider last confirmed them.
+- `RataHQSignInProviderKeysExpired`: that limit passed and sign-in through the route is refused.
+  Restore the refresh, or let the tenant administrator set the provider's current keys through the
+  route's keys operation, which starts a new limit. If the provider moved its key-set address,
+  register a new route; the address of an existing route cannot change.
 
 ### Time health
 

@@ -1064,6 +1064,7 @@ mod tests {
                 &application(APP_A),
                 &route,
                 vec![tokens::ed_pinned("ed-1", 7), tokens::ed_pinned("ed-2", 9)],
+                tokens::NOW,
             )
             .unwrap();
         assert_eq!(
@@ -1289,6 +1290,7 @@ mod tests {
                 &application(APP_A),
                 &route,
                 vec![tokens::ed_pinned("ed-1", 7), tokens::ed_pinned("ed-2", 9)],
+                tokens::NOW,
             )
             .unwrap();
         let changed = || IdentityError::ProviderLoginRefused {

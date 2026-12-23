@@ -290,6 +290,8 @@ pub struct RegisterProviderRouteRequest {
     pub redirect_uri: String,
     pub authorization_endpoint: String,
     pub token_endpoint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jwks_uri: Option<String>,
     pub namespace_scope_kind: ratahq_identity::NamespaceScopeKind,
     #[serde(deserialize_with = "consumer_identifier::deserialize")]
     pub namespace_version: String,
@@ -312,6 +314,7 @@ impl RegisterProviderRouteRequest {
             redirect_uri: self.redirect_uri,
             authorization_endpoint: self.authorization_endpoint,
             token_endpoint: self.token_endpoint,
+            jwks_uri: self.jwks_uri,
             namespace_scope_kind: self.namespace_scope_kind,
             namespace_version: self.namespace_version,
             keys: self.keys,

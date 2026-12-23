@@ -476,6 +476,8 @@ async fn serve(runtime: LoadedRuntime) -> Result<(), &'static str> {
         shutdown_receiver,
     ));
 
+    let provider_keys = tokio::spawn(state.clone().keep_provider_keys_current());
+
     let (poison_sender, poison_receiver) = oneshot::channel::<()>();
     let poison_monitor = tokio::spawn(async move {
         loop {
@@ -520,6 +522,8 @@ async fn serve(runtime: LoadedRuntime) -> Result<(), &'static str> {
     telemetry::metrics().set_readiness(Component::Accepting, false);
     let shutdown_started = Instant::now();
     let shutdown_deadline = tokio::time::Instant::now() + runtime.shutdown_grace;
+    provider_keys.abort();
+    let _ = provider_keys.await;
     state.close_mutations();
     telemetry::log(
         Level::Info,

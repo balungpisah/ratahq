@@ -39,6 +39,7 @@ async fn main() -> std::io::Result<()> {
             "issuer": idp.issuer(),
             "authorization_endpoint": idp.authorization_endpoint(),
             "token_endpoint": idp.token_endpoint(),
+            "jwks_uri": idp.jwks_uri(),
             "client_id": client_id,
             "keys": [idp.pinned_key()],
         })

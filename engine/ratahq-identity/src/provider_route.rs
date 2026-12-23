@@ -4,8 +4,9 @@
 //! applications: the exact OIDC issuer, the client id, the exact redirect URI, the namespace
 //! the route's logins land in, and a versioned set of pinned verification keys. ID tokens are
 //! verified offline against exactly these keys by [`crate::provider_verify`]; nothing here
-//! fetches discovery or JWKS. A new key becomes usable only through a journalled key-set
-//! version advance.
+//! fetches anything. A new key becomes usable only through a journalled key-set version
+//! advance: by the tenant administrator, or by the service from the key-set address the
+//! administrator registered with the route ([`crate::provider_keys`]).
 //!
 //! The namespace is the route's own and is confined to the `application` or `tenant` scope.
 //! Provider-public and pairwise-sector namespaces span tenants, so a tenant administrator can
@@ -29,6 +30,10 @@ use crate::{
         NamespaceVersion, ProviderIssuer, ProviderRouteId, ProviderSubject, TenantId,
     },
     error::IdentityError,
+    provider_keys::{
+        KEY_SET_CONFIRMATION_SECONDS, KEY_SET_MAX_AGE_SECONDS, ProviderKeyRefresh,
+        ProviderKeySource,
+    },
 };
 
 /// The provider kind every route login records. Routes speak OpenID Connect only.
@@ -82,7 +87,7 @@ impl PinnedKey {
         }
     }
 
-    fn validate(&self) -> Result<(), IdentityError> {
+    pub(crate) fn validate(&self) -> Result<(), IdentityError> {
         validate_text("key id", self.kid())?;
         match self {
             Self::Okp { crv, x, .. } => {
@@ -133,14 +138,18 @@ pub struct ProviderRouteConfig {
     pub redirect_uri: String,
     /// The provider's authorization endpoint the browser is sent to.
     pub authorization_endpoint: String,
-    /// The provider's token endpoint. The only URL the service ever sends a request to for
-    /// this route; nothing from a request selects or alters it.
+    /// The provider's token endpoint. With the key-set address, the only URL the service ever
+    /// sends a request to for this route; nothing from a request selects or alters it.
     pub token_endpoint: String,
     /// `application` or `tenant`. Cross-tenant namespaces are refused.
     pub namespace_scope_kind: NamespaceScopeKind,
     /// Canonicalization version of `sub` within the route's namespace.
     pub namespace_version: NamespaceVersion,
     pub keys: Vec<PinnedKey>,
+    /// Where the service refreshes the keys itself. Without one, only the administrator
+    /// replaces them and they carry no time limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_source: Option<ProviderKeySource>,
 }
 
 /// Whether a provider route is owned by an application (scoped to that application's local
@@ -197,6 +206,8 @@ pub struct ProviderRoute {
     withdrawn: bool,
     #[serde(default, skip_serializing_if = "ProviderScope::is_application")]
     scope: ProviderScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    key_source: Option<ProviderKeySource>,
 }
 
 /// Crate-private deserialization mirror of [`ProviderRoute`] for store rehydration only.
@@ -219,6 +230,8 @@ pub(crate) struct StoredProviderRoute {
     withdrawn: bool,
     #[serde(default)]
     scope: ProviderScope,
+    #[serde(default)]
+    key_source: Option<ProviderKeySource>,
 }
 
 impl StoredProviderRoute {
@@ -237,6 +250,7 @@ impl StoredProviderRoute {
                 namespace_scope_kind: self.namespace_scope_kind,
                 namespace_version: self.namespace_version,
                 keys: self.keys,
+                key_source: self.key_source,
             },
             self.tenant,
             self.scope,
@@ -279,6 +293,9 @@ impl ProviderRoute {
             return refuse("a route namespace must be application- or tenant-scoped");
         }
         validate_keys(&config.keys)?;
+        if let Some(source) = &config.key_source {
+            validate_url("key-set address", &source.jwks_uri, true)?;
+        }
         let canonical_issuer = derived_issuer(&config.issuer)?;
         Ok(Self {
             route: config.route,
@@ -296,6 +313,7 @@ impl ProviderRoute {
             keys: config.keys,
             withdrawn: false,
             scope,
+            key_source: config.key_source,
         })
     }
 
@@ -372,7 +390,75 @@ impl ProviderRoute {
         self.withdrawn
     }
 
-    pub(crate) fn rotate(&mut self, keys: Vec<PinnedKey>) -> Result<u64, IdentityError> {
+    /// The provider's key-set address, when the service refreshes this route's keys.
+    pub fn jwks_uri(&self) -> Option<&str> {
+        self.key_source
+            .as_ref()
+            .map(|source| source.jwks_uri.as_str())
+    }
+
+    /// When the current keys stop being accepted unless the provider confirms them again.
+    pub fn keys_valid_until(&self) -> Option<u64> {
+        self.key_source
+            .as_ref()
+            .map(|source| source.keys_valid_until)
+    }
+
+    pub fn keys_expired(&self, now: u64) -> bool {
+        self.keys_valid_until().is_some_and(|limit| now >= limit)
+    }
+
+    fn same_keys(&self, keys: &[PinnedKey]) -> bool {
+        keys.len() == self.keys.len() && keys.iter().all(|key| self.keys.contains(key))
+    }
+
+    /// Whether these published keys are the current ones and were confirmed recently, so a
+    /// refresh has nothing to record.
+    pub fn keys_recently_confirmed(&self, keys: &[PinnedKey], now: u64) -> bool {
+        self.keys_valid_until().is_some_and(|limit| {
+            let confirmed_at = limit.saturating_sub(KEY_SET_MAX_AGE_SECONDS);
+            now.saturating_sub(confirmed_at) < KEY_SET_CONFIRMATION_SECONDS
+        }) && self.same_keys(keys)
+    }
+
+    /// Take over the keys the provider published at the registered address.
+    pub(crate) fn refresh(
+        &mut self,
+        keys: Vec<PinnedKey>,
+        now: u64,
+    ) -> Result<ProviderKeyRefresh, IdentityError> {
+        if self.key_source.is_none() {
+            return Err(IdentityError::ProviderRouteConflict {
+                reason: "the route has no key-set address to refresh from",
+            });
+        }
+        if self.withdrawn {
+            return Err(IdentityError::ProviderRouteConflict {
+                reason: "a withdrawn route cannot refresh keys",
+            });
+        }
+        if self.keys_recently_confirmed(&keys, now) {
+            return Ok(ProviderKeyRefresh::Unchanged);
+        }
+        if !self.same_keys(&keys) {
+            let key_set_version = self.rotate(keys, now)?;
+            return Ok(ProviderKeyRefresh::Changed { key_set_version });
+        }
+        self.extend_keys(now)?;
+        Ok(ProviderKeyRefresh::Confirmed)
+    }
+
+    /// Start a new time limit at `now`, for a route whose keys carry one.
+    fn extend_keys(&mut self, now: u64) -> Result<(), IdentityError> {
+        if let Some(source) = &mut self.key_source {
+            source.keys_valid_until = now
+                .checked_add(KEY_SET_MAX_AGE_SECONDS)
+                .ok_or_else(|| route_error("the key time limit is out of range"))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn rotate(&mut self, keys: Vec<PinnedKey>, now: u64) -> Result<u64, IdentityError> {
         if self.withdrawn {
             return Err(IdentityError::ProviderRouteConflict {
                 reason: "a withdrawn route cannot rotate keys",
@@ -390,6 +476,7 @@ impl ProviderRoute {
                 .ok_or(IdentityError::OrdinalCeilingReached {
                     counter: "key-set-version",
                 })?;
+        self.extend_keys(now)?;
         self.keys = keys;
         self.key_set_version = next;
         Ok(next)
@@ -469,7 +556,7 @@ pub const LOOPBACK_ROUTES_ALLOWED: bool = cfg!(any(test, feature = "loopback-rou
 
 /// Whether an IP address is public unicast: not loopback, private, link-local, unique-local,
 /// shared (CGNAT), documentation, benchmarking, unspecified, broadcast or multicast. The
-/// service only ever sends a request to a public token endpoint.
+/// service only ever sends a request to a public address.
 pub fn is_public_ip(address: std::net::IpAddr) -> bool {
     match address.to_canonical() {
         std::net::IpAddr::V4(v4) => {
@@ -571,7 +658,7 @@ fn validate_url_with(
     Ok(())
 }
 
-fn validate_keys(keys: &[PinnedKey]) -> Result<(), IdentityError> {
+pub(crate) fn validate_keys(keys: &[PinnedKey]) -> Result<(), IdentityError> {
     if keys.is_empty() || keys.len() > MAX_ROUTE_KEYS {
         return refuse("a key set holds 1..=8 pinned keys");
     }
@@ -612,6 +699,7 @@ mod tests {
             namespace_scope_kind: NamespaceScopeKind::Application,
             namespace_version: NamespaceVersion::new("v1").unwrap(),
             keys: vec![ed_key("k1")],
+            key_source: None,
         }
     }
 
@@ -813,11 +901,62 @@ mod tests {
     #[test]
     fn rotation_advances_the_version_and_withdrawal_is_terminal() {
         let mut route = ProviderRoute::from_config(config(), tenant()).unwrap();
-        assert!(route.rotate(vec![ed_key("k1")]).is_err());
-        assert_eq!(route.rotate(vec![ed_key("k2")]).unwrap(), 2);
+        assert!(route.rotate(vec![ed_key("k1")], 0).is_err());
+        assert_eq!(route.rotate(vec![ed_key("k2")], 0).unwrap(), 2);
+        assert!(!route.keys_expired(u64::MAX));
+        assert!(route.refresh(vec![ed_key("k3")], 0).is_err());
         route.withdraw().unwrap();
         assert!(route.withdraw().is_err());
-        assert!(route.rotate(vec![ed_key("k3")]).is_err());
+        assert!(route.rotate(vec![ed_key("k3")], 0).is_err());
+    }
+
+    #[test]
+    fn a_refresh_moves_the_time_limit_and_the_version_only_when_something_changed() {
+        const START: u64 = 1_000_000;
+        let sourced = |jwks_uri: &str| ProviderRouteConfig {
+            key_source: Some(ProviderKeySource {
+                jwks_uri: jwks_uri.to_owned(),
+                keys_valid_until: START + KEY_SET_MAX_AGE_SECONDS,
+            }),
+            ..config()
+        };
+        assert!(refused(sourced("http://idp.example/jwks")));
+        assert!(refused(sourced("https://10.0.0.5/jwks")));
+
+        let config = sourced("https://issuer.example/jwks");
+        let mut route = ProviderRoute::from_config(config, tenant()).unwrap();
+        let limit = |route: &ProviderRoute| route.keys_valid_until().unwrap();
+        assert!(!route.keys_expired(limit(&route) - 1));
+        assert!(route.keys_expired(limit(&route)));
+
+        let day = KEY_SET_CONFIRMATION_SECONDS;
+        let refresh = |route: &mut ProviderRoute, kid: &str, now| {
+            route.refresh(vec![ed_key(kid)], now).unwrap()
+        };
+        assert_eq!(
+            refresh(&mut route, "k1", START + day - 1),
+            ProviderKeyRefresh::Unchanged
+        );
+        assert_eq!(limit(&route), START + KEY_SET_MAX_AGE_SECONDS);
+        assert_eq!(
+            refresh(&mut route, "k1", START + day),
+            ProviderKeyRefresh::Confirmed
+        );
+        assert_eq!(limit(&route), START + day + KEY_SET_MAX_AGE_SECONDS);
+        assert_eq!(route.key_set_version(), 1);
+        assert_eq!(
+            refresh(&mut route, "k2", START + day + 1),
+            ProviderKeyRefresh::Changed { key_set_version: 2 }
+        );
+        // The administrator's own replacement starts a new limit too.
+        route.rotate(vec![ed_key("k3")], START + 2 * day).unwrap();
+        assert_eq!(limit(&route), START + 2 * day + KEY_SET_MAX_AGE_SECONDS);
+
+        let stored = serde_json::to_value(&route).unwrap();
+        let restored: StoredProviderRoute = serde_json::from_value(stored).unwrap();
+        assert_eq!(restored.into_route().unwrap(), route);
+        route.withdraw().unwrap();
+        assert!(route.refresh(vec![ed_key("k4")], START).is_err());
     }
 
     #[test]

@@ -189,6 +189,15 @@ pub enum IdentityEventKind {
         key_set_version: u64,
         key_ids: Vec<String>,
     },
+    /// The service took over the keys the provider published at the route's registered
+    /// address: a new version when they changed, a later time limit when they did not.
+    ProviderRouteKeysRefreshed {
+        route: String,
+        key_set_version: u64,
+        key_ids: Vec<String>,
+        keys_changed: bool,
+        keys_valid_until: u64,
+    },
     /// A single-use first-binding invitation was issued for the membership. Records the
     /// expiry only; the secret and its verifier never enter the journal.
     InvitationIssued {

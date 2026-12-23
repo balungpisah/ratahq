@@ -4,9 +4,9 @@
 //! The OpenID Connect authorization-code flow with PKCE `S256`, a transaction-specific
 //! `state` and `nonce`, and a browser-binding cookie, against the application's registered
 //! provider route. The service owns the session authority; this adapter owns HTTP, cookies and
-//! the one network egress: the code exchange, sent only to the route's registered token
-//! endpoint (never a URL derived from the request), with no redirects followed, bounded
-//! timeouts and a response size cap. The ID token is verified offline by the identity
+//! the network egress: the code exchange, sent only to the route's registered token endpoint
+//! (never a URL derived from the request), and the key refresh of [`super::provider_keys`],
+//! both with no redirects followed, bounded timeouts and a response size cap. The ID token is verified offline by the identity
 //! register. `openidconnect` is deliberately not used (crypto-bigint exposure guard).
 //!
 //! Every failure is non-enumerating: JSON routes answer `401 invalid-token`; the browser
@@ -34,7 +34,7 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::sync::Semaphore;
 
-use super::{ApiError, ConsumerAppState, map_protected_error};
+use super::{ApiError, ConsumerAppState, map_protected_error, provider_keys::ProviderKeyRefreshes};
 use crate::{
     extract::{IdempotencyKey, StrictJson},
     peer::{KeyedRateLimiter, PeerAddress, RateLimiter, TrustedProxies, TrustedProxy, client_key},
@@ -120,7 +120,7 @@ struct Transaction {
     peer: IpAddr,
 }
 
-/// A resolver that refuses a token-endpoint host resolving to any non-public address, so a
+/// A resolver that refuses a provider host resolving to any non-public address, so a
 /// registered name cannot be pointed at internal services (SSRF). Every resolved address must
 /// be public; one private answer refuses the whole name.
 struct PublicOnlyResolver {
@@ -139,7 +139,7 @@ impl reqwest::dns::Resolve for PublicOnlyResolver {
                     || (loopback_allowed && address.ip().is_loopback())
             };
             if addresses.is_empty() || !addresses.iter().all(acceptable) {
-                return Err("token endpoint resolves to a non-public address".into());
+                return Err("the provider host resolves to a non-public address".into());
             }
             let addresses: reqwest::dns::Addrs = Box::new(addresses.into_iter());
             Ok(addresses)
@@ -188,6 +188,7 @@ pub struct SubjectLogins {
     callbacks: Arc<Semaphore>,
     loopback_egress: bool,
     http: reqwest::Client,
+    key_refreshes: ProviderKeyRefreshes,
 }
 
 impl std::fmt::Debug for SubjectLogins {
@@ -238,6 +239,7 @@ impl SubjectLogins {
             callbacks: Arc::new(Semaphore::new(MAX_CONCURRENT_CALLBACKS)),
             loopback_egress: LOOPBACK_EGRESS_ALLOWED,
             http,
+            key_refreshes: ProviderKeyRefreshes::default(),
         })
     }
 
@@ -246,6 +248,15 @@ impl SubjectLogins {
     pub(crate) fn with_route_bucket(mut self, burst: u32, per_second: f64) -> Self {
         self.route_starts = KeyedRateLimiter::new(per_second, burst, 4096);
         self
+    }
+
+    pub(super) fn key_refreshes(&self) -> &ProviderKeyRefreshes {
+        &self.key_refreshes
+    }
+
+    /// The bounded client, when the service may send a request to this registered URL at all.
+    pub(super) fn egress_client(&self, url: &str) -> Option<&reqwest::Client> {
+        egress_host_acceptable(url, self.loopback_egress).then_some(&self.http)
     }
 
     pub(crate) fn peer_key(&self, peer: Option<PeerAddress>, headers: &HeaderMap) -> IpAddr {
@@ -605,7 +616,7 @@ async fn exchange_code(
     code: &str,
     code_verifier: &str,
 ) -> Option<String> {
-    let mut response = http
+    let response = http
         .post(&route.token_endpoint)
         .header(header::ACCEPT, "application/json")
         .form(&[
@@ -618,23 +629,32 @@ async fn exchange_code(
         .send()
         .await
         .ok()?;
+    let body = bounded_ok_body(response, MAX_TOKEN_RESPONSE_BYTES).await?;
+    serde_json::from_slice::<TokenResponse>(&body)
+        .ok()
+        .map(|token| token.id_token)
+}
+
+/// The body of a `200` answer no longer than `limit`; anything else is refused.
+pub(super) async fn bounded_ok_body(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Option<Vec<u8>> {
     if response.status() != reqwest::StatusCode::OK
         || response
             .content_length()
-            .is_some_and(|length| length > MAX_TOKEN_RESPONSE_BYTES as u64)
+            .is_some_and(|length| length > limit as u64)
     {
         return None;
     }
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.ok()? {
-        if body.len() + chunk.len() > MAX_TOKEN_RESPONSE_BYTES {
+        if body.len() + chunk.len() > limit {
             return None;
         }
         body.extend_from_slice(&chunk);
     }
-    serde_json::from_slice::<TokenResponse>(&body)
-        .ok()
-        .map(|token| token.id_token)
+    Some(body)
 }
 
 /// `GET /subject/login/callback`: the provider's redirect back.
@@ -694,17 +714,16 @@ async fn complete_callback<S: Store + 'static>(
     if query.iss.as_deref() != Some(route.issuer.as_str()) {
         return Err(flow);
     }
-    if !egress_host_acceptable(&route.token_endpoint, state.subject.loopback_egress) {
-        return Err(flow);
-    }
-    let id_token = exchange_code(
-        &state.subject.http,
-        &route,
-        &code,
-        &transaction.code_verifier,
-    )
-    .await
-    .ok_or(flow)?;
+    let http = state
+        .subject
+        .egress_client(&route.token_endpoint)
+        .ok_or(flow)?;
+    let id_token = exchange_code(http, &route, &code, &transaction.code_verifier)
+        .await
+        .ok_or(flow)?;
+    state
+        .refresh_provider_keys_for_sign_in(&transaction.application, &transaction.route, &id_token)
+        .await;
     let started_at = transaction.created_at;
     match transaction.purpose {
         Purpose::Login => {

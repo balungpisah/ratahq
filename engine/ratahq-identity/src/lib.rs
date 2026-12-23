@@ -197,6 +197,7 @@ pub mod event;
 pub mod invitation;
 pub mod membership;
 pub mod person;
+pub mod provider_keys;
 pub mod provider_route;
 pub mod provider_verify;
 pub mod recovery;
@@ -226,6 +227,9 @@ pub use membership::{
 pub use person::{
     ControlState, ParticipationEpochRecord, ParticipationEpochStatus, PersonDisposition,
     PersonRecord, ResolutionState, UncertaintyState,
+};
+pub use provider_keys::{
+    KEY_SET_MAX_AGE_SECONDS, ProviderKeyRefresh, ProviderKeySource, published_keys,
 };
 pub use provider_route::{PinnedKey, ProviderRoute, ProviderRouteConfig};
 pub use provider_verify::{

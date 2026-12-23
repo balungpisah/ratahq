@@ -63,6 +63,26 @@ impl Component {
     const ALL: [Self; 4] = [Self::Accepting, Self::Database, Self::Service, Self::Clock];
 }
 
+/// What one refresh of a provider route's keys did.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProviderKeyRefreshOutcome {
+    Changed,
+    Unchanged,
+    Failed,
+}
+
+impl ProviderKeyRefreshOutcome {
+    const ALL: [Self; 3] = [Self::Changed, Self::Unchanged, Self::Failed];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Changed => "changed",
+            Self::Unchanged => "unchanged",
+            Self::Failed => "failed",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Level {
     Info,
@@ -274,6 +294,9 @@ pub struct Metrics {
     evidence_intake: [[AtomicU64; EvidenceIntakeOutcome::ALL.len()]; EvidenceIntakeKind::ALL.len()],
     trust_opinion: [[AtomicU64; TrustOpinionOutcome::ALL.len()]; TrustOpinionView::ALL.len()],
     subject_rate_limited: AtomicU64,
+    provider_key_refresh: [AtomicU64; ProviderKeyRefreshOutcome::ALL.len()],
+    provider_key_routes_failing: AtomicU64,
+    provider_key_routes_expired: AtomicU64,
     process_start_seconds: f64,
 }
 
@@ -288,6 +311,9 @@ impl Metrics {
             evidence_intake: Default::default(),
             trust_opinion: Default::default(),
             subject_rate_limited: AtomicU64::new(0),
+            provider_key_refresh: Default::default(),
+            provider_key_routes_failing: AtomicU64::new(0),
+            provider_key_routes_expired: AtomicU64::new(0),
             process_start_seconds: unix_seconds_f64(),
         }
     }
@@ -330,6 +356,18 @@ impl Metrics {
 
     pub fn record_trust_opinion(&self, view: TrustOpinionView, outcome: TrustOpinionOutcome) {
         self.trust_opinion[view as usize][outcome as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_provider_key_refresh(&self, outcome: ProviderKeyRefreshOutcome) {
+        self.provider_key_refresh[outcome as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Provider routes whose last key refresh failed, and those whose keys ran out.
+    pub fn set_provider_key_status(&self, failing: u64, expired: u64) {
+        self.provider_key_routes_failing
+            .store(failing, Ordering::Relaxed);
+        self.provider_key_routes_expired
+            .store(expired, Ordering::Relaxed);
     }
 
     pub fn record_subject_rate_limited(&self) {
@@ -496,6 +534,24 @@ impl Metrics {
             out,
             "# HELP ratahq_subject_rate_limited_total End-person subject requests rejected by rate limiting.\n# TYPE ratahq_subject_rate_limited_total counter\nratahq_subject_rate_limited_total {}",
             self.subject_rate_limited.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "# HELP ratahq_provider_key_refresh_total Refreshes of sign-in provider keys by outcome.\n# TYPE ratahq_provider_key_refresh_total counter"
+        );
+        for outcome in ProviderKeyRefreshOutcome::ALL {
+            let _ = writeln!(
+                out,
+                "ratahq_provider_key_refresh_total{{outcome=\"{}\"}} {}",
+                outcome.label(),
+                self.provider_key_refresh[outcome as usize].load(Ordering::Relaxed)
+            );
+        }
+        let _ = writeln!(
+            out,
+            "# HELP ratahq_provider_key_routes Sign-in provider routes whose last key refresh failed, and those whose keys reached their time limit.\n# TYPE ratahq_provider_key_routes gauge\nratahq_provider_key_routes{{state=\"failing\"}} {}\nratahq_provider_key_routes{{state=\"expired\"}} {}",
+            self.provider_key_routes_failing.load(Ordering::Relaxed),
+            self.provider_key_routes_expired.load(Ordering::Relaxed)
         );
         out
     }
@@ -789,6 +845,8 @@ mod tests {
         registry.record_trust_opinion(TrustOpinionView::Personal, TrustOpinionOutcome::Computed);
         registry.record_subject_rate_limited();
         registry.record_subject_rate_limited();
+        registry.record_provider_key_refresh(ProviderKeyRefreshOutcome::Failed);
+        registry.set_provider_key_status(2, 1);
 
         let rendered = registry.render();
         assert!(
@@ -813,6 +871,10 @@ mod tests {
         );
         assert!(rendered.contains("ratahq_store_ssi_retries_total "));
         assert!(rendered.contains("ratahq_subject_rate_limited_total 2"));
+        assert!(rendered.contains("ratahq_provider_key_refresh_total{outcome=\"changed\"} 0"));
+        assert!(rendered.contains("ratahq_provider_key_refresh_total{outcome=\"failed\"} 1"));
+        assert!(rendered.contains("ratahq_provider_key_routes{state=\"failing\"} 2"));
+        assert!(rendered.contains("ratahq_provider_key_routes{state=\"expired\"} 1"));
     }
 
     #[test]

@@ -325,6 +325,7 @@ async fn redeem_platform_login(
                 client_id: "platform-client".to_owned(),
                 redirect_uri: "https://ratahq.example/api/v1/subject/login/callback".to_owned(),
                 authorization_endpoint: format!("{ISSUER}/authorize"),
+                jwks_uri: None,
                 token_endpoint: format!("{ISSUER}/token"),
                 namespace_scope_kind: ratahq_identity::NamespaceScopeKind::Application,
                 namespace_version: "v1".to_owned(),

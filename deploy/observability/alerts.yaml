@@ -200,3 +200,25 @@ groups:
         annotations:
           summary: "Sustained subject rate-limit rejections"
           description: "End-person subject endpoints are rejecting requests at a sustained rate. Check for credential or recovery-code brute-force traffic."
+
+  - name: ratahq-sign-in
+    rules:
+      - alert: RataHQSignInProviderKeyRefreshFailing
+        expr: ratahq_provider_key_routes{state="failing"} > 0
+        for: 15m
+        labels:
+          severity: warn
+        annotations:
+          summary: "Sign-in provider keys cannot be refreshed"
+          description: "The provider's key-set address does not give a usable answer. Sign-in continues with the current keys until their time limit, and stops earlier for a key the provider has already replaced."
+          runbook: operations/production-consumer-v1.md#sign-in-provider-keys
+
+      - alert: RataHQSignInProviderKeysExpired
+        expr: ratahq_provider_key_routes{state="expired"} > 0
+        for: 1m
+        labels:
+          severity: page
+        annotations:
+          summary: "Sign-in is refused: a provider's keys reached their time limit"
+          description: "No refresh succeeded for seven days. Nobody can sign in through the route until a refresh succeeds or its administrator replaces the keys."
+          runbook: operations/production-consumer-v1.md#sign-in-provider-keys

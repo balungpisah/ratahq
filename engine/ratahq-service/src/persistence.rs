@@ -3231,6 +3231,27 @@ impl<S: Store> PersistedService<S> {
             .await
     }
 
+    /// Record the keys a provider published at a route's registered address. Keys that are
+    /// unchanged and were confirmed recently write nothing.
+    pub async fn refresh_provider_route_keys(
+        &mut self,
+        application: &str,
+        route: &str,
+        keys: Vec<ratahq_identity::PinnedKey>,
+        now: u64,
+    ) -> Result<ratahq_identity::ProviderKeyRefresh, ServiceError> {
+        self.ensure_command_ready()?;
+        if self
+            .service
+            .core
+            .provider_keys_recently_confirmed(application, route, &keys, now)?
+        {
+            return Ok(ratahq_identity::ProviderKeyRefresh::Unchanged);
+        }
+        self.run(|service| service.refresh_provider_route_keys(application, route, keys, now))
+            .await
+    }
+
     /// Withdraw one provider route. Terminal.
     pub async fn withdraw_provider_route(
         &mut self,

@@ -30,3 +30,37 @@ tests:
       - eval_time: 15m
         alertname: RataHQStaleAuthorityRefusals
         exp_alerts: []
+  - name: a failing sign-in key refresh warns after the hold and expired keys page
+    interval: 1m
+    input_series:
+      - series: 'ratahq_provider_key_routes{state="failing"}'
+        values: "0x4 1x25"
+      - series: 'ratahq_provider_key_routes{state="expired"}'
+        values: "0x20 1x9"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: RataHQSignInProviderKeyRefreshFailing
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: RataHQSignInProviderKeyRefreshFailing
+        exp_alerts:
+          - exp_labels:
+              state: failing
+              severity: warn
+            exp_annotations:
+              summary: "Sign-in provider keys cannot be refreshed"
+              description: "The provider's key-set address does not give a usable answer. Sign-in continues with the current keys until their time limit, and stops earlier for a key the provider has already replaced."
+              runbook: operations/production-consumer-v1.md#sign-in-provider-keys
+      - eval_time: 20m
+        alertname: RataHQSignInProviderKeysExpired
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: RataHQSignInProviderKeysExpired
+        exp_alerts:
+          - exp_labels:
+              state: expired
+              severity: page
+            exp_annotations:
+              summary: "Sign-in is refused: a provider's keys reached their time limit"
+              description: "No refresh succeeded for seven days. Nobody can sign in through the route until a refresh succeeds or its administrator replaces the keys."
+              runbook: operations/production-consumer-v1.md#sign-in-provider-keys

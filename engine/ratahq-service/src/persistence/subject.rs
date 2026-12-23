@@ -230,6 +230,28 @@ impl<S: Store> ReadAuthority<S> {
         self.core.subject_login_route(application, route)
     }
 
+    /// Every active route whose keys the service refreshes from the provider.
+    pub fn provider_key_refresh_targets(
+        &self,
+        now: u64,
+    ) -> Result<Vec<crate::consumer::ProviderKeyRefreshTarget>, ServiceError> {
+        self.ensure_not_poisoned()?;
+        Ok(self.core.provider_key_refresh_targets(now))
+    }
+
+    /// The route to refresh, when that could let this ID token sign its person in.
+    pub fn login_key_refresh(
+        &self,
+        application: &str,
+        route: &str,
+        id_token: &str,
+        now: u64,
+    ) -> Option<crate::consumer::ProviderKeyRefreshTarget> {
+        self.ensure_not_poisoned().ok()?;
+        self.core
+            .login_key_refresh(application, route, id_token, now)
+    }
+
     /// An opaque per-membership key for rate-limiting recovery attempts with this code,
     /// derived from the membership whose set holds the code's lookup (the secret is not
     /// checked). `None` for a code no set holds. Never shown to the caller.
