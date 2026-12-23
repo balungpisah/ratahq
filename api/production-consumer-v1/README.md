@@ -297,11 +297,12 @@ Supersession requires a distinct replacement that is active (or finalized while 
 same subject. One claim accepts at most 64 lifecycle events; the next is `input-bound-exceeded`.
 
 Passport reads are authenticated projections bound to one tenant, calling application,
-owner-presented consent grant, purpose, recipient, and period. Optional `sources` is a
-comma-separated selection of at most eight applications in that tenant. Every additional
-source requires its own standalone grant registered by that source application for the
-same person's active membership handle, matching all presentation bindings. Identity linkage
-and source claim consent fields alone never authorize that selection. Membership and scope
+owner-presented consent grant, purpose, recipient, and period. Sharing records between
+applications is not published yet: a passport read answers from the calling application's own
+records only. The optional comma-separated `sources` parameter (at most eight application IDs)
+keeps its shape, and naming the calling application itself changes nothing, but naming any other
+application is refused with `422 owner-presentation-refused`. The answer is the same whether or
+not the person has an account there, and whatever grants exist. Membership and scope
 authorization are checked again before release.
 
 Decided 2026-12-23, not built: once a person agrees to share, a source application will not be able
@@ -312,8 +313,7 @@ A response returns lossless `signals`, full-selection `counts_by_type`, and `nex
 Active/final signals count as `active`; disputed signals remain visible and count only as
 `disputed`. Withdrawn, corrected, superseded, revoked, and expired payloads are not disclosed.
 Confidential safety records remain restricted to the safety purpose. Missing records do not
-manufacture declared inactivity or not-disclosure. This is an authorized source selection,
-not an unrestricted global subject merge.
+manufacture declared inactivity or not-disclosure.
 
 Pages use stable tenant/application/claim-key ordering, including colliding local claim IDs.
 `limit` defaults to 50 and must be from 1 through 200. A page also stops once its stored claims

@@ -92,6 +92,7 @@ pub struct PassportQuery<'a> {
     /// comma-separated `sources` query parameter, so each entry must be a canonical
     /// application id (which can never contain a comma). Empty reads the caller's own scope
     /// only.
+    /// Until sharing is published, any application but the caller's own is refused.
     pub sources: &'a [&'a str],
 }
 

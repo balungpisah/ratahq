@@ -125,9 +125,8 @@ for an existing database. Configure governed evidence catalogs with the provisio
 handles before serving derivation requests; absent catalogs refuse rather than echo policy
 configuration. Reliability computation is separate from the served trust opinions.
 
-Identity linkage alone never expands a projection. Cross-application source selection also
-requires a current standalone presentation grant registered by each source application for
-its active membership handle, with matching grant, purpose, recipient, and period.
+Identity linkage alone never expands a projection. A request that selects another
+application's records is refused until sharing is published.
 
 ## Trusted offline commands
 

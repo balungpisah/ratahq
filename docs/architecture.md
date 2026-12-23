@@ -75,6 +75,8 @@ boundaries:
   operator provisioning, but workload enrolment records `application-declaration`.
   Such a member is usable inside its own application and remains `unclaimed`, including
   after a sign-in or invitation redemption through that platform's provider.
+  Every read answers from the calling application's own records: naming another application
+  as a source is refused until sharing is published.
   Declaration history refuses cross-application source selection; unlinking a binding
   does not remove this boundary. An independent RataHQ claim ceremony remains pending.
   A declared account key remains reserved after departure or an unresolved split: if
@@ -291,8 +293,7 @@ boundaries:
   start; a configured release that cannot serve answers `release-unavailable`, without
   falling back to defaults.
   [`trust_evidence.rs`](../engine/ratahq-service/src/trust_evidence.rs) maps the cut's
-  own-application Active records in the context, from currently admitted sources only, and any
-  authorized evidence from the applications the request names in `sources`, at a discount, to
+  own-application Active records in the context, from currently admitted sources only, to
   engine inputs, with control from the continuity roster; only the selected verifiers
   (outside the author's and subject's control groups) make resolutions count. One
   `AreaGraph<Interval64>` per (tenant, application, context, release digest, decay
