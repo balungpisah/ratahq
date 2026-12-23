@@ -1000,11 +1000,11 @@ fn onboarding_command() -> ManagementOnboardingCommand {
 /// refuse the start, or the successful onboarding would replay against the pre-onboarding
 /// client authority.
 ///
-/// What this proves is narrower than "an attacker with database write access": the stamp and
-/// the receipt are not authenticated, so an attacker who also rewrites `operations` (lowers
-/// `service_revision`, forges a receipt) is not caught. The check catches a rollback that left
-/// newer receipts untouched (partial restore, or tampering that does not rewrite `operations`),
-/// the same strength as `history-revision`. A per-receipt MAC would close the gap; not built.
+/// What this proves is narrower than "an attacker with database write access": the receipt's MAC
+/// does not cover its stamp, so an attacker who also lowers `service_revision` in `operations`
+/// is not caught. The check catches a rollback that left newer receipts untouched (partial
+/// restore, or tampering that does not rewrite `operations`), the same strength as
+/// `history-revision`.
 #[tokio::test]
 async fn load_refuses_an_operation_receipt_above_the_head_revision() {
     let (store, pending, token) = pending_onboarding().await;
