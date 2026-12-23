@@ -84,3 +84,95 @@ async fn a_live_grant_is_listed_and_withdrawn_with_what_the_list_returns() {
         json!({"consent_revision": 2, "grants": []})
     );
 }
+
+/// A refused create is an answer about the grant, not about the sign-in: the session and its
+/// unused step-up stay, so the person can correct the request and send it again.
+#[tokio::test]
+async fn a_refused_create_keeps_the_session_and_a_committed_one_uses_up_the_step_up() {
+    let world = world().await;
+    let (_, bob_invitation) = world.invitations[0].clone();
+    let bob = signed_in(&world, APP, &bob_invitation).await;
+    // Without a step-up the create is refused, and the session stays.
+    assert_problem(
+        &post_action(
+            &world,
+            GRANTS,
+            &bob,
+            "grant-plain",
+            Some(create_body(&world, "owner-grant-refused-001", 0)),
+        )
+        .await,
+        StatusCode::UNAUTHORIZED,
+        "subject-step-up-required",
+    );
+    let bob = step_up(&world, &bob, "link").await;
+    let first = create_body(&world, "owner-grant-refused-001", 0);
+    let (status, headers, created) =
+        post_action(&world, GRANTS, &bob, "grant-first", Some(first.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    // The committed create used up the step-up: the old session is gone, its successor has none.
+    assert_eq!(session(&world, &bob).await.0, StatusCode::UNAUTHORIZED);
+    let bob = set_cookie_value(&headers, SESSION).unwrap();
+    assert!(
+        session(&world, &bob)
+            .await
+            .1
+            .get("step_up_action")
+            .is_none()
+    );
+
+    let bob = step_up(&world, &bob, "link").await;
+    let mut other_terms = first;
+    other_terms["recipient"] = json!("recipient-other");
+    other_terms["expected_consent_revision"] = json!(1);
+    for (key, body) in [
+        // A consent revision that has moved on.
+        (
+            "grant-stale",
+            create_body(&world, "owner-grant-refused-002", 0),
+        ),
+        // Other terms under an id that is already granted.
+        ("grant-changed", other_terms),
+    ] {
+        let (status, headers, problem) = post_action(&world, GRANTS, &bob, key, Some(body)).await;
+        assert!(status.is_client_error(), "{key}: {status} {problem}");
+        assert_ne!(status, StatusCode::UNAUTHORIZED, "{key}: {problem}");
+        assert!(set_cookie_value(&headers, SESSION).is_none(), "{key}");
+        let (status, view) = session(&world, &bob).await;
+        assert_eq!(status, StatusCode::OK, "{key}: {view}");
+        assert_eq!(view["step_up_action"], "link", "{key}");
+    }
+    let listed = list(&world, &bob).await;
+    assert_eq!(listed["consent_revision"], 1, "{listed}");
+    assert_eq!(listed["grants"].as_array().unwrap().len(), 1, "{listed}");
+
+    // The corrected request succeeds in the same session.
+    let (status, headers, created) = post_action(
+        &world,
+        GRANTS,
+        &bob,
+        "grant-second",
+        Some(create_body(&world, "owner-grant-refused-002", 1)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    assert_eq!(session(&world, &bob).await.0, StatusCode::UNAUTHORIZED);
+    let bob = set_cookie_value(&headers, SESSION).unwrap();
+
+    // A real sign-in failure still ends it: the membership's identity epoch moved.
+    let bob = step_up(&world, &bob, "link").await;
+    let csrf = csrf_of(&world, &bob).await;
+    suspend_bob(&world).await;
+    let refused = subject_call(
+        &world,
+        "POST",
+        GRANTS,
+        &bob,
+        Some(&csrf),
+        Some("grant-suspended"),
+        Some(create_body(&world, "owner-grant-refused-003", 2)),
+    )
+    .await;
+    assert_problem(&refused, StatusCode::UNAUTHORIZED, "invalid-token");
+    assert_eq!(session(&world, &bob).await.0, StatusCode::UNAUTHORIZED);
+}

@@ -1737,7 +1737,7 @@ impl<S: Store> PersistedService<S> {
         let prepared = self
             .service
             .core
-            .prepare_subject_register_grant(&live.anchor.membership, command)?;
+            .prepare_subject_register_grant(&live.anchor.membership, command.clone())?;
         if let Some(original) = self.existing_consumer_operation(&prepared, now).await? {
             return Ok((original, None));
         }
@@ -1747,6 +1747,15 @@ impl<S: Store> PersistedService<S> {
         if !has_fresh_step_up {
             return Err(step_up_required());
         }
+        // Single use: the session holding the step-up ends before the grant commits. Rehearse
+        // the command first (nothing it stages is kept), so a refusal of the grant itself is
+        // answered while the session and its step-up are still untouched.
+        let rehearsal = self
+            .service
+            .core
+            .prepare_subject_register_grant(&live.anchor.membership, command)?;
+        self.service
+            .stage_command(|service| service.register_owner_presentation_grant(rehearsal, now))?;
         self.store
             .revoke_subject_session(
                 &self.operator,
