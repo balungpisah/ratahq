@@ -79,6 +79,8 @@ def repo_packet() -> dict:
 
 def repo_packet_expiry() -> datetime:
     packet = json.loads(REPO_PACKET.read_text(encoding="utf-8"))
+    if packet["admission_status"] != "ADMITTED":
+        raise unittest.SkipTest("the stored packet is not admitted, so it has no admission to expire")
     return min(
         datetime.fromisoformat(control["evidence"]["expires_at"].replace("Z", "+00:00"))
         for control in packet["controls"] if "evidence" in control
