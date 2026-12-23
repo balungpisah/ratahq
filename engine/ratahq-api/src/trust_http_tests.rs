@@ -40,7 +40,7 @@ use sha2::{Digest, Sha256};
 use crate::{
     consumer::{ConsumerAppState, SERVICE_LOCK_WAIT, consumer_router},
     test_support::{
-        PUBLIC_ISSUER, TENANT, assertion, command_request, config, exchange_token,
+        PUBLIC_ISSUER, TENANT, assertion, command_request, config, exchange_token, exported,
         initialized_service_with_config_at, request, send,
     },
 };
@@ -631,6 +631,40 @@ async fn abstaining_opinions_carry_no_numbers() {
     ] {
         assert!(no_evidence["result"].get(withheld).is_none(), "{withheld}");
     }
+}
+
+#[tokio::test]
+async fn trust_opinions_are_counted_by_view_and_outcome() {
+    let series = |view: &str, outcome: &str| {
+        exported(&format!(
+            "ratahq_trust_opinion_total{{view=\"{view}\",outcome=\"{outcome}\"}}"
+        ))
+    };
+    let fixture = fixture().await;
+    let [_, _, target, _, silent] = &fixture.members;
+    let mut ungranted = body(&fixture, target, None, CONTEXT);
+    ungranted["owner_presentation_grant_id"] = json!("owner-grant-trust-http-9");
+    let hits = exported("ratahq_evidence_cut_cache_total{outcome=\"hit\"}");
+    for (view, outcome, body) in [
+        (
+            "community",
+            "computed",
+            body(&fixture, target, None, CONTEXT),
+        ),
+        (
+            "personal",
+            "abstained",
+            body(&fixture, target, Some(silent), CONTEXT),
+        ),
+        ("community", "refused", ungranted),
+    ] {
+        let before = series(view, outcome);
+        for _ in 0..3 {
+            send(&fixture.app, post(Some(&fixture.consumer), &body)).await;
+        }
+        assert!(series(view, outcome) >= before + 3, "{view} {outcome}");
+    }
+    assert!(exported("ratahq_evidence_cut_cache_total{outcome=\"hit\"}") > hits);
 }
 
 async fn assert_problem(app: &Router, request: Request<Body>, code: &str) {

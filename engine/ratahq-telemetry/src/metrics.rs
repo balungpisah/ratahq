@@ -1,6 +1,8 @@
 //! Names and histogram bounds of the series `ratahq-api` exports on `/metrics`, shared with
 //! the shell console that scrapes and reduces them.
 
+use std::sync::atomic::AtomicU64;
+
 pub const BUILD_INFO: &str = "ratahq_build_info";
 pub const PROCESS_START_TIME_SECONDS: &str = "ratahq_process_start_time_seconds";
 pub const READINESS: &str = "ratahq_readiness";
@@ -19,6 +21,12 @@ pub const EVIDENCE_CUT_CACHE_TOTAL: &str = "ratahq_evidence_cut_cache_total";
 pub const TRUST_OPINION_TOTAL: &str = "ratahq_trust_opinion_total";
 pub const STORE_SSI_RETRIES_TOTAL: &str = "ratahq_store_ssi_retries_total";
 pub const SUBJECT_RATE_LIMITED_TOTAL: &str = "ratahq_subject_rate_limited_total";
+
+/// Counters whose events happen below the HTTP process. `ratahq-api` renders them; the crate
+/// that sees the event increments them.
+pub static EVIDENCE_CUT_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+pub static EVIDENCE_CUT_CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
+pub static STORE_SSI_RETRIES: AtomicU64 = AtomicU64::new(0);
 
 /// Request-duration histogram bucket upper bounds in seconds (`+Inf` is implicit).
 pub const DURATION_BUCKETS: [f64; 13] = [

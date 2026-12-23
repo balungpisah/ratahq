@@ -38,6 +38,7 @@ use super::{ApiError, ConsumerAppState, map_protected_error};
 use crate::{
     extract::{IdempotencyKey, StrictJson},
     peer::{KeyedRateLimiter, PeerAddress, RateLimiter, TrustedProxies, TrustedProxy, client_key},
+    telemetry,
 };
 
 /// The session cookie. Host-only, `Secure`, `HttpOnly`, `SameSite=Strict`.
@@ -425,6 +426,14 @@ fn authorization_url(
     Ok(url.to_string())
 }
 
+/// Whether a limiter refused the request, counting it if so.
+fn rate_limited(allowed: bool) -> bool {
+    if !allowed {
+        telemetry::metrics().record_subject_rate_limited();
+    }
+    !allowed
+}
+
 async fn start<S: Store + 'static>(
     state: &ConsumerAppState<S>,
     headers: &HeaderMap,
@@ -434,7 +443,7 @@ async fn start<S: Store + 'static>(
     purpose: Purpose,
 ) -> Result<Response, ApiError> {
     let peer = state.subject.peer_key(peer, headers);
-    if !state.subject.starts.allow(peer) {
+    if rate_limited(state.subject.starts.allow(peer)) {
         return Err(ApiError::DependencyUnavailable);
     }
     // The route is read from the last published authority: no writer lock for an anonymous
@@ -444,11 +453,12 @@ async fn start<S: Store + 'static>(
         .subject_login_route(&application, &route_id)
         .map_err(|_| refused())?;
     // Only registered routes reach the per-route bucket, so its keys are bounded.
-    if !state
-        .subject
-        .route_starts
-        .allow((route.application.clone(), route.route.clone()))
-    {
+    if rate_limited(
+        state
+            .subject
+            .route_starts
+            .allow((route.application.clone(), route.route.clone())),
+    ) {
         return Err(ApiError::DependencyUnavailable);
     }
     let (transaction_state, nonce, code_verifier, binding) = (
@@ -1171,12 +1181,12 @@ pub(crate) async fn begin_recovery<S: Store + 'static>(
     let peer = state
         .subject
         .peer_key(peer.map(|axum::Extension(peer)| peer), &headers);
-    if !state.subject.recovery_peers.allow(peer) {
+    if rate_limited(state.subject.recovery_peers.allow(peer)) {
         return Err(ApiError::DependencyUnavailable);
     }
     let (read, _) = state.read_for_authorized_now()?;
     if let Some(key) = read.recovery_attempt_key(&request.code)
-        && !state.subject.recovery_memberships.allow(key)
+        && rate_limited(state.subject.recovery_memberships.allow(key))
     {
         return Err(refused());
     }
