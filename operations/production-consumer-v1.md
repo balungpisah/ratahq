@@ -483,7 +483,8 @@ Before applying the supplied Kubernetes objects, the operator must create `ratah
 with key `production-consumer-v1.json`, `ratahq-genesis-plan` with key
 `genesis-plan.json`, `ratahq-custody` with keys `custody-bundle.json` and
 `management-bootstrap.json`, and `ratahq-database` with distinct `migration-url` and
-`runtime-url` keys. These are governed prerequisites, not repository defaults. Apply and
+`runtime-url` keys. The manifest claims a volume `ratahq-removals` for the removals list; copy the
+list off that volume often (see "The removals list"). These are governed prerequisites, not repository defaults. Apply and
 observe the `ratahq-migrate` Job to successful completion before creating the Deployment.
 
 ## Genesis and first startup
@@ -526,6 +527,7 @@ token, custody value or database URL, and the gate
 - **Structured logs** on standard error, one JSON object per line with `ts`, `level`, `event`
   and a closed field set. Lifecycle events: `startup-begin`, `startup-database-verified`,
   `startup-service-restored`, `startup-genesis-settled`, `startup-removals-settled`,
+  `startup-removals-disabled-for-development`,
   `startup-management-bootstrap-settled`, `listening` (with `startup_ms`),
   `database-health-changed`, `service-poisoned`, `mutation-task-failed`,
   `mutation-task-unsettled`, `mutation-deadline-expired`, `clock-stepped`, `backend-failure`,
@@ -787,7 +789,7 @@ A backup is older than what happened after it. Without more, a restore brings ba
 left after the backup was taken, and the content of a record that was erased after it. The
 removals list prevents this. It is one file, kept apart from the database backups, with every
 departure and every erasure. At each start, before the service answers anybody, it applies what
-the database lacks. **Configure it before real people use the service.**
+the database lacks. Without a list the service does not start.
 
 Set `removals_file` in `runtime.json` to an absolute path in a directory that the process may
 write and that is not part of the database or its backups. Then:
@@ -799,7 +801,7 @@ write and that is not part of the database or its backups. Then:
 | Normal start | Both sides are compared. The log event `startup-removals-settled` gives the counts: `listed`, `departures_applied`, `erasures_applied`, `not_present`, `appended`. |
 | A person leaves or closes the departure, or a record is erased | The entry is on disk before the request is answered. If it cannot be written, the request fails and the process stops. The database already holds the removal, and the next start adds it to the list or is refused. |
 | A changed, missing, reordered or foreign line | The start is refused. |
-| `removals_file` is not set | The service starts with the warning `startup-removals-not-configured`, and a restore can undo a removal. |
+| `removals_file` is not set | The start is refused. Only a development setup without real people may set `"development_without_removals_list": true` instead; every start then logs the warning `startup-removals-disabled-for-development`, and a restore can undo a removal. |
 
 To restore: put the **newest** copy of the list in place, then start the restored database. Lines
 that are missing at the end of an old copy cannot be noticed, so an old copy silently forgets the

@@ -199,7 +199,8 @@ Required untracked inputs beside `compose.yaml` for a running stack:
   the `DEVELOPMENT_DOMAIN`, and `RATAHQ_SHELL_CREDENTIAL` (host path to the demo
   shell's workload credential, mode 0600);
 - `runtime/` containing `runtime.json`, `genesis-plan.json`, `custody.json`, and
-  `management-bootstrap.json` with matching digests.
+  `management-bootstrap.json` with matching digests, and the directory `removals/`, owned by
+  uid 65532.
 - workload credential files outside the deployment host. `ratahq-consumer key generate` creates a
   new mode-0600 credential and prints only its public registration projection.
 
@@ -689,7 +690,8 @@ second step refuses loudly in `backup.log` rather than pretending a copy left th
 
 `operations/production-consumer-v1.md` ("The removals list") says what it is and when a start is
 refused. On this stack its directory is `runtime/removals`, mounted at `/var/lib/ratahq/removals`.
-To turn it on for a host that already runs:
+`ratahq-api init` creates the directory and names the list, and the first start creates it. A host
+whose `runtime.json` does not name one is refused until it does:
 
 ```sh
 sudo install -d -m 0700 -o 65532 -g 65532 runtime/removals
@@ -699,14 +701,15 @@ docker compose run --rm ratahq removals init
 docker compose up -d ratahq
 ```
 
-A new host needs only the first two steps: the first start creates the list.
-
 `../../scripts/development/copy-removals.sh` encrypts the list to the recipient in
 `<copy-dir>/age-recipient.txt` and copies it to the store in `<copy-dir>/offsite.env`, in the same
 form as for the off-site copy above but with its own path, and better its own store. Run it from
 root's cron every few minutes: what is not copied yet is lost with the host. The file name starts
-with the number of lines, so the last name in order is the newest. It raises no page when it
-fails; check that new copies arrive after a departure.
+with the number of lines, so the last name in order is the newest. A new ledger starts a new list
+with fewer lines: give it a new copy directory and a new `OFFSITE_PATH`, and keep the old copies.
+A failed run raises the `RataHQRemovalsCopyFailed` page in Alertmanager and the next successful run
+resolves it. It cannot report a run that never started, so still check that new copies arrive after
+a departure.
 
 To restore, decrypt the newest copy with the identity kept off the host, put it in place with
 owner 65532 and mode 0600, and start the service. For the rehearsal pass it with

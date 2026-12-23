@@ -577,7 +577,7 @@ fn process_proves_backup_restore_into_isolated_database() {
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     let mut source = Fixture::prepare("j6");
-    let source_removals = source.enable_removals();
+    let source_removals = source.own_removals();
     source.launch();
     assert!(
         source_removals.is_file(),
@@ -690,7 +690,7 @@ fn process_proves_backup_restore_into_isolated_database() {
         child: None,
     };
     // A database with a history and no list: the list is lost, so the service does not open.
-    let restored_removals = restored.enable_removals();
+    let restored_removals = restored.own_removals();
     let refused = restored.run_candidate(&restored.database_url);
     assert!(!refused.status.success());
     let stderr = String::from_utf8(refused.stderr).unwrap();

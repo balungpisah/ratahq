@@ -43,7 +43,7 @@ const DEFAULT_CLOCK_STEP_TOLERANCE_MILLIS: i64 = 2_000;
 const CLOCK_SAMPLE_INTERVAL: Duration = Duration::from_millis(500);
 /// Bound on closing the database pools at shutdown or refused startup.
 const STORE_CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
-/// Bound on the one-time startup audit, which now covers the serving and writer pools.
+/// Bound on the one-time startup audit, over every runtime pool.
 const STARTUP_AUDIT_TIMEOUT: Duration = Duration::from_secs(10);
 /// A client must deliver a complete request head within this time or the connection is closed.
 /// hyper enforces it only with a timer.
@@ -326,8 +326,8 @@ async fn serve(runtime: LoadedRuntime) -> Result<(), &'static str> {
     let store = PostgresStore::connect_runtime(&runtime.database_url)
         .await
         .map_err(|_| "runtime database connection or migration verification failed")?;
-    // The complete migration/primary/least-privilege audit runs once, over both the serving and
-    // writer pools, before anything is restored or published. The periodic probe below is the
+    // The complete migration/primary/least-privilege audit runs once, over every runtime
+    // pool, before anything is restored or published. The periodic probe below is the
     // one-round-trip liveness check; privilege drift after startup is not re-audited.
     tokio::time::timeout(STARTUP_AUDIT_TIMEOUT, store.check_runtime_readiness())
         .await
@@ -405,7 +405,11 @@ async fn serve(runtime: LoadedRuntime) -> Result<(), &'static str> {
                 ],
             );
         }
-        None => telemetry::log(Level::Warn, "startup-removals-not-configured", &[]),
+        None => telemetry::log(
+            Level::Warn,
+            "startup-removals-disabled-for-development",
+            &[],
+        ),
     }
 
     let persistence_health = service.health();
@@ -634,7 +638,7 @@ async fn serve(runtime: LoadedRuntime) -> Result<(), &'static str> {
     outcome
 }
 
-/// Close both database pools, but never wait past [`STORE_CLOSE_TIMEOUT`]. SQLx waits for every
+/// Close the database pools, but never wait past [`STORE_CLOSE_TIMEOUT`]. SQLx waits for every
 /// checked-out connection and its return ping, and a black-holed database network answers
 /// neither until TCP retransmission gives up (minutes). The process exits regardless; the
 /// server reclaims abandoned sessions through its own timeouts.
