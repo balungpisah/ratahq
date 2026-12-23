@@ -52,13 +52,13 @@ Path short forms: `service/` = `engine/ratahq-service/src/`, `identity/` = `engi
 
 | # | What must be true | Today | Evidence | Depends on | Result that proves it |
 |---|---|---|---|---|---|
-| 15 | RataHQ-level sign-in works with a real provider | **Gap** | The token request sends no client secret (`api/subject.rs:602-620`), and Google's published settings accept only methods that use one. Decided 2026-12-23, not built: at the first sign-in Sari also creates a RataHQ passkey | N7 | A real provider account signs in on a test server |
-| 16 | Sensitive actions ask for a fresh sign-in | Working for leaving and sign-in methods with the test provider. **Gap** for linking accounts: linking is not ready (M1). **Unclear** with a real provider | `subject_http_tests/actions.rs:258`. RataHQ needs the time of the last sign-in (`identity/provider_verify.rs:389`). Google can send it if asked and enabled, but documents no way to force a new sign-in. Decided 2026-12-23, not built: linking, sharing, disputing and leaving ask for the RataHQ passkey, not a new sign-in at the provider | M1, N7 | Linking, sharing, disputing and leaving are refused without a fresh check with the RataHQ passkey, and accepted with one |
-| 17 | Sign-in survives the provider changing its keys | **Gap** | Keys are stored by hand and changed only by a management request: `identity/provider_route.rs` | N8 | The test provider changes its key, and the next sign-in works with no staff action |
+| 15 | RataHQ-level sign-in works with a real provider | **Gap** | A route can send a client secret, which Google's published settings require: `subject_http_tests/client_secret.rs`. No real provider has been tried. A passkey can be added and used, but a release build has no way to create the first one | N7 | A real provider account signs in on a test server |
+| 16 | Sensitive actions ask for a fresh sign-in | Working for leaving and sign-in methods with the test provider. **Gap** for linking accounts: linking is not ready (M1). **Unclear** with a real provider | `subject_http_tests/actions.rs:258`. RataHQ needs the time of the last sign-in (`identity/provider_verify.rs:389`). Google can send it if asked and enabled, but documents no way to force a new sign-in. The RataHQ passkey confirms these actions for a RataHQ sign-in: `subject_http_tests/actions/passkeys.rs`. It cannot be used yet, because step 4 does not work | M1, N7 | Linking, sharing, disputing and leaving are refused without a fresh check with the RataHQ passkey, and accepted with one |
+| 17 | Sign-in survives the provider changing its keys | **Gap** | The service refreshes the keys of a route that has a key-set address (`api/provider_keys.rs`). The route in this walk has none, so its keys still change only by a management request | N8 | The test provider changes its key, and the next sign-in works with no staff action |
 | 18 | A product's access is renewed before it ends | **Gap** for self-registered products | One year, no renewal: `service/consumer/registration.rs:48`, `:487` | M4 | Two months before the end the product and operator see a warning. Approval extends access with no break |
 | 19 | RataHQ's own secret keys can be replaced | **Gap**, can wait | Replacing them is not supported yet. How it will work must be decided before real people's data is stored | Deferred | The replacement steps work on a copy |
 | 20 | A backup restores a linked person correctly | Working in general. **Unclear** for linked people | `production_consumer_process.rs:585` restores into an empty database, with no linked person | M1 | A restore returns Sari's links exactly as they were at backup time. Sharing stays paused until Sari confirms it, and later erasures are applied again |
-| 21 | Someone is told when it breaks | Working for evidence and trust. **Gap** for sign-in and linking | `deploy/observability/alerts.yaml` | N9 | Stopping the test provider raises an alert that names sign-in |
+| 21 | Someone is told when it breaks | Working for evidence, trust and expiring provider keys. **Gap** for a provider that refuses sign-ins, and for linking | `deploy/observability/alerts.yaml` | N9 | Stopping the test provider raises an alert that names sign-in |
 | 22 | Sari's data is erased when it should be | **Gap** for typed claims. Evidence records can be erased, but only on a product's or operator's signature | `engine/ratahq-store-postgres/permissions.json:7`, `postgres_semantics.rs:5858`. Decided 2026-12-23, not built: on leaving, what Sari wrote, the links and the facts about the linked accounts are erased. Items in an open dispute or under a legal duty are hidden until that ends. The law is not checked yet | M9 | The text is gone from the live database at once. A separate check shows it gone from backups when they expire. A small marker stops it from coming back |
 
 ## Gaps found here that the map does not list
@@ -69,8 +69,8 @@ Path short forms: `service/` = `engine/ratahq-service/src/`, `identity/` = `engi
 - **N4** No way to unlink a claimed account.
 - **N5** No single action to share between two linked accounts.
 - **N6** The person cannot see or dispute evidence records.
-- **N7** Google sign-in does not fit the current sign-in code.
-- **N8** Provider keys are not refreshed.
+- **N7** Sign-in has not been tried with a real provider such as Google.
+- **N8** This walk does not yet show that a sign-in survives a key change.
 - **N9** Monitoring of sign-in and linking is not finished.
 - **N10** Linking ends the grants made before it, and the contract does not say so.
 - **N11** Recovery does not end with a new sign-in for a RataHQ account.
