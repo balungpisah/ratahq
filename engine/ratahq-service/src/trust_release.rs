@@ -26,6 +26,8 @@ use std::{collections::BTreeSet, sync::Arc};
 use ratahq_engine::{
     Rational,
     trust::{
+        chain::{PreparedChain, Seed},
+        number::Interval64,
         parameters::{
             TimeDecay, TrustParameterSet, TrustParameters, default_trust_parameter_set,
             parameter_digest,
@@ -119,8 +121,9 @@ impl TrustReleaseContent {
     /// signing, so a signed release is always admissible.
     ///
     /// Beyond the engine's own bounds: a release serves exactly one context, so it names no
-    /// `area_mapping`; and `clip_cap ≥ restart`, the personal view's seed bound (one seed of share 1,
-    /// `docs/plans/2026-11-10-trust-math-v2.md` §3).
+    /// `area_mapping`; `clip_cap ≥ restart`, the personal view's seed bound (one seed of share 1,
+    /// `docs/plans/2026-11-10-trust-math-v2.md` §3); and the community view's chain runs from
+    /// these anchors under this parameter set's own ceilings.
     pub fn check(&self) -> Result<TrustParameters, TrustReleaseError> {
         if self.effective_at_unix_seconds >= self.expires_at_unix_seconds {
             return Err(bound("effective_at must precede expires_at"));
@@ -164,10 +167,41 @@ impl TrustReleaseContent {
                 "clip_cap must be at least restart so a personal view can be seeded",
             ));
         }
-        self.parameters
+        let parameters = self
+            .parameters
             .clone()
             .validate()
-            .map_err(|error| TrustReleaseError::Parameters(error.to_string()))
+            .map_err(|error| TrustReleaseError::Parameters(error.to_string()))?;
+        self.check_community_seeds(&parameters)?;
+        Ok(parameters)
+    }
+
+    /// Runs the community view's chain over the anchors alone. Its seed arithmetic and ceilings
+    /// depend only on the release, so what refuses here would refuse every community opinion.
+    fn check_community_seeds(&self, parameters: &TrustParameters) -> Result<(), TrustReleaseError> {
+        let seeds: Vec<Seed<usize, SeedGroupId>> = self
+            .anchors
+            .iter()
+            .enumerate()
+            .map(|(member, anchor)| Seed {
+                member,
+                group: anchor.anchor_group.clone(),
+                raw_weight: anchor.raw_weight.clone(),
+            })
+            .collect();
+        PreparedChain::<Interval64>::new(
+            seeds.len(),
+            &[],
+            &parameters.chain_parameters(),
+            &parameters.chain_limits(),
+        )
+        .and_then(|chain| chain.run(&seeds))
+        .map(|_| ())
+        .map_err(|error| {
+            bound(format!(
+                "the anchors cannot seed the community view: {error}"
+            ))
+        })
     }
 }
 
@@ -490,6 +524,35 @@ mod tests {
         assert!(matches!(
             inadmissible.check(),
             Err(TrustReleaseError::Parameters(_))
+        ));
+    }
+
+    #[test]
+    fn a_release_whose_anchors_cannot_seed_the_community_view_is_refused() {
+        let with_anchors = |anchors: &[(&str, &str)], seed_groups| {
+            let mut release = content();
+            release.parameters.ceilings.seed_groups = seed_groups;
+            release.anchors = (0_u32..)
+                .zip(anchors)
+                .map(|(index, (group, weight))| TrustReleaseAnchor {
+                    membership_handle: MembershipHandle::new(format!("{index:032x}")).unwrap(),
+                    anchor_group: SeedGroupId::new(*group).unwrap(),
+                    raw_weight: weight.parse().unwrap(),
+                })
+                .collect();
+            release.check()
+        };
+        let three = [("one", "1"), ("two", "1"), ("three", "1")];
+        assert!(with_anchors(&three, 3).is_ok());
+        assert!(matches!(
+            with_anchors(&three, 2),
+            Err(TrustReleaseError::Bound(_))
+        ));
+        // The second group's share is so small that its inverse leaves the production range.
+        let tiny = format!("1/1{}", "0".repeat(30));
+        assert!(matches!(
+            with_anchors(&[("one", "1"), ("two", &tiny)], 2),
+            Err(TrustReleaseError::Bound(_))
         ));
     }
 
