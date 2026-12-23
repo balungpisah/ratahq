@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Copies encrypted backups and their manifests to an off-host store over SSH.
 #
-# Runs on the deployment host after `backup-postgres.sh`. The target is a Hetzner Storage Box or
-# any rsync-over-SSH endpoint described by `$BACKUP_DIR/offsite.env`:
+# Runs on the deployment host after `backup-postgres.sh`. The target is any
+# rsync-over-SSH endpoint described by `$BACKUP_DIR/offsite.env`:
 #
-#   OFFSITE_TARGET=u123456@u123456.your-storagebox.de
-#   OFFSITE_PORT=23
+#   OFFSITE_TARGET=<user>@<store-host>
+#   OFFSITE_PORT=22
 #   OFFSITE_PATH=ratahq-backups
-#   OFFSITE_IDENTITY=/home/sabrang/.ssh/id_ed25519_storagebox
+#   OFFSITE_IDENTITY=/path/to/private-key
 #
 # Only ciphertext and manifests leave the host; the age recipient file, logs and this
 # configuration stay. After the transfer a checksum-mode dry run must report nothing to change,
@@ -15,7 +15,9 @@
 # the store's retention is governed by the store, not by this host.
 set -Eeuo pipefail
 
-backup_dir=/opt/sabrang/backups
+# The same default as backup-postgres.sh: `backups` beside this script's checkout.
+tree=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+backup_dir=$(dirname "$tree")/backups
 while [[ $# -gt 0 ]]; do
     case $1 in
         --backup-dir) backup_dir=$2; shift 2 ;;

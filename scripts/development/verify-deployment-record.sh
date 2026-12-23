@@ -3,7 +3,7 @@
 # recorded deployment file must be byte-identical to the file at the recorded commit.
 #
 # Usage, on a workstation with the repository:
-#   ssh <host> cat /opt/sabrang/ratahq/DEPLOYED-REVISION > deployed-revision.txt
+#   ssh <host> cat <checkout>/DEPLOYED-REVISION > deployed-revision.txt
 #   scripts/development/verify-deployment-record.sh deployed-revision.txt
 # Markers: DEPLOYMENT_RECORD_MATCHES, DEPLOYMENT_RECORD_REFUSED.
 set -Eeuo pipefail
