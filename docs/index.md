@@ -16,6 +16,7 @@ the authoritative file rather than duplicating it.
 | Measuring runtime performance | [performance measurement](performance-measurement.md) → disposable comparisons and attribution |
 | Reviewing readiness claims | [governance](governance.md) → [`operations/production-admission/`](../operations/production-admission/) |
 | Tuning trust parameters & scheduled LLM analysis | [LLM parameter advisor](llm-parameter-advisor.md) → offline `ratahq-cli` diagnostics and shadow diffs |
+| Comparing intent with today's behaviour | [repository map](ecosystem/repo-map.md) → purpose, boundaries and ranked gaps at `f03127c` |
 | Tracing why a rule exists | [`knowledge/index.md`](../knowledge/index.md) (the OKF 0.2 bundle) |
 | Onboarding an AI agent | [`AGENTS.md`](../AGENTS.md) — canonical entry point |
 
