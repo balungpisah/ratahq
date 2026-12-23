@@ -556,7 +556,7 @@ token, custody value or database URL, and the gate
   improvements alone are not evidence of increased throughput.
 
 `deploy/observability/alerts.yaml` holds the alert rules bound to those series: target down,
-readiness withdrawn, database unhealthy, service poisoned, clock stepped or drifting,
+readiness withdrawn, database unhealthy, a restart, a restart loop,
 authentication/authorization/stale-authority refusal surges, idempotency conflicts, capacity
 exhaustion, oversized requests, dependency failures, 5xx responses, p99 latency, access that is about
 to end, and sign-in provider keys that cannot be refreshed or ran out. Load them
