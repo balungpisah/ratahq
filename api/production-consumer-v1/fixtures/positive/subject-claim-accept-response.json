@@ -1,0 +1,9 @@
+{
+  "result": {
+    "operation_id": "1111111111111111111111111111111111111111111111111111111111111111",
+    "application": "app-alpha",
+    "membership_handle": "00112233445566778899aabbccddeeff",
+    "state": "claimed",
+    "ceremony_id": "claim-0123456789abcdef"
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ratahq:production-consumer-v1:subject-claim-accept-request",
+  "description": "The claim token the person received from the platform.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "claim_token"
+  ],
+  "properties": {
+    "claim_token": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    }
+  }
+}

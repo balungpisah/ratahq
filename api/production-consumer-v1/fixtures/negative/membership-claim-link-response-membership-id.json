@@ -1,0 +1,9 @@
+{
+  "result": {
+    "membership_handle": "00112233445566778899aabbccddeeff",
+    "claim_token": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "ceremony_id": "claim-0123456789abcdef",
+    "expires_at_unix_seconds": 1793000900,
+    "membership_id": "membership-1"
+  }
+}

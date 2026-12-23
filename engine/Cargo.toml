@@ -13,6 +13,7 @@ members = [
     "ratahq-api",
     "ratahq-cli",
     "ratahq-contract",
+    "ratahq-contract-conformance",
     "ratahq-consumer-client",
     "ratahq-shell",
     "ratahq-state",
@@ -47,6 +48,7 @@ ratahq-store = { path = "ratahq-store" }
 ratahq-identity = { path = "ratahq-identity" }
 ratahq-tenancy = { path = "ratahq-tenancy" }
 ratahq-contract = { path = "ratahq-contract" }
+ratahq-contract-conformance = { path = "ratahq-contract-conformance" }
 ratahq-state = { path = "ratahq-state" }
 ed25519-dalek = "3"
 num-bigint = "0.4"

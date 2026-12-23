@@ -1,0 +1,9 @@
+{
+  "result": {
+    "operation_id": "1111111111111111111111111111111111111111111111111111111111111111",
+    "owner_presentation_grant_id": "owner-grant-example-0001",
+    "subject": "00112233445566778899aabbccddeeff",
+    "consent_revision": 2,
+    "purpose": "living_record"
+  }
+}

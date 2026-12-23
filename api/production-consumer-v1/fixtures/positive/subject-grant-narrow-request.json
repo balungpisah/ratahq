@@ -1,0 +1,7 @@
+{
+  "period": {
+    "starts_at_unix_seconds": 1792000000,
+    "ends_at_unix_seconds": 1794000000
+  },
+  "expected_consent_revision": 1
+}

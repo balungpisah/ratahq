@@ -689,27 +689,56 @@ async fn two_adjudicators_merge_and_split_over_http_without_subject_ids_in_histo
             )
         })
         .collect();
-    let (status, _, split) = send(
-        &app,
-        command_request(
-            &format!("{IDENTITY}/split-proposals"),
-            json!({
-                "idempotency_key": "split-file",
-                "created_at_unix_seconds": now(),
-                "case": "case-7s1",
-                "merge_case": "case-7m1",
-                "assignments": assignments,
-                "reason_class": "erroneous-merge"
-            }),
-            &second,
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{split}");
-    let split_id = split["result"]["proposal"]["proposal_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let file_split = async |label: &str| {
+        let (status, _, split) = send(
+            &app,
+            command_request(
+                &format!("{IDENTITY}/split-proposals"),
+                json!({
+                    "idempotency_key": label,
+                    "created_at_unix_seconds": now(),
+                    "case": "case-7s1",
+                    "merge_case": "case-7m1",
+                    "assignments": assignments,
+                    "reason_class": "erroneous-merge"
+                }),
+                &second,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{split}");
+        split["result"]["proposal"]["proposal_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    // Its proposer may withdraw a split and the other adjudicator may refuse one.
+    for (action, state, actor) in [
+        ("withdraw", "withdrawn", &second),
+        ("refuse", "refused", &first),
+    ] {
+        let path = format!(
+            "{IDENTITY}/split-proposals/{}",
+            file_split(&format!("split-to-{action}")).await
+        );
+        let (status, _, closed) = send(
+            &app,
+            command_request(
+                &format!("{path}/{action}"),
+                decision(&format!("split-{action}")),
+                actor,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{closed}");
+        assert_eq!(closed["result"]["proposal"]["state"], state);
+        let (status, _, view) =
+            send(&app, request("GET", &path, Body::empty(), Some(&first))).await;
+        assert_eq!(status, StatusCode::OK, "{view}");
+        assert_eq!(view["state"], state);
+        assert_eq!(view["payload"]["kind"], "split");
+    }
+    let split_id = file_split("split-file").await;
     let (status, _, applied) = send(
         &app,
         command_request(

@@ -22,7 +22,7 @@ use std::{
 
 use axum::{
     Json,
-    extract::{Query, State},
+    extract::{Query, State, rejection::QueryRejection},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -641,8 +641,11 @@ async fn exchange_code(
 pub(crate) async fn login_callback<S: Store + 'static>(
     State(state): State<ConsumerAppState<S>>,
     headers: HeaderMap,
-    Query(query): Query<CallbackQuery>,
+    query: Result<Query<CallbackQuery>, QueryRejection>,
 ) -> Response {
+    let Ok(Query(query)) = query else {
+        return redirect_to_me("failed");
+    };
     // Its own concurrency bound: a flood of callbacks cannot take the shared read slots.
     let Ok(_permit) = Arc::clone(&state.subject.callbacks).try_acquire_owned() else {
         return redirect_to_me("failed");
@@ -1002,7 +1005,7 @@ pub struct SubjectRecordQuery {
 pub(crate) async fn record<S: Store + 'static>(
     State(state): State<ConsumerAppState<S>>,
     headers: HeaderMap,
-    Query(query): Query<SubjectRecordQuery>,
+    crate::extract::ApiQuery(query): crate::extract::ApiQuery<SubjectRecordQuery>,
 ) -> Result<Response, ApiError> {
     let handle = cookie(&headers, SESSION_COOKIE).ok_or_else(refused)?;
     let (read, now) = state.read_for_authorized_now()?;

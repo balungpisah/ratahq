@@ -103,7 +103,7 @@ Response `200 OK`:
 ```json
 {"result": {"membership_handle": "0123456789abcdef0123456789abcdef", "state": "unclaimed", "created": true}}
 ```
-- `GET /api/v1/memberships/{handle}` returns `{"result": {"membership_handle": "...", "state": "unclaimed", "lifecycle": "active"}}`. Unknown and foreign handles return `422 membership-not-admitted`.
+- `GET /api/v1/memberships/{handle}` returns `{"result": {"membership_handle": "...", "state": "unclaimed", "lifecycle": "active"}}`. `state` is `unclaimed`, `operator-declared` (set up directly by the RataHQ operator) or `claimed` (its person accepted a claim link). Unknown and foreign handles return `422 membership-not-admitted`.
 - `POST /api/v1/memberships/{handle}/invitations` (`{"created_at_unix_seconds": ...}` + `Idempotency-Key`) issues a single-delivery `inv1_…` (24 h) first-binding invitation.
 - Unclaimed members count inside the application with a provisional budget. Signing in through the platform's own provider (including invitation redemption) does not claim the member or enable cross-application use.
 

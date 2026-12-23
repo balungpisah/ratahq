@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ratahq:production-consumer-v1:subject-claim-accept-response",
+  "description": "The receipt of an accepted claim link. The membership handle does not change.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "result"
+  ],
+  "properties": {
+    "result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "operation_id",
+        "application",
+        "membership_handle",
+        "state",
+        "ceremony_id"
+      ],
+      "properties": {
+        "operation_id": {
+          "$ref": "urn:ratahq:production-consumer-v1:common#/$defs/operationId"
+        },
+        "application": {
+          "$ref": "urn:ratahq:production-consumer-v1:common#/$defs/identifier"
+        },
+        "membership_handle": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$",
+          "description": "The membership handle; never a canonical person id."
+        },
+        "state": {
+          "const": "claimed"
+        },
+        "ceremony_id": {
+          "type": "string",
+          "pattern": "^claim-[0-9a-f]{16}$"
+        }
+      }
+    }
+  }
+}
