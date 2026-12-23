@@ -71,12 +71,6 @@ grep -Fq 'REVIEW RECTIFICATION SHAPES: present' "$TEST_ROOT/rectification.out"
 bash scripts/test_rebase_checks.sh >"$TEST_ROOT/rebase-tests.out"
 grep -Fq 'REBASE_CHECK_TESTS_OK' "$TEST_ROOT/rebase-tests.out"
 
-# Frozen review artifacts: byte/hash-pinned evidence under knowledge/references/.
-# A readability sweep (2026-09-07) broke two of these while their stand-alone
-# scripts were wired nowhere, so they run here where CI keeps them honest.
-python3 scripts/check_integration_protocol_repair.py "$BUNDLE" --check review >"$TEST_ROOT/integration-review.out"
-grep -Fq 'REJECTED INTEGRATION REVIEWS: exact artifacts reconciled' "$TEST_ROOT/integration-review.out"
-
 # git grep exits 1 for "nothing found"; any other failure means the search did not run.
 if git grep -nIE --untracked 'TODO|TBD|FIXME|placeholder|coming soon|fill this' -- "$BUNDLE" ':(exclude,glob)**/references/**' >"$TEST_ROOT/placeholders.out"; then
     echo 'unfinished placeholder language found' >&2

@@ -11,6 +11,93 @@ GATES="$REPO_ROOT/gates/production-consumer-v1"
 "$REPO_ROOT/scripts/production-consumer/check-public-contract.sh" >/dev/null || \
     fail 'authoritative public contract check failed'
 
+# The contribution and Passport shapes a consumer relies on: closed objects, exact command
+# headers and routes bound to their published schemas.
+python3 - "$REPO_ROOT/api/production-consumer-v1" <<'PY' || exit 1
+import json
+import pathlib
+import sys
+
+contract = pathlib.Path(sys.argv[1])
+openapi = json.loads((contract / "openapi.json").read_text(encoding="utf-8"))
+paths = openapi["paths"]
+
+
+def schema(name):
+    return json.loads((contract / "schemas" / name).read_text(encoding="utf-8"))
+
+
+def require(condition, message):
+    if not condition:
+        raise SystemExit(f"PRODUCTION_CONSUMER_CONTRACT_AUDIT_REFUSED: {message}")
+
+
+def closed(shape, fields):
+    """Every field is declared and required, and nothing else is accepted."""
+    return (
+        shape.get("additionalProperties") is False
+        and set(shape.get("required", [])) == set(shape.get("properties", {})) == fields
+    )
+
+
+def headers(operation):
+    return {parameter.get("$ref") for parameter in operation["parameters"]}
+
+
+typed = schema("typed-claim-request.schema.json")
+required, properties = set(typed.get("required", [])), set(typed.get("properties", {}))
+require({"signal_type", "category"} <= required, "typed claims do not require their signal type")
+require(required <= properties, "a required typed-claim field is undeclared")
+require({"value", "incentive_context"} <= properties, "typed claims lack signal context")
+require(typed.get("additionalProperties") is False, "typed claims accept unknown fields")
+
+projection = schema("passport-projection-response.schema.json")
+shape = set(projection.get("properties", {}))
+require({"signals", "counts_by_type", "next_cursor"} <= shape, "a Passport field is absent")
+require(closed(projection, shape), "the Passport top-level shape is not closed")
+counts = projection["properties"]["counts_by_type"].get("additionalProperties", {})
+require(counts.get("$ref") == "#/$defs/signalTypeCounts", "counts_by_type is not schema-bound")
+require(
+    closed(projection["$defs"]["signalTypeCounts"], {"active", "disputed"}),
+    "the signal-type count shape drifted",
+)
+
+lifecycle = schema("lifecycle-event-request.schema.json")
+require(
+    lifecycle.get("required") == ["event"] and set(lifecycle.get("properties", {})) == {"event"},
+    "a lifecycle event body carries more than its event",
+)
+
+COMMAND = {
+    "#/components/parameters/IdempotencyKey",
+    "#/components/parameters/ExpectedParticipationEpoch",
+}
+typed_operation = paths["/contribution/typed-claims"]["post"]
+lifecycle_operation = paths["/contribution/lifecycle-events"]["post"]
+require(
+    headers(typed_operation) == COMMAND | {"#/components/parameters/OwnerPresentationGrantId"},
+    "typed-claim command headers drifted",
+)
+require(headers(lifecycle_operation) == COMMAND, "lifecycle command headers drifted")
+grant = openapi["components"]["parameters"]["OwnerPresentationGrantId"]
+require(
+    (grant.get("name"), grant.get("in"), grant.get("required"))
+    == ("Owner-Presentation-Grant-Id", "header", True),
+    "the owner grant header is not a distinct required header",
+)
+require(
+    typed_operation["requestBody"]["content"]["application/json"]["schema"].get("$ref")
+    == "schemas/typed-claim-request.schema.json",
+    "the typed-claim route is not schema-bound",
+)
+passport = paths["/passport/subjects/{subject}/projection"]["get"]["responses"]["200"]
+require(
+    passport["content"]["application/json"]["schema"].get("$ref")
+    == "schemas/passport-projection-response.schema.json",
+    "the Passport route is not schema-bound",
+)
+PY
+
 python3 - "$REPO_ROOT" "$GATES" <<'PY' || exit 1
 import pathlib
 import re
