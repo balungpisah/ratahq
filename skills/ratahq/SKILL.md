@@ -271,7 +271,7 @@ In Rust library code, use `ConsumerClient::{submit_typed_claim, submit_lifecycle
    - A `community` view with no platform attestation yet answers `no-platform-attestation`; a `personal` view works from the first signal.
    - A configured governor override (`ratahq-trust-release/1`) that cannot serve answers `release-unavailable`.
 2. **Never turn a trust opinion into a universal person score.** It is bound to one `(subject, context_id, view)` with uncertainty (`expected`, `lower_bound`, `band`) and provenance. Never merge it with the direct-evidence Passport projection into one number.
-3. **Founding Law 8 — Cross-Application Bootstrap Transition:**
+3. **Founding Law 8 — Cross-Application Bootstrap Transition (sharing between applications is not published yet: naming another application in `sources` is refused with `422 owner-presentation-refused`):**
    - When a member arrives from another application with cross-application provenance, borrowed trust decays deterministically as direct local experience accumulates (`borrowed_factor` progression: `1/2 → 1/4 → 1/10`).
    - Inspect `sources` and `is_platform` lineage in the response to distinguish direct platform experience from cross-application bootstrap evidence.
 4. **Governor-Signed Overrides Only:** Never fabricate a `ratahq-trust-release/1` or invent anchor handles. Parameter tuning uses the offline LLM Parameter Advisor (`ratahq-cli trust-health`, `trust-simulate`, `trust-shadow-diff`) where `governance_gate.auto_apply_permitted` is always `false` and activation requires a continuity-governor cryptographic signature.

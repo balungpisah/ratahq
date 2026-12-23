@@ -152,6 +152,8 @@ export function createStandInApi(contract, meStatic) {
           workload_id: "workload-one",
           key_id: "key-one",
           registration_status: "approved",
+          access_ends_at_unix_seconds: now() + 200 * 24 * 60 * 60,
+          renewal_due: false,
           ...state.client,
         },
       ],

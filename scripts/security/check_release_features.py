@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Refuse a release graph that reaches test-only or development-only code.
 
-Five features and two packages are forbidden from every release binary graph:
+Seven features and two packages are forbidden from every release binary graph:
 - `ratahq-identity` feature `test-support` (compiles `IdentityRegister::test_subject_capability`,
   which mints a subject capability with no verified login; `[dev-dependencies]` only,
   docs/plans/end-person-authentication.md P1)
@@ -9,6 +9,8 @@ Five features and two packages are forbidden from every release binary graph:
 - `ratahq-api` feature `dev-identity` (dev-only identity routes and operator invitations)
 - `ratahq-service` feature `authority-shadow-oracle` (R8 phase 3 shadow oracle test hook)
 - `ratahq-api` feature `contract-conformance` (test-only response check that panics on a mismatch)
+- `ratahq-service` feature `operator-join` (test fixtures that put one person in two applications)
+- `ratahq-service` feature `unpublished-sharing` (tests of reads across applications)
 - `ratahq-test-idp` (dev/test OpenID provider crate)
 - `ratahq-contract-conformance` (test-only public-contract evaluator)
 
@@ -32,6 +34,10 @@ FORBIDDEN = (
     'ratahq-api feature "contract-conformance"',
     # The R8 phase 3 authority-row shadow oracle: a test hook that panics on divergence.
     'ratahq-service feature "authority-shadow-oracle"',
+    # Test fixtures that join an existing person to a further application.
+    'ratahq-service feature "operator-join"',
+    # Tests of reads that include another application's records.
+    'ratahq-service feature "unpublished-sharing"',
 )
 # Neither the dev/test OpenID provider nor the contract check may be reachable from a shipped binary.
 FORBIDDEN_PACKAGES = ("ratahq-test-idp", "ratahq-contract-conformance")
