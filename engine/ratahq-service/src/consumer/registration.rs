@@ -43,9 +43,6 @@ use ratahq_tenancy::{
 /// Grant purpose carried by approval-created clients. Mirrors the deployment's own approved
 /// packages, whose consumer grants share this purpose.
 const CONSUMER_TRUST_PURPOSE: &str = "consumer-trust";
-/// Credential lifetime granted to approval-created clients. Mirrors the one-year application
-/// credential expiry the deployment's own approved packages carry.
-const REGISTRATION_CREDENTIAL_TTL_SECONDS: u64 = 365 * 24 * 60 * 60;
 /// Delay between application registration and activation review, mirroring the approved
 /// packages' registration-to-activation gap.
 const REGISTRATION_ACTIVATION_DELAY_SECONDS: u64 = 10;
@@ -485,7 +482,7 @@ impl RataHqService {
         let operator_principal =
             OperatorPrincipal::new(command.operator_principal.clone()).map_err(engine_refusal)?;
         let credential_expires_at = now
-            .checked_add(REGISTRATION_CREDENTIAL_TTL_SECONDS)
+            .checked_add(super::onboarding::ACCESS_TERM_SECONDS)
             .ok_or_else(|| ServiceError::StartRefused {
                 detail: "registration credential expiry cannot be represented".to_owned(),
             })?;

@@ -435,6 +435,17 @@ impl RataHqService {
         Ok(self.touch_registry().transition(request)?)
     }
 
+    pub(crate) fn registry_consumer_renewal(
+        &mut self,
+        application: &ratahq_tenancy::domain::ApplicationId,
+        now: ratahq_tenancy::domain::UnixSeconds,
+        until: ratahq_tenancy::domain::UnixSeconds,
+    ) -> Result<(), ServiceError> {
+        Ok(self
+            .touch_registry()
+            .renew_credential(application, now, until)?)
+    }
+
     /// Provision an active identity membership through the operator channel.
     ///
     /// This is an intentional lifecycle command, not an authorization: it mints the ceremony

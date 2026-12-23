@@ -4086,6 +4086,245 @@ async fn onboarded_for(lifetime: u64) -> (PersistedService<InMemoryStore>, Strin
     (service, consumer)
 }
 
+/// A self-registered product's access lasts one year. In its last 60 days the product and the
+/// operator are both told, and the operator's approval gives one more year from that day. The
+/// product changes nothing: its key works across the old end.
+#[tokio::test]
+async fn a_products_access_is_renewed_before_it_ends() {
+    const DAY: u64 = 24 * 60 * 60;
+    let year_end = NOW + 365 * DAY;
+    let (mut service, consumer) = onboarded_for(1_000 * DAY).await;
+    let manager_at =
+        async |service: &mut PersistedService<InMemoryStore>, jti: &str, entropy, now| {
+            token_at(
+                service,
+                MANAGEMENT_CLIENT,
+                "management-key",
+                11,
+                jti,
+                entropy,
+                now,
+            )
+            .await
+        };
+    let applicant_at =
+        async |service: &mut PersistedService<InMemoryStore>, jti: &str, entropy, now| {
+            token_at(
+                service,
+                APPLICANT_CLIENT,
+                "applicant-key",
+                APPLICANT_SEED,
+                jti,
+                entropy,
+                now,
+            )
+            .await
+        };
+    let manager = manager_at(&mut service, "renew-manager-start", 101, NOW).await;
+    let filed = service
+        .file_registration_request(&consumer, filing("renew-filing"), NOW)
+        .await
+        .unwrap();
+    service
+        .decide_registration_request(
+            &manager,
+            applicant_decision(
+                "renew-approve",
+                &filed.result.request_id,
+                RegistrationDecision::Approve,
+                None,
+            ),
+            NOW,
+        )
+        .await
+        .unwrap();
+    let renew = |key: &str, now: u64| {
+        let mut command = lifecycle_command(key, ClientLifecycleAction::RenewAccess);
+        command.client_id = APPLICANT_CLIENT.to_owned();
+        command.created_at_unix_seconds = now;
+        command
+    };
+    let refusal = |outcome: Result<(), ServiceError>| match outcome {
+        Err(ServiceError::ConsumerRefused { code, .. }) => code,
+        other => panic!("expected a refusal, got {other:?}"),
+    };
+
+    // One second before the notice period nobody is warned, and an approval is refused.
+    let early = year_end - 60 * DAY - 1;
+    let applicant = applicant_at(&mut service, "renew-applicant-early", 102, early).await;
+    let manager = manager_at(&mut service, "renew-manager-early", 103, early).await;
+    let access = service.read_authority().access(&applicant, early).unwrap();
+    assert_eq!(access.application_id, APPLICANT_APPLICATION);
+    assert_eq!(access.client_id, APPLICANT_CLIENT);
+    assert_eq!(access.access_ends_at_unix_seconds, year_end);
+    assert!(!access.renewal_due);
+    let refused = service
+        .manage_client_lifecycle(&manager, renew("renew-early", early), early)
+        .await
+        .map(|_| ());
+    assert_eq!(refusal(refused), "access-renewal-refused");
+
+    // From that second on both are warned.
+    let due = early + 1;
+    assert!(
+        service
+            .read_authority()
+            .access(&applicant, due)
+            .unwrap()
+            .renewal_due
+    );
+    let inventory = service
+        .read_authority()
+        .management_client_inventory(&manager, due)
+        .unwrap();
+    let row = inventory
+        .clients
+        .iter()
+        .find(|row| row.client_id == APPLICANT_CLIENT)
+        .unwrap();
+    assert_eq!(row.access_ends_at_unix_seconds, year_end);
+    assert!(row.renewal_due);
+
+    // The approval gives one year from the day it is given, and replays unchanged.
+    let last = year_end - 60;
+    let applicant = applicant_at(&mut service, "renew-applicant-last", 104, last).await;
+    let manager = manager_at(&mut service, "renew-manager-last", 105, last).await;
+    let renewed = service
+        .manage_client_lifecycle(&manager, renew("renew-approved", last), last)
+        .await
+        .unwrap();
+    assert_eq!(
+        renewed.result.access_ends_at_unix_seconds,
+        Some(last + 365 * DAY)
+    );
+    assert!(renewed.result.enabled);
+    assert_eq!(
+        (
+            renewed.result.client_epoch,
+            renewed.result.key_epoch,
+            renewed.result.grant_epoch
+        ),
+        (1, 1, 1)
+    );
+    let replayed = service
+        .manage_client_lifecycle(&manager, renew("renew-approved", last), last)
+        .await
+        .unwrap();
+    assert_eq!(replayed.result, renewed.result);
+    // A second approval would reach no further, so it is refused until the next notice period.
+    let again = service
+        .manage_client_lifecycle(&manager, renew("renew-again", last), last)
+        .await
+        .map(|_| ());
+    assert_eq!(refusal(again), "access-renewal-refused");
+
+    // The open token was not cut off by the renewal, and the same key works across the old end.
+    assert!(
+        service
+            .read_authority()
+            .access(&applicant, last + 30)
+            .is_ok()
+    );
+    let across = applicant_at(&mut service, "renew-applicant-across", 106, last + 30).await;
+    let after = year_end + 60;
+    let access = service.read_authority().access(&across, after).unwrap();
+    assert_eq!(access.access_ends_at_unix_seconds, last + 365 * DAY);
+    assert!(!access.renewal_due);
+    applicant_at(&mut service, "renew-applicant-after", 110, after).await;
+}
+
+/// Access that has ended or was disabled is not brought back by a renewal.
+#[tokio::test]
+async fn ended_or_disabled_access_is_not_renewed() {
+    const DAY: u64 = 24 * 60 * 60;
+    let (mut service, _) = onboarded_for(30 * DAY).await;
+    let mut disable = lifecycle_command("renew-disable", ClientLifecycleAction::DisableAuthority);
+    disable.created_at_unix_seconds = NOW;
+    let manager = token(
+        &mut service,
+        MANAGEMENT_CLIENT,
+        "management-key",
+        11,
+        "renew-manager-disabled",
+        107,
+    )
+    .await;
+    service
+        .manage_client_lifecycle(&manager, disable, NOW)
+        .await
+        .unwrap();
+    let mut renew = lifecycle_command("renew-disabled", ClientLifecycleAction::RenewAccess);
+    renew.expected_client_epoch = 2;
+    renew.expected_grant_epoch = 2;
+    assert!(matches!(
+        service.manage_client_lifecycle(&manager, renew, NOW).await,
+        Err(ServiceError::ConsumerRefused {
+            code: "access-renewal-refused",
+            ..
+        })
+    ));
+    let inventory = service
+        .read_authority()
+        .management_client_inventory(&manager, NOW)
+        .unwrap();
+    assert!(
+        inventory.clients.iter().all(|row| !row.renewal_due),
+        "neither the disabled client nor the operator itself can be renewed"
+    );
+
+    // Ended: the operator's own access outlives the product's.
+    let (mut service, consumer) = onboarded_for(1_000 * DAY).await;
+    let manager = token(
+        &mut service,
+        MANAGEMENT_CLIENT,
+        "management-key",
+        11,
+        "renew-manager-ended",
+        108,
+    )
+    .await;
+    let filed = service
+        .file_registration_request(&consumer, filing("renew-ended-filing"), NOW)
+        .await
+        .unwrap();
+    service
+        .decide_registration_request(
+            &manager,
+            applicant_decision(
+                "renew-ended-approve",
+                &filed.result.request_id,
+                RegistrationDecision::Approve,
+                None,
+            ),
+            NOW,
+        )
+        .await
+        .unwrap();
+    let ended = NOW + 365 * DAY;
+    let manager = token_at(
+        &mut service,
+        MANAGEMENT_CLIENT,
+        "management-key",
+        11,
+        "renew-manager-after-end",
+        109,
+        ended,
+    )
+    .await;
+    let mut renew = lifecycle_command("renew-ended", ClientLifecycleAction::RenewAccess);
+    renew.client_id = APPLICANT_CLIENT.to_owned();
+    renew.created_at_unix_seconds = ended;
+    assert!(matches!(
+        service
+            .manage_client_lifecycle(&manager, renew, ended)
+            .await,
+        Err(ServiceError::ConsumerRefused {
+            code: "access-renewal-refused",
+            ..
+        })
+    ));
+}
+
 /// Pending requests lapse after seven days: a queue filled by one burst refuses until then,
 /// and at the lapse the stale requests stop counting, vanish from reads, cannot be decided,
 /// and no longer block refiling their application.

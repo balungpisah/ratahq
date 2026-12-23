@@ -4,14 +4,17 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     ADJUDICATION_SCOPE, AffectedHistoryScope, ConsumerOperationResult, MANAGEMENT_SCOPE,
-    OperationHistoryDescriptor, OperationView, PreparedConsumerOperation,
+    OperationHistoryDescriptor, OperationView, PreparedConsumerOperation, SUBMISSION_SCOPE,
     operation::{
         ConsumerOperationIntent, check_command, consumer_refusal, decode, encode, fingerprint,
         store_view,
     },
 };
 use crate::{
-    client_auth::{LifecycleExpectation, RegisteredWorkloadClient, RetentionPolicy, WorkloadGrant},
+    client_auth::{
+        ClientAuthError, LifecycleExpectation, RegisteredWorkloadClient, RetentionPolicy,
+        WorkloadGrant,
+    },
     error::ServiceError,
     service::{RataHqService, ReadCore},
 };
@@ -201,6 +204,36 @@ pub enum ClientLifecycleAction {
         verifying_key: [u8; 32],
     },
     DisableAuthority,
+    /// The operator's approval of one more year of access, given in the last 60 days before the
+    /// current access ends.
+    RenewAccess,
+}
+
+/// How long one approval of a product's access lasts.
+pub(super) const ACCESS_TERM_SECONDS: u64 = 365 * 24 * 60 * 60;
+/// How long before the end of its access a product and its operator are warned, and an operator
+/// may renew it.
+pub(crate) const ACCESS_RENEWAL_NOTICE_SECONDS: u64 = 60 * 24 * 60 * 60;
+
+/// A client's client, key and grant epochs, and whether it is enabled.
+type ClientStanding = (u64, u64, u64, bool);
+
+/// When one client's access ends, as the client and its operator see it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct AccessTerm {
+    pub ends_at: u64,
+    pub renewal_due: bool,
+}
+
+/// `GET /api/v1/access`: the calling application's own access term.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct AccessAnswer {
+    pub application_id: String,
+    pub client_id: String,
+    /// The first second at which this client's requests are refused.
+    pub access_ends_at_unix_seconds: u64,
+    /// True during the last 60 days: ask the operator to renew.
+    pub renewal_due: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -225,6 +258,9 @@ pub struct ClientLifecycleResult {
     pub key_epoch: u64,
     pub grant_epoch: u64,
     pub enabled: bool,
+    /// Present only for a renewal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_ends_at_unix_seconds: Option<u64>,
 }
 
 impl ConsumerOperationResult for ClientLifecycleResult {
@@ -232,7 +268,9 @@ impl ConsumerOperationResult for ClientLifecycleResult {
 
     fn history_descriptor(&self) -> OperationHistoryDescriptor {
         OperationHistoryDescriptor {
-            kind: if self.enabled {
+            kind: if self.access_ends_at_unix_seconds.is_some() {
+                ratahq_store::BusinessEventKind::ClientRenewed
+            } else if self.enabled {
                 ratahq_store::BusinessEventKind::ClientRotated
             } else {
                 ratahq_store::BusinessEventKind::ClientDisabled
@@ -261,6 +299,8 @@ pub struct ClientInventoryRow {
     pub grant_epoch: u64,
     pub enabled: bool,
     pub registration_status: String,
+    pub access_ends_at_unix_seconds: u64,
+    pub renewal_due: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -738,6 +778,7 @@ impl RataHqService {
             expected_key_epoch: command.expected_key_epoch,
             expected_grant_epoch: command.expected_grant_epoch,
         };
+        let mut access_ends_at_unix_seconds = None;
         let (client_epoch, key_epoch, grant_epoch, enabled) = match &command.action {
             ClientLifecycleAction::RotateKey {
                 key_id,
@@ -750,6 +791,11 @@ impl RataHqService {
             ClientLifecycleAction::DisableAuthority => self
                 .client_authority_mut()
                 .disable_registered_authority(&expectation)?,
+            ClientLifecycleAction::RenewAccess => {
+                let (epochs, ends_at) = self.renew_client_access(&expectation, now)?;
+                access_ends_at_unix_seconds = Some(ends_at);
+                epochs
+            }
         };
         let result = ClientLifecycleResult {
             operation_id: operation_id.clone(),
@@ -759,12 +805,122 @@ impl RataHqService {
             key_epoch,
             grant_epoch,
             enabled,
+            access_ends_at_unix_seconds,
         };
         store_view(self, intent, command.created_at_unix_seconds, now, result)
+    }
+
+    /// Give one client another year from now, in both places its access ends: the workload
+    /// grant and the registered application credential. Only a current access in its last
+    /// [`ACCESS_RENEWAL_NOTICE_SECONDS`] can be renewed, so no approval reaches further than
+    /// one year ahead and none brings back access that has ended.
+    fn renew_client_access(
+        &mut self,
+        expectation: &LifecycleExpectation,
+        now: u64,
+    ) -> Result<(ClientStanding, u64), ServiceError> {
+        self.core
+            .client_authority()
+            .check_lifecycle_expectation(expectation)?;
+        let registration = self
+            .core
+            .client_authority()
+            .registration(&expectation.client_id)
+            .filter(|registration| registration.enabled)
+            .ok_or_else(|| renewal_refused("disabled access cannot be renewed"))?;
+        let application = ApplicationId::new(registration.application_id.clone())?;
+        let term = self
+            .core
+            .access_term(registration, now)
+            .ok_or_else(|| renewal_refused("this client has no access"))?;
+        if self.core.registry().is_genesis_application(&application) {
+            return Err(renewal_refused(
+                "the operator's own access ends as its setup recorded",
+            ));
+        }
+        if term.ends_at <= now {
+            return Err(renewal_refused("this access has already ended"));
+        }
+        if !term.renewal_due {
+            return Err(renewal_refused(
+                "access can be renewed only in the 60 days before it ends",
+            ));
+        }
+        let until =
+            now.checked_add(ACCESS_TERM_SECONDS)
+                .ok_or_else(|| ServiceError::StartRefused {
+                    detail: "renewed access end cannot be represented".to_owned(),
+                })?;
+        self.registry_consumer_renewal(&application, UnixSeconds(now), UnixSeconds(until))?;
+        let epochs = self
+            .client_authority_mut()
+            .renew_registered_access(expectation, until)?;
+        let ends_at = self
+            .core
+            .client_authority()
+            .registration(&expectation.client_id)
+            .and_then(|registration| self.core.access_term(registration, now))
+            .map_or(until, |term| term.ends_at);
+        Ok((epochs, ends_at))
+    }
+}
+
+fn renewal_refused(detail: &str) -> ServiceError {
+    ServiceError::ConsumerRefused {
+        code: "access-renewal-refused",
+        detail: detail.to_owned(),
     }
 }
 
 impl ReadCore {
+    /// When this client stops being served: the earlier end of its workload grant and of its
+    /// application's registered credential.
+    pub(crate) fn access_term(
+        &self,
+        registration: &RegisteredWorkloadClient,
+        now: u64,
+    ) -> Option<AccessTerm> {
+        let grant_end = self
+            .client_authority()
+            .grant(&registration.client_id)?
+            .expires_at;
+        // A grant is refused from its expiry on; a credential is still accepted at its expiry.
+        let application = ApplicationId::new(registration.application_id.clone()).ok()?;
+        let credential_end = self
+            .registry()
+            .credential_expiry(&application)
+            .map_or(u64::MAX, |expiry| expiry.0.saturating_add(1));
+        let ends_at = grant_end.min(credential_end);
+        Some(AccessTerm {
+            ends_at,
+            // The operator's own access cannot be renewed, so nobody is asked to.
+            renewal_due: registration.enabled
+                && !self.registry().is_genesis_application(&application)
+                && ends_at > now
+                && ends_at - now <= ACCESS_RENEWAL_NOTICE_SECONDS,
+        })
+    }
+
+    pub(crate) fn access_answer(
+        &self,
+        presented_token: &str,
+        now: u64,
+    ) -> Result<AccessAnswer, ServiceError> {
+        let workload = self.authorize(presented_token, SUBMISSION_SCOPE, now)?;
+        let unknown = || ServiceError::ClientAuth(ClientAuthError::UnknownClient);
+        let registration = self
+            .client_authority()
+            .registration(&workload.client_id)
+            .ok_or_else(unknown)?;
+        let term = self.access_term(registration, now).ok_or_else(unknown)?;
+        Ok(AccessAnswer {
+            application_id: workload.application_id,
+            client_id: workload.client_id,
+            access_ends_at_unix_seconds: term.ends_at,
+            renewal_due: term.renewal_due,
+        })
+    }
+
     pub(crate) fn prepare_onboarding(
         &self,
         presented_token: &str,

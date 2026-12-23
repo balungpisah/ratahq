@@ -1186,6 +1186,16 @@ impl<S: Store> ReadAuthority<S> {
         Ok(event)
     }
 
+    /// The calling application's own access: when it ends and whether to ask for a renewal.
+    pub fn access(
+        &self,
+        presented_token: &str,
+        now: u64,
+    ) -> Result<crate::consumer::AccessAnswer, ServiceError> {
+        self.ensure_not_poisoned()?;
+        self.core.access_answer(presented_token, now)
+    }
+
     pub fn management_client_inventory(
         &self,
         presented_token: &str,
@@ -1205,7 +1215,10 @@ impl<S: Store> ReadAuthority<S> {
                     .core
                     .client_authority()
                     .grant(&registration.client_id)?;
+                let access = self.core.access_term(registration, now)?;
                 Some(ClientInventoryRow {
+                    access_ends_at_unix_seconds: access.ends_at,
+                    renewal_due: access.renewal_due,
                     client_id: registration.client_id.clone(),
                     application_id: registration.application_id.clone(),
                     tenant_id: registration.tenant_id.clone(),
