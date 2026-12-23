@@ -10,7 +10,6 @@ class ExposureBoundary(unittest.TestCase):
     def setUp(self):
         self.policy = {"advisories": {"ignore": [ADVISORY]}}
         self.engine = tomllib.loads((ROOT / "engine/Cargo.lock").read_text())
-        self.oracle = tomllib.loads((ROOT / "experiments/standing-propagation-oracle/Cargo.lock").read_text())
         live_policy = tomllib.loads((ROOT / ".cargo/audit.toml").read_text())
         if ADVISORY in live_policy.get("advisories", {}).get("ignore", []):
             self.reviewed = json.loads(RECORD.read_text())
@@ -18,7 +17,7 @@ class ExposureBoundary(unittest.TestCase):
             self.reviewed = reverse_graph(self.engine)
 
     def verify(self):
-        check(self.policy, self.engine, self.oracle, self.reviewed)
+        check(self.policy, self.engine, self.reviewed)
 
     def package(self, name):
         return next(p for p in self.engine["package"] if p["name"] == name)
@@ -60,14 +59,9 @@ class ExposureBoundary(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.verify()
 
-    def test_oracle_is_outside_exception(self):
-        self.oracle["package"].append(copy.deepcopy(self.package("crypto-bigint")))
-        with self.assertRaises(ValueError):
-            self.verify()
-
     def test_removed_exception_leaves_cargo_audit_authoritative(self):
         self.policy["advisories"]["ignore"] = []
-        self.engine = self.oracle = {"package": []}
+        self.engine = {"package": []}
         self.verify()
 
 

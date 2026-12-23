@@ -665,6 +665,9 @@ only through the same complete startup reconciliation.
 
 ## Access renewal
 
+**Rolling back after a renewal:** a release without renewal cannot read the `client-renewed` history
+event. History pages that contain the event fail there until it passes retention.
+
 A self-registered client's access lasts at most one year; a package approved at startup keeps the
 end it was approved with. Read `GET /api/v1/management/clients` regularly: each row
 carries `access_ends_at_unix_seconds`, and `renewal_due` turns true 60 days before it. To approve
@@ -675,8 +678,13 @@ same refusal and its row does not turn `renewal_due`: its end does not move, so 
 that day and then renew.
 
 The operator's own access follows the same rules: one year, `renewal_due` in its last 60 days, and
-no renewal once it has ended or is disabled. No request can renew it. Stop the serving process, run
-this on the server with the same configuration and custody files as `serve`, and start again:
+no renewal once it has ended or is disabled. No request can renew it.
+
+**Do not roll back past an operator renewal:** a release without this command does not start on a
+database where the operator was renewed.
+
+Stop the serving process, run this on the server with the same configuration and custody files as
+`serve`, and start again:
 
 ```sh
 ratahq-api operator-access renew
@@ -684,10 +692,9 @@ ratahq-api operator-access renew
 
 It takes no input file. It prints the new end, one year from now, and writes a `client-renewed`
 history event for the operator's own client. The setup files do not change: they keep the first end,
-and the stored later end counts. An earlier end written into them is ignored and does not shorten access. If the output is
-lost, start the service and read the operator's row in the client list, or its history: a second run
-is refused because the new end is a year away. A release without this command does not start on a renewed
-database, so do not roll back past it. **Do this in time: after the end, neither the operator nor
+and the stored later end counts. An earlier `expires_at` for the management grant is ignored and does
+not shorten access. If the output is lost, start the service and read the operator's row in the client
+list, or its history: a second run is refused because the new end is a year away. **Do this in time: after the end, neither the operator nor
 any other client can be renewed.** Where [admission governance](production-admission/operations.md)
 applies, a second person must approve it, because nobody approves their own access. An identity
 adjudicator is renewed separately, in
@@ -915,10 +922,11 @@ unchecked or pending evidence remains open even when adjacent tests pass.
 
 ### Image provenance
 
-`.github/workflows/release-image.yml` builds the locked release image, pushes it to
-`ghcr.io/<owner>/ratahq` by digest, attaches a BuildKit SPDX SBOM and SLSA provenance
-attestation, signs the digest with Sigstore keyless signing, independently verifies that
-signature, scans the pushed image for fixed CRITICAL/HIGH vulnerabilities, and uploads
+`.github/workflows/release-image.yml` refuses a commit whose Verification run did not pass on
+`main`. It builds the locked release image, pushes it to `ghcr.io/<owner>/ratahq` by digest only
+with a BuildKit SPDX SBOM and SLSA provenance attestation, and scans it for fixed CRITICAL/HIGH
+vulnerabilities. Only an image that passes is signed with Sigstore keyless signing, verified
+independently, and then tagged; a refused image stays an untagged, unsigned digest. It uploads
 `image-digest-record.json` with the digest, tags, source commit, workflow run, attestation and
 signature status. Deployments pin `ghcr.io/<owner>/ratahq@sha256:...` from that record and
 never a tag; `deploy/kubernetes/ratahq.yaml` ships with a placeholder that must be replaced.

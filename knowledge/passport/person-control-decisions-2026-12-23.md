@@ -45,7 +45,7 @@ Products are told this before they join. A fact already sent as staying in its o
 
 - **Replaces, in policy:** the part of the derivation veto in [decision rights](../governance/decision-rights.md) and [visibility and derivation authority](../trust/visibility-and-derivation-authority.md) that would let a product keep its facts out of an opinion the person agreed to share. A product may still refuse to disclose the facts themselves.
 - **Replaces, in the contract:** two rules of the `sources` selection on the passport projection. It returns another application's claims, where the decision allows only an opinion. It also needs a grant registered by each source application, so a product can stop sharing by not registering one.
-- **Today:** a person cannot link accounts at two products themselves, so they cannot make this choice yet. The projection's `sources` selection works as the contract describes. How and when it changes is not decided. The narrow rule is not written.
+- **Today:** a person cannot link accounts at two products themselves, so they cannot make this choice yet. Until sharing is published, the projection's `sources` selection refuses every other application. How it works after that is not decided. The narrow rule is not written.
 
 ## 4. A disputed fact is set aside at once, and an independent reviewer decides
 

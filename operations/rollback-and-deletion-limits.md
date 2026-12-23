@@ -13,6 +13,11 @@ A restore from an honest older backup no longer undoes a departure or an erasure
 removals list is configured and its newest copy is used: the service applies them again before it
 opens (`operations/production-consumer-v1.md`, "The removals list").
 
+## Rolling back to an older release
+
+After a renewal of access an older release stops working in part or entirely. See
+[access renewal](production-consumer-v1.md#access-renewal) before you roll back.
+
 ## Physical deletion / effective erasure
 
 | Store | What a successful application erasure does | What still remains |
