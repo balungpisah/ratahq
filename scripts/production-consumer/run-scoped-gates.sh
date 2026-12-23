@@ -16,7 +16,7 @@ usage: scripts/production-consumer/run-scoped-gates.sh GATE [GATE ...]
 GATE is one of:
   postgres  contract  public-contract  surface  config  packaging  runbook
   readiness  reviews  diff-hygiene  process  contract-audit  observability
-  documented-examples  all
+  documented-examples  account-page  all
 EOF
 }
 
@@ -36,6 +36,7 @@ script_for_gate() {
         contract-audit) printf '%s\n' audit-contract.sh ;;
         observability) printf '%s\n' check-observability.sh ;;
         documented-examples) printf '%s\n' check-documented-examples.sh ;;
+        account-page) printf '%s\n' check-account-page.sh ;;
         *) return 1 ;;
     esac
 }
@@ -48,7 +49,7 @@ fi
 selected=()
 for requested in "$@"; do
     if [ "$requested" = all ]; then
-        selected=(postgres contract public-contract surface config packaging runbook readiness reviews diff-hygiene process contract-audit observability documented-examples)
+        selected=(postgres contract public-contract surface config packaging runbook readiness reviews diff-hygiene process contract-audit observability documented-examples account-page)
         break
     fi
     script_for_gate "$requested" >/dev/null || {

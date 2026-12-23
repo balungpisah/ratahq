@@ -42,6 +42,8 @@ pub enum StepUpAction {
     RemovePasskey,
     /// Cancel a removal that has not taken effect.
     CancelPasskeyRemoval,
+    /// Create one presentation grant on the session's membership.
+    CreateGrant,
 }
 
 impl StepUpAction {
@@ -54,6 +56,7 @@ impl StepUpAction {
             Self::AddPasskey => "add-passkey",
             Self::RemovePasskey => "remove-passkey",
             Self::CancelPasskeyRemoval => "cancel-passkey-removal",
+            Self::CreateGrant => "create-grant",
         }
     }
 
@@ -74,6 +77,7 @@ impl StepUpAction {
             "add-passkey" => Some(Self::AddPasskey),
             "remove-passkey" => Some(Self::RemovePasskey),
             "cancel-passkey-removal" => Some(Self::CancelPasskeyRemoval),
+            "create-grant" => Some(Self::CreateGrant),
             _ => None,
         }
     }

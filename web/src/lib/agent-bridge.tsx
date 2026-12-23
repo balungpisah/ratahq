@@ -22,10 +22,12 @@ import {
   DialogTitle,
   DialogTrigger,
 } from "./ui";
+import { controlMarked, type PreparedRequest } from "./confirmed-request";
 
 interface PendingConfirmation {
   message: string;
   action: AgentAction;
+  request?: PreparedRequest;
   resolve: (approved: boolean) => void;
 }
 
@@ -48,7 +50,7 @@ function notifyConfirmListeners() {
 export function requestHumanConfirmation(
   message: string,
   action: AgentAction,
-  options?: { signal?: AbortSignal },
+  options?: { signal?: AbortSignal; request?: PreparedRequest },
 ): Promise<boolean> {
   if (options?.signal?.aborted) {
     return Promise.resolve(false);
@@ -63,7 +65,12 @@ export function requestHumanConfirmation(
       }
       resolve(approved);
     };
-    const pending: PendingConfirmation = { message, action, resolve: settle };
+    const pending: PendingConfirmation = {
+      message,
+      action,
+      request: options?.request,
+      resolve: settle,
+    };
 
     options?.signal?.addEventListener("abort", onAbort, { once: true });
     activeConfirm = pending;
@@ -71,11 +78,24 @@ export function requestHumanConfirmation(
   });
 }
 
+/**
+ * Shows the person the request behind a marked control and keeps it for the press that follows.
+ * A mark that no single request stands behind is refused: there is nothing true to show.
+ */
+async function confirmRequest(step: AgentAction, mark: string, signal: AbortSignal) {
+  const control = controlMarked(mark);
+  const request = control?.prepare?.();
+  if (!control || !request || "problem" in request) return false;
+  const approved = await requestHumanConfirmation(request.summary, step, { signal, request });
+  control.approved = approved ? request : null;
+  return approved;
+}
+
 // Created at module load time (before React mounts) so @ui-sdk/core observes
 // every component registration from the first render.
 export const pageAgent = createAgent({
   allow: (step, { signal }) =>
-    step.confirm ? requestHumanConfirmation(step.confirm, step, { signal }) : true,
+    step.confirm ? confirmRequest(step, step.confirm, signal) : true,
 });
 
 declare global {
@@ -141,6 +161,17 @@ export function AgentConfirmDialog() {
             <code>{pending.action.action}</code>
           </div>
         </div>
+        {pending.request ? (
+          <div data-agent-hidden="" className="stack-xs">
+            <span className="field-label">Request that will be sent</span>
+            <pre className="inspector-snapshot">
+              {`POST ${pending.request.path}`}
+              {pending.request.body === undefined
+                ? null
+                : `\n${JSON.stringify(pending.request.body, null, 2)}`}
+            </pre>
+          </div>
+        ) : null}
         <div className="dialog-actions">
           <Button onPress={() => pending.resolve(false)}>Cancel</Button>
           <Button variant="primary" onPress={() => pending.resolve(true)}>

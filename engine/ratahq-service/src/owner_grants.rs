@@ -466,6 +466,21 @@ impl OwnerGrantAuthority {
         Ok(removals.len())
     }
 
+    /// The grants one membership holds, by grant key, from its own index entry alone (at most
+    /// [`MAX_LIVE_OWNER_GRANTS_PER_MEMBERSHIP`]).
+    pub(crate) fn membership_grants(
+        &self,
+        tenant_id: &str,
+        application_id: &str,
+        subject: &str,
+    ) -> impl Iterator<Item = &StoredOwnerPresentationGrant> {
+        self.memberships
+            .get(&owner_grant_consent_key(tenant_id, application_id, subject))
+            .into_iter()
+            .flatten()
+            .filter_map(|key| self.state.grants.get(key))
+    }
+
     /// Read one stored grant for the inspection route without mutating anything.
     /// The returned revision is always the membership's *current* one — also when the
     /// grant is absent — so a caller can author a compare-and-swap against it.
@@ -691,6 +706,54 @@ mod owner_grant_isolation_tests {
             membership_epoch: grant.identity.membership_epoch,
             binding_epoch: grant.identity.binding_epoch,
         })
+    }
+
+    #[test]
+    fn a_membership_lists_all_and_only_its_own_grants_in_key_order() {
+        let mut authority = OwnerGrantAuthority::default();
+        let other_person = StoredOwnerPresentationGrant {
+            subject: "subject-other".to_owned(),
+            ..grant("application-a", "grant-listed-by-member-2", "recipient")
+        };
+        for (stored, revision) in [
+            (
+                grant("application-a", "grant-listed-by-member-3", "recipient"),
+                0,
+            ),
+            (
+                grant("application-a", "grant-listed-by-member-1", "recipient"),
+                1,
+            ),
+            (other_person, 0),
+            (
+                grant("application-b", "grant-listed-by-member-4", "recipient"),
+                0,
+            ),
+        ] {
+            authority
+                .insert_owner_presentation_grant(stored, revision)
+                .unwrap();
+        }
+        let listed = |authority: &OwnerGrantAuthority| {
+            authority
+                .membership_grants("tenant", "application-a", "subject")
+                .map(|stored| stored.grant_id.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            listed(&authority),
+            ["grant-listed-by-member-1", "grant-listed-by-member-3"]
+        );
+        authority
+            .withdraw_owner_presentation_grant(
+                "tenant",
+                "application-a",
+                "grant-listed-by-member-1",
+                "subject",
+                2,
+            )
+            .unwrap();
+        assert_eq!(listed(&authority), ["grant-listed-by-member-3"]);
     }
 
     #[test]

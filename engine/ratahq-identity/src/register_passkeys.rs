@@ -121,7 +121,8 @@ impl IdentityRegister {
             StepUpAction::Leave
             | StepUpAction::Link
             | StepUpAction::Unlink
-            | StepUpAction::RecoveryCodes => {
+            | StepUpAction::RecoveryCodes
+            | StepUpAction::CreateGrant => {
                 return if self.confirms_with_passkey(cap, now) {
                     refused(PasskeyRefusal::ConfirmWithPasskey)
                 } else {
@@ -808,11 +809,12 @@ mod tests {
 
     #[test]
     fn once_there_is_a_passkey_the_account_is_confirmed_with_it() {
-        const CONFIRMED: [StepUpAction; 4] = [
+        const CONFIRMED: [StepUpAction; 5] = [
             StepUpAction::Leave,
             StepUpAction::Link,
             StepUpAction::Unlink,
             StepUpAction::RecoveryCodes,
+            StepUpAction::CreateGrant,
         ];
         let mut register = core_register();
         let recorded = |register: &RegisterHarness, action| {

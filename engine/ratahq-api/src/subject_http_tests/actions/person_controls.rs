@@ -197,7 +197,7 @@ async fn a_person_creates_narrows_and_withdraws_their_own_grant() {
         StatusCode::UNAUTHORIZED,
         "subject-step-up-required",
     );
-    let bob = step_up(&world, &bob, "leave").await;
+    let bob = step_up(&world, &bob, "create-grant").await;
     let (status, headers, created) = post_action(
         &world,
         "/api/v1/subject/grants",
