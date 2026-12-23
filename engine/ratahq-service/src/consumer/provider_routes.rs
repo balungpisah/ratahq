@@ -367,6 +367,24 @@ impl RataHqService {
         store_view(self, intent, command.created_at_unix_seconds, now, result)
     }
 
+    /// Test hook: register a RataHQ-core route. No supported operation does so yet, and only a
+    /// session from such a route can accept a claim link.
+    #[cfg(any(test, feature = "authority-shadow-oracle"))]
+    #[doc(hidden)]
+    pub fn register_core_provider_route_for_test(
+        &mut self,
+        manager: &crate::client_auth::AuthorizedWorkload,
+        command: &RegisterProviderRouteCommand,
+    ) -> Result<(), ServiceError> {
+        let config = route_config(command)?;
+        let application = config.application.clone();
+        let (capability, tenant, identity) =
+            self.identity_tenant_administration(manager, &application)?;
+        identity
+            .register_ratahq_core_provider_route(&capability, &tenant, config)
+            .map_err(route_refusal)
+    }
+
     pub(crate) fn rotate_provider_route_keys(
         &mut self,
         prepared: PreparedConsumerOperation<RotateProviderRouteKeysCommand>,

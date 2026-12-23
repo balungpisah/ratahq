@@ -26,6 +26,7 @@
       "referees": [
         {
           "member": "86dbafadf89fac849a392392f5015f83",
+          "is_platform": true,
           "referee_weight": "1.0000",
           "weight": "1.0000",
           "evidence": [
@@ -39,6 +40,7 @@
             "members": [
               "86dbafadf89fac849a392392f5015f83"
             ],
+            "is_platform": true,
             "mass": "0.2500"
           }
         },
@@ -68,6 +70,7 @@
               "86dbafadf89fac849a392392f5015f83",
               "1b6e0d4f8a2c47e9b3f5a1c09d7e2b68"
             ],
+            "is_platform": true,
             "mass": "0.0156"
           }
         }

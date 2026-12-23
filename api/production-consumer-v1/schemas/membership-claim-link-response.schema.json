@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ratahq:production-consumer-v1:membership-claim-link-response",
+  "description": "A single-use claim link for one unclaimed active membership of the calling application. It is held in memory only: a repeated request issues a new one, and a service restart ends it.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "result"
+  ],
+  "properties": {
+    "result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "membership_handle",
+        "claim_token",
+        "ceremony_id",
+        "expires_at_unix_seconds"
+      ],
+      "properties": {
+        "membership_handle": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$",
+          "description": "The membership handle; never a canonical person id."
+        },
+        "claim_token": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{43}$",
+          "description": "Single-use secret. Deliver it to the person and do not store or log it."
+        },
+        "ceremony_id": {
+          "type": "string",
+          "pattern": "^claim-[0-9a-f]{16}$"
+        },
+        "expires_at_unix_seconds": {
+          "$ref": "urn:ratahq:production-consumer-v1:common#/$defs/unixSeconds"
+        }
+      }
+    }
+  }
+}

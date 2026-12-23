@@ -762,6 +762,17 @@ async fn unknown_routes_and_malformed_starts_are_the_same_collapsed_refusal() {
         (status, location(&headers).as_str()),
         (StatusCode::SEE_OTHER, FAILED)
     );
+    // A query that does not parse ends the same way.
+    let (status, headers) = callback(
+        &world,
+        "/api/v1/subject/login/callback?state=x&state=y",
+        &[],
+    )
+    .await;
+    assert_eq!(
+        (status, location(&headers).as_str()),
+        (StatusCode::SEE_OTHER, FAILED)
+    );
 }
 
 #[tokio::test]

@@ -23,6 +23,102 @@ def iter_refs(value: Any) -> Iterator[str]:
             yield from iter_refs(child)
 
 
+# Nested objects the first contract published without a field list. Closing one is a contract
+# decision of its own; a new one is refused.
+KNOWN_OPEN_OBJECTS = {
+    # A claim's value is the platform's own typed content.
+    "passport-projection-response.schema.json#/$defs/typedContributionClaim/properties/value",
+    "typed-claim-request.schema.json#/properties/value",
+    "identity-proposal-operation-response.schema.json#/properties/result/properties/merge_record/oneOf/1/properties/bindings/items/properties/outcome",
+    "identity-proposal-operation-response.schema.json#/properties/result/properties/merge_record/oneOf/1/properties/memberships/items/properties/outcome",
+    "reliability-derivation-response.schema.json#/properties/content/properties/parameter_set",
+    "reliability-derivation-response.schema.json#/properties/content/properties/input_records/items/properties/record",
+    "reliability-derivation-response.schema.json#/properties/content/properties/key",
+    "reliability-derivation-response.schema.json#/properties/content/properties/stewardship/properties/eligible_records/items",
+    "reliability-derivation-response.schema.json#/properties/content/properties/adverse_material/properties/corroborated_records/items",
+    "reliability-derivation-response.schema.json#/properties/content/properties/replay_input",
+    "room-moderation-projection-response.schema.json#/properties/content/properties/policy",
+    "room-moderation-projection-response.schema.json#/properties/content/properties/replay_input",
+}
+
+
+# A property schema with none of these accepts any value.
+TYPED_BY = {"type", "$ref", "const", "enum", "allOf", "anyOf", "oneOf"}
+
+
+def open_objects(schema: Any, pointer: str = "") -> Iterator[str]:
+    """Every object a schema accepts without closing its field list, untyped values included."""
+    if schema is True:
+        yield pointer
+    if not isinstance(schema, dict):
+        return
+    kind = schema.get("type")
+    if (kind == "object" or isinstance(kind, list) and "object" in kind) and schema.get(
+        "additionalProperties", True
+    ) is True:
+        yield pointer
+    # `if`, `then`, `else` and `not` restrict an object that is closed where it is declared.
+    for keyword in ("items", "additionalProperties"):
+        yield from open_objects(schema.get(keyword), f"{pointer}/{keyword}")
+    for keyword in ("allOf", "anyOf", "oneOf"):
+        for index, child in enumerate(schema.get(keyword, [])):
+            yield from open_objects(child, f"{pointer}/{keyword}/{index}")
+    for keyword in ("properties", "$defs"):
+        for name, child in schema.get(keyword, {}).items():
+            if isinstance(child, dict) and not child.keys() & TYPED_BY:
+                yield f"{pointer}/{keyword}/{name}"
+            yield from open_objects(child, f"{pointer}/{keyword}/{name}")
+
+
+def refuse_unpublished_bodies(openapi: dict[str, Any], schemas: dict[str, Any]) -> None:
+    """Every operation names a published, closed schema for what it reads and answers."""
+
+    def refuse(where: str, detail: str) -> None:
+        raise SystemExit(f"PRODUCTION_CONSUMER_PUBLIC_CONTRACT_REFUSED: {detail} at {where}")
+
+    def published(where: str, content: Any, media: str) -> None:
+        reference = (
+            content.get(media, {}).get("schema", {}).get("$ref", "")
+            if isinstance(content, dict) and set(content) == {media}
+            else ""
+        )
+        schema = schemas.get(reference.removeprefix("schemas/"))
+        if not reference.startswith("schemas/") or schema is None:
+            refuse(where, "body without a published schema")
+        if schema.get("$ref", "").startswith("#/$defs/"):
+            schema = schema["$defs"][schema["$ref"].removeprefix("#/$defs/")]
+        if schema.get("type") != "object" or schema.get("additionalProperties") is not False:
+            refuse(where, f"body schema {reference} is not a closed object")
+
+    for path, path_item in openapi["paths"].items():
+        for method, operation in path_item.items():
+            where = f"{method.upper()} {path}"
+            if "requestBody" in operation:
+                published(where, operation["requestBody"].get("content"), "application/json")
+            for status, response in operation.get("responses", {}).items():
+                if "$ref" in response:
+                    name = response["$ref"].removeprefix("#/components/responses/")
+                    response = openapi["components"]["responses"].get(name, {})
+                if status in {"204", "303"}:
+                    if "content" in response:
+                        refuse(f"{where} {status}", "unexpected body")
+                elif status.startswith("2"):
+                    published(f"{where} {status}", response.get("content"), "application/json")
+                else:
+                    published(
+                        f"{where} {status}", response.get("content"), "application/problem+json"
+                    )
+
+    found = {
+        f"{name}#{pointer}" for name, schema in schemas.items() for pointer in open_objects(schema)
+    }
+    if found != KNOWN_OPEN_OBJECTS:
+        raise SystemExit(
+            "PRODUCTION_CONSUMER_PUBLIC_CONTRACT_REFUSED: objects without a closed field list "
+            f"(new={sorted(found - KNOWN_OPEN_OBJECTS)}, closed={sorted(KNOWN_OPEN_OBJECTS - found)})"
+        )
+
+
 def main(root: pathlib.Path) -> None:
     try:
         import jsonschema
@@ -131,6 +227,16 @@ def main(root: pathlib.Path) -> None:
         "trust-opinion-request": "trust-opinion-request.schema.json",
         "trust-opinion-response": "trust-opinion-response.schema.json",
         "platform-handle-response": "platform-handle-response.schema.json",
+        "membership-claim-link-response": "membership-claim-link-response.schema.json",
+        "subject-claim-accept-request": "subject-claim-accept-request.schema.json",
+        "subject-claim-accept-response": "subject-claim-accept-response.schema.json",
+        "subject-claim-contest-request": "subject-claim-contest-request.schema.json",
+        "subject-grants-response": "subject-grants-response.schema.json",
+        "subject-grant-create-request": "subject-grant-create-request.schema.json",
+        "subject-grant-narrow-request": "subject-grant-narrow-request.schema.json",
+        "subject-grant-withdraw-request": "subject-grant-withdraw-request.schema.json",
+        "subject-grant-operation-response": "subject-grant-operation-response.schema.json",
+        "subject-grant-withdraw-response": "subject-grant-withdraw-response.schema.json",
     }
 
     def max_utf8_bytes(validator: Any, maximum: int, instance: Any, schema: Any) -> Iterator[Any]:
@@ -177,6 +283,11 @@ def main(root: pathlib.Path) -> None:
         raise SystemExit(
             "PRODUCTION_CONSUMER_PUBLIC_CONTRACT_REFUSED: undocumented /v1 alias"
         )
+
+    refuse_unpublished_bodies(
+        openapi,
+        {path.name: document for path, document in documents.items() if path.parent == schemas},
+    )
 
     components = openapi.get("components", {})
     if components.get("securitySchemes", {}).get("workloadBearer") != {
