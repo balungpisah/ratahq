@@ -13,7 +13,7 @@ Nothing is skipped: a block this file does not know how to run is refused.
 
 Usage: check.py [--write]    (--write records the requests again after an example changed)
 Needs node, openssl, curl, scripts/requirements.txt, `ratahq-consumer` and `ratahq-cli` on PATH,
-and docker (or `mix`, used when installed) for Elixir.
+and docker for Elixir (or `mix`, used when installed, after `mix deps.get` in `sdk/elixir`).
 """
 
 from __future__ import annotations
@@ -686,7 +686,7 @@ def main() -> None:
                 attempt(elixir[0].document, label, lambda elixir=elixir: runner.elixir(elixir))
     if refusals:
         print("\n".join(refusals), file=sys.stderr)
-        raise SystemExit(f"DOCUMENTED_EXAMPLES_REFUSED ({len(refusals)} of {ran} blocks)")
+        raise SystemExit(f"DOCUMENTED_EXAMPLES_REFUSED ({len(refusals)} faults in {ran} blocks)")
     lines = "".join(json.dumps(request) + "\n" for request in captured)
     if arguments.write:
         RECORDED.write_text(lines, encoding="utf-8")
