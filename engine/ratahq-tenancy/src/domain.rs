@@ -77,15 +77,6 @@ impl PolicyVersion {
     pub fn value(self) -> u64 {
         self.0
     }
-
-    /// Advance without wrapping onto a previously used version.
-    pub fn checked_next(self) -> Option<Self> {
-        self.0.checked_add(1).map(Self)
-    }
-
-    pub fn is_saturated(self) -> bool {
-        self.0 == u64::MAX
-    }
 }
 
 impl fmt::Display for PolicyVersion {
@@ -400,11 +391,6 @@ impl CredentialEpochState {
             Self::Revoked => "revoked",
         }
     }
-
-    /// Whether a credential in this state is accepted for authentication.
-    pub fn is_accepted(self) -> bool {
-        matches!(self, Self::Active | Self::RotatingOut)
-    }
 }
 
 /// Every enum here renders as its stable token, so a refusal message and a serialized record
@@ -555,13 +541,6 @@ mod tests {
             administering,
             vec![RegistryRole::TenantApplicationAdministrator]
         );
-    }
-
-    #[test]
-    fn a_revoked_credential_epoch_is_never_accepted() {
-        assert!(!CredentialEpochState::Revoked.is_accepted());
-        assert!(CredentialEpochState::Active.is_accepted());
-        assert!(CredentialEpochState::RotatingOut.is_accepted());
     }
 
     #[test]

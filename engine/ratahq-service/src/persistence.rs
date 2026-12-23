@@ -3045,17 +3045,6 @@ impl<S: Store> PersistedService<S> {
         self.run(command).await
     }
 
-    /// Trusted in-process recovery/revocation. Since the composite budgets stopped applying
-    /// (R8 phase 5) there is no separate reserve: this is [`Self::commit`], and all authority
-    /// checks inside the command still apply.
-    pub async fn commit_recovery<Outcome>(
-        &mut self,
-        command: impl FnOnce(&mut RataHqService) -> Result<Outcome, ServiceError>,
-    ) -> Result<Outcome, ServiceError> {
-        self.ensure_command_ready()?;
-        self.run(command).await
-    }
-
     fn ensure_command_ready(&self) -> Result<(), ServiceError> {
         self.ensure_not_poisoned()?;
         if self.service.registry().requires_genesis() {
@@ -3417,10 +3406,7 @@ impl<S: Store> PersistedService<S> {
             .service
             .core
             .prepare_client_lifecycle(presented_token, command, now)?;
-        if let Some(original) = self.existing_consumer_operation(&prepared, now).await? {
-            return Ok(original);
-        }
-        self.commit_recovery(move |service| service.manage_client_lifecycle(prepared, now))
+        self.run_consumer_operation(prepared, now, RataHqService::manage_client_lifecycle)
             .await
     }
 

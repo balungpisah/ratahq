@@ -300,6 +300,6 @@ pub use room_moderation_projection::{
     project_room_moderation, verify_room_moderation_projection,
 };
 pub use service::{
-    IdentityMembershipProvisioning, InstanceId, LocalGenesisApproval, ProvisionedInvitation,
-    ProvisionedMembership, RataHqService, ServiceConfig,
+    IdentityMembershipProvisioning, InstanceId, LocalGenesisApproval, ProvisionedMembership,
+    RataHqService, ServiceConfig,
 };
