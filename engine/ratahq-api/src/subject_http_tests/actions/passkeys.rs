@@ -132,7 +132,7 @@ async fn begin_step_up(world: &World, cookie: &str, action: &str) -> (StatusCode
 async fn once_there_is_a_passkey_it_confirms_what_the_account_does() {
     let world = world().await;
     let (cookie, mut phone) = person_with_passkey(&world).await;
-    for action in ["leave", "link", "unlink", "recovery-codes"] {
+    for action in ["leave", "link", "unlink", "recovery-codes", "create-grant"] {
         let refused = begin_step_up(&world, &cookie, action).await;
         assert_eq!((refused.0, refused.1["code"].as_str().unwrap()), REFUSED);
     }

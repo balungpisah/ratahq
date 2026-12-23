@@ -2,6 +2,13 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { SurfaceNav } from "../../components/SurfaceNav";
 import { AgentStatusPill } from "../../lib/agent-bridge";
 import { apiFetch, formatProblemSummary } from "../../lib/api";
+import {
+  named,
+  pathSegment,
+  type PreparedRequest,
+  type PrepareRequest,
+  type UnpreparedRequest,
+} from "../../lib/confirmed-request";
 import { newIdempotencyKey } from "../../crypto/signing";
 import {
   Badge,
@@ -333,37 +340,63 @@ export function OperatorApp() {
     if (ops) setOperations(ops.operations ?? []);
   };
 
-  const handleDecideRegistration = async (requestId: string, decision: "approve" | "refuse") => {
-    const res = await opPost(`/operator/registration-requests/${encodeURIComponent(requestId)}/${decision}`, {
-      idempotency_key: newIdempotencyKey(),
-      reason: decisionReason.trim() || undefined,
-    });
-    if (res) {
-      setAuthNotice({ tone: "ok", text: `Registration ${requestId} ${decision}d.` });
-      await refreshOnboarding();
-    }
-  };
+  const cannotSend = (problem: string): UnpreparedRequest => ({
+    problem,
+    show: () => setErrorMsg(problem),
+  });
 
-  const handleOnboardApp = async () => {
-    if (!onboardAppId.trim()) return;
-    const res = await opPost("/operator/applications", {
-      application_id: onboardAppId.trim(),
-      idempotency_key: newIdempotencyKey(),
-    });
-    if (res) {
-      setOnboardAppId("");
-      setAuthNotice({ tone: "ok", text: "Application onboarding submitted." });
-      await refreshOnboarding();
-    }
+  const operatorRequest = (
+    summary: string,
+    path: string,
+    body: Record<string, unknown>,
+    onDone: (res: unknown) => unknown,
+  ): PreparedRequest => ({
+    summary,
+    path,
+    body,
+    send: async () => {
+      const res = await opPost(path, body);
+      if (res) await onDone(res);
+    },
+  });
+
+  const registrationRequest =
+    (requestId: string, decision: "approve" | "refuse"): PrepareRequest =>
+    () =>
+      operatorRequest(
+        `${decision === "approve" ? "Approves" : "Refuses"} workload registration request ${requestId}`,
+        `/operator/registration-requests/${encodeURIComponent(requestId)}/${decision}`,
+        { idempotency_key: newIdempotencyKey(), reason: decisionReason.trim() || undefined },
+        () => {
+          setAuthNotice({ tone: "ok", text: `Registration ${requestId} ${decision}d.` });
+          return refreshOnboarding();
+        },
+      );
+
+  const onboardRequest: PrepareRequest = () => {
+    const applicationId = onboardAppId.trim();
+    if (!applicationId) return cannotSend("Enter an application ID.");
+    return operatorRequest(
+      `Provisions the new application ${named(applicationId)} in RataHQ`,
+      "/operator/applications",
+      { application_id: applicationId, idempotency_key: newIdempotencyKey() },
+      () => {
+        setOnboardAppId("");
+        setAuthNotice({ tone: "ok", text: "Application onboarding submitted." });
+        return refreshOnboarding();
+      },
+    );
   };
 
   // The server refuses a change unless it names the client's current epochs.
   const lifecycleClient = clients.find((row) => row.client_id === lifecycleClientId.trim());
 
-  const handleClientLifecycle = async () => {
-    if (!lifecycleClient) return;
-    const res = await opPost(
-      `/operator/clients/${encodeURIComponent(lifecycleClientId.trim())}/lifecycle`,
+  const clientLifecycleRequest: PrepareRequest = () => {
+    if (!lifecycleClient) return cannotSend("Enter a client ID from the refreshed list.");
+    const clientId = lifecycleClientId.trim();
+    return operatorRequest(
+      `Applies client lifecycle action ${lifecycleAction} on ${clientId}`,
+      `/operator/clients/${encodeURIComponent(clientId)}/lifecycle`,
       {
         action: lifecycleAction,
         created_at_unix_seconds: Math.floor(Date.now() / 1000),
@@ -375,14 +408,25 @@ export function OperatorApp() {
           : {}),
         idempotency_key: newIdempotencyKey(),
       },
+      () => {
+        setAuthNotice({
+          tone: "ok",
+          text: `Client lifecycle action (${lifecycleAction}) submitted.`,
+        });
+        return refreshOnboarding();
+      },
     );
-    if (res) {
-      setAuthNotice({ tone: "ok", text: `Client lifecycle action (${lifecycleAction}) submitted.` });
-      await refreshOnboarding();
-    }
   };
 
-  const proposalPath = `/operator/identity/${proposalKind}-proposals/${encodeURIComponent(proposalId.trim())}`;
+  const completeRecoveryRequest: PrepareRequest = () =>
+    operatorRequest(
+      `Completes identity recovery for person ${named(personSubject.trim())} after quarantine`,
+      `/operator/identity/persons/${pathSegment(personSubject.trim())}/recovery/complete`,
+      { idempotency_key: newIdempotencyKey(), reason_class: reasonClass.trim() },
+      setIdentityOutput,
+    );
+
+  const proposalPath = `/operator/identity/${proposalKind}-proposals/${pathSegment(proposalId.trim())}`;
 
   const namedProposal = useRef(proposalPath);
   namedProposal.current = proposalPath;
@@ -402,16 +446,24 @@ export function OperatorApp() {
     setExpectedDigest(res.payload_digest ?? "");
   };
 
-  const handleDecideProposal = async (decision: "approve" | "refuse") => {
-    const digest = expectedDigest.trim();
-    if (decision === "approve" && !PAYLOAD_DIGEST.test(digest)) return;
-    const res = await opPost(`${proposalPath}/${decision}`, {
-      idempotency_key: newIdempotencyKey(),
-      reason_class: reasonClass.trim(),
-      expected_payload_digest: digest || undefined,
-    });
-    if (res) setIdentityOutput(res);
-  };
+  const proposalRequest =
+    (decision: "approve" | "refuse"): PrepareRequest =>
+    () => {
+      const digest = expectedDigest.trim();
+      if (decision === "approve" && !PAYLOAD_DIGEST.test(digest)) {
+        return cannotSend("Read the proposal first: approving needs its payload digest.");
+      }
+      return operatorRequest(
+        `${decision === "approve" ? "Approves" : "Refuses"} ${proposalKind} proposal ${named(proposalId.trim())}`,
+        `${proposalPath}/${decision}`,
+        {
+          idempotency_key: newIdempotencyKey(),
+          reason_class: reasonClass.trim(),
+          expected_payload_digest: digest || undefined,
+        },
+        setIdentityOutput,
+      );
+    };
 
   const handleCheckOperation = async (op: OperationRecord) => {
     const path = operationCheckPath(op);
@@ -611,8 +663,7 @@ export function OperatorApp() {
                           <Button
                             size="sm"
                             variant="primary"
-                            data-agent-confirm={`Approves workload registration request ${rid}`}
-                            onPress={() => void handleDecideRegistration(rid, "approve")}
+                            request={registrationRequest(rid, "approve")}
                           >
                             Approve {rid.slice(0, 8)}
                           </Button>
@@ -620,8 +671,7 @@ export function OperatorApp() {
                             size="sm"
                             variant="danger"
                             disabled={!decisionReason.trim()}
-                            data-agent-confirm={`Refuses workload registration request ${rid}`}
-                            onPress={() => void handleDecideRegistration(rid, "refuse")}
+                            request={registrationRequest(rid, "refuse")}
                           >
                             Refuse {rid.slice(0, 8)}
                           </Button>
@@ -644,8 +694,7 @@ export function OperatorApp() {
                   <Button
                     size="sm"
                     variant="primary"
-                    data-agent-confirm="Provisions a new application in RataHQ"
-                    onPress={() => void handleOnboardApp()}
+                    request={onboardRequest}
                   >
                     Onboard application
                   </Button>
@@ -688,8 +737,7 @@ export function OperatorApp() {
                       (lifecycleAction === "rotate-key" &&
                         !(lifecycleKeyId.trim() && lifecycleVerifyingKey.trim()))
                     }
-                    data-agent-confirm={`Applies client lifecycle action ${lifecycleAction} on ${lifecycleClientId || "selected client"}`}
-                    onPress={() => void handleClientLifecycle()}
+                    request={clientLifecycleRequest}
                   >
                     Apply client lifecycle action
                   </Button>
@@ -858,17 +906,7 @@ export function OperatorApp() {
                       size="sm"
                       variant="danger"
                       disabled={busy || !personSubject.trim() || !reasonClass.trim()}
-                      data-agent-confirm="Completes identity recovery for this person after quarantine"
-                      onPress={async () => {
-                        const res = await opPost(
-                          `/operator/identity/persons/${encodeURIComponent(personSubject.trim())}/recovery/complete`,
-                          {
-                            idempotency_key: newIdempotencyKey(),
-                            reason_class: reasonClass.trim(),
-                          },
-                        );
-                        if (res) setIdentityOutput(res);
-                      }}
+                      request={completeRecoveryRequest}
                     >
                       Complete recovery
                     </Button>
@@ -925,8 +963,7 @@ export function OperatorApp() {
                         !reasonClass.trim() ||
                         !PAYLOAD_DIGEST.test(expectedDigest.trim())
                       }
-                      data-agent-confirm={`Approves ${proposalKind} proposal ${proposalId}`}
-                      onPress={() => void handleDecideProposal("approve")}
+                      request={proposalRequest("approve")}
                     >
                       Approve proposal
                     </Button>
@@ -934,8 +971,7 @@ export function OperatorApp() {
                       size="sm"
                       variant="danger"
                       disabled={busy || !proposalId.trim() || !reasonClass.trim()}
-                      data-agent-confirm={`Refuses ${proposalKind} proposal ${proposalId}`}
-                      onPress={() => void handleDecideProposal("refuse")}
+                      request={proposalRequest("refuse")}
                     >
                       Refuse proposal
                     </Button>

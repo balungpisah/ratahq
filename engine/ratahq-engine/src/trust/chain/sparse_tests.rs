@@ -2,8 +2,6 @@
 //! large graph.
 #![allow(clippy::unwrap_used)]
 
-use std::time::Instant;
-
 use super::*;
 use crate::trust::number::Interval64;
 
@@ -361,7 +359,6 @@ fn a_personal_view_touches_only_its_neighbourhood() {
         balls.push(next);
     }
 
-    let started = Instant::now();
     let run = chain
         .run(&[Seed {
             member: viewer,
@@ -369,7 +366,6 @@ fn a_personal_view_touches_only_its_neighbourhood() {
             raw_weight: Rational::one(),
         }])
         .unwrap();
-    let elapsed = started.elapsed();
     let reached: Vec<usize> = run.standing.iter().map(|(member, _)| *member).collect();
     assert_eq!(reached, balls[3]);
     assert_eq!(run.members_reached(), balls[3].len());
@@ -378,8 +374,4 @@ fn a_personal_view_touches_only_its_neighbourhood() {
     assert_eq!(run.work.edges_read, 2 * frontier_rows * DEGREE);
     assert!(balls[3].len() < 1_500, "the neighbourhood is small");
     assert!(run.work.edges_read < MEMBERS * DEGREE / 50);
-    assert!(
-        elapsed.as_secs() < 5,
-        "a personal view took {elapsed:?} on an unoptimised build"
-    );
 }

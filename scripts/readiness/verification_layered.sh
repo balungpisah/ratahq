@@ -2,23 +2,16 @@
 # Independently reproducible gate for the readiness-ledger row
 # "Verification / layered test evidence".
 #
-# It proves three things and nothing more:
-#   1. the engine workspace suite passes from a clean invocation;
-#   2. a representative, fast subset of the experiments contract suites passes;
-#   3. every test-function name written in requirement-test-map.md still exists
-#      in the source tree, so the map cannot silently rot away from the code.
-#      Names in the map's `## Retired test names` section must instead be
-#      absent, and every successor they name must exist, or be retired itself
-#      and resolve through its own retirement entry.
+# It proves one thing: every test-function name written in requirement-test-map.md still exists in
+# the source tree, so the map cannot silently rot away from the code. Names in the map's
+# `## Retired test names` section must instead be absent, and every successor they name must exist,
+# or be retired itself and resolve through its own retirement entry.
 #
-# It does NOT re-run static analysis (cargo fmt / clippy / doc): scripts/verify.sh
-# owns those, and duplicating them here would let two gates disagree about the
-# same evidence.
+# It does not run the tests. `scripts/check_contextual_passport.py --workspace` runs the whole
+# engine workspace once against a disposable PostgreSQL; `scripts/verify.sh` owns static analysis.
 set -eu
 
 repository_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
-engine_manifest="$repository_root/engine/Cargo.toml"
-experiment_manifest="$repository_root/experiments/standing-propagation-oracle/Cargo.toml"
 map="$repository_root/readiness-evidence/verification-layered-test-evidence/requirement-test-map.md"
 
 cd "$repository_root"
@@ -28,50 +21,9 @@ if [ ! -f "$map" ]; then
   exit 1
 fi
 
-echo "--- toolchain identity ---"
-rustc --version
-cargo --version
-
 # ---------------------------------------------------------------------------
-# 1. Engine workspace: the whole thing, every crate, every target.
-#
-# PostgreSQL tests fail closed when RATAHQ_TEST_DATABASE_URL is unset. When no
-# operator-supplied URL is present, the production-consumer workspace gate owns
-# a disposable Docker PostgreSQL instance and runs the whole workspace against
-# it. An explicit URL remains useful for an already isolated test database.
-# ---------------------------------------------------------------------------
-if [ -n "${RATAHQ_TEST_DATABASE_URL:-}" ]; then
-  echo "--- engine workspace suite (PostgreSQL parity ENABLED) ---"
-  postgres_note="postgres parity suite EXECUTED against RATAHQ_TEST_DATABASE_URL"
-  cargo test --locked --manifest-path "$engine_manifest"
-else
-  echo "--- engine workspace suite (disposable PostgreSQL parity ENABLED) ---"
-  "$repository_root/scripts/production-consumer/workspace-gate.sh"
-  postgres_note="postgres parity suite EXECUTED against disposable Docker PostgreSQL"
-fi
-
-# ---------------------------------------------------------------------------
-# 2. Representative subset of the experiments contract suites.
-#
-# Chosen because each completes in well under a second of test time and together
-# they touch every load-bearing family: the oracle recurrence contract, world
-# construction, the first-party control roster counterexample, receipt-based
-# control-evidence admission, and the end-to-end consumer pipeline.
-#
-# The other experiment suites are not evidenced by this gate; scripts/test_all_gates.sh
-# runs the whole crate.
-# ---------------------------------------------------------------------------
-echo "--- experiments contract suites (representative fast subset) ---"
-cargo test --locked --manifest-path "$experiment_manifest" \
-  --test oracle_contract \
-  --test experiment_world_contract \
-  --test first_party_control_roster_contract \
-  --test control_evidence_admission_contract \
-  --test consumer_pipeline_contract
-
-# ---------------------------------------------------------------------------
-# 3. Map integrity: every live test-function name the map names must still
-#    exist, and every retired name must still be absent.
+# Map integrity: every live test-function name the map names must still
+# exist, and every retired name must still be absent.
 #
 # Convention enforced by the map: a test function is written as a backticked
 # all-lowercase snake_case token. Anything else the map backticks (file paths,
@@ -98,8 +50,7 @@ cargo test --locked --manifest-path "$experiment_manifest" \
 # artifact can never satisfy the check.
 # ---------------------------------------------------------------------------
 source_trees=""
-for source_tree in engine/*/src engine/*/tests \
-  experiments/standing-propagation-oracle/src experiments/standing-propagation-oracle/tests; do
+for source_tree in engine/*/src engine/*/tests; do
   if [ -d "$source_tree" ]; then
     source_trees="$source_trees $source_tree"
   fi
@@ -321,5 +272,4 @@ fi
 live_count=$(printf '%s\n' "$live_names" | grep -c . || true)
 retired_count=$(printf '%s\n' "$retired_names" | grep -c . || true)
 echo "map names $named_count test functions ($live_count live, $retired_count retired, remainder successors); every live and successor name exists, every retired name is absent"
-echo "$postgres_note"
 echo VERIFICATION_LAYERED_OK

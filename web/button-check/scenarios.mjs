@@ -398,6 +398,8 @@ async function me({ open, api }) {
   page = await signIn(steppedUp("link"));
   await page.tab("Memberships & Claim Link");
   await page.press("Continue account link", [`POST ${subject}/bindings/link`]);
+
+  page = await signIn(steppedUp("create-grant"));
   await page.tab("Presentation Grants");
   for (const purpose of await page.options("Purpose")) {
     await page.choose("Purpose", purpose);

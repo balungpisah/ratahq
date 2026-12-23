@@ -5292,10 +5292,11 @@ mod multi_page_token_movement_tests {
             &self,
             operator: &ratahq_engine::OperatorPrincipal,
             scope_key: &str,
+            after: Option<ratahq_store::ContributionScopePosition>,
             limit: u16,
         ) -> Result<Vec<ratahq_store::StoredContributionRecord>, StoreError> {
             self.inner
-                .contribution_scope_claims(operator, scope_key, limit)
+                .contribution_scope_claims(operator, scope_key, after, limit)
                 .await
         }
     }
@@ -6145,10 +6146,11 @@ mod projection_flight_tests {
             &self,
             operator: &ratahq_engine::OperatorPrincipal,
             scope_key: &str,
+            after: Option<ratahq_store::ContributionScopePosition>,
             limit: u16,
         ) -> Result<Vec<ratahq_store::StoredContributionRecord>, ratahq_store::StoreError> {
             self.inner
-                .contribution_scope_claims(operator, scope_key, limit)
+                .contribution_scope_claims(operator, scope_key, after, limit)
                 .await
         }
     }
