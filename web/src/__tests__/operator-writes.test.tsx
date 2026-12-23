@@ -105,6 +105,26 @@ describe("identity decisions", () => {
     expect(isDisabled("Approve proposal")).toBe(true);
   });
 
+  it("drops the digest of a proposal that is no longer named when it arrives", async () => {
+    await openTab("Identity & Recovery");
+    type("Reason class", "same-human-evidence");
+    type("Proposal ID", PROPOSAL);
+    let arrive = () => {};
+    const answer = fetch;
+    vi.stubGlobal("fetch", async (target: string, init?: RequestInit) => {
+      await new Promise<void>((resolve) => {
+        arrive = resolve;
+      });
+      return answer(target, init);
+    });
+    press("Read proposal");
+    type("Proposal ID", "c".repeat(64));
+    arrive();
+    await waitFor(() => expect(isDisabled("Read proposal")).toBe(false));
+    expect(screen.getByLabelText<HTMLInputElement>("Expected payload digest").value).toBe("");
+    expect(isDisabled("Approve proposal")).toBe(true);
+  });
+
   it("needs a reason to refuse a proposal or complete a recovery, and sends it", async () => {
     await openTab("Identity & Recovery");
     type("Proposal ID", PROPOSAL);

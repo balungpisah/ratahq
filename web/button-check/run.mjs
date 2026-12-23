@@ -149,8 +149,15 @@ async function main() {
   );
   broken.push(...api.crashes, ...coverage.gaps(listControls(webRoot), surfacePaths));
 
-  const isKnown = (failure, known) =>
-    known.control.test(failure.control) && failure.problems.some((p) => known.problem.test(p));
+  // A refused request also stops the ones after it; every other problem must be the known one.
+  const isKnown = (failure, known) => {
+    const own = failure.problems.filter((p) => !/^(never sent|sent an unexpected) /.test(p));
+    return (
+      known.control.test(failure.control) &&
+      own.length > 0 &&
+      own.every((problem) => known.problem.test(problem))
+    );
+  };
   const unknown = coverage.failures.filter(
     (failure) => !KNOWN_FAILURES.some((known) => isKnown(failure, known)),
   );

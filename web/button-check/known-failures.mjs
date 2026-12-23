@@ -1,5 +1,5 @@
-// Buttons that are broken today and wait for their own fix. An entry that no longer fails fails
-// the check, so this list can only shrink.
+// Buttons that are broken today and wait for their own fix. An entry that matches no failure any
+// more fails the check and must be removed.
 export const KNOWN_FAILURES = [
   {
     // The pages offer purposes the contract does not have.

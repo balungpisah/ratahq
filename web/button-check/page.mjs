@@ -143,6 +143,24 @@ export async function openPage(origin, path, coverage) {
     }
   };
 
+  // "Nobody is signed in" is an answer to the session question, not a refusal.
+  const refusals = (sent) =>
+    sent
+      .filter((request) => request.status < 200 || request.status >= 300)
+      .filter((request) => !(request.status === 401 && /\/session$/.test(request.path)))
+      .map(
+        (request) =>
+          `${request.method} ${request.path} answered ${request.status} ${request.detail}`,
+      );
+  // Requests no button press sent: on opening the page, a tab or a list.
+  const checkOwnRequests = () => {
+    const problems = refusals(requests);
+    requests = [];
+    if (problems.length > 0) {
+      coverage.failed({ key: `${surface} without a press` }, problems, page.context);
+    }
+  };
+
   const settle = async () => {
     for (let quiet = 0; quiet < 3; ) {
       await new Promise((done) => setTimeout(done, 8));
@@ -291,7 +309,7 @@ export async function openPage(origin, path, coverage) {
       if (!element) return;
       const control = describe(element);
       const wasDisabled = disabled(element);
-      requests = [];
+      checkOwnRequests();
       element.click();
       await settle();
       // A slow machine may still be signing; a refusal or a dead button ends the wait early.
@@ -304,14 +322,7 @@ export async function openPage(origin, path, coverage) {
       requests = [];
       coverage.pressed(control);
       if (sent.length > 0) coverage.sent(surface);
-      const problems = sent
-        .filter((request) => request.status < 200 || request.status >= 300)
-        // "Nobody is signed in" is an answer to this question, not a refusal.
-        .filter((request) => !(request.status === 401 && /\/session$/.test(request.path)))
-        .map(
-          (request) =>
-            `${request.method} ${request.path} answered ${request.status} ${request.detail}`,
-        );
+      const problems = refusals(sent);
       for (const wanted of expected) {
         if (!sent.some((request) => matches(request, wanted))) problems.push(`never sent ${wanted}`);
       }
@@ -336,7 +347,10 @@ export async function openPage(origin, path, coverage) {
       return !element || disabled(element);
     },
     has: (label) => controls("button").some((element) => is(labelOf(element), label)),
-    close: () => window.close(),
+    close() {
+      checkOwnRequests();
+      window.close();
+    },
   };
 
   for (const script of document.querySelectorAll("script[src]")) {

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { SurfaceNav } from "../../components/SurfaceNav";
 import { AgentStatusPill } from "../../lib/agent-bridge";
 import { apiFetch, formatProblemSummary } from "../../lib/api";
@@ -372,6 +372,9 @@ export function OperatorApp() {
 
   const proposalPath = `/operator/identity/${proposalKind}-proposals/${encodeURIComponent(proposalId.trim())}`;
 
+  const namedProposal = useRef(proposalPath);
+  namedProposal.current = proposalPath;
+
   // A digest belongs to the one proposal it was read from.
   const forgetProposal = () => {
     setProposalResult(null);
@@ -381,7 +384,8 @@ export function OperatorApp() {
   const handleReadProposal = async () => {
     forgetProposal();
     const res = await opGet<{ payload_digest?: string }>(proposalPath);
-    if (!res) return;
+    // Another proposal may have been named while this one was being read.
+    if (!res || namedProposal.current !== proposalPath) return;
     setProposalResult(res);
     setExpectedDigest(res.payload_digest ?? "");
   };
