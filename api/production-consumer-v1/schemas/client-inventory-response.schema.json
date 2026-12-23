@@ -6,7 +6,7 @@
   "required": ["clients", "observed_at_unix_seconds"],
   "properties": {
     "observed_at_unix_seconds": {"type": "integer", "minimum": 1},
-    "clients": {"type": "array", "items": {"type": "object", "additionalProperties": false, "required": ["client_id", "application_id", "tenant_id", "workload_id", "key_id", "client_epoch", "key_epoch", "grant_epoch", "enabled", "registration_status"], "properties": {
+    "clients": {"type": "array", "items": {"type": "object", "additionalProperties": false, "required": ["client_id", "application_id", "tenant_id", "workload_id", "key_id", "client_epoch", "key_epoch", "grant_epoch", "enabled", "registration_status", "access_ends_at_unix_seconds", "renewal_due"], "properties": {
       "client_id": {"$ref": "common.schema.json#/$defs/identifier"},
       "application_id": {"$ref": "common.schema.json#/$defs/identifier"},
       "tenant_id": {"$ref": "common.schema.json#/$defs/identifier"},
@@ -16,7 +16,9 @@
       "key_epoch": {"$ref": "common.schema.json#/$defs/epoch"},
       "grant_epoch": {"$ref": "common.schema.json#/$defs/epoch"},
       "enabled": {"type": "boolean"},
-      "registration_status": {"type": "string", "enum": ["approved", "configured"]}
+      "registration_status": {"type": "string", "enum": ["approved", "configured"]},
+      "access_ends_at_unix_seconds": {"type": "integer", "minimum": 1},
+      "renewal_due": {"type": "boolean"}
     }}
     }
   }

@@ -590,6 +590,17 @@ Unexpected completion or failure of the HTTP serving task is itself a fatal proc
 and exits nonzero; it is not converted into a healthy idle process. A supervisor may relaunch
 only through the same complete startup reconciliation.
 
+## Access renewal
+
+A self-registered client's access lasts at most one year; a package approved at startup keeps the
+end it was approved with. Read `GET /api/v1/management/clients` regularly: each row
+carries `access_ends_at_unix_seconds`, and `renewal_due` turns true 60 days before it. To approve
+another year, send `{"action":"renew-access"}` through the lifecycle route described below, with the
+current epochs. The new end is one year after the approval. The client changes nothing. Access that
+has ended is not renewed; the refusal is `access-renewal-refused`. The operator's own
+access ends as the reviewed bootstrap recorded, one year after setup with the shipped tool. It cannot
+be renewed, its row never says `renewal_due`, and after it ends nobody can renew the other clients.
+
 ## Rotation and revocation
 
 An authenticated management bearer rotates or disables a consumer client through

@@ -4511,6 +4511,41 @@
         }
       }
     },
+    "/access": {
+      "get": {
+        "operationId": "getWorkloadAccess",
+        "security": [
+          {
+            "workloadBearer": []
+          }
+        ],
+        "description": "When the calling application's access ends, and whether it is in its last 60 days (`renewal_due`). Only the operator can renew it, during those 60 days, with the `renew-access` client lifecycle action; keys and tokens keep working. A read: no Idempotency-Key.",
+        "responses": {
+          "200": {
+            "description": "The calling application's access term",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/access-response.schema.json"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "405": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
     "/memberships/{handle}/claim-links": {
       "post": {
         "operationId": "issueMembershipClaimLink",

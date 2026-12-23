@@ -947,6 +947,7 @@ fn build_consumer_router<S: Store + Clone + 'static>(
         // ledger. Ordinary write admission; no service writer lock.
         .route("/evidence/records", post(submit_evidence_record::<S>))
         // The calling application's platform handle: a pure derivation, a read.
+        .route("/access", get(get_access::<S>))
         .route("/evidence/platform-handle", get(get_platform_handle::<S>))
         .route(
             "/evidence/transitions",
@@ -1598,6 +1599,16 @@ async fn submit_lifecycle_event<S: Store + 'static>(
             })
         })
         .await
+}
+
+async fn get_access<S: Store>(
+    State(state): State<ConsumerAppState<S>>,
+    token: BearerToken,
+) -> Result<Json<crate::dto::AccessResponse>, ApiError> {
+    let (read, now) = state.read_for_authorized_now()?;
+    read.access(token.expose_to_service(), now)
+        .map(|result| Json(crate::dto::AccessResponse { result }))
+        .map_err(map_protected_error)
 }
 
 async fn get_platform_handle<S: Store>(

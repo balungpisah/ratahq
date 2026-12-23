@@ -278,6 +278,13 @@ impl ApplicationRegistry {
         self.genesis.disposition()
     }
 
+    /// Whether this is the operator's own application, recorded by the approved genesis plan.
+    pub fn is_genesis_application(&self, application: &ApplicationId) -> bool {
+        self.genesis_disposition().is_some_and(|disposition| {
+            disposition.plan().application().application() == application
+        })
+    }
+
     /// Whether this namespace is genuinely fresh and must complete typed genesis before ordinary
     /// durable mutation.
     pub fn requires_genesis(&self) -> bool {
@@ -728,6 +735,42 @@ impl ApplicationRegistry {
         }
 
         Ok(())
+    }
+
+    // -- renewal -------------------------------------------------------------------------
+
+    /// Extend the active credential of one Active or Restricted application. The genesis
+    /// application keeps the exact expiry its approved plan recorded.
+    pub fn renew_credential(
+        &mut self,
+        application: &ApplicationId,
+        now: UnixSeconds,
+        until: UnixSeconds,
+    ) -> Result<(), TenancyError> {
+        self.command(|registry| {
+            let refused = |detail: String| TenancyError::CredentialExpiryInvalid { detail };
+            if registry.is_genesis_application(application) {
+                return Err(refused(format!(
+                    "genesis application {application} keeps its planned credential expiry"
+                )));
+            }
+            match registry.lifecycle_state(application) {
+                Some(ApplicationLifecycleState::Active | ApplicationLifecycleState::Restricted) => {
+                    registry.credentials.extend_active(application, now, until)
+                }
+                Some(state) => Err(refused(format!("application {application} is {state:?}"))),
+                None => Err(TenancyError::ApplicationNotFound {
+                    application: application.clone(),
+                }),
+            }
+        })
+    }
+
+    /// When the active credential of one application stops being accepted, if it ever does.
+    pub fn credential_expiry(&self, application: &ApplicationId) -> Option<UnixSeconds> {
+        self.credentials
+            .active_epoch(application)
+            .and_then(|epoch| epoch.expires_at())
     }
 
     // -- succession ----------------------------------------------------------------------

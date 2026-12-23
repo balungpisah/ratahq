@@ -96,6 +96,12 @@ pub struct PlatformHandleResponse {
     pub result: ratahq_service::PlatformHandleAnswer,
 }
 
+/// `GET /api/v1/access` answer.
+#[derive(Clone, Debug, Serialize)]
+pub struct AccessResponse {
+    pub result: ratahq_service::AccessAnswer,
+}
+
 /// `POST /api/v1/evidence/records` answer.
 #[derive(Clone, Debug, Serialize)]
 pub struct EvidenceRecordResponse {
@@ -545,6 +551,7 @@ pub enum ClientLifecycleActionRequest {
         verifying_key: [u8; 32],
     },
     DisableAuthority,
+    RenewAccess,
 }
 
 mod reason_class {
@@ -624,6 +631,7 @@ impl From<ClientLifecycleActionRequest> for ClientLifecycleAction {
                 verifying_key,
             },
             ClientLifecycleActionRequest::DisableAuthority => Self::DisableAuthority,
+            ClientLifecycleActionRequest::RenewAccess => Self::RenewAccess,
         }
     }
 }
@@ -1183,8 +1191,8 @@ mod tests {
             ClientLifecycleActionRequest::RotateKey { verifying_key, .. } => {
                 assert_eq!(verifying_key, key);
             }
-            ClientLifecycleActionRequest::DisableAuthority => {
-                panic!("rotate-key fixture must not parse as disable")
+            other => {
+                panic!("rotate-key fixture must not parse as {other:?}")
             }
         }
 

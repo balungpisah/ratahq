@@ -1735,7 +1735,32 @@ impl ClientAuthAuthority {
         ))
     }
 
-    fn check_lifecycle_expectation(
+    /// Extend one enabled client's grant to `until`. Its key, epochs and tokens stay valid.
+    pub(crate) fn renew_registered_access(
+        &mut self,
+        expectation: &LifecycleExpectation,
+        until: u64,
+    ) -> Result<(u64, u64, u64, bool), ClientAuthError> {
+        self.command(|this| {
+            this.check_lifecycle_expectation(expectation)?;
+            let registration = this
+                .state
+                .registrations
+                .get(&expectation.client_id)
+                .filter(|registration| registration.enabled)
+                .ok_or(ClientAuthError::InvalidGrant)?;
+            let epochs = (registration.client_epoch, registration.key_epoch);
+            let grant = this
+                .state
+                .grants
+                .get_mut(&expectation.client_id)
+                .ok_or(ClientAuthError::InvalidGrant)?;
+            grant.expires_at = grant.expires_at.max(until);
+            Ok((epochs.0, epochs.1, grant.grant_epoch, true))
+        })
+    }
+
+    pub(crate) fn check_lifecycle_expectation(
         &self,
         expectation: &LifecycleExpectation,
     ) -> Result<(), ClientAuthError> {
