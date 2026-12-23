@@ -1,5 +1,6 @@
 //! Sign-in through a provider that demands a client secret.
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ratahq_service::ProviderClientSecret;
 
 use super::*;
@@ -87,6 +88,32 @@ async fn a_wrong_client_secret_is_the_ordinary_failed_sign_in() {
         login_through(&world, APP, CONFIDENTIAL).await,
         (FAILED.to_owned(), None)
     );
+}
+
+/// The refusal is logged for the operator: it names the route and never the secret. The log
+/// goes to standard error, so the sign-in above runs in a process of its own.
+#[test]
+fn a_refused_client_secret_is_logged_without_the_secret() {
+    let (_, module) = module_path!().split_once("::").unwrap();
+    let test = format!("{module}::a_wrong_client_secret_is_the_ordinary_failed_sign_in");
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test.as_str(), "--nocapture"])
+        .output()
+        .unwrap();
+    let log = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{log}");
+    let refusals: Vec<Value> = log
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .filter(|line: &Value| line["event"] == "provider-client-secret-refused")
+        .collect();
+    assert_eq!(refusals.len(), 1, "{log}");
+    assert_eq!(refusals[0]["application"], APP);
+    assert_eq!(refusals[0]["route"], CONFIDENTIAL);
+    let header = STANDARD.encode(format!("{CLIENT}:another-secret"));
+    for secret in ["another-secret", header.as_str()] {
+        assert!(!log.contains(secret), "{log}");
+    }
 }
 
 /// A secret is held for one exact application, route, client and endpoint. Without a match nobody is sent to the
