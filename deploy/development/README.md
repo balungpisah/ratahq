@@ -250,7 +250,7 @@ the manager credential. Caddy routes `operator.<domain>` to it; the SSH tunnel s
 the fallback when the edge is closed:
 
 ```sh
-openssl rand -hex 32 > /secure/path/operator-token && chmod 600 /secure/path/operator-token
+(umask 077 && openssl rand -hex 32 > /secure/path/operator-token)
 RATAHQ_SHELL_OPERATOR_CREDENTIAL=/secure/path/manager.json \
 RATAHQ_SHELL_OPERATOR_TOKEN_FILE=/secure/path/operator-token \
   docker compose -f compose.yaml -f compose.operator.yaml up -d shell-operator
