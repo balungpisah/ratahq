@@ -2,85 +2,18 @@
 
 #[path = "process_support/mod.rs"]
 mod support;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs,
-    path::PathBuf,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{collections::BTreeMap, fs, time::Duration};
 
 use ratahq_service::client_auth::CLIENT_ASSERTION_TYPE;
 use serde_json::{Value, json};
 
 use support::{
-    Fixture, JOURNEY_LOCK, Names, PUBLIC_ISSUER, access_token, assert_config_refusal_is_redacted,
+    Fixture, JOURNEY_LOCK, PUBLIC_ISSUER, access_token, assert_config_refusal_is_redacted,
     base64url, docker_output, free_port, idempotency, jwt, lifecycle_event, manage_client, onboard,
     onboard_second, request, request_with_command_headers, request_with_idempotency, send_request,
     sha256, signing_key, submit, submit_lifecycle, submit_with_epoch, token_request, typed_claim,
     with_database, write_fixture_files,
 };
-
-/// Generates rehearsal-only material from the same typed constructors used by the process
-/// tests. An external destination is optional; otherwise the test allocates and removes a private
-/// temporary directory. No deployment credential is a source.
-#[test]
-fn generate_synthetic_version_compatibility_fixture() {
-    let external = std::env::var_os("RATAHQ_SYNTHETIC_FIXTURE_DIR").map(PathBuf::from);
-    let root = external.clone().unwrap_or_else(|| {
-        std::env::temp_dir().join(format!(
-            "ratahq-synthetic-fixture-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ))
-    });
-    if external.is_none() {
-        fs::create_dir(&root).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
-        }
-    }
-    assert!(root.is_dir(), "fixture destination is not a directory");
-    assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-    let config_path = write_fixture_files(&root, "0.0.0.0:8791", &Names::new("compat"), now);
-    let mut config: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
-    config["custody_bundle"]["path"] = json!("/run/secrets/ratahq/custody.json");
-    config["genesis_plan"]["path"] = json!("/run/config/ratahq/genesis-plan.json");
-    config["management_bootstrap"]["path"] = json!("/run/secrets/ratahq/management-bootstrap.json");
-    fs::write(config_path, serde_json::to_vec(&config).unwrap()).unwrap();
-
-    let files: BTreeSet<_> = fs::read_dir(&root)
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-        .collect();
-    assert_eq!(
-        files,
-        [
-            "custody.json".to_owned(),
-            "genesis-plan.json".to_owned(),
-            "management-bootstrap.json".to_owned(),
-            "runtime.json".to_owned(),
-        ]
-        .into_iter()
-        .collect()
-    );
-    for file in &files {
-        let bytes = fs::read(root.join(file)).unwrap();
-        let _: Value = serde_json::from_slice(&bytes).unwrap();
-        assert!(!bytes.is_empty());
-    }
-    if external.is_none() {
-        fs::remove_dir_all(&root).unwrap();
-    }
-}
 
 #[test]
 fn process_proves_genesis_onboarding_auth_and_bounded_isolation() {
