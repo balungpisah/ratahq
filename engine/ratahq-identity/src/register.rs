@@ -1963,7 +1963,7 @@ impl IdentityRegister {
             binding_epoch: 1,
             creation_route: route,
             controller_confirmed: true,
-            application_asserted_roles: BTreeSet::new(),
+            claimed: None,
             presentation_aliases: BTreeSet::new(),
             predecessor,
             successor: None,

@@ -169,12 +169,6 @@ canonical_identifier!(
     "presentation_alias"
 );
 canonical_identifier!(
-    /// A role or member state asserted by the application about its own member. It is the
-    /// application's assertion and never RataHQ authority.
-    ApplicationRole,
-    "application_role"
-);
-canonical_identifier!(
     /// The accountable principal behind an acting role, recorded on every event.
     ActorRef,
     "actor_ref"

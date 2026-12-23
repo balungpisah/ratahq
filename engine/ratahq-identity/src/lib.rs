@@ -203,11 +203,11 @@ pub use capability::{
     ConstitutionalBootstrap, EnrolmentCapability, EnrolmentOrigin, RoleCapability,
 };
 pub use domain::{
-    AccountNamespace, ActorRef, ApplicationAccountRef, ApplicationId, ApplicationRole,
-    ApplicationUserId, AuthenticatedPrincipal, BindingId, BindingKey, ExternalPrincipalRef,
-    HandleDerivationKey, MembershipHandle, MembershipId, NamespaceScopeKind, NamespaceVersion,
-    ParticipationEpochId, PresentationAlias, ProofClass, ProviderIssuer, ProviderKind,
-    ProviderRouteId, ProviderSubject, ResolutionCaseId, TenantId,
+    AccountNamespace, ActorRef, ApplicationAccountRef, ApplicationId, ApplicationUserId,
+    AuthenticatedPrincipal, BindingId, BindingKey, ExternalPrincipalRef, HandleDerivationKey,
+    MembershipHandle, MembershipId, NamespaceScopeKind, NamespaceVersion, ParticipationEpochId,
+    PresentationAlias, ProofClass, ProviderIssuer, ProviderKind, ProviderRouteId, ProviderSubject,
+    ResolutionCaseId, TenantId,
 };
 pub use error::IdentityError;
 pub use event::{
@@ -216,7 +216,7 @@ pub use event::{
 pub use invitation::{InvitationRecord, InvitationRedemption, InvitationSecret};
 pub use membership::{
     ApplicationMembershipView, BindingCause, BindingFence, BindingRecord, BindingState,
-    BindingTransition, BoundedParticipationStatus, CreationRoute, MembershipRecord,
+    BindingTransition, BoundedParticipationStatus, ClaimRecord, CreationRoute, MembershipRecord,
     MembershipState, MembershipTransition, next_binding_state, next_membership_state,
 };
 pub use passkey::{
