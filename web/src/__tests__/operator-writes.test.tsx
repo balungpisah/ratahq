@@ -22,6 +22,11 @@ const REPLIES: Record<string, unknown> = {
   "/operator/registration-requests": {
     requests: [{ request_id: "11111111aa", application_id: "app-alpha", status: "pending" }],
   },
+  "/operator/operations": {
+    operations: [
+      { action: "client-lifecycle", application_id: "client-one", operation_id: "0123456789ab" },
+    ],
+  },
   [`/operator/identity/merge-proposals/${PROPOSAL}`]: {
     proposal_id: PROPOSAL,
     payload_digest: DIGEST,
@@ -186,5 +191,14 @@ describe("registration decisions", () => {
     press("Refuse 11111111");
     await waitFor(() => expect(writes).toHaveLength(1));
     expect(writes[0].body.reason).toBe("duplicate request");
+  });
+});
+
+describe("recent operations", () => {
+  it("names what each operation was about", async () => {
+    await openTab("Onboarding & Clients");
+    press("Refresh registrations, clients & operations");
+    const row = (await screen.findByRole("button", { name: "Check 01234567" })).closest("tr");
+    expect(row?.textContent).toContain("client-one");
   });
 });
