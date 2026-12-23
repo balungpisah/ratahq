@@ -153,6 +153,11 @@ pub(crate) async fn seed(
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|_| "system clock is before the Unix epoch")?
         .as_secs();
+    if let Some(path) = &runtime.removals_file {
+        service
+            .begin_removals(path)
+            .map_err(crate::removals_refused)?;
+    }
     service
         .genesis(
             runtime.genesis_plan,

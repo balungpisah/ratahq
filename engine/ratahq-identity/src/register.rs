@@ -37,6 +37,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+#[path = "register_departures.rs"]
+mod departures;
+pub use departures::DepartureStage;
 #[path = "register_enrolment.rs"]
 mod enrolment;
 

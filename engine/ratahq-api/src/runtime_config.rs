@@ -74,6 +74,8 @@ pub(crate) struct LoadedRuntime {
     /// The separately accountable identity adjudicators installed after management (empty
     /// when none is configured).
     pub adjudication_bootstrap: Vec<InitialAdjudicationAuthority>,
+    /// The removals list, kept apart from the database backups; `None` keeps none.
+    pub removals_file: Option<PathBuf>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -95,6 +97,11 @@ pub(crate) struct RuntimeConfigFile {
     /// matching evidence custody below.
     #[serde(default)]
     pub(crate) contextual_evidence: ratahq_service::ContextualEvidenceCatalog,
+    /// Absolute path of the removals list: every departure and erasure, applied again after a
+    /// restore before the service opens. Its directory must be writable and must not be part of
+    /// the database backups. Absent means no list is kept, and a restore can undo a removal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) removals_file: Option<PathBuf>,
 }
 pub(crate) struct BootstrapReferences {
     pub(crate) custody_bundle: FileReference,
@@ -123,6 +130,7 @@ impl RuntimeConfigFile {
             max_request_bytes: MAX_REQUEST_BYTES,
             shutdown_grace_seconds: 10,
             contextual_evidence: ratahq_service::ContextualEvidenceCatalog::default(),
+            removals_file: None,
         }
     }
 }
@@ -520,6 +528,7 @@ fn load(config_path: &Path, database_url: String) -> Result<LoadedRuntime, Runti
             .map_err(|_| RuntimeConfigError::new("listen_address is invalid"))?,
         public_issuer: config.public_issuer,
         max_request_bytes: config.max_request_bytes,
+        removals_file: config.removals_file,
         shutdown_grace: Duration::from_secs(config.shutdown_grace_seconds),
         database_url,
         service_config: ServiceConfig {
@@ -592,6 +601,15 @@ fn validate_config(config: &RuntimeConfigFile) -> Result<(), RuntimeConfigError>
         "genesis plan",
     )?;
     check_reference(&config.management_bootstrap, "management bootstrap")?;
+    if config
+        .removals_file
+        .as_ref()
+        .is_some_and(|path| !path.is_absolute())
+    {
+        return Err(RuntimeConfigError::new(
+            "removals_file path must be absolute",
+        ));
+    }
     Ok(())
 }
 

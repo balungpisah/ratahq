@@ -19,6 +19,7 @@
 //! | `ratahq-api roster publish --file roster.json` | Resolve a roster's entries through the live identity register (tenant-checked), sign under custody, publish durably. |
 //! | `ratahq-api membership invite --file invite.json` | DEVELOPMENT BUILDS ONLY (`dev-identity`): issue or replace one membership's first-binding invitation, printed once. Release builds refuse: applications issue invitations through `POST /api/v1/memberships/{handle}/invitations`. |
 //! | `ratahq-api membership transition --file transition.json` | Apply one operator membership lifecycle transition (never `leave` or `close-termination`, which are subject actions) through the sealed service commit path. |
+//! | `ratahq-api removals init` | Create the removals list at the configured `removals_file` from the departures and erasures the database holds. An existing list is never replaced. |
 
 use std::{
     collections::BTreeSet,
@@ -61,7 +62,7 @@ const READINESS_AUDIT_TIMEOUT: Duration = Duration::from_secs(10);
 /// grow one journal entry without limit.
 const MAX_REASON_CLASS_BYTES: usize = 512;
 
-pub(crate) const OPERATOR_USAGE: &str = "trusted offline commands:\n  ratahq-api evidence admit --file <bundle.json>\n  ratahq-api evidence transition --file <transitions.json>\n  ratahq-api evidence retention --file <query.json>\n  ratahq-api grouping sign --file <content.json>\n  ratahq-api trust-release sign --file <content.json>\n  ratahq-api roster publish --file <roster.json>\n  ratahq-api membership transition --file <transition.json>\n  ratahq-api membership invite --file <invite.json>";
+pub(crate) const OPERATOR_USAGE: &str = "trusted offline commands:\n  ratahq-api evidence admit --file <bundle.json>\n  ratahq-api evidence transition --file <transitions.json>\n  ratahq-api evidence retention --file <query.json>\n  ratahq-api grouping sign --file <content.json>\n  ratahq-api trust-release sign --file <content.json>\n  ratahq-api roster publish --file <roster.json>\n  ratahq-api membership transition --file <transition.json>\n  ratahq-api membership invite --file <invite.json>\n  ratahq-api removals init";
 
 /// One parsed operator invocation. `main::parse_mode` recognizes the leading tokens and hands
 /// the whole argument vector here; only `parse` knows the subcommand grammar.
@@ -75,6 +76,7 @@ pub(crate) enum OperatorCommand {
     RosterPublish(PathBuf),
     MembershipTransition(PathBuf),
     MembershipInvite(PathBuf),
+    RemovalsInit,
     Help,
 }
 
@@ -137,6 +139,11 @@ pub(crate) fn parse(arguments: &[String]) -> Result<OperatorCommand, &'static st
             _ if helpish(rest) => Ok(OperatorCommand::Help),
             _ => Err(OPERATOR_USAGE),
         },
+        [top, rest @ ..] if top == "removals" => match rest {
+            [sub] if sub == "init" => Ok(OperatorCommand::RemovalsInit),
+            _ if helpish(rest) => Ok(OperatorCommand::Help),
+            _ => Err(OPERATOR_USAGE),
+        },
         _ => Err(OPERATOR_USAGE),
     }
 }
@@ -153,6 +160,7 @@ pub(crate) async fn run(runtime: LoadedRuntime, command: OperatorCommand) -> Res
         OperatorCommand::RosterPublish(path) => roster_publish(runtime, &path).await,
         OperatorCommand::MembershipTransition(path) => membership_transition(runtime, &path).await,
         OperatorCommand::MembershipInvite(path) => membership_invite(runtime, &path).await,
+        OperatorCommand::RemovalsInit => removals_init(runtime).await,
         OperatorCommand::Help => Ok(()),
     }
 }
@@ -224,6 +232,11 @@ async fn open_started_service(
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|_| "system clock is before the Unix epoch".to_owned())?
         .as_secs();
+    if let Some(path) = &runtime.removals_file {
+        service
+            .begin_removals(path)
+            .map_err(|error| error.to_string())?;
+    }
     service
         .genesis(
             runtime.genesis_plan,
@@ -421,6 +434,14 @@ async fn evidence_transition(runtime: LoadedRuntime, path: &Path) -> Result<(), 
     }
     let (intake, tenant) =
         operator_evidence_intake(&runtime, &bundle.tenant_id, "transition").await?;
+    if let Some(path) = &runtime.removals_file {
+        let custody =
+            ratahq_service::custody::ServiceCustody::establish(runtime.service_config.custody)
+                .map_err(|_| "service custody is refused".to_owned())?;
+        intake
+            .open_removals(path, &runtime.service_config.operator, &custody)
+            .map_err(|error| error.to_string())?;
+    }
     let mut rows = Vec::with_capacity(bundle.transitions.len());
     for (index, entry) in bundle.transitions.into_iter().enumerate() {
         let receipt = intake
@@ -445,6 +466,30 @@ async fn evidence_transition(runtime: LoadedRuntime, path: &Path) -> Result<(), 
         "tenant_id": bundle.tenant_id,
         "transitions": rows,
     }))
+}
+
+/// Create the removals list for a database that already has a history. Creating it says that no
+/// older list exists: removals that only a lost list knew stay unknown.
+async fn removals_init(runtime: LoadedRuntime) -> Result<(), String> {
+    let path = runtime
+        .removals_file
+        .clone()
+        .ok_or_else(|| "removals_file is not configured".to_owned())?;
+    if path.exists() {
+        return Err("a removals list already exists at this path".to_owned());
+    }
+    let (mut service, _) = open_started_service(runtime).await?;
+    // Opening a database that never held anything already created it.
+    if !path.exists() {
+        service
+            .create_removals(&path)
+            .map_err(|error| error.to_string())?;
+    }
+    let settled = service
+        .settle_removals(&path)
+        .await
+        .map_err(|error| error.to_string())?;
+    print_receipt(serde_json::json!({ "listed": settled.listed }))
 }
 
 /// One retention disposition query: a tenant partition plus the record reference to look up.

@@ -168,6 +168,9 @@ services:
       - ./runtime/genesis-plan.json:/run/config/ratahq/genesis-plan.json:ro
       - ./runtime/custody.json:/run/secrets/ratahq/custody.json:ro
       - ./runtime/management-bootstrap.json:/run/secrets/ratahq/management-bootstrap.json:ro
+      # The removals list, kept outside the database volume (README "The removals list"). Used
+      # only when runtime.json names `removals_file`; the directory must then belong to uid 65532.
+      - ./runtime/removals:/var/lib/ratahq/removals
     depends_on:
       grant-runtime:
         condition: service_completed_successfully

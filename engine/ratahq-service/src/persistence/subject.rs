@@ -1494,6 +1494,7 @@ impl<S: Store> PersistedService<S> {
         let (view, departure) = self
             .run(move |service| service.subject_leave_operation(prepared, &anchor, now))
             .await?;
+        self.list_departure(&live.anchor.membership).await?;
         self.store
             .revoke_subject_session_family(&self.operator, &live.record.family, "left", now)
             .await
@@ -1540,6 +1541,7 @@ impl<S: Store> PersistedService<S> {
         let view = self
             .run(move |service| service.subject_close_departure_operation(prepared, &anchor, now))
             .await?;
+        self.list_departure(&live.anchor.membership).await?;
         self.store
             .revoke_subject_session_family(
                 &self.operator,

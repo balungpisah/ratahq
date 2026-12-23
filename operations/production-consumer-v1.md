@@ -155,6 +155,7 @@ ratahq-api evidence retention --file query.json     # one record's retention dis
 ratahq-api grouping sign --file content.json        # governor-sign a grouping content
 ratahq-api roster publish --file roster.json        # publish a continuity roster
 ratahq-api membership transition --file x.json      # apply one membership transition
+ratahq-api removals init                            # create the removals list, once
 ```
 
 `evidence admit` takes `{"tenant_id", "records": [...]}` where each record carries
@@ -535,7 +536,7 @@ token, custody value or database URL, and the gate
 
 - **Structured logs** on standard error, one JSON object per line with `ts`, `level`, `event`
   and a closed field set. Lifecycle events: `startup-begin`, `startup-database-verified`,
-  `startup-service-restored`, `startup-genesis-settled`,
+  `startup-service-restored`, `startup-genesis-settled`, `startup-removals-settled`,
   `startup-management-bootstrap-settled`, `listening` (with `startup_ms`),
   `database-health-changed`, `service-poisoned`, `mutation-task-failed`,
   `mutation-task-unsettled`, `mutation-deadline-expired`, `clock-stepped`, `backend-failure`,
@@ -729,6 +730,42 @@ restored authority. The instance must verify migrations and authority rows befor
 Run deterministic read/retry/conflict/isolation checks, stop it gracefully, restart it, and
 repeat the reads. Any digest, signature, revision, provenance, replay, or authority mismatch
 keeps the restore quarantined.
+
+### The removals list
+
+A backup is older than what happened after it. Without more, a restore brings back a person who
+left after the backup was taken, and the content of a record that was erased after it. The
+removals list prevents this. It is one file, kept apart from the database backups, with every
+departure and every erasure. At each start, before the service answers anybody, it applies what
+the database lacks. **Configure it before real people use the service.**
+
+Set `removals_file` in `runtime.json` to an absolute path in a directory that the process may
+write and that is not part of the database or its backups. Then:
+
+| Situation | What happens |
+| --- | --- |
+| First start with an empty database | The list is created. |
+| Start with an existing database, and the file is missing | The start is refused. Put back the newest copy. Only if there never was a list, run `ratahq-api removals init`: it creates one from the departures and erasures the database holds. |
+| Normal start | Both sides are compared. The log event `startup-removals-settled` gives the counts: `listed`, `departures_applied`, `erasures_applied`, `not_present`, `appended`. |
+| A person leaves or closes the departure, or a record is erased | The entry is on disk before the request is answered. If it cannot be written, the request fails and the process stops. The database already holds the removal, and the next start adds it to the list or is refused. |
+| A changed, missing, reordered or foreign line | The start is refused. |
+| `removals_file` is not set | The service starts with the warning `startup-removals-not-configured`, and a restore can undo a removal. |
+
+To restore: put the **newest** copy of the list in place, then start the restored database. Lines
+that are missing at the end of an old copy cannot be noticed, so an old copy silently forgets the
+last removals. Copy the list off the host often, apart from the backups. Encrypt the copies: the
+file has no names or account references, but an erasure entry holds the signed transition with the
+reason its author wrote.
+
+What the list does not do:
+
+- It covers departures and erasures, nothing else.
+- A removal of a membership or record that the restored database does not hold is counted as
+  `not_present`; there is nothing to apply.
+- It does not delete old backups. See `operations/rollback-and-deletion-limits.md`.
+
+The list is signed with a key from `authority_integrity` custody, so it needs the same custody
+bundle as the database it belongs to.
 
 The local process gate proves a graceful PostgreSQL container stop/start on one explicitly
 named and labelled persistent volume. It verifies both the Docker-published loopback endpoint

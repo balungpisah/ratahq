@@ -678,6 +678,36 @@ impl RataHqService {
         Ok(after.as_token().to_owned())
     }
 
+    /// Apply a departure again that this service, restored from an older backup, no longer has.
+    /// Only the removals list calls this: it holds what the person already did. Grants are
+    /// reclaimed exactly as when the person closes the departure.
+    pub(crate) fn reapply_departure(
+        &mut self,
+        membership_id: &ratahq_identity::domain::MembershipId,
+        stage: ratahq_identity::DepartureStage,
+    ) -> Result<bool, ServiceError> {
+        let actor = ratahq_identity::domain::ActorRef::new("removals-list")?;
+        let consent_scope = self.membership_consent_scope(membership_id);
+        // `touch_identity`, written out so that the bootstrap stays borrowable beside it.
+        let backup = self
+            .staging_backup
+            .as_deref_mut()
+            .map(|backup| &mut backup.components.identity);
+        let applied =
+            Self::touch_component(&mut self.core.identity, &mut self.dirty.identity, backup)
+                .reapply_departure(&self.bootstrap, actor, membership_id, stage)?;
+        if let Some(after) = self
+            .core
+            .identity
+            .membership(membership_id)
+            .map(|membership| membership.state)
+            .filter(|_| applied)
+        {
+            self.reclaim_terminal_grants(after, consent_scope)?;
+        }
+        Ok(applied)
+    }
+
     /// The subject links the principal of a fresh verified login into its own membership.
     /// Only that subject's capability with a fresh `Link` step-up reaches the register.
     pub(crate) fn subject_link_binding(

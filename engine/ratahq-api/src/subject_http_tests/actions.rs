@@ -502,6 +502,137 @@ async fn leave_fences_every_session_and_only_the_departure_session_closes_it() {
     assert!(!text.contains("subject-bob"), "{text}");
 }
 
+/// The same world served from another copy of its store, after settling `list` if one is given.
+async fn served_from(
+    world: World,
+    store: InMemoryStore,
+    list: Option<&std::path::Path>,
+) -> (World, ratahq_service::removals::RemovalsSettled) {
+    let at = world.clock.load(Ordering::SeqCst);
+    let mut service = PersistedService::start(config(at), store.clone())
+        .await
+        .unwrap();
+    let mut settled = Default::default();
+    if let Some(list) = list {
+        settled = service.settle_removals(list).await.unwrap();
+    }
+    let state = ConsumerAppState::for_test(
+        service,
+        PUBLIC_ISSUER,
+        Arc::clone(&world.clock),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let service = Arc::clone(state.shared_service());
+    let world = World {
+        app: consumer_router(state),
+        service,
+        store,
+        ..world
+    };
+    (world, settled)
+}
+
+/// Going back to an older copy of the store brings a person back who left. With the removals
+/// list the departure is applied again before anybody is served.
+#[tokio::test]
+async fn a_person_who_left_stays_gone_after_an_older_copy_is_restored() {
+    let mut random = [0_u8; 8];
+    getrandom::fill(&mut random).unwrap();
+    let directory =
+        std::env::temp_dir().join(format!("ratahq-departures-{}", u64::from_le_bytes(random)));
+    std::fs::create_dir(&directory).unwrap();
+    let list = directory.join("removals.jsonl");
+
+    let world = world().await;
+    let (_, bob_invitation) = world.invitations[0].clone();
+    let before = signed_in(&world, APP, &bob_invitation).await;
+    world.service.lock().await.create_removals(&list).unwrap();
+    let settled = world
+        .service
+        .lock()
+        .await
+        .settle_removals(&list)
+        .await
+        .unwrap();
+    assert_eq!(settled, Default::default());
+    let older = world.store.detached_copy_for_test();
+
+    let cookie = step_up(&world, &before, "leave").await;
+    let (status, headers, left) = leave(&world, &cookie, "bob-leaves").await;
+    assert_eq!(status, StatusCode::OK, "{left}");
+    let lines = || std::fs::read_to_string(&list).unwrap().lines().count();
+    assert_eq!(lines(), 2, "the header and the departure");
+    let only_left = std::fs::read(&list).unwrap();
+    let departure = set_cookie_value(&headers, SESSION).unwrap();
+    let departure = step_up(&world, &departure, "leave").await;
+    let (status, _, closed) = close(&world, &departure, "bob-closes").await;
+    assert_eq!(status, StatusCode::OK, "{closed}");
+    assert_eq!(lines(), 3);
+    assert!(!std::fs::read_to_string(&list).unwrap().contains("bob"));
+
+    // Without the list the older copy knows Bob, and his old session works again.
+    let (world, _) = served_from(world, older.detached_copy_for_test(), None).await;
+    let (status, view) = session(&world, &before).await;
+    assert_eq!(
+        (status, view["class"].as_str()),
+        (StatusCode::OK, Some("ordinary"))
+    );
+
+    // With the list as it was after leaving, only a departure session is left for him.
+    let partial = directory.join("partial.jsonl");
+    std::fs::write(&partial, only_left).unwrap();
+    let (world, settled) = served_from(world, older.detached_copy_for_test(), Some(&partial)).await;
+    assert_eq!((settled.listed, settled.departures_applied), (1, 1));
+    assert_eq!(session(&world, &before).await.0, StatusCode::UNAUTHORIZED);
+    let (_, cookie) = login(&world, APP).await;
+    let (_, view) = session(&world, &cookie.unwrap()).await;
+    assert_eq!(view["class"], "departure");
+
+    // With the whole list the departure is closed, and he cannot sign in at all.
+    let (world, settled) = served_from(world, older.clone(), Some(&list)).await;
+    assert_eq!((settled.listed, settled.departures_applied), (2, 1));
+    assert_eq!(settled.appended, 0);
+    assert_eq!(session(&world, &before).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(login(&world, APP).await.1, None);
+    // The next start finds nothing to do.
+    let (_, settled) = served_from(world, older, Some(&list)).await;
+    assert_eq!((settled.listed, settled.departures_applied), (2, 0));
+    std::fs::remove_dir_all(&directory).unwrap();
+}
+
+/// A departure the list could not take in stops the process, and its next start lists it.
+#[tokio::test]
+async fn a_departure_that_is_not_listed_stops_the_service() {
+    let mut random = [0_u8; 8];
+    getrandom::fill(&mut random).unwrap();
+    let directory =
+        std::env::temp_dir().join(format!("ratahq-unlisted-{}", u64::from_le_bytes(random)));
+    std::fs::create_dir(&directory).unwrap();
+    let list = directory.join("removals.jsonl");
+    let world = world().await;
+    let (_, bob_invitation) = world.invitations[0].clone();
+    let cookie = signed_in(&world, APP, &bob_invitation).await;
+    let health = {
+        let mut service = world.service.lock().await;
+        service.create_removals(&list).unwrap();
+        service.settle_removals(&list).await.unwrap();
+        service.health()
+    };
+    let cookie = step_up(&world, &cookie, "leave").await;
+    let whole = std::fs::read(&list).unwrap();
+    std::fs::write(&list, b"").unwrap();
+    let (status, _, _) = leave(&world, &cookie, "bob-leaves").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(health.status(), ratahq_service::PersistenceStatus::Poisoned);
+
+    std::fs::write(&list, whole).unwrap();
+    let store = world.store.clone();
+    let (_, settled) = served_from(world, store, Some(&list)).await;
+    assert_eq!((settled.listed, settled.appended), (1, 1));
+    std::fs::remove_dir_all(&directory).unwrap();
+}
+
 #[tokio::test]
 async fn a_departure_steps_up_again_with_the_account_that_left_to_close() {
     let world = world().await;
