@@ -225,6 +225,15 @@ pub(crate) struct AccessTerm {
     pub renewal_due: bool,
 }
 
+/// The first second at which each role's requests are refused, with no name or id: metrics publish
+/// it. A role without enabled access has none.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct AccessEnds {
+    pub operator: Option<u64>,
+    /// The earliest end among the adjudicators of the startup configuration.
+    pub adjudicator: Option<u64>,
+}
+
 /// `GET /api/v1/access`: the calling application's own access term.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct AccessAnswer {
@@ -884,17 +893,7 @@ impl ReadCore {
         registration: &RegisteredWorkloadClient,
         now: u64,
     ) -> Option<AccessTerm> {
-        let grant_end = self
-            .client_authority()
-            .grant(&registration.client_id)?
-            .expires_at;
-        // A grant is refused from its expiry on; a credential is still accepted at its expiry.
-        let application = ApplicationId::new(registration.application_id.clone()).ok()?;
-        let credential_end = self
-            .registry()
-            .credential_expiry(&application)
-            .map_or(u64::MAX, |expiry| expiry.0.saturating_add(1));
-        let ends_at = grant_end.min(credential_end);
+        let ends_at = self.access_ends_at(registration)?;
         Some(AccessTerm {
             ends_at,
             // An adjudicator is renewed by its startup configuration, so nobody is asked to.
@@ -907,13 +906,41 @@ impl ReadCore {
         })
     }
 
-    /// The renewal of the operator's own access. It takes no bearer: only a command run on the
-    /// server with the deployment's configuration and custody reaches it. The target is the one
-    /// client of the operator's application that may manage other clients.
-    pub(crate) fn prepare_operator_renewal(
-        &self,
-        now: u64,
-    ) -> Result<PreparedConsumerOperation<ClientLifecycleCommand>, ServiceError> {
+    fn access_ends_at(&self, registration: &RegisteredWorkloadClient) -> Option<u64> {
+        let grant_end = self
+            .client_authority()
+            .grant(&registration.client_id)?
+            .expires_at;
+        // A grant is refused from its expiry on; a credential is still accepted at its expiry.
+        let application = ApplicationId::new(registration.application_id.clone()).ok()?;
+        let credential_end = self
+            .registry()
+            .credential_expiry(&application)
+            .map_or(u64::MAX, |expiry| expiry.0.saturating_add(1));
+        Some(grant_end.min(credential_end))
+    }
+
+    pub(crate) fn access_ends(&self) -> AccessEnds {
+        let end = |registration: &RegisteredWorkloadClient| {
+            registration
+                .enabled
+                .then(|| self.access_ends_at(registration))
+                .flatten()
+        };
+        AccessEnds {
+            operator: self
+                .operator_client()
+                .and_then(|(registration, _)| end(registration)),
+            adjudicator: self
+                .client_authority()
+                .adjudication_clients()
+                .filter_map(|client_id| end(self.client_authority().registration(client_id)?))
+                .min(),
+        }
+    }
+
+    /// The one client of the operator's application that may manage other clients.
+    fn operator_client(&self) -> Option<(&RegisteredWorkloadClient, &WorkloadGrant)> {
         let mut operators =
             self.client_authority()
                 .registered_clients()
@@ -925,7 +952,20 @@ impl ReadCore {
                         && grant.scopes.iter().any(|scope| scope == MANAGEMENT_SCOPE))
                     .then_some((registration, grant))
                 });
-        let (Some((registration, grant)), None) = (operators.next(), operators.next()) else {
+        match (operators.next(), operators.next()) {
+            (Some(operator), None) => Some(operator),
+            _ => None,
+        }
+    }
+
+    /// The renewal of the operator's own access. It takes no bearer: only a command run on the
+    /// server with the deployment's configuration and custody reaches it. The target is
+    /// [`Self::operator_client`].
+    pub(crate) fn prepare_operator_renewal(
+        &self,
+        now: u64,
+    ) -> Result<PreparedConsumerOperation<ClientLifecycleCommand>, ServiceError> {
+        let Some((registration, grant)) = self.operator_client() else {
             return Err(renewal_refused(
                 "this deployment has no single operator client; start the service once first",
             ));

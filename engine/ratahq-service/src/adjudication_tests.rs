@@ -1533,6 +1533,8 @@ async fn disabled_operator_access_is_not_renewed() {
         ),
         "{refused:?}"
     );
+    // No end is reported, so the alert for a missing value fires.
+    assert_eq!(service.read_authority().access_ends().operator, None);
 }
 
 /// Both clients are in their last 60 days. Only the operator's row asks for a renewal: an
@@ -1587,4 +1589,39 @@ async fn a_start_refuses_a_configured_end_later_than_the_stored_one() {
         .commit(|owner| owner.install_initial_management_authority(earlier))
         .await
         .unwrap();
+}
+
+/// The metrics learn when each role's access ends, and a renewal moves the end.
+#[tokio::test]
+async fn access_ends_follow_the_operator_and_the_adjudicators() {
+    let mut service = seeded(InMemoryStore::new()).await;
+    let operator = initial_management_authority();
+    let first = service.read_authority().access_ends();
+    assert_eq!(first.operator, Some(operator.grant.expires_at));
+    assert!(first.adjudicator.is_some_and(|end| end > NOW), "{first:?}");
+
+    service.renew_operator_access(NOW).await.unwrap();
+    let after = service.read_authority().access_ends();
+    assert_eq!(after.operator, Some(NOW + 365 * 24 * 60 * 60));
+    assert_eq!(after.adjudicator, first.adjudicator);
+
+    // With two adjudicators, the first one to end counts.
+    let mut second = adjudication_authority();
+    second.registration.client_id = "client-adjudicator-second".to_owned();
+    second.registration.key_id = "adjudicator-second-key".to_owned();
+    second.registration.verifying_key = signing_key(24).verifying_key().to_bytes();
+    second.registration.workload_id = "workload-adjudicator-second".to_owned();
+    second.grant.client_id = second.registration.client_id.clone();
+    second.grant.workload_id = second.registration.workload_id.clone();
+    second.grant.expires_at = NOW + 1;
+    service
+        .commit(move |owner| {
+            owner.reconcile_adjudication_authorities(vec![adjudication_authority(), second])
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        service.read_authority().access_ends().adjudicator,
+        Some(NOW + 1)
+    );
 }

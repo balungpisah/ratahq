@@ -401,6 +401,7 @@ async fn serve(runtime: LoadedRuntime) -> Result<(), &'static str> {
     let monitor_health = persistence_health.clone();
     let monitor_state = state.clone();
     let readiness_state = state.clone();
+    let metrics_state = state.clone();
     let readiness = Readiness {
         accepting: Arc::clone(&accepting),
         database_healthy: Arc::clone(&database_healthy),
@@ -421,7 +422,10 @@ async fn serve(runtime: LoadedRuntime) -> Result<(), &'static str> {
                 readiness_response(readiness.clone(), status)
             }),
         )
-        .route("/metrics", get(telemetry::metrics_handler));
+        .route(
+            "/metrics",
+            get(move || telemetry::metrics_handler(metrics_state.access_ends())),
+        );
 
     let listener = tokio::net::TcpListener::bind(runtime.listen_address)
         .await

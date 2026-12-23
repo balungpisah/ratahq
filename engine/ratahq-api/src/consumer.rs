@@ -302,6 +302,11 @@ pub struct ConsumerAppState<S: Store> {
 }
 
 impl<S: Store> ConsumerAppState<S> {
+    /// When the operator's and the adjudicators' access ends, as last committed.
+    pub fn access_ends(&self) -> ratahq_service::AccessEnds {
+        self.reads.read_authority().access_ends()
+    }
+
     pub fn new(service: PersistedService<S>, public_issuer: &str) -> Result<Self, &'static str> {
         Self::from_shared_with_defaults(
             Arc::new(Mutex::new(service)),

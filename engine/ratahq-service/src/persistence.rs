@@ -1196,6 +1196,11 @@ impl<S: Store> ReadAuthority<S> {
         self.core.access_answer(presented_token, now)
     }
 
+    /// When the operator's and the adjudicators' access ends, for the metrics.
+    pub fn access_ends(&self) -> crate::consumer::AccessEnds {
+        self.core.access_ends()
+    }
+
     pub fn management_client_inventory(
         &self,
         presented_token: &str,

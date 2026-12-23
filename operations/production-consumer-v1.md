@@ -540,6 +540,8 @@ token, custody value or database URL, and the gate
   Exported series: `ratahq_build_info`, `ratahq_process_start_time_seconds`,
   `ratahq_readiness{component="accepting|database|service|clock"}`,
   `ratahq_clock_drift_seconds`, `ratahq_clock_steps_total{direction}`,
+  `ratahq_access_remaining_seconds{role="operator|adjudicator"}` (see
+  [When access is about to end](#when-access-is-about-to-end)),
   `ratahq_http_requests_total{route,method,status}`, `ratahq_http_problems_total{code}` over the
   closed consumer problem vocabulary, the `ratahq_http_request_duration_seconds` histogram
   by route, and `ratahq_work_duration_seconds{phase="service_lock_wait|mutation"}`.
@@ -552,7 +554,8 @@ token, custody value or database URL, and the gate
 `deploy/observability/alerts.yaml` holds the alert rules bound to those series: target down,
 readiness withdrawn, database unhealthy, service poisoned, clock stepped or drifting,
 authentication/authorization/stale-authority refusal surges, idempotency conflicts, capacity
-exhaustion, oversized requests, dependency failures, 5xx responses and p99 latency. Load them
+exhaustion, oversized requests, dependency failures, 5xx responses, p99 latency, and access that
+is about to end. Load them
 unchanged; extend them only with rules over exported series.
 
 ### Time health
@@ -626,6 +629,34 @@ any other client can be renewed.** Where [admission governance](production-admis
 applies, a second person must approve it, because nobody approves their own access. An identity
 adjudicator is renewed separately, in
 [its startup configuration](clean-cut-deployment.md).
+
+### When access is about to end
+
+`ratahq_access_remaining_seconds` counts down to the end of the operator's access and, when the
+startup configuration has adjudicators, to the first of their ends. It carries no names or ids, and
+is negative after the end. It does not cover products: read the client list for those.
+
+| Alert | When | Severity |
+| --- | --- | --- |
+| `RataHQAccessEnding` | 60 to 14 days left | `warn` |
+| `RataHQAccessEndingSoon` | 14 days left or less | `page` |
+| `RataHQAccessEnded` | the access has ended | `page` |
+| `RataHQOperatorAccessUnknown` | no value for the operator for 10 minutes | `page` |
+
+What to do depends on the `role` in the alert:
+
+- **`operator`:** stop the serving process, run `ratahq-api operator-access renew` on the server, and
+  start again. The section above has the details. Once the access has ended or is disabled, this is
+  refused, and this release has no other way to bring it back.
+- **`adjudicator`:** an adjudicator's access never lasts longer than the operator's, so renew the
+  operator first if both end together. Then set a later end in the startup configuration and
+  restart, as [Clean-cut deployment](clean-cut-deployment.md) describes. Delete the entry if the
+  adjudicator is no longer needed.
+
+The console shows the same alerts without the role; read the metric for it.
+
+The alerts stop at the first scrape after the renewal. If the value is missing, the operator's access
+is disabled, or the process does not answer or is older than this metric.
 
 ## Rotation and revocation
 
