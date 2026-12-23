@@ -5,8 +5,6 @@
 
 use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
-
 use ratahq_engine::{OperatorPrincipal, SubjectId};
 use ratahq_tenancy::{
     GenesisPlanDigest, GenesisRegistryPlan, domain::AttemptId, registry::ApplicationRegistry,

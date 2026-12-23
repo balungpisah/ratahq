@@ -24,7 +24,6 @@ mod subject_invitations;
 mod subject_passkeys;
 mod trust;
 
-#[cfg(test)]
 pub use adjudication::{
     CanonicalizePersonCommand, CloseResolutionCaseCommand, CompleteRecoveryCommand,
     CompromisePersonCommand, IdentityAdjudicationOutcome, IdentityPersonState,

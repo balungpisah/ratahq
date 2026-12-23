@@ -204,8 +204,6 @@ fn activate_management(registry: &mut ApplicationRegistry) {
                 approvals,
                 actor_role: ADMIN,
                 now: UnixSeconds(at),
-                reactivation_credential: None,
-                reactivation_rotation_window: None,
             })
             .unwrap();
     }

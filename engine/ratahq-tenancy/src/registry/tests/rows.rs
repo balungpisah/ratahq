@@ -199,14 +199,12 @@ fn generated_registry() -> ApplicationRegistry {
     registry
 }
 
-/// Captured by serializing [`generated_registry`] with the code as it stood before the
-/// registry moved to copy-on-write collections (commit `c9c5711`), when these bytes were the
-/// sealed snapshot. The sealed snapshot and its signature are gone; the serialized form stays
-/// byte-identical.
+/// The serialized form of [`generated_registry`]. A change of these bytes is a change of the
+/// stored form.
 const GOLDEN_SNAPSHOT: &[u8] = include_bytes!("golden_registry_snapshot.json");
 
 #[test]
-fn the_generated_registry_seals_to_the_bytes_captured_before_copy_on_write() {
+fn the_generated_registry_serializes_to_the_recorded_bytes() {
     let registry = generated_registry();
     let mut written = Vec::new();
     registry.write_snapshot(&mut written).unwrap();
@@ -608,7 +606,7 @@ impl RowModel {
 fn base_rows_plus_the_change_set_equal_the_new_rows_over_a_long_random_command_sequence() {
     let mut edges = BTreeSet::new();
     let mut succeeded: BTreeMap<&'static str, usize> = BTreeMap::new();
-    for seed in 1..=6 {
+    for seed in 1..=12 {
         let mut model = RowModel::new(seed);
         for _ in 0..600 {
             model.step();

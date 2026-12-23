@@ -51,8 +51,8 @@ use crate::{
     credential::{CredentialLedger, MintRequest},
     domain::{
         ApplicationId, ApplicationLifecycleState, AttemptId, ConsequenceClass, CredentialEpoch,
-        CredentialEpochState, CredentialReference, Environment, IntegrationCapabilityId,
-        PolicyVersion, QuotaClass, RegistryRole, TenantId, TenantKind, UnixSeconds,
+        CredentialReference, Environment, IntegrationCapabilityId, PolicyVersion, QuotaClass,
+        RegistryRole, TenantId, TenantKind, UnixSeconds,
     },
     error::TenancyError,
     genesis::{

@@ -2,8 +2,10 @@
 
 use super::*;
 use crate::{
+    credential::RotationWindow,
     domain::{
-        AssuranceTierId, OperatorReference, QuotaProfileId, ResidencyProfileId, TransitionReason,
+        AssuranceTierId, CredentialEpochState, OperatorReference, QuotaProfileId,
+        ResidencyProfileId, TransitionReason,
     },
     record::{
         ApplicationRecordWire, DisplayMetadata, DisplayMetadataWire, QuotaProfileWire,
@@ -2107,10 +2109,6 @@ fn remediation_idten_05_ordinary_terminal_round_trip() {
     let restored = reload(&registry).unwrap();
     assert!(restored.is_reserved(&app("app-one")));
     assert!(restored == registry);
-}
-
-fn registry_after_reactivation() -> ApplicationRegistry {
-    registry_after_reactivation_to(ApplicationLifecycleState::Active)
 }
 
 fn registry_after_reactivation_to(to: ApplicationLifecycleState) -> ApplicationRegistry {
