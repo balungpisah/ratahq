@@ -324,7 +324,7 @@ async function operator({ open, operatorSecret, repoRoot, api }) {
   );
   await page.press("Evaluate proposal shadow-diff", ["POST /operator/trust-advisor/shadow-diff"]);
   await page.tab("System Overview");
-  await page.press("Sign out operator", ["DELETE /operator/session"]);
+  await page.press("Sign out operator", ["DELETE /operator/session", "GET /operator/session"]);
 
   // The same button pressed by a browser agent waits for the person's answer.
   const agentPage = await open("/operator");
