@@ -1,0 +1,170 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { OperatorApp } from "../surfaces/operator/OperatorApp";
+
+const DIGEST = `sha256:${"a".repeat(64)}`;
+const PROPOSAL = "b".repeat(64);
+const CLIENT = {
+  client_id: "client-one",
+  application_id: "app-alpha",
+  key_id: "key-one",
+  client_epoch: 4,
+  key_epoch: 7,
+  grant_epoch: 5,
+  enabled: true,
+};
+
+let writes: Array<{ path: string; body: Record<string, unknown> }>;
+
+const REPLIES: Record<string, unknown> = {
+  "/operator/session": { csrf_token: "csrf", authenticated: true },
+  "/operator/clients": { clients: [CLIENT] },
+  "/operator/registration-requests": {
+    requests: [{ request_id: "11111111aa", application_id: "app-alpha", status: "pending" }],
+  },
+  [`/operator/identity/merge-proposals/${PROPOSAL}`]: {
+    proposal_id: PROPOSAL,
+    payload_digest: DIGEST,
+  },
+};
+
+beforeEach(() => {
+  writes = [];
+  // jsdom has no animations, which the tab panels wait for.
+  Element.prototype.getAnimations = () => [];
+  vi.stubGlobal("fetch", async (target: string, init?: RequestInit) => {
+    if (init?.method === "POST") {
+      writes.push({ path: target, body: JSON.parse(String(init.body)) });
+    }
+    return new Response(JSON.stringify(REPLIES[target] ?? {}), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  });
+});
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
+
+const button = (name: string) => screen.getByRole<HTMLButtonElement>("button", { name });
+const isDisabled = (name: string) =>
+  button(name).disabled || button(name).getAttribute("aria-disabled") === "true";
+const press = (name: string) => fireEvent.click(button(name));
+const type = (label: string | RegExp, value: string) =>
+  fireEvent.input(screen.getByLabelText(label), { target: { value } });
+
+async function openTab(name: string) {
+  render(<OperatorApp />);
+  await screen.findByText("Session active");
+  fireEvent.click(screen.getByRole("tab", { name }));
+}
+
+async function choose(label: string, option: string) {
+  fireEvent.click(screen.getByRole("combobox", { name: label }));
+  fireEvent.click(await screen.findByRole("option", { name: option }));
+}
+
+describe("identity decisions", () => {
+  it("cannot approve a proposal without the digest of the evidence that was read", async () => {
+    await openTab("Identity & Recovery");
+    type("Reason class", "same-human-evidence");
+    type("Proposal ID", PROPOSAL);
+    expect(isDisabled("Approve proposal")).toBe(true);
+    press("Approve proposal");
+    type("Expected payload digest", "sha256:short");
+    expect(isDisabled("Approve proposal")).toBe(true);
+    press("Approve proposal");
+    expect(writes).toEqual([]);
+
+    press("Read proposal");
+    await waitFor(() => expect(isDisabled("Approve proposal")).toBe(false));
+    expect(button("Approve proposal").getAttribute("data-agent-confirm")).toContain(PROPOSAL);
+    press("Approve proposal");
+    await waitFor(() => expect(writes).toHaveLength(1));
+    expect(writes[0]).toMatchObject({
+      path: `/operator/identity/merge-proposals/${PROPOSAL}/approve`,
+      body: { reason_class: "same-human-evidence", expected_payload_digest: DIGEST },
+    });
+  });
+
+  it("forgets the digest when another proposal is named", async () => {
+    await openTab("Identity & Recovery");
+    type("Reason class", "same-human-evidence");
+    type("Proposal ID", PROPOSAL);
+    press("Read proposal");
+    await waitFor(() => expect(isDisabled("Approve proposal")).toBe(false));
+    type("Proposal ID", "c".repeat(64));
+    expect(isDisabled("Approve proposal")).toBe(true);
+
+    type("Proposal ID", PROPOSAL);
+    press("Read proposal");
+    await waitFor(() => expect(isDisabled("Approve proposal")).toBe(false));
+    await choose("Proposal type", "Split proposal");
+    expect(isDisabled("Approve proposal")).toBe(true);
+  });
+
+  it("needs a reason to refuse a proposal or complete a recovery, and sends it", async () => {
+    await openTab("Identity & Recovery");
+    type("Proposal ID", PROPOSAL);
+    type("Subject / membership handle", "subject-one");
+    expect(isDisabled("Refuse proposal")).toBe(true);
+    expect(isDisabled("Complete recovery")).toBe(true);
+    type("Reason class", "insufficient-evidence");
+    press("Refuse proposal");
+    await waitFor(() => expect(writes).toHaveLength(1));
+    await waitFor(() => expect(isDisabled("Complete recovery")).toBe(false));
+    expect(button("Complete recovery").hasAttribute("data-agent-confirm")).toBe(true);
+    press("Complete recovery");
+    await waitFor(() => expect(writes).toHaveLength(2));
+    for (const { body } of writes) expect(body.reason_class).toBe("insufficient-evidence");
+  });
+});
+
+describe("client lifecycle", () => {
+  it("sends the epochs of the listed client and no key when disabling authority", async () => {
+    await openTab("Onboarding & Clients");
+    type("Client ID", "client-one");
+    expect(isDisabled("Apply client lifecycle action")).toBe(true);
+    press("Refresh registrations, clients & operations");
+    await screen.findByText("Current epochs: client 4, key 7, grant 5.");
+    type("New Key ID (for rotate-key)", "key-two");
+    type("New Verifying Key (base64url)", "A".repeat(43));
+    await waitFor(() => expect(isDisabled("Apply client lifecycle action")).toBe(false));
+    press("Apply client lifecycle action");
+    await waitFor(() => expect(writes).toHaveLength(1));
+    expect(writes[0].body).toMatchObject({
+      action: "rotate-key",
+      expected_client_epoch: 4,
+      expected_key_epoch: 7,
+      expected_grant_epoch: 5,
+      key_id: "key-two",
+    });
+
+    await choose("Lifecycle action", "disable-authority");
+    await waitFor(() => expect(isDisabled("Apply client lifecycle action")).toBe(false));
+    expect(button("Apply client lifecycle action").getAttribute("data-agent-confirm")).toBe(
+      "Applies client lifecycle action disable-authority on client-one",
+    );
+    press("Apply client lifecycle action");
+    await waitFor(() => expect(writes).toHaveLength(2));
+    expect(writes[1].body.action).toBe("disable-authority");
+    expect(writes[1].body).not.toHaveProperty("key_id");
+    expect(writes[1].body).not.toHaveProperty("verifying_key");
+  });
+});
+
+describe("registration decisions", () => {
+  it("cannot refuse without a reason", async () => {
+    await openTab("Onboarding & Clients");
+    press("Refresh registrations, clients & operations");
+    await screen.findByRole("button", { name: "Refuse 11111111" });
+    expect(isDisabled("Refuse 11111111")).toBe(true);
+    type(/^Decision reason/, "duplicate request");
+    expect(isDisabled("Refuse 11111111")).toBe(false);
+    press("Refuse 11111111");
+    await waitFor(() => expect(writes).toHaveLength(1));
+    expect(writes[0].body.reason).toBe("duplicate request");
+  });
+});

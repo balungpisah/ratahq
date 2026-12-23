@@ -168,10 +168,10 @@ export function ShadowDiffView({ report }: { report: ShadowDiffReport }) {
 
 const CLIENT_ACTIONS = [
   { value: "rotate-key", label: "rotate-key" },
-  { value: "suspend", label: "suspend" },
-  { value: "resume", label: "resume" },
-  { value: "revoke", label: "revoke" },
+  { value: "disable-authority", label: "disable-authority" },
 ];
+
+const PAYLOAD_DIGEST = /^sha256:[0-9a-f]{64}$/;
 
 export function OperatorApp() {
   const [csrfToken, setCsrfToken] = useState<string | null>(null);
@@ -215,6 +215,9 @@ export function OperatorApp() {
   const [personResult, setPersonResult] = useState<unknown>(null);
   const [proposalId, setProposalId] = useState("");
   const [proposalKind, setProposalKind] = useState<"merge" | "split">("merge");
+  const [reasonClass, setReasonClass] = useState("");
+  const [proposalResult, setProposalResult] = useState<unknown>(null);
+  const [expectedDigest, setExpectedDigest] = useState("");
   const [identityOutput, setIdentityOutput] = useState<unknown>(null);
 
   // Tab 5: LLM Advisor & Simulation Lab
@@ -342,18 +345,22 @@ export function OperatorApp() {
     }
   };
 
+  // The server refuses a change unless it names the client's current epochs.
+  const lifecycleClient = clients.find((row) => row.client_id === lifecycleClientId.trim());
+
   const handleClientLifecycle = async () => {
-    if (!lifecycleClientId.trim()) return;
+    if (!lifecycleClient) return;
     const res = await opPost(
       `/operator/clients/${encodeURIComponent(lifecycleClientId.trim())}/lifecycle`,
       {
         action: lifecycleAction,
         created_at_unix_seconds: Math.floor(Date.now() / 1000),
-        expected_client_epoch: 1,
-        expected_key_epoch: 1,
-        expected_grant_epoch: 1,
-        key_id: lifecycleKeyId.trim() || undefined,
-        verifying_key: lifecycleVerifyingKey.trim() || undefined,
+        expected_client_epoch: lifecycleClient.client_epoch,
+        expected_key_epoch: lifecycleClient.key_epoch,
+        expected_grant_epoch: lifecycleClient.grant_epoch,
+        ...(lifecycleAction === "rotate-key"
+          ? { key_id: lifecycleKeyId.trim(), verifying_key: lifecycleVerifyingKey.trim() }
+          : {}),
         idempotency_key: newIdempotencyKey(),
       },
     );
@@ -361,6 +368,33 @@ export function OperatorApp() {
       setAuthNotice({ tone: "ok", text: `Client lifecycle action (${lifecycleAction}) submitted.` });
       await refreshOnboarding();
     }
+  };
+
+  const proposalPath = `/operator/identity/${proposalKind}-proposals/${encodeURIComponent(proposalId.trim())}`;
+
+  // A digest belongs to the one proposal it was read from.
+  const forgetProposal = () => {
+    setProposalResult(null);
+    setExpectedDigest("");
+  };
+
+  const handleReadProposal = async () => {
+    forgetProposal();
+    const res = await opGet<{ payload_digest?: string }>(proposalPath);
+    if (!res) return;
+    setProposalResult(res);
+    setExpectedDigest(res.payload_digest ?? "");
+  };
+
+  const handleDecideProposal = async (decision: "approve" | "refuse") => {
+    const digest = expectedDigest.trim();
+    if (decision === "approve" && !PAYLOAD_DIGEST.test(digest)) return;
+    const res = await opPost(`${proposalPath}/${decision}`, {
+      idempotency_key: newIdempotencyKey(),
+      reason_class: reasonClass.trim(),
+      expected_payload_digest: digest || undefined,
+    });
+    if (res) setIdentityOutput(res);
   };
 
   const handleCheckOperation = async (operationId: string) => {
@@ -537,11 +571,11 @@ export function OperatorApp() {
               </div>
 
               <Field>
-                <FieldLabel>Decision reason (optional)</FieldLabel>
+                <FieldLabel>Decision reason (required to refuse)</FieldLabel>
                 <Input
                   value={decisionReason}
                   onValueChange={setDecisionReason}
-                  placeholder="Optional reason recorded on approve/refuse"
+                  placeholder="Reason recorded on approve/refuse"
                 />
               </Field>
 
@@ -567,6 +601,7 @@ export function OperatorApp() {
                           <Button
                             size="sm"
                             variant="danger"
+                            disabled={!decisionReason.trim()}
                             data-agent-confirm={`Refuses workload registration request ${rid}`}
                             onPress={() => void handleDecideRegistration(rid, "refuse")}
                           >
@@ -603,6 +638,11 @@ export function OperatorApp() {
                   <Field>
                     <FieldLabel>Client ID</FieldLabel>
                     <Input value={lifecycleClientId} onValueChange={setLifecycleClientId} />
+                    <FieldDescription>
+                      {lifecycleClient
+                        ? `Current epochs: client ${lifecycleClient.client_epoch}, key ${lifecycleClient.key_epoch}, grant ${lifecycleClient.grant_epoch}.`
+                        : "Refresh the client list and enter a client ID from it."}
+                    </FieldDescription>
                   </Field>
                   <SimpleSelect
                     label="Lifecycle action"
@@ -624,6 +664,12 @@ export function OperatorApp() {
                   <Button
                     size="sm"
                     variant="danger"
+                    disabled={
+                      busy ||
+                      !lifecycleClient ||
+                      (lifecycleAction === "rotate-key" &&
+                        !(lifecycleKeyId.trim() && lifecycleVerifyingKey.trim()))
+                    }
                     data-agent-confirm={`Applies client lifecycle action ${lifecycleAction} on ${lifecycleClientId || "selected client"}`}
                     onPress={() => void handleClientLifecycle()}
                   >
@@ -758,6 +804,18 @@ export function OperatorApp() {
               </div>
               {identityStatus ? <pre>{JSON.stringify(identityStatus, null, 2)}</pre> : null}
 
+              <Field>
+                <FieldLabel>Reason class</FieldLabel>
+                <Input
+                  value={reasonClass}
+                  onValueChange={setReasonClass}
+                  placeholder="duplicate-signal-review"
+                />
+                <FieldDescription>
+                  Required to complete a recovery and to approve or refuse a proposal.
+                </FieldDescription>
+              </Field>
+
               <div className="grid-2">
                 <div className="card-subtle stack-sm">
                   <h3 className="card-title">Person Lookup &amp; Recovery Completion</h3>
@@ -781,12 +839,15 @@ export function OperatorApp() {
                     <Button
                       size="sm"
                       variant="danger"
-                      disabled={busy || !personSubject.trim()}
+                      disabled={busy || !personSubject.trim() || !reasonClass.trim()}
                       data-agent-confirm="Completes identity recovery for this person after quarantine"
                       onPress={async () => {
                         const res = await opPost(
                           `/operator/identity/persons/${encodeURIComponent(personSubject.trim())}/recovery/complete`,
-                          { idempotency_key: newIdempotencyKey() },
+                          {
+                            idempotency_key: newIdempotencyKey(),
+                            reason_class: reasonClass.trim(),
+                          },
                         );
                         if (res) setIdentityOutput(res);
                       }}
@@ -806,40 +867,57 @@ export function OperatorApp() {
                       { value: "merge", label: "Merge proposal" },
                       { value: "split", label: "Split proposal" },
                     ]}
-                    onValueChange={(v) => setProposalKind(v === "split" ? "split" : "merge")}
+                    onValueChange={(v) => {
+                      setProposalKind(v === "split" ? "split" : "merge");
+                      forgetProposal();
+                    }}
                   />
                   <Field>
                     <FieldLabel>Proposal ID</FieldLabel>
-                    <Input value={proposalId} onValueChange={setProposalId} />
+                    <Input
+                      value={proposalId}
+                      onValueChange={(v) => {
+                        setProposalId(v);
+                        forgetProposal();
+                      }}
+                    />
+                  </Field>
+                  <Button
+                    size="sm"
+                    disabled={busy || !proposalId.trim()}
+                    onPress={() => void handleReadProposal()}
+                  >
+                    Read proposal
+                  </Button>
+                  {proposalResult ? <pre>{JSON.stringify(proposalResult, null, 2)}</pre> : null}
+                  <Field>
+                    <FieldLabel>Expected payload digest</FieldLabel>
+                    <Input value={expectedDigest} onValueChange={setExpectedDigest} />
+                    <FieldDescription>
+                      Required to approve. Filled in from the proposal you read.
+                    </FieldDescription>
                   </Field>
                   <div className="row">
                     <Button
                       size="sm"
                       variant="primary"
-                      disabled={busy || !proposalId.trim()}
+                      disabled={
+                        busy ||
+                        !proposalId.trim() ||
+                        !reasonClass.trim() ||
+                        !PAYLOAD_DIGEST.test(expectedDigest.trim())
+                      }
                       data-agent-confirm={`Approves ${proposalKind} proposal ${proposalId}`}
-                      onPress={async () => {
-                        const res = await opPost(
-                          `/operator/identity/${proposalKind}-proposals/${encodeURIComponent(proposalId.trim())}/approve`,
-                          { idempotency_key: newIdempotencyKey() },
-                        );
-                        if (res) setIdentityOutput(res);
-                      }}
+                      onPress={() => void handleDecideProposal("approve")}
                     >
                       Approve proposal
                     </Button>
                     <Button
                       size="sm"
                       variant="danger"
-                      disabled={busy || !proposalId.trim()}
+                      disabled={busy || !proposalId.trim() || !reasonClass.trim()}
                       data-agent-confirm={`Refuses ${proposalKind} proposal ${proposalId}`}
-                      onPress={async () => {
-                        const res = await opPost(
-                          `/operator/identity/${proposalKind}-proposals/${encodeURIComponent(proposalId.trim())}/refuse`,
-                          { idempotency_key: newIdempotencyKey() },
-                        );
-                        if (res) setIdentityOutput(res);
-                      }}
+                      onPress={() => void handleDecideProposal("refuse")}
                     >
                       Refuse proposal
                     </Button>
