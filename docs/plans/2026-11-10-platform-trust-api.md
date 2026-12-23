@@ -306,7 +306,8 @@ connection unless the person presents it. No separate merge request exists.
   handle must not change), what the adjudicator's duplicate review sees.
 - What a claimed person may do that an unclaimed member cannot (self-view, dispute, leave, grants as
   a cross-platform source), and what the platform is told (`claimed` only, never the other
-  memberships).
+  memberships). *(Answered in part on 2026-12-23: see
+  [person control decisions](../../knowledge/passport/person-control-decisions-2026-12-23.md). Decided, not built.)*
 - Limits to state honestly: one provider account is not one human; uniqueness stays the job of the
   counting rules (provisional budget, earned referral) and later stronger proofs (hardening).
 

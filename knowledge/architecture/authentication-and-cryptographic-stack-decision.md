@@ -17,6 +17,8 @@ evidence_level: reasoned
 
 # Authentication and cryptographic stack decision
 
+> **2026-12-23.** The owner decided that RataHQ passkeys are needed from the start, before linking, sharing, disputing, or leaving. See [person control decisions](../passport/person-control-decisions-2026-12-23.md). Decided, not built.
+
 ## Decision
 
 RataHQ selects one bounded stack for implementation planning:

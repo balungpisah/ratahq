@@ -320,6 +320,27 @@ impl InMemoryStore {
         })
     }
 
+    /// Damage the stored bytes of every version of one contribution record, so any read that
+    /// touches it refuses.
+    #[doc(hidden)]
+    pub fn damage_contribution_record_for_test(
+        &self,
+        operator: &OperatorPrincipal,
+        record_key: &str,
+    ) -> Result<(), StoreError> {
+        self.with_state(|state| {
+            for row in state
+                .contribution_records
+                .get_mut(operator.as_str())
+                .into_iter()
+                .flatten()
+                .filter(|row| row.record_key == record_key)
+            {
+                row.record_bytes = b"damaged".to_vec();
+            }
+        })
+    }
+
     /// Test seam for the F4 freshness checks (design section 12): store `events` as business
     /// history of `operator` stamped with the operator's current head revision, or revision 0
     /// when it has no head, with no commit, no receipt, no head change and no retention purge.

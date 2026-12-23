@@ -15,6 +15,8 @@ evidence_level: reasoned
 
 # Re-entry after exit
 
+> **2026-12-23.** Facts that products sent about the person's linked accounts are erased on leaving, so they do not survive for reuse. A product needs the person's consent to add them again. See [person control decisions](../passport/person-control-decisions-2026-12-23.md). Decided, not built.
+
 Exit remains effective for a canonical person until that human deliberately proposes re-entry. Re-entry creates a new Identity-owned [participation epoch](../architecture/participation-epoch-lifecycle.md) under the same `SubjectId`; it does not create a legitimate second canonical person. No old consent, standing, rating, application membership, recipient relationship, discoverability, claim eligibility, or erased material silently resumes. A surviving claim object keeps its independent provenance and lifecycle as described below.
 
 Technology may fail to recognize a returning human who presents a new application account or pseudonym. That limitation creates a provisional or suspected-duplicate identity case, not an entitlement to a clean second `SubjectId`. The case is protected, non-adverse, and resolved under the [human identity lifecycle](../architecture/identity-context-and-external-account-binding.md). Until resolution, it receives no old-state restoration and no unrestricted portable influence.

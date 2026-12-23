@@ -15,6 +15,8 @@ evidence_level: reasoned
 
 # Retention, erasure, and exit
 
+> **2026-12-23.** The owner chose what is erased when a person leaves, and that adding them again needs their consent. See [person control decisions](person-control-decisions-2026-12-23.md). Decided, not built. The law is not checked.
+
 Auditability does not mean permanent inspectability. RataHQ preserves history only while it has a legitimate purpose and authority to retain it, subject to safety, law, and the rights of affected people.
 
 ## Erasure outcomes
