@@ -19,6 +19,8 @@ export function createStandInApi(contract, meStatic) {
   const state = {
     client: { client_epoch: 4, key_epoch: 7, grant_epoch: 5, enabled: true },
     session: null,
+    passkeys: [],
+    confirming: null,
     grants: [],
     revision: 2,
   };
@@ -269,7 +271,11 @@ export function createStandInApi(contract, meStatic) {
         : problem(401, "invalid-token", "no session"),
     beginSubjectLogin: () => contract.fixture("subject-login-start-response"),
     beginInvitationRedemption: () => contract.fixture("subject-login-start-response"),
-    beginSubjectStepUp: () => contract.fixture("subject-login-start-response"),
+    // An account with a passkey confirms with it; the sign-in only cancels a removal.
+    beginSubjectStepUp: ({ body }) =>
+      state.passkeys.length > 0 && body.action !== "cancel-passkey-removal"
+        ? problem(422, "passkey-refused", "confirm this action with a passkey")
+        : contract.fixture("subject-login-start-response"),
     beginSubjectLink: () => contract.fixture("subject-login-start-response"),
     beginSubjectRecovery: () => contract.fixture("subject-recovery-attempt-response"),
     contestSubjectRecovery: () => contract.fixture("subject-action-operation-response"),
@@ -285,6 +291,22 @@ export function createStandInApi(contract, meStatic) {
       reply.bindings[1].issuer = "https://idp-two.example";
       return reply;
     },
+    listSubjectPasskeys: () => ({ passkeys: state.passkeys }),
+    startSubjectPasskeyConfirmation: ({ body }) => {
+      state.confirming = body.action;
+      return contract.fixture("subject-passkey-start-response");
+    },
+    confirmSubjectPasskey: () => {
+      Object.assign(state.session, {
+        step_up_action: state.confirming,
+        step_up_expires_at_unix_seconds: now() + 300,
+      });
+      return { action: state.confirming };
+    },
+    startSubjectPasskeyAddition: () => contract.fixture("subject-passkey-start-response"),
+    addSubjectPasskey: () => contract.fixture("subject-passkey-operation-response"),
+    requestSubjectPasskeyRemoval: () => contract.fixture("subject-passkey-operation-response"),
+    cancelSubjectPasskeyRemoval: () => contract.fixture("subject-passkey-operation-response"),
     unlinkSubjectBinding: () => contract.fixture("subject-unlink-response"),
     subjectLogout: () => {
       state.session = null;
@@ -423,5 +445,5 @@ export function createStandInApi(contract, meStatic) {
     }
   });
 
-  return { server, state, calls, violations, crashes };
+  return { server, state, contract, calls, violations, crashes };
 }

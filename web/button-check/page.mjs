@@ -90,6 +90,29 @@ export async function openPage(origin, path, coverage) {
   };
   Object.defineProperty(window, "crypto", { value: crypto });
   Object.defineProperty(window.navigator, "clipboard", { value: { writeText: async () => {} } });
+  // A device that always confirms.
+  window.PublicKeyCredential = class {
+    static parseRequestOptionsFromJSON(options) {
+      if (!options.challenge) throw new TypeError("these are not passkey options");
+      return options;
+    }
+    static parseCreationOptionsFromJSON = this.parseRequestOptionsFromJSON;
+    constructor(response) {
+      this.response = response;
+    }
+    toJSON() {
+      const id = "AQEBAQEBAQEBAQEBAQEBAQ";
+      return { id, rawId: id, type: "public-key", response: this.response };
+    }
+  };
+  const credential = async (response) =>
+    new window.PublicKeyCredential({ clientDataJSON: "e30", ...response });
+  Object.defineProperty(window.navigator, "credentials", {
+    value: {
+      create: () => credential({ attestationObject: "oA" }),
+      get: () => credential({ authenticatorData: "AA", signature: "AA" }),
+    },
+  });
   window.URL.createObjectURL = () => "blob:stand-in";
   window.URL.revokeObjectURL = () => {};
   window.matchMedia ??= () => ({

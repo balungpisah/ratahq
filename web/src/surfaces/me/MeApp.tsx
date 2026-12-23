@@ -16,6 +16,14 @@ import {
   TabsPanel,
   TabsTab,
 } from "../../lib/ui";
+import {
+  type CeremonyEnd,
+  type DeviceEnd,
+  type SubjectPasskey,
+  PasskeysPanel,
+  addPasskey,
+  confirmWithPasskey,
+} from "./passkeys";
 
 interface SubjectSession {
   application: string;
@@ -69,6 +77,12 @@ interface SubjectBinding {
   unlink_consequence: string;
 }
 
+const DEVICE_OUTCOMES: Record<DeviceEnd, string> = {
+  "not-used": "The passkey was not used. Nothing was changed.",
+  "already-there": "This device already has a passkey of this account. Use another device.",
+  unsupported: "This browser cannot use passkeys. Nothing was changed.",
+};
+
 const URL_OUTCOMES: Record<string, Record<string, string>> = {
   signin: {
     ok: "Signed in.",
@@ -80,6 +94,9 @@ const URL_OUTCOMES: Record<string, Record<string, string>> = {
     link: "Confirmed. Now sign in with the account you want to link.",
     unlink: "Confirmed. You can now remove a sign-in method (for five minutes).",
     "recovery-codes": "Confirmed. You can now create recovery codes (for five minutes).",
+    "add-passkey": "Confirmed. Name the new passkey and create it (for five minutes).",
+    "remove-passkey": "Confirmed. You can now remove a passkey (for five minutes).",
+    "cancel-passkey-removal": "Confirmed. You can now keep the passkey (for five minutes).",
     failed: "Confirmation could not be completed. Nothing was changed.",
   },
   link: {
@@ -133,6 +150,9 @@ export function MeApp() {
   const [grants, setGrants] = useState<SubjectGrant[]>([]);
   const [consentRevision, setConsentRevision] = useState(0);
   const [bindings, setBindings] = useState<SubjectBinding[]>([]);
+  // Only a session signed in to RataHQ itself has passkeys; for any other this stays null.
+  const [passkeys, setPasskeys] = useState<SubjectPasskey[] | null>(null);
+  const [passkeysUnread, setPasskeysUnread] = useState(false);
   const [generatedCodes, setGeneratedCodes] = useState<string[]>([]);
 
   // Claim link form
@@ -176,7 +196,7 @@ export function MeApp() {
   };
 
   const steppedUpAny = (): boolean => {
-    if (!session || !session.step_up_action) return false;
+    if (!session?.step_up_action || session.step_up_action.includes("passkey")) return false;
     return (session.step_up_expires_at_unix_seconds ?? 0) * 1000 > Date.now();
   };
 
@@ -187,6 +207,7 @@ export function MeApp() {
       setMemberships([]);
       setGrants([]);
       setBindings([]);
+      setPasskeys(null);
       setNextCursor(null);
       return;
     }
@@ -211,10 +232,19 @@ export function MeApp() {
       }
     }
     if (ordinary) {
-      const bindRes = await apiFetch<{ bindings: SubjectBinding[] }>("/api/v1/subject/bindings");
+      const [bindRes, passkeyRes] = await Promise.all([
+        apiFetch<{ bindings: SubjectBinding[] }>("/api/v1/subject/bindings"),
+        apiFetch<{ passkeys: SubjectPasskey[] }>("/api/v1/subject/passkeys"),
+      ]);
+      setPasskeys(passkeyRes.data?.passkeys ?? null);
+      // A refusal means the session has none; any other failure leaves that open.
+      setPasskeysUnread(passkeyRes.networkError || passkeyRes.status >= 500);
       if (bindRes.ok && bindRes.data) {
         setBindings(bindRes.data.bindings ?? []);
       }
+    } else {
+      setPasskeys(null);
+      setPasskeysUnread(false);
     }
   }, []);
 
@@ -241,6 +271,43 @@ export function MeApp() {
       return;
     }
     window.location.assign(res.data.authorization_url);
+  };
+
+  const confirmBySignIn = (action: string) =>
+    beginRedirectFlow("/api/v1/subject/step-up", { route: routeId.trim(), action }, true);
+
+  /** Whether the ceremony succeeded; says so when it did not. The session is read again. */
+  const finishCeremony = async (end: CeremonyEnd): Promise<boolean> => {
+    await refresh();
+    if (end.ended !== "answered") {
+      say(DEVICE_OUTCOMES[end.ended], "warn");
+      return false;
+    }
+    if (!end.response.ok) say(formatProblemSummary(end.response), "danger");
+    return end.response.ok;
+  };
+
+  /** Confirm it is the person: with a passkey once the account has one, else by signing in. */
+  const confirm = async (action: string) => {
+    if (!session) return;
+    if (passkeysUnread) {
+      say("Your passkeys could not be read. Reload the page and try again.", "warn");
+      return;
+    }
+    if (!passkeys?.length) {
+      await confirmBySignIn(action);
+      return;
+    }
+    if (await finishCeremony(await confirmWithPasskey(action, session.csrf_token))) {
+      say(URL_OUTCOMES.stepup[action], "ok");
+    }
+  };
+
+  const handleAddPasskey = async (name: string): Promise<boolean> => {
+    if (!session) return false;
+    const added = await finishCeremony(await addPasskey(name, session.csrf_token));
+    if (added) say(`Passkey ${name} was added.`, "ok");
+    return added;
   };
 
   const act = async <T = Record<string, unknown>>(
@@ -299,11 +366,7 @@ export function MeApp() {
 
   const handleCreateGrant = async () => {
     if (!steppedUpAny()) {
-      await beginRedirectFlow(
-        "/api/v1/subject/step-up",
-        { route: routeId.trim(), action: "link" },
-        true,
-      );
+      await confirm("link");
       return;
     }
     const start = Number.parseInt(grantStart, 10);
@@ -350,11 +413,7 @@ export function MeApp() {
 
   const handleGenerateRecoveryCodes = async () => {
     if (!steppedUpFor("recovery-codes")) {
-      await beginRedirectFlow(
-        "/api/v1/subject/step-up",
-        { route: routeId.trim(), action: "recovery-codes" },
-        true,
-      );
+      await confirm("recovery-codes");
       return;
     }
     const answer = await act<{ result?: { codes?: string[] } }>("/api/v1/subject/recovery-codes");
@@ -708,11 +767,7 @@ export function MeApp() {
                     size="sm"
                     disabled={!session}
                     onPress={() =>
-                      void beginRedirectFlow(
-                        "/api/v1/subject/step-up",
-                        { route: routeId.trim(), action: "link" },
-                        true,
-                      )
+                      void confirm("link")
                     }
                   >
                     Link another account
@@ -750,11 +805,7 @@ export function MeApp() {
                         data-agent-confirm={`Removes sign-in method ${b.issuer} (${b.unlink_consequence})`}
                         onPress={async () => {
                           if (!steppedUpFor("unlink")) {
-                            await beginRedirectFlow(
-                              "/api/v1/subject/step-up",
-                              { route: routeId.trim(), action: "unlink" },
-                              true,
-                            );
+                            await confirm("unlink");
                             return;
                           }
                           await act("/api/v1/subject/bindings/unlink", {
@@ -770,6 +821,31 @@ export function MeApp() {
                 </div>
               )}
             </section>
+
+            {passkeysUnread ? (
+              <p className="card-subtitle">
+                Your passkeys could not be read. Reload the page and try again.
+              </p>
+            ) : null}
+            {passkeys ? (
+              <PasskeysPanel
+                passkeys={passkeys}
+                confirmedFor={steppedUpFor}
+                confirm={confirm}
+                confirmBySignIn={confirmBySignIn}
+                add={handleAddPasskey}
+                remove={async (passkey) => {
+                  if (await act(`/api/v1/subject/passkeys/${passkey}/removal`)) {
+                    say("The passkey will be removed in 72 hours. Until then you can keep it.", "ok");
+                  }
+                }}
+                cancelRemoval={async (passkey) => {
+                  if (await act(`/api/v1/subject/passkeys/${passkey}/removal/cancel`)) {
+                    say("The passkey stays.", "ok");
+                  }
+                }}
+              />
+            ) : null}
           </TabsPanel>
 
           <TabsPanel value="grants" className="stack-md">
@@ -938,11 +1014,7 @@ export function MeApp() {
                     data-agent-confirm="Ends every session and sign-in method of this membership"
                     onPress={async () => {
                       if (!steppedUpFor("leave")) {
-                        await beginRedirectFlow(
-                          "/api/v1/subject/step-up",
-                          { route: routeId.trim(), action: "leave" },
-                          true,
-                        );
+                        await confirm("leave");
                         return;
                       }
                       await act("/api/v1/subject/memberships/current/leave");
@@ -956,11 +1028,7 @@ export function MeApp() {
                       data-agent-confirm="Permanently terminates this membership (cannot be undone)"
                       onPress={async () => {
                         if (!steppedUpFor("leave")) {
-                          await beginRedirectFlow(
-                            "/api/v1/subject/step-up",
-                            { route: routeId.trim(), action: "leave" },
-                            true,
-                          );
+                          await confirm("leave");
                           return;
                         }
                         await act("/api/v1/subject/memberships/current/close-departure");
