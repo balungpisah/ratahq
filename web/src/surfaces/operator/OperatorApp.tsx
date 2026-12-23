@@ -22,21 +22,33 @@ import {
 export interface OperationRecord {
   action?: string;
   operation_id?: string | null;
-  target?: string;
-  state?: string;
-  status?: string;
+  /** The application or client the write was about. */
+  application_id?: string;
+  /** The registration request a decision was about. */
+  request_id_param?: string | null;
   [key: string]: unknown;
 }
 
 /**
- * Determines whether an operator `/operator/operations` row should display a `Check` button.
- * Only non-`identity-*` management operations that carry a non-empty `operation_id` support
- * asynchronous operation polling.
+ * Where an operator `/operator/operations` row is looked up, or null when it has no `Check`
+ * button. Each kind of write has its own route; `identity-*` writes have none.
  */
-export function operationRowSupportsCheck(op: OperationRecord): boolean {
-  const action = typeof op.action === "string" ? op.action : "";
-  if (action.startsWith("identity-")) return false;
-  return typeof op.operation_id === "string" && op.operation_id.trim().length > 0;
+export function operationCheckPath(op: OperationRecord): string | null {
+  const operationId = op.operation_id?.trim();
+  if (!operationId) return null;
+  switch (op.action) {
+    case "onboard":
+      return `/operator/operations/${encodeURIComponent(operationId)}`;
+    case "client-lifecycle":
+      return `/operator/client-lifecycle-operations/${encodeURIComponent(operationId)}`;
+    case "registration-approve":
+    case "registration-refuse":
+      return op.request_id_param
+        ? `/operator/registration-requests/${encodeURIComponent(op.request_id_param)}`
+        : null;
+    default:
+      return null;
+  }
 }
 
 export interface ScenarioOutcome {
@@ -401,8 +413,10 @@ export function OperatorApp() {
     if (res) setIdentityOutput(res);
   };
 
-  const handleCheckOperation = async (operationId: string) => {
-    const res = await opGet(`/operator/operations/${encodeURIComponent(operationId)}`);
+  const handleCheckOperation = async (op: OperationRecord) => {
+    const path = operationCheckPath(op);
+    if (!path) return;
+    const res = await opGet(path);
     if (res) setCheckedOp(res);
   };
 
@@ -709,15 +723,15 @@ export function OperatorApp() {
                             <td>
                               <code>{op.action ?? "unknown"}</code>
                             </td>
-                            <td>{op.target ?? "—"}</td>
+                            <td>{op.application_id ?? "—"}</td>
                             <td>
                               <code>{op.operation_id ?? "—"}</code>
                             </td>
                             <td>
-                              {operationRowSupportsCheck(op) ? (
+                              {operationCheckPath(op) ? (
                                 <Button
                                   size="sm"
-                                  onPress={() => void handleCheckOperation(op.operation_id!)}
+                                  onPress={() => void handleCheckOperation(op)}
                                 >
                                   Check {op.operation_id!.slice(0, 8)}
                                 </Button>
