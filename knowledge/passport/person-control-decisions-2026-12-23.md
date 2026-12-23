@@ -25,7 +25,7 @@ The owner answered five questions about how a person controls their own record w
 A person signs in to RataHQ through an independent outside provider and creates a RataHQ passkey the first time. Linking an account, sharing, disputing, and leaving each need the passkey. The person saves recovery codes before linking the first account.
 
 - **Replaces:** "Passkeys (WebAuthn L3) come later" in `docs/plans/end-person-authentication.md` §6. It confirms the direction of the [authentication stack decision](../architecture/authentication-and-cryptographic-stack-decision.md).
-- **Today:** there are no passkeys. A sensitive action asks for a fresh sign-in at the provider. A person cannot yet create a RataHQ account alone.
+- **Today:** there are no passkeys. Linking, sharing, and leaving ask for a fresh sign-in at the provider. Contesting a claim needs only an ordinary session. A person cannot yet create a RataHQ account alone.
 
 ## 2. All linked accounts on one page
 
@@ -43,21 +43,23 @@ If the person agrees to share, facts about them can count in another product. Th
 
 Products are told this before they join. A fact already sent as staying in its own product stays there.
 
-- **Replaces:** any reading of a source's disclosure veto, in [visibility and derivation authority](../trust/visibility-and-derivation-authority.md) or [decision rights](../governance/decision-rights.md), that would let a product block an opinion the person agreed to share. The veto still covers the facts themselves.
-- **Today:** a person cannot link accounts at two products themselves, so they cannot make this choice yet. The narrow rule is not written.
+- **Replaces, in policy:** the part of the derivation veto in [decision rights](../governance/decision-rights.md) and [visibility and derivation authority](../trust/visibility-and-derivation-authority.md) that would let a product keep its facts out of an opinion the person agreed to share. A product may still refuse to disclose the facts themselves.
+- **Replaces, in the contract:** two rules of the `sources` selection on the passport projection. It returns another application's claims, where the decision allows only an opinion. It also needs a grant registered by each source application, so a product can stop sharing by not registering one.
+- **Today:** a person cannot link accounts at two products themselves, so they cannot make this choice yet. The projection's `sources` selection works as the contract describes. How and when it changes is not decided. The narrow rule is not written.
 
 ## 4. A disputed fact is set aside at once, and an independent reviewer decides
 
 - The fact stops counting at once. Every reader sees how many disputed facts were left out.
 - A person can have at most three open disputes per product. One dispute can cover several facts from the same event or mistake.
 - The product has 14 days to answer. If it stays silent, the fact stays out and that dispute no longer counts towards the three.
-- The person can take back their own dispute. Otherwise only the independent reviewer can end it.
+- The person can take back their own dispute. Otherwise only the independent reviewer can end it and let the fact count again.
 - An upheld fact counts again. If nobody can know, the dispute ends as unresolved: the fact stays out and the note stays.
 - The reviewer does not work for, own, or control the product or RataHQ's operation.
 
 **No reviewer is named yet.** Tests use a made-up one. The person's dispute action stays closed until the owner names a person.
 
-- **Replaces:** the contract rule that an appeal by another member lifts a dispute. It applies [dispute due process](../evidence/dispute-due-process.md) and does not change it: setting a fact aside is interim treatment, not a finding of error.
+- **Replaces:** the contract rule that an appeal by another member lifts a dispute. It also narrows [dispute due process](../evidence/dispute-due-process.md) and the [claim lifecycle](../evidence/claim-lifecycle.md): interim treatment was proportional to the risk in each case, and now every disputed fact is set aside. Setting it aside is still not a finding of error.
+- **Not settled:** today a product can also correct or withdraw its own disputed record, and another member can revoke or erase one. None of these makes the disputed fact count again. The decision does not say whether they stay.
 - **Today:** a disputed record stops counting at once and the opinion reports the number left out. There is no limit, no deadline, and no reviewer. A person can contest a typed claim from their page, but not an evidence record. This decision does not close the existing typed-claim action.
 
 ## 5. Leaving erases, and coming back needs consent
@@ -76,7 +78,7 @@ Products are told this before they join. A fact already sent as staying in its o
 - Leaving one product does this for that product only.
 - Backups keep old data until they expire. The list of erasures is kept apart from them and applied again after a restore.
 
-- **Replaces:** the open choice of erasure outcome in [retention, erasure, and exit](retention-erasure-and-exit.md), for these items. Facts a product sent about a linked account are erased, not kept as independent claims.
+- **Replaces:** the open choice of erasure outcome in [retention, erasure, and exit](retention-erasure-and-exit.md), for these items. It also replaces the reuse of surviving claims in [re-entry after exit](../trust/re-entry-after-exit.md), for facts about the person's linked accounts. Facts a product sent about a linked account are erased, not kept as independent claims.
 - **Today:** leaving ends the membership and its sessions. Typed claims are not erased. Evidence records can be erased, on the product's or operator's signature.
 
 **The law has not been checked.** No real person's data may be stored until it has.
@@ -85,9 +87,8 @@ Products are told this before they join. A fact already sent as staying in its o
 
 1. The law on erasure and retention is checked.
 2. The owner names the independent reviewer.
-3. The owner decides how RataHQ's own secret keys are replaced.
 
 ## Proposals, not decided by the owner
 
-- Refusing reads of another product's facts until sharing is published.
+- Until people can share between linked accounts, refusing reads that draw on another product's facts. This would switch off the published `sources` selection for now.
 - How the operator's own access is renewed.

@@ -30,7 +30,7 @@ The [constitutional charter](constitutional-governance.md) distinguishes claim a
 
 ## Decision-rights matrix
 
-> **2026-12-23.** Once a person agrees to share, the product that sent a fact cannot stop it from counting in the shared opinion. The product's veto still covers the fact itself. Safety reports never travel. See [person control decisions](../passport/person-control-decisions-2026-12-23.md). Decided, not built.
+> **2026-12-23.** Once a person agrees to share, the product that sent a fact cannot stop it from counting in the shared opinion. The product may still refuse to disclose the fact itself. Safety reports never travel. See [person control decisions](../passport/person-control-decisions-2026-12-23.md). Decided, not built.
 
 | Permission class | Proposer | Necessary authorizer | Veto | Operator | Reviewer | Notice | Appeal | Emergency override | Terminal refusal |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |

@@ -26,7 +26,7 @@ No permission implies another. Authentication grants none automatically.
 
 ## Decision rights and precedence
 
-> **2026-12-23.** Once a person agrees to share, the product that sent a fact cannot stop it from counting in the shared opinion. The product's veto still covers the fact itself. Safety reports never travel. See [person control decisions](../passport/person-control-decisions-2026-12-23.md). Decided, not built.
+> **2026-12-23.** Once a person agrees to share, the product that sent a fact cannot stop it from counting in the shared opinion. The product may still refuse to disclose the fact itself. Safety reports never travel. See [person control decisions](../passport/person-control-decisions-2026-12-23.md). Decided, not built.
 
 For every material class, the projection manifest names the proposer, required authorizer, veto or refusal holder, accountable operator, independent reviewer, notice recipient, contest or appeal body, any emergency override, and the terminal refusal state. The following matrix fixes the privacy boundary without selecting an administrative or technical mechanism:
 

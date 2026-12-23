@@ -304,6 +304,10 @@ same person's active membership handle, matching all presentation bindings. Iden
 and source claim consent fields alone never authorize that selection. Membership and scope
 authorization are checked again before release.
 
+Decided 2026-12-23, not built: once a person agrees to share, a source application will not be able
+to stop it, and the other application will receive an opinion, never the claims. This selection
+works as described until then ([decisions](../../knowledge/passport/person-control-decisions-2026-12-23.md)).
+
 A response returns lossless `signals`, full-selection `counts_by_type`, and `next_cursor`.
 Active/final signals count as `active`; disputed signals remain visible and count only as
 `disputed`. Withdrawn, corrected, superseded, revoked, and expired payloads are not disclosed.
@@ -447,7 +451,7 @@ evidence custody for the tenant nor the evidence master
 `contextual-evidence-unconfigured`.
 
 Decided 2026-12-23, not built: another member's appeal will no longer lift a dispute. Only the
-person who filed it, or an independent reviewer, will end it
+person who filed it, or an independent reviewer, will make the record count again
 ([decisions](../../knowledge/passport/person-control-decisions-2026-12-23.md)).
 
 ### The platform handle

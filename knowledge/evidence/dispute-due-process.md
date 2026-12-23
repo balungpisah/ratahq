@@ -14,7 +14,7 @@ evidence_level: reasoned
 
 # Dispute due process
 
-> **2026-12-23.** Decided, not built: a disputed fact is set aside at once with a visible note, and an independent reviewer decides. See [person control decisions](../passport/person-control-decisions-2026-12-23.md). No reviewer is named yet.
+> **2026-12-23.** Decided, not built: every disputed fact is set aside at once with a visible note, instead of case by case, and an independent reviewer decides. See [person control decisions](../passport/person-control-decisions-2026-12-23.md). No reviewer is named yet.
 
 Contestability is a process, not a warning label. A dispute may be filed by the subject, claimant, source, affected third party, or another party with declared standing. It identifies the challenged claim, grounds, requested remedy, supporting material, conflicts, and the filer's authority or relationship.
 

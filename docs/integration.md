@@ -26,10 +26,13 @@ not code against them yet. The [decision record](../knowledge/passport/person-co
 has the details.
 
 - Once a person agrees to share, your product cannot stop facts about them from counting in
-  another product's opinion. The other product never receives the facts. Safety reports never travel.
+  another product's opinion. The other product will not receive the facts. Safety reports never
+  travel, and facts already sent as staying in your product stay there. RataHQ will set a narrow
+  rule for facts that would expose another person.
 - When a person disputes a fact, it is set aside at once. You have 14 days to answer, and an
   independent reviewer decides.
-- When a person leaves, facts about them are erased. You need their consent to add them again.
+- When a person leaves, facts about them are erased. Items in an open dispute or under a legal
+  duty are hidden until that ends. You need their consent to add them again.
 
 ## Client libraries
 
