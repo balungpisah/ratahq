@@ -491,23 +491,21 @@ impl ProviderRoute {
         (skipped.is_empty() && !refresh.changes_route()).then_some(refresh)
     }
 
-    /// Leave out the published keys an administrator dropped, by id or by the key itself.
+    /// Leave out the published keys an administrator dropped, by the key itself or by an id
+    /// that no administrator has given to another key since.
     /// Returns the ids skipped for the first time since they were dropped.
     fn skip_dropped(&mut self, keys: &mut Vec<PinnedKey>) -> Result<Vec<String>, IdentityError> {
         let mut first_skipped = Vec::new();
         let mut usable = Vec::with_capacity(keys.len());
         for key in keys.drain(..) {
             let digest = key.digest()?;
-            // An administrator may have set a new key under a dropped one's id.
             let mut skip = false;
-            if !self.keys.contains(&key) {
-                for dropped in &mut self.dropped_keys {
-                    if dropped.kid == key.kid() || dropped.digest == digest {
-                        skip = true;
-                        if !dropped.skipped {
-                            dropped.skipped = true;
-                            first_skipped.push(key.kid().to_owned());
-                        }
+            for dropped in &mut self.dropped_keys {
+                if dropped.digest == digest || (dropped.id_refused && dropped.kid == key.kid()) {
+                    skip = true;
+                    if !dropped.skipped {
+                        dropped.skipped = true;
+                        first_skipped.push(key.kid().to_owned());
                     }
                 }
             }
@@ -572,7 +570,8 @@ impl ProviderRoute {
     }
 
     /// Set the keys an administrator chose. On a refreshed route the current keys they left out
-    /// are dropped, and a dropped key they set is usable again.
+    /// are dropped, a dropped key they set is usable again, and so is the id of a dropped key
+    /// they gave to another key.
     pub(crate) fn rotate(&mut self, keys: Vec<PinnedKey>, now: u64) -> Result<u64, IdentityError> {
         if self.withdrawn {
             return Err(IdentityError::ProviderRouteConflict {
@@ -589,13 +588,18 @@ impl ProviderRoute {
         let mut dropped_keys = self.dropped_keys.clone();
         if self.key_source.is_some() {
             let chosen = digests(&keys)?;
+            let id_chosen = |kid: &str| keys.iter().any(|key| key.kid() == kid);
             dropped_keys.retain(|dropped| !chosen.contains(&dropped.digest));
+            for dropped in &mut dropped_keys {
+                dropped.id_refused &= !id_chosen(&dropped.kid);
+            }
             for key in &self.keys {
                 let digest = key.digest()?;
                 if !chosen.contains(&digest) {
                     dropped_keys.push(DroppedProviderKey {
                         kid: key.kid().to_owned(),
                         digest,
+                        id_refused: !id_chosen(key.kid()),
                         skipped: false,
                     });
                 }
@@ -1132,6 +1136,19 @@ mod tests {
             ProviderKeyRefresh::Unchanged
         );
         assert_eq!(route.dropped_key_ids(), ["k1"]);
+        // The id belongs to the administrator's choice now: that key, and the one the provider
+        // later puts in its place, are taken over even after a refresh without them.
+        route.refresh(vec![key("k3", 3)], 4).unwrap();
+        for seed in [9, 8] {
+            route
+                .refresh(vec![key("k1", seed), key("k3", 3)], 4)
+                .unwrap();
+            assert_eq!(route.keys(), [key("k1", seed), key("k3", 3)]);
+        }
+        assert_eq!(
+            route.refresh(vec![key("k1", 1)], 4).unwrap().0,
+            ProviderKeyRefresh::OnlyDropped
+        );
         // Setting the dropped key brings it back.
         route.rotate(vec![key("k1", 1), key("k3", 3)], 5).unwrap();
         let (refresh, skipped) = route.refresh(vec![key("k1", 1), key("k3", 3)], 6).unwrap();

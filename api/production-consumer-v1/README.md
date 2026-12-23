@@ -111,9 +111,9 @@ answer with none, more than eight, or a repeated `kid` changes nothing. A change
 at most once a day, so six to seven days after the last successful refresh). Setting the keys, even
 unchanged ones, starts a new limit. A key change by the provider ends no session. Keys the administrator sets on such a route last
 until the next successful refresh. A current key they leave out is dropped and stays dropped: no
-refresh takes over that key again, under its id or another, nor another key under its id, until the
-administrator sets it. `dropped_key_ids` lists them. A refresh that finds only dropped keys has
-failed. A route without `jwks_uri` changes only through its keys operation and has no
+refresh takes over that key again, under its id or another, until the administrator sets it. Another
+key under its id is refused too, until the administrator sets a key with that id. `dropped_key_ids`
+lists the ids of the dropped keys. A refresh that finds only refused keys has failed. A route without `jwks_uri` changes only through its keys operation and has no
 time limit.
 `token_endpoint_auth_method` is `none` (the default) or `client_secret_basic`, for a provider that
 issues RataHQ a client secret. The secret never travels in this contract: the operator holds it in
