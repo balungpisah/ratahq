@@ -149,18 +149,16 @@ pub(crate) async fn list<S: Store + 'static>(
     Ok(json_no_store(view))
 }
 
-/// `POST /subject/passkeys/confirmation/start`: start confirming one passkey action with a
-/// passkey of the account.
+/// `POST /subject/passkeys/confirmation/start`: start confirming one action with a passkey
+/// of the account.
 pub(crate) async fn start_confirmation<S: Store + 'static>(
     State(state): State<ConsumerAppState<S>>,
     headers: HeaderMap,
     StrictJson(request): StrictJson<SubjectPasskeyConfirmationStartRequest>,
 ) -> Result<Response, ApiError> {
-    let action = StepUpAction::from_token(&request.action)
-        .filter(|action| action.is_about_passkeys())
-        .ok_or_else(|| ApiError::MalformedRequest {
-            reason: "action must be add-passkey, remove-passkey or cancel-passkey-removal"
-                .to_owned(),
+    let action =
+        StepUpAction::from_token(&request.action).ok_or_else(|| ApiError::MalformedRequest {
+            reason: "action is not one a passkey confirms".to_owned(),
         })?;
     let passkeys = configured(&state)?;
     let (handle, csrf) = session_and_csrf(&headers)?;

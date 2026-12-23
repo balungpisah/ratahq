@@ -416,8 +416,11 @@ impl<S: Store> ReadAuthority<S> {
             .membership(&anchor.membership)
             .map(|membership| membership.handle.as_str().to_owned())
             .ok_or_else(subject_refused)?;
+        let identity = self.core.identity();
+        let cap = identity.capability_from_anchor(&anchor).ok();
         let step_up = anchor.step_up.filter(|step_up| {
-            now.saturating_sub(step_up.authenticated_at) <= STEP_UP_MAX_AGE_SECONDS
+            cap.as_ref()
+                .is_some_and(|cap| identity.step_up_counts(cap, *step_up, now))
         });
         Ok(SubjectSessionView {
             application: record.application_id,
@@ -434,12 +437,8 @@ impl<S: Store> ReadAuthority<S> {
                     .saturating_add(STEP_UP_MAX_AGE_SECONDS)
             }),
             recovery_code_session: anchor.recovery_code,
-            recovery: self
-                .core
-                .identity()
-                .capability_from_anchor(&anchor)
-                .ok()
-                .and_then(|cap| self.core.identity().recovery_status(&cap))
+            recovery: cap
+                .and_then(|cap| identity.recovery_status(&cap))
                 .map(|status| SubjectRecoveryView {
                     quarantine_until_unix_seconds: status.quarantine_until,
                     contested: status.contested,
@@ -1263,7 +1262,7 @@ impl<S: Store> PersistedService<S> {
             | (SubjectSessionClass::Departure, StepUpAction::Leave) => {}
             _ => return Err(class_insufficient()),
         }
-        self.check_sign_in_confirms(&live, action)?;
+        self.check_sign_in_confirms(&live, action, now)?;
         Ok(SubjectFlowStart {
             session_verifier: live.record.verifier,
             application: live.record.application_id,
@@ -1767,9 +1766,13 @@ impl<S: Store> PersistedService<S> {
         if let Some(original) = self.existing_consumer_operation(&prepared, now).await? {
             return Ok((original, None));
         }
+        let identity = self.service.identity();
+        let cap = identity.capability_from_anchor(&live.anchor).ok();
         let has_fresh_step_up = live.anchor.step_up.is_some_and(|step_up| {
-            now.saturating_sub(step_up.authenticated_at) <= STEP_UP_MAX_AGE_SECONDS
-                && !step_up.action.is_about_passkeys()
+            !step_up.action.is_about_passkeys()
+                && cap
+                    .as_ref()
+                    .is_some_and(|cap| identity.step_up_counts(cap, step_up, now))
         });
         if !has_fresh_step_up {
             return Err(step_up_required());

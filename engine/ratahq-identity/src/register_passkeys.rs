@@ -39,7 +39,7 @@ impl IdentityRegister {
         }
     }
 
-    fn live_passkey(
+    pub(crate) fn live_passkey(
         &self,
         subject: &SubjectId,
         ordinal: u64,
@@ -91,18 +91,43 @@ impl IdentityRegister {
         Ok(usable)
     }
 
-    /// Whether a provider sign-in can confirm `action`: it cancels a removal, but never asks for
-    /// one, and adds a passkey only while there is none. Other actions are not decided here.
+    /// Whether the session is of a RataHQ account that has a passkey. Its actions are confirmed
+    /// with a passkey, whichever route of RataHQ's own application the session began with; one
+    /// that is not a RataHQ sign-in has to sign in to RataHQ first. A departure session
+    /// only closes a leave that was already confirmed, so it keeps the provider sign-in.
+    pub fn confirms_with_passkey(&self, cap: &SubjectCapability, now: u64) -> bool {
+        let ratahq_account = cap.class == SubjectSessionClass::Ordinary
+            && cap.relation.as_ref().is_some_and(|relation| {
+                self.provider_routes.unordered_iter().any(|(_, route)| {
+                    route.is_ratahq_core() && route.application() == &relation.application
+                })
+            });
+        ratahq_account
+            && self
+                .passkeys
+                .get(&cap.subject)
+                .is_some_and(|set| set.live(now).next().is_some())
+    }
+
+    /// Whether a provider sign-in can confirm `action`. Where a passkey confirms the account's
+    /// actions it only cancels a removal; it adds a passkey only while there is none.
     pub fn check_sign_in_confirms(
         &self,
         cap: &SubjectCapability,
         action: StepUpAction,
+        now: u64,
     ) -> Result<(), IdentityError> {
         match action {
             StepUpAction::Leave
             | StepUpAction::Link
             | StepUpAction::Unlink
-            | StepUpAction::RecoveryCodes => return Ok(()),
+            | StepUpAction::RecoveryCodes => {
+                return if self.confirms_with_passkey(cap, now) {
+                    refused(PasskeyRefusal::ConfirmWithPasskey)
+                } else {
+                    Ok(())
+                };
+            }
             StepUpAction::AddPasskey
             | StepUpAction::RemovePasskey
             | StepUpAction::CancelPasskeyRemoval => {}
@@ -779,6 +804,70 @@ mod tests {
             refusal(register.step_up_with_passkey(cap, &used, StepUpAction::RemovePasskey, before)),
             PasskeyRefusal::New
         );
+    }
+
+    #[test]
+    fn once_there_is_a_passkey_the_account_is_confirmed_with_it() {
+        const CONFIRMED: [StepUpAction; 4] = [
+            StepUpAction::Leave,
+            StepUpAction::Link,
+            StepUpAction::Unlink,
+            StepUpAction::RecoveryCodes,
+        ];
+        let mut register = core_register();
+        let recorded = |register: &RegisterHarness, action| {
+            register
+                .session_anchor(&alice_stepped_up(register, action))
+                .unwrap()
+        };
+        let before = CONFIRMED.map(|action| (action, recorded(&register, action)));
+        for (action, anchor) in &before {
+            let cap = alice_cap(&register);
+            assert_eq!(register.check_sign_in_confirms(&cap, *action, NOW), Ok(()));
+            assert!(
+                register
+                    .stepped_up_capability_from_anchor(anchor, *action, NOW)
+                    .is_ok()
+            );
+        }
+        let mut phone = device(1);
+        first(&mut register, &mut phone);
+        for (action, anchor) in &before {
+            let cap = alice_cap(&register);
+            assert_eq!(
+                refusal(register.check_sign_in_confirms(&cap, *action, NOW)),
+                PasskeyRefusal::ConfirmWithPasskey
+            );
+            // Nor does a sign-in from just before the passkey was added.
+            assert_eq!(
+                register
+                    .stepped_up_capability_from_anchor(anchor, *action, NOW)
+                    .unwrap_err(),
+                step_up_required(action.as_token())
+            );
+            let confirmed = confirm(&mut register, &mut phone, *action, NOW).unwrap();
+            let anchor = register.session_anchor(&confirmed).unwrap();
+            assert!(
+                register
+                    .stepped_up_capability_from_anchor(&anchor, *action, NOW)
+                    .unwrap()
+                    .stepped_up_for(*action)
+            );
+        }
+        // A session of another application, or one that only closes a departure, keeps the
+        // provider sign-in even though the person has a passkey.
+        let mut product = alice_cap(&register);
+        assert!(register.confirms_with_passkey(&product, NOW));
+        product.relation.as_mut().unwrap().application = application(APP_B);
+        assert!(!register.confirms_with_passkey(&product, NOW));
+        let mut departure = alice_cap(&register);
+        departure.class = SubjectSessionClass::Departure;
+        assert!(!register.confirms_with_passkey(&departure, NOW));
+        // The other person has none and keeps the provider sign-in.
+        let bob = register
+            .login_session_capability(fresh_login(&register, APP_A, "sub-bob"), NOW)
+            .unwrap();
+        assert!(!register.confirms_with_passkey(&bob, NOW));
     }
 
     #[test]

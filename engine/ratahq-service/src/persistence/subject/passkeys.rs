@@ -95,11 +95,12 @@ impl<S: Store> PersistedService<S> {
         &self,
         live: &LiveSession,
         action: StepUpAction,
+        now: u64,
     ) -> Result<(), ServiceError> {
         let identity = self.service.identity();
         identity
             .capability_from_anchor(&live.anchor)
-            .and_then(|cap| identity.check_sign_in_confirms(&cap, action))
+            .and_then(|cap| identity.check_sign_in_confirms(&cap, action, now))
             .map_err(|error| match error {
                 ratahq_identity::IdentityError::SubjectMismatch { .. } => class_insufficient(),
                 other => subject_action_refusal(other),

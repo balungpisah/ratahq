@@ -117,6 +117,128 @@ fn removal(passkey: &str) -> String {
     format!("{LIST}/{passkey}/removal")
 }
 
+async fn begin_step_up(world: &World, cookie: &str, action: &str) -> (StatusCode, Value) {
+    begin_bound(
+        world,
+        "/api/v1/subject/step-up",
+        cookie,
+        json!({"route": ROUTE, "action": action}),
+    )
+    .await
+    .unwrap_err()
+}
+
+#[tokio::test]
+async fn once_there_is_a_passkey_it_confirms_what_the_account_does() {
+    let world = world().await;
+    let (cookie, mut phone) = person_with_passkey(&world).await;
+    for action in ["leave", "link", "unlink", "recovery-codes"] {
+        let refused = begin_step_up(&world, &cookie, action).await;
+        assert_eq!((refused.0, refused.1["code"].as_str().unwrap()), REFUSED);
+    }
+    // Recovery codes, then a second sign-in, then leaving: each with its own confirmation.
+    let cookie = confirmed(&world, &cookie, "recovery-codes", &mut phone).await;
+    let codes = "/api/v1/subject/recovery-codes";
+    let (status, headers, body) = post_action(&world, codes, &cookie, "codes", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let cookie = set_cookie_value(&headers, SESSION).unwrap();
+    let cookie = confirmed(&world, &cookie, "link", &mut phone).await;
+    let (outcome, cookie) = link_with(&world, &cookie, "idp-sub-carol-second").await;
+    assert_eq!(outcome, "/me?link=ok");
+    let cookie = confirmed(&world, &cookie.unwrap(), "leave", &mut phone).await;
+    let (status, headers, body) = leave(&world, &cookie, "leave-ratahq").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // Leaving was confirmed with the passkey; closing it for good takes the provider sign-in.
+    let departure = set_cookie_value(&headers, SESSION).unwrap();
+    world.idp.set_subject("idp-sub-carol");
+    let departure = step_up(&world, &departure, "leave").await;
+    let (status, _, body) = close(&world, &departure, "close-ratahq").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn a_confirmation_ends_when_its_passkey_is_removed() {
+    let world = world().await;
+    let (cookie, mut phone) = person_with_passkey(&world).await;
+    let cookie = confirmed(&world, &cookie, "add-passkey", &mut phone).await;
+    let mut laptop = SoftwarePasskey::new(SITE, 2);
+    added(&world, &cookie, "Laptop", "add-laptop", &mut laptop).await;
+    advance(&world, HOURS_72);
+    let cookie = signed_in_again(&world).await;
+    let cookie = confirmed(&world, &cookie, "remove-passkey", &mut phone).await;
+    let (status, _, asked) = post_action(
+        &world,
+        &removal("passkey-2"),
+        &cookie,
+        "remove-laptop",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{asked}");
+
+    advance(&world, HOURS_72 - 1);
+    let cookie = signed_in_again(&world).await;
+    let cookie = confirmed(&world, &cookie, "recovery-codes", &mut laptop).await;
+    advance(&world, 1);
+    let (_, view) = session(&world, &cookie).await;
+    assert!(view.get("step_up_action").is_none(), "{view}");
+    for (path, body) in [
+        ("/api/v1/subject/recovery-codes", None),
+        ("/api/v1/subject/grants", Some(grant_body(&world))),
+    ] {
+        assert_problem(
+            &post_action(&world, path, &cookie, "after-removal", body).await,
+            StatusCode::UNAUTHORIZED,
+            "subject-step-up-required",
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_grant_from_the_account_needs_its_passkey_too() {
+    let world = world().await;
+    // Another session, confirmed with the provider sign-in before there was a passkey.
+    let first = person(&world).await;
+    let other = signed_in_again(&world).await;
+    let other = step_up(&world, &other, "leave").await;
+    let first = step_up(&world, &first, "add-passkey").await;
+    let mut phone = SoftwarePasskey::new(SITE, 1);
+    let (cookie, _) = added(&world, &first, "Phone", "add-phone", &mut phone).await;
+    // The session no longer shows the confirmation that stopped counting.
+    let (_, view) = session(&world, &other).await;
+    assert!(view.get("step_up_action").is_none(), "{view}");
+    let grant = grant_body(&world);
+    let create = async |cookie: &str| {
+        post_action(
+            &world,
+            "/api/v1/subject/grants",
+            cookie,
+            "account-grant",
+            Some(grant.clone()),
+        )
+        .await
+    };
+    assert_problem(
+        &create(&other).await,
+        StatusCode::UNAUTHORIZED,
+        "subject-step-up-required",
+    );
+    let cookie = confirmed(&world, &cookie, "leave", &mut phone).await;
+    let (status, _, body) = create(&cookie).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+fn grant_body(world: &World) -> Value {
+    let at = world.clock.load(Ordering::SeqCst);
+    json!({
+        "owner_presentation_grant_id": "account-made-grant-0001",
+        "purpose": "living_record",
+        "recipient": "example://room/one",
+        "period": {"starts_at_unix_seconds": at - 100, "ends_at_unix_seconds": at + 1_000},
+        "expected_consent_revision": 0,
+    })
+}
+
 const REFUSED: (StatusCode, &str) = (StatusCode::UNPROCESSABLE_ENTITY, "passkey-refused");
 
 #[tokio::test]
@@ -350,14 +472,7 @@ async fn a_confirmation_about_passkeys_does_not_create_a_grant() {
     let world = world().await;
     let (cookie, mut phone) = person_with_passkey(&world).await;
     let cookie = confirmed(&world, &cookie, "add-passkey", &mut phone).await;
-    let at = world.clock.load(Ordering::SeqCst);
-    let grant = json!({
-        "owner_presentation_grant_id": "account-made-grant-0001",
-        "purpose": "living_record",
-        "recipient": "example://room/one",
-        "period": {"starts_at_unix_seconds": at - 100, "ends_at_unix_seconds": at + 1_000},
-        "expected_consent_revision": 0,
-    });
+    let grant = grant_body(&world);
     assert_problem(
         &post_action(
             &world,
@@ -403,7 +518,7 @@ async fn only_a_ratahq_sign_in_on_a_configured_site_has_passkeys() {
 
     let (cookie, _) = person_with_passkey(&world).await;
     assert_problem(
-        &start_confirming(&world, &cookie, "leave").await,
+        &start_confirming(&world, &cookie, "sign-in").await,
         StatusCode::BAD_REQUEST,
         "malformed-request",
     );
