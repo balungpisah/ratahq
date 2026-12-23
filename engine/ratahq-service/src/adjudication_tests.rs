@@ -1504,3 +1504,124 @@ async fn a_short_subject_id_does_not_refuse_a_harmless_case_id() {
         .await
         .unwrap();
 }
+
+/// The operator's own access, once disabled, is not brought back by the renewal on the server.
+#[tokio::test]
+async fn disabled_operator_access_is_not_renewed() {
+    let mut service = seeded(InMemoryStore::new()).await;
+    let operator = initial_management_authority();
+    service
+        .commit(|owner| {
+            Ok(owner.client_authority_mut().disable_registered_authority(
+                &crate::client_auth::LifecycleExpectation {
+                    client_id: operator.registration.client_id,
+                    tenant_id: operator.registration.tenant_id,
+                    expected_client_epoch: 1,
+                    expected_key_epoch: 1,
+                    expected_grant_epoch: 1,
+                },
+            )?)
+        })
+        .await
+        .unwrap();
+    let refused = service.renew_operator_access(NOW).await.unwrap_err();
+    assert!(
+        matches!(
+            &refused,
+            ServiceError::ConsumerRefused { code: "access-renewal-refused", detail }
+                if detail == "disabled access cannot be renewed"
+        ),
+        "{refused:?}"
+    );
+    // No end is reported, so the alert for a missing value fires.
+    assert_eq!(service.read_authority().access_ends().operator, None);
+}
+
+/// Both clients are in their last 60 days. Only the operator's row asks for a renewal: an
+/// adjudicator is renewed in the startup configuration.
+#[tokio::test]
+async fn an_adjudicators_row_never_asks_for_a_renewal() {
+    let mut service = seeded(InMemoryStore::new()).await;
+    let manager = token(
+        &mut service,
+        MANAGEMENT_CLIENT,
+        MANAGEMENT_KEY,
+        MANAGEMENT_SEED,
+        "renewal-rows",
+        90,
+    )
+    .await;
+    let due: Vec<_> = service
+        .read_authority()
+        .management_client_inventory(&manager, NOW)
+        .unwrap()
+        .clients
+        .into_iter()
+        .map(|row| (row.client_id, row.renewal_due))
+        .collect();
+    let operator = initial_management_authority().registration.client_id;
+    assert!(due.contains(&(operator, true)), "{due:?}");
+    assert!(
+        due.contains(&(ADJUDICATOR_CLIENT.to_owned(), false)),
+        "{due:?}"
+    );
+}
+
+/// A start accepts a stored end later than the configured one, as a renewal leaves it, and never
+/// an earlier one: a longer access cannot be written into the setup files.
+#[tokio::test]
+async fn a_start_refuses_a_configured_end_later_than_the_stored_one() {
+    let mut service = seeded(InMemoryStore::new()).await;
+    let ending = |by: i64| {
+        let mut configured = initial_management_authority();
+        configured.grant.expires_at = configured.grant.expires_at.saturating_add_signed(by);
+        configured
+    };
+    let later = ending(1);
+    assert!(matches!(
+        service
+            .commit(|owner| owner.install_initial_management_authority(later))
+            .await,
+        Err(ServiceError::ClientAuth(ClientAuthError::BootstrapMismatch))
+    ));
+    let earlier = ending(-1);
+    service
+        .commit(|owner| owner.install_initial_management_authority(earlier))
+        .await
+        .unwrap();
+}
+
+/// The metrics learn when each role's access ends, and a renewal moves the end.
+#[tokio::test]
+async fn access_ends_follow_the_operator_and_the_adjudicators() {
+    let mut service = seeded(InMemoryStore::new()).await;
+    let operator = initial_management_authority();
+    let first = service.read_authority().access_ends();
+    assert_eq!(first.operator, Some(operator.grant.expires_at));
+    assert!(first.adjudicator.is_some_and(|end| end > NOW), "{first:?}");
+
+    service.renew_operator_access(NOW).await.unwrap();
+    let after = service.read_authority().access_ends();
+    assert_eq!(after.operator, Some(NOW + 365 * 24 * 60 * 60));
+    assert_eq!(after.adjudicator, first.adjudicator);
+
+    // With two adjudicators, the first one to end counts.
+    let mut second = adjudication_authority();
+    second.registration.client_id = "client-adjudicator-second".to_owned();
+    second.registration.key_id = "adjudicator-second-key".to_owned();
+    second.registration.verifying_key = signing_key(24).verifying_key().to_bytes();
+    second.registration.workload_id = "workload-adjudicator-second".to_owned();
+    second.grant.client_id = second.registration.client_id.clone();
+    second.grant.workload_id = second.registration.workload_id.clone();
+    second.grant.expires_at = NOW + 1;
+    service
+        .commit(move |owner| {
+            owner.reconcile_adjudication_authorities(vec![adjudication_authority(), second])
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        service.read_authority().access_ends().adjudicator,
+        Some(NOW + 1)
+    );
+}

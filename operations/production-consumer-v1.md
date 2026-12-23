@@ -133,18 +133,18 @@ for an existing database. Configure governed evidence catalogs with the provisio
 handles before serving derivation requests; absent catalogs refuse rather than echo policy
 configuration. Reliability computation is separate from the served trust opinions.
 
-Identity linkage alone never expands a projection. Cross-application source selection also
-requires a current standalone presentation grant registered by each source application for
-its active membership handle, with matching grant, purpose, recipient, and period.
+Identity linkage alone never expands a projection. A request that selects another
+application's records is refused until sharing is published.
 
 ## Trusted offline commands
 
 Beyond `seed`, the `ratahq-api` binary carries offline subcommands for custody-gated
 operations that must never enter HTTP. Each uses the same runtime configuration and custody
-files as `serve`, reads one bounded (≤ 1 MiB) JSON file that rejects unknown fields, prints
+files as `serve`, reads one bounded (≤ 1 MiB) JSON file that rejects unknown fields (except
+`operator-access renew`, which reads none), prints
 a JSON receipt to stdout, and exits nonzero with detail on stderr for any refusal. None is
-an ingestion API, and none runs while the serving process is live on the same database —
-the durable snapshot fence refuses concurrent commits.
+an ingestion API. Stop the serving process before a command that writes: if both write, the
+durable snapshot fence refuses the slower one, and a serving process refused that way stops.
 
 ```sh
 ratahq-api evidence admit --file bundle.json        # admit a signed evidence bundle
@@ -154,6 +154,7 @@ ratahq-api grouping sign --file content.json        # governor-sign a grouping c
 ratahq-api roster publish --file roster.json        # publish a continuity roster
 ratahq-api membership transition --file x.json      # apply one membership transition
 ratahq-api removals init                            # create the removals list, once
+ratahq-api operator-access renew                    # renew the operator's own access
 ```
 
 `evidence admit` takes `{"tenant_id", "records": [...]}` where each record carries
@@ -548,6 +549,8 @@ token, custody value or database URL, and the gate
   Exported series: `ratahq_build_info`, `ratahq_process_start_time_seconds`,
   `ratahq_readiness{component="accepting|database|service|clock"}`,
   `ratahq_clock_drift_seconds`, `ratahq_clock_steps_total{direction}`,
+  `ratahq_access_remaining_seconds{role="operator|adjudicator"}` (see
+  [When access is about to end](#when-access-is-about-to-end)),
   `ratahq_http_requests_total{route,method,status}`, `ratahq_http_problems_total{code}` over the
   closed consumer problem vocabulary, the `ratahq_http_request_duration_seconds` histogram
   by route, `ratahq_work_duration_seconds{phase="service_lock_wait|mutation"}`,
@@ -562,8 +565,8 @@ token, custody value or database URL, and the gate
 `deploy/observability/alerts.yaml` holds the alert rules bound to those series: target down,
 readiness withdrawn, database unhealthy, service poisoned, clock stepped or drifting,
 authentication/authorization/stale-authority refusal surges, idempotency conflicts, capacity
-exhaustion, oversized requests, dependency failures, 5xx responses, p99 latency, and sign-in
-provider keys that cannot be refreshed or ran out. Load them
+exhaustion, oversized requests, dependency failures, 5xx responses, p99 latency, access that is about
+to end, and sign-in provider keys that cannot be refreshed or ran out. Load them
 unchanged; extend them only with rules over exported series.
 
 ### Sign-in provider keys
@@ -652,6 +655,62 @@ rollback from a broken connection.
 Unexpected completion or failure of the HTTP serving task is itself a fatal process condition
 and exits nonzero; it is not converted into a healthy idle process. A supervisor may relaunch
 only through the same complete startup reconciliation.
+
+## Access renewal
+
+A self-registered client's access lasts at most one year; a package approved at startup keeps the
+end it was approved with. Read `GET /api/v1/management/clients` regularly: each row
+carries `access_ends_at_unix_seconds`, and `renewal_due` turns true 60 days before it. To approve
+another year, send `{"action":"renew-access"}` through the lifecycle route described below, with the
+current epochs. The new end is one year after the approval. The client changes nothing. Access that
+has ended is not renewed; the refusal is `access-renewal-refused`.
+
+The operator's own access follows the same rules: one year, `renewal_due` in its last 60 days, and
+no renewal once it has ended or is disabled. No request can renew it. Stop the serving process, run
+this on the server with the same configuration and custody files as `serve`, and start again:
+
+```sh
+ratahq-api operator-access renew
+```
+
+It takes no input file. It prints the new end, one year from now, and writes a `client-renewed`
+history event for the operator's own client. The setup files do not change: they keep the first end,
+and the stored later end counts. An earlier end written into them is ignored and does not shorten access. If the output is
+lost, start the service and read the operator's row in the client list, or its history: a second run
+is refused because the new end is a year away. A release without this command does not start on a renewed
+database, so do not roll back past it. **Do this in time: after the end, neither the operator nor
+any other client can be renewed.** Where [admission governance](production-admission/operations.md)
+applies, a second person must approve it, because nobody approves their own access. An identity
+adjudicator is renewed separately, in
+[its startup configuration](clean-cut-deployment.md).
+
+### When access is about to end
+
+`ratahq_access_remaining_seconds` counts down to the end of the operator's access and, when the
+startup configuration has adjudicators, to the first of their ends. It carries no names or ids, and
+is negative after the end. It does not cover products: read the client list for those.
+
+| Alert | When | Severity |
+| --- | --- | --- |
+| `RataHQAccessEnding` | 60 to 14 days left | `warn` |
+| `RataHQAccessEndingSoon` | 14 days left or less | `page` |
+| `RataHQAccessEnded` | the access has ended | `page` |
+| `RataHQOperatorAccessUnknown` | no value for the operator for 10 minutes | `page` |
+
+What to do depends on the `role` in the alert:
+
+- **`operator`:** stop the serving process, run `ratahq-api operator-access renew` on the server, and
+  start again. The section above has the details. Once the access has ended or is disabled, this is
+  refused, and this release has no other way to bring it back.
+- **`adjudicator`:** an adjudicator's access never lasts longer than the operator's, so renew the
+  operator first if both end together. Then set a later end in the startup configuration and
+  restart, as [Clean-cut deployment](clean-cut-deployment.md) describes. Delete the entry if the
+  adjudicator is no longer needed.
+
+The console shows the same alerts without the role; read the metric for it.
+
+The alerts stop at the first scrape after the renewal. If the value is missing, the operator's access
+is disabled, or the process does not answer or is older than this metric.
 
 ## Rotation and revocation
 

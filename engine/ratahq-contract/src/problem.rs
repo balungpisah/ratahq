@@ -50,6 +50,7 @@ pub const CONSUMER_PROBLEM_CODES: &[(&str, u16)] = &[
     ("request-refused", 422),
     ("application-onboarding-not-approved", 422),
     ("client-lifecycle-self-refused", 422),
+    ("access-renewal-refused", 422),
     ("application-context-invalid", 422),
     ("application-context-mismatch", 422),
     ("application-not-active", 422),

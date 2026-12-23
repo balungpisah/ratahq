@@ -23,6 +23,7 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
+use ratahq_service::AccessEnds;
 pub use ratahq_telemetry::log::{Level, log};
 use ratahq_telemetry::metrics::{
     EVIDENCE_CUT_CACHE_HITS, EVIDENCE_CUT_CACHE_MISSES, STORE_SSI_RETRIES,
@@ -622,8 +623,31 @@ async fn extract_problem_code(response: Response) -> (Response, Option<String>) 
     }
 }
 
+/// Seconds until access ends, negative once it has. A role without enabled access has no sample,
+/// which the alert rules report for the operator.
+fn render_access_remaining(out: &mut String, ends: AccessEnds, now: f64) {
+    let _ = writeln!(
+        out,
+        "# HELP ratahq_access_remaining_seconds Time until the operator's or the first adjudicator's access ends; negative once it has.\n# TYPE ratahq_access_remaining_seconds gauge"
+    );
+    for (role, end) in [
+        ("operator", ends.operator),
+        ("adjudicator", ends.adjudicator),
+    ] {
+        if let Some(end) = end {
+            let _ = writeln!(
+                out,
+                "ratahq_access_remaining_seconds{{role=\"{role}\"}} {}",
+                (end as f64 - now).floor()
+            );
+        }
+    }
+}
+
 /// `GET /metrics` handler. Plain text, never cached, no caller-influenced content.
-pub async fn metrics_handler() -> Response {
+pub async fn metrics_handler(access_ends: AccessEnds) -> Response {
+    let mut body = metrics().render();
+    render_access_remaining(&mut body, access_ends, unix_seconds_f64());
     (
         StatusCode::OK,
         [
@@ -633,7 +657,7 @@ pub async fn metrics_handler() -> Response {
             ),
             (header::CACHE_CONTROL, "no-store"),
         ],
-        metrics().render(),
+        body,
     )
         .into_response()
 }
@@ -696,6 +720,28 @@ mod tests {
     }
 
     #[test]
+    fn access_remaining_counts_down_and_names_nobody() {
+        let render = |ends, now| {
+            let mut out = String::new();
+            render_access_remaining(&mut out, ends, now);
+            out.lines()
+                .filter(|line| !line.starts_with('#'))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let ends = AccessEnds {
+            operator: Some(10_000),
+            adjudicator: Some(9_000),
+        };
+        assert_eq!(
+            render(ends, 9_500.0),
+            "ratahq_access_remaining_seconds{role=\"operator\"} 500\n\
+             ratahq_access_remaining_seconds{role=\"adjudicator\"} -500"
+        );
+        assert_eq!(render(AccessEnds::default(), 9_500.0), "");
+    }
+
+    #[test]
     fn readiness_and_clock_gauges_render() {
         let registry = Metrics::new();
         registry.set_readiness(Component::Database, true);
@@ -747,7 +793,7 @@ mod tests {
 
     #[tokio::test]
     async fn metrics_endpoint_is_plain_text_and_uncached() {
-        let response = metrics_handler().await;
+        let response = metrics_handler(AccessEnds::default()).await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
             response.headers()[header::CONTENT_TYPE],

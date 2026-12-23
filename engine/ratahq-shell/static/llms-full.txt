@@ -156,7 +156,7 @@ Response `200 OK`:
   ```
   - Works out of the box with RataHQ's built-in defaults (`ratahq-trust-defaults/1`), using the application's platform handle as default anchor and verifier.
   - **Read `abstentions` FIRST:** An abstention (`no-platform-attestation`, `no-evidence`, `insufficient-evidence`, `release-unavailable`, `resource-budget-exceeded`, etc.) withholds numeric values. Never render a withheld value as `0` or distrust.
-  - **Founding Law 8 (Cross-Application Bootstrap Transition):** Borrowed cross-application trust decays deterministically as direct local experience grows (`borrowed_factor`: `1/2 -> 1/4 -> 1/10`). Inspect `sources` and `is_platform` lineage; never merge trust opinion with direct-evidence projection into one score.
+  - **Founding Law 8 (Cross-Application Bootstrap Transition):** Sharing between applications is not published yet: naming another application in `sources` is refused with `422 owner-presentation-refused`. Once it is, the rule is: Borrowed cross-application trust decays deterministically as direct local experience grows (`borrowed_factor`: `1/2 -> 1/4 -> 1/10`). Inspect `sources` and `is_platform` lineage; never merge trust opinion with direct-evidence projection into one score.
 
 ### Business History
 - `POST /api/v1/history` and `POST /api/v1/history/detail` (read-only POSTs, no `Idempotency-Key`): scope-bound cursor pagination over committed business events.

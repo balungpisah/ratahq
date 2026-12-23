@@ -8,10 +8,10 @@ use ratahq_tenancy::{
     GenesisPublicationRevision, GenesisRegistryPlan, GenesisRegistryRequest, ResolutionOutcome,
     TenancyError,
     domain::{
-        ApplicationId, ApplicationLifecycleState, AssuranceTierId, AttemptId, ConsequenceClass,
-        CredentialReference, Environment, IntegrationCapabilityId, OperatorReference,
-        PolicyVersion, QuotaClass, QuotaProfileId, RegistryRole, ResidencyProfileId, TenantId,
-        TenantKind, TransitionReason, UnixSeconds,
+        ApplicationId, ApplicationLifecycleState, ApprovalReference, AssuranceTierId, AttemptId,
+        ConsequenceClass, CredentialReference, Environment, IntegrationCapabilityId,
+        OperatorReference, PolicyVersion, QuotaClass, QuotaProfileId, RegistryRole,
+        ResidencyProfileId, TenantId, TenantKind, TransitionReason, UnixSeconds,
     },
     lifecycle::RecordedApprovals,
     record::{
@@ -180,6 +180,35 @@ fn without(rows: &[RowChange], collection: &str) -> Vec<RowChange> {
         .filter(|row| row.collection != collection)
         .cloned()
         .collect()
+}
+
+fn activate_management(registry: &mut ApplicationRegistry) {
+    let approvals = RecordedApprovals::new(vec![
+        ApprovalReference::new("approver-a").unwrap(),
+        ApprovalReference::new("approver-b").unwrap(),
+    ])
+    .unwrap();
+    for (to, approvals, at) in [
+        (
+            ApplicationLifecycleState::InReview,
+            RecordedApprovals::none(),
+            2_001,
+        ),
+        (ApplicationLifecycleState::Active, approvals, 2_002),
+    ] {
+        registry
+            .transition(TransitionApplication {
+                application: ApplicationId::new("management-application").unwrap(),
+                to,
+                reason: TransitionReason::new("management-review").unwrap(),
+                approvals,
+                actor_role: ADMIN,
+                now: UnixSeconds(at),
+                reactivation_credential: None,
+                reactivation_rotation_window: None,
+            })
+            .unwrap();
+    }
 }
 
 fn refused(outcome: Result<ApplicationRegistry, TenancyError>) -> bool {
@@ -527,6 +556,51 @@ fn genesis_disposition_survives_and_revalidates_restore() {
         *genesis = json!({ "state": "never-attempted" });
     });
     assert!(refused(load(&reopened)));
+}
+
+/// A renewal moves the live end of the operator's credential, not the recorded plan. A restore
+/// accepts that later end, and nothing earlier or missing.
+#[test]
+fn a_renewed_genesis_credential_restores_and_a_shortened_one_does_not() {
+    let mut registry = ApplicationRegistry::new();
+    registry
+        .stage_genesis_registry(request(
+            plan("Management"),
+            "renew-attempt",
+            UnixSeconds(2_000),
+        ))
+        .unwrap();
+    let application = ApplicationId::new("management-application").unwrap();
+    activate_management(&mut registry);
+    registry
+        .renew_credential(&application, UnixSeconds(4_000), UnixSeconds(9_000))
+        .unwrap();
+    let rows = rows_of(&registry);
+    let restored = load(&rows).unwrap();
+    assert_eq!(
+        restored.credential_expiry(&application),
+        Some(UnixSeconds(9_000))
+    );
+    assert_eq!(
+        restored
+            .genesis_disposition()
+            .unwrap()
+            .plan()
+            .credential_expires_at(),
+        Some(UnixSeconds(4_500))
+    );
+    let epoch_key = rows
+        .iter()
+        .find(|row| row.collection == CREDENTIAL_EPOCH_ROWS)
+        .unwrap()
+        .key
+        .clone();
+    for end in [json!(4_499), Value::Null] {
+        let changed = patched(&rows, CREDENTIAL_EPOCH_ROWS, &epoch_key, |epoch| {
+            epoch["expires_at"] = end.clone();
+        });
+        assert!(refused(load(&changed)), "{end}");
+    }
 }
 
 #[test]

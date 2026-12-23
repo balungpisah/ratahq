@@ -1191,6 +1191,21 @@ impl<S: Store> ReadAuthority<S> {
         Ok(event)
     }
 
+    /// The calling application's own access: when it ends and whether to ask for a renewal.
+    pub fn access(
+        &self,
+        presented_token: &str,
+        now: u64,
+    ) -> Result<crate::consumer::AccessAnswer, ServiceError> {
+        self.ensure_not_poisoned()?;
+        self.core.access_answer(presented_token, now)
+    }
+
+    /// When the operator's and the adjudicators' access ends, for the metrics.
+    pub fn access_ends(&self) -> crate::consumer::AccessEnds {
+        self.core.access_ends()
+    }
+
     pub fn management_client_inventory(
         &self,
         presented_token: &str,
@@ -1210,7 +1225,10 @@ impl<S: Store> ReadAuthority<S> {
                     .core
                     .client_authority()
                     .grant(&registration.client_id)?;
+                let access = self.core.access_term(registration, now)?;
                 Some(ClientInventoryRow {
+                    access_ends_at_unix_seconds: access.ends_at,
+                    renewal_due: access.renewal_due,
                     client_id: registration.client_id.clone(),
                     application_id: registration.application_id.clone(),
                     tenant_id: registration.tenant_id.clone(),
@@ -2652,6 +2670,16 @@ impl<S: Store> PersistedService<S> {
         &self.authority
     }
 
+    /// TEST ONLY: serve reads that include another application's records, so the unpublished
+    /// path keeps its tests. No release build contains this method
+    /// (`scripts/security/check_release_features.py`).
+    #[cfg(any(test, feature = "unpublished-sharing"))]
+    #[doc(hidden)]
+    pub fn publish_sharing_for_test(&mut self) {
+        self.service.core.publish_sharing_for_test();
+        self.publish_read_authority();
+    }
+
     /// Test hook: a digest of the complete live authority (every row and token a full export of
     /// the four live components writes, and the head scalars) bound to the durable revision.
     /// Equal fingerprints mean equal live state at the same revision; it is how tests prove a
@@ -3422,6 +3450,19 @@ impl<S: Store> PersistedService<S> {
                 .core
                 .prepare_application_lifecycle(presented_token, command, now)?;
         self.run_consumer_operation(prepared, now, RataHqService::manage_application_lifecycle)
+            .await
+    }
+
+    /// Give the operator's own client one more year from now. Trusted seam for the
+    /// `ratahq-api operator-access renew` command: no route calls it. The rules are those of a
+    /// product's renewal: only in the last 60 days, never for ended or disabled access.
+    pub async fn renew_operator_access(
+        &mut self,
+        now: u64,
+    ) -> Result<OperationView<ClientLifecycleResult>, ServiceError> {
+        self.ensure_command_ready()?;
+        let prepared = self.service.core.prepare_operator_renewal(now)?;
+        self.run_consumer_operation(prepared, now, RataHqService::manage_client_lifecycle)
             .await
     }
 

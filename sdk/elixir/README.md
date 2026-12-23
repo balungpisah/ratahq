@@ -101,10 +101,9 @@ is not a canonical person ID. Workload credentials do not establish human consen
 Historical declared accounts remain reserved after departure or an ambiguous split; if no current
 membership resolves, workload enrolment cannot create a replacement in this step.
 
-For explicitly authorized cross-application selection, pass `sources: ["source-application"]`
-alongside `limit` in the projection options. Every source application must first register its
-own standalone presentation grant for its membership handle and the same grant ID, purpose,
-recipient, and period. Identity linkage and source claim fields alone do not authorize access.
+Sharing records between applications is not published yet. The projection option
+`sources: ["source-application"]` keeps its shape, but the server refuses any application other
+than your own with `owner-presentation-refused`.
 Each source must be a canonical application ID (1–128 ASCII `[A-Za-z0-9._-]`, starting and
 ending alphanumeric), at most eight; anything else is refused locally as `{:invalid_sources, _}`.
 An absent or empty `sources` option is omitted from the request.

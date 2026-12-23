@@ -67,11 +67,11 @@ pub use memberships::{
     SubjectClaimAcceptedResult,
 };
 pub use onboarding::{
-    ApplicationActivationDecision, ApplicationLifecycleAction, ApplicationLifecycleCommand,
-    ApplicationLifecycleResult, ApprovedConsumerPackage, ClientInventoryRow, ClientInventoryView,
-    ClientLifecycleAction, ClientLifecycleCommand, ClientLifecycleResult,
-    InitialAdjudicationAuthority, InitialManagementAuthority, ManagementOnboardingCommand,
-    OnboardingResult,
+    AccessAnswer, AccessEnds, ApplicationActivationDecision, ApplicationLifecycleAction,
+    ApplicationLifecycleCommand, ApplicationLifecycleResult, ApprovedConsumerPackage,
+    ClientInventoryRow, ClientInventoryView, ClientLifecycleAction, ClientLifecycleCommand,
+    ClientLifecycleResult, InitialAdjudicationAuthority, InitialManagementAuthority,
+    ManagementOnboardingCommand, OnboardingResult,
 };
 pub(crate) use onboarding::{OnboardingPackageSummary, validate_onboarding_package};
 pub use operation::{ConsumerOperationResult, OperationView};

@@ -34,6 +34,7 @@ pub struct OwnerPresentedProjectionRequest {
     /// Applications, in the caller's tenant, whose memberships for the same person this read
     /// explicitly selects. Each source is authorized by a standalone owner-presentation grant
     /// registered by that source application; an empty list reads only the caller's scope.
+    /// Until sharing is published, any application but the caller's own is refused.
     #[serde(default)]
     pub sources: Vec<String>,
     pub owner_presentation_grant_id: String,
@@ -227,6 +228,14 @@ impl ReadCore {
                         detail: "a source application id is malformed".to_owned(),
                     }
                 })?;
+            // Sharing between applications is not published yet. The answer is the one a source
+            // without a grant gets, and is given before the person's memberships are looked at.
+            if !self.sharing_published() {
+                return consumer_refusal(
+                    "owner-presentation-refused",
+                    "a source scope has no matching owner-presented grant",
+                );
+            }
             // The source scope is derived from the same canonical person's Active,
             // same-tenant membership. Its existence is not disclosure consent: absence
             // must be indistinguishable from a missing source-owned grant.

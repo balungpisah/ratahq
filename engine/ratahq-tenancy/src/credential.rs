@@ -677,6 +677,37 @@ impl CredentialLedger {
         Ok(minted)
     }
 
+    /// Move the expiry of an application's active epoch later. The reference, the epoch number
+    /// and every other epoch stay as they are. An epoch that has already expired is not brought
+    /// back, and an expiry is never moved earlier. An epoch without an expiry needs no change.
+    pub fn extend_active(
+        &mut self,
+        application: &ApplicationId,
+        now: UnixSeconds,
+        until: UnixSeconds,
+    ) -> Result<(), TenancyError> {
+        let active = self
+            .active_epoch(application)
+            .filter(|record| record.is_accepted_at(now))
+            .ok_or_else(|| TenancyError::NoActiveCredential {
+                application: application.clone(),
+            })?;
+        let epoch = active.epoch;
+        if active.expires_at.is_none_or(|expiry| expiry >= until) {
+            return Ok(());
+        }
+        let record = self
+            .epochs
+            .get_mut(application)
+            .and_then(|epochs| epochs.get_mut(&epoch))
+            .ok_or_else(|| TenancyError::CredentialEpochNotFound {
+                application: application.clone(),
+                epoch,
+            })?;
+        record.expires_at = Some(until);
+        Ok(())
+    }
+
     /// Revoke one epoch. Final: a revoked epoch never reaches another state.
     pub fn revoke(
         &mut self,
@@ -1284,6 +1315,40 @@ mod expiry_tests {
 
     fn reference(name: &str) -> CredentialReference {
         CredentialReference::new(name).unwrap()
+    }
+
+    #[test]
+    fn an_active_epoch_is_extended_only_forward_and_only_while_it_is_accepted() {
+        let app = application("app-one");
+        let mut ledger = CredentialLedger::new();
+        ledger
+            .mint(MintRequest {
+                application: app.clone(),
+                environment: Environment::Production,
+                reference: reference("cred-one"),
+                created_at: UnixSeconds(1_000),
+                expires_at: Some(UnixSeconds(2_000)),
+                rotation_window: None,
+            })
+            .unwrap();
+        let expiry = |ledger: &CredentialLedger| ledger.active_epoch(&app).unwrap().expires_at();
+
+        ledger
+            .extend_active(&app, UnixSeconds(1_500), UnixSeconds(1_800))
+            .unwrap();
+        assert_eq!(expiry(&ledger), Some(UnixSeconds(2_000)));
+        ledger
+            .extend_active(&app, UnixSeconds(2_000), UnixSeconds(3_000))
+            .unwrap();
+        assert_eq!(expiry(&ledger), Some(UnixSeconds(3_000)));
+        assert_eq!(ledger.epochs(&app).count(), 1);
+        assert!(ledger.accepts(&reference("cred-one"), UnixSeconds(3_000)));
+
+        assert!(matches!(
+            ledger.extend_active(&app, UnixSeconds(3_001), UnixSeconds(4_000)),
+            Err(TenancyError::NoActiveCredential { .. })
+        ));
+        assert_eq!(expiry(&ledger), Some(UnixSeconds(3_000)));
     }
 
     #[test]

@@ -4198,7 +4198,7 @@
             "name": "sources",
             "in": "query",
             "required": false,
-            "description": "One comma-separated parameter naming up to 8 additional canonical applications. Each needs its own current standalone owner grant for this person, grant ID, purpose and recipient, containing the full requested period. The separate caller-scope grant remains required.",
+            "description": "One comma-separated parameter naming up to 8 canonical applications. Sharing records between applications is not published yet: naming any application other than the calling one is refused with owner-presentation-refused, whether or not the person has an account there.",
             "schema": {
               "type": "string",
               "minLength": 1,
@@ -4938,6 +4938,41 @@
                       }
                     }
                   }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "405": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/access": {
+      "get": {
+        "operationId": "getWorkloadAccess",
+        "security": [
+          {
+            "workloadBearer": []
+          }
+        ],
+        "description": "When the calling application's access ends, and whether it is in its last 60 days (`renewal_due`). Only the operator can renew it, during those 60 days, with the `renew-access` client lifecycle action; keys and tokens keep working. A read: no Idempotency-Key.",
+        "responses": {
+          "200": {
+            "description": "The calling application's access term",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/access-response.schema.json"
                 }
               }
             }
