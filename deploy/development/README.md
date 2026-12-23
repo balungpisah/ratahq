@@ -718,13 +718,17 @@ bytes straight through age to the single public recipient in
 `/opt/sabrang/backups/age-recipient.txt`. No plaintext dump file is written; the plaintext digest
 is computed from the stream. Ciphertext is written under a `.partial` name and renamed only after
 the whole pipeline succeeds, the manifest (checksums, data cutoff time, versions, row counts,
-compatible image and configuration digests) is published after the ciphertext, backup ids carry
+the image the `ratahq` container runs and the configuration digests) is written before the
+ciphertext is renamed and published right after it, backup ids carry
 eight random bytes, and an exclusive lock refuses a second run in the same directory. Pairs older
 than fourteen days are pruned. It refuses to run without a recipient. This is a statement about
 what the script writes, not a guarantee of physical erasure on the host's storage. The
 decrypting identity is generated and kept off the host (`age-keygen -o
 ~/.config/sabrang/ratahq-backup.agekey`, mode 0600); a backup readable from the host it protects
-does not survive losing that host. `../../scripts/development/drill-backup-restore.sh` rehearses
+does not survive losing that host. A failed run raises the `RataHQBackupFailed` page in
+Alertmanager and the next successful run resolves it. It cannot report a run that never started or
+was killed with SIGKILL, so still check that a new pair appears every day.
+`../../scripts/development/drill-backup-restore.sh` rehearses
 the whole contract against a disposable stack (concurrent writer, killed encryptor, same-second
 runs, injected cleanup failure, changed configuration bytes).
 
@@ -775,7 +779,9 @@ unauthenticated, so it shares a network only with Prometheus: the internal `obse
 network, plus its own `alert-egress` network for the paging API. Caddy, the shell and RataHQ
 cannot reach it; `check-paging.sh` joins `observability` to inject its synthetic alert.
 Prometheus runs without `--web.enable-lifecycle`, so no peer can `POST /-/quit` or `/-/reload`;
-apply changed rules or configuration with `docker compose restart prometheus`. The repository receiver (`deploy/observability/alertmanager.yaml`) retains alerts for
+apply changed rules or configuration with `docker compose restart prometheus`. Prometheus scrapes
+only the RataHQ process, so `backup-postgres.sh` reports its own failure with the `amtool` inside
+the Alertmanager container. The repository receiver (`deploy/observability/alertmanager.yaml`) retains alerts for
 local inspection but deliberately pages nobody. The host replaces it without touching the
 repository:
 

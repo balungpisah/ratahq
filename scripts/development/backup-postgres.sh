@@ -6,6 +6,9 @@
 # are streamed through age; no plaintext dump file is published. Incomplete ciphertext uses a
 # `.partial` suffix and is not a usable backup. The decrypting identity must live off the host.
 #
+# A failed run raises the RataHQBackupFailed page in the stack's Alertmanager; the next successful
+# run resolves it. A run that never starts, or is killed with SIGKILL, raises nothing.
+#
 # Usage (on the host):
 #   scripts/development/backup-postgres.sh [--compose-dir DIR] [--backup-dir DIR] [--retention-days N]
 set -Eeuo pipefail
@@ -28,6 +31,31 @@ refuse() {
     exit 1
 }
 
+# `9>&-` keeps the exclusive backup lock (fd 9) out of every child; a lingering Compose or psql
+# child must not hold the lock after this script has exited.
+compose() { docker compose --project-directory "$compose_dir" "$@" 9>&-; }
+
+# Alertmanager's API is reachable only on its internal network, so its own amtool sends the alert.
+# Prometheus cannot watch this script: it scrapes only the RataHQ process.
+signal_backup_alert() {
+    compose exec -T alertmanager amtool alert add --alertmanager.url=http://127.0.0.1:9093 \
+        --start="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+        --end="$(date -u -d "$1" +%Y-%m-%dT%H:%M:%SZ)" \
+        --annotation=summary='The PostgreSQL backup failed; see backup.log on the host' \
+        --annotation=runbook='deploy/development/README.md#backup-and-restore' \
+        alertname=RataHQBackupFailed severity=page instance=backup-postgres </dev/null >/dev/null 2>&1 \
+        || printf 'DEVELOPMENT_BACKUP_ALERT_UNDELIVERED: Alertmanager did not accept the update\n' >&2
+}
+report_outcome() {
+    # An alert that has already ended resolves the one a failed run raised.
+    if [[ $1 -eq 0 ]]; then signal_backup_alert now; else signal_backup_alert '+7 days'; fi
+}
+# A signal must end the run with its own status: bash otherwise enters the EXIT trap with status 0.
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'status=$?; trap "" HUP INT TERM; trap - EXIT; report_outcome "$status"; exit "$status"' EXIT
+
 for tool in docker age jq sha256sum flock; do
     command -v "$tool" >/dev/null || refuse "missing tool: $tool"
 done
@@ -38,9 +66,6 @@ recipient_file=$backup_dir/age-recipient.txt
 grep -Eq '^age1[0-9a-z]+$' "$recipient_file" || refuse "age-recipient.txt must hold exactly one age public key"
 [[ $retention_days =~ ^[0-9]+$ && $retention_days -ge 1 ]] || refuse "retention days must be a positive integer"
 
-# `9>&-` keeps the exclusive backup lock (fd 9) out of every child; a lingering Compose or psql
-# child must not hold the lock after this script has exited.
-compose() { docker compose --project-directory "$compose_dir" "$@" 9>&-; }
 psql_on_snapshot() {
     # --quiet suppresses BEGIN/SET/COMMIT command tags so only the query's tuples reach stdout.
     compose exec -T postgres psql -U ratahq_migration -d ratahq --quiet --no-align --tuples-only --set=ON_ERROR_STOP=1 -c "$1"
@@ -55,16 +80,39 @@ cipher_partial=
 manifest_partial=
 cleanup() {
     local status=$?
+    # A second signal must not end the run before its alert is sent.
+    trap '' HUP INT TERM
     if declare -F release_holder >/dev/null; then release_holder; fi
     compose exec -T postgres rm -f /tmp/ratahq-pg-snapshot /tmp/ratahq-pg-snapshot.ready >/dev/null 2>&1 || true
     rm -f -- ${cipher_partial:+"$cipher_partial"} ${manifest_partial:+"$manifest_partial"}
     rm -rf -- "$tmp"
     trap - EXIT
+    report_outcome "$status"
     exit "$status"
 }
 trap cleanup EXIT
 
 compose ps --status running --format '{{.Service}}' | grep -qx postgres || refuse "postgres service is not running"
+
+# Everything the manifest needs from outside the database is read before the dump, so a missing
+# input refuses the run instead of leaving a ciphertext without its manifest. The image is the one
+# the ratahq container runs, which RATAHQ_IMAGE may have set to something other than the local tag.
+# `ps --all` also lists containers left by `docker compose run`; only the service's own one counts.
+image_digest=
+app_containers=$(compose ps --all --quiet ratahq)
+if [[ -n $app_containers ]]; then
+    # shellcheck disable=SC2086 # one container id per word
+    image_digest=$(docker inspect --format \
+        '{{if eq (index .Config.Labels "com.docker.compose.oneoff") "False"}}{{.Image}}{{end}}' \
+        $app_containers | sed '/^$/d') || refuse "cannot inspect the ratahq container"
+fi
+if [[ -z $image_digest ]]; then
+    image_reference=$(compose config --format json | jq -er '.services.ratahq.image') || refuse "compose resolves no ratahq image"
+    image_digest=$(docker image inspect "$image_reference" --format '{{.Id}}') || refuse "ratahq image $image_reference is not present"
+fi
+[[ $image_digest =~ ^sha256:[0-9a-f]{64}$ ]] || refuse "ratahq image id is malformed: $image_digest"
+runtime_digest=$(sha256sum "$compose_dir/runtime/runtime.json" | cut -d' ' -f1) || refuse "cannot read runtime.json"
+genesis_digest=$(sha256sum "$compose_dir/runtime/genesis-plan.json" | cut -d' ' -f1) || refuse "cannot read genesis-plan.json"
 
 unique=$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
 backup_id=ratahq-$(date -u +%Y%m%dT%H%M%SZ)-$unique
@@ -179,14 +227,8 @@ plain_bytes=$(tr -d '[:space:]' <"$tmp/plain.bytes")
 [[ $plain_sha =~ ^[0-9a-f]{64}$ ]] || refuse "plaintext stream hash missing"
 [[ $plain_bytes =~ ^[0-9]+$ && $plain_bytes -ge 1 ]] || refuse "plaintext stream was empty"
 
-mv -f "$cipher_partial" "$cipher"
-cipher_partial=
-cipher_sha=$(sha256sum "$cipher" | cut -d' ' -f1)
-cipher_bytes=$(stat -c %s "$cipher")
-
-image_digest=$(docker image inspect ratahq:development --format '{{.Id}}')
-runtime_digest=$(sha256sum "$compose_dir/runtime/runtime.json" | cut -d' ' -f1)
-genesis_digest=$(sha256sum "$compose_dir/runtime/genesis-plan.json" | cut -d' ' -f1)
+cipher_sha=$(sha256sum "$cipher_partial" | cut -d' ' -f1)
+cipher_bytes=$(stat -c %s "$cipher_partial")
 finished_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 
 jq -n \
@@ -213,6 +255,8 @@ jq -n \
         ciphertext: {file: $cipher_file, sha256: $cipher_sha, bytes: $cipher_bytes, scheme: "age-x25519", recipient: $recipient},
         compatible_with: {image_id: $image_digest, runtime_json_sha256: $runtime_digest, genesis_plan_sha256: $genesis_digest}
     }' >"$manifest_partial"
+mv -f "$cipher_partial" "$cipher"
+cipher_partial=
 mv -f "$manifest_partial" "$manifest"
 manifest_partial=
 
