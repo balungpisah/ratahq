@@ -823,34 +823,43 @@ impl<S: Store> PersistedService<S> {
         Ok(())
     }
 
-    /// Consume the step-up of a session row: revoke it and, when the session still matches
-    /// identity state, issue its successor without any step-up (single use). Returns the
-    /// successor, or `None` when the action ended the session's own relation.
-    async fn consume_step_up(
+    /// Commit one command with the session's step-up, which serves once: the session holding it
+    /// ends before the command commits, and a successor without it follows. The command is
+    /// rehearsed first (nothing it stages is kept), so a refused one leaves the session and its
+    /// step-up as they were. There is no successor when the command ended the session's own
+    /// relation. Nor when storing it failed: the committed command is still answered.
+    async fn run_with_step_up<Outcome>(
         &mut self,
         record: &SubjectSessionRecord,
         anchor: &SubjectSessionAnchor,
         now: u64,
-    ) -> Result<Option<IssuedSubjectSession>, ServiceError> {
+        command: impl Fn(&mut RataHqService) -> Result<Outcome, ServiceError>,
+    ) -> Result<(Outcome, Option<IssuedSubjectSession>), ServiceError> {
+        let (_, _, pending) = self.service.stage_command(&command)?;
+        if let Some(pending) = &pending {
+            self.reject_existing_history_identity(pending).await?;
+        }
         self.store
             .revoke_subject_session(&self.operator, &record.verifier, "step-up-consumed", now)
             .await
             .map_err(store_failure)?;
+        let outcome = self.run(command).await?;
         let identity = self.service.identity();
-        let Ok(current) = identity.capability_from_anchor(anchor) else {
-            return Ok(None);
-        };
         let successor = identity
-            .session_anchor(&current)
-            .map_err(|_| subject_refused())?;
-        Ok(Some(
-            self.issue_session(
-                successor,
-                now,
-                Some(record.absolute_expires_at_unix_seconds),
-            )
-            .await?,
-        ))
+            .capability_from_anchor(anchor)
+            .and_then(|current| identity.session_anchor(&current));
+        let issued = match successor {
+            Ok(successor) => self
+                .issue_session(
+                    successor,
+                    now,
+                    Some(record.absolute_expires_at_unix_seconds),
+                )
+                .await
+                .ok(),
+            Err(_) => None,
+        };
+        Ok((outcome, issued))
     }
 
     /// Resolve every session family of the anchor's person before the identity mutation that
@@ -940,23 +949,15 @@ impl<S: Store> PersistedService<S> {
                 detail: "recovery-code material could not be formed".to_owned(),
             })?;
         let shown = material.expose_once();
-        self.store
-            .revoke_subject_session(
-                &self.operator,
-                &live.record.verifier,
-                "step-up-consumed",
-                now,
-            )
-            .await
-            .map_err(store_failure)?;
-        let anchor = live.anchor.clone();
-        let receipt = self
-            .run(move |service| {
-                service.subject_enroll_recovery_codes_operation(prepared, &anchor, &material, now)
+        let (receipt, successor) = self
+            .run_with_step_up(&live.record, &live.anchor, now, |service| {
+                service.subject_enroll_recovery_codes_operation(
+                    prepared.clone(),
+                    &live.anchor,
+                    &material,
+                    now,
+                )
             })
-            .await?;
-        let successor = self
-            .consume_step_up(&live.record, &live.anchor, now)
             .await?;
         Ok((receipt, Some(shown), successor))
     }
@@ -1333,40 +1334,20 @@ impl<S: Store> PersistedService<S> {
         {
             return Ok(SubjectLinkOutcome::Linked { session: None });
         }
-        // Single use: the session holding the link step-up ends before the link commits.
-        self.store
-            .revoke_subject_session(&self.operator, &record.verifier, "step-up-consumed", now)
-            .await
-            .map_err(store_failure)?;
-        let (route, id_token, nonce) = (route.to_owned(), id_token.to_owned(), nonce.to_owned());
-        let linked_anchor = anchor.clone();
-        self.run(move |service| {
-            service.subject_link_operation(
-                prepared,
-                &linked_anchor,
-                &route,
-                &id_token,
-                &nonce,
-                started_at,
-                now,
-            )
-        })
-        .await?;
-        let identity = self.service.identity();
-        let successor = identity
-            .capability_from_anchor(&anchor)
-            .and_then(|current| identity.session_anchor(&current))
-            .map_err(|_| subject_refused())?;
-        let session = self
-            .issue_session(
-                successor,
-                now,
-                Some(record.absolute_expires_at_unix_seconds),
-            )
+        let (_, session) = self
+            .run_with_step_up(&record, &anchor, now, |service| {
+                service.subject_link_operation(
+                    prepared.clone(),
+                    &anchor,
+                    route,
+                    id_token,
+                    nonce,
+                    started_at,
+                    now,
+                )
+            })
             .await?;
-        Ok(SubjectLinkOutcome::Linked {
-            session: Some(session),
-        })
+        Ok(SubjectLinkOutcome::Linked { session })
     }
 
     /// Leave the session's membership (ordinary session, fresh `Leave` step-up, CSRF). Leave
@@ -1540,28 +1521,11 @@ impl<S: Store> PersistedService<S> {
             return Err(confirmation_required());
         }
         let ended = live.anchor.binding.as_ref() == Some(&binding);
-        // Single use: the session holding the unlink step-up ends before the unlink commits;
-        // a successor without step-up follows unless the unlink ended this session's relation.
-        self.store
-            .revoke_subject_session(
-                &self.operator,
-                &live.record.verifier,
-                "step-up-consumed",
-                now,
-            )
-            .await
-            .map_err(store_failure)?;
-        let anchor = live.anchor.clone();
-        let target = binding.clone();
-        let receipt = self
-            .run(move |service| service.subject_unlink_operation(prepared, &anchor, &target, now))
+        let (receipt, successor) = self
+            .run_with_step_up(&live.record, &live.anchor, now, |service| {
+                service.subject_unlink_operation(prepared.clone(), &live.anchor, &binding, now)
+            })
             .await?;
-        let successor = if ended {
-            None
-        } else {
-            self.consume_step_up(&live.record, &live.anchor, now)
-                .await?
-        };
         Ok((receipt, ended, successor))
     }
 
@@ -1619,7 +1583,7 @@ impl<S: Store> PersistedService<S> {
         let prepared = self
             .service
             .core
-            .prepare_subject_register_grant(&live.anchor.membership, command.clone())?;
+            .prepare_subject_register_grant(&live.anchor.membership, command)?;
         if let Some(original) = self.existing_consumer_operation(&prepared, now).await? {
             return Ok((original, None));
         }
@@ -1634,35 +1598,10 @@ impl<S: Store> PersistedService<S> {
         if !has_fresh_step_up {
             return Err(step_up_required());
         }
-        // Single use: the session holding the step-up ends before the grant commits. Rehearse
-        // the command first (nothing it stages is kept), so a refusal of the grant itself is
-        // answered while the session and its step-up are still untouched.
-        let rehearsal = self
-            .service
-            .core
-            .prepare_subject_register_grant(&live.anchor.membership, command)?;
-        let (_, _, pending) = self
-            .service
-            .stage_command(|service| service.register_owner_presentation_grant(rehearsal, now))?;
-        if let Some(pending) = &pending {
-            self.reject_existing_history_identity(pending).await?;
-        }
-        self.store
-            .revoke_subject_session(
-                &self.operator,
-                &live.record.verifier,
-                "step-up-consumed",
-                now,
-            )
-            .await
-            .map_err(store_failure)?;
-        let view = self
-            .run(move |service| service.register_owner_presentation_grant(prepared, now))
-            .await?;
-        let successor = self
-            .consume_step_up(&live.record, &live.anchor, now)
-            .await?;
-        Ok((view, successor))
+        self.run_with_step_up(&live.record, &live.anchor, now, |service| {
+            service.register_owner_presentation_grant(prepared.clone(), now)
+        })
+        .await
     }
 
     /// Narrow an existing presentation grant on the session's current membership.
