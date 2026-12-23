@@ -166,7 +166,8 @@ fn egress_host_acceptable(url: &str, loopback_allowed: bool) -> bool {
         || (loopback_allowed && literal.is_loopback())
 }
 
-/// Lifetime of one workload-initiated single-use claim link (15 minutes).
+/// Lifetime of one workload-initiated claim link (15 minutes). The link stays valid until it
+/// expires; a second acceptance refuses because the membership is claimed by then.
 pub const CLAIM_LINK_TTL_SECONDS: u64 = 15 * 60;
 /// Pending claim links held in memory at once.
 pub const MAX_PENDING_CLAIM_LINKS: usize = 4096;
@@ -1333,8 +1334,8 @@ pub(crate) async fn contest_recovery<S: Store + 'static>(
     Ok(response)
 }
 
-/// `POST /memberships/{handle}/claim-links`: workload initiates a short-lived, single-use
-/// claim link for an `Unclaimed` membership in its own application.
+/// `POST /memberships/{handle}/claim-links`: workload initiates a short-lived claim link for an
+/// `Unclaimed` membership in its own application.
 pub(crate) async fn issue_claim_link<S: Store + 'static>(
     State(state): State<ConsumerAppState<S>>,
     token: crate::auth::BearerToken,

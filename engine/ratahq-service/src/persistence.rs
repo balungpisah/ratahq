@@ -4757,7 +4757,7 @@ async fn read_authority_rows<S: Store>(
 
 /// Design section 5, steps 2–6, from the stored head `first`:
 ///
-/// 2. the head parses (format 11 only; a format-10 composite names re-initialisation), names
+/// 2. the head parses (format 11 only), names
 ///    this operator, carries a valid signature and is at the store's revision — all before a
 ///    single row is read, so only an authenticated count bounds the read;
 /// 3. the rows of that head are read in two paged steps ([`read_authority_rows`]); a page at

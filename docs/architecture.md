@@ -226,9 +226,10 @@ boundaries:
   outside its MAC, so such an attacker can still lower a stamp.
   Without a head, any entity row, token row, contribution record, operation receipt or
   history row refuses the start; there too the deciding probe is read last, after the
-  emptiness reads, and a refusal re-reads the head (a head that appeared is loaded instead). A format-10 composite or an earlier row store refuses and
-  names re-initialisation; nothing is migrated. Each refusal names its check (for example
-  `head-format`, `head-signature`, `head-revision`, `row-mac`, `set-count`, `set-digest`,
+  emptiness reads, and a refusal re-reads the head (a head that appeared is loaded instead).
+  A database made by an earlier build is refused before this, because its applied migrations
+  differ. A head in another format is refused as `head-format`. Nothing is migrated: the
+  operator re-initialises. Each refusal names its check (for example `head-format`, `head-signature`, `head-revision`, `row-mac`, `set-count`, `set-digest`,
   `history-revision`, `operation-revision`).
   Registration archives and business history are written atomically with each
   live operation, never reconstructed at boot.

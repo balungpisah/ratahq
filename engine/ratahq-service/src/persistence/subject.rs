@@ -616,8 +616,8 @@ impl<S: Store> ReadAuthority<S> {
         ))
     }
 
-    /// Authorize a workload to initiate a short-lived single-use claim link for one
-    /// `Unclaimed`, `Active` membership in its own application.
+    /// Authorize a workload to initiate a short-lived claim link for one `Unclaimed`,
+    /// `Active` membership in its own application.
     pub fn prepare_membership_claim_link(
         &self,
         presented_token: &str,

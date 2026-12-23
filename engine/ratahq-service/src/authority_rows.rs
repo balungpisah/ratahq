@@ -557,7 +557,7 @@ fn load_context<'a>(
 }
 
 /// Design section 5, step 2, before any entity row is read: the stored head parses strictly
-/// (format first: a format-10 composite names re-initialisation), names this operator, carries
+/// (format first), names this operator, carries
 /// a valid attribution signature and is at the store's revision. Only a head that passes may
 /// bound the row read with its entity count.
 pub(crate) fn verify_stored_head(
