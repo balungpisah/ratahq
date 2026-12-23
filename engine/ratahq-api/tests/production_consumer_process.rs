@@ -122,7 +122,7 @@ fn process_proves_genesis_onboarding_auth_and_bounded_isolation() {
     let second_accepted = submit(
         &fixture,
         &second_consumer,
-        fixture.alice_second(),
+        fixture.bob(),
         "bounded-second-j2",
         3,
     );

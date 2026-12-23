@@ -79,8 +79,9 @@ boundaries:
   does not remove this boundary. An independent RataHQ claim ceremony remains pending.
   A declared account key remains reserved after departure or an unresolved split: if
   there is no current membership, the platform cannot automatically create a replacement
-  person under that key. An operator rejoin follows the original person's membership
-  lineage and retains the declaration. Unresolved merge/split provenance fails closed.
+  person under that key. An operator's setup does not add such a person again, and does
+  not add an existing person to another application. Unresolved merge/split provenance fails
+  closed.
 - **Persistence**: the service authority is stored as rows. Each commit writes its
   entity and token rows, the signed format-11 head (as `service_snapshots.snapshot_bytes`)
   and the operation in one `commit_authority` transaction; the head's keyed set digest

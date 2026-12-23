@@ -92,9 +92,12 @@ The bounded JSON document accepts `memberships` and an optional `continuity_rost
 
 `seed` checks runtime database privileges, establishes or restores the configured service,
 and prints a receipt containing the application, subject, tenant, membership and handle for
-each declaration. It does not install workload authority; normal `serve` startup installs
-the configured management bootstrap. Repeating a membership declaration returns the same
-handle.
+each declaration. A subject who is already a person but has no membership in the declared
+application is refused with `identity-provisioning-refused`, and nothing from the file is stored:
+`seed` creates people and repeats earlier declarations, and never adds an existing person to a
+further application or brings back someone who left. Repeating a membership declaration returns
+the same handle. `seed` does not install workload authority; normal `serve` startup installs the
+configured management bootstrap.
 
 First-binding invitations go to the application, never to the operator (owner decision 1):
 the application's workload calls `POST /api/v1/memberships/{handle}/invitations` and delivers the
@@ -229,8 +232,9 @@ python3 scripts/derivation_smoke.py \
 Both binaries must already be built (`cargo build --locked -p ratahq-api -p
 ratahq-consumer-client`); without `--binary` the script attempts that build
 itself. `--migration-url` defaults to `--database-url` when omitted, and
-`--foreign-sources` selects 1–8 additional source applications to exercise
-cross-application consent. Use an **empty disposable PostgreSQL database**,
+`--foreign-sources` selects 1–8 additional applications. Each holds its own account, because
+`seed` never puts one person in two applications, and the smoke checks that none of their
+records can be read through the first application. Use an **empty disposable PostgreSQL database**,
 never a deployed database. The smoke migrates and seeds it, verifies
 unconfigured and empty-ledger refusals, computes room influence, and checks
 forged declarations, foreign tenants, unauthorized signers, and

@@ -2,10 +2,11 @@
 """Repeatable platform-neutral consumer and admitted-evidence reference journey.
 
 Uses disposable PostgreSQL and real ratahq-api/ratahq-consumer processes: trusted
-provisioning, independent application credentials, typed claims, caller and source
-consent, cross-application pagination, consent withdrawal/revision replay, identity
-fences, signed evidence admission, positive reliability and exact-prior-snapshot
-room moderation. --foreign-sources 8 exercises the maximum nine-scope projection.
+provisioning, independent application credentials, typed claims, owner consent,
+consent withdrawal/revision replay, identity fences, signed evidence admission,
+positive reliability and exact-prior-snapshot room moderation. --foreign-sources adds
+up to eight applications with their own accounts and checks that none is readable
+through the first application.
 
 Evidence admission, lifecycle/erasure, roster publication and grouping signing use
 the custody-backed offline operator commands with the server stopped. The journey
@@ -391,10 +392,15 @@ def catalog(now: int) -> dict:
     }
 
 
+def account_of(application: str) -> str:
+    """Each application has its own person; seeding never puts one person in two."""
+    return SUBJECT if application == APPLICATION else f"subject-smoke-{application}"
+
+
 def seed_file(source_apps: list[str]) -> dict:
     actors = [SUBJECT, "subject-smoke-outcome", "subject-smoke-resolver", "subject-smoke-target"]
     coordinates = [(APPLICATION, subject) for subject in actors]
-    coordinates.extend((application, SUBJECT) for application in source_apps)
+    coordinates.extend((application, account_of(application)) for application in source_apps)
     return {
         "memberships": [
             {
@@ -731,6 +737,7 @@ def main() -> int:
         handles = {(row["application"], row["subject"]): row for row in receipt["memberships"]}
         handle = handles[APPLICATION, SUBJECT]["handle"]
         custody.pop("evidence")
+        custody.pop("evidence_master", None)
         save_config()
 
         def cli(command: str, application: str = APPLICATION, body: dict | None = None,
@@ -768,14 +775,14 @@ def main() -> int:
         }, exchange())
         expect("unprovisioned membership", status, body, 422, "membership-not-admitted")
 
-        grant_id = "reference-owner-grant-0001"
+        grant_id = claim_grant = "reference-owner-grant-0001"
         recipient = "example://room/reference-é"
         begin, end = now - 1000, now + 1000
         stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 1))
         expected_claims = set()
         terms = {}
         for application in credentials:
-            member = handles[application, SUBJECT]["handle"]
+            member = handles[application, account_of(application)]["handle"]
             claim = {
                 "signal_type": "reference:participation/v1", "category": "participation",
                 "intended_use": "living_record", "authority": "app", "subject": member,
@@ -792,7 +799,8 @@ def main() -> int:
             result = cli("submit-typed-claim", application, claim, [
                 "--expected-participation-epoch", "1", "--owner-presentation-grant-id", grant_id,
             ])["result"]
-            expected_claims.add(result["claim_id"])
+            if application == APPLICATION:
+                expected_claims.add(result["claim_id"])
             terms[application] = {
                 "subject": member, "purpose": "living_record", "recipient": recipient,
                 "period_starts_at_unix_seconds": begin, "period_ends_at_unix_seconds": end,
@@ -808,38 +816,51 @@ def main() -> int:
         cli("get-history-detail", extra=["--event-id", history["events"][0]["event_id"]])
 
         def projection(refused: str | None = None, selected: list[str] | None = None,
-                       selected_grant: str = grant_id) -> None:
+                       selected_grant: str | None = None) -> None:
+            grant = selected_grant or grant_id
+            wanted = expected_claims if grant == claim_grant else set()
             seen, cursor = [], None
             while True:
                 extra = [
-                    "--subject", handle, "--owner-presentation-grant-id", selected_grant,
+                    "--subject", handle, "--owner-presentation-grant-id", grant,
                     "--purpose", "living_record", "--recipient", recipient,
                     "--period-start", str(begin), "--period-end", str(end),
-                    "--sources", ",".join(selected or source_apps), "--limit", "2",
+                    "--limit", "2",
                 ]
+                if selected:
+                    extra += ["--sources", ",".join(selected)]
                 if cursor:
                     extra += ["--after-claim-id", cursor]
                 page = cli("get-passport-projection", extra=extra, refused=refused)
                 if refused:
                     return
-                counts = page["counts_by_type"]["reference:participation/v1"]
-                if counts != {"active": len(credentials), "disputed": 0}:
-                    fail(f"cross-application counts drift: {counts}")
+                counts = page["counts_by_type"].get("reference:participation/v1")
+                if counts != ({"active": 1, "disputed": 0} if wanted else None):
+                    fail(f"projection counts drift: {counts}")
                 seen.extend(row["claim"]["claim_id"] for row in page["signals"])
                 cursor = page["next_cursor"]
                 if cursor is None:
                     break
-            if len(seen) != len(expected_claims) or set(seen) != expected_claims:
-                fail(f"cross-application pagination omitted or repeated claims: {seen}")
+            if len(seen) != len(wanted) or set(seen) != wanted:
+                fail(f"projection omitted or repeated claims: {seen}")
 
-        def inspect(application: str, selected_grant: str = grant_id) -> dict:
+        def inspect(application: str, selected_grant: str | None = None) -> dict:
             return cli("inspect-grant", application, extra=[
-                "--subject", handles[application, SUBJECT]["handle"],
-                "--owner-presentation-grant-id", selected_grant,
+                "--subject", handles[application, account_of(application)]["handle"],
+                "--owner-presentation-grant-id", selected_grant or grant_id,
             ])
 
         projection()
-        source = source_apps[0]
+        for application in source_apps:
+            projection("owner-presentation-refused", [application])
+        # A claim carries its own consent, so only a grant that no claim names shows what
+        # narrowing, withdrawing and the identity fence do to a read. It opens an empty page.
+        source = APPLICATION
+        grant_id = "reference-standalone-grant-01"
+        cli("register-grant", source, {
+            **terms[source], "expected_consent_revision": inspect(source, claim_grant)["consent_revision"],
+        }, ["--owner-presentation-grant-id", grant_id])
+        projection()
         revision = inspect(source)["consent_revision"]
         cli("narrow-grant", source, {
             "subject": terms[source]["subject"], "expected_consent_revision": revision,
@@ -854,24 +875,26 @@ def main() -> int:
             "subject": terms[source]["subject"], "expected_consent_revision": inspect(source)["consent_revision"],
         }, ["--owner-presentation-grant-id", grant_id])
         if inspect(source)["grant"] is not None:
-            fail("withdrawn source grant remains visible")
+            fail("withdrawn grant remains visible")
         projection("owner-presentation-refused")
         cli("register-grant", source, {**terms[source], "expected_consent_revision": 0},
             ["--owner-presentation-grant-id", grant_id], "owner-presentation-revision")
         cli("register-grant", source, {
             **terms[source], "expected_consent_revision": inspect(source)["consent_revision"],
         }, ["--owner-presentation-grant-id", grant_id])
-        source_only = "reference-source-only-grant-01"
-        cli("register-grant", source, {
-            **terms[source], "expected_consent_revision": inspect(source)["consent_revision"],
-        }, ["--owner-presentation-grant-id", source_only])
-        projection("owner-presentation-refused", [source], source_only)
+        other_grant = "reference-source-only-grant-01"
+        other = source_apps[0]
+        cli("register-grant", other, {
+            **terms[other], "expected_consent_revision": inspect(other)["consent_revision"],
+        }, ["--owner-presentation-grant-id", other_grant])
+        projection("owner-presentation-refused", [other], other_grant)
         projection()
+        projection(selected_grant=claim_grant)
         note(f"CONSENT_JOURNEY_OK scopes={len(credentials)}")
         stop_service(service)
         for transition in ["suspend", "reactivate"]:
             operator_command(binary, env, scratch, ["membership", "transition"], {
-                "membership": handles[source, SUBJECT]["membership"], "transition": transition,
+                "membership": handles[source, account_of(source)]["membership"], "transition": transition,
                 "reason_class": "reference-journey",
             })
 
@@ -897,6 +920,7 @@ def main() -> int:
             **terms[source], "expected_consent_revision": inspect(source)["consent_revision"],
         }, ["--owner-presentation-grant-id", grant_id])
         projection()
+        projection(selected_grant=claim_grant)
         note("IDENTITY_FENCE_JOURNEY_OK")
         derive_body = {"key": reliability_key(handle), "declarations": [declared], "mapping_hops": 0}
         snapshot = cli("derive-reliability", body=derive_body)
