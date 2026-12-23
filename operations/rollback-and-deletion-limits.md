@@ -9,6 +9,11 @@ inferred from HMAC/MAC over entries. CLOSE-07 must keep that exclusion. A restor
 `pg_dump` is the supported recovery path (`scripts/development/rehearse-restore.sh`); it
 does not detect or prevent an attacker rolling the entire cluster to an older snapshot.
 
+## Rolling back to an older release
+
+After a renewal of access an older release stops working in part or entirely. See
+[access renewal](production-consumer-v1.md#access-renewal) before you roll back.
+
 ## Physical deletion / effective erasure
 
 | Store | What a successful application erasure does | What still remains |
