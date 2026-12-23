@@ -13,6 +13,7 @@ use ratahq_service::{
 use super::*;
 
 mod grants;
+mod journey;
 mod person_controls;
 mod recovery;
 mod served_page;
