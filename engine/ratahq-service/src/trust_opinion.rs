@@ -872,37 +872,6 @@ struct CacheState {
     /// The sources of each served area at the newest journal head seen, so a read checks their
     /// admission without scanning the cut again.
     sources: BTreeMap<SourcesScope, (u64, Arc<Vec<MembershipHandle>>)>,
-    /// Per-(tenant, application, context) evidence watermarks: when a tenant has tracked scope
-    /// watermarks, `TrustAreaCache` keys each scope by its own watermark rather than the
-    /// tenant-wide journal head so writes in App B do not invalidate or evict App A's cached
-    /// `AreaGraph`.
-    scope_watermarks: BTreeMap<SourcesScope, u64>,
-    tracked_tenants: std::collections::BTreeSet<TenantId>,
-}
-
-impl CacheState {
-    fn effective_head(&self, scope: &SourcesScope, tenant_head: u64) -> u64 {
-        if self.tracked_tenants.contains(&scope.0) {
-            self.scope_watermarks.get(scope).copied().unwrap_or(0)
-        } else {
-            tenant_head
-        }
-    }
-
-    fn effective_key(&self, key: &AreaKey) -> AreaKey {
-        if !self.tracked_tenants.contains(&key.scope.tenant) {
-            return key.clone();
-        }
-        let scope = (
-            key.scope.tenant.clone(),
-            key.scope.application.clone(),
-            key.scope.context.clone(),
-        );
-        let head = self.scope_watermarks.get(&scope).copied().unwrap_or(0);
-        let mut normalized = key.clone();
-        normalized.journal_head = head;
-        normalized
-    }
 }
 
 /// The bounded, single-flight cache of area graphs (module docs). Clones share one cache.
@@ -942,26 +911,6 @@ impl TrustAreaCache {
         }
     }
 
-    /// Record that `(tenant, application, context)` advanced to `revision`. Once a tenant
-    /// records any per-scope watermark, cache invalidation for that tenant is scoped to each
-    /// `(tenant, application, context)` watermark so writes in one application/context never
-    /// evict or force rebuilds of another application's cached `AreaGraph`.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn record_scope_watermark(&self, scope: SourcesScope, revision: u64) {
-        let mut state = lock(&self.state);
-        state.tracked_tenants.insert(scope.0.clone());
-        let entry = state.scope_watermarks.entry(scope).or_insert(0);
-        if revision > *entry {
-            *entry = revision;
-        }
-    }
-
-    /// The recorded per-scope watermark for `(tenant, application, context)`, if any.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn scope_watermark(&self, scope: &SourcesScope) -> Option<u64> {
-        lock(&self.state).scope_watermarks.get(scope).copied()
-    }
-
     /// The cached area for `key`, building it with `build` when absent. Concurrent callers of
     /// one key share one build. The build runs in its own task: it completes and is cached even
     /// when every caller went away, and a later caller joins it. A failed build leaves the key
@@ -971,8 +920,7 @@ impl TrustAreaCache {
         F: FnOnce() -> Fut,
         Fut: Future<Output = BuildOutcome> + Send + 'static,
     {
-        let (effective_key, next) = self.next(&key);
-        match next {
+        match self.next(&key) {
             Next::Ready(area) => Ok(area),
             Next::Uncached => {
                 self.count_build();
@@ -982,28 +930,27 @@ impl TrustAreaCache {
                 self.count_build();
                 let work = build();
                 let cache = self.clone();
-                let built = effective_key.clone();
+                let built = key.clone();
                 tokio::spawn(async move {
                     let outcome = work.await;
                     cache.settle(&built, id, outcome.as_ref().ok());
                     // No receiver left means the entry was evicted and nobody waits.
                     let _ = sender.send(Some(outcome));
                 });
-                self.wait(&effective_key, id, receiver).await
+                self.wait(&key, id, receiver).await
             }
-            Next::Wait(id, receiver) => self.wait(&effective_key, id, receiver).await,
+            Next::Wait(id, receiver) => self.wait(&key, id, receiver).await,
         }
     }
 
-    fn next(&self, key: &AreaKey) -> (AreaKey, Next) {
+    fn next(&self, key: &AreaKey) -> Next {
         let mut state = lock(&self.state);
-        let key = state.effective_key(key);
         if state
             .entries
             .keys()
             .any(|cached| cached.scope == key.scope && cached.position() > key.position())
         {
-            return (key, Next::Uncached);
+            return Next::Uncached;
         }
         state.tick += 1;
         let tick = state.tick;
@@ -1012,11 +959,10 @@ impl TrustAreaCache {
             .retain(|cached, _| cached.scope != key.scope || cached.position() >= key.position());
         if let Some(slot) = state.entries.get_mut(&key) {
             slot.last_used = tick;
-            let next = match &slot.state {
+            return match &slot.state {
                 SlotState::Ready(area) => Next::Ready(Arc::clone(area)),
                 SlotState::Building { id, done } => Next::Wait(*id, done.clone()),
             };
-            return (key, next);
         }
         let (sender, receiver) = tokio::sync::watch::channel(None);
         state.entries.insert(
@@ -1040,7 +986,7 @@ impl TrustAreaCache {
             };
             state.entries.remove(&oldest);
         }
-        (key, Next::Start(tick, sender, receiver))
+        Next::Start(tick, sender, receiver)
     }
 
     /// Records the end of build `id` of `key`: kept when it succeeded, forgotten otherwise.
@@ -1102,23 +1048,21 @@ impl TrustAreaCache {
         open().await
     }
 
-    /// The sources kept for `scope` at its effective watermark (or `head` when per-scope
-    /// watermarks are not tracked for this tenant).
+    /// The sources kept for `scope` at `head`.
     pub(crate) fn sources(
         &self,
         scope: &SourcesScope,
         head: u64,
     ) -> Option<Arc<Vec<MembershipHandle>>> {
         let state = lock(&self.state);
-        let effective = state.effective_head(scope, head);
         state
             .sources
             .get(scope)
-            .filter(|(kept, _)| *kept == effective)
+            .filter(|(kept, _)| *kept == head)
             .map(|(_, sources)| Arc::clone(sources))
     }
 
-    /// Keeps `sources` of `scope` at its effective watermark unless a newer watermark is kept.
+    /// Keeps `sources` of `scope` at `head` unless those of a newer head are kept.
     pub(crate) fn keep_sources(
         &self,
         scope: SourcesScope,
@@ -1126,11 +1070,10 @@ impl TrustAreaCache {
         sources: Arc<Vec<MembershipHandle>>,
     ) {
         let mut state = lock(&self.state);
-        let effective = state.effective_head(&scope, head);
         match state.sources.get(&scope) {
-            Some((kept, _)) if *kept > effective => {}
+            Some((kept, _)) if *kept > head => {}
             _ => {
-                state.sources.insert(scope, (effective, sources));
+                state.sources.insert(scope, (head, sources));
             }
         }
     }
@@ -1166,86 +1109,3 @@ pub(crate) mod tests_support;
 #[cfg(test)]
 #[path = "trust_opinion_tests.rs"]
 mod tests;
-
-#[cfg(test)]
-mod scope_watermark_tests {
-    #![allow(clippy::unwrap_used)]
-
-    use super::*;
-    use crate::trust_evidence::{AreaSelection, map_area};
-    use crate::trust_release::trust_defaults;
-    use std::collections::BTreeSet;
-
-    #[tokio::test]
-    async fn per_scope_watermarks_prevent_app_b_writes_from_evicting_app_a() {
-        let cache = TrustAreaCache::with_capacity(8);
-        let tenant = TenantId::new("tenant-scope").unwrap();
-        let app_a = ApplicationId::new("app-a").unwrap();
-        let app_b = ApplicationId::new("app-b").unwrap();
-        let ctx_a = ContextId::new("ctx-a").unwrap();
-        let ctx_b = ContextId::new("ctx-b").unwrap();
-
-        let scope_a = (tenant.clone(), app_a.clone(), ctx_a.clone());
-        let scope_b = (tenant.clone(), app_b.clone(), ctx_b.clone());
-
-        cache.record_scope_watermark(scope_a.clone(), 5);
-        assert_eq!(cache.scope_watermark(&scope_a), Some(5));
-
-        let platform_a = MembershipHandle::new("a".repeat(32)).unwrap();
-        let make_area = |app: &ApplicationId, ctx: &ContextId, platform: &MembershipHandle| {
-            let excluded = BTreeSet::new();
-            let mapped = map_area(
-                &[],
-                None,
-                &AreaSelection {
-                    application: app,
-                    context: ctx,
-                    platform,
-                    anchors: vec![platform],
-                    verifiers: BTreeSet::from([platform]),
-                    excluded_sources: &excluded,
-                    cutoff: 1_000,
-                },
-            )
-            .unwrap();
-            Arc::new(build_area(mapped, &trust_defaults().unwrap().parameters, 1_000).unwrap())
-        };
-
-        let key_a_at_5 = AreaKey {
-            scope: AreaScope {
-                tenant: tenant.clone(),
-                application: app_a.clone(),
-                context: ctx_a.clone(),
-                governance: "ratahq-trust-defaults/1".to_owned(),
-            },
-            bucket: Some(0),
-            journal_head: 5,
-            excluded_sources: Vec::new(),
-            cross_app_sources: Vec::new(),
-        };
-        let built_a = make_area(&app_a, &ctx_a, &platform_a);
-        cache
-            .get_or_build(key_a_at_5.clone(), move || async move { Ok(built_a) })
-            .await
-            .unwrap();
-        assert_eq!(cache.builds(), 1);
-
-        // App B advances tenant journal head to 10.
-        cache.record_scope_watermark(scope_b, 10);
-
-        // App A queried with tenant journal head 10 still resolves to scope_a watermark 5:
-        // cache HIT, zero extra builds!
-        let mut key_a_at_10 = key_a_at_5;
-        key_a_at_10.journal_head = 10;
-        let built_a_unused = make_area(&app_a, &ctx_a, &platform_a);
-        cache
-            .get_or_build(key_a_at_10, move || async move { Ok(built_a_unused) })
-            .await
-            .unwrap();
-        assert_eq!(
-            cache.builds(),
-            1,
-            "App B write must not invalidate or rebuild App A's cached AreaGraph"
-        );
-    }
-}
