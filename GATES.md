@@ -1,5 +1,10 @@
 # Gates: RataHQ OKF 0.2 conceptual foundation
 
+> **This is a historical record.** It says what each gate checked on its own date, not what holds
+> today. Many scripts it names are deleted, among them the decision checkers and everything for
+> the standing-propagation research. To read or run one, check out commit `e2f0662`, the last commit
+> on `main` that has them all. What is checked today is listed in the [README](README.md).
+
 ## 2026-09-05 independent code audit
 
 This audit has its own evidence ledger at `audit/2026-09-05/GATES.md` and work contract at `audit/2026-09-05/PLAN.md`. Historical readiness checkboxes below are not evidence of this audit. Its remediation handoff closed 2026-09-08 (see [audit/README.md](audit/README.md)); this file is the OKF 0.2 conceptual-foundation gate ledger and stays at the root because checkers resolve it by path.
