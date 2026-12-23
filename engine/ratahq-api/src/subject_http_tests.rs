@@ -24,8 +24,8 @@ use crate::{
     consumer::{ConsumerAppState, consumer_router},
     peer::PeerAddress,
     test_support::{
-        MANAGEMENT_APPLICATION, PUBLIC_ISSUER, TENANT, assertion, command_request, config,
-        exchange_token, initialized_service_with_store_at, request, send,
+        MANAGEMENT_APPLICATION, OPERATOR, PUBLIC_ISSUER, TENANT, assertion, command_request,
+        config, exchange_token, initialized_service_with_store_at, request, send,
     },
 };
 
