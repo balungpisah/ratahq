@@ -6987,6 +6987,104 @@ mod tests {
         );
     }
 
+    /// Transitions stamped after the record expired are durable history like any other: they
+    /// redeliver as duplicates and rebuild to the same view, erasure and its tombstone included.
+    #[tokio::test]
+    async fn transitions_after_expiry_persist_redeliver_and_rebuild() {
+        const EXPIRED: u64 = 3_000;
+        let store = InMemoryStore::new();
+        let (signing, other) = (signing_key(1), signing_key(2));
+        let keys = registry(&[("actor-1", &signing), ("actor-2", &other)]);
+        let mut ledger =
+            DurableEvidenceLedger::open(store.clone(), keys.clone(), tenant(), clock_at(NOW))
+                .await
+                .unwrap();
+        let mut digests = Vec::new();
+        for n in 1..=2 {
+            let (wire, sig) = signed_event_wire(
+                &format!("event-{n}"),
+                "actor-1",
+                &format!("idem-{n}"),
+                &format!("fact-{n}"),
+                &signing,
+            );
+            digests.push(wire.content_digest.clone());
+            ledger.admit(default_submission(wire, sig)).await.unwrap();
+        }
+        drop(ledger);
+        let mut ledger =
+            DurableEvidenceLedger::open(store.clone(), keys.clone(), tenant(), clock_at(EXPIRED))
+                .await
+                .unwrap();
+        for (label, event, actor, signer, kind, expected) in [
+            (
+                "dispute",
+                1,
+                "actor-2",
+                &other,
+                TransitionKind::Dispute,
+                LifecycleStatus::Disputed,
+            ),
+            (
+                "withdraw",
+                1,
+                "actor-1",
+                &signing,
+                TransitionKind::Withdrawal,
+                LifecycleStatus::Withdrawn,
+            ),
+            (
+                "erase",
+                2,
+                "actor-2",
+                &other,
+                TransitionKind::Erasure,
+                LifecycleStatus::Erased,
+            ),
+        ] {
+            let (mut wire, _) = signed_transition_wire(
+                label,
+                actor,
+                &format!("idem-{label}"),
+                event_ref(&format!("event-{event}")),
+                kind,
+                &digests[event - 1],
+                signer,
+            );
+            (wire.content.occurred_at, wire.content.expires_at) = (EXPIRED - 10, EXPIRED + 1_000);
+            let bytes = serde_json::to_vec(&wire.content).unwrap();
+            let signature = signer.sign(&bytes).to_bytes();
+            wire.content_digest = sha256_hex(&bytes);
+            wire.signature_sha256 = sha256_hex(&signature);
+            let submission = transition_submission(wire, encode_hex(&signature));
+            assert_eq!(
+                ledger.submit_transition(submission.clone()).await.unwrap(),
+                expected,
+                "{label}"
+            );
+            let settled = ledger.view().clone();
+            assert_eq!(
+                ledger.submit_transition(submission).await.unwrap(),
+                expected,
+                "{label} redelivered"
+            );
+            assert_eq!(ledger.view(), &settled);
+        }
+        assert!(matches!(
+            store
+                .get_evidence_record("tenant-1", "typed-interaction-event", "event-2")
+                .await
+                .unwrap()
+                .unwrap()
+                .payload,
+            EvidencePayload::Erased { .. }
+        ));
+        let reopened = DurableEvidenceLedger::open(store, keys, tenant(), clock_at(EXPIRED))
+            .await
+            .unwrap();
+        assert_eq!(reopened.view(), ledger.view());
+    }
+
     /// C-C: a tombstoned record whose authoritative erasure transition was deleted out from
     /// under it must not rebuild as Active. The surviving journal event and the Erased row both
     /// contradict the missing row, and the rebuild refuses rather than resurrecting.

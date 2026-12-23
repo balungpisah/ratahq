@@ -406,7 +406,10 @@ The answer is `{"result": {...}}` with the record reference, content digest, out
 names the transition id and the target's resulting `lifecycle_status`. A transition obeys the
 ledger's actor rule (correction, withdrawal and re-entry by the record's actor; dispute by any
 member; appeal, revocation and erasure by another member) and state machine, refused with
-`409 evidence-transition-forbidden`. A target that does not exist, a target another application
+`409 evidence-transition-forbidden`. A record's `expires_at` ends its validity period, not the
+right to contest or repair it: an expired record can still be disputed, appealed, corrected,
+withdrawn, revoked and erased under the same rules. Only its re-entry is refused, with `422
+evidence-record-invalid`. A target that does not exist, a target another application
 stored, and a record the operator signed are refused alike with `404 evidence-record-not-found`;
 so are the assessment and outcome a resolution names. Contract and field-class
 refusals are `422 evidence-record-invalid`; ledger or store unavailability is `503
