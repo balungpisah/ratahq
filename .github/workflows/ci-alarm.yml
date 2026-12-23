@@ -1,9 +1,9 @@
 # CI alarm: make failures and stuck queues scream instead of sitting quietly red.
 #
 # Verification was failing from 2026-09-03 to 2026-09-07 and nobody was told. This workflow is
-# the voice. It runs independently on a GitHub-hosted Ubuntu 24.04 runner, so an unavailable
-# Symbolic pool can still produce a signal. It reads CI state with the built-in token and sends
-# Telegram messages with two repository secrets, and runs no repository code beyond this file.
+# the voice. It reads CI state with the built-in token and sends Telegram messages with two
+# repository secrets, and runs no repository code beyond this file. A cancelled run is not a
+# failure: a newer push to the same pull request replaces it.
 # There is nothing for a pull request to poison.
 #
 # Secrets (Settings → Secrets and variables → Actions):
@@ -50,7 +50,7 @@ jobs:
   scream-on-failure:
     if: >-
       github.event_name == 'workflow_run' &&
-      contains(fromJSON('["failure","cancelled","timed_out"]'), github.event.workflow_run.conclusion)
+      contains(fromJSON('["failure","timed_out","startup_failure"]'), github.event.workflow_run.conclusion)
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

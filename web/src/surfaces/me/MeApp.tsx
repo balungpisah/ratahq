@@ -1,6 +1,13 @@
 import { useCallback, useEffect, useState } from "react";
 import { AgentStatusPill } from "../../lib/agent-bridge";
 import { apiFetch, formatProblemSummary } from "../../lib/api";
+import {
+  named,
+  pathSegment,
+  type PreparedRequest,
+  type PrepareRequest,
+  type UnpreparedRequest,
+} from "../../lib/confirmed-request";
 import { newIdempotencyKey } from "../../crypto/signing";
 import {
   Badge,
@@ -96,6 +103,7 @@ const URL_OUTCOMES: Record<string, Record<string, string>> = {
     "add-passkey": "Confirmed. Name the new passkey and create it (for five minutes).",
     "remove-passkey": "Confirmed. You can now remove a passkey (for five minutes).",
     "cancel-passkey-removal": "Confirmed. You can now keep the passkey (for five minutes).",
+    "create-grant": "Confirmed. You can now create one presentation grant (for five minutes).",
     failed: "Confirmation could not be completed. Nothing was changed.",
   },
   link: {
@@ -215,11 +223,6 @@ export function MeApp() {
 
   const steppedUpFor = (action: string): boolean => {
     if (!session || session.step_up_action !== action) return false;
-    return (session.step_up_expires_at_unix_seconds ?? 0) * 1000 > Date.now();
-  };
-
-  const steppedUpAny = (): boolean => {
-    if (!session?.step_up_action || session.step_up_action.includes("passkey")) return false;
     return (session.step_up_expires_at_unix_seconds ?? 0) * 1000 > Date.now();
   };
 
@@ -374,76 +377,175 @@ export function MeApp() {
     }
   };
 
-  const handleAcceptClaim = async () => {
-    const token = claimToken.trim();
-    if (!token) {
-      say("Enter a claim token issued by the platform.", "warn");
-      return;
+  const cannotSend = (problem: string): UnpreparedRequest => ({
+    problem,
+    show: () => say(problem, "warn"),
+  });
+
+  const subjectRequest = (
+    summary: string,
+    path: string,
+    body?: Record<string, unknown>,
+    onDone?: (answer: Record<string, unknown>) => void,
+  ): PreparedRequest => ({
+    summary,
+    path,
+    body,
+    send: async () => {
+      const answer = await act(path, body);
+      if (answer) onDone?.(answer);
+    },
+  });
+
+  /** A protected action is confirmed first, the way [`confirm`] does it, and does nothing else. */
+  const stepUpRequest = (action: string, before: string): PreparedRequest | UnpreparedRequest => {
+    if (passkeysUnread) {
+      return cannotSend("Your passkeys could not be read. Reload the page and try again.");
     }
-    setClaimToken("");
-    const answer = await act("/api/v1/subject/claims/accept", { claim_token: token });
-    if (answer) say("Membership claimed and linked to your RataHQ identity.", "ok");
+    if (passkeys?.length) {
+      return {
+        summary: `Asks for your passkey first; it does not yet ${before}`,
+        path: "/api/v1/subject/passkeys/confirmation/start",
+        body: { action },
+        send: () => confirm(action),
+      };
+    }
+    const path = "/api/v1/subject/step-up";
+    const body = { route: routeId.trim(), action };
+    return {
+      summary: `Sends you to sign in again first; it does not yet ${before}`,
+      path,
+      body,
+      send: () => beginRedirectFlow(path, body, true),
+    };
   };
 
-  const handleCreateGrant = async () => {
-    if (!steppedUpAny()) {
-      await confirm("link");
-      return;
+  const acceptClaimRequest: PrepareRequest = () => {
+    const token = claimToken.trim();
+    if (!token) return cannotSend("Enter a claim token issued by the platform.");
+    const request = subjectRequest(
+      "Links the membership this claim token was issued for to your RataHQ identity",
+      "/api/v1/subject/claims/accept",
+      { claim_token: token },
+      () => say("Membership claimed and linked to your RataHQ identity.", "ok"),
+    );
+    return {
+      ...request,
+      send: () => {
+        setClaimToken("");
+        return request.send();
+      },
+    };
+  };
+
+  const createGrantRequest: PrepareRequest = () => {
+    if (!steppedUpFor("create-grant")) {
+      return stepUpRequest("create-grant", "create a presentation grant");
     }
     const start = Number.parseInt(grantStart, 10);
     const end = Number.parseInt(grantEnd, 10);
-    if (!grantId.trim() || !grantRecipient.trim() || !Number.isFinite(start) || !Number.isFinite(end)) {
-      say("Complete Grant ID, Recipient, and valid Unix period bounds.", "warn");
-      return;
+    const id = grantId.trim();
+    const recipient = grantRecipient.trim();
+    if (!id || !recipient || !Number.isFinite(start) || !Number.isFinite(end)) {
+      return cannotSend("Complete Grant ID, Recipient, and valid Unix period bounds.");
     }
-    const answer = await act("/api/v1/subject/grants", {
-      owner_presentation_grant_id: grantId.trim(),
-      purpose: grantPurpose,
-      recipient: grantRecipient.trim(),
-      period: { starts_at_unix_seconds: start, ends_at_unix_seconds: end },
-      expected_consent_revision: consentRevision,
-    });
-    if (answer) {
-      say(`Created presentation grant ${grantId.trim()}.`, "ok");
-      setGrantId("");
-      setGrantRecipient("");
-    }
+    return subjectRequest(
+      `Creates presentation grant ${named(id)} for recipient ${named(recipient)} and purpose ${named(grantPurpose)}`,
+      "/api/v1/subject/grants",
+      {
+        owner_presentation_grant_id: id,
+        purpose: grantPurpose,
+        recipient,
+        period: { starts_at_unix_seconds: start, ends_at_unix_seconds: end },
+        expected_consent_revision: consentRevision,
+      },
+      () => {
+        say(`Created presentation grant ${id}.`, "ok");
+        setGrantId("");
+        setGrantRecipient("");
+      },
+    );
   };
 
-  const handleWithdrawGrant = async (id: string) => {
-    const answer = await act(`/api/v1/subject/grants/${encodeURIComponent(id)}/withdraw`, {
-      expected_consent_revision: consentRevision,
-    });
-    if (answer) say(`Withdrew presentation grant ${id}.`, "ok");
-  };
+  const withdrawGrantRequest =
+    (id: string): PrepareRequest =>
+    () =>
+      subjectRequest(
+        `Revokes owner presentation grant ${id}`,
+        `/api/v1/subject/grants/${encodeURIComponent(id)}/withdraw`,
+        { expected_consent_revision: consentRevision },
+        () => say(`Withdrew presentation grant ${id}.`, "ok"),
+      );
 
-  const handleContestClaim = async (id: string, reasonText = "subject-direct-contestation") => {
-    const target = id.trim();
-    if (!target) {
-      say("Enter a claim ID to contest.", "warn");
-      return;
-    }
-    const answer = await act(`/api/v1/subject/claims/${encodeURIComponent(target)}/contest`, {
-      reason: reasonText.trim() || "subject-direct-contestation",
-    });
-    if (answer) {
-      say(`Dispute recorded directly for claim ${target}.`, "ok");
-      setContestClaimId("");
-    }
-  };
+  const contestRequest =
+    (id: string, reasonText = "subject-direct-contestation"): PrepareRequest =>
+    () => {
+      const target = id.trim();
+      if (!target) return cannotSend("Enter a claim ID to contest.");
+      return subjectRequest(
+        `Files a formal dispute on claim ${named(target)}`,
+        `/api/v1/subject/claims/${pathSegment(target)}/contest`,
+        { reason: reasonText.trim() || "subject-direct-contestation" },
+        () => {
+          say(`Dispute recorded directly for claim ${target}.`, "ok");
+          setContestClaimId("");
+        },
+      );
+    };
 
-  const handleGenerateRecoveryCodes = async () => {
+  const recoveryCodesRequest: PrepareRequest = () => {
     if (!steppedUpFor("recovery-codes")) {
-      await confirm("recovery-codes");
-      return;
+      return stepUpRequest("recovery-codes", "generate new recovery codes");
     }
-    const answer = await act<{ result?: { codes?: string[] } }>("/api/v1/subject/recovery-codes");
-    const codes = answer?.result?.codes ?? [];
-    setGeneratedCodes(codes);
-    if (codes.length > 0) {
-      say("New recovery codes generated. Store them safely — they are shown only once.", "ok");
-    }
+    return subjectRequest(
+      "Generates new one-time recovery codes (replaces any previous set)",
+      "/api/v1/subject/recovery-codes",
+      undefined,
+      (answer) => {
+        const codes = (answer.result as { codes?: string[] } | undefined)?.codes ?? [];
+        setGeneratedCodes(codes);
+        if (codes.length > 0) {
+          say("New recovery codes generated. Store them safely — they are shown only once.", "ok");
+        }
+      },
+    );
   };
+
+  const unlinkRequest =
+    (binding: SubjectBinding): PrepareRequest =>
+    () =>
+      steppedUpFor("unlink")
+        ? subjectRequest(
+            `Removes sign-in method ${binding.issuer}, ${named(binding.binding_ref)} (${binding.unlink_consequence})`,
+            "/api/v1/subject/bindings/unlink",
+            {
+              binding_ref: binding.binding_ref,
+              acknowledged_consequence: binding.unlink_consequence,
+            },
+          )
+        : stepUpRequest("unlink", `remove sign-in method ${binding.issuer}, ${named(binding.binding_ref)}`);
+
+  const leaveRequest: PrepareRequest = () =>
+    steppedUpFor("leave")
+      ? subjectRequest(
+          "Ends every session and sign-in method of this membership",
+          "/api/v1/subject/memberships/current/leave",
+        )
+      : stepUpRequest("leave", "leave this membership");
+
+  const closeDepartureRequest: PrepareRequest = () =>
+    steppedUpFor("leave")
+      ? subjectRequest(
+          "Permanently terminates this membership (cannot be undone)",
+          "/api/v1/subject/memberships/current/close-departure",
+        )
+      : stepUpRequest("leave", "close this departure permanently");
+
+  const stopRecoveryRequest: PrepareRequest = () =>
+    subjectRequest(
+      "Stops the active account recovery so it can never complete",
+      "/api/v1/subject/recovery/contest",
+    );
 
   const handleSignOut = async () => {
     if (!session) return;
@@ -539,8 +641,7 @@ export function MeApp() {
                     <Button
                       variant="danger"
                       size="sm"
-                      data-agent-confirm="Stops the active account recovery so it can never complete"
-                      onPress={() => void act("/api/v1/subject/recovery/contest")}
+                      request={stopRecoveryRequest}
                     >
                       Stop recovery
                     </Button>
@@ -734,8 +835,7 @@ export function MeApp() {
                               <Button
                                 size="sm"
                                 variant="danger"
-                                data-agent-confirm={`Files a formal dispute on claim ${claim.claim_id}`}
-                                onPress={() => void handleContestClaim(claim.claim_id)}
+                                request={contestRequest(claim.claim_id)}
                               >
                                 Contest claim {claim.claim_id.slice(0, 8)}
                               </Button>
@@ -775,8 +875,7 @@ export function MeApp() {
                 <Button
                   variant="primary"
                   disabled={!session}
-                  data-agent-confirm="Links this application membership to your RataHQ identity"
-                  onPress={() => void handleAcceptClaim()}
+                  request={acceptClaimRequest}
                 >
                   Accept claim link
                 </Button>
@@ -830,17 +929,7 @@ export function MeApp() {
                       <Button
                         size="sm"
                         variant="danger"
-                        data-agent-confirm={`Removes sign-in method ${b.issuer} (${b.unlink_consequence})`}
-                        onPress={async () => {
-                          if (!steppedUpFor("unlink")) {
-                            await confirm("unlink");
-                            return;
-                          }
-                          await act("/api/v1/subject/bindings/unlink", {
-                            binding_ref: b.binding_ref,
-                            acknowledged_consequence: b.unlink_consequence,
-                          });
-                        }}
+                        request={unlinkRequest(b)}
                       >
                         Remove {b.issuer}
                       </Button>
@@ -918,8 +1007,7 @@ export function MeApp() {
                 <Button
                   variant="primary"
                   disabled={!session}
-                  data-agent-confirm="Creates an owner presentation grant authorizing this recipient and period"
-                  onPress={() => void handleCreateGrant()}
+                  request={createGrantRequest}
                 >
                   Create presentation grant
                 </Button>
@@ -946,8 +1034,7 @@ export function MeApp() {
                       <Button
                         size="sm"
                         variant="danger"
-                        data-agent-confirm={`Revokes owner presentation grant ${g.grant_id}`}
-                        onPress={() => void handleWithdrawGrant(g.grant_id)}
+                        request={withdrawGrantRequest(g.grant_id)}
                       >
                         Revoke {g.grant_id}
                       </Button>
@@ -987,8 +1074,7 @@ export function MeApp() {
                 <Button
                   variant="danger"
                   disabled={!session}
-                  data-agent-confirm="Files a formal dispute on this claim"
-                  onPress={() => void handleContestClaim(contestClaimId, contestReason)}
+                  request={contestRequest(contestClaimId, contestReason)}
                 >
                   File direct dispute
                 </Button>
@@ -1007,8 +1093,7 @@ export function MeApp() {
                 <Button
                   variant="primary"
                   disabled={!session}
-                  data-agent-confirm="Generates new one-time recovery codes (replaces any previous set)"
-                  onPress={() => void handleGenerateRecoveryCodes()}
+                  request={recoveryCodesRequest}
                 >
                   Generate recovery codes
                 </Button>
@@ -1039,28 +1124,14 @@ export function MeApp() {
                 <div className="row">
                   <Button
                     variant="danger"
-                    data-agent-confirm="Ends every session and sign-in method of this membership"
-                    onPress={async () => {
-                      if (!steppedUpFor("leave")) {
-                        await confirm("leave");
-                        return;
-                      }
-                      await act("/api/v1/subject/memberships/current/leave");
-                    }}
+                    request={leaveRequest}
                   >
                     Leave this membership
                   </Button>
                   {session.class === "departure" ? (
                     <Button
                       variant="danger"
-                      data-agent-confirm="Permanently terminates this membership (cannot be undone)"
-                      onPress={async () => {
-                        if (!steppedUpFor("leave")) {
-                          await confirm("leave");
-                          return;
-                        }
-                        await act("/api/v1/subject/memberships/current/close-departure");
-                      }}
+                      request={closeDepartureRequest}
                     >
                       Close departure permanently
                     </Button>

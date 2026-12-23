@@ -175,7 +175,7 @@ describe("Passkeys on the person's page", () => {
   it.each([
     [/Memberships/, "Link another account", "link"],
     [/Memberships/, "Remove https://idp.example", "unlink"],
-    [/Presentation Grants/, "Create presentation grant", "link"],
+    [/Presentation Grants/, "Create presentation grant", "create-grant"],
     [/Recovery Codes/, "Generate recovery codes", "recovery-codes"],
     [/Recovery Codes/, "Leave this membership", "leave"],
   ])("confirms with the passkey: %s %s", async (tab, button, action) => {

@@ -1,8 +1,9 @@
 name: Release image
 
-# Builds the locked release image, pushes it to GHCR by digest, attaches a BuildKit SBOM and
-# SLSA provenance attestation, signs the digest with Sigstore keyless signing, scans it, verifies
-# the signature it just produced, and records the resulting digest packet as a workflow artifact.
+# Builds the locked release image from a commit whose Verification run passed on `main`, pushes it
+# to GHCR by digest only, with a BuildKit SBOM and SLSA provenance attestation, and scans it. Only
+# an image that passes the scan is signed (Sigstore keyless) and then given its tags. The resulting
+# digest packet is recorded as a workflow artifact.
 #
 # The digest recorded here is the only identifier a deployment may pin. Tags are convenience
 # names; `deploy/kubernetes/ratahq.yaml` and the Compose stack must reference
@@ -13,8 +14,8 @@ name: Release image
 # processes can reach release signing, and only this job holds `packages: write` / `id-token: write`.
 #
 # Sigstore keyless signing writes the signing identity (this repository and workflow) and the
-# image digest to the public Rekor transparency log. That is a governance decision for a private
-# repository; switch to a custody-held key (`cosign sign --key`) if the release owners refuse it.
+# image digest to the public Rekor transparency log. Switch to a custody-held key
+# (`cosign sign --key`) if the release owners refuse that.
 
 # Release candidates are deliberate: a `v*` tag or a manual dispatch. Ordinary pushes to `main`
 # must not publish signed images, or the Rekor log fills with digests nobody intends to deploy.
@@ -41,6 +42,7 @@ jobs:
       (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
     permissions:
+      actions: read
       contents: read
       packages: write
       id-token: write
@@ -86,6 +88,19 @@ jobs:
             exit 1
           }
 
+      - name: Require a passed Verification run on main for this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          passed=$(gh api --method GET \
+            "repos/$GITHUB_REPOSITORY/actions/workflows/verification.yml/runs" \
+            -f head_sha="$GITHUB_SHA" -f branch=main -f status=success \
+            --jq '[.workflow_runs[] | select(.event != "pull_request")] | length')
+          if [ "$passed" -lt 1 ]; then
+            echo "Verification has not passed on main for $GITHUB_SHA" >&2
+            exit 1
+          fi
+
       - name: Set up BuildKit
         uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4
 
@@ -113,8 +128,7 @@ jobs:
           context: .
           file: Dockerfile
           target: runtime
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
           labels: ${{ steps.meta.outputs.labels }}
           provenance: mode=max
           sbom: true
@@ -136,6 +150,17 @@ jobs:
           docker buildx imagetools inspect "$IMAGE@${{ steps.build.outputs.digest }}" \
             --format '{{ json .Provenance }}' | jq -e 'if type == "object" then (.SLSA // .[]?.SLSA) != null else false end' >/dev/null
 
+      - name: Scan the pushed image for known vulnerabilities
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ env.IMAGE }}@${{ steps.build.outputs.digest }}
+          format: json
+          output: trivy-report.json
+          exit-code: "1"
+          ignore-unfixed: true
+          severity: CRITICAL,HIGH
+          vuln-type: os,library
+
       - name: Install cosign
         uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
 
@@ -151,16 +176,22 @@ jobs:
             --certificate-identity-regexp "^https://github.com/${{ github.repository }}/\.github/workflows/release-image\.yml@" \
             "$IMAGE@${{ steps.build.outputs.digest }}" >cosign-verify.json
 
-      - name: Scan the pushed image for known vulnerabilities
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        with:
-          image-ref: ${{ env.IMAGE }}@${{ steps.build.outputs.digest }}
-          format: json
-          output: trivy-report.json
-          exit-code: "1"
-          ignore-unfixed: true
-          severity: CRITICAL,HIGH
-          vuln-type: os,library
+      # The tags are the last thing published, so a tag never names an unscanned or unsigned image.
+      - name: Tag the scanned and signed digest
+        id: tag
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          digest="${{ steps.build.outputs.digest }}"
+          while IFS= read -r tag; do
+            [ -n "$tag" ] || continue
+            docker buildx imagetools create --tag "$tag" "$IMAGE@$digest"
+            tagged=$(docker buildx imagetools inspect "$tag" --format '{{ .Manifest.Digest }}')
+            if [ "$tagged" != "$digest" ]; then
+              echo "$tag names $tagged, not $digest" >&2
+              exit 1
+            fi
+          done <<<"$TAGS"
 
       - name: Record the release digest packet
         if: always()
@@ -170,7 +201,7 @@ jobs:
           jq -n \
             --arg image "$IMAGE" \
             --arg digest "${{ steps.build.outputs.digest }}" \
-            --arg tags "${{ steps.meta.outputs.tags }}" \
+            --arg tags "${{ steps.tag.outcome == 'success' && steps.meta.outputs.tags || '' }}" \
             --arg commit "${{ github.sha }}" \
             --arg ref "${{ github.ref }}" \
             --arg run "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \

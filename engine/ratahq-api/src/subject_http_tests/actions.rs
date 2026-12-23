@@ -17,6 +17,7 @@ mod journey;
 mod passkeys;
 mod person_controls;
 mod recovery;
+mod served_page;
 
 const LEFT: &str = "subject-left";
 
@@ -1104,6 +1105,94 @@ async fn the_self_view_shows_only_the_signed_in_membership_and_marks_confidentia
         assert!(!text.contains(forbidden), "{forbidden} in {text}");
     }
     assert_eq!(all_history(&world).await, before_second_read);
+}
+
+#[tokio::test]
+async fn the_self_view_pages_through_its_own_claims_and_refuses_any_other_cursor() {
+    let world = world().await;
+    let (bob_handle, bob_invitation) = world.invitations[0].clone();
+    let at = world.clock.load(Ordering::SeqCst);
+    let (dave_handle, _) =
+        provision(&mut *world.service.lock().await, APP, "subject-dave", at).await;
+    for (id, handle) in [
+        ("claim-1", &bob_handle),
+        ("claim-dave", &dave_handle),
+        ("claim-2", &bob_handle),
+        ("claim-3", &bob_handle),
+    ] {
+        submit(
+            &world,
+            claim(id, handle, at, ContributionSensitivity::MemberVisible),
+        )
+        .await;
+    }
+    let bob = signed_in(&world, APP, &bob_invitation).await;
+    // From here on, a read that touches the other person's claim cannot succeed.
+    world
+        .store
+        .damage_contribution_record_for_test(
+            &ratahq_engine::OperatorPrincipal::new(OPERATOR).unwrap(),
+            &format!("{TENANT}\u{1f}{APP}\u{1f}claim-dave"),
+        )
+        .unwrap();
+    let page = |query: String| {
+        let (world, bob) = (&world, &bob);
+        async move {
+            let path = format!("/api/v1/subject/record?{query}");
+            let (status, _, body) = subject_call(world, "GET", &path, bob, None, None, None).await;
+            (status, body)
+        }
+    };
+    let mut seen = Vec::new();
+    let mut query = "limit=1".to_owned();
+    loop {
+        let (status, body) = page(query).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let projection = &body["memberships"][0]["projection"];
+        for claim in projection["claims"].as_array().unwrap() {
+            seen.push(claim["claim_id"].as_str().unwrap().to_owned());
+        }
+        assert!(seen.len() <= 3, "{seen:?}");
+        let Some(cursor) = projection["next_cursor"].as_str() else {
+            break;
+        };
+        query = format!("limit=1&after_claim_id={cursor}");
+    }
+    assert_eq!(seen, ["claim-3", "claim-2", "claim-1"]);
+    // Neither a claim that does not exist nor a cursor of another shape continues anything.
+    for cursor in ["claim-unknown", "claim-1%1Fx", ""] {
+        let (status, body) = page(format!("after_claim_id={cursor}")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{cursor}: {body}");
+        assert_eq!(body["code"], "malformed-request", "{cursor}");
+    }
+}
+
+#[tokio::test]
+async fn the_self_view_refuses_another_persons_claim_like_an_unknown_one() {
+    let world = world().await;
+    let (_, bob_invitation) = world.invitations[0].clone();
+    let at = world.clock.load(Ordering::SeqCst);
+    let (dave_handle, _) =
+        provision(&mut *world.service.lock().await, APP, "subject-dave", at).await;
+    submit(
+        &world,
+        claim(
+            "claim-dave",
+            &dave_handle,
+            at,
+            ContributionSensitivity::MemberVisible,
+        ),
+    )
+    .await;
+    let bob = signed_in(&world, APP, &bob_invitation).await;
+    let mut answers = Vec::new();
+    for cursor in ["claim-dave", "claim-unknown"] {
+        let path = format!("/api/v1/subject/record?after_claim_id={cursor}");
+        let (status, _, body) = subject_call(&world, "GET", &path, &bob, None, None, None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{cursor}: {body}");
+        answers.push((body["code"].clone(), body["detail"].clone()));
+    }
+    assert_eq!(answers[0], answers[1]);
 }
 
 #[tokio::test]

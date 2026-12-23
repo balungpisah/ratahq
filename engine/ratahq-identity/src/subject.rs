@@ -42,6 +42,8 @@ pub enum StepUpAction {
     RemovePasskey,
     /// Cancel a removal that has not taken effect.
     CancelPasskeyRemoval,
+    /// Create one presentation grant on the session's membership.
+    CreateGrant,
 }
 
 impl StepUpAction {
@@ -54,15 +56,8 @@ impl StepUpAction {
             Self::AddPasskey => "add-passkey",
             Self::RemovePasskey => "remove-passkey",
             Self::CancelPasskeyRemoval => "cancel-passkey-removal",
+            Self::CreateGrant => "create-grant",
         }
-    }
-
-    /// Whether the action changes the account's passkeys. Its step-up serves nothing else.
-    pub fn is_about_passkeys(self) -> bool {
-        matches!(
-            self,
-            Self::AddPasskey | Self::RemovePasskey | Self::CancelPasskeyRemoval
-        )
     }
 
     pub fn from_token(token: &str) -> Option<Self> {
@@ -74,6 +69,7 @@ impl StepUpAction {
             "add-passkey" => Some(Self::AddPasskey),
             "remove-passkey" => Some(Self::RemovePasskey),
             "cancel-passkey-removal" => Some(Self::CancelPasskeyRemoval),
+            "create-grant" => Some(Self::CreateGrant),
             _ => None,
         }
     }

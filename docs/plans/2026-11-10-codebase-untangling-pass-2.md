@@ -1,6 +1,7 @@
 # Codebase untangling, pass 2 — 2026-11-10
 
-Status: IN PROGRESS. This file is the decision log. Update the wave table as work lands.
+Status: closed. This file is a decision log, last updated on 2026-11-11; its wave table does not
+show later work. [Architecture](../architecture.md) describes the code as it is.
 
 Pass 1 (`2026-11-10-codebase-untangling.md`, D1–D14) was structural only and landed in `c70cb53`.
 Pass 2 goes deeper, with the owner's stated priority: calculation completeness, correctness and

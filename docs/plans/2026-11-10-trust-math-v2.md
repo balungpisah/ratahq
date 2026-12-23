@@ -183,8 +183,8 @@ Published decimals (grid `10^-d`): `R` rounded down, `N` rounded up, `E` and `L`
 rounded up — the direction that claims less trust.
 
 Required test: on generated small inputs the `Interval64` result encloses the `Rational` result for
-every published quantity, and the chain in `Rational` mode reproduces the experiment oracle's node
-values on an equivalent manifest (independent implementation).
+every published quantity, and the chain in `Rational` mode reproduces fixed vectors computed by an
+independent implementation.
 
 ## 8. Certified Beta quantile (also used by the reliability derivation)
 

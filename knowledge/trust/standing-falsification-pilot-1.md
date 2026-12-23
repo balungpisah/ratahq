@@ -16,6 +16,8 @@ evidence_level: reasoned
 
 # Standing falsification pilot 1
 
+> **Historical, 2026-12-24.** The code, fixtures, commands and evidence files this card names were removed from the repository together with the rejected candidate. They remain in git history up to commit `e7e885c`. No command below can be run from a current checkout.
+
 > **Superseded for production, 2026-11-10.** The production-target disposition this card states as current (direct evidence/no propagation) was replaced on 2026-11-10 by the owner's written [live trust risk acceptance](live-trust-risk-acceptance-2026-11-10.md): RataHQ serves live trust opinions computed by [evidence-flow trust](evidence-flow-trust.md), a different method under governed releases. This pilot's rejection of `ContextualTypedLipschiTrust-Exp-1` stands and is one of the two campaigns the owner was told about.
 
 `RataHQ-Standing-Falsification-Pilot-1` is the first executed held-out synthetic mechanism pilot for `ContextualTypedLipschiTrust-Exp-1`. It is rejection evidence for one frozen experimental pair, not validation of standing, trust, attack resistance, people, communities or a production surface.
