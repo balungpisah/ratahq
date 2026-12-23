@@ -86,7 +86,6 @@ fn application_wire(application: &str, tenant: &str, credential: &str) -> Applic
         effective_policy_version: PolicyVersion(1),
         lifecycle_state: ApplicationLifecycleState::Proposed,
         credential_references: BTreeSet::from([CredentialReference::new(credential).unwrap()]),
-        predecessor: None,
     }
 }
 
@@ -646,6 +645,21 @@ async fn management_lifecycle_rotates_and_revokes_durably() {
                 claim_command("revoked-token", "claim-revoked-token", &subject),
                 NOW
             )
+            .await,
+        Err(ServiceError::ClientAuth(_))
+    ));
+    let disabled_assertion = jwt(CONSUMER_CLIENT, "consumer-key-v2", 13, "key-after-disable");
+    assert!(matches!(
+        service
+            .commit(|service| service.exchange_client_assertion(
+                ClientAssertionRequest {
+                    client_id: CONSUMER_CLIENT,
+                    client_assertion_type: CLIENT_ASSERTION_TYPE,
+                    client_assertion: &disabled_assertion,
+                },
+                TokenEntropy::from_csprng([75; 32]).unwrap(),
+                NOW,
+            ))
             .await,
         Err(ServiceError::ClientAuth(_))
     ));

@@ -616,7 +616,6 @@ mod tests {
             effective_policy_version: PolicyVersion(1),
             lifecycle_state: ApplicationLifecycleState::Proposed,
             credential_references: BTreeSet::from([credential.clone()]),
-            predecessor: None,
         })
         .unwrap();
         GenesisRegistryPlan::new(

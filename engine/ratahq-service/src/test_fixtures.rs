@@ -100,7 +100,6 @@ pub(crate) fn plan() -> GenesisRegistryPlan {
         effective_policy_version: PolicyVersion(1),
         lifecycle_state: ApplicationLifecycleState::Proposed,
         credential_references: BTreeSet::from([credential.clone()]),
-        predecessor: None,
     })
     .unwrap();
     GenesisRegistryPlan::new(
@@ -161,7 +160,6 @@ pub(crate) fn initial_management_authority() -> InitialManagementAuthority {
             "credential-consumer-write-path",
         )
         .unwrap()]),
-        predecessor: None,
     };
     InitialManagementAuthority {
         registration: RegisteredWorkloadClient {

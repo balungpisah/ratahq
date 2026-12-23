@@ -464,7 +464,7 @@ impl RataHqService {
                     },
                 )?;
             }
-            Some(ApplicationLifecycleState::Active | ApplicationLifecycleState::Restricted) => {}
+            Some(ApplicationLifecycleState::Active) => {}
             _ => {
                 return consumer_refusal(
                     "application-not-active",

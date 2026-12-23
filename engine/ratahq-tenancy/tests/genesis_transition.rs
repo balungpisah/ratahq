@@ -19,7 +19,7 @@ use ratahq_tenancy::{
         QuotaProfile, QuotaProfileWire, TenantRecord, TenantRecordWire,
     },
     registry::{
-        APPLICATION_ROWS, CREDENTIAL_EPOCH_ROWS, META_ROWS, RegisterApplication, RegistryLoader,
+        APPLICATION_ROWS, CREDENTIAL_ROWS, META_ROWS, RegisterApplication, RegistryLoader,
         TENANT_ROWS, TransitionApplication,
     },
 };
@@ -88,7 +88,6 @@ fn management_application(
         effective_policy_version: PolicyVersion(1),
         lifecycle_state: state,
         credential_references,
-        predecessor: None,
     })
     .unwrap()
 }
@@ -540,7 +539,7 @@ fn genesis_disposition_survives_and_revalidates_restore() {
     // No meta row: a non-empty registry that records no genesis.
     assert!(refused(load(&without(&rows, META_ROWS))));
 
-    assert!(refused(load(&without(&rows, CREDENTIAL_EPOCH_ROWS))));
+    assert!(refused(load(&without(&rows, CREDENTIAL_ROWS))));
 
     let contradictory_plan = plan("Contradictory management");
     let contradictory_digest = contradictory_plan.canonical_digest().unwrap();
@@ -587,15 +586,9 @@ fn a_renewed_genesis_credential_restores_and_a_shortened_one_does_not() {
             .credential_expires_at(),
         Some(UnixSeconds(4_500))
     );
-    let epoch_key = rows
-        .iter()
-        .find(|row| row.collection == CREDENTIAL_EPOCH_ROWS)
-        .unwrap()
-        .key
-        .clone();
     for end in [json!(4_499), Value::Null] {
-        let changed = patched(&rows, CREDENTIAL_EPOCH_ROWS, &epoch_key, |epoch| {
-            epoch["expires_at"] = end.clone();
+        let changed = patched(&rows, CREDENTIAL_ROWS, application.as_str(), |credential| {
+            credential["expires_at"] = end.clone();
         });
         assert!(refused(load(&changed)), "{end}");
     }
@@ -742,12 +735,14 @@ fn genesis_digest_covers_every_plan_field_and_is_canonical() {
             "/application/credential_references",
             json!(["custody-slot"]),
         ),
-        ("/application/predecessor", json!("prior-management-app")),
     ] {
         let mut invalid = base_value.clone();
         *invalid.pointer_mut(pointer).unwrap() = replacement;
         assert!(serde_json::from_value::<GenesisRegistryPlan>(invalid).is_err());
     }
+    let mut unknown_field = base_value.clone();
+    unknown_field["application"]["predecessor"] = json!("prior-management-app");
+    assert!(serde_json::from_value::<GenesisRegistryPlan>(unknown_field).is_err());
 
     let mut ordered = base_value.clone();
     ordered["application"]["accountable_contacts"] = json!(["contact-a", "contact-z"]);
@@ -833,16 +828,34 @@ fn genesis_restore_matrix_handles_fresh_completed_and_evolved_states() {
             actor_role: ADMIN,
         })
         .unwrap();
-    for (to, at) in [
-        (ApplicationLifecycleState::Decommissioning, 3_000),
-        (ApplicationLifecycleState::Tombstoned, 3_001),
+    let management = ApplicationId::new("management-application").unwrap();
+    for (to, approvals, at) in [
+        (
+            ApplicationLifecycleState::InReview,
+            RecordedApprovals::none(),
+            3_000,
+        ),
+        (
+            ApplicationLifecycleState::Active,
+            RecordedApprovals::new(vec![
+                ApprovalReference::new("approval-one").unwrap(),
+                ApprovalReference::new("approval-two").unwrap(),
+            ])
+            .unwrap(),
+            3_001,
+        ),
+        (
+            ApplicationLifecycleState::Suspended,
+            RecordedApprovals::none(),
+            3_002,
+        ),
     ] {
         committed
             .transition(TransitionApplication {
-                application: ApplicationId::new("management-application").unwrap(),
+                application: management.clone(),
                 to,
-                reason: TransitionReason::new("management-succession").unwrap(),
-                approvals: RecordedApprovals::none(),
+                reason: TransitionReason::new("management-change").unwrap(),
+                approvals,
                 actor_role: ADMIN,
                 now: UnixSeconds(at),
             })
@@ -850,8 +863,11 @@ fn genesis_restore_matrix_handles_fresh_completed_and_evolved_states() {
     }
     let restored_evolved = load(&rows_of(&committed)).unwrap();
     assert!(!restored_evolved.requires_genesis());
-    assert!(restored_evolved.is_reserved(&ApplicationId::new("management-application").unwrap()));
-    assert_eq!(restored_evolved.application_count(), 1);
+    assert_eq!(
+        restored_evolved.lifecycle_state(&management),
+        Some(ApplicationLifecycleState::Suspended)
+    );
+    assert_eq!(restored_evolved.application_count(), 2);
     assert_eq!(
         restored_evolved
             .genesis_disposition()

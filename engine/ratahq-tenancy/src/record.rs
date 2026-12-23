@@ -18,23 +18,18 @@
 //!
 //! - **No registry.** Nothing here stores, indexes, looks up, or de-duplicates a record. That an
 //!   [`ApplicationRecord`] exists says nothing about whether its `ApplicationId` is unique, its
-//!   owning tenant exists, or its identifier was reserved by a tombstone. Uniqueness,
-//!   reservation and the singleton-tenant rule are the registry's, not this module's.
+//!   owning tenant exists. Uniqueness and the singleton-tenant rule are the registry's, not
+//!   this module's.
 //!
 //! - **No lifecycle.** [`ApplicationRecord::lifecycle_state`] is a recorded field, not a claim
 //!   that the state was reached legitimately. This module admits any state on any record; which
 //!   transitions exist, what approvals they need and how their effective times order is
 //!   `lifecycle`'s contract.
 //!
-//! - **No succession.** [`ApplicationRecord::predecessor`] is historical provenance and grants
-//!   no cross-tenant authority whatsoever. This module does not check that the predecessor
-//!   exists, that it is retired, or that nothing of it was reused. A record that names a
-//!   predecessor is not a successor; it is a record that names one.
-//!
 //! - **No credentials.** [`CredentialReference`] values held here name custody. No secret
 //!   material is stored, returned, or printed; a reference is not a credential and cannot be
-//!   presented as one. Which epoch is active, whether it is revoked, and whether a reference is
-//!   shared across applications or environments is `credential`'s contract.
+//!   presented as one. Whether it has expired and whether a reference is
+//!   shared across applications is `credential`'s contract.
 //!
 //! - **No clock.** Every time is caller-supplied [`UnixSeconds`]. A `created_at` in the future
 //!   or before its tenant's is accepted here; nothing in this module can tell.
@@ -264,8 +259,6 @@ pub struct ApplicationRecordWire {
     pub lifecycle_state: ApplicationLifecycleState,
     /// Names custody. Never secret material, and never printed by `Debug`.
     pub credential_references: BTreeSet<CredentialReference>,
-    /// Historical provenance only. Grants no authority, least of all across tenants.
-    pub predecessor: Option<ApplicationId>,
 }
 
 impl From<ApplicationRecord> for ApplicationRecordWire {
@@ -393,17 +386,6 @@ impl ApplicationRecord {
         &self.wire.credential_references
     }
 
-    /// The predecessor this record was registered to succeed, if any.
-    ///
-    /// Historical provenance and nothing else. It grants no authority over the predecessor, no
-    /// authority over the predecessor's tenant, and no cross-tenant reach in either direction:
-    /// the predecessor's credentials, grants, memberships, handles, subscriptions and
-    /// idempotency coordinates never become valid here. Whether a succession was permitted is
-    /// the registry's decision; this accessor only reports what was recorded.
-    pub fn predecessor(&self) -> Option<&ApplicationId> {
-        self.wire.predecessor.as_ref()
-    }
-
     /// The declared ceiling for one quota class. Total: construction proved all are declared.
     pub fn quota_ceiling(&self, class: QuotaClass) -> u64 {
         self.wire.quota_profile.ceiling(class)
@@ -426,7 +408,6 @@ impl ApplicationRecord {
             && self.wire.assurance_tier == initial.wire.assurance_tier
             && self.wire.effective_policy_version == initial.wire.effective_policy_version
             && self.wire.credential_references == initial.wire.credential_references
-            && self.wire.predecessor == initial.wire.predecessor
     }
 }
 
@@ -448,7 +429,6 @@ impl fmt::Debug for ApplicationRecord {
                 "credential_references",
                 &Redacted(self.wire.credential_references.len()),
             )
-            .field("predecessor", &self.wire.predecessor)
             .finish_non_exhaustive()
     }
 }
@@ -543,7 +523,6 @@ mod tests {
             credential_references: [CredentialReference::new("custody.epoch-1").unwrap()]
                 .into_iter()
                 .collect(),
-            predecessor: None,
         }
     }
 
@@ -564,7 +543,6 @@ mod tests {
         assert_eq!(record.assurance_tier().as_str(), "tier.two");
         assert_eq!(record.effective_policy_version(), PolicyVersion(7));
         assert_eq!(record.lifecycle_state(), ApplicationLifecycleState::Active);
-        assert_eq!(record.predecessor(), None);
         for class in QuotaClass::ALL {
             assert_eq!(record.quota_ceiling(class), 100);
         }
@@ -691,23 +669,6 @@ mod tests {
         assert!(
             !wire_rendered.contains("custody.epoch-1"),
             "{wire_rendered}"
-        );
-    }
-
-    #[test]
-    fn a_predecessor_is_recorded_as_provenance_and_confers_nothing_on_the_successor() {
-        let mut wire = application_wire();
-        wire.predecessor = Some(ApplicationId::new("app.front-desk.v1").unwrap());
-        let record = ApplicationRecord::new(wire).unwrap();
-        assert_eq!(
-            record.predecessor(),
-            Some(&ApplicationId::new("app.front-desk.v1").unwrap())
-        );
-        assert_eq!(record.owning_tenant().as_str(), "tenant.acme");
-        assert!(
-            !record
-                .declared_capabilities()
-                .contains(&capability("passport.read"))
         );
     }
 

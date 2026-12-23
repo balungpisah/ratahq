@@ -808,7 +808,6 @@ fn plan() -> GenesisRegistryPlan {
         effective_policy_version: PolicyVersion(1),
         lifecycle_state: ApplicationLifecycleState::Proposed,
         credential_references: BTreeSet::from([credential.clone()]),
-        predecessor: None,
     })
     .unwrap();
     GenesisRegistryPlan::new(
@@ -869,7 +868,6 @@ fn initial_management_authority() -> InitialManagementAuthority {
             "credential-consumer-restart",
         )
         .unwrap()]),
-        predecessor: None,
     };
     InitialManagementAuthority {
         registration: RegisteredWorkloadClient {

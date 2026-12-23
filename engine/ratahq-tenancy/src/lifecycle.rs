@@ -4,18 +4,15 @@
 //! application from this state to that one, at this time, on this evidence — and
 //! [`LifecycleHistory`] keeps the answers in order.
 //!
-//! The contract's transition table is reproduced here as executable code: `proposed -> review`,
-//! `review -> active`, `active <-> restricted`, `active/restricted -> suspended`,
-//! `suspended -> active/restricted`, any non-terminal `-> decommissioning`, and
-//! `decommissioning -> tombstoned`. Nothing else is a transition. One of those edges is
-//! gated: `review -> active` needs recorded independent approvals.
+//! The transitions of the contract that RataHQ performs are here as executable code:
+//! `proposed -> review`, `review -> active` and `active <-> suspended`. Nothing else is a
+//! transition; the contract's restriction, decommissioning and tombstone are not implemented. One
+//! edge is gated: `review -> active` needs recorded independent approvals.
 //!
 //! # What this module does NOT establish
 //!
 //! - **It does not perform any of the required behavior.** The contract attaches real work to
-//!   every row of its table: validating operator control before review, revoking credentials and
-//!   deliveries within a declared bound on suspension, exporting authorized records and settling
-//!   in-flight operations on decommission, deleting configuration and secrets on tombstone. This
+//!   every row of its table, such as validating operator control before review. This
 //!   module checks that a transition is *permitted*. It does not check, and cannot check, that
 //!   any of that work happened. A caller that runs `check_transition` and then does nothing has
 //!   satisfied this module completely and the contract not at all.
@@ -201,22 +198,8 @@ pub fn transition_name(from: State, to: State) -> Option<&'static str> {
     let name = match (from, to) {
         (State::Proposed, State::InReview) => "the proposed -> review transition",
         (State::InReview, State::Active) => "the review -> active transition",
-        (State::Active, State::Restricted) => "the active -> restricted transition",
-        (State::Restricted, State::Active) => "the restricted -> active transition",
         (State::Active, State::Suspended) => "the active -> suspended transition",
-        (State::Restricted, State::Suspended) => "the restricted -> suspended transition",
         (State::Suspended, State::Active) => "the suspended -> active transition",
-        (State::Suspended, State::Restricted) => "the suspended -> restricted transition",
-        (State::Proposed, State::Decommissioning) => "the proposed -> decommissioning transition",
-        (State::InReview, State::Decommissioning) => "the review -> decommissioning transition",
-        (State::Active, State::Decommissioning) => "the active -> decommissioning transition",
-        (State::Restricted, State::Decommissioning) => {
-            "the restricted -> decommissioning transition"
-        }
-        (State::Suspended, State::Decommissioning) => "the suspended -> decommissioning transition",
-        (State::Decommissioning, State::Tombstoned) => {
-            "the decommissioning -> tombstoned transition"
-        }
         _ => return None,
     };
     Some(name)
@@ -228,16 +211,7 @@ fn requires_approvals(from: State, to: State) -> bool {
 }
 
 /// Check one proposed transition against the contract's table and gates.
-///
-/// Refusal order is deliberate: a tombstone is answered before anything else is examined,
-/// because after a tombstone there is nothing left to examine.
 pub fn check_transition(transition: &LifecycleTransition) -> Result<(), TenancyError> {
-    if transition.from.is_terminal() {
-        return Err(TenancyError::TerminalStateImmutable {
-            application: transition.application.clone(),
-        });
-    }
-
     let Some(action) = transition_name(transition.from, transition.to) else {
         return Err(TenancyError::TransitionNotPermitted {
             from: transition.from,
@@ -377,17 +351,6 @@ impl LifecycleHistory {
         &self.transitions
     }
 
-    /// Admit one transition, or refuse and leave the history untouched.
-    /// Every gate [`Self::record`] applies, with nothing mutated.
-    ///
-    /// Split out so a caller that must mutate something else first — minting a credential
-    /// epoch, say — can prove the transition will be accepted *before* it does. Recording is
-    /// then the only fallible step left, and a refusal cannot leave the other mutation behind.
-    /// `record` still re-applies every one of these: this is a pre-check, not a substitute.
-    pub fn check(&self, transition: &LifecycleTransition) -> Result<(), TenancyError> {
-        self.check_continuation(transition)
-    }
-
     fn check_continuation(&self, transition: &LifecycleTransition) -> Result<(), TenancyError> {
         if transition.application != self.application {
             return Err(TenancyError::LifecycleTransitionApplicationMismatch {
@@ -418,6 +381,7 @@ impl LifecycleHistory {
         Ok(())
     }
 
+    /// Admit one transition, or refuse and leave the history untouched.
     pub fn record(&mut self, transition: LifecycleTransition) -> Result<(), TenancyError> {
         self.check_continuation(&transition)?;
         self.current = transition.to;
@@ -438,31 +402,18 @@ mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
 
-    const EVERY_STATE: [State; 7] = [
+    const EVERY_STATE: [State; 4] = [
         State::Proposed,
         State::InReview,
         State::Active,
-        State::Restricted,
         State::Suspended,
-        State::Decommissioning,
-        State::Tombstoned,
     ];
 
-    const EVERY_PERMITTED_EDGE: [(State, State); 14] = [
+    const EVERY_PERMITTED_EDGE: [(State, State); 4] = [
         (State::Proposed, State::InReview),
         (State::InReview, State::Active),
-        (State::Active, State::Restricted),
-        (State::Restricted, State::Active),
         (State::Active, State::Suspended),
-        (State::Restricted, State::Suspended),
         (State::Suspended, State::Active),
-        (State::Suspended, State::Restricted),
-        (State::Proposed, State::Decommissioning),
-        (State::InReview, State::Decommissioning),
-        (State::Active, State::Decommissioning),
-        (State::Restricted, State::Decommissioning),
-        (State::Suspended, State::Decommissioning),
-        (State::Decommissioning, State::Tombstoned),
     ];
 
     fn application() -> ApplicationId {
@@ -505,7 +456,7 @@ mod tests {
     fn every_state_pair_outside_the_contract_table_is_refused_as_not_permitted() {
         for from in EVERY_STATE {
             for to in EVERY_STATE {
-                if from.is_terminal() || EVERY_PERMITTED_EDGE.contains(&(from, to)) {
+                if EVERY_PERMITTED_EDGE.contains(&(from, to)) {
                     continue;
                 }
                 assert_eq!(
@@ -514,33 +465,6 @@ mod tests {
                     "{from} -> {to}"
                 );
             }
-        }
-    }
-
-    #[test]
-    fn a_tombstoned_application_can_never_transition_again_whatever_the_target() {
-        for to in EVERY_STATE {
-            assert_eq!(
-                check_transition(&well_formed(State::Tombstoned, to, 10)),
-                Err(TenancyError::TerminalStateImmutable {
-                    application: application()
-                }),
-                "tombstoned -> {to}"
-            );
-        }
-    }
-
-    #[test]
-    fn decommissioning_is_reachable_from_every_non_terminal_state() {
-        for from in EVERY_STATE {
-            if from.is_terminal() || from == State::Decommissioning {
-                continue;
-            }
-            assert_eq!(
-                check_transition(&well_formed(from, State::Decommissioning, 10)),
-                Ok(()),
-                "{from} -> decommissioning"
-            );
         }
     }
 
@@ -638,19 +562,14 @@ mod tests {
     }
 
     #[test]
-    fn a_history_walks_the_full_contract_path_from_proposed_to_tombstoned() {
+    fn a_history_walks_every_contract_edge_from_proposed() {
         let mut history = LifecycleHistory::new(application());
         let path = [
             (State::Proposed, State::InReview),
             (State::InReview, State::Active),
-            (State::Active, State::Restricted),
-            (State::Restricted, State::Active),
             (State::Active, State::Suspended),
-            (State::Suspended, State::Restricted),
-            (State::Restricted, State::Suspended),
             (State::Suspended, State::Active),
-            (State::Active, State::Decommissioning),
-            (State::Decommissioning, State::Tombstoned),
+            (State::Active, State::Suspended),
         ];
         for (index, (from, to)) in path.into_iter().enumerate() {
             let at = 100 + index as u64;
@@ -662,7 +581,7 @@ mod tests {
             assert_eq!(history.current_state(), to);
         }
         assert_eq!(history.transitions().len(), path.len());
-        assert_eq!(history.last_effective_at(), Some(UnixSeconds(109)));
+        assert_eq!(history.last_effective_at(), Some(UnixSeconds(104)));
     }
 
     #[test]
@@ -729,33 +648,6 @@ mod tests {
     }
 
     #[test]
-    fn a_tombstoned_history_refuses_every_further_transition() {
-        let mut history = LifecycleHistory::new(application());
-        for (index, (from, to)) in [
-            (State::Proposed, State::Decommissioning),
-            (State::Decommissioning, State::Tombstoned),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            assert_eq!(
-                history.record(well_formed(from, to, 10 + index as u64)),
-                Ok(())
-            );
-        }
-        assert_eq!(history.current_state(), State::Tombstoned);
-        for to in EVERY_STATE {
-            assert_eq!(
-                history.record(well_formed(State::Tombstoned, to, 1_000)),
-                Err(TenancyError::TerminalStateImmutable {
-                    application: application()
-                }),
-                "tombstoned -> {to}"
-            );
-        }
-    }
-
-    #[test]
     fn approvals_beyond_the_bound_are_refused_rather_than_recorded() {
         let within: Vec<ApprovalReference> = (0..RecordedApprovals::MAX)
             .map(|index| approval(&format!("approval-{index}")))
@@ -804,13 +696,6 @@ mod tests {
         foreign.application = ApplicationId::new("app-foreign").unwrap();
 
         assert_eq!(
-            history.check(&foreign),
-            Err(TenancyError::LifecycleTransitionApplicationMismatch {
-                history: application(),
-                presented: foreign.application.clone(),
-            })
-        );
-        assert_eq!(
             history.record(foreign),
             Err(TenancyError::LifecycleTransitionApplicationMismatch {
                 history: application(),
@@ -835,14 +720,9 @@ mod tests {
         let path = [
             (State::Proposed, State::InReview),
             (State::InReview, State::Active),
-            (State::Active, State::Restricted),
-            (State::Restricted, State::Active),
             (State::Active, State::Suspended),
-            (State::Suspended, State::Restricted),
-            (State::Restricted, State::Suspended),
             (State::Suspended, State::Active),
-            (State::Active, State::Decommissioning),
-            (State::Decommissioning, State::Tombstoned),
+            (State::Active, State::Suspended),
         ];
         for (index, (from, to)) in path.into_iter().enumerate() {
             let at = 100 + index as u64;
@@ -853,7 +733,7 @@ mod tests {
             );
             assert_history_round_trips(&history);
         }
-        assert_eq!(history.current_state(), State::Tombstoned);
+        assert_eq!(history.current_state(), State::Suspended);
         assert_eq!(history.transitions().len(), path.len());
     }
 }

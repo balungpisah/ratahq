@@ -1132,7 +1132,6 @@ fn application_wire(application: &str, tenant: &str, credential: &str) -> Applic
         effective_policy_version: PolicyVersion(1),
         lifecycle_state: ApplicationLifecycleState::Proposed,
         credential_references: BTreeSet::from([CredentialReference::new(credential).unwrap()]),
-        predecessor: None,
     }
 }
 /// Runs `docker exec` against the disposable PostgreSQL container; optional stdin is written

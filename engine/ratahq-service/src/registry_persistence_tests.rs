@@ -8,18 +8,37 @@
 
 #![allow(clippy::unwrap_used)]
 
+use ratahq_tenancy::domain::ApprovalReference;
+
 use crate::registry_persistence_fixture::*;
 
-fn tombstone(service: &mut RataHqService) -> Result<(), ServiceError> {
-    for (to, at) in [
-        (ApplicationLifecycleState::Decommissioning, 3_000),
-        (ApplicationLifecycleState::Tombstoned, 3_001),
+fn activate_and_suspend(service: &mut RataHqService) -> Result<(), ServiceError> {
+    for (to, approvals, at) in [
+        (
+            ApplicationLifecycleState::InReview,
+            RecordedApprovals::none(),
+            3_000,
+        ),
+        (
+            ApplicationLifecycleState::Active,
+            RecordedApprovals::new(vec![
+                ApprovalReference::new("approver-a").unwrap(),
+                ApprovalReference::new("approver-b").unwrap(),
+            ])
+            .unwrap(),
+            3_001,
+        ),
+        (
+            ApplicationLifecycleState::Suspended,
+            RecordedApprovals::none(),
+            3_002,
+        ),
     ] {
         service.registry_consumer_transition(TransitionApplication {
             application: ApplicationId::new(APPLICATION).unwrap(),
             to,
             reason: TransitionReason::new("routine").unwrap(),
-            approvals: RecordedApprovals::none(),
+            approvals,
             actor_role: RegistryRole::TenantApplicationAdministrator,
             now: TenancySeconds(at),
         })?;
@@ -40,38 +59,36 @@ async fn advance_with_second_tenant(store: &TestStore) -> SnapshotRevision {
     service.revision().unwrap()
 }
 
-/// The guarantee the registry contract calls release-blocking, across a process boundary.
+/// A suspension outlives the process that recorded it, and the application keeps its owner.
 #[tokio::test]
-async fn a_tombstoned_identifier_is_still_reserved_after_a_restart() {
+async fn a_suspended_application_is_still_suspended_after_a_restart() {
     let store = TestStore::default();
+    let application = ApplicationId::new(APPLICATION).unwrap();
 
-    {
+    let owner = {
         let mut service = PersistedService::start(config(), store.clone())
             .await
             .unwrap();
         genesis_service(&mut service).await;
-        service.commit(tombstone).await.unwrap();
-    }
+        service.commit(activate_and_suspend).await.unwrap();
+        let registry = service.service().registry();
+        registry
+            .application(&application)
+            .unwrap()
+            .owning_tenant()
+            .clone()
+    };
 
     let restarted = PersistedService::start(config(), store).await.unwrap();
-    assert!(
-        restarted
-            .service()
-            .registry()
-            .is_reserved(&ApplicationId::new(APPLICATION).unwrap()),
-        "a tombstone must outlive the process that created it"
+    let registry = restarted.service().registry();
+    assert_eq!(
+        registry.lifecycle_state(&application),
+        Some(ApplicationLifecycleState::Suspended)
     );
-    assert!(
-        restarted
-            .service()
-            .registry()
-            .application(&ApplicationId::new(APPLICATION).unwrap())
-            .is_none(),
-        "the record is gone; only the reservation remains"
+    assert_eq!(
+        registry.application(&application).unwrap().owning_tenant(),
+        &owner
     );
-    // That the reservation still REFUSES a re-registration is proved on a restored registry in
-    // `ratahq-tenancy`: attempting it here would need a post-genesis mutating door, which the
-    // consumer seams only reach inside a commit.
 }
 
 #[tokio::test]

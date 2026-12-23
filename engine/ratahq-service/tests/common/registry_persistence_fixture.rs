@@ -119,7 +119,6 @@ pub fn application_record() -> ApplicationRecord {
         effective_policy_version: PolicyVersion(1),
         lifecycle_state: ApplicationLifecycleState::Proposed,
         credential_references: Default::default(),
-        predecessor: None,
     })
     .unwrap()
 }
