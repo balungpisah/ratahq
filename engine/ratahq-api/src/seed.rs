@@ -145,6 +145,12 @@ pub(crate) async fn seed(
         .await
         .map_err(|_| "runtime database readiness verification timed out")?
         .map_err(|_| "runtime database readiness verification failed")?;
+    let _lock = crate::take_process_lock(
+        &runtime.database_url,
+        &runtime.service_config.operator,
+        crate::PROCESS_LOCK_COMMAND_WAIT,
+    )
+    .await?;
     let mut service =
         ratahq_service::PersistedService::start(runtime.service_config, store.clone())
             .await
@@ -231,7 +237,7 @@ pub(crate) async fn seed(
                 &store,
                 &keys,
                 wire,
-                &crate::hex::encode(&signature),
+                &ratahq_canonical::encode_hex(&signature),
             )
             .await
             .map_err(|_| "continuity roster publication refused")?;

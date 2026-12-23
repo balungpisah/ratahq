@@ -36,8 +36,8 @@ use ratahq_store::{
     AtomicServiceOperationOutcome, AuthorityCommit, AuthorityEntityPage, AuthoritySnapshot,
     AuthoritySnapshotLimits, AuthoritySnapshotRead, AuthorityTokenPage, BusinessHistoryEvent,
     ContributionChainHead, ContributionLedgerStore, EntityKey, EntityRow, EvidenceV2Store,
-    HistoryScope, InMemoryStore, OperationKey, OperationRecord, SealedServiceSnapshot,
-    ServiceStateStore, SnapshotRevision, StoreError, StoredServiceSnapshot,
+    HistoryScope, InMemoryStore, OperationKey, OperationRecord, ServiceStateStore,
+    SnapshotRevision, StoreError, StoredServiceSnapshot,
 };
 use ratahq_tenancy::{
     GenesisDeploymentId, GenesisIdentity, GenesisRegistryPlan,
@@ -347,40 +347,6 @@ async fn a_changed_integrity_secret_refuses_existing_durable_rows() {
     assert_rows_refusal(error, "row-mac");
 }
 
-/// A legacy composite-only writer puts a format-10 composite over the head, writing no row:
-/// the next start refuses it by format and names re-initialisation, and the rows it did not
-/// touch stay exactly as they were.
-#[tokio::test]
-async fn a_legacy_composite_only_writer_cannot_resume_a_dual_write_database() {
-    let store = InMemoryStore::new_with_clock(2_000);
-    let operator = OperatorPrincipal::new(OPERATOR).unwrap();
-    let mut service = PersistedService::start(config(), store.clone())
-        .await
-        .unwrap();
-    service
-        .genesis(plan(), AttemptId::new(ATTEMPT).unwrap(), UnixSeconds(2_000))
-        .await
-        .unwrap();
-    let old_revision = service.revision().unwrap();
-    let before = view(&store).await;
-    put_head(
-        &store,
-        &operator,
-        &format_10_composite(),
-        Some(old_revision),
-    )
-    .await;
-    let after = view(&store).await;
-    assert_eq!(before.entities, after.entities);
-    assert_eq!(before.tokens, after.tokens);
-    drop(service);
-    let detail = assert_rows_refusal(
-        PersistedService::start(config(), store).await.unwrap_err(),
-        "head-format",
-    );
-    assert!(detail.contains("re-initialise"), "{detail}");
-}
-
 #[tokio::test]
 async fn a_tampered_head_is_refused_before_authority_rows_can_be_installed() {
     assert_persisted_tamper(Tamper::Head, "head-signature").await;
@@ -604,43 +570,6 @@ async fn a_page_from_another_revision_is_retried_then_refused() {
     assert_eq!(restarted.revision(), Some(SnapshotRevision(4)));
 }
 
-/// Design section 8: replaces `v9_sealed_state_requires_a_fresh_ledger`. A format-10
-/// composite in `snapshot_bytes` refuses by format and names re-initialisation; so does a
-/// phase-4 store whose rows still include the reserved `authority/head` row.
-#[tokio::test]
-async fn a_format_10_snapshot_refuses_start_and_names_reinitialisation() {
-    let (store, views) = persisted().await;
-    let operator = OperatorPrincipal::new(OPERATOR).unwrap();
-    let current = views.last().unwrap().clone();
-
-    let mut phase_4 = current.clone();
-    let mut reserved = phase_4.entities.first().unwrap().clone();
-    reserved.collection = "authority/head".to_owned();
-    reserved.entity_key = "-".to_owned();
-    phase_4.entities.push(reserved);
-    phase_4.entities.sort_by_key(EntityRow::key);
-    phase_4.entities.pop();
-    let detail = assert_presented_refusal(&store, phase_4, "head-row").await;
-    assert!(detail.contains("re-initialise"), "{detail}");
-
-    // A real format-10 composite replaces the head; no row is written.
-    put_head(
-        &store.inner,
-        &operator,
-        &format_10_composite(),
-        current.head.as_ref().map(|head| head.revision),
-    )
-    .await;
-    let detail = assert_rows_refusal(
-        PersistedService::start(config(), store.clone())
-            .await
-            .unwrap_err(),
-        "head-format",
-    );
-    assert!(detail.contains("re-initialise"), "{detail}");
-    assert_eq!(view(&store.inner).await.entities, current.entities);
-}
-
 /// R8 phase 6 removed the global token read bound: the token read is bounded only by the
 /// verified rows. A token table stuffed with 10,001 copies of a real row under other verifiers
 /// (no key, so no valid MAC) refuses at the first forged row it reads, and start-up reads no
@@ -823,7 +752,7 @@ fn history_row(id: &str) -> BusinessHistoryEvent {
         coverage_revision: 0,
         service_revision: 0,
         event_position: 0,
-        history_mac: None,
+        history_mac: Some([7; 32]),
     }
 }
 
@@ -904,7 +833,7 @@ async fn a_pre_genesis_store_with_a_receipt_refuses() {
             semantic_fingerprint_sha256: format!("sha256:{}", "ab".repeat(32)),
             created_at_unix_seconds: NOW,
             result_bytes: b"{}".to_vec(),
-            receipt_mac: None,
+            receipt_mac: Some([7; 32]),
         })
         .await
         .unwrap();
@@ -1173,7 +1102,7 @@ async fn a_receipt_that_appears_after_the_first_probe_refuses_a_headless_start()
             semantic_fingerprint_sha256: format!("sha256:{}", "ab".repeat(32)),
             created_at_unix_seconds: NOW,
             result_bytes: b"{}".to_vec(),
-            receipt_mac: None,
+            receipt_mac: Some([7; 32]),
         })
         .await
         .unwrap();
@@ -1268,7 +1197,7 @@ async fn a_head_that_moves_before_every_deciding_probe_refuses_store_moved() {
             semantic_fingerprint_sha256: format!("sha256:{}", "ab".repeat(32)),
             created_at_unix_seconds: NOW,
             result_bytes: b"{}".to_vec(),
-            receipt_mac: None,
+            receipt_mac: Some([7; 32]),
         })
         .await
         .unwrap();
@@ -1330,104 +1259,6 @@ async fn an_operation_receipt_at_or_below_the_head_revision_starts() {
         .await
         .unwrap();
     assert_eq!(below_head.revision(), Some(SnapshotRevision(5)));
-}
-
-/// A real format-10 envelope, as the deleted legacy codec wrote it for components `{}` (base64
-/// `e30=`), all-zero signatures and revision 1. Only its format peek matters: start-up must
-/// refuse it by format and name re-initialisation.
-fn format_10_composite() -> SealedServiceSnapshot {
-    let signature = "00".repeat(64);
-    SealedServiceSnapshot {
-        snapshot_bytes: format!(
-            concat!(
-                r#"{{"format_version":10,"#,
-                r#""identity":{{"snapshot":"e30=","signature_hex":"{signature}"}},"#,
-                r#""registry":{{"snapshot":"e30=","signature_hex":"{signature}"}},"#,
-                r#""client_authority":"e30=","owner_grants":"e30=","#,
-                r#""binding_signature_hex":"{signature}","revision":1}}"#
-            ),
-            signature = signature
-        )
-        .into_bytes(),
-    }
-}
-
-/// Test (b) of the R8 phase 6 review: a real format-10 composite is far larger than the head
-/// bound, so the store refuses it before transfer rather than handing it to the format check.
-/// Start-up must still refuse it as `head-format` and name re-initialisation, exactly as for
-/// the small composite, and must not degrade it to an unreadable-state or size error.
-#[tokio::test]
-async fn a_real_size_format_10_composite_refuses_start_by_format() {
-    let (store, views) = persisted().await;
-    let operator = OperatorPrincipal::new(OPERATOR).unwrap();
-    let current = views.last().unwrap().clone();
-    let composite = real_size_format_10_composite();
-    assert!(
-        composite.len() > 4 * ratahq_store::MAX_AUTHORITY_HEAD_BYTES,
-        "{}",
-        composite.len()
-    );
-    store
-        .inner
-        .overwrite_service_snapshot_bytes_for_test(&operator, composite)
-        .unwrap();
-    let detail = assert_rows_refusal(
-        PersistedService::start(config(), store.clone())
-            .await
-            .unwrap_err(),
-        "head-format",
-    );
-    assert!(detail.contains("re-initialise"), "{detail}");
-    assert!(detail.contains("format-10"), "{detail}");
-    assert_eq!(view(&store.inner).await.entities, current.entities);
-}
-
-/// A format-10 composite at the size an earlier build wrote one: the deleted codec's exact
-/// compact wire form (fields in declaration order, base64 components) over components of
-/// 16 KiB each, all-zero signatures and revision 1.
-fn real_size_format_10_composite() -> Vec<u8> {
-    let component = "AAAA".repeat(16 * 1024 / 3 + 1);
-    let signature = "00".repeat(64);
-    format!(
-        concat!(
-            r#"{{"format_version":10,"#,
-            r#""identity":{{"snapshot":"{component}","signature_hex":"{signature}"}},"#,
-            r#""registry":{{"snapshot":"{component}","signature_hex":"{signature}"}},"#,
-            r#""client_authority":"{component}","owner_grants":"{component}","#,
-            r#""binding_signature_hex":"{signature}","revision":1}}"#
-        ),
-        component = component,
-        signature = signature
-    )
-    .into_bytes()
-}
-
-/// Replace the stored head with `head` through the one authority write, writing no entity or
-/// token row: the forger's write the store cannot tell from a real one.
-async fn put_head(
-    store: &InMemoryStore,
-    operator: &OperatorPrincipal,
-    head: &SealedServiceSnapshot,
-    expected: Option<SnapshotRevision>,
-) {
-    let outcome = store
-        .commit_authority(
-            operator,
-            AuthorityCommit {
-                head,
-                expected,
-                entities: &[],
-                token_inserts: &[],
-                token_deletes: &[],
-                operation: None,
-            },
-        )
-        .await
-        .unwrap();
-    assert!(
-        matches!(outcome, AtomicServiceOperationOutcome::Committed { .. }),
-        "{outcome:?}"
-    );
 }
 
 async fn assert_persisted_tamper(tamper: Tamper, expected: &str) {

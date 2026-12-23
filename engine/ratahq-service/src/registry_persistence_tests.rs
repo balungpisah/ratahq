@@ -22,8 +22,6 @@ fn tombstone(service: &mut RataHqService) -> Result<(), ServiceError> {
             approvals: RecordedApprovals::none(),
             actor_role: RegistryRole::TenantApplicationAdministrator,
             now: TenancySeconds(at),
-            reactivation_credential: None,
-            reactivation_rotation_window: None,
         })?;
     }
     Ok(())

@@ -134,21 +134,6 @@ impl IdentityRegister {
     }
 }
 
-const CLAIMED_ROLE_PREFIX: &str = "ratahq.claimed.";
-
-fn parse_claimed_marker(membership: &MembershipRecord) -> Option<(u64, String)> {
-    for role in &membership.application_asserted_roles {
-        if let Some(rest) = role.as_str().strip_prefix(CLAIMED_ROLE_PREFIX)
-            && let Some((ts, ceremony_id)) = rest.split_once('.')
-            && let Ok(claimed_at) = ts.parse::<u64>()
-            && !ceremony_id.is_empty()
-        {
-            return Some((claimed_at, ceremony_id.to_owned()));
-        }
-    }
-    None
-}
-
 impl IdentityRegister {
     /// The typed claim state of one membership:
     /// - [`MembershipClaimState::Claimed`] when claimed by a human via the two-sided
@@ -161,10 +146,10 @@ impl IdentityRegister {
         membership: &MembershipId,
     ) -> Option<MembershipClaimState> {
         let record = self.memberships.get(membership)?;
-        if let Some((claimed_at, ceremony_id)) = parse_claimed_marker(record) {
+        if let Some(claim) = &record.claimed {
             return Some(MembershipClaimState::Claimed {
-                claimed_at,
-                ceremony_id,
+                claimed_at: claim.claimed_at,
+                ceremony_id: claim.ceremony_id.clone(),
             });
         }
         if self.membership_claim(membership).is_some() {
@@ -361,19 +346,20 @@ impl IdentityRegister {
                         reason: "canonical person already holds a membership in this application",
                     });
                 }
-                let claimed_marker = crate::domain::ApplicationRole::new(format!(
-                    "{CLAIMED_ROLE_PREFIX}{now}.{ceremony_id}"
-                ))?;
                 let next_epoch = checked_advance(target.membership_epoch, "membership-epoch")?;
                 working.require_sequence_headroom(1)?;
 
                 let old_pair = pair_key(&target.subject, &target.application);
+                working.indexes.move_membership(&target, &canonical_subject);
                 let mut updated = target;
                 updated.subject = canonical_subject.clone();
                 updated.participation_epoch = canonical_epoch;
                 updated.membership_epoch = next_epoch;
                 updated.controller_confirmed = true;
-                updated.application_asserted_roles.insert(claimed_marker);
+                updated.claimed = Some(crate::membership::ClaimRecord {
+                    claimed_at: now,
+                    ceremony_id: ceremony_id.to_owned(),
+                });
 
                 working.pair_reservations.remove(&old_pair);
                 working
@@ -382,13 +368,6 @@ impl IdentityRegister {
                 working
                     .memberships
                     .insert(target_membership_id.clone(), updated.clone());
-                working.indexes = RegisterIndexes::rebuild(
-                    working.memberships.sorted_iter().map(|(_, v)| v),
-                    working.bindings.sorted_iter().map(|(_, v)| v),
-                    working.recovery_codes.sorted_iter().map(|(_, v)| v),
-                    working.passkeys.sorted_iter(),
-                    working.merges.sorted_iter().map(|(_, v)| v),
-                );
                 working.append(
                     &cap.role,
                     IdentityEventKind::MembershipTransitioned {
@@ -419,7 +398,7 @@ impl IdentityRegister {
         if self
             .memberships
             .get(membership)
-            .is_some_and(|record| parse_claimed_marker(record).is_some())
+            .is_some_and(|record| record.claimed.is_some())
         {
             return None;
         }

@@ -2,8 +2,10 @@
 
 use super::*;
 use crate::{
+    credential::RotationWindow,
     domain::{
-        AssuranceTierId, OperatorReference, QuotaProfileId, ResidencyProfileId, TransitionReason,
+        AssuranceTierId, CredentialEpochState, OperatorReference, QuotaProfileId,
+        ResidencyProfileId, TransitionReason,
     },
     record::{
         ApplicationRecordWire, DisplayMetadata, DisplayMetadataWire, QuotaProfileWire,
@@ -169,8 +171,6 @@ fn transition_to(
         approvals,
         actor_role: ADMIN,
         now: UnixSeconds(at),
-        reactivation_credential: None,
-        reactivation_rotation_window: None,
     })
 }
 
@@ -461,41 +461,6 @@ fn a_commit_refuses_a_pre_genesis_registry_that_holds_anything() {
     );
 }
 
-/// The write side of the reactivation chronology, which only the sealed snapshot used to check
-/// before writing: a commit capture refuses a history whose reactivation names an epoch with
-/// no distinct prior revoked epoch, the state the loader would refuse on the next start.
-#[test]
-fn a_commit_refuses_a_reactivation_naming_no_distinct_minted_epoch() {
-    let base = registry_after_reactivation();
-    base.check_committable().unwrap();
-    let mut registry = base.clone();
-    let live = registry.histories.get(&app("app-one")).unwrap().clone();
-    let last = live.transitions().len() - 1;
-    let mut forged = LifecycleHistory::new(app("app-one"));
-    for (index, transition) in live.transitions().iter().enumerate() {
-        let mut transition = transition.clone();
-        if index == last {
-            transition.credential_epoch = CredentialEpochSignal::NewEpochMinted(CredentialEpoch(1));
-        }
-        forged.record(transition).unwrap();
-    }
-    registry.histories.insert(app("app-one"), forged);
-    let refused = |error: TenancyError| {
-        assert!(
-            matches!(
-                error,
-                TenancyError::RestoreRevalidationFailed { ref detail }
-                    if detail.contains("distinct prior revoked epoch")
-            ),
-            "{error:?}"
-        );
-    };
-    let mut emitted = 0;
-    refused(registry.take_changes(&base, |_| emitted += 1).unwrap_err());
-    refused(registry.rows(|_| emitted += 1).unwrap_err());
-    assert_eq!(emitted, 0);
-}
-
 /// The lower bound, second direction: once the application is registered the transient is
 /// over and the commit capture proceeds. A tombstoned application also ends it — the tenant
 /// held its application, and the lifetime upper bound forbids a second.
@@ -626,59 +591,6 @@ fn only_a_registry_administrator_may_register() {
             "{role:?}: {error:?}"
         );
     }
-}
-
-#[test]
-fn reactivation_mints_a_real_credential_epoch_rather_than_trusting_the_caller() {
-    let mut registry = registry_with_one_application();
-    activate(&mut registry, "app-one", 3_000);
-    transition_to(
-        &mut registry,
-        "app-one",
-        ApplicationLifecycleState::Suspended,
-        RecordedApprovals::none(),
-        3_010,
-    )
-    .unwrap();
-
-    // Without a credential reference there is nothing to mint, so the transition refuses.
-    let error = transition_to(
-        &mut registry,
-        "app-one",
-        ApplicationLifecycleState::Active,
-        two_approvals(),
-        3_020,
-    )
-    .unwrap_err();
-    assert!(
-        matches!(
-            error,
-            TenancyError::ReactivationRequiresNewCredentialEpoch { .. }
-        ),
-        "{error:?}"
-    );
-    assert_eq!(
-        registry.lifecycle_state(&app("app-one")),
-        Some(ApplicationLifecycleState::Suspended),
-        "the refused reactivation must not have changed state"
-    );
-
-    registry
-        .transition(TransitionApplication {
-            application: app("app-one"),
-            to: ApplicationLifecycleState::Active,
-            reason: TransitionReason::new("reviewed").unwrap(),
-            approvals: two_approvals(),
-            actor_role: ADMIN,
-            now: UnixSeconds(3_030),
-            reactivation_credential: Some(cred("cred-rotated")),
-            reactivation_rotation_window: None,
-        })
-        .unwrap();
-    assert_eq!(
-        registry.lifecycle_state(&app("app-one")),
-        Some(ApplicationLifecycleState::Active)
-    );
 }
 
 #[test]
@@ -1072,88 +984,48 @@ fn a_successor_may_not_reuse_the_predecessors_credential_reference() {
     );
 }
 
+/// Suspension refuses through the lifecycle state. The credential keeps its reference, epoch and
+/// expiry, so reactivation makes the same credential serve again and moves no expiry.
 #[test]
-fn suspension_revokes_the_live_credential_so_it_stops_authenticating() {
+fn a_suspended_application_stops_resolving_and_the_same_credential_resolves_after_reactivation() {
     let mut registry = registry_with_one_application();
     activate(&mut registry, "app-one", 3_000);
-    assert!(matches!(
+    let epochs = |registry: &ApplicationRegistry| {
+        registry
+            .credentials
+            .epochs(&app("app-one"))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let resolve = |registry: &ApplicationRegistry| {
         registry
             .resolve_application(
                 &cred("cred-one"),
                 Environment::Production,
-                UnixSeconds(4_000)
+                UnixSeconds(4_000),
             )
-            .unwrap(),
-        ResolutionOutcome::Resolved(_)
-    ));
+            .unwrap()
+    };
+    let before = epochs(&registry);
+    assert!(matches!(resolve(&registry), ResolutionOutcome::Resolved(_)));
 
-    transition_to(
-        &mut registry,
-        "app-one",
-        ApplicationLifecycleState::Suspended,
-        RecordedApprovals::none(),
-        3_010,
-    )
-    .unwrap();
-
-    let error = registry
-        .resolve_application(
-            &cred("cred-one"),
-            Environment::Production,
-            UnixSeconds(4_000),
-        )
-        .unwrap_err();
-    assert!(
-        matches!(error, TenancyError::NoActiveCredential { .. }),
-        "a suspended application's credential must stop authenticating: {error:?}"
-    );
-}
-
-#[test]
-fn a_credential_revoked_by_suspension_never_authenticates_again_after_reactivation() {
-    let mut registry = registry_with_one_application();
-    activate(&mut registry, "app-one", 3_000);
-    transition_to(
-        &mut registry,
-        "app-one",
-        ApplicationLifecycleState::Suspended,
-        RecordedApprovals::none(),
-        3_010,
-    )
-    .unwrap();
-    registry
-        .transition(TransitionApplication {
-            application: app("app-one"),
-            to: ApplicationLifecycleState::Active,
-            reason: TransitionReason::new("reviewed").unwrap(),
-            approvals: two_approvals(),
-            actor_role: ADMIN,
-            now: UnixSeconds(3_030),
-            reactivation_credential: Some(cred("cred-rotated")),
-            reactivation_rotation_window: None,
-        })
-        .unwrap();
-
-    assert!(
-        registry
-            .resolve_application(
-                &cred("cred-one"),
-                Environment::Production,
-                UnixSeconds(4_000)
-            )
-            .is_err(),
-        "the pre-suspension credential is revoked, and revocation is final"
-    );
-    assert!(matches!(
-        registry
-            .resolve_application(
-                &cred("cred-rotated"),
-                Environment::Production,
-                UnixSeconds(4_000)
-            )
-            .unwrap(),
-        ResolutionOutcome::Resolved(_)
-    ));
+    for (to, at) in [
+        (ApplicationLifecycleState::Suspended, 3_010),
+        (ApplicationLifecycleState::Active, 3_020),
+        (ApplicationLifecycleState::Suspended, 3_030),
+    ] {
+        transition_to(&mut registry, "app-one", to, RecordedApprovals::none(), at).unwrap();
+        let registry = reload(&registry).unwrap();
+        assert_eq!(epochs(&registry), before, "{to}");
+        match resolve(&registry) {
+            ResolutionOutcome::Resolved(_) => assert_eq!(to, ApplicationLifecycleState::Active),
+            ResolutionOutcome::Suspended { application } => {
+                assert_eq!(to, ApplicationLifecycleState::Suspended);
+                assert_eq!(application, app("app-one"));
+            }
+            other => panic!("{to}: {other:?}"),
+        }
+    }
 }
 
 #[test]
@@ -1582,153 +1454,6 @@ fn a_snapshot_without_the_singleton_lifetime_field_refuses() {
     );
 }
 
-// -- refused commands must plant nothing ---------------------------------------
-
-/// A suspended application, ready for a reactivation attempt.
-fn suspended_registry() -> ApplicationRegistry {
-    let mut registry = registry_with_one_application();
-    activate(&mut registry, "app-one", 3_000);
-    transition_to(
-        &mut registry,
-        "app-one",
-        ApplicationLifecycleState::Suspended,
-        RecordedApprovals::none(),
-        3_010,
-    )
-    .unwrap();
-    registry
-}
-
-fn reactivate(
-    registry: &mut ApplicationRegistry,
-    role: RegistryRole,
-    approvals: RecordedApprovals,
-    credential: &str,
-    at: u64,
-) -> Result<(), TenancyError> {
-    registry.transition(TransitionApplication {
-        application: app("app-one"),
-        to: ApplicationLifecycleState::Active,
-        reason: TransitionReason::new("reviewed").unwrap(),
-        approvals,
-        actor_role: role,
-        now: UnixSeconds(at),
-        reactivation_credential: Some(cred(credential)),
-        reactivation_rotation_window: None,
-    })
-}
-
-/// The reported attack, through the ordinary typed path: an administrator whose approvals
-/// are insufficient. No role forgery is needed to reach it.
-#[test]
-fn a_reactivation_refused_for_missing_approvals_plants_no_credential() {
-    let mut registry = suspended_registry();
-
-    let error = reactivate(
-        &mut registry,
-        ADMIN,
-        RecordedApprovals::none(),
-        "cred-planted",
-        3_020,
-    )
-    .unwrap_err();
-    assert!(
-        matches!(error, TenancyError::TransitionRequiresApprovals { .. }),
-        "{error:?}"
-    );
-
-    // The refused attempt must have minted nothing. If it had, a later legitimate
-    // reactivation would rotate the planted reference out through a window in which it
-    // authenticates.
-    assert!(
-        registry
-            .resolve_application(
-                &cred("cred-planted"),
-                Environment::Production,
-                UnixSeconds(4_000)
-            )
-            .is_err(),
-        "a refused reactivation must leave no credential behind"
-    );
-}
-
-#[test]
-fn a_reactivation_refused_for_an_incompetent_role_plants_no_credential() {
-    let mut registry = suspended_registry();
-
-    let error = reactivate(
-        &mut registry,
-        RegistryRole::Payer,
-        two_approvals(),
-        "cred-planted",
-        3_020,
-    )
-    .unwrap_err();
-    assert!(
-        matches!(error, TenancyError::RoleNotCompetent { .. }),
-        "{error:?}"
-    );
-    assert!(
-        registry
-            .resolve_application(
-                &cred("cred-planted"),
-                Environment::Production,
-                UnixSeconds(4_000)
-            )
-            .is_err()
-    );
-}
-
-/// The end-to-end shape of the original attack: plant, then let a legitimate reactivation
-/// detonate it. With the mint gated, the planted reference never exists to be rotated out.
-#[test]
-fn a_credential_from_a_refused_reactivation_never_becomes_usable_later() {
-    let mut registry = suspended_registry();
-    let _ = reactivate(
-        &mut registry,
-        ADMIN,
-        RecordedApprovals::none(),
-        "cred-planted",
-        3_020,
-    );
-
-    // A legitimate reactivation now happens.
-    reactivate(
-        &mut registry,
-        ADMIN,
-        two_approvals(),
-        "cred-legitimate",
-        3_030,
-    )
-    .unwrap();
-    assert_eq!(
-        registry.lifecycle_state(&app("app-one")),
-        Some(ApplicationLifecycleState::Active)
-    );
-
-    // The legitimate credential works; the planted one was never minted.
-    assert!(matches!(
-        registry
-            .resolve_application(
-                &cred("cred-legitimate"),
-                Environment::Production,
-                UnixSeconds(4_000)
-            )
-            .unwrap(),
-        ResolutionOutcome::Resolved(_)
-    ));
-    assert!(
-        registry
-            .resolve_application(
-                &cred("cred-planted"),
-                Environment::Production,
-                UnixSeconds(4_000)
-            )
-            .is_err(),
-        "the planted reference must not authenticate during the rotation window"
-    );
-}
-
 /// Tombstoning a singleton tenant's application used to leave its ownership entry behind,
 /// producing a signed snapshot the registry's own restore refuses.
 #[test]
@@ -1761,8 +1486,6 @@ fn tombstoning_a_singleton_tenants_application_leaves_a_restorable_snapshot() {
                 approvals: RecordedApprovals::none(),
                 actor_role: ADMIN,
                 now: UnixSeconds(at),
-                reactivation_credential: None,
-                reactivation_rotation_window: None,
             })
             .unwrap();
     }
@@ -2027,49 +1750,6 @@ fn probe_a_reregistration_attempt_leaves_a_tombstoned_identifier_unassigned() {
 }
 
 #[test]
-fn probe_a_presuspension_credential_never_serves_again() {
-    let mut registry = registry_with_one_application();
-    activate(&mut registry, "app-one", 3_000);
-    transition_to(
-        &mut registry,
-        "app-one",
-        ApplicationLifecycleState::Suspended,
-        RecordedApprovals::none(),
-        3_010,
-    )
-    .unwrap();
-
-    // The attack: a reactivation that declares a rotation window. If suspension had not
-    // revoked the old epoch, the mint would rotate it out and it would keep serving
-    // through the window.
-    let _ = registry.transition(TransitionApplication {
-        application: app("app-one"),
-        to: ApplicationLifecycleState::Active,
-        reason: TransitionReason::new("reviewed").unwrap(),
-        approvals: two_approvals(),
-        actor_role: ADMIN,
-        now: UnixSeconds(3_030),
-        reactivation_credential: Some(cred("cred-rotated")),
-        reactivation_rotation_window: Some(
-            crate::credential::RotationWindow::declare(UnixSeconds(3_000), UnixSeconds(4_000))
-                .unwrap(),
-        ),
-    });
-
-    assert!(
-        !matches!(
-            registry.resolve_application(
-                &cred("cred-one"),
-                Environment::Production,
-                UnixSeconds(3_040)
-            ),
-            Ok(ResolutionOutcome::Resolved(_) | ResolutionOutcome::Restricted(_))
-        ),
-        "the pre-suspension credential must never serve traffic again"
-    );
-}
-
-#[test]
 fn probe_a_tombstoned_predecessor_gets_no_same_tenant_successor() {
     let mut registry = registry_with_one_application();
     for (to, at) in [
@@ -2121,33 +1801,6 @@ fn probe_ordinary_registration_installs_no_record_with_a_provenance_link() {
     );
 }
 
-#[test]
-fn probe_a_refused_reactivation_binds_no_credential_reference() {
-    let mut registry = suspended_registry();
-
-    let _ = reactivate(
-        &mut registry,
-        ADMIN,
-        RecordedApprovals::none(),
-        "cred-planted",
-        3_020,
-    );
-
-    assert_eq!(
-        registry.lifecycle_state(&app("app-one")),
-        Some(ApplicationLifecycleState::Suspended),
-        "the refused reactivation must not have changed state"
-    );
-    // Direct ledger state — the same fact `resolve_application` would walk to — rather than
-    // the resolution call's outcome: the planted reference must be bound to nothing.
-    assert!(
-        registry
-            .credentials
-            .binding(&cred("cred-planted"))
-            .is_none(),
-        "the planted reference must be bound to nothing"
-    );
-}
 /// Everything except the record's own `application` field is aliased consistently — the
 /// history, the credential epochs, the reference bindings — so the record/key disagreement
 /// is the ONLY defect, and the guard that compares them is the only line that can refuse.
@@ -2458,10 +2111,6 @@ fn remediation_idten_05_ordinary_terminal_round_trip() {
     assert!(restored == registry);
 }
 
-fn registry_after_reactivation() -> ApplicationRegistry {
-    registry_after_reactivation_to(ApplicationLifecycleState::Active)
-}
-
 fn registry_after_reactivation_to(to: ApplicationLifecycleState) -> ApplicationRegistry {
     let mut registry = registry_with_one_application();
     activate(&mut registry, "app-one", 3_000);
@@ -2481,78 +2130,9 @@ fn registry_after_reactivation_to(to: ApplicationLifecycleState) -> ApplicationR
             approvals: two_approvals(),
             actor_role: ADMIN,
             now: UnixSeconds(3_030),
-            reactivation_credential: Some(cred("cred-rotated")),
-            reactivation_rotation_window: None,
         })
         .unwrap();
     registry
-}
-
-fn last_reactivation_epoch_signal(document: &mut serde_json::Value) -> &mut serde_json::Value {
-    document["histories"]["app-one"]["transitions"]
-        .as_array_mut()
-        .unwrap()
-        .last_mut()
-        .unwrap()
-        .get_mut("credential_epoch")
-        .unwrap()
-}
-
-/// Valid signature, one isolated inconsistency: the reactivation still names the original
-/// epoch rather than the distinct mint that live publication recorded.
-/// IDTEN-05 (independent review): suspend -> reactivate (epoch 2 minted) -> suspend again
-/// (epoch 2 revoked). A validly signed snapshot that flips epoch 2 back to active while the
-/// lifecycle stays suspended must be refused; the untouched snapshot round-trips.
-#[test]
-fn remediation_idten_05_restore_refuses_active_epoch_under_suspension() {
-    let mut registry = registry_after_reactivation();
-    transition_to(
-        &mut registry,
-        "app-one",
-        ApplicationLifecycleState::Suspended,
-        RecordedApprovals::none(),
-        3_040,
-    )
-    .unwrap();
-    assert!(reload(&registry).is_ok());
-
-    let mut document = committed_document(&registry);
-    let epochs = document["credentials"]["epochs"]["app-one"]
-        .as_object_mut()
-        .unwrap();
-    let highest = epochs.keys().max().cloned().unwrap();
-    assert_eq!(epochs[&highest]["state"], serde_json::json!("revoked"));
-    epochs.get_mut(&highest).unwrap()["state"] = serde_json::json!("active");
-    let error = restore_document(&document).unwrap_err();
-    let detail = restore_error_detail(error);
-    assert!(
-        detail.contains("suspended") && detail.contains("active"),
-        "{detail}"
-    );
-}
-
-#[test]
-fn remediation_idten_05_restore_refuses_reactivation_without_distinct_minted_epoch() {
-    let registry = registry_after_reactivation();
-    let mut document = committed_document(&registry);
-    *last_reactivation_epoch_signal(&mut document) = serde_json::json!({"new-epoch-minted": 1});
-    let error = restore_document(&document).unwrap_err();
-    let detail = restore_error_detail(error);
-    assert!(
-        detail.contains("distinct") || detail.contains("created at") || detail.contains("epoch 1"),
-        "{detail}"
-    );
-}
-
-#[test]
-fn remediation_idten_05_restore_refuses_unnamed_new_epoch_minted_signal() {
-    let registry = registry_after_reactivation();
-    let mut document = committed_document(&registry);
-    *last_reactivation_epoch_signal(&mut document) = serde_json::json!("new-epoch-minted");
-    assert!(
-        restore_document(&document).is_err(),
-        "the previous incomplete unit token must not restore"
-    );
 }
 
 #[test]
@@ -2567,7 +2147,7 @@ fn remediation_idten_05_reactivation_round_trip() {
         assert!(restored == registry);
         let outcome = restored
             .resolve_application(
-                &cred("cred-rotated"),
+                &cred("cred-one"),
                 Environment::Production,
                 UnixSeconds(4_000),
             )

@@ -164,10 +164,6 @@ pub enum TenancyError {
         presented: usize,
     },
 
-    /// Reactivation is never automatic after time elapses or payment resumes.
-    #[error("reactivating {application} requires a new credential epoch")]
-    ReactivationRequiresNewCredentialEpoch { application: ApplicationId },
-
     #[error("application {application} is tombstoned and can never transition again")]
     TerminalStateImmutable { application: ApplicationId },
 

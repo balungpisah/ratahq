@@ -18,6 +18,8 @@ export function createStandInApi(contract, meStatic) {
   const calls = [];
   const state = {
     client: { client_epoch: 4, key_epoch: 7, grant_epoch: 5, enabled: true },
+    renewed: false,
+    application: "active",
     session: null,
     passkeys: [],
     confirming: null,
@@ -61,11 +63,12 @@ export function createStandInApi(contract, meStatic) {
     service_revision: 1,
     event_position: 1,
   });
-  const history = (workload) => ({
-    events: [event(workload)],
-    next_cursor: null,
+  // A page may be empty; the one after the first is, so every control keeps its own name.
+  const history = (workload, cursor) => ({
+    events: cursor ? [] : [event(workload)],
+    next_cursor: cursor ? null : "cursor-1",
     upper_revision: 1,
-    has_more: false,
+    has_more: !cursor,
   });
   const registration = {
     request_id: hex("1", 64),
@@ -142,7 +145,7 @@ export function createStandInApi(contract, meStatic) {
       scope: ["contribution-read"],
     }),
     // Operator console
-    getManagementBusinessHistory: () => history(false),
+    getManagementBusinessHistory: ({ query }) => history(false, query.get("cursor")),
     getManagementBusinessHistoryDetail: () => ({ event: event(false), detail: { label: "claim" } }),
     getManagementClientInventory: () => ({
       observed_at_unix_seconds: now(),
@@ -154,8 +157,10 @@ export function createStandInApi(contract, meStatic) {
           workload_id: "workload-one",
           key_id: "key-one",
           registration_status: "approved",
-          access_ends_at_unix_seconds: now() + 200 * 24 * 60 * 60,
-          renewal_due: false,
+          application_state: state.application,
+          access_ends_at_unix_seconds: now() + (state.renewed ? 365 : 30) * 24 * 60 * 60,
+          renewal_due:
+            !state.renewed && state.client.enabled && state.application === "active",
           ...state.client,
         },
       ],
@@ -169,9 +174,22 @@ export function createStandInApi(contract, meStatic) {
           return problem(409, "client-lifecycle-stale", `${epoch} is ${state.client[epoch]}`);
         }
       }
-      if (body.action.action === "rotate-key") state.client.key_epoch += 1;
+      if (body.action.action === "renew-access") {
+        if (state.renewed) return problem(422, "access-renewal-refused", "renewal is not due");
+        state.renewed = true;
+      } else if (body.action.action === "rotate-key") state.client.key_epoch += 1;
       else state.client = { ...state.client, client_epoch: 5, grant_epoch: 6, enabled: false };
       return lifecycle(newOperation("client-lifecycle"));
+    },
+    manageApplicationLifecycle: ({ params, body }) => {
+      const next = body.action === "suspend" ? "suspended" : "active";
+      if (state.application === next) {
+        return problem(409, "application-lifecycle-conflict", `the application is ${next}`);
+      }
+      state.application = next;
+      const reply = contract.fixture("application-lifecycle-operation-response");
+      Object.assign(reply.result, { application_id: params.application_id, state: next });
+      return reply;
     },
     getClientLifecycleOperation: readOperation("client-lifecycle", lifecycle),
     listRegistrationRequests: () => ({ requests: [registration] }),
@@ -264,7 +282,7 @@ export function createStandInApi(contract, meStatic) {
     getEvidencePlatformHandle: () => contract.fixture("platform-handle-response"),
     submitEvidenceRecord: () => contract.fixture("evidence-record-response"),
     submitEvidenceTransition: () => contract.fixture("evidence-transition-response"),
-    getConsumerBusinessHistory: () => history(true),
+    getConsumerBusinessHistory: ({ body }) => history(true, body.cursor),
     getConsumerBusinessHistoryDetail: () => ({ event: event(true), detail: { label: "claim" } }),
     // The person's page
     getSubjectSession: () =>

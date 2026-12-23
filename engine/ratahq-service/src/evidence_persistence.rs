@@ -449,9 +449,6 @@ pub struct EvidenceKeyRegistry {
     signer_key_owners: BTreeMap<[u8; 32], SignerIdentity>,
     governors: BTreeMap<String, [u8; 32]>,
     governor_key_owners: BTreeMap<[u8; 32], String>,
-    /// Historical per-tenant continuity-governor verifying keys retained for verifying legacy
-    /// rosters, manifests, and trust releases after key rotation.
-    historical_governors: BTreeMap<String, Vec<[u8; 32]>>,
     /// Service-held secret for metadata attestation. Never a public key: a verifying key is
     /// known to every party that can check a signature, so a MAC keyed by it authenticates
     /// nothing against a storage rewriter who knows it too. Absent means attestation refuses.
@@ -459,22 +456,12 @@ pub struct EvidenceKeyRegistry {
     /// The evidence master secret that per-tenant keys are derived from where no explicit key
     /// is established.
     derivation_master: Option<[u8; 32]>,
-    /// Historical explicit attestation secrets retained for verifying legacy evidence rows.
-    historical_attestation_secrets: Vec<[u8; 32]>,
-    /// Historical derivation masters retained for verifying legacy derived rows and rosters.
-    historical_derivation_masters: Vec<[u8; 32]>,
 }
 
 impl Drop for EvidenceKeyRegistry {
     fn drop(&mut self) {
         crate::custody::zeroize_option_key(&mut self.attestation_secret);
         crate::custody::zeroize_option_key(&mut self.derivation_master);
-        for secret in &mut self.historical_attestation_secrets {
-            crate::custody::zeroize_bytes(secret);
-        }
-        for master in &mut self.historical_derivation_masters {
-            crate::custody::zeroize_bytes(master);
-        }
     }
 }
 
@@ -535,54 +522,6 @@ impl EvidenceKeyRegistry {
         Ok(())
     }
 
-    /// Register a retired explicit attestation secret so historical evidence rows MACed under
-    /// it continue to verify after secret rotation.
-    pub fn register_historical_attestation_secret(
-        &mut self,
-        secret: [u8; 32],
-    ) -> Result<(), EvidencePersistenceError> {
-        if crate::custody::is_weak_evidence_secret(&secret) {
-            return Err(EvidencePersistenceError::AttestationSecretWeak);
-        }
-        if !self.historical_attestation_secrets.contains(&secret) {
-            self.historical_attestation_secrets.push(secret);
-        }
-        Ok(())
-    }
-
-    /// Register a retired derivation master so historical tenant rows and governor signatures
-    /// derived from it continue to verify after master rotation.
-    pub fn register_historical_derivation_master(
-        &mut self,
-        master: [u8; 32],
-    ) -> Result<(), EvidencePersistenceError> {
-        if crate::custody::is_weak_evidence_secret(&master) {
-            return Err(EvidencePersistenceError::AttestationSecretWeak);
-        }
-        if !self.historical_derivation_masters.contains(&master) {
-            self.historical_derivation_masters.push(master);
-        }
-        Ok(())
-    }
-
-    /// Register a retired per-tenant continuity-governor verifying key so historical rosters,
-    /// manifests, and trust releases signed under it continue to verify after rotation.
-    pub fn register_historical_continuity_governor(
-        &mut self,
-        tenant_id: TenantId,
-        verifying_key: [u8; 32],
-    ) -> Result<(), EvidencePersistenceError> {
-        let key = checked_verifying_key(&verifying_key)?;
-        let ring = self
-            .historical_governors
-            .entry(tenant_id.as_str().to_owned())
-            .or_default();
-        if !ring.contains(&key) {
-            ring.push(key);
-        }
-        Ok(())
-    }
-
     /// The active attestation secret of `tenant_id` (used for writing new rows): the explicit
     /// one, else the tenant's derived one.
     fn attestation_secret_for(
@@ -602,9 +541,9 @@ impl EvidenceKeyRegistry {
             .ok_or(EvidencePersistenceError::AttestationSecretAbsent)
     }
 
-    /// All attestation secrets valid for verifying stored rows of `tenant_id`: active explicit
-    /// secret, active master-derived secret (so adding an explicit secret never bricks rows
-    /// admitted under the master), and all registered historical secrets/masters.
+    /// All attestation secrets valid for verifying stored rows of `tenant_id`: the explicit
+    /// secret and the master-derived one, so adding an explicit secret never bricks rows
+    /// admitted under the master.
     fn attestation_secrets_for(
         &self,
         tenant_id: &TenantId,
@@ -623,30 +562,15 @@ impl EvidenceKeyRegistry {
                 secrets.push(derived);
             }
         }
-        for secret in &self.historical_attestation_secrets {
-            if !secrets.contains(secret) {
-                secrets.push(*secret);
-            }
-        }
-        for master in &self.historical_derivation_masters {
-            let derived = crate::custody::derive_tenant_evidence_key(
-                master,
-                crate::custody::EvidenceKeyPurpose::Attestation,
-                tenant_id,
-            );
-            if !secrets.contains(&derived) {
-                secrets.push(derived);
-            }
-        }
         if secrets.is_empty() {
             return Err(EvidencePersistenceError::AttestationSecretAbsent);
         }
         Ok(secrets)
     }
 
-    /// All governor verifying keys valid for `tenant_id`: active explicit key, active
-    /// master-derived key (so adding an explicit per-tenant seed never bricks historical
-    /// artifacts signed by the master-derived governor), and all registered historical keys.
+    /// All governor verifying keys valid for `tenant_id`: the explicit key and the
+    /// master-derived one, so adding an explicit per-tenant seed never bricks artifacts signed
+    /// by the master-derived governor.
     fn governor_verifying_keys(&self, tenant_id: &TenantId) -> Vec<[u8; 32]> {
         let mut keys = Vec::new();
         if let Some(explicit) = self.governors.get(tenant_id.as_str()).copied() {
@@ -655,25 +579,6 @@ impl EvidenceKeyRegistry {
         if let Some(master) = self.derivation_master {
             let derived = SigningKey::from_bytes(&crate::custody::derive_tenant_evidence_key(
                 &master,
-                crate::custody::EvidenceKeyPurpose::GovernorSeed,
-                tenant_id,
-            ))
-            .verifying_key()
-            .to_bytes();
-            if !keys.contains(&derived) {
-                keys.push(derived);
-            }
-        }
-        if let Some(historical) = self.historical_governors.get(tenant_id.as_str()) {
-            for key in historical {
-                if !keys.contains(key) {
-                    keys.push(*key);
-                }
-            }
-        }
-        for master in &self.historical_derivation_masters {
-            let derived = SigningKey::from_bytes(&crate::custody::derive_tenant_evidence_key(
-                master,
                 crate::custody::EvidenceKeyPurpose::GovernorSeed,
                 tenant_id,
             ))
@@ -745,7 +650,7 @@ impl EvidenceKeyRegistry {
     }
 
     /// Authenticate one continuity roster or trust release under the tenant's governor key ring
-    /// (active explicit, active master-derived, and registered historical verifying keys).
+    /// (the explicit and the master-derived verifying keys).
     pub(crate) fn verify_governor_signature(
         &self,
         tenant_id: &TenantId,
@@ -2156,6 +2061,10 @@ impl<S: EvidenceV2Store> DurableEvidenceLedger<S> {
             erasure_completion_owed: false,
             poisoned: false,
         })
+    }
+
+    pub(crate) fn store(&self) -> &S {
+        &self.store
     }
 
     /// The admission view. Read-only: every mutation goes through the durable path.
@@ -10060,7 +9969,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn historical_key_ring_verifies_master_derived_rows_after_explicit_override() {
+    async fn master_derived_rows_verify_after_an_explicit_secret_is_added() {
         let store = InMemoryStore::new();
         let master: [u8; 32] = core::array::from_fn(|i| (i as u8).wrapping_mul(17).wrapping_add(9));
         let explicit_secret: [u8; 32] =
@@ -10086,14 +9995,12 @@ mod tests {
             DeliveryOutcome::Accepted
         );
 
-        // Rotate: add an explicit attestation secret while keeping the historical master.
+        // Add an explicit attestation secret beside the same master.
         let mut rotated_keys = EvidenceKeyRegistry::new();
         rotated_keys
             .establish_attestation_secret(explicit_secret)
             .unwrap();
-        rotated_keys
-            .register_historical_derivation_master(master)
-            .unwrap();
+        rotated_keys.establish_derivation_master(master).unwrap();
         rotated_keys
             .establish_signer(
                 tenant(),

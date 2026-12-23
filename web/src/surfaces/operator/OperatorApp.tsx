@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { SurfaceNav } from "../../components/SurfaceNav";
 import { AgentStatusPill } from "../../lib/agent-bridge";
-import { apiFetch, formatProblemSummary } from "../../lib/api";
+import { type ApiResponse, apiFetch, formatProblemSummary } from "../../lib/api";
 import {
   named,
   pathSegment,
@@ -9,7 +9,7 @@ import {
   type PrepareRequest,
   type UnpreparedRequest,
 } from "../../lib/confirmed-request";
-import { newIdempotencyKey } from "../../crypto/signing";
+import { usePendingWrites } from "../../lib/pending-write";
 import {
   Badge,
   Button,
@@ -38,7 +38,8 @@ export interface OperationRecord {
 
 /**
  * Where an operator `/operator/operations` row is looked up, or null when it has no `Check`
- * button. Each kind of write has its own route; `identity-*` writes have none.
+ * button. Each kind of write has its own route; `identity-*` and
+ * `application-lifecycle` writes have none.
  */
 export function operationCheckPath(op: OperationRecord): string | null {
   const operationId = op.operation_id?.trim();
@@ -190,11 +191,16 @@ const CLIENT_ACTIONS = [
   { value: "disable-authority", label: "disable-authority" },
 ];
 
+/** The day, in UTC, on which access ends. */
+const accessEnd = (seconds: unknown) =>
+  typeof seconds === "number" ? new Date(seconds * 1000).toISOString().slice(0, 10) : "unknown";
+
 const PAYLOAD_DIGEST = /^sha256:[0-9a-f]{64}$/;
 
 export function OperatorApp() {
   const [csrfToken, setCsrfToken] = useState<string | null>(null);
   const [unlocked, setUnlocked] = useState(false);
+  const [ssoAvailable, setSsoAvailable] = useState(false);
   const [secretInput, setSecretInput] = useState("");
   const [authNotice, setAuthNotice] = useState<{
     tone: "info" | "ok" | "warn" | "danger";
@@ -224,6 +230,7 @@ export function OperatorApp() {
   // Tab 3: Ledger & Disputes
   const [historyRows, setHistoryRows] = useState<Array<Record<string, unknown>>>([]);
   const [historyDetail, setHistoryDetail] = useState<unknown>(null);
+  const [historyCursor, setHistoryCursor] = useState<string | null>(null);
   const [disputeAppId, setDisputeAppId] = useState("");
   const [disputeClaimId, setDisputeClaimId] = useState("");
   const [disputeResult, setDisputeResult] = useState<unknown>(null);
@@ -248,6 +255,8 @@ export function OperatorApp() {
   const [proposalJson, setProposalJson] = useState("");
   const [shadowDiffReport, setShadowDiffReport] = useState<ShadowDiffReport | null>(null);
 
+  const writes = usePendingWrites();
+
   const checkSession = useCallback(async () => {
     const res = await apiFetch<{ csrf_token?: string; authenticated?: boolean }>(
       "/operator/session",
@@ -258,6 +267,7 @@ export function OperatorApp() {
     } else {
       setCsrfToken(null);
       setUnlocked(false);
+      setSsoAvailable(res.problem?.sso_available === true);
     }
   }, []);
 
@@ -282,39 +292,38 @@ export function OperatorApp() {
   };
 
   const handleLogout = async () => {
-    await apiFetch("/operator/session", { method: "DELETE" });
-    setCsrfToken(null);
-    setUnlocked(false);
+    const res = await apiFetch("/operator/session", { method: "DELETE" });
+    if (!res.ok) {
+      setAuthNotice({ tone: "danger", text: formatProblemSummary(res) });
+      return;
+    }
+    await checkSession();
     setAuthNotice({ tone: "info", text: "Operator session closed." });
+  };
+
+  /** The answer's data, or its problem shown; a refused session brings the sign-in form back. */
+  const opAnswer = async <T,>(res: ApiResponse<T>): Promise<T | null> => {
+    setBusy(false);
+    if (res.ok) return res.data;
+    setErrorMsg(formatProblemSummary(res));
+    if (res.status === 401) await checkSession();
+    return null;
   };
 
   const opGet = async <T = unknown>(path: string): Promise<T | null> => {
     setBusy(true);
     setErrorMsg("");
-    const res = await apiFetch<T>(path);
-    setBusy(false);
-    if (!res.ok) {
-      setErrorMsg(formatProblemSummary(res));
-      return null;
-    }
-    return res.data;
+    return opAnswer(await apiFetch<T>(path));
   };
 
-  const opPost = async <T = unknown>(path: string, body: unknown): Promise<T | null> => {
+  const postOperator = <T,>(path: string, body: unknown) => {
     setBusy(true);
     setErrorMsg("");
-    const res = await apiFetch<T>(path, {
-      method: "POST",
-      body,
-      csrfToken: csrfToken ?? undefined,
-    });
-    setBusy(false);
-    if (!res.ok) {
-      setErrorMsg(formatProblemSummary(res));
-      return null;
-    }
-    return res.data;
+    return apiFetch<T>(path, { method: "POST", body, csrfToken: csrfToken ?? undefined });
   };
+
+  const opPost = async <T = unknown>(path: string, body: unknown): Promise<T | null> =>
+    opAnswer(await postOperator<T>(path, body));
 
   const refreshOverview = async () => {
     const [st, rd, al, ac] = await Promise.all([
@@ -345,20 +354,36 @@ export function OperatorApp() {
     show: () => setErrorMsg(problem),
   });
 
+  /**
+   * One write. When its answer is lost, the same input is prepared again under the same key, and a
+   * `dated` one with the same creation time, which the service counts as part of the request.
+   */
   const operatorRequest = (
     summary: string,
     path: string,
-    body: Record<string, unknown>,
+    input: Record<string, unknown>,
     onDone: (res: unknown) => unknown,
-  ): PreparedRequest => ({
-    summary,
-    path,
-    body,
-    send: async () => {
-      const res = await opPost(path, body);
-      if (res) await onDone(res);
-    },
-  });
+    dated = false,
+  ): PreparedRequest => {
+    const write = writes.prepare(path, input);
+    const body = {
+      ...input,
+      idempotency_key: write.key,
+      ...(dated ? { created_at_unix_seconds: write.createdAtUnixSeconds } : {}),
+    };
+    return {
+      summary,
+      path,
+      body,
+      send: async () => {
+        writes.sent(write);
+        const res = await postOperator<unknown>(path, body);
+        writes.settle(write, res);
+        const data = await opAnswer(res);
+        if (data) await onDone(data);
+      },
+    };
+  };
 
   const registrationRequest =
     (requestId: string, decision: "approve" | "refuse"): PrepareRequest =>
@@ -366,7 +391,7 @@ export function OperatorApp() {
       operatorRequest(
         `${decision === "approve" ? "Approves" : "Refuses"} workload registration request ${requestId}`,
         `/operator/registration-requests/${encodeURIComponent(requestId)}/${decision}`,
-        { idempotency_key: newIdempotencyKey(), reason: decisionReason.trim() || undefined },
+        { reason: decisionReason.trim() || undefined },
         () => {
           setAuthNotice({ tone: "ok", text: `Registration ${requestId} ${decision}d.` });
           return refreshOnboarding();
@@ -379,7 +404,7 @@ export function OperatorApp() {
     return operatorRequest(
       `Provisions the new application ${named(applicationId)} in RataHQ`,
       "/operator/applications",
-      { application_id: applicationId, idempotency_key: newIdempotencyKey() },
+      { application_id: applicationId },
       () => {
         setOnboardAppId("");
         setAuthNotice({ tone: "ok", text: "Application onboarding submitted." });
@@ -391,30 +416,52 @@ export function OperatorApp() {
   // The server refuses a change unless it names the client's current epochs.
   const lifecycleClient = clients.find((row) => row.client_id === lifecycleClientId.trim());
 
-  const clientLifecycleRequest: PrepareRequest = () => {
-    if (!lifecycleClient) return cannotSend("Enter a client ID from the refreshed list.");
-    const clientId = lifecycleClientId.trim();
-    return operatorRequest(
-      `Applies client lifecycle action ${lifecycleAction} on ${clientId}`,
-      `/operator/clients/${encodeURIComponent(clientId)}/lifecycle`,
+  const clientRequest = (
+    summary: string,
+    client: Record<string, unknown>,
+    action: string,
+    key: Record<string, string> = {},
+  ) =>
+    operatorRequest(
+      summary,
+      `/operator/clients/${encodeURIComponent(String(client.client_id))}/lifecycle`,
       {
-        action: lifecycleAction,
-        created_at_unix_seconds: Math.floor(Date.now() / 1000),
-        expected_client_epoch: lifecycleClient.client_epoch,
-        expected_key_epoch: lifecycleClient.key_epoch,
-        expected_grant_epoch: lifecycleClient.grant_epoch,
-        ...(lifecycleAction === "rotate-key"
-          ? { key_id: lifecycleKeyId.trim(), verifying_key: lifecycleVerifyingKey.trim() }
-          : {}),
-        idempotency_key: newIdempotencyKey(),
+        action,
+        expected_client_epoch: client.client_epoch,
+        expected_key_epoch: client.key_epoch,
+        expected_grant_epoch: client.grant_epoch,
+        ...key,
       },
       () => {
-        setAuthNotice({
-          tone: "ok",
-          text: `Client lifecycle action (${lifecycleAction}) submitted.`,
-        });
+        setAuthNotice({ tone: "ok", text: `Client lifecycle action (${action}) submitted.` });
         return refreshOnboarding();
       },
+      true,
+    );
+
+  const applicationRequest = (applicationId: string, action: "suspend" | "reactivate") =>
+    operatorRequest(
+      action === "suspend"
+        ? `Suspends the application ${applicationId}: RataHQ refuses it until it is reactivated`
+        : `Reactivates the application ${applicationId}: its unexpired tokens work again`,
+      `/operator/applications/${encodeURIComponent(applicationId)}/lifecycle`,
+      { action },
+      () => {
+        setAuthNotice({ tone: "ok", text: `Application lifecycle action (${action}) submitted.` });
+        return refreshOnboarding();
+      },
+      true,
+    );
+
+  const clientLifecycleRequest: PrepareRequest = () => {
+    if (!lifecycleClient) return cannotSend("Enter a client ID from the refreshed list.");
+    return clientRequest(
+      `Applies client lifecycle action ${lifecycleAction} on ${lifecycleClientId.trim()}`,
+      lifecycleClient,
+      lifecycleAction,
+      lifecycleAction === "rotate-key"
+        ? { key_id: lifecycleKeyId.trim(), verifying_key: lifecycleVerifyingKey.trim() }
+        : {},
     );
   };
 
@@ -422,8 +469,9 @@ export function OperatorApp() {
     operatorRequest(
       `Completes identity recovery for person ${named(personSubject.trim())} after quarantine`,
       `/operator/identity/persons/${pathSegment(personSubject.trim())}/recovery/complete`,
-      { idempotency_key: newIdempotencyKey(), reason_class: reasonClass.trim() },
+      { reason_class: reasonClass.trim() },
       setIdentityOutput,
+      true,
     );
 
   const proposalPath = `/operator/identity/${proposalKind}-proposals/${pathSegment(proposalId.trim())}`;
@@ -457,11 +505,11 @@ export function OperatorApp() {
         `${decision === "approve" ? "Approves" : "Refuses"} ${proposalKind} proposal ${named(proposalId.trim())}`,
         `${proposalPath}/${decision}`,
         {
-          idempotency_key: newIdempotencyKey(),
           reason_class: reasonClass.trim(),
           expected_payload_digest: digest || undefined,
         },
         setIdentityOutput,
+        true,
       );
     };
 
@@ -472,9 +520,16 @@ export function OperatorApp() {
     if (res) setCheckedOp(res);
   };
 
-  const handleLoadHistory = async () => {
-    const res = await opGet<{ events?: Array<Record<string, unknown>> }>("/operator/history");
-    if (res) setHistoryRows(res.events ?? []);
+  /** Loads the first page, or the page after `cursor` below the rows already shown. */
+  const handleLoadHistory = async (cursor?: string) => {
+    const res = await opGet<{
+      events?: Array<Record<string, unknown>>;
+      next_cursor?: string | null;
+    }>(`/operator/history${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ""}`);
+    if (!res) return;
+    const events = res.events ?? [];
+    setHistoryRows((rows) => (cursor ? [...rows, ...events] : events));
+    setHistoryCursor(res.next_cursor ?? null);
   };
 
   const handleInspectDispute = async () => {
@@ -570,9 +625,11 @@ export function OperatorApp() {
               <Button variant="primary" onPress={() => void handleSecretLogin()}>
                 Unlock operator session
               </Button>
-              <a className="btn" href="/operator/oidc/login">
-                Sign in with OIDC
-              </a>
+              {ssoAvailable ? (
+                <a className="btn" href="/operator/oidc/login">
+                  Sign in with OIDC
+                </a>
+              ) : null}
             </div>
           ) : (
             <div className="row-between">
@@ -745,7 +802,57 @@ export function OperatorApp() {
               </div>
 
               {clients.length > 0 ? (
-                <pre>{JSON.stringify(clients, null, 2)}</pre>
+                <div className="stack-xs">
+                  <h3 className="card-title">Client Access</h3>
+                  <p className="field-description">
+                    Access can be renewed for one more year in its last 60 days. The operator&apos;s
+                    own access is renewed on the server. A suspended application keeps its keys and
+                    its end date, but cannot be renewed until it is reactivated.
+                  </p>
+                  {clients.map((client) => {
+                    const clientId = String(client.client_id);
+                    const applicationId = String(client.application_id);
+                    const suspended = client.application_state === "suspended";
+                    return (
+                      <div key={clientId} className="card-subtle row-between">
+                        <span>
+                          <code>{clientId}</code> · access ends{" "}
+                          {accessEnd(client.access_ends_at_unix_seconds)}
+                          {suspended ? " · application suspended" : ""}
+                        </span>
+                        {client.renewal_due === true ? (
+                          <Button
+                            size="sm"
+                            variant="primary"
+                            disabled={busy}
+                            request={() =>
+                              clientRequest(
+                                `Renews the access of ${clientId} for one more year`,
+                                client,
+                                "renew-access",
+                              )
+                            }
+                          >
+                            Renew access of {clientId}
+                          </Button>
+                        ) : null}
+                        {suspended || client.application_state === "active" ? (
+                          <Button
+                            size="sm"
+                            variant={suspended ? "default" : "danger"}
+                            disabled={busy}
+                            request={() =>
+                              applicationRequest(applicationId, suspended ? "reactivate" : "suspend")
+                            }
+                          >
+                            {suspended ? "Reactivate" : "Suspend"} {applicationId}
+                          </Button>
+                        ) : null}
+                      </div>
+                    );
+                  })}
+                  <pre>{JSON.stringify(clients, null, 2)}</pre>
+                </div>
               ) : null}
 
               <div className="stack-xs">
@@ -831,6 +938,17 @@ export function OperatorApp() {
                   })}
                 </div>
               ) : null}
+              {historyCursor ? (
+                <div>
+                  <Button
+                    size="sm"
+                    disabled={busy}
+                    onPress={() => void handleLoadHistory(historyCursor)}
+                  >
+                    Load more history
+                  </Button>
+                </div>
+              ) : null}
               {historyDetail ? <pre>{JSON.stringify(historyDetail, null, 2)}</pre> : null}
 
               <div className="card-subtle stack-sm">
@@ -886,7 +1004,7 @@ export function OperatorApp() {
                 <div className="card-subtle stack-sm">
                   <h3 className="card-title">Person Lookup &amp; Recovery Completion</h3>
                   <Field>
-                    <FieldLabel>Subject / membership handle</FieldLabel>
+                    <FieldLabel>Canonical person ID</FieldLabel>
                     <Input value={personSubject} onValueChange={setPersonSubject} />
                   </Field>
                   <div className="row">

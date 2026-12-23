@@ -4,16 +4,18 @@ defmodule RatahqConsumer.Error do
 
   API failures carry the problem+json fields the service returns: `code`
   (from the closed registry in `problem-types.json`), `status`, `type`,
-  and `request_id` for support. Local failures carry a `:reason` only.
+  `detail` and `request_id` for support. The message is the title and the
+  detail; control characters are removed from both. Local failures carry a `:reason` only.
   """
 
-  defexception [:message, :code, :status, :type, :request_id, :retry_after, :reason]
+  defexception [:message, :code, :status, :type, :detail, :request_id, :retry_after, :reason]
 
   @type t :: %__MODULE__{
           message: String.t(),
           code: String.t() | nil,
           status: non_neg_integer() | nil,
           type: String.t() | nil,
+          detail: String.t() | nil,
           request_id: String.t() | nil,
           retry_after: non_neg_integer() | nil,
           reason: term() | nil
@@ -23,11 +25,15 @@ defmodule RatahqConsumer.Error do
   def problem(status, body, headers \\ []) do
     decoded = safe_decode(IO.iodata_to_binary(body))
 
+    detail = text(decoded["detail"])
+    parts = Enum.reject([text(decoded["title"]), detail], &is_nil/1)
+
     %__MODULE__{
-      message: decoded["title"] || decoded["detail"] || "HTTP #{status}",
+      message: if(parts == [], do: "HTTP #{status}", else: Enum.join(parts, ": ")),
       code: decoded["code"],
       status: status,
       type: decoded["type"],
+      detail: detail,
       request_id: decoded["request_id"],
       retry_after: parse_retry_after(headers) || decoded["retry_after"]
     }
@@ -49,6 +55,17 @@ defmodule RatahqConsumer.Error do
   end
 
   defp parse_retry_after(_), do: nil
+
+  # The message goes to logs and terminals.
+  defp text(value) when is_binary(value) do
+    case String.replace(value, ~r/\p{Cc}/u, "") do
+      "" -> nil
+      clean -> clean
+    end
+  end
+
+  defp text(_), do: nil
+
   @doc false
   def local(reason) do
     %__MODULE__{message: format(reason), reason: reason}

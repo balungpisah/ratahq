@@ -778,6 +778,52 @@ async fn malformed_and_oversized_requests_refuse_before_domain_work() {
     assert_eq!(body["code"], "payload-too-large");
 }
 
+/// Every JSON route reads its body through one extractor and one size limit, so each can answer
+/// 413 and 415, and the contract says so.
+#[tokio::test]
+async fn every_request_body_declares_its_size_and_media_type_refusals() {
+    let app = app().await;
+    for (content_type, body, expected) in [
+        (
+            "text/plain",
+            b"{}".to_vec(),
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        ),
+        (
+            "application/json",
+            vec![b' '; 2 * 1024 * 1024],
+            StatusCode::PAYLOAD_TOO_LARGE,
+        ),
+    ] {
+        let request = Request::builder()
+            .method("POST")
+            .uri("/api/v1/registration-status")
+            .header(header::CONTENT_TYPE, content_type)
+            .body(Body::from(body))
+            .unwrap();
+        let (status, _, problem) = send(&app, request).await;
+        assert_eq!(status, expected, "{problem}");
+    }
+
+    let openapi: Value = serde_json::from_str(include_str!(
+        "../../../api/production-consumer-v1/openapi.json"
+    ))
+    .unwrap();
+    let mut undeclared = Vec::new();
+    for (path, methods) in openapi["paths"].as_object().unwrap() {
+        for (method, operation) in methods.as_object().unwrap() {
+            for status in ["413", "415"] {
+                if operation.get("requestBody").is_some()
+                    && operation["responses"].get(status).is_none()
+                {
+                    undeclared.push(format!("{method} {path} {status}"));
+                }
+            }
+        }
+    }
+    assert!(undeclared.is_empty(), "{undeclared:?}");
+}
+
 #[tokio::test]
 async fn problem_security_and_credential_redaction_are_stable() {
     let app = app().await;
@@ -1653,7 +1699,44 @@ async fn standalone_grant_and_management_dispute_state_over_http() {
         assert_eq!(refused["code"], "history-query-invalid");
     }
 
-    // 3. The operator's client inventory names the onboarded workload.
+    // 3. A suspended application is refused at once; reactivation lets the same token work.
+    let workload_status = async || {
+        let (status, _, body) = send(
+            &app,
+            request("POST", "/api/v1/history", "{}".to_owned(), Some(&workload)),
+        )
+        .await;
+        (status, body["code"].as_str().map(str::to_owned))
+    };
+    assert_eq!(workload_status().await.0, StatusCode::OK);
+    for (action, state) in [("suspend", "suspended"), ("reactivate", "active")] {
+        let (status, _, changed) = send(
+            &app,
+            command_request(
+                "/api/v1/management/applications/application-http-consumer/lifecycle",
+                json!({
+                    "idempotency_key": format!("application-{action}"),
+                    "created_at_unix_seconds": now(),
+                    "action": action,
+                }),
+                &manager,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{action} {changed}");
+        assert_eq!(changed["result"]["state"], state);
+        let expected = if state == "active" {
+            (StatusCode::OK, None)
+        } else {
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Some("application-not-active".to_owned()),
+            )
+        };
+        assert_eq!(workload_status().await, expected, "{action}");
+    }
+
+    // 4. The operator's client inventory names the onboarded workload.
     let (status, _, inventory) = send(
         &app,
         request(

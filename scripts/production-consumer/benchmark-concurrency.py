@@ -862,7 +862,7 @@ def trial(binary, after, container, endpoint, directory, bootstrap, port, number
                                             for key, value in work_metrics(demo).items()}
             record["checks"] = verify(demo, bootstrap, seed_claims + writes, replay)
             # service_snapshots holds only the signed authority head (format 11); the rows hold
-            # the authority. The store and migration 0010's CHECK bound the head at 4,096 bytes;
+            # the authority. The store and the column's CHECK bound the head at 4,096 bytes;
             # this reads back the shape after load. Aggregates only, never head bytes.
             record["authority_head"] = json.loads(sql(container, db,
                 "SELECT json_build_object('rows', count(*),"

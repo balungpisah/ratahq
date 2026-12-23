@@ -64,6 +64,8 @@ impl<S: Store + 'static> PersistedService<S> {
         // The furthest stage each listed person reached.
         let mut departures: BTreeMap<MembershipId, DepartureStage> = BTreeMap::new();
         let mut erasures = Vec::new();
+        // The highest departed id that an older copy of the register would give out again.
+        let mut reissuable: Option<MembershipId> = None;
         for removal in removals {
             match removal {
                 Removal::Departure {
@@ -71,9 +73,10 @@ impl<S: Store + 'static> PersistedService<S> {
                     person_check,
                     stage,
                 } => {
-                    let held = MembershipId::new(membership_id)
-                        .ok()
-                        .and_then(|id| self.service.identity().membership(&id))
+                    let departed = MembershipId::new(membership_id).ok();
+                    let held = departed
+                        .as_ref()
+                        .and_then(|id| self.service.identity().membership(id))
                         .filter(|membership| list.person_check(membership) == person_check);
                     match held {
                         Some(membership) => {
@@ -84,12 +87,18 @@ impl<S: Store + 'static> PersistedService<S> {
                         }
                         None => settled.not_present += 1,
                     }
+                    reissuable = reissuable
+                        .max(departed.filter(|id| self.service.identity().would_reissue(id)));
                 }
                 Removal::Erasure {
                     tenant_id,
                     transition,
                 } => erasures.push((tenant_id, transition)),
             }
+        }
+        if let Some(departed) = reissuable {
+            self.commit(|owner| owner.retire_membership_id(&departed))
+                .await?;
         }
         departures.retain(|id, stage| self.service.identity().departure_is_missing(id, *stage));
         let missing: Vec<_> = departures.into_iter().collect();

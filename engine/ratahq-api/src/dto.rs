@@ -15,14 +15,15 @@ use axum::{
 use serde::{Deserialize, Serialize};
 
 use ratahq_service::{
-    AffectedParties, ClientLifecycleAction, ClientLifecycleCommand, ContributionClaimType,
-    ContributionDomain, ContributionIncentiveContext, ContributionLifecycleEvent,
-    ContributionOrigin, ContributionPeriod, ContributionPurpose, ContributionSensitivity,
-    ManagementOnboardingCommand, NarrowOwnerPresentationGrantCommand,
-    OwnerPresentedProjectionRequest, RegisterOwnerPresentationGrantCommand, RegistrationDecision,
-    RegistrationDecisionCommand, RegistrationFilingCommand, SubmitLifecycleEventCommand,
-    SubmitTypedClaimCommand, SupersedeOwnerPresentationGrantCommand, TestimonyVantage,
-    UnstampedContributionClaimEnvelope, UnstampedTypedClaim, WithdrawOwnerPresentationGrantCommand,
+    AffectedParties, ApplicationLifecycleAction, ApplicationLifecycleCommand,
+    ClientLifecycleAction, ClientLifecycleCommand, ContributionClaimType, ContributionDomain,
+    ContributionIncentiveContext, ContributionLifecycleEvent, ContributionOrigin,
+    ContributionPeriod, ContributionPurpose, ContributionSensitivity, ManagementOnboardingCommand,
+    NarrowOwnerPresentationGrantCommand, OwnerPresentedProjectionRequest,
+    RegisterOwnerPresentationGrantCommand, RegistrationDecision, RegistrationDecisionCommand,
+    RegistrationFilingCommand, SubmitLifecycleEventCommand, SubmitTypedClaimCommand,
+    SupersedeOwnerPresentationGrantCommand, TestimonyVantage, UnstampedContributionClaimEnvelope,
+    UnstampedTypedClaim, WithdrawOwnerPresentationGrantCommand,
 };
 
 /// History filters are deliberately separate from operation commands. A cursor is an opaque
@@ -667,6 +668,28 @@ impl ClientLifecycleRequest {
             expected_key_epoch: self.expected_key_epoch,
             expected_grant_epoch: self.expected_grant_epoch,
             action: self.action.into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApplicationLifecycleRequest {
+    pub created_at_unix_seconds: u64,
+    pub action: ApplicationLifecycleAction,
+}
+
+impl ApplicationLifecycleRequest {
+    pub fn into_command(
+        self,
+        idempotency_key: String,
+        application_id: String,
+    ) -> ApplicationLifecycleCommand {
+        ApplicationLifecycleCommand {
+            idempotency_key,
+            created_at_unix_seconds: self.created_at_unix_seconds,
+            application_id,
+            action: self.action,
         }
     }
 }

@@ -2,11 +2,10 @@
 //! membership, binding or recovery-code set.
 //!
 //! Never serialised: restore rebuilds them from the records. Every indexed attribute (a
-//! membership's handle and subject, a binding's membership and key, a recovery code's lookup, a
-//! passkey's credential id)
-//! is fixed once its record exists, so state transitions never touch an index; only the
-//! creation of a membership, binding or merge and the installation or removal of a
-//! recovery-code or passkey set do. Merge indexes retain immutable manifest references; reads consult
+//! membership's handle, a binding's membership and key, a recovery code's lookup, a passkey's
+//! credential id) is fixed once its record exists, except a membership's person, which a claim
+//! changes. State transitions never touch an index; only the creation of a membership, binding
+//! or merge, a claim, and the installation or removal of a recovery-code or passkey set do. Merge indexes retain immutable manifest references; reads consult
 //! the manifest's current repair status.
 
 use std::collections::BTreeSet;
@@ -136,6 +135,19 @@ impl RegisterIndexes {
             .insert(membership.handle.clone(), membership.membership_id.clone());
         self.memberships_of
             .get_or_insert_with(membership.subject.clone(), BTreeSet::new)
+            .insert(membership.membership_id.clone());
+    }
+
+    /// The membership passes from its recorded person to `subject`.
+    pub(super) fn move_membership(&mut self, membership: &MembershipRecord, subject: &SubjectId) {
+        if let Some(held) = self.memberships_of.get_mut(&membership.subject) {
+            held.remove(&membership.membership_id);
+            if held.is_empty() {
+                self.memberships_of.remove(&membership.subject);
+            }
+        }
+        self.memberships_of
+            .get_or_insert_with(subject.clone(), BTreeSet::new)
             .insert(membership.membership_id.clone());
     }
 

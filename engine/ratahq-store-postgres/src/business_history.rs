@@ -117,18 +117,14 @@ fn business_history_row(row: &sqlx::postgres::PgRow) -> Result<BusinessHistoryEv
         });
     }
     let history_mac = row
-        .try_get::<Option<Vec<u8>>, _>("history_mac")
+        .try_get::<Vec<u8>, _>("history_mac")
         .map_err(read_failed)?
-        .map(|bytes| {
-            bytes
-                .try_into()
-                .map_err(|bytes: Vec<u8>| StoreError::Backend {
-                    reason: format!("stored business history MAC is {} bytes", bytes.len()),
-                })
-        })
-        .transpose()?;
+        .try_into()
+        .map_err(|bytes: Vec<u8>| StoreError::Backend {
+            reason: format!("stored business history MAC is {} bytes", bytes.len()),
+        })?;
     event.event_position = position;
-    event.history_mac = history_mac;
+    event.history_mac = Some(history_mac);
     Ok(event)
 }
 

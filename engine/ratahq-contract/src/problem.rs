@@ -27,6 +27,7 @@ pub const CONSUMER_PROBLEM_CODES: &[(&str, u16)] = &[
     ("client_registration_conflict", 409),
     ("workload_authority_stale", 409),
     ("client-lifecycle-stale", 409),
+    ("application-lifecycle-conflict", 409),
     ("participation-epoch-mismatch", 409),
     ("claim-conflict", 409),
     ("lifecycle-event-conflict", 409),

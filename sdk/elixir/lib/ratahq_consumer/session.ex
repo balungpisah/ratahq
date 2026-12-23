@@ -8,8 +8,8 @@ defmodule RatahqConsumer.Session do
   result — one token endpoint round-trip, success or failure. API
   requests run in the calling process with the shared token and their
   own connection, so a slow read neither blocks
-  the session nor delays a mint. A 401 drops the cached token so the
-  next call mints a fresh one. Authentication stays inside this module.
+  the session nor delays a mint. A 401 drops the cached token, and the
+  same call is sent once more with a fresh one. Authentication stays inside this module.
 
   `nil` in a request body is sent as JSON `null`, at any depth. HTTP response
   objects decode JSON `null` as `nil`, including nested values.
@@ -578,6 +578,16 @@ defmodule RatahqConsumer.Session do
     with {:ok, %{body: body, idempotency_key: key}} <- sign.(credentials) do
       request(session, :post, path, [{"idempotency-key", key}], body)
     end
+  end
+
+  @doc """
+  Reads when this application's access ends (`GET /api/v1/access`): `%{"result" =>
+  %{"access_ends_at_unix_seconds", "renewal_due", ...}}`. `renewal_due` is true in the
+  last 60 days; only the operator can renew it.
+  """
+  @spec access(GenServer.server()) :: {:ok, map()} | {:error, Error.t()}
+  def access(session) do
+    request(session, :get, "/api/v1/access")
   end
 
   @doc """

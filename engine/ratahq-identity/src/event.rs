@@ -25,8 +25,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     domain::{
-        ActorRef, ApplicationId, BindingId, MembershipId, NamespaceScopeId, NamespaceScopeKind,
-        NamespaceVersion, ProofClass, ProviderIssuer, ProviderKind, ResolutionCaseId, TenantId,
+        ActorRef, ApplicationId, BindingId, MembershipId, NamespaceScopeKind, NamespaceVersion,
+        ProofClass, ProviderIssuer, ResolutionCaseId, TenantId,
     },
     membership::{BindingTransition, MembershipTransition},
 };
@@ -157,23 +157,6 @@ impl DependencyFence {
 pub enum IdentityEventKind {
     /// The registry's `ApplicationId -> TenantId` fact was consumed.
     ApplicationRegistered,
-    /// A versioned provider adapter declaration was registered. It records the adapter's
-    /// configuration only — never a provider subject or any provider attribute.
-    ProviderAdapterRegistered {
-        provider_kind: ProviderKind,
-        canonical_issuer: ProviderIssuer,
-        namespace_scope_kind: NamespaceScopeKind,
-        namespace_version: NamespaceVersion,
-        sector: Option<NamespaceScopeId>,
-    },
-    /// A registered adapter's canonicalization version advanced, so keys minted before and
-    /// after are different keys.
-    ProviderNamespaceVersionAdvanced {
-        provider_kind: ProviderKind,
-        canonical_issuer: ProviderIssuer,
-        before: NamespaceVersion,
-        after: NamespaceVersion,
-    },
     /// A tenant administrator registered one application's provider route: issuer, client,
     /// redirect and pinned verification keys. Records the derived issuer key and key ids only.
     ProviderRouteRegistered {

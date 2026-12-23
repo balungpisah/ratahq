@@ -6,8 +6,8 @@ defmodule RatahqConsumer.Client do
 
   - `:origin` — base URL, for example `"https://ratahq.internal"` (required)
   - `:credentials` — `%RatahqConsumer.Credentials{}` (required)
-  - `:token_audience` — defaults to `"<origin>/api/v1/token"`; the service
-    requires exactly that path
+  - `:token_audience` — defaults to `"<origin>/api/v1/token"`; only a
+    loopback `http` origin may name another host, and the path never varies
   - `:cacerts` / `:cacertfile` — the pinned private CA (DER list or PEM
     file). TLS verification is always `verify_peer`; the SDK never
     disables it
@@ -78,11 +78,20 @@ defmodule RatahqConsumer.Client do
     audience = Keyword.get(opts, :token_audience, origin <> "/api/v1/token")
 
     with true <- is_binary(audience),
-         true <- https_base?(audience) and URI.parse(audience).path == "/api/v1/token" do
+         true <- https_base?(audience) and URI.parse(audience).path == "/api/v1/token",
+         true <- own_audience?(URI.parse(origin), URI.parse(audience)) do
       {:ok, audience}
     else
       _ -> {:error, Error.local(:invalid_token_audience)}
     end
+  end
+
+  # A loopback http origin fronts a service known by its https name.
+  defp own_audience?(%URI{scheme: "http"}, _audience), do: true
+
+  defp own_audience?(origin, audience) do
+    String.downcase(origin.host) == String.downcase(audience.host) and
+      origin.port == audience.port
   end
 
   # Paths are appended to the origin by concatenation, so a query,

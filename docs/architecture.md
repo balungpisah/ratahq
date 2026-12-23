@@ -93,11 +93,7 @@ boundaries:
   custody secret is mandatory.
   `Store` composes `ServiceStateStore`, `ContributionLedgerStore`,
   and `EvidenceV2Store`; both adapters implement all three, and every method is required
-  (no trait answers "unsupported" on an adapter's behalf). The engine-artifact store
-  (rosters, observation snapshots, manifests, artifacts) and the store-global journal were
-  deleted in R8 phase 6; migration `0012_retire_engine_artifacts_and_global_journal.sql`
-  drops their tables, deletes tenant-less journal rows and makes `journal.tenant_id` and
-  `tenant_sequence` NOT NULL. Each method belongs to one domain trait; concrete adapter
+  (no trait answers "unsupported" on an adapter's behalf). Each method belongs to one domain trait; concrete adapter
   callers import the trait they use. Contribution, service-state/history and
   evidence contracts have matching private modules in the reference adapter,
   behind the existing root exports and one shared state, mutex and journal.
@@ -109,14 +105,12 @@ boundaries:
   setup; database and schema access policy remains with each environment.
   Shared adapter conformance suites live in
   `ratahq_store::conformance`, compiled only under `cfg(test)` or the non-default
-  `conformance` feature. Migration `0009_authority_rows.sql` adds `authority_entities`
-  and `authority_tokens`; `0010_authority_head_bound.sql` adds a `NOT VALID` CHECK that
-  holds every later `service_snapshots` write to 4,096 bytes, the bound
-  (`MAX_AUTHORITY_HEAD_BYTES`) the store also checks before writing;
-  `0011_operation_service_revision.sql` stamps every operation receipt with the revision of
-  the commit that wrote it (rows written before it take the maximum `BIGINT`, a value reserved
-  for them: commits stop one revision below it, and start-up refuses such a receipt whatever
-  the head) and indexes `(operator_principal, service_revision)` for the start probe.
+  `conformance` feature. The PostgreSQL schema is one baseline migration,
+  `0001_schema.sql`. It holds `authority_entities` and `authority_tokens`; bounds the
+  `service_snapshots` head at 4,096 bytes (`MAX_AUTHORITY_HEAD_BYTES`, which the store also
+  checks before writing); requires the integrity MAC on every operation receipt and history
+  event; and stamps every receipt with the revision of the commit that wrote it, indexed
+  with the history revision for the start probe.
   `ServiceStateStore::commit_authority` applies exact entity inserts, replaces and deletes
   (replaces and deletes checked against the expected old row MAC), token rows and the head
   under the revision fence, in the operation's serializable transaction; it journals
@@ -226,9 +220,9 @@ boundaries:
   The history and receipt checks (`history-revision`, `operation-revision`) refuse a
   head-and-rows rollback that left newer history or receipts untouched (a partial restore, or
   tampering that does not rewrite those tables). They are not proof against an attacker who
-  can write those tables. Every receipt and history row written since migration 0013 carries a
+  can write those tables. Every receipt and history row carries a
   MAC under a key derived from `authority_integrity`, checked when the row is read to answer a request or a replay: a
-  missing or wrong one refuses (`receipt-mac`, `history-mac`), so an older row refuses too. A receipt's revision stamp is
+  missing or wrong one refuses (`receipt-mac`, `history-mac`). A receipt's revision stamp is
   outside its MAC, so such an attacker can still lower a stamp.
   Without a head, any entity row, token row, contribution record, operation receipt or
   history row refuses the start; there too the deciding probe is read last, after the

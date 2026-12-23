@@ -208,6 +208,7 @@ pub use client_auth::{
 };
 pub use consumer::{
     ADJUDICATION_SCOPE, AccessAnswer, AccessEnds, AffectedParties, ApplicationActivationDecision,
+    ApplicationLifecycleAction, ApplicationLifecycleCommand, ApplicationLifecycleResult,
     ApprovedConsumerPackage, BusinessHistoryPageView, BusinessHistoryRequest,
     CanonicalizePersonCommand, ClientInventoryRow, ClientInventoryView, ClientLifecycleAction,
     ClientLifecycleCommand, ClientLifecycleResult, CloseResolutionCaseCommand,
@@ -300,6 +301,6 @@ pub use room_moderation_projection::{
     RoomModerationProjectionContent, RoomModerationProjectionError, RoomModerationProjectionInput,
 };
 pub use service::{
-    IdentityMembershipProvisioning, InstanceId, LocalGenesisApproval, ProvisionedInvitation,
-    ProvisionedMembership, RataHqService, ServiceConfig,
+    IdentityMembershipProvisioning, InstanceId, LocalGenesisApproval, ProvisionedMembership,
+    RataHqService, ServiceConfig,
 };

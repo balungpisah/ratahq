@@ -184,6 +184,8 @@ export async function openPage(origin, path, coverage, cookies = new Map()) {
     sent
       .filter((request) => request.status < 200 || request.status >= 300)
       .filter((request) => !(request.status === 401 && /\/session$/.test(request.path)))
+      // Only a session signed in to RataHQ itself has passkeys; any other is told so.
+      .filter((request) => !(request.status === 403 && /\/subject\/passkeys$/.test(request.path)))
       .map(
         (request) =>
           `${request.method} ${request.path} answered ${request.status} ${request.detail}`,

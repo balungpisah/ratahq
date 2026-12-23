@@ -16,6 +16,7 @@ use std::{
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::SigningKey;
+use ratahq_canonical::encode_hex;
 use ratahq_service::{
     ApplicationActivationDecision, ApprovedConsumerPackage, InitialManagementAuthority,
     client_auth::{RegisteredWorkloadClient, RetentionPolicy, WorkloadGrant},
@@ -36,7 +37,6 @@ use ratahq_tenancy::{
 };
 use serde::Serialize;
 
-use crate::hex;
 use crate::runtime_config::{
     AdjudicatorBootstrap, BootstrapReferences, CustodyBundle, FileReference, GenesisReference,
     ManagementBootstrap, PUBLIC_AUDIENCE, RuntimeConfigFile, canonical_public_origin,
@@ -49,6 +49,10 @@ pub(crate) const CONTAINER_GENESIS_PATH: &str = "/run/config/ratahq/genesis-plan
 pub(crate) const CONTAINER_MANAGEMENT_BOOTSTRAP_PATH: &str =
     "/run/secrets/ratahq/management-bootstrap.json";
 
+pub(crate) const CONTAINER_REMOVALS_PATH: &str = "/var/lib/ratahq/removals/removals.jsonl";
+
+const REMOVALS_DIRECTORY: &str = "removals";
+const REMOVALS_FILE: &str = "removals.jsonl";
 const RUNTIME_FILE: &str = "runtime.json";
 const GENESIS_FILE: &str = "genesis-plan.json";
 const MANAGEMENT_BOOTSTRAP_FILE: &str = "management-bootstrap.json";
@@ -69,8 +73,8 @@ const ADJUDICATOR_WORKLOAD_ID: &str = "workload-local-adjudicator";
 /// Upper bound on `init --adjudicators N`.
 pub(crate) const MAX_BOOTSTRAP_ADJUDICATORS: u8 = 5;
 
-/// Names of the `ordinal`-th bootstrap adjudicator (1-based). The first keeps the Phase A
-/// names exactly; later ones add `-N`. Every client id is in the reserved adjudicator namespace.
+/// Names of the `ordinal`-th bootstrap adjudicator (1-based). The first has the plain
+/// names; later ones add `-N`. Every client id is in the reserved adjudicator namespace.
 struct AdjudicatorNames {
     client_id: String,
     key_id: String,
@@ -142,11 +146,6 @@ pub(crate) struct BootstrapSummary {
     demo_context_ref: &'static str,
     demo_period_starts_at_unix_seconds: u64,
     demo_period_ends_at_unix_seconds: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    adjudicator_client_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    adjudicator_key_id: Option<String>,
-    /// Every adjudicator client id, when more than one is provisioned.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     adjudicator_client_ids: Vec<String>,
     files: BootstrapFiles,
@@ -160,8 +159,8 @@ struct BootstrapFiles {
     custody: &'static str,
     manager_credential: &'static str,
     demo_credential: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    adjudicator_credential: Option<&'static str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    adjudicator_credentials: Vec<String>,
     bootstrap_summary: &'static str,
 }
 
@@ -370,18 +369,18 @@ pub(crate) fn initialize(options: InitOptions) -> Result<BootstrapSummary, Boots
         authority_integrity,
     ] = random_distinct_secrets::<7>()?;
     let custody = CustodyBundle {
-        history_cursor_secret: hex::encode(&history_cursor_secret),
-        state_binding: hex::encode(&state_binding),
-        handle_derivation_key: hex::encode(&handle_derivation_key),
+        history_cursor_secret: encode_hex(&history_cursor_secret),
+        state_binding: encode_hex(&state_binding),
+        handle_derivation_key: encode_hex(&handle_derivation_key),
         evidence: Some(crate::runtime_config::EvidenceCustodyBundle {
-            attestation_secret: Some(hex::encode(&evidence_attestation)),
+            attestation_secret: Some(encode_hex(&evidence_attestation)),
             continuity_governor_signing_seeds: vec![crate::runtime_config::TenantSeed {
                 tenant_id: TENANT_ID.to_owned(),
-                seed: hex::encode(&evidence_governor_seed),
+                seed: encode_hex(&evidence_governor_seed),
             }],
         }),
-        evidence_master: Some(hex::encode(&evidence_master)),
-        authority_integrity: Some(hex::encode(&authority_integrity)),
+        evidence_master: Some(encode_hex(&evidence_master)),
+        authority_integrity: Some(encode_hex(&authority_integrity)),
         provider_client_secrets: Vec::new(),
     };
     let genesis_bytes = json_bytes(&genesis_plan)?;
@@ -389,7 +388,7 @@ pub(crate) fn initialize(options: InitOptions) -> Result<BootstrapSummary, Boots
     // The adjudicator shares the management application's registry credential so it resolves
     // as serving, but it is its own client, key and workload with only the
     // identity-adjudication scope. Management cannot rotate or disable it.
-    let mut entries = adjudicators
+    management_bootstrap.adjudicators = adjudicators
         .iter()
         .map(|(names, _, public)| AdjudicatorBootstrap {
             registration: registration(
@@ -409,10 +408,8 @@ pub(crate) fn initialize(options: InitOptions) -> Result<BootstrapSummary, Boots
                 ratahq_service::ADJUDICATION_SCOPE,
                 times.credential_expires_at,
             ),
-        });
-    // The first adjudicator keeps the Phase A single-entry form; further ones are a list.
-    management_bootstrap.adjudicator = entries.next();
-    management_bootstrap.adjudicators = entries.collect();
+        })
+        .collect();
     let management_bytes = json_bytes(&management_bootstrap)?;
     let custody_bytes = json_bytes(&custody)?;
     let manager_credential_bytes = json_bytes(&manager_credential)?;
@@ -437,6 +434,11 @@ pub(crate) fn initialize(options: InitOptions) -> Result<BootstrapSummary, Boots
             directory.join(MANAGEMENT_BOOTSTRAP_FILE),
         )
     };
+    let removals_path = if options.container_paths {
+        PathBuf::from(CONTAINER_REMOVALS_PATH)
+    } else {
+        directory.join(REMOVALS_DIRECTORY).join(REMOVALS_FILE)
+    };
     let runtime = RuntimeConfigFile::for_local_bootstrap(
         listen_address,
         public_origin.clone(),
@@ -447,6 +449,7 @@ pub(crate) fn initialize(options: InitOptions) -> Result<BootstrapSummary, Boots
             genesis_plan: GenesisReference::pinned(genesis_path, &genesis_bytes, attempt),
             management_bootstrap: FileReference::pinned(management_path, &management_bytes),
         },
+        removals_path,
     );
     let runtime_bytes = json_bytes(&runtime)?;
     let summary = BootstrapSummary {
@@ -471,18 +474,10 @@ pub(crate) fn initialize(options: InitOptions) -> Result<BootstrapSummary, Boots
         demo_context_ref: DEMO_CONTEXT,
         demo_period_starts_at_unix_seconds: times.demo_period_starts_at,
         demo_period_ends_at_unix_seconds: times.demo_period_ends_at,
-        adjudicator_client_id: adjudicators
-            .first()
-            .map(|(names, ..)| names.client_id.clone()),
-        adjudicator_key_id: adjudicators.first().map(|(names, ..)| names.key_id.clone()),
-        adjudicator_client_ids: if adjudicators.len() > 1 {
-            adjudicators
-                .iter()
-                .map(|(names, ..)| names.client_id.clone())
-                .collect()
-        } else {
-            Vec::new()
-        },
+        adjudicator_client_ids: adjudicators
+            .iter()
+            .map(|(names, ..)| names.client_id.clone())
+            .collect(),
         files: BootstrapFiles {
             runtime: RUNTIME_FILE,
             genesis_plan: GENESIS_FILE,
@@ -490,8 +485,10 @@ pub(crate) fn initialize(options: InitOptions) -> Result<BootstrapSummary, Boots
             custody: CUSTODY_FILE,
             manager_credential: MANAGER_CREDENTIAL_FILE,
             demo_credential: DEMO_CREDENTIAL_FILE,
-            adjudicator_credential: (!adjudicators.is_empty())
-                .then_some(ADJUDICATOR_CREDENTIAL_FILE),
+            adjudicator_credentials: adjudicators
+                .iter()
+                .map(|(names, ..)| names.credential_file.clone())
+                .collect(),
             bootstrap_summary: SUMMARY_FILE,
         },
     };
@@ -512,6 +509,7 @@ pub(crate) fn initialize(options: InitOptions) -> Result<BootstrapSummary, Boots
     for (name, bytes) in adjudicator_credential_files {
         owned.write_private(&name, &bytes)?;
     }
+    owned.create_removals_directory()?;
     owned.finish()?;
     Ok(summary)
 }
@@ -689,7 +687,7 @@ fn random_hex<const N: usize>() -> Result<String, BootstrapError> {
     let mut bytes = [0_u8; N];
     getrandom::fill(&mut bytes)
         .map_err(|_| BootstrapError::new("cryptographic random generation failed"))?;
-    Ok(hex::encode(&bytes))
+    Ok(encode_hex(&bytes))
 }
 
 fn random_distinct_secrets<const N: usize>() -> Result<[[u8; 32]; N], BootstrapError> {
@@ -839,6 +837,12 @@ impl OwnedDirectory {
             .map_err(|_| BootstrapError::new("bootstrap file could not be written"))
     }
 
+    /// The first start creates the removals list in it.
+    fn create_removals_directory(&self) -> Result<(), BootstrapError> {
+        create_private_directory(&self.staging.join(REMOVALS_DIRECTORY))
+            .map_err(|_| BootstrapError::new("bootstrap directory could not be created"))
+    }
+
     fn finish(mut self) -> Result<(), BootstrapError> {
         File::open(&self.staging)
             .and_then(|directory| directory.sync_all())
@@ -869,6 +873,7 @@ impl Drop for OwnedDirectory {
         for path in self.files.iter().rev() {
             let _ = fs::remove_file(path);
         }
+        let _ = fs::remove_dir(self.staging.join(REMOVALS_DIRECTORY));
         let _ = fs::remove_dir(&self.staging);
         let _ = fs::remove_dir(&self.target);
     }

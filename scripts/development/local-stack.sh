@@ -197,10 +197,12 @@ docker run --rm --name "$project-helper" --network none --user 0:0 --entrypoint 
         chmod 644 "/bootstrap/runtime/$file"
     done
     chmod 600 /bootstrap/runtime/manager-credential.json /bootstrap/runtime/demo-credential.json
+    # The service writes its removals list here; the user who removes this stack can delete it.
+    chmod 777 /bootstrap/runtime/removals
     ' sh "$(id -u)" "$(id -g)" >&2
 mv "$scratch/bootstrap/runtime" "$compose_dir/runtime"
 rmdir "$scratch/bootstrap"
-# init embeds absolute paths. Relocate only the three references, never their pinned digests.
+# init embeds absolute paths. Relocate the references and the removals list, never a pinned digest.
 python3 - "$compose_dir/runtime/runtime.json" <<'PY'
 import json, pathlib, sys
 path = pathlib.Path(sys.argv[1])
@@ -211,6 +213,7 @@ for field, target in {
     "management_bootstrap": "/run/secrets/ratahq/management-bootstrap.json",
 }.items():
     config[field]["path"] = target
+config["removals_file"] = "/var/lib/ratahq/removals/removals.jsonl"
 path.write_text(json.dumps(config, indent=2) + "\n")
 PY
 compose up -d --wait --wait-timeout 180 postgres migrate grant-runtime ratahq caddy >&2

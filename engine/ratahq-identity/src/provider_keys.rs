@@ -30,13 +30,16 @@ pub struct ProviderKeySource {
 }
 
 /// A key an administrator dropped from a refreshed route. A refresh never takes it over again,
-/// under this id or another; only an administrator setting it again does.
+/// under this id or another; only an administrator setting it again does. Another key under its
+/// id is refused too, until an administrator sets one.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct DroppedProviderKey {
     pub kid: String,
     /// SHA-256 of the key itself, without its id.
     pub digest: String,
+    /// Whether a refresh also refuses any other key published under this id.
+    pub id_refused: bool,
     /// Whether a refresh already skipped it, so that is recorded once and not at every refresh.
     pub skipped: bool,
 }

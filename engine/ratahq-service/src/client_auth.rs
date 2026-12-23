@@ -12,6 +12,7 @@ use std::fmt;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ed25519_dalek::{Signature, VerifyingKey};
+use ratahq_canonical::encode_hex;
 use ratahq_state::{CowMap, CowSet, Depth};
 use ratahq_store::{
     ContributionChainHead, ContributionProjectionFields, ContributionRecordKind,
@@ -134,7 +135,6 @@ pub struct RegisteredWorkloadClient {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AuthenticatedClient {
     client_id: String,
-    assertion_jti: String,
     client_epoch: u64,
     key_epoch: u64,
 }
@@ -142,10 +142,6 @@ pub struct AuthenticatedClient {
 impl AuthenticatedClient {
     pub fn client_id(&self) -> &str {
         &self.client_id
-    }
-
-    pub fn assertion_jti(&self) -> &str {
-        &self.assertion_jti
     }
 }
 
@@ -326,7 +322,6 @@ pub struct CurrentAuthority<'a> {
     pub mandate_epoch: u64,
     pub grant_epoch: u64,
     pub policy_root_epoch: u64,
-    pub grant_enabled: bool,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -969,16 +964,6 @@ impl ClientAuthAuthority {
         #[cfg(test)]
         self.assert_change_capture(&before, outcome.as_ref().err());
         outcome
-    }
-
-    /// Restore sealed authority only when the store's current contribution head matches it.
-    pub fn restore_with_chain_head(
-        state: ClientAuthState,
-        head: Option<ContributionChainHead>,
-    ) -> Result<Self, ClientAuthError> {
-        let authority = Self::restore(state)?;
-        authority.verify_contribution_chain_head(head.as_ref())?;
-        Ok(authority)
     }
 
     /// The one validation path of both the sealed restore and the row loader: every check of
@@ -2076,7 +2061,6 @@ impl ClientAuthAuthority {
             mandate_epoch: grant.mandate_epoch,
             grant_epoch: grant.grant_epoch,
             policy_root_epoch: grant.policy_root_epoch,
-            grant_enabled: true,
         };
         self.retention_policy()?;
         self.issue_token_now(authenticated, &grant, current, entropy, now)
@@ -2116,7 +2100,6 @@ impl ClientAuthAuthority {
                 mandate_epoch: grant.mandate_epoch,
                 grant_epoch: grant.grant_epoch,
                 policy_root_epoch: grant.policy_root_epoch,
-                grant_enabled: true,
             },
             now,
         )
@@ -2201,7 +2184,6 @@ impl ClientAuthAuthority {
 
         Ok(AuthenticatedClient {
             client_id: registered.client_id.clone(),
-            assertion_jti: claims.jti,
             client_epoch: registered.client_epoch,
             key_epoch: registered.key_epoch,
         })
@@ -2294,7 +2276,7 @@ impl ClientAuthAuthority {
         if now >= record.expires_at {
             return Err(ClientAuthError::TokenExpired);
         }
-        if !current.registration.enabled || !current.grant_enabled {
+        if !current.registration.enabled {
             return Err(ClientAuthError::AuthorityRevoked);
         }
         if record.client_id != current.registration.client_id
@@ -2728,8 +2710,6 @@ fn validate_retention_policy(policy: &RetentionPolicy) -> Result<(), ClientAuthE
     Ok(())
 }
 
-/// Validate a decoded sealed authority: every retained collection must be one live admission
-/// could have produced.
 /// Client ids whose `-`, `_` or `.`-separated tokens include `adjudicator` are reserved for
 /// the startup-installed identity adjudicator.
 pub(crate) fn reserved_for_adjudicator(client_id: &str) -> bool {
@@ -3135,9 +3115,6 @@ fn validate_grant(
     current: CurrentAuthority<'_>,
     now: u64,
 ) -> Result<(), ClientAuthError> {
-    if !current.grant_enabled {
-        return Err(ClientAuthError::AuthorityRevoked);
-    }
     if grant.client_id != current.registration.client_id
         || grant.workload_id != current.registration.workload_id
         || grant.application_id != current.registration.application_id
@@ -3177,16 +3154,6 @@ fn valid_token_shape(token: &str) -> bool {
         && token[4..]
             .bytes()
             .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-}
-
-pub(crate) fn encode_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut output = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        output.push(char::from(HEX[usize::from(byte >> 4)]));
-        output.push(char::from(HEX[usize::from(byte & 0x0f)]));
-    }
-    output
 }
 
 fn decode_base64url(input: &str) -> Result<Vec<u8>, ClientAuthError> {
@@ -3544,7 +3511,6 @@ mod retention_tests {
         );
         let authenticated = AuthenticatedClient {
             client_id: "client-one".to_owned(),
-            assertion_jti: "assertion-one".to_owned(),
             client_epoch: 1,
             key_epoch: 1,
         };
@@ -3800,7 +3766,6 @@ mod retention_tests {
 
         let auth_a = AuthenticatedClient {
             client_id: "client-a".to_owned(),
-            assertion_jti: "jti-a-1".to_owned(),
             client_epoch: 1,
             key_epoch: 1,
         };

@@ -164,8 +164,9 @@ fn business_history_query(
 
 use crate::{
     consumer::{
-        BusinessHistoryPageView, BusinessHistoryRequest, ClientInventoryRow, ClientInventoryView,
-        ClientLifecycleCommand, ClientLifecycleResult, LifecycleEventResult, LifecycleEventRows,
+        ApplicationLifecycleCommand, ApplicationLifecycleResult, BusinessHistoryPageView,
+        BusinessHistoryRequest, ClientInventoryRow, ClientInventoryView, ClientLifecycleCommand,
+        ClientLifecycleResult, LifecycleEventResult, LifecycleEventRows,
         ManagementOnboardingCommand, OnboardingResult, OperationView, PreparedConsumerOperation,
         RegistrationDecisionCommand, RegistrationDecisionResult, RegistrationFilingCommand,
         RegistrationFilingResult, RegistrationRequestListView, RegistrationRequestView,
@@ -1246,6 +1247,12 @@ impl<S: Store> ReadAuthority<S> {
                     } else {
                         "configured".to_owned()
                     },
+                    application_state: self.core.registry().lifecycle_state(
+                        &ratahq_tenancy::domain::ApplicationId::new(
+                            registration.application_id.clone(),
+                        )
+                        .ok()?,
+                    )?,
                 })
             })
             .collect::<Vec<_>>();
@@ -2537,7 +2544,7 @@ impl<S: Store> PersistedService<S> {
         let stored = store
             .get_service_snapshot(&operator)
             .await
-            .map_err(head_unreadable)?;
+            .map_err(unreadable)?;
         let stored = match stored {
             Some(stored) => Some((stored, 1)),
             None => refuse_headless_durable_state(&store, &operator, probe)
@@ -3028,11 +3035,6 @@ impl<S: Store> PersistedService<S> {
         }
     }
 
-    /// Run one command, then make its effect durable.
-    ///
-    /// A command that refuses changes nothing, so nothing is written and the service is not
-    /// poisoned: only a command that took effect can leave memory ahead of the store.
-    /// A fresh service must cross typed genesis before ordinary durable commands.
     /// Cheap read-only filter for a token exchange, run under the caller's lock before
     /// [`Self::commit`] stages the exchange. It refuses exactly where the staged exchange would
     /// (readiness, registration, serving state, assertion) without sealing state; success
@@ -3058,18 +3060,12 @@ impl<S: Store> PersistedService<S> {
             .await
     }
 
+    /// Run one command, then make its effect durable.
+    ///
+    /// A command that refuses changes nothing, so nothing is written and the service is not
+    /// poisoned: only a command that took effect can leave memory ahead of the store.
+    /// A fresh service must cross typed genesis before ordinary durable commands.
     pub async fn commit<Outcome>(
-        &mut self,
-        command: impl FnOnce(&mut RataHqService) -> Result<Outcome, ServiceError>,
-    ) -> Result<Outcome, ServiceError> {
-        self.ensure_command_ready()?;
-        self.run(command).await
-    }
-
-    /// Trusted in-process recovery/revocation. Since the composite budgets stopped applying
-    /// (R8 phase 5) there is no separate reserve: this is [`Self::commit`], and all authority
-    /// checks inside the command still apply.
-    pub async fn commit_recovery<Outcome>(
         &mut self,
         command: impl FnOnce(&mut RataHqService) -> Result<Outcome, ServiceError>,
     ) -> Result<Outcome, ServiceError> {
@@ -3438,10 +3434,22 @@ impl<S: Store> PersistedService<S> {
             .service
             .core
             .prepare_client_lifecycle(presented_token, command, now)?;
-        if let Some(original) = self.existing_consumer_operation(&prepared, now).await? {
-            return Ok(original);
-        }
-        self.commit_recovery(move |service| service.manage_client_lifecycle(prepared, now))
+        self.run_consumer_operation(prepared, now, RataHqService::manage_client_lifecycle)
+            .await
+    }
+
+    pub async fn manage_application_lifecycle(
+        &mut self,
+        presented_token: &str,
+        command: ApplicationLifecycleCommand,
+        now: u64,
+    ) -> Result<OperationView<ApplicationLifecycleResult>, ServiceError> {
+        self.ensure_command_ready()?;
+        let prepared =
+            self.service
+                .core
+                .prepare_application_lifecycle(presented_token, command, now)?;
+        self.run_consumer_operation(prepared, now, RataHqService::manage_application_lifecycle)
             .await
     }
 
@@ -3454,7 +3462,7 @@ impl<S: Store> PersistedService<S> {
     ) -> Result<OperationView<ClientLifecycleResult>, ServiceError> {
         self.ensure_command_ready()?;
         let prepared = self.service.core.prepare_operator_renewal(now)?;
-        self.commit_recovery(move |service| service.manage_client_lifecycle(prepared, now))
+        self.run_consumer_operation(prepared, now, RataHqService::manage_client_lifecycle)
             .await
     }
 
@@ -3797,8 +3805,8 @@ impl<S: Store> PersistedService<S> {
             detail: "a complete service command cannot be staged without a durable revision"
                 .to_owned(),
         })?;
-        // The store assigns at most `MAX_AUTHORITY_REVISION`; the revision above it is the
-        // reserved stamp of pre-0011 receipts, so the service refuses the same step early.
+        // The store assigns at most `MAX_AUTHORITY_REVISION`; the service refuses the same step
+        // early.
         let candidate_revision = current_revision
             .0
             .checked_add(1)
@@ -4477,19 +4485,6 @@ fn unreadable(error: StoreError) -> ServiceError {
     }
 }
 
-/// A start-up head read refusal. An earlier build's format-10 composite is too large for the
-/// store to transfer, so the store recognises it ([`StoreError::LegacyCompositeHead`]); it is
-/// the same `head-format` refusal, naming re-initialisation, that a small composite meets in
-/// the head's own format check.
-fn head_unreadable(error: StoreError) -> ServiceError {
-    match error {
-        StoreError::LegacyCompositeHead { .. } => {
-            crate::authority_rows::legacy_composite_head_refusal()
-        }
-        other => unreadable(other),
-    }
-}
-
 /// The 64-hex verifier immediately before `verifier` in byte order, as the exclusive cursor of
 /// a page that starts at `verifier`; `None` for the all-zero verifier (start from the first).
 fn verifier_predecessor(verifier: &str) -> Option<String> {
@@ -4555,7 +4550,7 @@ async fn refuse_headless_durable_state(
     match store
         .get_service_snapshot(operator)
         .await
-        .map_err(head_unreadable)?
+        .map_err(unreadable)?
     {
         Some(appeared) => Ok(Some(appeared)),
         None => Err(refusal),
@@ -4629,12 +4624,9 @@ fn refuse_history_above_head(
 /// when its history rows were deleted too.
 ///
 /// This narrows the rollback class; it is not proof against an attacker who can write the
-/// `operations` table. Each receipt written since migration 0013 carries a MAC, checked when it
-/// is read, but `service_revision` is outside it, so such an attacker can still lower a stamp.
+/// `operations` table. Each receipt carries a MAC, checked when it is read, but `service_revision` is outside it, so such an attacker can still lower a stamp.
 ///
-/// [`ratahq_store::UNVERSIONED_OPERATION_REVISION`] is reserved for receipts stored before
-/// migration 0011; no commit reaches it ([`ratahq_store::MAX_AUTHORITY_REVISION`] is one below),
-/// so such a receipt refuses whatever the head, and names re-initialisation. Judged on the
+/// Judged on the
 /// early probe and on the deciding probe read after the last page (see
 /// [`PersistedService::start`]).
 fn refuse_operations_above_head(
@@ -4642,16 +4634,6 @@ fn refuse_operations_above_head(
     head: SnapshotRevision,
 ) -> Result<(), ServiceError> {
     match probe.operation_max_revision {
-        Some(highest) if highest.0 == ratahq_store::UNVERSIONED_OPERATION_REVISION => {
-            Err(rows_refused(
-                "operation-revision",
-                format!(
-                    "an operation receipt carries the reserved revision {highest} (a receipt \
-                     stored before migration 0011 carries the maximum revision: re-initialise \
-                     the store); the verified head's revision is {head}"
-                ),
-            ))
-        }
         Some(highest) if highest > head => Err(rows_refused(
             "operation-revision",
             format!(
@@ -4962,32 +4944,18 @@ mod receipt_revision_tests {
         }
     }
 
-    /// The reserved pre-0011 stamp refuses even under the highest head a commit can reach, and
-    /// names re-initialisation; a receipt at that highest head is ordinary and passes.
     #[test]
-    fn a_pre_0011_receipt_refuses_under_the_highest_admissible_head() {
-        let highest = SnapshotRevision(ratahq_store::MAX_AUTHORITY_REVISION);
-        let refused = refused_check(refuse_operations_above_head(
-            receipts_at(ratahq_store::UNVERSIONED_OPERATION_REVISION),
-            highest,
-        ));
+    fn a_receipt_above_the_verified_head_refuses() {
+        let highest = ratahq_store::MAX_AUTHORITY_REVISION;
         assert!(
-            matches!(&refused, Some(("operation-revision", detail)) if detail.contains("re-initialise")),
-            "{refused:?}"
-        );
-        assert!(
-            refuse_operations_above_head(
-                receipts_at(ratahq_store::MAX_AUTHORITY_REVISION),
-                highest
-            )
-            .is_ok()
+            refuse_operations_above_head(receipts_at(highest), SnapshotRevision(highest)).is_ok()
         );
         let above = refused_check(refuse_operations_above_head(
             receipts_at(8),
             SnapshotRevision(7),
         ));
         assert!(
-            matches!(&above, Some(("operation-revision", detail)) if !detail.contains("re-initialise")),
+            matches!(&above, Some(("operation-revision", _))),
             "{above:?}"
         );
     }

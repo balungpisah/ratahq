@@ -1,7 +1,7 @@
 import React, { useState } from "react";
 import { SurfaceNav } from "../../components/SurfaceNav";
 import { AgentStatusPill } from "../../lib/agent-bridge";
-import { apiFetch, formatProblemSummary } from "../../lib/api";
+import { type ApiResponse, apiFetch, formatProblemSummary } from "../../lib/api";
 import {
   MADE_WHEN_SENT,
   named,
@@ -9,14 +9,18 @@ import {
   type PrepareRequest,
   type UnpreparedRequest,
 } from "../../lib/confirmed-request";
+import { usePendingWrites } from "../../lib/pending-write";
+import { wholeNumber } from "../../lib/whole-number";
 import {
-  EVIDENCE_SCHEMA_VERSIONS,
   base64urlDecode,
-  newIdempotencyKey,
   signCanonicalEvidenceRecord,
   signCanonicalEvidenceTransition,
   signClientAssertion,
 } from "../../crypto/signing";
+import {
+  canonicalRecord,
+  canonicalTransition,
+} from "../../../../sdk/typescript/src/evidence-wire.mjs";
 import {
   Badge,
   Button,
@@ -195,6 +199,13 @@ const asObject = (value: unknown): Record<string, unknown> | null =>
     ? (value as Record<string, unknown>)
     : null;
 
+/** What the person typed as a JSON object, or an error naming the field. */
+function requireObject(text: string, field: string): Record<string, unknown> {
+  const value = parseObject(text);
+  if (!value) throw new Error(`${field} JSON is invalid.`);
+  return value;
+}
+
 function parseObject(text: string): Record<string, unknown> | null {
   try {
     return asObject(JSON.parse(text));
@@ -238,7 +249,7 @@ export function ConsumerApp() {
   const [platformHandle, setPlatformHandle] = useState<string | null>(null);
   const [evidenceKind, setEvidenceKind] = useState("event");
   const [evidenceDraftJson, setEvidenceDraftJson] = useState(
-    '{\n  "content": {},\n  "provenance": {},\n  "authority": {},\n  "protected_references": []\n}',
+    '{\n  "content": {},\n  "provenance": {},\n  "authority": {},\n  "protected_references": [],\n  "retention": "retained-until-expiry"\n}',
   );
   const [transitionDraftJson, setTransitionDraftJson] = useState(
     '{\n  "content": {},\n  "provenance": {}\n}',
@@ -272,7 +283,10 @@ export function ConsumerApp() {
   const [historyRows, setHistoryRows] = useState<Array<Record<string, unknown>>>([]);
   const [historyDetail, setHistoryDetail] = useState<unknown>(null);
 
+  const [historyCursor, setHistoryCursor] = useState<string | null>(null);
+
   const [lastError, setLastError] = useState("");
+  const writes = usePendingWrites();
 
   const signFreshAssertion = async (cred: UnlockedCredential) =>
     signClientAssertion({
@@ -306,7 +320,17 @@ export function ConsumerApp() {
         throw new Error("Credential seed must be exactly 32 bytes.");
       }
       const cfgRes = await apiFetch<{ token_audience?: string }>("/consumer/config");
-      const audience = cfgRes.data?.token_audience || "https://ratahq.internal/api/v1/token";
+      const audience = cfgRes.data?.token_audience;
+      if (!audience) {
+        seed.fill(0);
+        setUnlockNotice({
+          tone: "danger",
+          text: cfgRes.ok
+            ? "This console did not name the token audience to sign for."
+            : formatProblemSummary(cfgRes),
+        });
+        return;
+      }
       const assertion = await signClientAssertion({
         clientId: parsed.client_id,
         keyId: parsed.key_id,
@@ -357,6 +381,7 @@ export function ConsumerApp() {
   const callConsumer = async <T = unknown>(
     path: string,
     extra: Record<string, unknown>,
+    onAnswer?: (res: ApiResponse<unknown>) => void,
   ): Promise<T | null> => {
     if (!credential) {
       setLastError("Unlock an approved workload credential first.");
@@ -374,6 +399,7 @@ export function ConsumerApp() {
           ...extra,
         },
       });
+      onAnswer?.(res);
       if (!res.ok) {
         setLastError(formatProblemSummary(res));
         return null;
@@ -392,6 +418,21 @@ export function ConsumerApp() {
     show: () => setLastError(problem),
   });
 
+  /** Shows why a request could not be built from what was typed. */
+  const reportInput = (err: unknown) =>
+    setLastError(err instanceof Error ? err.message : "The request could not be built.");
+
+  /** Turns a refusal of what was typed into the reason there is nothing to send yet. */
+  const fromInput =
+    (build: () => PreparedRequest): PrepareRequest =>
+    () => {
+      try {
+        return build();
+      } catch (err) {
+        return cannotSend(err instanceof Error ? err.message : "The request could not be built.");
+      }
+    };
+
   const consumerRequest = (
     summary: string,
     path: string,
@@ -407,38 +448,54 @@ export function ConsumerApp() {
     },
   });
 
-  const claimRequest: PrepareRequest = () => {
-    const claim = parseObject(claimJson);
-    if (!claim) return cannotSend("Claim JSON is invalid.");
-    return consumerRequest(
+  /** One write under one key: when its answer is lost, the same input is prepared with that key. */
+  const consumerWrite = (
+    summary: string,
+    path: string,
+    input: Record<string, unknown>,
+    onData: (data: unknown) => void,
+  ): PreparedRequest => {
+    const write = writes.prepare(path, [credential?.clientId, input]);
+    const extra = { ...input, idempotency_key: write.key };
+    return {
+      ...consumerRequest(summary, path, extra, onData),
+      send: async () => {
+        writes.sent(write);
+        const data = await callConsumer(path, extra, (res) => writes.settle(write, res));
+        if (data) onData(data);
+      },
+    };
+  };
+
+  const claimRequest = fromInput(() => {
+    const claim = requireObject(claimJson, "Claim");
+    return consumerWrite(
       `Submits the typed claim ${named(claim.signal_type)} about subject ${named(claim.subject)} to the append-only ledger`,
       "/consumer/typed-claims",
       {
         claim,
-        expected_participation_epoch: Number.parseInt(claimEpoch, 10) || 1,
+        expected_participation_epoch: wholeNumber(claimEpoch, "Expected participation epoch", 1),
         owner_presentation_grant_id: claimGrant.trim(),
-        idempotency_key: newIdempotencyKey(),
       },
       setClaimOutput,
     );
-  };
+  });
 
   const lifecycleDraft = parseObject(lifecycleJson);
   const lifecycleEvent = asObject(lifecycleDraft?.event);
 
-  const lifecycleRequest: PrepareRequest = () => {
-    if (!lifecycleDraft) return cannotSend("Lifecycle JSON is invalid.");
-    return consumerRequest(
+  const lifecycleRequest = fromInput(() => {
+    if (!lifecycleDraft) throw new Error("Lifecycle JSON is invalid.");
+    return consumerWrite(
       `Submits a ${named(lifecycleEvent?.kind)} lifecycle event on claim ${named(lifecycleEvent?.target_claim_id)}`,
       "/consumer/lifecycle-events",
       {
         event: lifecycleDraft,
-        expected_participation_epoch: Number.parseInt(claimEpoch, 10) || 1,
-        idempotency_key: newIdempotencyKey(),
+        expected_participation_epoch: wholeNumber(claimEpoch, "Expected participation epoch", 1),
       },
       setClaimOutput,
     );
-  };
+  });
 
   // The kind lives in the event JSON alone, so the list and the request cannot disagree.
   const handleLifecycleKind = (kind: string) => {
@@ -494,10 +551,9 @@ export function ConsumerApp() {
     },
   });
 
-  const evidenceRecordRequest: PrepareRequest = () => {
+  const evidenceRecordRequest = fromInput(() => {
     const path = "/consumer/evidence/records";
-    const draft = parseObject(evidenceDraftJson);
-    if (!draft) return cannotSend("Evidence record JSON is invalid.");
+    const draft = requireObject(evidenceDraftJson, "Evidence record");
     if (typeof draft.signature_hex === "string") {
       const kind = asObject(draft.record)?.kind;
       return evidenceRequest(`Submits this signed evidence record of kind ${named(kind)}`, path, draft, null);
@@ -510,8 +566,10 @@ export function ConsumerApp() {
       protected_references: Array.isArray(draft.protected_references)
         ? draft.protected_references
         : [],
-      retention: draft.retention as Record<string, unknown> | undefined,
+      retention: draft.retention as string | undefined,
     };
+    // What is shown is the content as it is signed.
+    const { schemaVersion, content } = canonicalRecord(record.kind, record.content);
     return evidenceRequest(
       `Signs and submits an evidence record of kind ${named(evidenceKind)}`,
       path,
@@ -519,8 +577,8 @@ export function ConsumerApp() {
         record: {
           kind: record.kind,
           wire: {
-            schema_version: EVIDENCE_SCHEMA_VERSIONS[record.kind],
-            content: record.content,
+            schema_version: schemaVersion,
+            content,
             signature_sha256: MADE_WHEN_SENT,
             content_digest: MADE_WHEN_SENT,
           },
@@ -533,12 +591,11 @@ export function ConsumerApp() {
       },
       (seed) => signCanonicalEvidenceRecord(record, seed),
     );
-  };
+  });
 
-  const evidenceTransitionRequest: PrepareRequest = () => {
+  const evidenceTransitionRequest = fromInput(() => {
     const path = "/consumer/evidence/transitions";
-    const draft = parseObject(transitionDraftJson);
-    if (!draft) return cannotSend("Evidence transition JSON is invalid.");
+    const draft = requireObject(transitionDraftJson, "Evidence transition");
     if (typeof draft.signature_hex === "string") {
       return evidenceRequest("Submits this signed evidence transition", path, draft, null);
     }
@@ -546,13 +603,14 @@ export function ConsumerApp() {
       content: (draft.content as Record<string, unknown>) ?? {},
       provenance: (draft.provenance as Record<string, unknown>) ?? {},
     };
+    const { schemaVersion, content } = canonicalTransition(transition.content);
     return evidenceRequest(
       "Signs and submits this evidence transition",
       path,
       {
         transition: {
-          schema_version: EVIDENCE_SCHEMA_VERSIONS.transition,
-          content: transition.content,
+          schema_version: schemaVersion,
+          content,
           signature_sha256: MADE_WHEN_SENT,
           content_digest: MADE_WHEN_SENT,
         },
@@ -561,66 +619,81 @@ export function ConsumerApp() {
       },
       (seed) => signCanonicalEvidenceTransition(transition, seed),
     );
+  });
+
+  // An answer belongs to the question it was given for, so it goes when the next one is asked.
+  const forgetPassportAnswers = () => {
+    setPassportOutput(null);
+    setTrustOpinionData(null);
   };
 
   const handleQueryProjection = async () => {
-    const data = await callConsumer("/consumer/projection", {
-      subject: passportSubject.trim(),
-      owner_presentation_grant_id: passportGrant.trim(),
-      purpose: passportPurpose,
-      recipient: passportRecipient.trim(),
-      period_starts_at_unix_seconds: Number.parseInt(passportStart, 10) || 0,
-      period_ends_at_unix_seconds: Number.parseInt(passportEnd, 10) || 0,
-    });
-    if (data) setPassportOutput(data);
+    forgetPassportAnswers();
+    try {
+      const data = await callConsumer("/consumer/projection", {
+        subject: passportSubject.trim(),
+        owner_presentation_grant_id: passportGrant.trim(),
+        purpose: passportPurpose,
+        recipient: passportRecipient.trim(),
+        period_starts_at_unix_seconds: wholeNumber(passportStart, "Period start"),
+        period_ends_at_unix_seconds: wholeNumber(passportEnd, "Period end"),
+      });
+      if (data) setPassportOutput(data);
+    } catch (err) {
+      reportInput(err);
+    }
   };
 
-  const grantRequest: PrepareRequest = () => {
-    const body = parseObject(grantBodyJson);
-    if (!body) return cannotSend("Grant body JSON is invalid.");
-    return consumerRequest(
+  const grantRequest = fromInput(() => {
+    const body = requireObject(grantBodyJson, "Grant body");
+    return consumerWrite(
       `Registers owner presentation grant ${named(passportGrant.trim())} for recipient ${named(body.recipient)} and purpose ${named(body.purpose)}`,
       "/consumer/passport/grants",
       {
         owner_presentation_grant_id: passportGrant.trim(),
         body,
-        idempotency_key: newIdempotencyKey(),
       },
       setPassportOutput,
     );
-  };
+  });
 
   const handleQueryTrustOpinion = async () => {
-    const request: Record<string, unknown> = {
-      subject: passportSubject.trim(),
-      context_id: opinionContextId.trim(),
-      view: opinionView,
-      owner_presentation_grant_id: passportGrant.trim(),
-      purpose: passportPurpose,
-      recipient: passportRecipient.trim(),
-      period: {
-        starts_at_unix_seconds: Number.parseInt(passportStart, 10) || 0,
-        ends_at_unix_seconds: Number.parseInt(passportEnd, 10) || 0,
-      },
-      explain: true,
-    };
-    if (opinionView === "personal" && opinionViewer.trim()) {
-      request.viewer = opinionViewer.trim();
-    }
-    const data = await callConsumer<{ result?: TrustOpinionResult }>("/consumer/passport/trust-opinion", {
-      request,
-    });
-    if (data) {
-      setTrustOpinionData(data);
-      setPassportOutput(data);
+    forgetPassportAnswers();
+    try {
+      const request: Record<string, unknown> = {
+        subject: passportSubject.trim(),
+        context_id: opinionContextId.trim(),
+        view: opinionView,
+        owner_presentation_grant_id: passportGrant.trim(),
+        purpose: passportPurpose,
+        recipient: passportRecipient.trim(),
+        period: {
+          starts_at_unix_seconds: wholeNumber(passportStart, "Period start"),
+          ends_at_unix_seconds: wholeNumber(passportEnd, "Period end"),
+        },
+        explain: true,
+      };
+      if (opinionView === "personal" && opinionViewer.trim()) {
+        request.viewer = opinionViewer.trim();
+      }
+      const data = await callConsumer<{ result?: TrustOpinionResult }>(
+        "/consumer/passport/trust-opinion",
+        { request },
+      );
+      if (data) {
+        setTrustOpinionData(data);
+        setPassportOutput(data);
+      }
+    } catch (err) {
+      reportInput(err);
     }
   };
 
   const enrolRequest: PrepareRequest = () =>
-    consumerRequest(
+    consumerWrite(
       `Enrols a new unclaimed membership for local account ${named(accountRef.trim())}`,
       "/consumer/memberships",
-      { account_ref: accountRef.trim(), idempotency_key: newIdempotencyKey() },
+      { account_ref: accountRef.trim() },
       setMemberOutput,
     );
 
@@ -631,18 +704,22 @@ export function ConsumerApp() {
     if (data) setMemberOutput(data);
   };
 
-  const handleLoadHistory = async () => {
-    const data = await callConsumer<Record<string, unknown>>("/consumer/history", {
-      limit: Number.parseInt(historyLimit, 10) || 25,
-    });
-    if (data) {
-      const inner = (data.result ?? data) as Record<string, unknown>;
-      const entries = Array.isArray(inner.events)
-        ? inner.events
-        : Array.isArray(inner.entries)
-          ? inner.entries
-          : [];
-      setHistoryRows(entries as Array<Record<string, unknown>>);
+  /** Loads the first page, or the page after `cursor` below the rows already shown. */
+  const handleLoadHistory = async (cursor?: string) => {
+    try {
+      const data = await callConsumer<{
+        events?: Array<Record<string, unknown>>;
+        next_cursor?: string | null;
+      }>("/consumer/history", {
+        limit: wholeNumber(historyLimit, "Page size", 1),
+        ...(cursor ? { cursor } : {}),
+      });
+      if (!data) return;
+      const events = data.events ?? [];
+      setHistoryRows((rows) => (cursor ? [...rows, ...events] : events));
+      setHistoryCursor(data.next_cursor ?? null);
+    } catch (err) {
+      reportInput(err);
     }
   };
 
@@ -1088,6 +1165,17 @@ export function ConsumerApp() {
                       })}
                     </tbody>
                   </table>
+                </div>
+              ) : null}
+              {historyCursor ? (
+                <div>
+                  <Button
+                    size="sm"
+                    disabled={!credential || busy}
+                    onPress={() => void handleLoadHistory(historyCursor)}
+                  >
+                    Load more history
+                  </Button>
                 </div>
               ) : null}
 

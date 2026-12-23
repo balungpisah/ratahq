@@ -10,9 +10,9 @@
 use std::cmp::Ordering;
 
 use ed25519_dalek::Signer;
+use ratahq_canonical::{decode_hex_fixed, encode_hex, sha256_digest};
 use serde::{Serialize, Serializer, ser::SerializeMap};
 use serde_json::{Map, Value, json};
-use sha2::{Digest, Sha256};
 
 use crate::{Credential, Error, validate::validate_idempotency_key};
 
@@ -360,37 +360,9 @@ pub fn canonical_evidence_transition_content(content: &Value) -> Result<Vec<u8>,
 /// The Ed25519 signature of `content` under the credential's key — the key the client registered
 /// for workload assertions — as 128 lowercase hex characters.
 pub fn sign_evidence_content(credential: &Credential, content: &[u8]) -> Result<String, Error> {
-    Ok(lower_hex(
+    Ok(encode_hex(
         &credential.signing_key()?.sign(content).to_bytes(),
     ))
-}
-
-fn lower_hex(bytes: &[u8]) -> String {
-    bytes
-        .iter()
-        .fold(String::with_capacity(bytes.len() * 2), |mut out, byte| {
-            use std::fmt::Write;
-            let _ = write!(out, "{byte:02x}");
-            out
-        })
-}
-
-fn sha256_digest(bytes: &[u8]) -> String {
-    format!("sha256:{}", lower_hex(&Sha256::digest(bytes)))
-}
-
-fn signature_bytes(hex: &str) -> Option<Vec<u8>> {
-    if hex.len() != 128
-        || !hex
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
-        return None;
-    }
-    (0..hex.len())
-        .step_by(2)
-        .map(|index| u8::from_str_radix(&hex[index..index + 2], 16).ok())
-        .collect()
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -470,8 +442,8 @@ fn wire_value(
     content_digest: String,
     signature_hex: &str,
 ) -> Result<Value, Error> {
-    let signature = signature_bytes(signature_hex)
-        .ok_or_else(|| input("`signature_hex` must be 128 lowercase hex characters"))?;
+    let signature = decode_hex_fixed::<64>(signature_hex)
+        .map_err(|_| input("`signature_hex` must be 128 lowercase hex characters"))?;
     Ok(json!({
         "schema_version": wire.schema_version,
         "content": canonical,
@@ -939,7 +911,7 @@ pub(crate) mod tests {
     fn verify(content: &[u8], signature_hex: &str) {
         let key = fixture_credential().signing_key().unwrap().verifying_key();
         let signature =
-            ed25519_dalek::Signature::from_slice(&signature_bytes(signature_hex).unwrap()).unwrap();
+            ed25519_dalek::Signature::from_bytes(&decode_hex_fixed(signature_hex).unwrap());
         key.verify_strict(content, &signature).unwrap();
     }
 

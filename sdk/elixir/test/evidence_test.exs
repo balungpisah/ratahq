@@ -368,6 +368,21 @@ defmodule RatahqConsumer.EvidenceTest do
     assert result == decode(response)
   end
 
+  test "access reads when the access of the caller ends" do
+    response = File.read!(Path.join(@contract, "fixtures/positive/access-response-due.json"))
+
+    session =
+      session(fn {:get, url, headers, _body} ->
+        assert url == "https://ratahq.internal/api/v1/access"
+        assert {_, "Bearer rt1_" <> _} = List.keyfind(headers, "authorization", 0)
+        refute List.keyfind(headers, "idempotency-key", 0)
+        {:ok, {200, [], response}}
+      end)
+
+    assert {:ok, result} = Session.access(session)
+    assert result == decode(response)
+  end
+
   test "submit_evidence_record posts the signed fixture with the content's key" do
     signed = fixture_named("fixtures/positive/evidence-record-request.json")
     receipt = File.read!(Path.join(@contract, "fixtures/positive/evidence-record-response.json"))

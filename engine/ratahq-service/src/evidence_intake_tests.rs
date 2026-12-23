@@ -1293,15 +1293,80 @@ async fn operator_and_route_share_one_intake_and_one_rebuild() {
     );
 }
 
+/// A new directory of one test, which removes it at its end.
+fn scratch_directory() -> std::path::PathBuf {
+    let mut random = [0_u8; 8];
+    getrandom::fill(&mut random).unwrap();
+    let directory = std::env::temp_dir().join(format!("ratahq-removals-{}", hex(&random)));
+    std::fs::create_dir(&directory).unwrap();
+    directory
+}
+
+/// Membership ids are a counter, which goes back with an older copy of the store. The id of a
+/// listed departure that the copy does not know is not given out again: the list would end the
+/// new membership at the next start.
+#[tokio::test]
+async fn the_id_of_a_listed_departure_is_not_issued_again() {
+    async fn join(
+        service: &mut PersistedService<InMemoryStore>,
+    ) -> ratahq_identity::domain::MembershipId {
+        let provisioned = service
+            .commit(|owner| {
+                owner.provision_identity_membership(crate::IdentityMembershipProvisioning {
+                    application: CONSUMER_APPLICATION.to_owned(),
+                    tenant: TENANT.to_owned(),
+                    subject: "member-returning".to_owned(),
+                    participation_epoch: "epoch-returning".to_owned(),
+                    account_user: "user-returning".to_owned(),
+                })
+            })
+            .await
+            .unwrap();
+        ratahq_identity::domain::MembershipId::new(provisioned.membership).unwrap()
+    }
+
+    let mut fixture = fixture().await;
+    let older = fixture.store.detached_copy_for_test();
+    let first = join(&mut fixture.service).await;
+    fixture
+        .service
+        .commit(|owner| owner.reapply_departure(&first, ratahq_identity::DepartureStage::Closed))
+        .await
+        .unwrap();
+    let directory = scratch_directory();
+    let list = directory.join("removals.jsonl");
+    fixture.service.create_removals(&list).unwrap();
+    let settled = fixture.service.settle_removals(&list).await.unwrap();
+    assert_eq!((settled.listed, settled.appended), (1, 1));
+
+    let restarted = || PersistedService::start(evidence_config(true), older.clone());
+    let mut restored = restarted().await.unwrap();
+    let settled = restored.settle_removals(&list).await.unwrap();
+    assert_eq!((settled.listed, settled.not_present), (1, 1));
+    let second = join(&mut restored).await;
+    assert_ne!(first, second);
+
+    let mut again = restarted().await.unwrap();
+    let settled = again.settle_removals(&list).await.unwrap();
+    assert_eq!((settled.departures_applied, settled.not_present), (0, 1));
+    assert_eq!(
+        again
+            .service()
+            .identity()
+            .membership(&second)
+            .unwrap()
+            .state,
+        ratahq_identity::MembershipState::Active
+    );
+    std::fs::remove_dir_all(&directory).unwrap();
+}
+
 /// An erasure is undone by going back to an older copy of the store, and the removals list does
 /// it again. The erased record's content is gone from that copy too.
 #[tokio::test]
 async fn a_listed_erasure_is_applied_again_to_an_older_copy() {
     let mut fixture = fixture().await;
-    let mut random = [0_u8; 8];
-    getrandom::fill(&mut random).unwrap();
-    let directory = std::env::temp_dir().join(format!("ratahq-erasures-{}", hex(&random)));
-    std::fs::create_dir(&directory).unwrap();
+    let directory = scratch_directory();
     let list = directory.join("removals.jsonl");
     fixture.service.create_removals(&list).unwrap();
     let settled = fixture.service.settle_removals(&list).await.unwrap();
@@ -2108,6 +2173,41 @@ struct GatedStore {
     inner: InMemoryStore,
     gate: Arc<tokio::sync::Semaphore>,
     rebuilds: Arc<AtomicU64>,
+    fault: Arc<std::sync::Mutex<Option<Fault>>>,
+}
+
+/// What goes wrong once a transition was sent to the store.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Fault {
+    /// It is stored, the answer is lost, and nothing can be read any more.
+    AnswerLost,
+    /// It is stored and answered, and then its row cannot be read.
+    ReadFails,
+    /// It is stored, but the answer never arrives.
+    NeverAnswers,
+    /// The store refuses it before writing, and then nothing can be read any more.
+    NotCommitted,
+}
+
+impl GatedStore {
+    fn over(inner: InMemoryStore) -> Self {
+        Self {
+            inner,
+            gate: Arc::new(tokio::sync::Semaphore::new(16)),
+            rebuilds: Arc::new(AtomicU64::new(0)),
+            fault: Arc::default(),
+        }
+    }
+
+    fn fault(&self) -> Option<Fault> {
+        *self.fault.lock().unwrap()
+    }
+}
+
+fn backend_failure() -> ratahq_store::StoreError {
+    ratahq_store::StoreError::Backend {
+        reason: "injected".to_owned(),
+    }
 }
 
 impl ratahq_store::EvidenceV2Store for GatedStore {
@@ -2149,7 +2249,17 @@ impl ratahq_store::EvidenceV2Store for GatedStore {
         &self,
         envelope: &ratahq_store::EvidenceTransitionEnvelope,
     ) -> Result<ratahq_store::EvidencePutOutcome, ratahq_store::StoreError> {
-        self.inner.put_evidence_transition(envelope).await
+        if self.fault() == Some(Fault::NotCommitted) {
+            return Err(ratahq_store::StoreError::NotCommitted {
+                reason: "injected".to_owned(),
+            });
+        }
+        let outcome = self.inner.put_evidence_transition(envelope).await;
+        match self.fault() {
+            Some(Fault::AnswerLost) => Err(backend_failure()),
+            Some(Fault::NeverAnswers) => std::future::pending().await,
+            _ => outcome,
+        }
     }
 
     async fn get_evidence_transition(
@@ -2157,6 +2267,9 @@ impl ratahq_store::EvidenceV2Store for GatedStore {
         tenant_id: &str,
         transition_id: &str,
     ) -> Result<Option<ratahq_store::StoredEvidenceTransition>, ratahq_store::StoreError> {
+        if self.fault().is_some() {
+            return Err(backend_failure());
+        }
         self.inner
             .get_evidence_transition(tenant_id, transition_id)
             .await
@@ -2247,9 +2360,8 @@ impl ratahq_store::EvidenceV2Store for GatedStore {
 #[tokio::test]
 async fn a_cold_open_outlives_a_request_that_stops_waiting() {
     let store = GatedStore {
-        inner: InMemoryStore::new(),
         gate: Arc::new(tokio::sync::Semaphore::new(0)),
-        rebuilds: Arc::new(AtomicU64::new(0)),
+        ..GatedStore::over(InMemoryStore::new())
     };
     let mut keys = crate::EvidenceKeyRegistry::new();
     keys.establish_attestation_secret(attestation_secret())
@@ -2277,4 +2389,89 @@ async fn a_cold_open_outlives_a_request_that_stops_waiting() {
     joined.await.unwrap().unwrap();
     intake.prepare_tenant(&tenant()).await.unwrap();
     assert_eq!(store.rebuilds.load(Ordering::SeqCst), 1);
+}
+
+/// An erasure that may be stored but is not listed marks the list as failed, so the process
+/// stops and its next start lists it. A refusal that stored nothing leaves the list alone.
+#[tokio::test]
+async fn an_erasure_that_may_be_stored_unlisted_fails_the_list() {
+    for (fault, stored) in [
+        (Fault::AnswerLost, true),
+        (Fault::ReadFails, true),
+        (Fault::NeverAnswers, true),
+        (Fault::NotCommitted, false),
+    ] {
+        let fixture = fixture().await;
+        let record = submit(
+            &fixture,
+            &fixture.consumer,
+            assessment_request(
+                "erased-unlisted",
+                &fixture.members[0],
+                &fixture.members[1],
+                &key("record"),
+            ),
+        )
+        .await
+        .unwrap();
+        let request = transition_in(
+            CONSUMER_APPLICATION,
+            TransitionKind::Erasure,
+            "erase",
+            &fixture.members[2],
+            record.record.clone(),
+            &record.content_digest,
+            &key("erase"),
+            CONSUMER_SEED,
+        );
+        let submission = crate::evidence_persistence::TransitionSubmission {
+            wire: request.transition,
+            signature_hex: request.signature_hex,
+            provenance: EvidenceProvenance {
+                channel: ProvenanceChannel::ConsumerDeclaration,
+                source_application_id: ApplicationId::new(CONSUMER_APPLICATION).unwrap(),
+                observation_opportunity_id: ObservationOpportunityId::new("opportunity-2").unwrap(),
+            },
+        };
+        let signer = EvidenceSigner::WorkloadClient(WorkloadSigningKey {
+            tenant_id: tenant(),
+            application_id: ApplicationId::new(CONSUMER_APPLICATION).unwrap(),
+            client_id: CONSUMER_CLIENT.to_owned(),
+            key_id: CONSUMER_KEY.to_owned(),
+            key_epoch: 1,
+            verifying_key: signing_key(CONSUMER_SEED).verifying_key().to_bytes(),
+        });
+
+        let store = GatedStore::over(fixture.store.clone());
+        let mut keys = crate::EvidenceKeyRegistry::new();
+        keys.establish_attestation_secret(attestation_secret())
+            .unwrap();
+        let intake = EvidenceIntake::new(Arc::new(store.clone()), Some(keys), Arc::new(|| NOW));
+        let directory = scratch_directory();
+        let path = directory.join("removals.jsonl");
+        fixture.service.create_removals(&path).unwrap();
+        let (list, _) = crate::removals::RemovalsList::open(
+            &path,
+            &evidence_config(true).operator,
+            fixture.service.service().core.custody(),
+        )
+        .unwrap();
+        let list = Arc::new(list);
+        intake.list_removals(Arc::clone(&list));
+        intake.prepare_tenant(&tenant()).await.unwrap();
+
+        *store.fault.lock().unwrap() = Some(fault);
+        let answer = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            intake.submit_transition(&tenant(), submission, &signer),
+        )
+        .await;
+        assert_eq!(answer.is_err(), fault == Fault::NeverAnswers, "{fault:?}");
+        assert!(!matches!(answer, Ok(Ok(_))), "{fault:?}");
+        let rows = store.inner.list_evidence_transitions(TENANT).await.unwrap();
+        assert_eq!(rows.len(), usize::from(stored), "{fault:?}");
+        assert_eq!(list.len(), 0, "{fault:?}");
+        assert_eq!(list.failed(), stored, "{fault:?}");
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
 }

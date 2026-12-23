@@ -317,7 +317,7 @@ async fn app() -> (Router, String) {
         .await
         .unwrap();
     service
-        .commit(|owner| owner.install_initial_adjudication_authority(adjudication_authority(at)))
+        .commit(|owner| owner.reconcile_adjudication_authorities(vec![adjudication_authority(at)]))
         .await
         .unwrap();
     let handle = service

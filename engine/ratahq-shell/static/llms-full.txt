@@ -129,6 +129,9 @@ Response `200 OK`:
     ```
 - `GET /api/v1/contribution/claims/{claim_id}/dispute-state` (percent-encode `{claim_id}` as one path segment).
 
+### Access Term
+- `GET /api/v1/access` — when the calling application's own access ends. In the last 60 days `renewal_due` is `true`: ask the operator to renew. Keys and tokens keep working.
+
 ### Platform Evidence Intake (Canonically Signed)
 - `GET /api/v1/evidence/platform-handle` — returns the calling application's derived platform handle (never compute by hand). The platform speaks as itself by naming this handle as actor.
 - `POST /api/v1/evidence/records` (7 record kinds) and `POST /api/v1/evidence/transitions` (7 lifecycle verbs).
@@ -285,7 +288,7 @@ ratahq-cli trust-simulate --params params.json > sim.json   # or your own parame
 ratahq-cli trust-shadow-diff --input area-request.json --proposal proposal.json > diff.json
 ```
 - `ShadowDiffReport` (`ratahq-trust-shadow-diff/1`) always carries `governance_gate.auto_apply_permitted: false` and `governance_gate.requires_governor_signature: true`.
-- Operators can also run all three evaluations interactively in `/operator` under the **LLM Advisor & Simulation Lab** tab (`POST /operator/trust-advisor/{simulate,health,shadow-diff}`).
+- Operators can also run all three evaluations interactively in `/operator` (its own private deployment) under the **LLM Advisor & Simulation Lab** tab (`POST /operator/trust-advisor/{simulate,health,shadow-diff}`).
 
 ---
 

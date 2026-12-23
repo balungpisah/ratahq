@@ -24,8 +24,6 @@ mod subject_invitations;
 mod subject_passkeys;
 mod trust;
 
-#[cfg(test)]
-pub(crate) use adjudication::case_embeds_subject as adjudication_case_embeds_subject;
 pub use adjudication::{
     CanonicalizePersonCommand, CloseResolutionCaseCommand, CompleteRecoveryCommand,
     CompromisePersonCommand, IdentityAdjudicationOutcome, IdentityPersonState,
@@ -68,7 +66,8 @@ pub use memberships::{
     SubjectClaimAcceptedResult,
 };
 pub use onboarding::{
-    AccessAnswer, AccessEnds, ApplicationActivationDecision, ApprovedConsumerPackage,
+    AccessAnswer, AccessEnds, ApplicationActivationDecision, ApplicationLifecycleAction,
+    ApplicationLifecycleCommand, ApplicationLifecycleResult, ApprovedConsumerPackage,
     ClientInventoryRow, ClientInventoryView, ClientLifecycleAction, ClientLifecycleCommand,
     ClientLifecycleResult, InitialAdjudicationAuthority, InitialManagementAuthority,
     ManagementOnboardingCommand, OnboardingResult,
