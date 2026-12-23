@@ -55,7 +55,7 @@ tokio = { workspace = true, features = ["net", "signal", "sync", "time"] }
 # Turns the contract check on for unit, integration and spawned-process tests alike.
 ratahq-api = { path = ".", features = ["contract-conformance"] }
 # Test builds run the R8 phase 3 authority-row shadow oracle after every commit.
-ratahq-service = { path = "../ratahq-service", features = ["authority-shadow-oracle"] }
+ratahq-service = { path = "../ratahq-service", features = ["authority-shadow-oracle", "operator-join"] }
 num-rational.workspace = true
 # DEV/TEST ONLY local OpenID provider for subject-login tests; never a normal dependency.
 ratahq-test-idp = { path = "../ratahq-test-idp" }
