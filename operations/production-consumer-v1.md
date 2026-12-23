@@ -717,11 +717,13 @@ tokens remain bound to their stored epochs and refuse after rotation or disablem
 old private key can no longer authenticate. Do not extend a token to bridge rotation or use
 direct database intervention.
 
-Management-bootstrap and custody rotation require a reviewed ceremony and an
-implementation-supported authority transition. AI review may approve the ceremony under
-the production admission policy; actual operational custody is still required. If no repository-supported transition is
-available, stop the release; do not replace mounted signing material underneath a running
-process and do not edit authority rows.
+**The secrets that authenticate stored data cannot be rotated.** The stored rows, the authority
+head, the evidence and the removals list are verified with the secrets they were written under, and
+the service keeps no older ones. Only `history_cursor_secret` (every person signs in again, history
+cursors end) and the provider client secrets can be replaced. If any other custody secret leaks,
+start a new ledger with new custody (`operations/clean-cut-deployment.md`); what the old ledger
+holds does not move over. Management-bootstrap changes require a reviewed ceremony. Do not replace
+mounted signing material underneath a running process and do not edit authority rows.
 
 For urgent containment while management authority or the lifecycle endpoint itself is
 unavailable, withdraw ingress and let bounded tokens expire; record this as containment, not a
@@ -741,9 +743,10 @@ after each supported authority transition.
   convenient revision, or deserialize unverified state into authority.
 - For PostgreSQL commit ambiguity, retry only through the supported idempotent operation
   boundary and read the durable operation record. Do not assume an error means no effect.
-- For suspected key exposure, withdraw ingress, revoke at the external provider where
-  available, preserve forensic copies under policy, and require freshly reviewed and approved
-  custody before recovery.
+- For suspected exposure of a workload key, rotate or disable the client. For suspected exposure of
+  a custody secret, withdraw ingress, preserve forensic copies under policy, and start a new ledger
+  with freshly generated custody: the old one can no longer prove its own rows (see "Rotation and
+  revocation", which also names the two exceptions).
 
 ## Backup, restore and restart rehearsal
 
