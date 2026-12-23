@@ -1034,10 +1034,11 @@ pub async fn check_contribution_scope_claims_conformance<S: Store>(
         store: &S,
         operator: &OperatorPrincipal,
         scope: &str,
+        after: Option<crate::ContributionScopePosition>,
         limit: u16,
     ) -> Result<Vec<String>, String> {
         let rows = store
-            .contribution_scope_claims(operator, scope, limit)
+            .contribution_scope_claims(operator, scope, after, limit)
             .await
             .map_err(|error| error.to_string())?;
         if rows.len() > usize::from(limit) + 1
@@ -1060,7 +1061,7 @@ pub async fn check_contribution_scope_claims_conformance<S: Store>(
         OperatorPrincipal::new("scope-claims-conformance").map_err(|error| error.to_string())?;
     let other_operator =
         OperatorPrincipal::new("scope-claims-other").map_err(|error| error.to_string())?;
-    if !listed(store, &operator, &own, 10).await?.is_empty() {
+    if !listed(store, &operator, &own, None, 10).await?.is_empty() {
         return Err("an empty ledger must list no claims".to_owned());
     }
     append(
@@ -1123,25 +1124,55 @@ pub async fn check_contribution_scope_claims_conformance<S: Store>(
     .await?;
     // Newest first: activity 30 (claim-c, the later sequence, before claim-d), then 25, 10.
     let expected = ["claim-c:v1", "claim-d:v1", "claim-b:v2", "claim-a:v1"];
-    if listed(store, &operator, &own, 10).await? != expected {
+    if listed(store, &operator, &own, None, 10).await? != expected {
         return Err(format!(
             "scope read must list every latest claim of its scope only, newest first: {:?}",
-            listed(store, &operator, &own, 10).await?
+            listed(store, &operator, &own, None, 10).await?
         ));
     }
     // A truncated read keeps the newest and leaves out the oldest.
-    if listed(store, &operator, &own, 1).await? != expected[..2] {
+    if listed(store, &operator, &own, None, 1).await? != expected[..2] {
         return Err("scope read must stop at limit + 1 rows, newest first".to_owned());
     }
-    if listed(store, &operator, &other, 10).await? != ["claim-other:v1"] {
+    // Continuing after each row lists exactly the rows behind it, ties included; the position
+    // of another scope's claim (activity 40, newer than all of these) widens nothing.
+    let rows = store
+        .contribution_scope_claims(&operator, &own, None, 10)
+        .await
+        .map_err(|error| error.to_string())?;
+    for (index, row) in rows.iter().enumerate() {
+        let after = Some(crate::ContributionScopePosition::of(row));
+        if listed(store, &operator, &own, after, 10).await? != expected[index + 1..] {
+            return Err(format!("continuing after row {index} must list the rest"));
+        }
+        let next = expected[index + 1..].iter().take(2).collect::<Vec<_>>();
+        if listed(store, &operator, &own, after, 1)
+            .await?
+            .iter()
+            .ne(next)
+        {
+            return Err("a continued read must stop at limit + 1 rows".to_owned());
+        }
+    }
+    let newest = Some(crate::ContributionScopePosition {
+        activity_at: 40,
+        sequence: 4,
+    });
+    if listed(store, &operator, &own, newest, 10).await? != expected {
+        return Err("a continued read must list only the named scope".to_owned());
+    }
+    if listed(store, &operator, &other, None, 10).await? != ["claim-other:v1"] {
         return Err("scope read must list only the named scope".to_owned());
     }
-    if !listed(store, &other_operator, &own, 10).await?.is_empty() {
+    if !listed(store, &other_operator, &own, None, 10)
+        .await?
+        .is_empty()
+    {
         return Err("scope read must stay inside its operator".to_owned());
     }
     for limit in [0, crate::MAX_CONTRIBUTION_SCOPE_CLAIMS_PAGE + 1] {
         let refused = store
-            .contribution_scope_claims(&operator, &own, limit)
+            .contribution_scope_claims(&operator, &own, None, limit)
             .await;
         if !matches!(refused, Err(StoreError::RecordRefused { .. })) {
             return Err(format!(
@@ -1153,6 +1184,7 @@ pub async fn check_contribution_scope_claims_conformance<S: Store>(
         store,
         &operator,
         &own,
+        None,
         crate::MAX_CONTRIBUTION_SCOPE_CLAIMS_PAGE,
     )
     .await?
