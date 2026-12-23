@@ -7,7 +7,7 @@ GATE_REFUSAL_PREFIX=PRODUCTION_CONSUMER_CONTRACT_REFUSED
 API_SRC="$REPO_ROOT/engine/ratahq-api/src"
 RUNBOOK="$REPO_ROOT/operations/production-consumer-v1.md"
 
-for pattern in '/api/v1' '/healthz' '/readyz' 'propagation-not-authorized'; do
+for pattern in '/api/v1' '/healthz' '/readyz' '/api/v1/passport/trust-opinion'; do
     rg -q -- "$pattern" "$API_SRC" "$RUNBOOK" || fail "public contract missing $pattern"
 done
 rg -q 'Idempotency-Key' "$REPO_ROOT/engine/ratahq-api/src/extract.rs" || \

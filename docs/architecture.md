@@ -219,9 +219,10 @@ boundaries:
   The history and receipt checks (`history-revision`, `operation-revision`) refuse a
   head-and-rows rollback that left newer history or receipts untouched (a partial restore, or
   tampering that does not rewrite those tables). They are not proof against an attacker who
-  can write those tables: receipt stamps and receipts carry no MAC, so such an attacker can
-  lower a stamp or forge a receipt. A per-receipt MAC under a key derived from
-  `authority_integrity` is the possible later hardening; it is not built.
+  can write those tables. Every receipt and history row carries a MAC under a key derived from
+  `authority_integrity`, checked when the row is read to answer a request or a replay: a
+  missing or wrong one refuses (`receipt-mac`, `history-mac`). A receipt's revision stamp is
+  outside its MAC, so such an attacker can still lower a stamp.
   Without a head, any entity row, token row, contribution record, operation receipt or
   history row refuses the start; there too the deciding probe is read last, after the
   emptiness reads, and a refusal re-reads the head (a head that appeared is loaded instead). A format-10 composite or an earlier row store refuses and

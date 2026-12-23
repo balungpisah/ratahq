@@ -120,7 +120,7 @@ This is a trusted operator CLI, not an identity-provisioning or evidence-ingesti
 Seed documents are bounded to 1 MiB and reject unknown fields. Do not generate new custody
 for an existing database. Configure governed evidence catalogs with the provisioned signer
 handles before serving derivation requests; absent catalogs refuse rather than echo policy
-configuration. Reliability computation does not authorize production standing propagation.
+configuration. Reliability computation is separate from the served trust opinions.
 
 Identity linkage alone never expands a projection. Cross-application source selection also
 requires a current standalone presentation grant registered by each source application for
@@ -257,10 +257,11 @@ journal's tenant coordinates NOT NULL; run it with the service stopped (it scans
 under lock). `history-revision` and
 `operation-revision` refuse a rollback of the head and its rows that left newer history or
 receipts untouched (a partial restore, or tampering that does not rewrite those tables). They
-do not stop an attacker who can write `operations` or `business_history`: receipt stamps and
-receipts carry no MAC, so such an attacker can lower a stamp or forge a receipt. A per-receipt
-MAC is the possible later hardening and is not built. Commands no longer carry composite snapshot,
-payload or owner-grant byte budgets, and authority commits journal nothing: the `journal` table
+do not stop an attacker who can write `operations` or `business_history`. Migration
+`0013_integrity_macs_and_journal_pk.sql` added a MAC to every receipt and history row, checked
+when the row is read to answer a request or a replay: a missing or wrong one refuses
+(`receipt-mac`, `history-mac`). A receipt's revision stamp is outside its MAC, so such an
+attacker can still lower a stamp. Commands no longer carry composite snapshot, payload or owner-grant byte budgets, and authority commits journal nothing: the `journal` table
 holds only the tenant evidence streams.
 
 Startup verifies, in order, before it serves anything: the `authority_integrity` secret is
@@ -693,9 +694,11 @@ backup require reconciliation; they cannot be declared rolled back.
 
 ### Deferred contextual-orientation release authority
 
-Production standing propagation remains `propagation-not-authorized`: no consumer surface emits
-propagated standing or contextual-orientation output. Consumer input and local synthetic results
-cannot authorize production propagation.
+This section concerns only the experimental contextual-orientation channel, which no consumer
+surface emits. It does not cover the live trust opinions of
+`POST /api/v1/passport/trust-opinion`: those use a different method, live since 2026-11-10 under
+the owner's [risk acceptance](../knowledge/trust/live-trust-risk-acceptance-2026-11-10.md).
+Consumer input and local synthetic results cannot authorize the experimental channel.
 
 A future release must authenticate both the byte-exact technical advancement package frozen
 before held-out access for `social-r1of2-d1-l4-trim2--confidence-n4-delta1of20` and separately
@@ -745,9 +748,11 @@ release. The workflow is release-integration evidence only once it has run for t
 candidate digest; its existence in the repository proves nothing.
 
 The governed evidence, reliability-derivation and room-moderation boundaries apply
-repository-approved rules and are separate from standing propagation, which remains
-production-unauthorized as `propagation-not-authorized`: no consumer surface emits an invented
-trust score, terminal attribution, or propagated standing.
+repository-approved rules and are separate from the live trust opinions. A trust opinion is about
+one member, in one context, from one view; it carries its uncertainty and lineage, and withholds
+values by a typed abstention, which is not a low value. It is not a universal score and is never
+merged with direct evidence. No consumer surface emits a terminal attribution or
+contextual-orientation output. The live method has no field evidence yet.
 Hidden control and collusion remain observationally indistinguishable under the available inputs.
 Neither limitation may be hidden by deployment configuration, documentation, or monitoring.
 
@@ -771,8 +776,8 @@ AI policy, external assurance is optional; local completion still requires evide
    tenant isolation, retention, audit/redaction and incident handling.
 5. Governed release admission by the owner's delegated AI reviewer using the complete evidence
    packet, with zero unresolved Blockers and Majors. External approval signatures are optional.
-6. A future repository-approved propagation algorithm if scored propagation is desired;
-   until then, no consumer surface emits propagated-standing output.
+6. A separately authorized contextual-orientation release, only if that experimental channel is
+   wanted; until then, no consumer surface emits its output. Live trust opinions do not use it.
 
 Missing evidence for these requirements will prevent a claim of actual production admission.
 Locally passing engineering tests do not establish real deployment observations.
