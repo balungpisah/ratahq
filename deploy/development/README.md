@@ -344,6 +344,8 @@ and the demo surface stay private:
   friendly edge-owned HTML denial, never the shell. Join filings from the
   internet land in the operator queue under the existing per-client limiter
   (burst 3, one per ten minutes); approval stays human.
+- The pages ask for `/workbench` once and link to it only when it answers, so the public name shows
+  no link to it and `shell.<domain>` does. The `404` for it in a visitor's network log is expected.
 
 Verify after DNS resolves:
 

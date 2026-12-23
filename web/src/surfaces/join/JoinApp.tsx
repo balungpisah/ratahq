@@ -1,5 +1,6 @@
 import React, { useRef, useState } from "react";
 import { SurfaceNav } from "../../components/SurfaceNav";
+import { useWorkbenchServed } from "../../lib/workbench";
 import { AgentStatusPill } from "../../lib/agent-bridge";
 import { apiFetch, formatProblemSummary } from "../../lib/api";
 import { named, type PrepareRequest } from "../../lib/confirmed-request";
@@ -82,6 +83,7 @@ function unwrapObj(value: unknown): Record<string, unknown> | null {
 }
 
 export function JoinApp() {
+  const workbench = useWorkbenchServed();
   // Tab 1: Registration request state
   const [applicationId, setApplicationId] = useState("");
   const [keyId, setKeyId] = useState("key-v1");
@@ -407,7 +409,7 @@ export function JoinApp() {
 
   return (
     <div className="app-shell">
-      <SurfaceNav current="Join" rightSlot={<AgentStatusPill />} />
+      <SurfaceNav current="Join" workbench={workbench} rightSlot={<AgentStatusPill />} />
       <main className="main-container is-narrow stack-lg">
         <div className="page-header">
           <p className="page-eyebrow">Workload Registration</p>

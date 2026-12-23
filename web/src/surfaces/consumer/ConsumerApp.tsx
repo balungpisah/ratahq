@@ -1,5 +1,6 @@
 import React, { useState } from "react";
 import { SurfaceNav } from "../../components/SurfaceNav";
+import { useWorkbenchServed } from "../../lib/workbench";
 import { AgentStatusPill } from "../../lib/agent-bridge";
 import { type ApiResponse, apiFetch, formatProblemSummary } from "../../lib/api";
 import {
@@ -224,6 +225,7 @@ interface UnlockedCredential {
 }
 
 export function ConsumerApp() {
+  const workbench = useWorkbenchServed();
   // Credential unlock state (seed stays in memory only)
   const [credentialJsonInput, setCredentialJsonInput] = useState("");
   const [credential, setCredential] = useState<UnlockedCredential | null>(null);
@@ -730,7 +732,7 @@ export function ConsumerApp() {
 
   return (
     <div className="app-shell">
-      <SurfaceNav current="Console" rightSlot={<AgentStatusPill />} />
+      <SurfaceNav current="Console" workbench={workbench} rightSlot={<AgentStatusPill />} />
       <main className="main-container stack-lg">
         <div className="page-header">
           <p className="page-eyebrow">Platform Developer Console</p>

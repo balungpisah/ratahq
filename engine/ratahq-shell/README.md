@@ -114,6 +114,9 @@ limited to 1 MiB and Passport queries to 8 KiB.
 
 ### Workbench and process
 
+An edge may keep `/workbench` off a public name while this process still serves it. The landing,
+join and consumer pages link to it only after `GET /workbench` answered on their own address.
+
 - `GET /`, `/workbench`, `/join`, `/consumer`: same-origin HTML documents served when demo routes
   are enabled, compiled from `web/` with `<meta property="csp-nonce" />` and zero inline
   scripts/styles.
