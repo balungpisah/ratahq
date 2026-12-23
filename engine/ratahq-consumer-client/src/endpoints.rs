@@ -72,6 +72,10 @@ pub(crate) fn evidence_url(origin: &Url, route: EvidenceRoute) -> Result<Url, Er
     )
 }
 
+pub(crate) fn access_url(origin: &Url) -> Result<Url, Error> {
+    api_url(origin, "api/v1/access")
+}
+
 pub(crate) fn evidence_platform_handle_url(origin: &Url) -> Result<Url, Error> {
     api_url(origin, "api/v1/evidence/platform-handle")
 }

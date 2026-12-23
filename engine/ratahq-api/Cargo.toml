@@ -58,6 +58,9 @@ tokio = { workspace = true, features = ["net", "signal", "sync", "time"] }
 ratahq-api = { path = ".", features = ["contract-conformance"] }
 # Test builds run the R8 phase 3 authority-row shadow oracle after every commit.
 ratahq-service = { path = "../ratahq-service", features = ["authority-shadow-oracle", "operator-join"] }
+# The operator console in front of this API, for writes that must replay through both.
+ratahq-shell = { path = "../ratahq-shell" }
+ratahq-consumer-client = { path = "../ratahq-consumer-client" }
 # DEV/TEST ONLY local OpenID provider for subject-login tests; never a normal dependency.
 ratahq-test-idp = { path = "../ratahq-test-idp" }
 sqlx.workspace = true

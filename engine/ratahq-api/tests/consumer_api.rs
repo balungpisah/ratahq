@@ -778,6 +778,52 @@ async fn malformed_and_oversized_requests_refuse_before_domain_work() {
     assert_eq!(body["code"], "payload-too-large");
 }
 
+/// Every JSON route reads its body through one extractor and one size limit, so each can answer
+/// 413 and 415, and the contract says so.
+#[tokio::test]
+async fn every_request_body_declares_its_size_and_media_type_refusals() {
+    let app = app().await;
+    for (content_type, body, expected) in [
+        (
+            "text/plain",
+            b"{}".to_vec(),
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        ),
+        (
+            "application/json",
+            vec![b' '; 2 * 1024 * 1024],
+            StatusCode::PAYLOAD_TOO_LARGE,
+        ),
+    ] {
+        let request = Request::builder()
+            .method("POST")
+            .uri("/api/v1/registration-status")
+            .header(header::CONTENT_TYPE, content_type)
+            .body(Body::from(body))
+            .unwrap();
+        let (status, _, problem) = send(&app, request).await;
+        assert_eq!(status, expected, "{problem}");
+    }
+
+    let openapi: Value = serde_json::from_str(include_str!(
+        "../../../api/production-consumer-v1/openapi.json"
+    ))
+    .unwrap();
+    let mut undeclared = Vec::new();
+    for (path, methods) in openapi["paths"].as_object().unwrap() {
+        for (method, operation) in methods.as_object().unwrap() {
+            for status in ["413", "415"] {
+                if operation.get("requestBody").is_some()
+                    && operation["responses"].get(status).is_none()
+                {
+                    undeclared.push(format!("{method} {path} {status}"));
+                }
+            }
+        }
+    }
+    assert!(undeclared.is_empty(), "{undeclared:?}");
+}
+
 #[tokio::test]
 async fn problem_security_and_credential_redaction_are_stable() {
     let app = app().await;

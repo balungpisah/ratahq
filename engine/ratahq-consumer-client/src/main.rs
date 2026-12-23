@@ -34,6 +34,7 @@ const USAGE: &str = r#"usage:
   ratahq-consumer submit-evidence-transition --base-url <origin> --credential <file> --input <file|->
   ratahq-consumer sign-evidence-record --credential <file> --input <file|->
   ratahq-consumer sign-evidence-transition --credential <file> --input <file|->
+  ratahq-consumer get-access --base-url <origin> --credential <file>
   ratahq-consumer get-platform-handle --base-url <origin> --credential <file>
   ratahq-consumer get-dispute-state --base-url <origin> --credential <file> --claim-id <id>
   ratahq-consumer get-management-dispute-state --base-url <origin> --credential <file> --application-id <id> --claim-id <id>
@@ -258,6 +259,10 @@ async fn dispatch(args: &[String], stdin: &mut impl Read) -> Result<Value, Strin
             .map(|signed| signed.body().clone())
             .map_err(|e| e.to_string())
         }
+        Command::GetAccess => client(&flags, credential()?)?
+            .get_access()
+            .await
+            .map_err(|e| e.to_string()),
         Command::GetPlatformHandle => client(&flags, credential()?)?
             .get_platform_handle()
             .await

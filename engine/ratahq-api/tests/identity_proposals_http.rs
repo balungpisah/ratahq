@@ -19,6 +19,7 @@ use axum::{
 };
 use ed25519_dalek::{Signer, SigningKey};
 use ratahq_api::consumer::{ConsumerAppState, consumer_router};
+use ratahq_consumer_client::Credential;
 use ratahq_engine::OperatorPrincipal;
 use ratahq_identity::HandleDerivationKey;
 use ratahq_service::{
@@ -28,6 +29,10 @@ use ratahq_service::{
     client_auth::{RegisteredWorkloadClient, RetentionPolicy, WorkloadGrant},
     custody::CustodyMaterial,
     service::InstanceId,
+};
+use ratahq_shell::{
+    app::{ShellState, build_router},
+    config::{DemoRoutes, ShellConfig},
 };
 use ratahq_store::InMemoryStore;
 use ratahq_tenancy::{
@@ -51,6 +56,7 @@ const OPERATOR: &str = "operator-http-consumer";
 const TENANT: &str = "tenant-http-management";
 const MANAGEMENT_APPLICATION: &str = "application-http-management";
 const MANAGEMENT_CLIENT: &str = "client-http-management";
+const CONSOLE_SECRET: &str = "console-http-operator-secret";
 const TOKEN_AUDIENCE: &str = "https://api.ratahq.test/api/v1/token";
 static JTI_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
@@ -998,4 +1004,66 @@ async fn approval_can_bind_to_the_reviewed_payload_digest() {
     let (status, _, approved) = send(&app, command_request(&approve, right, &second)).await;
     assert_eq!(status, StatusCode::OK, "{approved}");
     assert_eq!(approved["result"]["proposal"]["state"], "approved");
+}
+
+/// The operator console in front of this router, as the given adjudicator.
+async fn console(app: &Router, client: &str, key_id: &str, seed: u8) -> Router {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let served = app.clone();
+    tokio::spawn(async move { axum::serve(listener, served).await.unwrap() });
+    let credential = |client: &str, key_id: &str, seed: u8| -> Credential {
+        serde_json::from_value(json!({
+            "client_id": client,
+            "key_id": key_id,
+            "seed": base64url(&signing_key(seed).to_bytes()),
+        }))
+        .unwrap()
+    };
+    let config = ShellConfig::builder(
+        &origin,
+        TOKEN_AUDIENCE,
+        credential(MANAGEMENT_CLIENT, "management-http-key", 11),
+    )
+    .management(&origin, CONSOLE_SECRET.as_bytes().to_vec())
+    .demo_routes(DemoRoutes::Disabled)
+    .adjudicator(credential(client, key_id, seed))
+    .build()
+    .unwrap();
+    build_router(ShellState::new(config).unwrap())
+}
+
+/// The console page keeps one key and one timestamp for one decision, so pressing again after an
+/// answer was lost gets the first answer, not a conflict.
+#[tokio::test]
+async fn a_console_decision_replays_after_a_lost_answer() {
+    let (app, _) = app().await;
+    let (first, _) = tokens(&app).await;
+    open_duplicate_case(&app, &first).await;
+    let id = file_merge(&app, &first, "console-file").await;
+    let console = console(&app, SECOND_ADJUDICATOR, SECOND_KEY, SECOND_SEED).await;
+    let decision = json!({
+        "created_at_unix_seconds": now(),
+        "idempotency_key": "console-decision-0000001",
+        "reason_class": "second-review-concurs",
+    });
+    let press = || {
+        request(
+            "POST",
+            &format!("/operator/identity/merge-proposals/{id}/approve"),
+            decision.to_string(),
+            Some(CONSOLE_SECRET),
+        )
+    };
+    let (status, _, approved) = send(&console, press()).await;
+    assert_eq!(status, StatusCode::OK, "{approved}");
+    assert_eq!(approved["result"]["proposal"]["state"], "approved");
+    // The next press comes in a later second.
+    let pressed_at = now();
+    while now() == pressed_at {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let (status, _, replayed) = send(&console, press()).await;
+    assert_eq!(status, StatusCode::OK, "{replayed}");
+    assert_eq!(replayed, approved);
 }

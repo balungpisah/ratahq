@@ -37,7 +37,7 @@ Integrate our Python 3.12+ service using \`sdk/python\`:
     prompt: `Read /llms-full.txt on this RataHQ instance (or install the skill with \`npx skills add balungpisah/ratahq --skill ratahq\`).
 Integrate our Elixir/Phoenix application using \`sdk/elixir\`:
 1. Start \`RatahqConsumer.Session\` with our 0600 Ed25519 credential file.
-2. Submit typed claims via \`Session.submit_typed_claim/2\` and lifecycle transitions via \`Session.submit_lifecycle_event/2\`.
+2. Submit typed claims via \`Session.submit_typed_claim/4\` and lifecycle transitions via \`Session.submit_lifecycle_event/3\`.
 3. Submit canonical signed evidence via \`Session.submit_evidence_record/2\` and read contextual opinions with \`Session.get_trust_opinion/2\`.
 4. Handle \`abstentions\` explicitly — never coerce withheld values to 0 or merge opinions into a universal score.`,
   },
@@ -46,7 +46,7 @@ Integrate our Elixir/Phoenix application using \`sdk/elixir\`:
     install: "npx skills add balungpisah/ratahq --skill ratahq",
     prompt: `Read /llms-full.txt on this RataHQ instance (or install the skill with \`npx skills add balungpisah/ratahq --skill ratahq\`).
 Integrate our Rust service using \`engine/ratahq-consumer-client\`:
-1. Load our 0600 Ed25519 credential via \`Credential::from_file(path)\` and construct \`ConsumerClient\`.
+1. Load our 0600 Ed25519 credential via \`Credential::load(path)\` and construct \`ConsumerClient\`.
 2. Call \`submit_typed_claim\`, \`submit_lifecycle_event\`, \`get_passport_projection\`, and \`submit_evidence_record\` with canonical signing (\`sign_evidence_content\`).
 3. Call \`get_trust_opinion\` and render \`abstentions\` before any numeric value; preserve \`is_platform\` lineage.`,
   },
@@ -96,13 +96,6 @@ const SURFACES = [
     badge: "Live API",
     description:
       "Unlock your approved workload credential to submit claims, sign canonical evidence, inspect contextual trust opinions, manage memberships, and reconcile history.",
-  },
-  {
-    title: "Operator Console",
-    href: "/operator",
-    badge: "Authority",
-    description:
-      "Monitor system readiness, adjudicate registrations and identity recovery, and run the offline LLM Parameter Advisor & Adversarial Simulation Lab.",
   },
 ];
 

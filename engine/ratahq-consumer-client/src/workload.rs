@@ -123,6 +123,13 @@ impl ConsumerClient {
         .await
     }
 
+    /// `GET /api/v1/access`: when this workload's access ends, and whether it is in the last 60
+    /// days (`renewal_due`). Only the operator can renew it.
+    pub async fn get_access(&self) -> Result<Value, Error> {
+        let url = endpoints::access_url(&self.origin)?;
+        self.get_with_retry(&url).await
+    }
+
     /// `GET /api/v1/evidence/platform-handle`: this application's platform handle, as the
     /// service derives it (equal to [`crate::platform_handle`] of the workload's tenant and
     /// application).

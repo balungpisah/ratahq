@@ -158,9 +158,7 @@ in the cloud. The shell edge forwards only:
   `/consumer/history/detail`, `/consumer/memberships`, `/consumer/memberships/inspect`,
   `/consumer/evidence/platform-handle`, `/consumer/evidence/records`,
   `/consumer/evidence/transitions`, `/consumer/passport/grants`,
-  `/consumer/passport/grants/inspect`, `/consumer/passport/grants/withdraw`,
-  `/consumer/passport/grants/supersede`, `/consumer/passport/grants/narrow`, and
-  `/consumer/passport/trust-opinion` (one caller-signed assertion per call,
+  and `/consumer/passport/trust-opinion` (one caller-signed assertion per call,
   exchanged once);
 - `POST /demo/contribution/typed-claims`;
 - `POST /demo/contribution/lifecycle-events`;

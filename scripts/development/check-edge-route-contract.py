@@ -66,10 +66,6 @@ SHELL_ROUTES = (
     ("POST", "/consumer/evidence/records"),
     ("POST", "/consumer/evidence/transitions"),
     ("POST", "/consumer/passport/grants"),
-    ("POST", "/consumer/passport/grants/inspect"),
-    ("POST", "/consumer/passport/grants/withdraw"),
-    ("POST", "/consumer/passport/grants/supersede"),
-    ("POST", "/consumer/passport/grants/narrow"),
     ("POST", "/consumer/passport/trust-opinion"),
 )
 # Source of truth: the same build_router, operator side. The operator site forwards
@@ -104,10 +100,6 @@ PUBLIC_ROUTES = (
     ("POST", "/consumer/evidence/records"),
     ("POST", "/consumer/evidence/transitions"),
     ("POST", "/consumer/passport/grants"),
-    ("POST", "/consumer/passport/grants/inspect"),
-    ("POST", "/consumer/passport/grants/withdraw"),
-    ("POST", "/consumer/passport/grants/supersede"),
-    ("POST", "/consumer/passport/grants/narrow"),
     ("POST", "/consumer/passport/trust-opinion"),
 )
 PUBLIC_DENY_MESSAGE = "Not available here."
@@ -124,7 +116,6 @@ OPERATOR_ROUTES = (
     ("DELETE", "/operator/session"),
     ("GET", "/operator/status"),
     ("GET", "/operator/readiness"),
-    ("GET", "/operator/traffic"),
     ("GET", "/operator/alerts"),
     ("GET", "/operator/activity"),
     ("GET", "/operator/operations"),
@@ -152,16 +143,11 @@ OPERATOR_ROUTES = (
 OPERATOR_TUNNEL_ONLY_PATHS = (
     "/operator/identity",
     "/operator/identity/persons/contract-id",
-    "/operator/identity/persons/contract-id/resolution-cases",
-    "/operator/identity/persons/contract-id/resolution-cases/contract-id/close",
-    "/operator/identity/persons/contract-id/canonicalize",
-    "/operator/identity/persons/contract-id/compromise",
-    "/operator/identity/merge-proposals",
-    "/operator/identity/split-proposals",
+    "/operator/identity/persons/contract-id/recovery/complete",
     "/operator/identity/merge-proposals/contract-id",
     "/operator/identity/split-proposals/contract-id",
     "/operator/identity/merge-proposals/contract-id/approve",
-    "/operator/identity/split-proposals/contract-id/withdraw",
+    "/operator/identity/split-proposals/contract-id/approve",
     "/operator/identity/merge-proposals/contract-id/refuse",
 )
 OPERATOR_DENY_PATHS = (
@@ -169,7 +155,6 @@ OPERATOR_DENY_PATHS = (
     "/operator/session",
     "/operator/status",
     "/operator/readiness",
-    "/operator/traffic",
     "/operator/alerts",
     "/operator/activity",
     "/operator/applications",

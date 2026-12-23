@@ -760,6 +760,41 @@ defmodule RatahqConsumerTest do
              )
   end
 
+  test "an https origin takes only its own token audience" do
+    for {origin, audience} <- [
+          {"https://a.example", "https://b.example/api/v1/token"},
+          {"https://a.example", "https://a.example:8443/api/v1/token"}
+        ] do
+      assert {:error, %Error{reason: :invalid_token_audience}} =
+               Client.new(origin: origin, credentials: credentials(), token_audience: audience)
+    end
+
+    assert {:ok, %Client{}} =
+             Client.new(
+               origin: "https://a.example",
+               credentials: credentials(),
+               token_audience: "https://a.example/api/v1/token"
+             )
+  end
+
+  test "a problem keeps the service's detail, without control characters" do
+    body =
+      :json.encode(%{
+        "title" => "Invalid request",
+        "detail" => "limit must be\n\e[31m at most 200",
+        "code" => "invalid-request"
+      })
+
+    error = Error.problem(400, body)
+    assert error.detail == "limit must be[31m at most 200"
+    assert Exception.message(error) == "Invalid request: limit must be[31m at most 200"
+
+    assert %Error{detail: nil, message: "Conflict"} =
+             Error.problem(409, :json.encode(%{"title" => "Conflict", "detail" => 7}))
+
+    assert %Error{detail: nil, message: "HTTP 502"} = Error.problem(502, "<html>")
+  end
+
   test "header values with CR or LF are refused before anything is sent" do
     sent = :counters.new(1, [])
 

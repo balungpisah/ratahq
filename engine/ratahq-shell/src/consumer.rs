@@ -327,21 +327,12 @@ struct SignedEvidenceBody {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct GrantMutationBody {
+struct RegisterGrantBody {
     client_id: String,
     client_assertion: String,
     owner_presentation_grant_id: String,
     body: Value,
     idempotency_key: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct InspectGrantBody {
-    client_id: String,
-    client_assertion: String,
-    owner_presentation_grant_id: String,
-    subject: String,
 }
 
 #[derive(Deserialize)]
@@ -482,77 +473,7 @@ pub async fn register_grant(
     headers: HeaderMap,
     ShellBody(body): ShellBody,
 ) -> Response {
-    grant_mutation(state, request_id, headers, body, GrantAction::Register).await
-}
-
-pub async fn inspect_grant(
-    State(state): State<ShellState>,
-    request_id: RequestId,
-    headers: HeaderMap,
-    ShellBody(body): ShellBody,
-) -> Response {
-    let parsed = match parse_json::<InspectGrantBody>(&headers, &body, &request_id) {
-        Ok(parsed) => parsed,
-        Err(response) => return *response,
-    };
-    let Ok(_permit) = state.try_upstream_permit() else {
-        return capacity_problem(&request_id);
-    };
-    let result = state
-        .assertion_client()
-        .inspect_owner_presentation_grant(
-            &parsed.client_id,
-            &parsed.client_assertion,
-            &parsed.owner_presentation_grant_id,
-            &parsed.subject,
-        )
-        .await;
-    upstream_response(result, None, &request_id)
-}
-
-pub async fn withdraw_grant(
-    State(state): State<ShellState>,
-    request_id: RequestId,
-    headers: HeaderMap,
-    ShellBody(body): ShellBody,
-) -> Response {
-    grant_mutation(state, request_id, headers, body, GrantAction::Withdraw).await
-}
-
-pub async fn supersede_grant(
-    State(state): State<ShellState>,
-    request_id: RequestId,
-    headers: HeaderMap,
-    ShellBody(body): ShellBody,
-) -> Response {
-    grant_mutation(state, request_id, headers, body, GrantAction::Supersede).await
-}
-
-pub async fn narrow_grant(
-    State(state): State<ShellState>,
-    request_id: RequestId,
-    headers: HeaderMap,
-    ShellBody(body): ShellBody,
-) -> Response {
-    grant_mutation(state, request_id, headers, body, GrantAction::Narrow).await
-}
-
-#[derive(Clone, Copy)]
-enum GrantAction {
-    Register,
-    Withdraw,
-    Supersede,
-    Narrow,
-}
-
-async fn grant_mutation(
-    state: ShellState,
-    request_id: RequestId,
-    headers: HeaderMap,
-    body: axum::body::Bytes,
-    action: GrantAction,
-) -> Response {
-    let parsed = match parse_json::<GrantMutationBody>(&headers, &body, &request_id) {
+    let parsed = match parse_json::<RegisterGrantBody>(&headers, &body, &request_id) {
         Ok(parsed) => parsed,
         Err(response) => return *response,
     };
@@ -563,53 +484,16 @@ async fn grant_mutation(
     let Ok(_permit) = state.try_upstream_permit() else {
         return capacity_problem(&request_id);
     };
-    let client = state.assertion_client();
-    let result = match action {
-        GrantAction::Register => {
-            client
-                .register_owner_presentation_grant(
-                    &parsed.client_id,
-                    &parsed.client_assertion,
-                    &parsed.body,
-                    &parsed.owner_presentation_grant_id,
-                    Some(key.as_str()),
-                )
-                .await
-        }
-        GrantAction::Withdraw => {
-            client
-                .withdraw_owner_presentation_grant(
-                    &parsed.client_id,
-                    &parsed.client_assertion,
-                    &parsed.body,
-                    &parsed.owner_presentation_grant_id,
-                    Some(key.as_str()),
-                )
-                .await
-        }
-        GrantAction::Supersede => {
-            client
-                .supersede_owner_presentation_grant(
-                    &parsed.client_id,
-                    &parsed.client_assertion,
-                    &parsed.body,
-                    &parsed.owner_presentation_grant_id,
-                    Some(key.as_str()),
-                )
-                .await
-        }
-        GrantAction::Narrow => {
-            client
-                .narrow_owner_presentation_grant(
-                    &parsed.client_id,
-                    &parsed.client_assertion,
-                    &parsed.body,
-                    &parsed.owner_presentation_grant_id,
-                    Some(key.as_str()),
-                )
-                .await
-        }
-    };
+    let result = state
+        .assertion_client()
+        .register_owner_presentation_grant(
+            &parsed.client_id,
+            &parsed.client_assertion,
+            &parsed.body,
+            &parsed.owner_presentation_grant_id,
+            Some(key.as_str()),
+        )
+        .await;
     upstream_response(result, Some(key), &request_id)
 }
 

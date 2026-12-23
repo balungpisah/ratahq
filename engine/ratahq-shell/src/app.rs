@@ -319,7 +319,7 @@ const CSS: &str = "text/css; charset=utf-8";
 enum ServedBy {
     Every,
     /// Without the operator role the console unlock can never complete (session exchange is
-    /// unmounted), so its document falls through to the `404 not-found` fallback.
+    /// unmounted), so its document and script fall through to the `404 not-found` fallback.
     OperatorRole,
     DemoRoutes,
 }
@@ -338,8 +338,8 @@ struct StaticFile {
 }
 
 /// Every document and static asset the shell serves. `/static/*` entries are inert,
-/// credential-free content; `ratahq.css`, `runtime.js`, `signing.js`, and `operator.js` are
-/// shared with the operator console, so they are served by every role.
+/// credential-free content; the public pages and the operator console share `ratahq.css`,
+/// `runtime.js` and `signing.js`, so those are served by every role.
 static STATIC_FILES: &[StaticFile] = &[
     // HTML Documents
     StaticFile {
@@ -408,7 +408,7 @@ static STATIC_FILES: &[StaticFile] = &[
         path: "/static/operator.js",
         content_type: JAVASCRIPT,
         source: Source::Text(OPERATOR_JS),
-        served_by: ServedBy::Every,
+        served_by: ServedBy::OperatorRole,
     },
     // Demo / Public Surface Bundles (ServedBy::DemoRoutes)
     StaticFile {
@@ -555,7 +555,6 @@ pub fn build_router(state: ShellState) -> axum::Router {
     let mut operator_routes = axum::Router::new()
         .route("/status", get(operator::status))
         .route("/readiness", get(operator::readiness))
-        .route("/traffic", get(operator::traffic))
         .route("/alerts", get(operator::alerts))
         .route("/activity", get(operator::activity))
         .route("/applications", post(operator::onboard))
@@ -571,6 +570,10 @@ pub fn build_router(state: ShellState) -> axum::Router {
         .route(
             "/client-lifecycle-operations/{operation_id}",
             get(operator::lifecycle_operation),
+        )
+        .route(
+            "/applications/{application_id}/lifecycle",
+            post(operator::application_lifecycle),
         )
         .route(
             "/applications/{application_id}/claims/{claim_id}/dispute-state",
@@ -592,37 +595,13 @@ pub fn build_router(state: ShellState) -> axum::Router {
             "/registration-requests/{request_id}/refuse",
             post(operator::refuse_registration),
         )
-        // Identity adjudication (Phases A to C). Every route answers 404 unless the shell holds
-        // its own adjudicator credential; the operator gates apply on top.
+        // Identity adjudication: what the console page uses. Every route answers 404 unless the
+        // shell holds its own adjudicator credential; the operator gates apply on top.
         .route("/identity", get(crate::identity::status))
         .route("/identity/persons/{subject}", get(crate::identity::person))
         .route(
-            "/identity/persons/{subject}/resolution-cases",
-            post(crate::identity::open_case),
-        )
-        .route(
-            "/identity/persons/{subject}/resolution-cases/{case}/close",
-            post(crate::identity::close_case),
-        )
-        .route(
-            "/identity/persons/{subject}/canonicalize",
-            post(crate::identity::canonicalize),
-        )
-        .route(
-            "/identity/persons/{subject}/compromise",
-            post(crate::identity::compromise),
-        )
-        .route(
             "/identity/persons/{subject}/recovery/complete",
             post(crate::identity::complete_recovery),
-        )
-        .route(
-            "/identity/merge-proposals",
-            post(crate::identity::propose_merge),
-        )
-        .route(
-            "/identity/split-proposals",
-            post(crate::identity::propose_split),
         )
         .route(
             "/identity/merge-proposals/{proposal_id}",
@@ -717,22 +696,6 @@ pub fn build_router(state: ShellState) -> axum::Router {
                 post(crate::consumer::submit_evidence_transition),
             )
             .route("/passport/grants", post(crate::consumer::register_grant))
-            .route(
-                "/passport/grants/inspect",
-                post(crate::consumer::inspect_grant),
-            )
-            .route(
-                "/passport/grants/withdraw",
-                post(crate::consumer::withdraw_grant),
-            )
-            .route(
-                "/passport/grants/supersede",
-                post(crate::consumer::supersede_grant),
-            )
-            .route(
-                "/passport/grants/narrow",
-                post(crate::consumer::narrow_grant),
-            )
             .route(
                 "/passport/trust-opinion",
                 post(crate::consumer::trust_opinion),
@@ -1942,6 +1905,7 @@ mod tests {
             (&operator.base, "/llms-full.txt"),
             (&operator.base, "/consumer"),
             (&demo.base, "/operator"),
+            (&demo.base, "/static/operator.js"),
             (&demo.base, "/static/missing.js"),
         ] {
             let response = get(base, path).await;

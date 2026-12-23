@@ -51,8 +51,8 @@ async function freePort() {
 }
 
 /** The shell embeds the pages; refuse to test a binary built from other files. */
-async function requireCurrentPages(shell) {
-  for (const file of ["operator.js", "consumer.js", "workbench.js", "join.js", "runtime.js"]) {
+async function requireCurrentPages(shell, files) {
+  for (const file of files) {
     const served = await (await fetch(`${shell}/static/${file}`)).text();
     const built = readFileSync(resolve(repoRoot, "engine/ratahq-shell/static", file), "utf8");
     if (served !== built) throw new Error(`the shell binary serves an older ${file}; rebuild it`);
@@ -107,8 +107,7 @@ async function main() {
   const broken = [];
   try {
     const demo = await startShell({ RATAHQ_SHELL_DEMO_ROUTES: "enabled" });
-    // This one serves every page script; the console below runs the same binary.
-    await requireCurrentPages(demo);
+    await requireCurrentPages(demo, ["consumer.js", "workbench.js", "join.js", "runtime.js"]);
     const managed = await startShell({
       RATAHQ_SHELL_DEMO_ROUTES: "disabled",
       RATAHQ_SHELL_MANAGEMENT_BASE_URL: apiOrigin,
@@ -118,6 +117,7 @@ async function main() {
       ),
       RATAHQ_SHELL_OPERATOR_TOKEN_FILE: secretFile("operator-token", operatorSecret),
     });
+    await requireCurrentPages(managed, ["operator.js"]);
     const origins = { me: apiOrigin, operator: managed };
 
     for (const [surface, { path, run }] of Object.entries(SCENARIOS)) {
