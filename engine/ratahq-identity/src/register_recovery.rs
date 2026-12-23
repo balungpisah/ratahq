@@ -385,6 +385,7 @@ impl IdentityRegister {
                     application,
                     membership: membership_id,
                     binding: None,
+                    sign_in_route: None,
                     membership_epoch,
                 }),
                 class: SubjectSessionClass::RightsRecovery,

@@ -1343,7 +1343,7 @@ impl<S: Store> PersistedService<S> {
         let (application, route_id) =
             crate::consumer::subject_invitations_coordinates(&record.application_id, route)?;
         let identity = self.service.identity();
-        identity
+        let cap = identity
             .stepped_up_capability_from_anchor(&anchor, StepUpAction::Link, now)
             .map_err(|_| subject_refused())?;
         let verified = identity
@@ -1363,6 +1363,10 @@ impl<S: Store> PersistedService<S> {
         }
         if identity.provider_principal_bound(&verified) {
             return Ok(SubjectLinkOutcome::AlreadyBound);
+        }
+        // Refused here, while the session still stands: below it ends before the link commits.
+        if !identity.sign_in_route_links(&cap, Some(verified.sign_in_route())) {
+            return Err(subject_refused());
         }
         let key = URL_SAFE_NO_PAD.encode(Sha256::digest(
             format!("ratahq:subject-link:v1:{transaction_state}").as_bytes(),

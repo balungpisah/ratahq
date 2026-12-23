@@ -236,35 +236,6 @@ impl IdentityRegister {
         })
     }
 
-    /// Whether `cap` represents an ordinary provider-login session authenticated through a
-    /// live `ProviderScope::RataHqCore` OIDC route (and never an application-owned route or
-    /// recovery-code session).
-    pub fn is_ratahq_core_session(&self, cap: &SubjectCapability) -> bool {
-        if cap.class != SubjectSessionClass::Ordinary
-            || cap.origin != crate::subject::SubjectOrigin::ProviderLogin
-        {
-            return false;
-        }
-        let Some(relation) = cap.relation.as_ref() else {
-            return false;
-        };
-        let Some(binding_id) = relation.binding.as_ref() else {
-            return false;
-        };
-        let Some(binding) = self.bindings.get(binding_id) else {
-            return false;
-        };
-        let BindingKey::ExternalPrincipal(principal) = &binding.key else {
-            return false;
-        };
-        self.provider_routes.unordered_iter().any(|(_, route)| {
-            !route.is_withdrawn()
-                && route.is_ratahq_core()
-                && route.application() == &relation.application
-                && route.canonical_issuer() == principal.canonical_issuer()
-        })
-    }
-
     /// Execute the person-consented half of the two-sided claim ceremony: re-parent an
     /// `Unclaimed` workload-enrolled membership onto the signed-in human's canonical
     /// [`SubjectId`] WITHOUT changing its [`MembershipHandle`], transitioning its claim state
@@ -1157,33 +1128,8 @@ mod tests {
 
         let mut harness = register();
         let tenant = TenantId::new(TENANT).unwrap();
-        let tenant_admin = test_bootstrap()
-            .grant(
-                IdentityActorRole::TenantAdministrator,
-                ActorRef::new(TEST_ACTOR_REF).unwrap(),
-            )
-            .unwrap();
 
-        // 1. Operator-provisioned canonical human Alice in APP_B.
-        let alice_b = settled_person(&mut harness, "alice", APP_B, "alice-b");
-        assert_eq!(
-            harness.membership_claim_state(&alice_b),
-            Some(MembershipClaimState::OperatorDeclared)
-        );
-
-        // Register an application-owned OIDC route on APP_B and a RataHQ-core OIDC route on APP_B.
-        let app_issuer = "https://app-idp.example";
-        let app_client = "app-client";
-        let mut app_route_cfg = route_config(APP_B, "app-route");
-        app_route_cfg.issuer = app_issuer.to_owned();
-        app_route_cfg.client_id = app_client.to_owned();
-        app_route_cfg.authorization_endpoint = format!("{app_issuer}/authorize");
-        app_route_cfg.token_endpoint = format!("{app_issuer}/token");
-        app_route_cfg.keys = vec![ed_pinned("app-k1", 11)];
-        harness
-            .register_provider_route(&tenant_admin, &tenant, app_route_cfg)
-            .unwrap();
-
+        // The operator registers a RataHQ-core OIDC route on APP_B, then an application route.
         let core_issuer = "https://core-idp.example";
         let core_client = "core-client";
         let mut core_route_cfg = route_config(APP_B, "ratahq-core");
@@ -1193,7 +1139,19 @@ mod tests {
         core_route_cfg.token_endpoint = format!("{core_issuer}/token");
         core_route_cfg.keys = vec![ed_pinned("core-k1", 22)];
         harness
-            .register_ratahq_core_provider_route(&tenant_admin, &tenant, core_route_cfg)
+            .register_ratahq_core_provider_route(&policy(), &tenant, core_route_cfg)
+            .unwrap();
+
+        let app_issuer = "https://app-idp.example";
+        let app_client = "app-client";
+        let mut app_route_cfg = route_config(APP_B, "app-route");
+        app_route_cfg.issuer = app_issuer.to_owned();
+        app_route_cfg.client_id = app_client.to_owned();
+        app_route_cfg.authorization_endpoint = format!("{app_issuer}/authorize");
+        app_route_cfg.token_endpoint = format!("{app_issuer}/token");
+        app_route_cfg.keys = vec![ed_pinned("app-k1", 11)];
+        harness
+            .register_provider_route(&registry(), &tenant, app_route_cfg)
             .unwrap();
 
         assert!(
@@ -1232,7 +1190,47 @@ mod tests {
             )
         };
 
-        // Link both an application-route principal and a RataHQ-core principal onto Alice's APP_B membership.
+        // 1. Alice signs up in APP_B through the core route and links an application-route principal.
+        let core_nonce = "nonce-core-0123456789abcdef";
+        let core_token = mint(
+            core_issuer,
+            core_client,
+            "core-k1",
+            22,
+            "alice-core-sub",
+            core_nonce,
+        );
+        let core_verified = harness
+            .verify_provider_login(
+                &application(APP_B),
+                &ProviderRouteId::new("ratahq-core").unwrap(),
+                &core_token,
+                &crate::provider_verify::LoginExpectation {
+                    nonce: core_nonce,
+                    now_unix_seconds: now,
+                    max_age_seconds: Some(300),
+                },
+            )
+            .unwrap();
+        let alice_b = harness
+            .create_or_bind_from_login(
+                core_verified,
+                now,
+                CreationRoute::Oauth,
+                CeremonyBranch::CreateProvisionalPerson {
+                    subject: subject("alice"),
+                    participation_epoch: epoch("epoch-alice"),
+                },
+            )
+            .unwrap()
+            .membership
+            .unwrap();
+        activate_person(&mut harness, "alice", &alice_b);
+        assert_eq!(
+            harness.membership_claim_state(&alice_b),
+            Some(MembershipClaimState::OperatorDeclared)
+        );
+
         let app_nonce = "nonce-app-0123456789abcdef";
         let app_token = mint(
             app_issuer,
@@ -1263,38 +1261,6 @@ mod tests {
             .unwrap();
         harness
             .link_binding_from_login(&alice_cap, &subject("alice"), app_verified, now)
-            .unwrap();
-
-        let core_nonce = "nonce-core-0123456789abcdef";
-        let core_token = mint(
-            core_issuer,
-            core_client,
-            "core-k1",
-            22,
-            "alice-core-sub",
-            core_nonce,
-        );
-        let core_verified = harness
-            .verify_provider_login(
-                &application(APP_B),
-                &ProviderRouteId::new("ratahq-core").unwrap(),
-                &core_token,
-                &crate::provider_verify::LoginExpectation {
-                    nonce: core_nonce,
-                    now_unix_seconds: now,
-                    max_age_seconds: Some(300),
-                },
-            )
-            .unwrap();
-        let alice_cap2 = harness
-            .test_subject_capability(
-                &subject("alice"),
-                Some(&application(APP_B)),
-                SubjectSessionClass::Ordinary,
-            )
-            .unwrap();
-        harness
-            .link_binding_from_login(&alice_cap2, &subject("alice"), core_verified, now)
             .unwrap();
 
         // 2. Workload-enrol an Unclaimed membership in APP_A.

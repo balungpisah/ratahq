@@ -132,6 +132,7 @@ impl IdentityRegister {
     }
 
     /// Withdraw a route. Terminal: no login verifies against it again.
+    /// Refused in the RataHQ application while a member could sign in no other way.
     pub fn withdraw_provider_route(
         &mut self,
         cap: &RoleCapability,
@@ -149,6 +150,11 @@ impl IdentityRegister {
             register.require_sequence_headroom(1)?;
             let mut working = register.route_mut(application, route)?.clone();
             working.withdraw()?;
+            if register.withdrawal_locks_out(application, route) {
+                return Err(IdentityError::ProviderRouteConflict {
+                    reason: "members sign in only through this route",
+                });
+            }
             *register.route_mut(application, route)? = working;
             register.append(
                 cap,
