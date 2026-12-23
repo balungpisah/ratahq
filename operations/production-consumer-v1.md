@@ -598,8 +598,12 @@ the runtime configuration and restart. To replace a secret, add the new one at t
 then change the entry, restart, and remove the old one at the provider. A sign-in on a route
 whose secret is absent logs `provider-client-secret-missing` with the `application` and `route`.
 When the provider refuses the secret, for example because it expired, each sign-in fails and logs
-`provider-client-secret-refused`. An earlier image does not read `provider_client_secrets`: before
-rolling back to one, remove the list and set the bundle's new SHA-256.
+`provider-client-secret-refused`.
+
+An earlier image reads neither the `provider_client_secrets` list nor a stored route that was
+registered with `client_secret_basic`. If no such route was ever registered, remove the list and set
+the bundle's new SHA-256 before going back. Once one was registered, even if it is withdrawn, an
+earlier image cannot load the database; follow "Rollback" below.
 
 ### Time health
 
