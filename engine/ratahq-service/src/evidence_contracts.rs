@@ -822,8 +822,8 @@ pub(crate) struct LedgerRecordState {
     pub(crate) expires_at: u64,
     /// Internal re-entry counter, never carried on the wire. Bounded by [`MAX_RE_ENTRIES`].
     pub(crate) re_entries: u64,
-    /// The handle that most recently moved this record to `Disputed`, if any. Used to keep an
-    /// appeal plural: the appealing handle may not be the disputing handle.
+    /// The handle that filed this record's open dispute. A withdrawal leaves the dispute open; a
+    /// stored appeal ended it.
     pub(crate) disputing_handle: Option<MembershipHandle>,
     /// Per-record lifecycle revision. Starts at 0 on first admission and advances by one on
     /// every successful transition. It is not a tenant partition or a wire field.
@@ -1138,8 +1138,8 @@ impl UnifiedEvidenceLedger {
                 .get(&content.target)
                 .ok_or(EvidenceContractError::UnknownRecord)?;
             // Expiry ends the record's validity period, not the right to contest or repair it
-            // (`knowledge/evidence/claim-lifecycle.md`, "State interaction"). An appeal still
-            // answers a dispute. Only re-entry is refused: its author withdrew the record, and
+            // (`knowledge/evidence/claim-lifecycle.md`, "State interaction"). A stored appeal
+            // still answers a dispute. Only re-entry is refused: its author withdrew the record, and
             // may not bring it back once it has lapsed.
             if content.kind == TransitionKind::ReEntry && now >= state.expires_at {
                 return Err(EvidenceContractError::OutsideLifecycle {
@@ -1219,7 +1219,25 @@ impl UnifiedEvidenceLedger {
         if content.kind == TransitionKind::Dispute {
             state.disputing_handle = Some(content.actor_handle.clone());
         }
+        if content.kind == TransitionKind::Appeal {
+            state.disputing_handle = None;
+        }
         Ok(next)
+    }
+
+    /// Whether a new `kind` transition would let a disputed record count again. That belongs to
+    /// the person who filed the dispute or to the independent reviewer, and neither signs
+    /// transitions. Stored history, written under the earlier rule, still replays.
+    pub(crate) fn lifts_an_open_dispute(
+        &self,
+        target: &EvidenceRecordRef,
+        kind: TransitionKind,
+    ) -> bool {
+        matches!(kind, TransitionKind::Appeal | TransitionKind::ReEntry)
+            && self
+                .records
+                .get(target)
+                .is_some_and(|state| state.disputing_handle.is_some())
     }
 
     /// Distinct upstream dependencies among admitted records. Copied deliveries sharing one

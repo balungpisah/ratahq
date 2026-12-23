@@ -359,7 +359,8 @@ the direct-evidence projection; it never merges into one number with it.
 Platform evidence intake is `POST /api/v1/evidence/records` (one signed record of any of the
 seven kinds: `event`, `assessment`, `outcome`, `resolution`, `boundary-action`, `safety-report`,
 `portable-claim`) and `POST /api/v1/evidence/transitions` (one signed lifecycle transition:
-`correction`, `withdrawal`, `dispute`, `appeal`, `revocation`, `erasure`, `re-entry`). Both take a
+`correction`, `withdrawal`, `dispute`, `appeal` (not accepted for now), `revocation`, `erasure`,
+`re-entry`). Both take a
 `trust-submit` workload bearer and an `Idempotency-Key`, and are the only public HTTP reach into
 the evidence ledger. They are ordinary writes but not sealed-state commits: no service writer
 lock is taken, the ledger's own delivery key and atomic store write decide idempotency, and a
@@ -436,10 +437,13 @@ The answer is `{"result": {...}}` with the record reference, content digest, out
 (`accepted` | `duplicate-delivery`) and `ingested_at_unix_seconds`; a transition's receipt also
 names the transition id and the target's resulting `lifecycle_status`. A transition obeys the
 ledger's actor rule (correction, withdrawal and re-entry by the record's actor; dispute by any
-member; appeal, revocation and erasure by another member) and state machine, refused with
-`409 evidence-transition-forbidden`. A record's `expires_at` ends its validity period, not the
-right to contest or repair it: an expired record can still be disputed, appealed, corrected,
-withdrawn, revoked and erased under the same rules. Only its re-entry is refused, with `422
+member; revocation and erasure by another member) and state machine, refused with
+`409 evidence-transition-forbidden`. Nobody can end a dispute with a transition for now: a new
+`appeal` is always refused, and so is the re-entry of a record withdrawn while disputed.
+Correcting or withdrawing a disputed record stays possible. An `appeal` or re-entry stored
+earlier keeps its effect. A record's `expires_at` ends its validity period, not the right to
+contest or repair it: an expired record can still be disputed, corrected, withdrawn, revoked and
+erased under the same rules. Its re-entry is refused, with `422
 evidence-record-invalid`. A new resolution still needs an unexpired, active assessment and
 outcome. A target that does not exist, a target another application
 stored, and a record the operator signed are refused alike with `404 evidence-record-not-found`;

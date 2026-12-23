@@ -2796,6 +2796,14 @@ impl<S: EvidenceV2Store> DurableEvidenceLedger<S> {
             }
             None => {}
         }
+        if self
+            .view
+            .lifts_an_open_dispute(&wire.content.target, wire.content.kind)
+        {
+            return Err(EvidencePersistenceError::Contract(
+                EvidenceContractError::TransitionAuthorityMismatch,
+            ));
+        }
         let now = self.stamp_ingestion_time()?;
         let mut probe = self.view.clone();
         let next = probe.apply_transition_under(wire.clone(), now, signer.authority())?;
@@ -6304,46 +6312,7 @@ mod tests {
             &digest,
             &eraser,
         );
-        let expected_lifecycle_revision = ledger
-            .view()
-            .lifecycle_revision(&event_ref("event-1"))
-            .unwrap();
-        let mut entry = PersistedTransitionEntry {
-            schema_version: EVIDENCE_TRANSITION_ENTRY_SCHEMA.to_owned(),
-            admitted_under: AdmittedUnder::TrustedActor,
-            application_id: app(),
-            ingested_at_unix_seconds: NOW,
-            signature_hex: tsig,
-            provenance: provenance(ProvenanceChannel::DirectObservation),
-            expected_lifecycle_revision,
-            resulting_lifecycle_revision: expected_lifecycle_revision + 1,
-            wire: twire,
-            attestation_mac: String::new(),
-        };
-        let attestation_bytes = transition_attestation_bytes(&entry).unwrap();
-        entry.attestation_mac = keys
-            .attestation_mac(
-                &tenant(),
-                &id("actor-2", MembershipHandle::new),
-                &attestation_bytes,
-            )
-            .unwrap();
-        let transition_bytes = serde_json::to_vec(&entry).unwrap();
-        store
-            .put_evidence_transition(&EvidenceTransitionEnvelope {
-                transition_id: "transition-erase".to_owned(),
-                target_kind: "typed-interaction-event".to_owned(),
-                target_id: "event-1".to_owned(),
-                delivery: EvidenceDeliveryKey {
-                    tenant_id: "tenant-1".to_owned(),
-                    key_epoch: 1,
-                    idempotency_key: "application-1:idem-erase".to_owned(),
-                },
-                expected_lifecycle_revision,
-                transition_bytes,
-            })
-            .await
-            .unwrap();
+        store_transition_row(&store, &keys, &ledger, twire, tsig).await;
         // The record is still available before the rebuild finishes the erasure.
         assert!(matches!(
             store
@@ -6890,6 +6859,49 @@ mod tests {
         }
     }
 
+    /// Stores one transition of `event-1` as a row, past the checks a new submission meets.
+    async fn store_transition_row(
+        store: &InMemoryStore,
+        keys: &EvidenceKeyRegistry,
+        ledger: &DurableEvidenceLedger<InMemoryStore>,
+        wire: EvidenceLifecycleTransitionWire,
+        signature_hex: String,
+    ) {
+        let transition_id = wire.content.transition_id.as_str().to_owned();
+        let actor = wire.content.actor_handle.clone();
+        let expected_lifecycle_revision = ledger
+            .view()
+            .lifecycle_revision(&event_ref("event-1"))
+            .unwrap();
+        let mut entry = PersistedTransitionEntry {
+            schema_version: EVIDENCE_TRANSITION_ENTRY_SCHEMA.to_owned(),
+            admitted_under: AdmittedUnder::TrustedActor,
+            application_id: app(),
+            ingested_at_unix_seconds: NOW,
+            signature_hex,
+            provenance: provenance(ProvenanceChannel::DirectObservation),
+            expected_lifecycle_revision,
+            resulting_lifecycle_revision: expected_lifecycle_revision + 1,
+            wire,
+            attestation_mac: String::new(),
+        };
+        let attestation_bytes = transition_attestation_bytes(&entry).unwrap();
+        entry.attestation_mac = keys
+            .attestation_mac(&tenant(), &actor, &attestation_bytes)
+            .unwrap();
+        store
+            .put_evidence_transition(&EvidenceTransitionEnvelope {
+                transition_id,
+                target_kind: "typed-interaction-event".to_owned(),
+                target_id: "event-1".to_owned(),
+                delivery: transition_delivery_key("tenant-1", &entry),
+                expected_lifecycle_revision,
+                transition_bytes: serde_json::to_vec(&entry).unwrap(),
+            })
+            .await
+            .unwrap();
+    }
+
     /// C-A: same-second transitions replay in journal order, never by identifier. The live
     /// history dispute → appeal → withdrawal is legitimate; its identifiers are chosen so a
     /// lexicographic replay would run withdrawal first and then find dispute forbidden from
@@ -6957,6 +6969,19 @@ mod tests {
                 &digest,
                 signer,
             );
+            if kind == TransitionKind::Appeal {
+                // An appeal stored before appeals were refused.
+                assert!(matches!(
+                    ledger
+                        .submit_transition(transition_submission(twire.clone(), tsig.clone()))
+                        .await,
+                    Err(EvidencePersistenceError::Contract(
+                        EvidenceContractError::TransitionAuthorityMismatch
+                    ))
+                ));
+                store_transition_row(&store, &keys, &ledger, twire, tsig).await;
+                continue;
+            }
             assert_eq!(
                 ledger
                     .submit_transition(transition_submission(twire, tsig))
@@ -6981,13 +7006,32 @@ mod tests {
         lexicographic.sort();
         assert_ne!(lexicographic, journaled);
 
-        let reopened = DurableEvidenceLedger::open(store.clone(), keys, tenant(), clock_at(NOW))
-            .await
-            .unwrap();
+        let mut reopened =
+            DurableEvidenceLedger::open(store.clone(), keys, tenant(), clock_at(NOW))
+                .await
+                .unwrap();
         assert_eq!(reopened.view(), ledger.view());
         assert_eq!(
             reopened.view().status(&event_ref("event-1")),
             Some(LifecycleStatus::Withdrawn)
+        );
+
+        // The stored appeal ended the dispute, so the author may still bring the record back.
+        let (twire, tsig) = signed_transition_wire(
+            "re-entry",
+            "actor-1",
+            "idem-r",
+            event_ref("event-1"),
+            TransitionKind::ReEntry,
+            &digest,
+            &signing,
+        );
+        assert_eq!(
+            reopened
+                .submit_transition(transition_submission(twire, tsig))
+                .await
+                .unwrap(),
+            LifecycleStatus::Active
         );
     }
 
