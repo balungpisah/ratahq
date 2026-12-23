@@ -120,7 +120,8 @@ pub struct DependencyFence {
 }
 
 impl DependencyFence {
-    /// Nothing dependent needs fencing. Used only by transitions that create fresh state.
+    /// Nothing dependent needs fencing: a transition that creates fresh state, or a provider's
+    /// own routine key change, which ends no session.
     pub const NONE: Self = Self {
         revoke_sessions: false,
         revoke_oauth_artifacts: false,

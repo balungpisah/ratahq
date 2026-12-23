@@ -92,9 +92,10 @@ impl<S: Store + Clone + 'static> ConsumerAppState<S> {
         }
     }
 
-    /// Refresh every route that is due and publish the resulting status.
-    pub async fn refresh_due_provider_keys(&self) -> ProviderKeyStatus {
-        for targets in self.provider_key_targets().chunks(CONCURRENT_REFRESHES) {
+    /// Refresh every route that is due and publish the resulting status. `None` when the
+    /// routes could not be read: the published status then stays as it was.
+    pub async fn refresh_due_provider_keys(&self) -> Option<ProviderKeyStatus> {
+        for targets in self.provider_key_targets()?.chunks(CONCURRENT_REFRESHES) {
             let mut refreshes = tokio::task::JoinSet::new();
             for target in targets {
                 let (state, target) = (self.clone(), target.clone());
@@ -115,20 +116,18 @@ impl<S: Store + Clone + 'static> ConsumerAppState<S> {
             expired: 0,
         };
         // Read again: a refresh above may have moved a limit.
-        for target in self.provider_key_targets() {
+        for target in self.provider_key_targets()? {
             let attempts = self.subject.key_refreshes().of(&target);
             status.failing += u64::from(attempts.lock().await.failed);
             status.expired += u64::from(target.expired);
         }
         telemetry::metrics().set_provider_key_status(status.failing, status.expired);
-        status
+        Some(status)
     }
 
-    fn provider_key_targets(&self) -> Vec<ProviderKeyRefreshTarget> {
-        self.read_for_authorized_now()
-            .ok()
-            .and_then(|(read, now)| read.provider_key_refresh_targets(now).ok())
-            .unwrap_or_default()
+    fn provider_key_targets(&self) -> Option<Vec<ProviderKeyRefreshTarget>> {
+        let (read, now) = self.read_for_authorized_now().ok()?;
+        read.provider_key_refresh_targets(now).ok()
     }
 }
 

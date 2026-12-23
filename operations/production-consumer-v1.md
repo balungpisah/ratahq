@@ -102,7 +102,8 @@ once-shown secret to the person, who redeems it at `https://$SUBJECT_HOST/me` wi
 Release builds of `seed` print no invitations and `ratahq-api membership invite` refuses; both
 work only in a `dev-identity` development build (`cargo build -p ratahq-api --features
 dev-identity`), for local work with the dev-only `ratahq-test-idp`. The API process makes the code
-exchange itself: it needs direct HTTPS egress to each route's public token endpoint (no proxy is
+exchange and the key refresh itself: it needs direct HTTPS egress to each route's public token
+endpoint and, when the route has one, its `jwks_uri`, which may be on another host (no proxy is
 used, so the address check sees the real destination). The subject-session key is HKDF-derived
 from `history_cursor_secret`; rotating that secret signs every person out and invalidates history
 cursors. Set `RATAHQ_API_TRUSTED_PROXY` to the edge (for example `caddy`) so per-client sign-in
@@ -564,11 +565,11 @@ journalled as a new key-set version. The last confirmation is journalled at most
 - `RataHQSignInProviderKeyRefreshFailing`: find the route in the `provider-key-refresh` events. The
   `reason` is `address-refused` (the address may not be contacted), `provider-unreachable`,
   `answer-refused` (not a `200` answer of at most 64 KiB), `keys-unusable`, or `not-recorded` (the
-  service could not commit). Sign-in continues with the current keys for up to seven days after
-  the provider last confirmed them.
+  service could not commit). Sign-in continues with the current keys until the
+  route's `keys_valid_until_unix_seconds`, six to seven days after the last successful refresh.
 - `RataHQSignInProviderKeysExpired`: that limit passed and sign-in through the route is refused.
   Restore the refresh, or let the tenant administrator set the provider's current keys through the
-  route's keys operation, which starts a new limit. If the provider moved its key-set address,
+  route's keys operation, which starts a new limit even when the keys are the same. If the provider moved its key-set address,
   register a new route; the address of an existing route cannot change.
 
 ### Time health

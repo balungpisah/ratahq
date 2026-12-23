@@ -1304,7 +1304,7 @@
     "/management/identity/applications/{application}/provider-routes": {
       "post": {
         "operationId": "registerProviderRoute",
-        "description": "Tenant administrator only (management-onboard scope). Registers one OIDC provider route \u2014 exact issuer, client id, redirect URI, application- or tenant-scoped namespace and pinned verification keys \u2014 for an application the caller's tenant owns. ID tokens are later verified offline against exactly these keys. A foreign or unknown application refuses as 404 identity-provider-route-unknown; a taken route id is 409 identity-provider-route-conflict; an invalid declaration is 422 identity-provider-route-invalid.",
+        "description": "Tenant administrator only (management-onboard scope). Registers one OIDC provider route \u2014 exact issuer, client id, redirect URI, application- or tenant-scoped namespace and pinned verification keys \u2014 for an application the caller's tenant owns. ID tokens are later verified offline against exactly these keys, or against the ones that replaced them: the service refreshes the keys of a route with a `jwks_uri` from that address. A foreign or unknown application refuses as 404 identity-provider-route-unknown; a taken route id is 409 identity-provider-route-conflict; an invalid declaration is 422 identity-provider-route-invalid.",
         "security": [
           {
             "workloadBearer": []
@@ -1410,7 +1410,7 @@
     "/management/identity/applications/{application}/provider-routes/{route}/keys": {
       "post": {
         "operationId": "rotateProviderRouteKeys",
-        "description": "Tenant administrator only. Replaces the route's pinned key set with a new version; logins verified under the previous version stop authenticating. 409 identity-provider-route-conflict for a withdrawn route or an unchanged key set.",
+        "description": "Tenant administrator only. Replaces the route's pinned key set with a new version; logins verified under the previous version stop authenticating. 409 identity-provider-route-conflict for a withdrawn route, or for an unchanged key set on a route without `jwks_uri`; on a route with one, setting the same keys starts a new time limit.",
         "security": [
           {
             "workloadBearer": []

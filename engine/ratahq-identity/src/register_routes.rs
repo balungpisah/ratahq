@@ -177,7 +177,7 @@ impl IdentityRegister {
                     ..EventRefs::default()
                 },
                 "provider-route-keys-refreshed",
-                DependencyFence::BINDING_ONLY,
+                DependencyFence::NONE,
             )?;
             Ok(refresh)
         })

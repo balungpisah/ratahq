@@ -465,7 +465,8 @@ impl ProviderRoute {
             });
         }
         validate_keys(&keys)?;
-        if keys == self.keys {
+        // On a refreshed route, setting the same keys confirms them and starts a new limit.
+        if self.key_source.is_none() && keys == self.keys {
             return Err(IdentityError::ProviderRouteConflict {
                 reason: "the new key set equals the current one",
             });
@@ -951,6 +952,10 @@ mod tests {
         // The administrator's own replacement starts a new limit too.
         route.rotate(vec![ed_key("k3")], START + 2 * day).unwrap();
         assert_eq!(limit(&route), START + 2 * day + KEY_SET_MAX_AGE_SECONDS);
+        // So does confirming the same keys, also once they reached their limit.
+        let expired_at = limit(&route);
+        assert_eq!(route.rotate(vec![ed_key("k3")], expired_at).unwrap(), 4);
+        assert!(!route.keys_expired(expired_at));
 
         let stored = serde_json::to_value(&route).unwrap();
         let restored: StoredProviderRoute = serde_json::from_value(stored).unwrap();

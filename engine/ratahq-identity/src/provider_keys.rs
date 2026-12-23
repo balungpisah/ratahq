@@ -12,8 +12,9 @@ use crate::{
     provider_route::{PinnedKey, RouteAlgorithm, validate_keys},
 };
 
-/// How long a route's keys stay usable after the provider last confirmed them. A refresh that
-/// keeps failing therefore stops sign-in through the route after this long, never sooner.
+/// How long a route's keys stay usable after their last recorded confirmation. That record may
+/// be up to [`KEY_SET_CONFIRMATION_SECONDS`] older than the last successful refresh, so a
+/// refresh that keeps failing stops sign-in through the route after six to seven days.
 pub const KEY_SET_MAX_AGE_SECONDS: u64 = 7 * 24 * 60 * 60;
 /// An unchanged key set is recorded again only once its confirmation is at least this old, so
 /// a healthy route adds one journal event a day and not one per refresh.

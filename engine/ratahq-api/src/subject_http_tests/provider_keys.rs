@@ -87,6 +87,7 @@ async fn recorded(world: &World) -> Vec<(u64, Vec<String>, bool)> {
             } => {
                 assert_eq!(route, REFRESHED);
                 assert_eq!(event.actor.actor_ref.as_str(), "provider-key-refresh");
+                assert!(!event.dependency_fence.revoke_sessions);
                 Some((*key_set_version, key_ids.clone(), *keys_changed))
             }
             _ => None,
@@ -118,6 +119,47 @@ async fn sign_in_survives_the_provider_changing_its_key() {
 }
 
 #[tokio::test]
+async fn a_routine_key_change_ends_no_session() {
+    let world = refreshed_world().await;
+    let (outcome, cookie) = login_through(&world, APP, REFRESHED).await;
+    assert_eq!(outcome, OK);
+    let cookie = cookie.unwrap();
+    let (status, before) = session(&world, &cookie).await;
+    assert_eq!(status, StatusCode::OK, "{before}");
+
+    world.idp.rotate_key(77, "test-idp-key-2");
+    world.state.refresh_due_provider_keys().await.unwrap();
+    assert_eq!(route(&world).await.key_ids(), ["test-idp-key-2"]);
+    let (status, after) = session(&world, &cookie).await;
+    assert_eq!(status, StatusCode::OK, "{after}");
+    assert_eq!(after["membership_handle"], before["membership_handle"]);
+}
+
+#[tokio::test]
+async fn an_administrator_setting_the_same_keys_starts_a_new_time_limit() {
+    let world = refreshed_world().await;
+    let limit = route(&world).await.keys_valid_until().unwrap();
+    advance(&world, 60);
+    let set_same_keys = |route: &str| {
+        command_request(
+            &format!("/api/v1/management/identity/applications/{APP}/provider-routes/{route}/keys"),
+            json!({
+                "created_at_unix_seconds": world.clock.load(Ordering::SeqCst),
+                "keys": [world.idp.pinned_key()],
+            }),
+            &world.manager,
+            &format!("same-keys-confirmation-{route}"),
+        )
+    };
+    let (status, _, response) = send(&world.app, set_same_keys(REFRESHED)).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(route(&world).await.keys_valid_until(), Some(limit + 60));
+    // A route without an address has no limit to move.
+    let (status, _, response) = send(&world.app, set_same_keys(ROUTE)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{response}");
+}
+
+#[tokio::test]
 async fn a_failed_refresh_keeps_the_old_keys_until_their_time_limit() {
     let world = refreshed_world().await;
     let limit = route(&world).await.keys_valid_until().unwrap();
@@ -125,7 +167,7 @@ async fn a_failed_refresh_keeps_the_old_keys_until_their_time_limit() {
         jwks_error_status: Some(503),
         ..Knobs::default()
     });
-    let status = world.state.refresh_due_provider_keys().await;
+    let status = world.state.refresh_due_provider_keys().await.unwrap();
     assert_eq!((status.failing, status.expired), (1, 0));
     assert_eq!(sign_in(&world).await, OK);
 
@@ -133,7 +175,7 @@ async fn a_failed_refresh_keeps_the_old_keys_until_their_time_limit() {
     assert_eq!(sign_in(&world).await, OK);
     world.clock.store(limit, Ordering::SeqCst);
     assert_eq!(sign_in(&world).await, FAILED);
-    let status = world.state.refresh_due_provider_keys().await;
+    let status = world.state.refresh_due_provider_keys().await.unwrap();
     assert_eq!((status.failing, status.expired), (1, 1));
     assert_eq!(recorded(&world).await, []);
 
@@ -146,24 +188,24 @@ async fn a_failed_refresh_keeps_the_old_keys_until_their_time_limit() {
         recorded(&world).await,
         [(1, vec!["test-idp-key-1".to_owned()], false)]
     );
-    let status = world.state.refresh_due_provider_keys().await;
+    let status = world.state.refresh_due_provider_keys().await.unwrap();
     assert_eq!((status.failing, status.expired), (0, 0));
 }
 
 #[tokio::test]
 async fn the_scheduled_refresh_drops_a_retired_key_and_records_only_changes() {
     let world = refreshed_world().await;
-    let status = world.state.refresh_due_provider_keys().await;
+    let status = world.state.refresh_due_provider_keys().await.unwrap();
     assert_eq!((status.failing, status.expired), (0, 0));
     assert_eq!(world.idp.jwks_requests(), 1);
     // Fresh and unchanged: nothing to record, and nothing due before the next interval.
     assert_eq!(recorded(&world).await, []);
-    world.state.refresh_due_provider_keys().await;
+    world.state.refresh_due_provider_keys().await.unwrap();
     assert_eq!(world.idp.jwks_requests(), 1);
 
     world.idp.rotate_key(77, "test-idp-key-2");
     advance(&world, 3600);
-    world.state.refresh_due_provider_keys().await;
+    world.state.refresh_due_provider_keys().await.unwrap();
     assert_eq!(world.idp.jwks_requests(), 2);
     assert_eq!(route(&world).await.key_ids(), ["test-idp-key-2"]);
     assert_eq!(recorded(&world).await.len(), 1);
@@ -235,7 +277,7 @@ async fn a_withdrawn_route_is_not_refreshed() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{response}");
-    let status = world.state.refresh_due_provider_keys().await;
+    let status = world.state.refresh_due_provider_keys().await.unwrap();
     assert_eq!((status.failing, status.expired), (0, 0));
     assert_eq!(world.idp.jwks_requests(), 0);
 }

@@ -220,5 +220,5 @@ groups:
           severity: page
         annotations:
           summary: "Sign-in is refused: a provider's keys reached their time limit"
-          description: "No refresh succeeded for seven days. Nobody can sign in through the route until a refresh succeeds or its administrator replaces the keys."
+          description: "No refresh succeeded for at least six days. Nobody can sign in through the route until a refresh succeeds or its administrator sets the current keys."
           runbook: operations/production-consumer-v1.md#sign-in-provider-keys
