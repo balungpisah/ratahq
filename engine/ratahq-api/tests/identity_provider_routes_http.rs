@@ -604,17 +604,11 @@ async fn route_writes_replay_exactly_and_refuse_a_reused_key_with_a_different_bo
     let (app, _) = app().await;
     let manager = manager(&app).await;
     let path = routes(CONSUMER_APP, "");
-    let first = send(
-        &app,
-        command_request(&path, register_body("route-replay", "primary"), &manager),
-    )
-    .await;
+    // The body holds the current second, so an exact replay must reuse it.
+    let body = register_body("route-replay", "primary");
+    let first = send(&app, command_request(&path, body.clone(), &manager)).await;
     assert_eq!(first.0, StatusCode::OK, "{}", first.2);
-    let replay = send(
-        &app,
-        command_request(&path, register_body("route-replay", "primary"), &manager),
-    )
-    .await;
+    let replay = send(&app, command_request(&path, body, &manager)).await;
     assert_eq!(replay.0, StatusCode::OK, "{}", replay.2);
     assert_eq!(replay.2, first.2);
     let (status, _, problem) = send(
