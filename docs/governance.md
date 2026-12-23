@@ -35,7 +35,10 @@ environment. The validator
 ([`check_evidence_packet.py`](../scripts/production-admission/check_evidence_packet.py))
 refuses schema-only or unsupported admissions; the v0.1.1 packet validates
 as `ADMITTED` under the owner-delegated AI profile — external independence
-explicitly not claimed.
+explicitly not claimed. Its evidence expired on 2026-12-22, so a release
+(`--require-admitted`) is refused until it is renewed on the real host.
+Development gates check the packet as of its own `updated_at` and only report
+the lapse.
 
 ## The gate system
 
