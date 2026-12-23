@@ -103,6 +103,15 @@ export function validateOrigin(input) {
 }
 
 /**
+ * `JSON.stringify` replacer: a `bigint` is written as its exact JSON integer. It reads the
+ * original value, not one a host's `BigInt.prototype.toJSON` already turned into a string.
+ */
+function exactInteger(key, value) {
+  const original = this[key];
+  return typeof original === 'bigint' ? JSON.rawJSON(original.toString()) : value;
+}
+
+/**
  * Validate an explicit token audience URL against the configured origin.
  * @param {string} origin
  * @param {string} audience
@@ -416,7 +425,7 @@ export class RatahqClient {
     const response = await this.#fetchWithTimeout(url, {
       method: 'POST',
       headers: reqHeaders,
-      body: JSON.stringify(body),
+      body: JSON.stringify(body, exactInteger),
     });
     return parseResponse(response);
   }

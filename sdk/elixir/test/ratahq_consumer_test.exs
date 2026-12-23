@@ -35,6 +35,9 @@ defmodule RatahqConsumerTest do
     session
   end
 
+  # Keeps JSON null (`nil`) distinct from the string "nil".
+  defp decode_sent(body), do: body |> :json.decode(:ok, %{null: nil}) |> elem(0)
+
   # --- credentials -----------------------------------------------------------
 
   test "credentials load derives the Ed25519 keypair from the seed and enforces 0600 mode" do
@@ -274,6 +277,37 @@ defmodule RatahqConsumerTest do
 
     session = session(transport: transport)
     assert {:ok, _} = Session.submit_lifecycle_event(session, %{"kind" => "joined"}, 3)
+  end
+
+  test "nil members of typed claims and lifecycle events are sent as JSON null" do
+    owner = self()
+
+    transport = fn {:post, url, _headers, body} ->
+      if String.ends_with?(url, "/api/v1/token") do
+        {:ok, {200, [], @token_body}}
+      else
+        send(owner, {:sent, body})
+        {:ok, {200, [], ~s"{}"}}
+      end
+    end
+
+    session = session(transport: transport)
+
+    event = %{"kind" => "Withdrawal", "replacement_claim_id" => nil}
+    assert {:ok, _} = Session.submit_lifecycle_event(session, event, 3)
+    assert_received {:sent, sent}
+    assert decode_sent(sent) == event
+
+    claim = %{
+      "evidence" => [%{"digest" => nil}, nil],
+      "scope" => %{"period" => %{"ends_at" => nil}},
+      "text" => "nil",
+      "flag" => true
+    }
+
+    assert {:ok, _} = Session.submit_typed_claim(session, claim, "grant-9", 7)
+    assert_received {:sent, sent}
+    assert decode_sent(sent) == claim
   end
 
   test "membership enrolment and reads use the workload contract routes" do
