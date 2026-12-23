@@ -37,6 +37,8 @@ use subtle::ConstantTimeEq;
 use tokio::sync::{Mutex, Semaphore};
 
 #[cfg(test)]
+mod documented_examples_tests;
+#[cfg(test)]
 mod history_http_tests;
 #[cfg(test)]
 mod mutation_tests;

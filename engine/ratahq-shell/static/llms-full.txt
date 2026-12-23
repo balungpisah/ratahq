@@ -93,7 +93,7 @@ Cache the token and refresh 30 seconds before `expires_at`. On `429` (`assertion
 ### Enrol & Inspect Memberships
 ```http
 POST /api/v1/memberships HTTP/1.1
-Authorization: Bearer rt1_...
+Authorization: Bearer rt1_<64 lowercase hex>
 Idempotency-Key: <32-char CSPRNG hex>
 Content-Type: application/json
 
@@ -144,11 +144,13 @@ Response `200 OK`:
     "subject": "0123456789abcdef0123456789abcdef",
     "context_id": "marketplace-fulfillment",
     "view": "community",
-    "owner_presentation_grant_id": "grant-...",
+    "owner_presentation_grant_id": "<grant id>",
     "purpose": "living_record",
     "recipient": "app-consumer",
-    "period_starts_at_unix_seconds": 1700000000,
-    "period_ends_at_unix_seconds": 1800000000,
+    "period": {
+      "starts_at_unix_seconds": 1700000000,
+      "ends_at_unix_seconds": 1800000000
+    },
     "explain": true
   }
   ```
@@ -179,8 +181,7 @@ const opinion = await client.getTrustOpinion({
   owner_presentation_grant_id: grantId,
   purpose: "living_record",
   recipient: "app-consumer",
-  period_starts_at_unix_seconds: periodStart,
-  period_ends_at_unix_seconds: periodEnd,
+  period: { starts_at_unix_seconds: periodStart, ends_at_unix_seconds: periodEnd },
 });
 ```
 
@@ -200,8 +201,10 @@ opinion = client.get_trust_opinion({
     "owner_presentation_grant_id": grant_id,
     "purpose": "living_record",
     "recipient": "app-consumer",
-    "period_starts_at_unix_seconds": period_start,
-    "period_ends_at_unix_seconds": period_end,
+    "period": {
+        "starts_at_unix_seconds": period_start,
+        "ends_at_unix_seconds": period_end,
+    },
 })
 ```
 
@@ -224,19 +227,28 @@ opinion = client.get_trust_opinion({
   "owner_presentation_grant_id" => grant_id,
   "purpose" => "living_record",
   "recipient" => "app-consumer",
-  "period_starts_at_unix_seconds" => period_start,
-  "period_ends_at_unix_seconds" => period_end
+  "period" => %{
+    "starts_at_unix_seconds" => period_start,
+    "ends_at_unix_seconds" => period_end
+  }
 })
 ```
 
 ### Rust (`engine/ratahq-consumer-client` & `ratahq-consumer`)
 ```sh
-ratahq-consumer key generate --client-id client-app --key-id key-1 --out consumer.json
-ratahq-consumer submit-typed-claim ...
-ratahq-consumer submit-lifecycle-event ...
-ratahq-consumer sign-evidence-record ...
-ratahq-consumer submit-evidence-record ...
-ratahq-consumer get-passport-projection ...
+ratahq-consumer key generate --client-id client-app --key-id key-1 --output consumer.json
+ratahq-consumer submit-typed-claim --base-url "$ORIGIN" --credential consumer.json \
+  --input claim.json --owner-presentation-grant-id "$GRANT_ID" --expected-participation-epoch 1
+ratahq-consumer submit-lifecycle-event --base-url "$ORIGIN" --credential consumer.json \
+  --input event.json --expected-participation-epoch 1
+ratahq-consumer sign-evidence-record --credential consumer.json --input record.json
+ratahq-consumer submit-evidence-record --base-url "$ORIGIN" --credential consumer.json \
+  --input record.json
+ratahq-consumer get-trust-opinion --base-url "$ORIGIN" --credential consumer.json \
+  --input opinion.json
+ratahq-consumer get-passport-projection --base-url "$ORIGIN" --credential consumer.json \
+  --subject "$MEMBERSHIP_HANDLE" --owner-presentation-grant-id "$GRANT_ID" \
+  --purpose living_record --recipient app-consumer --period-start 1700000000 --period-end 1800000000
 ```
 
 ---
@@ -266,7 +278,8 @@ ratahq-cli trust-health --input area-request.json > health.json
 # 2. Run 6-scenario deterministic adversarial & fairness suite
 #    (honest_newcomer_growth, sybil_ring_attack, sleeper_agent_activation,
 #     reciprocal_collusion, anchor_capture_bound, cross_app_bootstrap_transition)
-ratahq-cli trust-simulate [--params params.json] > sim.json
+ratahq-cli trust-simulate > sim.json                        # the built-in defaults
+ratahq-cli trust-simulate --params params.json > sim.json   # or your own parameters
 
 # 3. Evaluate an LLM TrustParameterProposal (ratahq-trust-proposal/1) via shadow-diff
 ratahq-cli trust-shadow-diff --input area-request.json --proposal proposal.json > diff.json
