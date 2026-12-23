@@ -1321,7 +1321,7 @@ async fn a_listed_erasure_is_applied_again_to_an_older_copy() {
         CONSUMER_APPLICATION,
         TransitionKind::Erasure,
         "erase",
-        &one,
+        &fixture.members[2],
         record.record.clone(),
         &record.content_digest,
         &key("erase"),
