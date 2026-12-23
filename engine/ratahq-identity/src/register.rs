@@ -103,6 +103,7 @@ mod subject_commands;
 #[cfg(test)]
 #[path = "register_test_support.rs"]
 mod test_support;
+#[cfg(any(test, feature = "test-support"))]
 use subject_commands::login_actor_ref;
 
 /// How many of the newest identity events the register keeps, stored with it, for a store
