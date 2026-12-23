@@ -3752,7 +3752,7 @@
             "name": "sources",
             "in": "query",
             "required": false,
-            "description": "One comma-separated parameter naming up to 8 additional canonical applications. Each needs its own current standalone owner grant for this person, grant ID, purpose and recipient, containing the full requested period. The separate caller-scope grant remains required.",
+            "description": "One comma-separated parameter naming up to 8 canonical applications. Sharing records between applications is not published yet: naming any application other than the calling one is refused with owner-presentation-refused, whether or not the person has an account there.",
             "schema": {
               "type": "string",
               "minLength": 1,

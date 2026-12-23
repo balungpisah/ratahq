@@ -254,7 +254,6 @@ export function ConsumerApp() {
   const [passportEnd, setPassportEnd] = useState(() =>
     String(Math.floor(Date.now() / 1000) + 86_400),
   );
-  const [passportSources, setPassportSources] = useState("");
   const [opinionContextId, setOpinionContextId] = useState("");
   const [opinionView, setOpinionView] = useState("community");
   const [opinionViewer, setOpinionViewer] = useState("");
@@ -565,10 +564,6 @@ export function ConsumerApp() {
   };
 
   const handleQueryProjection = async () => {
-    const sources = passportSources
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean);
     const data = await callConsumer("/consumer/projection", {
       subject: passportSubject.trim(),
       owner_presentation_grant_id: passportGrant.trim(),
@@ -576,7 +571,6 @@ export function ConsumerApp() {
       recipient: passportRecipient.trim(),
       period_starts_at_unix_seconds: Number.parseInt(passportStart, 10) || 0,
       period_ends_at_unix_seconds: Number.parseInt(passportEnd, 10) || 0,
-      sources,
     });
     if (data) setPassportOutput(data);
   };
@@ -597,10 +591,6 @@ export function ConsumerApp() {
   };
 
   const handleQueryTrustOpinion = async () => {
-    const sources = passportSources
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean);
     const request: Record<string, unknown> = {
       subject: passportSubject.trim(),
       context_id: opinionContextId.trim(),
@@ -616,9 +606,6 @@ export function ConsumerApp() {
     };
     if (opinionView === "personal" && opinionViewer.trim()) {
       request.viewer = opinionViewer.trim();
-    }
-    if (sources.length > 0) {
-      request.sources = sources;
     }
     const data = await callConsumer<{ result?: TrustOpinionResult }>("/consumer/passport/trust-opinion", {
       request,
@@ -924,14 +911,6 @@ export function ConsumerApp() {
                 <Field>
                   <FieldLabel>Period end (Unix)</FieldLabel>
                   <Input value={passportEnd} onValueChange={setPassportEnd} />
-                </Field>
-                <Field>
-                  <FieldLabel>Cross-app sources (comma-separated)</FieldLabel>
-                  <Input
-                    value={passportSources}
-                    onValueChange={setPassportSources}
-                    placeholder="optional app IDs"
-                  />
                 </Field>
                 <Field>
                   <FieldLabel>Trust opinion context_id</FieldLabel>

@@ -951,6 +951,7 @@ pub struct PassportProjectionQuery {
     /// comma-separated `sources=<application_id>[,<application_id>...]` query parameter
     /// (`serde_urlencoded` cannot repeat a key). Canonical application ids never contain
     /// commas. Empty or absent reads the caller's own scope only.
+    /// Until sharing is published, any application but the caller's own is refused.
     #[serde(default)]
     pub sources: Option<String>,
 }

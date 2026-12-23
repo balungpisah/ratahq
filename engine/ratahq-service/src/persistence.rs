@@ -2633,6 +2633,16 @@ impl<S: Store> PersistedService<S> {
         &self.authority
     }
 
+    /// TEST ONLY: serve reads that include another application's records, so the unpublished
+    /// path keeps its tests. No release build contains this method
+    /// (`scripts/security/check_release_features.py`).
+    #[cfg(any(test, feature = "unpublished-sharing"))]
+    #[doc(hidden)]
+    pub fn publish_sharing_for_test(&mut self) {
+        self.service.core.publish_sharing_for_test();
+        self.publish_read_authority();
+    }
+
     /// Test hook: a digest of the complete live authority (every row and token a full export of
     /// the four live components writes, and the head scalars) bound to the durable revision.
     /// Equal fingerprints mean equal live state at the same revision; it is how tests prove a

@@ -4691,6 +4691,7 @@ async fn source_scope_match_never_authorizes_the_callers_own_scope() {
         57,
     )
     .await;
+    service.publish_sharing_for_test();
     // One person, two per-application membership handles; the caller passes its own handle.
     let caller_handle = member(&mut service).await;
     let source_handle =
@@ -5385,6 +5386,7 @@ async fn standalone_grant(
 #[tokio::test]
 async fn source_scope_union_paginates_colliding_claim_ids_exactly_once() {
     let (mut service, caller, source) = two_app_onboarded().await;
+    service.publish_sharing_for_test();
     let caller_handle = member(&mut service).await;
     let source_handle =
         provision_member(&mut service, "subject", "application-secondary", TENANT).await;
@@ -5497,12 +5499,70 @@ async fn source_scope_union_paginates_colliding_claim_ids_exactly_once() {
     ));
 }
 
+/// Until sharing between applications is published, a read answers from the caller's own
+/// records only. Naming another application is refused in the same way whether or not the
+/// person has an account there, even when that application registered a matching grant.
+#[tokio::test]
+async fn another_applications_records_are_refused_until_sharing_is_published() {
+    let (mut service, caller, source) = two_app_onboarded().await;
+    let caller_handle = member(&mut service).await;
+    let source_handle =
+        provision_member(&mut service, "subject", "application-secondary", TENANT).await;
+    const GRANT: &str = "grant-before-sharing-0001";
+    for (token, handle, key) in [
+        (&caller, &caller_handle, "caller-before-sharing"),
+        (&source, &source_handle, "source-before-sharing"),
+    ] {
+        standalone_grant(&mut service, token, key, GRANT, handle).await;
+    }
+    let request = |sources: &[&str]| {
+        let mut request = projection_request_for(&caller_handle);
+        request.owner_presentation_grant_id = GRANT.to_owned();
+        request.sources = sources.iter().map(|source| (*source).to_owned()).collect();
+        request
+    };
+    let reads = service.read_authority_handle();
+    let mut refusals = Vec::new();
+    for sources in [
+        &["application-secondary"][..],
+        &["application-never-joined"][..],
+        &[CONSUMER_APPLICATION, "application-secondary"][..],
+    ] {
+        match reads
+            .owner_presented_passport_projection(&caller, request(sources), || NOW)
+            .await
+        {
+            Err(ServiceError::ConsumerRefused { code, detail }) => refusals.push((code, detail)),
+            other => panic!("{sources:?} was not refused: {other:?}"),
+        }
+    }
+    assert_eq!(refusals[0].0, "owner-presentation-refused");
+    assert!(refusals.iter().all(|refusal| *refusal == refusals[0]));
+
+    // The caller's own records are unaffected, named or not.
+    for sources in [&[][..], &[CONSUMER_APPLICATION][..]] {
+        reads
+            .owner_presented_passport_projection(&caller, request(sources), || NOW)
+            .await
+            .unwrap();
+    }
+
+    // Control: the same grants admit the same read once sharing is published.
+    service.publish_sharing_for_test();
+    service
+        .read_authority_handle()
+        .owner_presented_passport_projection(&caller, request(&["application-secondary"]), || NOW)
+        .await
+        .unwrap();
+}
+
 /// Cross-application selection refusals: source scopes fail closed. A missing standalone
 /// grant in the source application and a source with no membership for the same person are
 /// refused; malformed source identifiers and empty segments are refused before admission.
 #[tokio::test]
 async fn source_scope_selection_fails_closed() {
     let (mut service, caller, source) = two_app_onboarded().await;
+    service.publish_sharing_for_test();
     let caller_handle = member(&mut service).await;
     let source_handle =
         provision_member(&mut service, "subject", "application-secondary", TENANT).await;
@@ -5589,6 +5649,7 @@ async fn source_scope_selection_fails_closed() {
 #[tokio::test]
 async fn source_membership_refusals_do_not_disclose_linkage() {
     let (mut service, caller, _) = two_app_onboarded().await;
+    service.publish_sharing_for_test();
     let caller_handle = member(&mut service).await;
     let source = service
         .commit(|service| {
