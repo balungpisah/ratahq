@@ -200,6 +200,7 @@ if [ "${RATAHQ_PROCESS_GATE_MODE:-journey}" = contribution ]; then
         process_proves_backup_restore_into_isolated_database \
         process_proves_live_trust_opinions_match_an_independent_engine_run \
         process_proves_zero_configuration_trust_from_platform_and_member_signals \
+        process_proves_the_operator_renews_its_own_access_on_the_server \
         boundary_routes_fixtures_shapes_headers \
         boundary_idempotency_and_parallel_replay \
         boundary_auth_tenants_and_gets \
@@ -270,6 +271,7 @@ tests=(
     process_proves_backup_restore_into_isolated_database
     process_proves_live_trust_opinions_match_an_independent_engine_run
     process_proves_zero_configuration_trust_from_platform_and_member_signals
+    process_proves_the_operator_renews_its_own_access_on_the_server
 )
 
 if [ "$#" -gt 1 ]; then
@@ -281,6 +283,7 @@ if [ "$#" -eq 1 ]; then
         process_proves_genesis_onboarding_auth_and_bounded_isolation | \
         process_proves_result_retry_conflict_restart_and_recovery | \
         process_refuses_all_negative_cases_without_bypass | \
+        process_proves_the_operator_renews_its_own_access_on_the_server | \
         process_proves_backup_restore_into_isolated_database | \
         process_proves_live_trust_opinions_match_an_independent_engine_run | \
         process_proves_zero_configuration_trust_from_platform_and_member_signals)

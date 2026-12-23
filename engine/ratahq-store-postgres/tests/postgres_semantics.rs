@@ -4106,7 +4106,6 @@ async fn concurrent_partition_numbers_stay_unique() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_commit_gets_through_when_a_rival_operator_collides_with_every_attempt() {
     let harness = required_harness().await;
-    let schema = &harness.schema;
     let slow = OperatorPrincipal::new("collision-slow").unwrap();
     let rival = OperatorPrincipal::new("collision-rival").unwrap();
     for operator in [&slow, &rival] {
@@ -4116,7 +4115,65 @@ async fn a_commit_gets_through_when_a_rival_operator_collides_with_every_attempt
             .await
             .unwrap();
     }
-    // Attempt n of the slow commit stops inside its transaction until gate n opens. A sequence
+    let commit = {
+        let store = harness.store.clone();
+        async move {
+            append_projection_batch(
+                &store,
+                &slow,
+                1,
+                0,
+                &[projection_claim("slow", "scope", 100)],
+            )
+            .await;
+        }
+    };
+    let store = harness.store.clone();
+    let used = attempts_beside_a_colliding_rival(
+        &harness,
+        ("operations", "NEW.operator_principal = 'collision-slow'"),
+        "service_snapshots",
+        commit,
+        move |count| {
+            let (store, rival) = (store.clone(), rival.clone());
+            async move {
+                let mut claim = projection_claim(&format!("rival-{count}"), "scope", 100);
+                claim.projection.as_mut().unwrap().grant_id = format!("rival-grant-{count}");
+                append_projection_batch(&store, &rival, count, count - 1, &[claim]).await;
+            }
+        },
+    )
+    .await;
+    assert_eq!(
+        used, 2,
+        "the first attempt collides and the retry runs alone"
+    );
+    let rows = partition_rows(&harness.admin, &harness.schema).await;
+    assert_eq!(
+        rows.iter().map(|row| row.0).collect::<Vec<_>>(),
+        (1..=i32::try_from(rows.len()).unwrap()).collect::<Vec<_>>()
+    );
+    assert_eq!(rows.len(), 3);
+    harness.teardown().await;
+}
+
+/// Run `slow` while a new `rival` write starts during each of its attempts, and return how many
+/// attempts `slow` used. The collision is forced with database locks, not with timing: attempt n
+/// of the slow write stops at its insert into `gate.0` (rows matching `gate.1`) until the nth
+/// rival has committed, or waits for a lock on `lock_table`.
+async fn attempts_beside_a_colliding_rival<R>(
+    harness: &Harness,
+    gate: (&str, &str),
+    lock_table: &str,
+    slow: impl std::future::Future<Output = ()> + Send + 'static,
+    rival: impl Fn(u64) -> R,
+) -> i64
+where
+    R: std::future::Future<Output = ()> + Send + 'static,
+{
+    let schema = &harness.schema;
+    let (gated_table, condition) = gate;
+    // Attempt n of the slow write stops inside its transaction until gate n opens. A sequence
     // counts the attempts because it is not rolled back with them.
     let namespace = i32::try_from(SCHEMA_COUNTER.fetch_add(1, Ordering::Relaxed)).unwrap() + 40_000;
     for statement in [
@@ -4127,8 +4184,8 @@ async fn a_commit_gets_through_when_a_rival_operator_collides_with_every_attempt
              RETURN NEW; END $$"
         ),
         format!(
-            "CREATE TRIGGER slow_gate BEFORE INSERT ON \"{schema}\".operations FOR EACH ROW \
-             WHEN (NEW.operator_principal = 'collision-slow') \
+            "CREATE TRIGGER slow_gate BEFORE INSERT ON \"{schema}\".{gated_table} FOR EACH ROW \
+             WHEN ({condition}) \
              EXECUTE FUNCTION \"{schema}\".slow_gate()"
         ),
     ] {
@@ -4148,25 +4205,13 @@ async fn a_commit_gets_through_when_a_rival_operator_collides_with_every_attempt
             .unwrap();
     }
 
-    let commit = {
-        let (store, slow) = (harness.store.clone(), slow.clone());
-        tokio::spawn(async move {
-            append_projection_batch(
-                &store,
-                &slow,
-                1,
-                0,
-                &[projection_claim("slow", "scope", 100)],
-            )
-            .await;
-        })
-    };
+    let slow = tokio::spawn(slow);
     let mut rivals = Vec::new();
     for attempt in 1..=attempts {
         // The slow attempt holds its snapshot once it waits at its gate.
         let stopped = wait_until(
             &harness.admin,
-            || commit.is_finished(),
+            || slow.is_finished(),
             move |admin| {
                 Box::pin(async move {
                     sqlx::query_scalar(
@@ -4186,21 +4231,16 @@ async fn a_commit_gets_through_when_a_rival_operator_collides_with_every_attempt
             break;
         }
         let previous = rivals.pop();
-        let next = {
-            let (store, rival) = (harness.store.clone(), rival.clone());
-            let count = u64::try_from(attempt).unwrap();
-            tokio::spawn(async move {
-                if let Some(previous) = previous {
-                    let previous: tokio::task::JoinHandle<()> = previous;
-                    previous.await.unwrap();
-                }
-                let mut claim = projection_claim(&format!("rival-{count}"), "scope", 100);
-                claim.projection.as_mut().unwrap().grant_id = format!("rival-grant-{count}");
-                append_projection_batch(&store, &rival, count, count - 1, &[claim]).await;
-            })
-        };
+        let write = rival(u64::try_from(attempt).unwrap());
+        let next = tokio::spawn(async move {
+            if let Some(previous) = previous {
+                let previous: tokio::task::JoinHandle<()> = previous;
+                previous.await.unwrap();
+            }
+            write.await;
+        });
         // Open the gate once the rival has committed, or is shut out by the slow attempt.
-        let relation = format!("\"{schema}\".service_snapshots");
+        let relation = format!("\"{schema}\".{lock_table}");
         wait_until(
             &harness.admin,
             || next.is_finished(),
@@ -4227,7 +4267,7 @@ async fn a_commit_gets_through_when_a_rival_operator_collides_with_every_attempt
             .await
             .unwrap();
     }
-    commit.await.unwrap();
+    slow.await.unwrap();
     for rival in rivals {
         rival.await.unwrap();
     }
@@ -4237,22 +4277,11 @@ async fn a_commit_gets_through_when_a_rival_operator_collides_with_every_attempt
     .fetch_one(&harness.admin)
     .await
     .unwrap();
-    assert_eq!(
-        used, 2,
-        "the first attempt collides and the retry runs alone"
-    );
-    let rows = partition_rows(&harness.admin, schema).await;
-    assert_eq!(
-        rows.iter().map(|row| row.0).collect::<Vec<_>>(),
-        (1..=i32::try_from(rows.len()).unwrap()).collect::<Vec<_>>()
-    );
-    assert_eq!(rows.len(), 3);
     sqlx::query("SELECT pg_advisory_unlock_all()")
         .execute(&mut *gates)
         .await
         .unwrap();
-    drop(gates);
-    harness.teardown().await;
+    used
 }
 
 /// Poll the server until `observed` holds (`true`) or `finished` does (`false`).
@@ -5462,6 +5491,104 @@ async fn concurrent_appends_keep_the_sequence_gapless() {
     assert!(sequences.windows(2).all(|pair| pair[0] < pair[1]));
 
     harness.teardown().await;
+}
+
+/// Every kind of evidence write of one tenant, each beside another tenant that stores a record
+/// during every one of its attempts. The tenants share no row, only index pages. The write must
+/// still get through within its attempts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn evidence_writes_get_through_when_another_tenant_collides_with_every_attempt() {
+    let mut used = Vec::new();
+    for kind in ["record", "transition", "erasure", "roster"] {
+        let harness = required_harness().await;
+        let target = evidence_envelope_in("collision-slow", "target", "target", b"target");
+        let erase =
+            evidence_transition_envelope_in("collision-slow", "erase", "erase", "target", 0, b"e");
+        if kind != "roster" {
+            harness.store.put_evidence_record(&target).await.unwrap();
+        }
+        if kind == "erasure" {
+            harness.store.put_evidence_transition(&erase).await.unwrap();
+        }
+        let store = harness.store.clone();
+        let slow = async move {
+            match kind {
+                "record" => {
+                    let slow = evidence_envelope_in("collision-slow", "slow", "slow", b"slow");
+                    store.put_evidence_record(&slow).await.map(drop)
+                }
+                "transition" => store.put_evidence_transition(&erase).await.map(drop),
+                "erasure" => {
+                    store
+                        .erase_evidence_record(&EvidenceErasureRequest {
+                            tenant_id: "collision-slow".to_owned(),
+                            record_kind: "typed-interaction-event".to_owned(),
+                            record_id: "target".to_owned(),
+                            erasure_transition_id: "erase".to_owned(),
+                            tombstone_bytes: b"tombstone".to_vec(),
+                        })
+                        .await
+                }
+                _ => store
+                    .put_continuity_roster(
+                        "collision-slow",
+                        &SealedContinuityRoster {
+                            roster_bytes: b"roster".to_vec(),
+                            signature_hex: "a".repeat(128),
+                        },
+                        None,
+                    )
+                    .await
+                    .map(drop),
+            }
+            .unwrap_or_else(|error| panic!("{kind}: {error}"));
+        };
+        let store = harness.store.clone();
+        used.push((
+            kind,
+            attempts_beside_a_colliding_rival(
+                &harness,
+                ("journal", "NEW.tenant_id = 'collision-slow'"),
+                "evidence_records",
+                slow,
+                move |count| {
+                    let store = store.clone();
+                    async move {
+                        let id = format!("rival-{count}");
+                        store
+                            .put_evidence_record(&evidence_envelope_in(
+                                "collision-rival",
+                                &id,
+                                &id,
+                                id.as_bytes(),
+                            ))
+                            .await
+                            .unwrap();
+                    }
+                },
+            )
+            .await,
+        ));
+        for tenant in ["collision-slow", "collision-rival"] {
+            // Fails when the tenant's stream has a hole.
+            harness
+                .store
+                .tenant_journal_high_water(tenant)
+                .await
+                .unwrap();
+        }
+        harness.teardown().await;
+    }
+    assert_eq!(
+        used,
+        [
+            ("record", 2),
+            ("transition", 2),
+            ("erasure", 2),
+            ("roster", 2)
+        ],
+        "the first attempt collides and the retry runs alone"
+    );
 }
 
 // --------------------------------------------------------------------------

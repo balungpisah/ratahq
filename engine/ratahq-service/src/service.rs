@@ -180,6 +180,10 @@ pub(crate) struct ReadCore {
     custody: Arc<ServiceCustody>,
     contextual_evidence: Option<Arc<crate::contextual_evidence::ContextualEvidence>>,
     history_retention_seconds: u64,
+    /// Whether a read may include another application's records. Sharing between applications
+    /// is not published yet, so this is `false` in every build; only tests of the unpublished
+    /// path change it (`PersistedService::publish_sharing_for_test`).
+    sharing_published: bool,
 }
 
 /// The owning service.
@@ -298,6 +302,7 @@ impl RataHqService {
                 custody: Arc::new(custody),
                 contextual_evidence: contextual_evidence.map(Arc::new),
                 history_retention_seconds,
+                sharing_published: false,
             },
             bootstrap,
             pending_operation: None,
@@ -430,6 +435,17 @@ impl RataHqService {
         Ok(self.touch_registry().transition(request)?)
     }
 
+    pub(crate) fn registry_consumer_renewal(
+        &mut self,
+        application: &ratahq_tenancy::domain::ApplicationId,
+        now: ratahq_tenancy::domain::UnixSeconds,
+        until: ratahq_tenancy::domain::UnixSeconds,
+    ) -> Result<(), ServiceError> {
+        Ok(self
+            .touch_registry()
+            .renew_credential(application, now, until)?)
+    }
+
     /// Provision an active identity membership through the operator channel.
     ///
     /// This is an intentional lifecycle command, not an authorization: it mints the ceremony
@@ -439,11 +455,31 @@ impl RataHqService {
     /// point is the in-process durable command channel, the same trust level as genesis.
     ///
     /// A second call for the same (subject, application) pair returns the pair-reserving
-    /// membership unchanged. A call for a subject that already names a canonical person joins
-    /// that person to the application instead of creating a second human record.
+    /// membership unchanged. A call for a subject that already names a person elsewhere is
+    /// refused: entering a further application is that person's own decision, not the operator's
+    /// (`docs/plans/end-person-authentication.md`, approved exception of 2026-10-26, now ended).
     pub fn provision_identity_membership(
         &mut self,
         provisioning: IdentityMembershipProvisioning,
+    ) -> Result<ProvisionedMembership, ServiceError> {
+        self.provision_membership(provisioning, false)
+    }
+
+    /// TEST FIXTURES ONLY: provision as above, but also join a person who already exists to a
+    /// further application. No release build contains this method
+    /// (`scripts/security/check_release_features.py`).
+    #[cfg(any(test, feature = "operator-join"))]
+    pub fn provision_joined_membership(
+        &mut self,
+        provisioning: IdentityMembershipProvisioning,
+    ) -> Result<ProvisionedMembership, ServiceError> {
+        self.provision_membership(provisioning, true)
+    }
+
+    fn provision_membership(
+        &mut self,
+        provisioning: IdentityMembershipProvisioning,
+        join_existing_person: bool,
     ) -> Result<ProvisionedMembership, ServiceError> {
         let application =
             ratahq_identity::domain::ApplicationId::new(provisioning.application.clone())
@@ -462,8 +498,8 @@ impl RataHqService {
             .bootstrap
             .grant(IdentityActorRole::TenantAdministrator, operator.clone())?;
         // Provisioning never acts as the subject: its own role may create a provisional
-        // person, join an existing person and activate a membership, and nothing else
-        // (`docs/plans/end-person-authentication.md`, decision 2).
+        // person and activate its membership; the join of an existing person is left to test
+        // fixtures (`docs/plans/end-person-authentication.md`, decision 2).
         let provisioner = self
             .bootstrap
             .grant(IdentityActorRole::IdentityProvisioner, operator.clone())?;
@@ -482,6 +518,15 @@ impl RataHqService {
             });
         }
         let membership_id = if identity.person(&subject).is_some() {
+            if !join_existing_person {
+                return Err(ServiceError::ConsumerRefused {
+                    code: "identity-provisioning-refused",
+                    detail: "the declared subject is already a person without a membership in \
+                             this application; provisioning does not add an existing person to \
+                             an application"
+                        .to_owned(),
+                });
+            }
             identity.join_application(
                 &provisioner,
                 &subject,
@@ -1597,6 +1642,15 @@ mod adjudication_tests;
 mod proposal_tests;
 
 impl ReadCore {
+    pub(crate) fn sharing_published(&self) -> bool {
+        self.sharing_published
+    }
+
+    #[cfg(any(test, feature = "unpublished-sharing"))]
+    pub(crate) fn publish_sharing_for_test(&mut self) {
+        self.sharing_published = true;
+    }
+
     /// The public verification halves of the service's keys, for an operator to record.
     pub fn published_verification_keys(&self) -> crate::custody::PublishedVerificationKeys {
         self.custody.published_verification_keys()

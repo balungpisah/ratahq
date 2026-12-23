@@ -164,7 +164,14 @@ pub(crate) async fn seed(
 
     let provisioned = provision_memberships(&mut service, &seed.memberships)
         .await
-        .map_err(|_| "membership provisioning failed")?;
+        .map_err(|error| match error {
+            // The reason gives the position in the file and names no person.
+            ratahq_service::ServiceError::ConsumerRefused { code, detail } => {
+                eprintln!("{code}: {detail}");
+                "membership provisioning refused"
+            }
+            _ => "membership provisioning failed",
+        })?;
     // Owner decision 1: an invitation secret goes to the application's own workload
     // credential (`POST /api/v1/memberships/{handle}/invitations`), never to the operator.
     // Only a `dev-identity` development build lets `seed` print them, once, for local work;
@@ -281,8 +288,20 @@ pub(crate) async fn provision_memberships<S: ratahq_store::Store>(
     service
         .commit(move |owner| {
             let mut provisioned = Vec::with_capacity(batch.len());
-            for (application, subject, tenant, provisioning) in batch {
-                let outcome = owner.provision_identity_membership(provisioning)?;
+            for (index, (application, subject, tenant, provisioning)) in
+                batch.into_iter().enumerate()
+            {
+                let outcome = owner.provision_identity_membership(provisioning).map_err(
+                    |error| match error {
+                        ratahq_service::ServiceError::ConsumerRefused { code, detail } => {
+                            ratahq_service::ServiceError::ConsumerRefused {
+                                code,
+                                detail: format!("membership {}: {detail}", index + 1),
+                            }
+                        }
+                        other => other,
+                    },
+                )?;
                 provisioned.push(serde_json::json!({
                     "application": application,
                     "subject": subject,
@@ -641,6 +660,69 @@ mod tests {
             assert_eq!(handle.len(), 32);
             assert!(handle.chars().all(|ch| ch.is_ascii_hexdigit()));
         }
+    }
+
+    /// Provisioning creates people and repeats itself safely, but it never puts a person who
+    /// already exists into a further application, and a refused file leaves nothing behind.
+    #[tokio::test]
+    async fn provision_memberships_refuses_to_add_an_existing_person_to_another_application() {
+        let store = ratahq_store::InMemoryStore::new();
+        let mut service = ratahq_service::PersistedService::start(test_service_config(), store)
+            .await
+            .unwrap();
+        service
+            .genesis(
+                test_genesis_plan(),
+                ratahq_tenancy::domain::AttemptId::new("attempt-seed-1").unwrap(),
+                ratahq_tenancy::domain::UnixSeconds(1_700_000_100),
+            )
+            .await
+            .unwrap();
+        let declare = |application: &str, subject: &str| SeedMembership {
+            application: application.to_owned(),
+            tenant: "tenant-alpha".to_owned(),
+            subject: subject.to_owned(),
+            participation_epoch: "epoch-demo".to_owned(),
+            account_user: format!("user-{subject}"),
+        };
+        let first = [declare("application-local-demo", "subject-demo")];
+        let provisioned = provision_memberships(&mut service, &first).await.unwrap();
+        let revision = service.revision();
+
+        let refused = provision_memberships(
+            &mut service,
+            &[
+                declare("application-second", "subject-new"),
+                declare("application-second", "subject-demo"),
+            ],
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                &refused,
+                ratahq_service::ServiceError::ConsumerRefused {
+                    code: "identity-provisioning-refused",
+                    detail,
+                } if detail.starts_with("membership 2: ")
+                    && detail.contains("does not add an existing person")
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(service.revision(), revision);
+        assert!(
+            service
+                .service()
+                .identity()
+                .person(&ratahq_engine::SubjectId::new("subject-new").unwrap())
+                .is_none()
+        );
+
+        // Repeating the first file still returns the same membership.
+        assert_eq!(
+            provision_memberships(&mut service, &first).await.unwrap(),
+            provisioned
+        );
     }
 
     #[test]

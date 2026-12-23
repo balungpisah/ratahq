@@ -70,6 +70,49 @@ groups:
           summary: "Wall clock is drifting against the monotonic clock"
           description: "Sustained drift below the step tolerance still indicates broken time synchronisation."
 
+  # Seconds left for the operator, and for the first adjudicator to end. No label names anybody.
+  # The three ranges do not overlap, so each role has one alert at a time.
+  - name: ratahq-access
+    rules:
+      - alert: RataHQAccessEnding
+        expr: ratahq_access_remaining_seconds > 1209600 <= 5184000
+        for: 0m
+        labels:
+          severity: warn
+        annotations:
+          summary: "The {{ $labels.role }}'s access ends within 60 days"
+          description: "The runbook gives the command. An operator whose access has ended cannot be renewed."
+          runbook: operations/production-consumer-v1.md#when-access-is-about-to-end
+
+      - alert: RataHQAccessEndingSoon
+        expr: ratahq_access_remaining_seconds > 0 <= 1209600
+        for: 0m
+        labels:
+          severity: page
+        annotations:
+          summary: "The {{ $labels.role }}'s access ends within 14 days"
+          description: "The runbook gives the command. An operator whose access has ended cannot be renewed."
+          runbook: operations/production-consumer-v1.md#when-access-is-about-to-end
+
+      - alert: RataHQAccessEnded
+        expr: ratahq_access_remaining_seconds <= 0
+        for: 0m
+        labels:
+          severity: page
+        annotations:
+          summary: "The {{ $labels.role }}'s access has ended"
+          runbook: operations/production-consumer-v1.md#when-access-is-about-to-end
+
+      - alert: RataHQOperatorAccessUnknown
+        expr: absent(ratahq_access_remaining_seconds{role="operator"})
+        for: 10m
+        labels:
+          severity: page
+        annotations:
+          summary: "The end of the operator's access is not reported"
+          description: "The operator's access is disabled, or the metric is missing. Nobody would be warned before it ends."
+          runbook: operations/production-consumer-v1.md#when-access-is-about-to-end
+
   - name: ratahq-refusals
     rules:
       - alert: RataHQAuthenticationRefusalSurge

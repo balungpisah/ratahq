@@ -83,6 +83,29 @@ async fn provision(
     (provisioned.handle, provisioned.invitation)
 }
 
+/// [`provision`] for a person who already has a membership in another application.
+async fn provision_joined(
+    service: &mut PersistedService<InMemoryStore>,
+    application: &str,
+    subject: &str,
+    at: u64,
+) -> (String, String) {
+    let (joined, person) = (application.to_owned(), subject.to_owned());
+    service
+        .commit(move |owner| {
+            owner.provision_joined_membership(IdentityMembershipProvisioning {
+                application: joined,
+                tenant: TENANT.to_owned(),
+                participation_epoch: format!("epoch-{person}"),
+                account_user: format!("user-{person}"),
+                subject: person,
+            })
+        })
+        .await
+        .unwrap();
+    provision(service, application, subject, at).await
+}
+
 async fn register_route(world: &World, application: &str) {
     let body = json!({
         "created_at_unix_seconds": world.clock.load(Ordering::SeqCst),
