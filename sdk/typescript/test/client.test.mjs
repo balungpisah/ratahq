@@ -16,6 +16,7 @@ import {
   CredentialPermissionsError,
   InvalidEvidenceError,
   RatahqClient,
+  RatahqError,
   RatahqProblemError,
   ValidationError,
   canonicalEvidenceRecordContent,
@@ -70,6 +71,7 @@ function startMockServer(handler) {
       resolveServer({
         origin: `http://127.0.0.1:${addr.port}`,
         close: () => new Promise((r) => server.close(r)),
+        closeAll: () => server.closeAllConnections(),
       });
     });
   });
@@ -633,4 +635,51 @@ describe('RatahqClient full /api/v1 round-trips and contract rules', () => {
       await server.close();
     }
   });
+
+  // Headers arrive at once; the body then stalls or the connection drops.
+  for (const [name, breakBody, expected] of [
+    ['stalls', () => {}, /transport failed/],
+    ['is cut off', (res) => res.socket.destroy(), /transport failed/],
+  ]) {
+    it(`ends a token exchange whose body ${name}, and recovers on the next call`, async () => {
+      let tokenCalls = 0;
+      const server = await startMockServer((req, res) => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        if (req.url !== '/api/v1/token') {
+          res.end(JSON.stringify({ result: {} }));
+          return;
+        }
+        tokenCalls += 1;
+        if (tokenCalls === 1) {
+          res.write('{"access_token":');
+          setTimeout(() => breakBody(res), 20);
+          return;
+        }
+        res.end(JSON.stringify({
+          access_token: `rt1_${'a'.repeat(64)}`,
+          token_type: 'Bearer',
+          expires_at: Math.floor(Date.now() / 1000) + 300,
+          scope: ['trust-submit'],
+        }));
+      });
+      try {
+        const client = new RatahqClient({
+          origin: server.origin,
+          credential: fixtureCredential(),
+          timeoutMs: 200,
+        });
+        const outcome = await Promise.race([
+          client.getPlatformHandle().then(() => 'answered', (err) => err),
+          new Promise((r) => setTimeout(() => r('still waiting'), 2000)),
+        ]);
+        assert.ok(outcome instanceof RatahqError, `got ${outcome}`);
+        assert.match(outcome.message, expected);
+        assert.deepEqual(await client.getPlatformHandle(), { result: {} });
+        assert.equal(tokenCalls, 2);
+      } finally {
+        server.closeAll();
+        await server.close();
+      }
+    });
+  }
 });

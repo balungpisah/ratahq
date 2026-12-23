@@ -303,15 +303,17 @@ export class RatahqClient {
     return this.#tokenAudience;
   }
 
-  async #fetchWithTimeout(url, init) {
+  /** One request under one deadline, which covers the whole body as well as the headers. */
+  async #request(url, init) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.#timeoutMs);
     try {
-      return await this.#fetchImpl(url, {
+      const response = await this.#fetchImpl(url, {
         ...init,
         redirect: 'error',
         signal: controller.signal,
       });
+      return await parseResponse(response);
     } catch (err) {
       if (err instanceof RatahqError) throw err;
       throw new RatahqError(`HTTP transport failed: ${err?.message ?? String(err)}`);
@@ -358,7 +360,7 @@ export class RatahqClient {
     if (cached) return cached;
 
     const assertion = mintClientAssertion(this.#credential, this.#tokenAudience, { now });
-    const response = await this.#fetchWithTimeout(`${this.#origin}/api/v1/token`, {
+    const token = await this.#request(`${this.#origin}/api/v1/token`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -370,7 +372,6 @@ export class RatahqClient {
         client_assertion: assertion,
       }),
     });
-    const token = await parseResponse(response);
     if (
       !token
       || typeof token !== 'object'
@@ -397,14 +398,13 @@ export class RatahqClient {
   }
 
   async #sendGet(url, accessToken) {
-    const response = await this.#fetchWithTimeout(url, {
+    return this.#request(url, {
       method: 'GET',
       headers: {
         Authorization: `Bearer ${accessToken}`,
         Accept: 'application/json',
       },
     });
-    return parseResponse(response);
   }
 
   async #sendPost(url, body, headers, accessToken) {
@@ -422,12 +422,11 @@ export class RatahqClient {
     if (headers.ownerPresentationGrantId !== undefined) {
       reqHeaders['Owner-Presentation-Grant-Id'] = headers.ownerPresentationGrantId;
     }
-    const response = await this.#fetchWithTimeout(url, {
+    return this.#request(url, {
       method: 'POST',
       headers: reqHeaders,
       body: JSON.stringify(body, exactInteger),
     });
-    return parseResponse(response);
   }
 
   async #getWithRetry(url) {
