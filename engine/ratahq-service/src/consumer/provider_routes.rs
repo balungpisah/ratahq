@@ -84,6 +84,10 @@ pub struct ProviderRouteView {
     pub namespace_version: String,
     pub key_set_version: u64,
     pub key_ids: Vec<String>,
+    /// The keys an administrator dropped from a route with `jwks_uri`; no refresh takes them
+    /// over again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dropped_key_ids: Vec<String>,
     /// Present with `jwks_uri`: when the current keys stop working unless confirmed again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keys_valid_until_unix_seconds: Option<u64>,
@@ -105,6 +109,7 @@ impl ProviderRouteView {
             namespace_version: route.namespace_version().to_string(),
             key_set_version: route.key_set_version(),
             key_ids: route.key_ids(),
+            dropped_key_ids: route.dropped_key_ids(),
             keys_valid_until_unix_seconds: route.keys_valid_until(),
             state: if route.is_withdrawn() {
                 "withdrawn"
@@ -391,19 +396,19 @@ impl ReadCore {
             .and_then(|route| ProviderKeyRefreshTarget::of(route, now))
     }
 
-    /// Whether these published keys leave the route as it is.
-    pub(crate) fn provider_keys_recently_confirmed(
+    /// What a refresh with these published keys comes to when it leaves the route as it is.
+    pub(crate) fn provider_key_refresh_without_change(
         &self,
         application: &str,
         route: &str,
         keys: &[PinnedKey],
         now: u64,
-    ) -> Result<bool, ServiceError> {
+    ) -> Result<Option<ProviderKeyRefresh>, ServiceError> {
         let (application, route) = (parse_application(application)?, parse_route(route)?);
         Ok(self
             .identity()
             .provider_route(&application, &route)
-            .is_some_and(|found| found.keys_recently_confirmed(keys, now)))
+            .and_then(|found| found.refresh_without_change(keys, now)))
     }
 }
 

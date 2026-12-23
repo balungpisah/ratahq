@@ -113,6 +113,12 @@ impl IdentityRegister {
             let tenant = register.require_tenant_application(caller_tenant, application)?;
             register.require_sequence_headroom(1)?;
             let mut working = register.route_mut(application, route)?.clone();
+            // Confirming the current keys withdraws nothing.
+            let fence = if working.same_keys(&keys) {
+                DependencyFence::NONE
+            } else {
+                DependencyFence::BINDING_ONLY
+            };
             let version = working.rotate(keys, now)?;
             let kind = IdentityEventKind::ProviderRouteKeysRotated {
                 route: route.to_string(),
@@ -129,7 +135,7 @@ impl IdentityRegister {
                     ..EventRefs::default()
                 },
                 "provider-route-keys-rotated",
-                DependencyFence::BINDING_ONLY,
+                fence,
             )?;
             Ok(version)
         })
@@ -137,7 +143,8 @@ impl IdentityRegister {
 
     /// Take over the keys the provider published at the route's registered address. The
     /// service performs it for the tenant administrator who registered that address. Keys
-    /// confirmed recently and unchanged leave the register as it was.
+    /// confirmed recently and unchanged leave the register as it was. Keys an administrator
+    /// dropped are left out, which is recorded once.
     pub fn refresh_provider_route_keys(
         &mut self,
         cap: &RoleCapability,
@@ -154,10 +161,28 @@ impl IdentityRegister {
                 "refresh-provider-route-keys",
             )?;
             let tenant = register.require_tenant_application(caller_tenant, application)?;
-            register.require_sequence_headroom(1)?;
+            register.require_sequence_headroom(2)?;
             let mut working = register.route_mut(application, route)?.clone();
-            let refresh = working.refresh(keys, now)?;
-            if refresh == ProviderKeyRefresh::Unchanged {
+            let (refresh, skipped) = working.refresh(keys, now)?;
+            let refs = EventRefs {
+                application: Some(application.clone()),
+                tenant: Some(tenant),
+                ..EventRefs::default()
+            };
+            *register.route_mut(application, route)? = working.clone();
+            if !skipped.is_empty() {
+                register.append(
+                    cap,
+                    IdentityEventKind::ProviderRouteDroppedKeysSkipped {
+                        route: route.to_string(),
+                        key_ids: skipped,
+                    },
+                    refs.clone(),
+                    "provider-route-dropped-keys-skipped",
+                    DependencyFence::NONE,
+                )?;
+            }
+            if !refresh.changes_route() {
                 return Ok(refresh);
             }
             let kind = IdentityEventKind::ProviderRouteKeysRefreshed {
@@ -167,15 +192,10 @@ impl IdentityRegister {
                 keys_changed: matches!(refresh, ProviderKeyRefresh::Changed { .. }),
                 keys_valid_until: working.keys_valid_until().unwrap_or(now),
             };
-            *register.route_mut(application, route)? = working;
             register.append(
                 cap,
                 kind,
-                EventRefs {
-                    application: Some(application.clone()),
-                    tenant: Some(tenant),
-                    ..EventRefs::default()
-                },
+                refs,
                 "provider-route-keys-refreshed",
                 DependencyFence::NONE,
             )?;

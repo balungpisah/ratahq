@@ -3231,8 +3231,8 @@ impl<S: Store> PersistedService<S> {
             .await
     }
 
-    /// Record the keys a provider published at a route's registered address. Keys that are
-    /// unchanged and were confirmed recently write nothing.
+    /// Record the keys a provider published at a route's registered address. A refresh
+    /// that leaves the route as it is writes nothing.
     pub async fn refresh_provider_route_keys(
         &mut self,
         application: &str,
@@ -3241,12 +3241,12 @@ impl<S: Store> PersistedService<S> {
         now: u64,
     ) -> Result<ratahq_identity::ProviderKeyRefresh, ServiceError> {
         self.ensure_command_ready()?;
-        if self
-            .service
-            .core
-            .provider_keys_recently_confirmed(application, route, &keys, now)?
+        if let Some(refresh) =
+            self.service
+                .core
+                .provider_key_refresh_without_change(application, route, &keys, now)?
         {
-            return Ok(ratahq_identity::ProviderKeyRefresh::Unchanged);
+            return Ok(refresh);
         }
         self.run(|service| service.refresh_provider_route_keys(application, route, keys, now))
             .await

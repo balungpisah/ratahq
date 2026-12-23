@@ -2503,7 +2503,7 @@ struct MembershipPlan {
     predecessor: Option<MembershipId>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct EventRefs {
     subject: Option<SubjectId>,
     application: Option<ApplicationId>,

@@ -159,6 +159,104 @@ async fn an_administrator_setting_the_same_keys_starts_a_new_time_limit() {
     assert_eq!(status, StatusCode::CONFLICT, "{response}");
 }
 
+/// The administrator sets the route's keys.
+async fn set_keys(world: &World, keys: Vec<Value>, key: &str) -> Value {
+    let (status, _, response) = send(
+        &world.app,
+        command_request(
+            &format!(
+                "/api/v1/management/identity/applications/{APP}/provider-routes/{REFRESHED}/keys"
+            ),
+            json!({
+                "created_at_unix_seconds": world.clock.load(Ordering::SeqCst),
+                "keys": keys,
+            }),
+            &world.manager,
+            &format!("set-route-keys-{key:_<20}"),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    response["result"]["route"].clone()
+}
+
+/// The recorded events of one kind on the route, with whether each says that sessions end.
+async fn events_named(world: &World, reason: &str) -> Vec<(Value, bool)> {
+    let service = world.service.lock().await;
+    let events = service.service().identity().events();
+    events
+        .iter()
+        .filter(|event| event.reason_class == reason)
+        .map(|event| {
+            (
+                serde_json::to_value(&event.kind).unwrap(),
+                event.dependency_fence.revoke_sessions,
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_key_the_operator_dropped_stays_dropped() {
+    let world = refreshed_world().await;
+    let first = world.idp.pinned_key();
+    world.idp.rotate_key(77, "test-idp-key-2");
+    let second = world.idp.pinned_key();
+    world.idp.rotate_key(41, "test-idp-key-1");
+    let publish = |keys: Vec<Value>| {
+        world.idp.set_knobs(Knobs {
+            jwks_document: Some(json!({ "keys": keys })),
+            ..Knobs::default()
+        });
+    };
+    let view = set_keys(&world, vec![second.clone()], "drop-first").await;
+    assert_eq!(view["dropped_key_ids"], json!(["test-idp-key-1"]));
+
+    // The provider still publishes it, beside a key that is in use, and signs with it.
+    publish(vec![first.clone(), second]);
+    let status = world.state.refresh_due_provider_keys().await.unwrap();
+    assert_eq!((status.failing, status.expired), (0, 0));
+    assert_eq!(sign_in(&world).await, FAILED);
+    assert_eq!(route(&world).await.key_ids(), ["test-idp-key-2"]);
+
+    // The provider publishes nothing else: sign-in stays refused and the alert's gauge rises.
+    let mut renamed = first.clone();
+    renamed["kid"] = json!("test-idp-key-3");
+    publish(vec![first.clone(), renamed]);
+    advance(&world, 61);
+    assert_eq!(sign_in(&world).await, FAILED);
+    let status = world.state.refresh_due_provider_keys().await.unwrap();
+    assert_eq!((status.failing, status.expired), (1, 0));
+    let skipped = events_named(&world, "provider-route-dropped-keys-skipped").await;
+    assert_eq!(skipped.len(), 1, "{skipped:?}");
+    assert!(skipped[0].0.to_string().contains("test-idp-key-1"));
+
+    // Only the operator brings it back.
+    let view = set_keys(&world, vec![first.clone()], "bring-back").await;
+    assert_eq!(view["dropped_key_ids"], json!(["test-idp-key-2"]));
+    assert_eq!(sign_in(&world).await, OK);
+    publish(vec![first]);
+    advance(&world, 3600);
+    let status = world.state.refresh_due_provider_keys().await.unwrap();
+    assert_eq!(status.failing, 0);
+    assert_eq!(sign_in(&world).await, OK);
+}
+
+#[tokio::test]
+async fn confirming_unchanged_keys_records_that_no_session_ends() {
+    let world = refreshed_world().await;
+    let first = world.idp.pinned_key();
+    set_keys(&world, vec![first.clone()], "unchanged").await;
+    world.idp.rotate_key(77, "test-idp-key-2");
+    set_keys(&world, vec![world.idp.pinned_key()], "changed").await;
+    let ends: Vec<bool> = events_named(&world, "provider-route-keys-rotated")
+        .await
+        .into_iter()
+        .map(|(_, ends)| ends)
+        .collect();
+    assert_eq!(ends, [false, true]);
+}
+
 #[tokio::test]
 async fn a_failed_refresh_keeps_the_old_keys_until_their_time_limit() {
     let world = refreshed_world().await;

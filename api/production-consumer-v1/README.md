@@ -102,8 +102,11 @@ answer with none, more than eight, or a repeated `kid` changes nothing. A change
 `key_set_version`. When a refresh fails the current keys keep working until
 `keys_valid_until_unix_seconds`, seven days after the last recorded confirmation (recorded
 at most once a day, so six to seven days after the last successful refresh). Setting the keys, even
-unchanged ones, starts a new limit. A key change by the provider ends no session. Keys the administrator sets on such a route last until the next
-successful refresh. A route without `jwks_uri` changes only through its keys operation and has no
+unchanged ones, starts a new limit. A key change by the provider ends no session. Keys the administrator sets on such a route last
+until the next successful refresh. A current key they leave out is dropped and stays dropped: no
+refresh takes over that key again, under its id or another, nor another key under its id, until the
+administrator sets it. `dropped_key_ids` lists them. A refresh that finds only dropped keys has
+failed. A route without `jwks_uri` changes only through its keys operation and has no
 time limit.
 
 Platform membership enrolment (owner decision A): `POST /api/v1/memberships` accepts exactly
