@@ -85,7 +85,7 @@ sudo python3 scripts/development/check-firewall-posture.py --host   # on the dep
 
 `--host` proves the live posture: by owner decision (2026-09-24) the development edge is
 `open` to the internet, so the check confirms no `RATAHQ-EDGE` allowlist chain shadows it.
-The legacy `--firewall <firewall-id>` mode (`hcloud` cloud firewall) applies only while the
+The legacy `--firewall <firewall-id>` mode (cloud firewall) applies only while the
 `allowlist` policy is selected; see the [stack runbook](deploy/development/README.md).
 
 `scripts/development/record-deployment.sh` then writes the host's `DEPLOYED-REVISION` and

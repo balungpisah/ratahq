@@ -1,7 +1,6 @@
 # Rollback and deletion limits (development host)
 
-Threat-model decision for the authorized development environment. The operator keeps the details
-of a particular host.
+Threat-model decision for the authorized development environment.
 
 ## Whole-database rollback
 
