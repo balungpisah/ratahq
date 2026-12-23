@@ -88,7 +88,7 @@ Products are told this before they join. A fact already sent as staying in its o
 1. The law on erasure and retention is checked.
 2. The owner names the independent reviewer.
 
-## Proposals, not decided by the owner
+## Two follow-ups, approved 2026-12-24 under the owner's delegation
 
-- Until people can share between linked accounts, refusing reads that draw on another product's facts. This would switch off the published `sources` selection for now.
-- How the operator's own access is renewed.
+- Until people can share between linked accounts, a read that draws on another product's facts is refused. This switches off the published `sources` selection for now.
+- The operator's own access is renewed with a command on the server, `ratahq-api operator-access renew`, never over HTTP. After a renewal an older release does not work with the same database. This does not approve running it on a live server.

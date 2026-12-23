@@ -21,6 +21,7 @@
   "dependency-unavailable",
   "access-token-capacity-exhausted",
   "client-lifecycle-self-refused",
+  "access-renewal-refused",
   "idempotency-conflict",
   "idempotency-window-stale",
   "invalid-client",

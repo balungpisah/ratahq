@@ -229,7 +229,7 @@ python3 scripts/development/check-firewall-posture.py --expect-open <public-ipv4
 Under the `allowlist` policy the probes are instead:
 
 ```sh
-python3 scripts/development/check-firewall-posture.py --firewall sabrang-development   # cloud firewall, needs hcloud
+python3 scripts/development/check-firewall-posture.py --firewall <firewall-id>         # cloud firewall, needs hcloud
 sudo python3 scripts/development/check-firewall-posture.py --host                     # on the host: allowlist chain, policy=allowlist
 python3 scripts/development/check-firewall-posture.py --expect-closed <public-ipv4> <public-ipv6>  # from an unlisted machine
 ```

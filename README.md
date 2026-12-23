@@ -22,7 +22,7 @@ Key distinctions:
 2. **Submit signed evidence** — your workload signs canonical contribution records (`POST /api/v1/evidence/records`) and lifecycle transitions (`POST /api/v1/evidence/transitions`) with its registered Ed25519 key at its current key epoch.
 3. **Read a live contextual trust opinion** — your backend calls `POST /api/v1/passport/trust-opinion` for a specific `(subject, context_id, view)` under an active presentation grant, reading `abstentions` before any number.
 
-- **End-person control (`/me`)** — people claim their membership through a two-sided OIDC ceremony, inspect their record, manage presentation grants, and control cross-app trust portability without exposing a universal score.
+- **End-person control (`/me`)** — people claim their membership through a two-sided OIDC ceremony, inspect their record, and manage presentation grants, without exposing a universal score. Sharing records between applications is not published yet.
 - **Offline LLM-assisted parameter tuning** — operators and governors inspect graph health, simulate candidate parameters, and run shadow comparisons offline with `ratahq-cli` (`trust-health`, `trust-simulate`, `trust-shadow-diff`); see [`docs/llm-parameter-advisor.md`](docs/llm-parameter-advisor.md).
 
 Validate the bundle with:
@@ -103,7 +103,7 @@ operational ownership, and candidate-bound admission evidence remain required be
 production readiness. The public repository runs its full verification suite on GitHub-hosted
 `ubuntu-24.04` runners ([`verification.yml`](.github/workflows/verification.yml)) and ships
 authority rows with MAC-authenticated receipts and history, keyset-paginated evidence queries,
-the two-sided OIDC `/me` claim ceremony, cross-app trust portability, four first-party consumer
+the two-sided OIDC `/me` claim ceremony, four first-party consumer
 SDKs (Rust, Elixir, TypeScript/Node.js, Python), and offline LLM-assisted parameter analysis
 ([`docs/llm-parameter-advisor.md`](docs/llm-parameter-advisor.md)). Dated historical audit and
 remediation records are indexed at [`audit/README.md`](audit/README.md).

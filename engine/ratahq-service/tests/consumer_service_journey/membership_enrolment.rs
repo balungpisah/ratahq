@@ -165,6 +165,7 @@ async fn membership_enrolment_cannot_be_used_as_a_cross_application_source() {
 
 async fn assert_enrolled_source_refused(redeem_platform_invitation: bool) {
     let (mut service, caller, source) = two_app_onboarded().await;
+    service.publish_sharing_for_test();
     let enrolled = service
         .enrol_member(
             &source,
