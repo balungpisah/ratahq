@@ -401,7 +401,8 @@ fn readiness_error(error: sqlx::Error) -> StoreError {
 /// p99 is 628.7 ms (Passport read, 1M-claim ledger, `passport-radix-1m.json`) and the worst
 /// write under 48-way saturation peaked at 2.3 s end to end (PERSIST-07 `MEASUREMENT.md`).
 /// Runtime row locks are held only by the single serving process, so a two-second wait is
-/// already an anomaly. No store path leaves a transaction idle between statements.
+/// already an anomaly. A retried authority commit also waits, within the same bound, for the
+/// other operators' open authority commits, and they wait for it. No store path leaves a transaction idle between statements.
 pub(crate) const SERVING_SESSION_BOUNDS: [(&str, &str); 3] = [
     ("statement_timeout", "15s"),
     ("lock_timeout", "2s"),
