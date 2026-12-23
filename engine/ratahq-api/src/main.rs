@@ -50,7 +50,7 @@ const STARTUP_AUDIT_TIMEOUT: Duration = Duration::from_secs(10);
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// Includes sockets still receiving headers, before request admission.
 const MAX_CONNECTIONS: usize = 1024;
-const USAGE: &str = "usage:\n  ratahq-api [serve]\n  ratahq-api migrate-only\n  ratahq-api --migrate-only\n  ratahq-api seed --file <seed.json> [--bootstrap-summary <summary.json>]\n  ratahq-api init --directory <path> --public-origin <https-origin> [--listen <address>] [--container-paths] [--with-adjudicator | --adjudicators <1-5>]\n  ratahq-api evidence admit --file <bundle.json>\n  ratahq-api evidence transition --file <transitions.json>\n  ratahq-api evidence retention --file <query.json>\n  ratahq-api grouping sign --file <content.json>\n  ratahq-api trust-release sign --file <content.json>\n  ratahq-api roster publish --file <roster.json>\n  ratahq-api membership transition --file <transition.json>\n";
+const USAGE: &str = "usage:\n  ratahq-api [serve]\n  ratahq-api migrate-only\n  ratahq-api --migrate-only\n  ratahq-api seed --file <seed.json> [--bootstrap-summary <summary.json>]\n  ratahq-api init --directory <path> --public-origin <https-origin> [--listen <address>] [--container-paths] [--with-adjudicator | --adjudicators <1-5>]\n  ratahq-api evidence admit --file <bundle.json>\n  ratahq-api evidence transition --file <transitions.json>\n  ratahq-api evidence retention --file <query.json>\n  ratahq-api grouping sign --file <content.json>\n  ratahq-api trust-release sign --file <content.json>\n  ratahq-api roster publish --file <roster.json>\n  ratahq-api membership transition --file <transition.json>\n  ratahq-api operator-access renew\n";
 
 #[derive(Debug, Eq, PartialEq)]
 enum Mode {
@@ -180,7 +180,12 @@ fn parse_mode(arguments: &[String]) -> Result<Mode, &'static str> {
         [command, ..]
             if matches!(
                 command.as_str(),
-                "evidence" | "grouping" | "trust-release" | "roster" | "membership"
+                "evidence"
+                    | "grouping"
+                    | "trust-release"
+                    | "roster"
+                    | "membership"
+                    | "operator-access"
             ) =>
         {
             operator::parse(arguments).map(Mode::Operator)
@@ -396,6 +401,7 @@ async fn serve(runtime: LoadedRuntime) -> Result<(), &'static str> {
     let monitor_health = persistence_health.clone();
     let monitor_state = state.clone();
     let readiness_state = state.clone();
+    let metrics_state = state.clone();
     let readiness = Readiness {
         accepting: Arc::clone(&accepting),
         database_healthy: Arc::clone(&database_healthy),
@@ -416,7 +422,10 @@ async fn serve(runtime: LoadedRuntime) -> Result<(), &'static str> {
                 readiness_response(readiness.clone(), status)
             }),
         )
-        .route("/metrics", get(telemetry::metrics_handler));
+        .route(
+            "/metrics",
+            get(move || telemetry::metrics_handler(metrics_state.access_ends())),
+        );
 
     let listener = tokio::net::TcpListener::bind(runtime.listen_address)
         .await
@@ -1209,15 +1218,28 @@ mod tests {
         let (_, response) = first.await.unwrap();
         assert!(response.starts_with("HTTP/1.1 200 OK"));
         release.add_permits(1);
-        let (_, response) = tokio::task::spawn_blocking(move || {
-            exchange_raw(
-                address,
-                b"GET / HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n",
-            )
+        // The client sees the first connection close just before the server counts it as finished,
+        // and a connection that arrives in between is still over capacity. Such a refusal is empty
+        // and never reaches the handler, so the released permit stays for the next try.
+        let response = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let (_, response) = tokio::task::spawn_blocking(move || {
+                    exchange_raw(
+                        address,
+                        b"GET / HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n",
+                    )
+                })
+                .await
+                .unwrap();
+                if !response.is_empty() {
+                    break response;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
         })
         .await
-        .unwrap();
-        assert!(response.starts_with("HTTP/1.1 200 OK"));
+        .expect("the completed connection's capacity was not reused");
+        assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
         shutdown.send(()).unwrap();
         tokio::time::timeout(Duration::from_secs(5), server)
             .await

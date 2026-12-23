@@ -262,7 +262,7 @@ aborted.
 - `POST /operator/clients/{client_id}/lifecycle`: `{"action":"rotate-key",\
   "created_at_unix_seconds","expected_client_epoch","expected_key_epoch",\
   "expected_grant_epoch","key_id","verifying_key","idempotency_key"}` or `{"action":\
-  "disable-authority","created_at_unix_seconds","expected_*_epoch","idempotency_key"}`;
+  "disable-authority" or "renew-access","created_at_unix_seconds","expected_*_epoch","idempotency_key"}`;
   journaled like onboarding with action `client-lifecycle`. Epochs are compare-and-swap
   expectations from the previous result; `created_at_unix_seconds` is minted once per
   logical submission and kept across retries so a replay is byte-identical.

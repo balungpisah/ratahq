@@ -14,6 +14,7 @@ the authoritative file rather than duplicating it.
 | Operating a deployment | [operations](operations.md) → [the stack runbook](../deploy/development/README.md) |
 | Changing engine behavior | [architecture](architecture.md) → [`engine/`](../engine/) |
 | Measuring runtime performance | [performance measurement](performance-measurement.md) → disposable comparisons and attribution |
+| Asking whether RataHQ is ready for its job | [readiness](readiness.md) → one journey, step by step, checked by an automated test |
 | Reviewing readiness claims | [governance](governance.md) → [`operations/production-admission/`](../operations/production-admission/) |
 | Tuning trust parameters & scheduled LLM analysis | [LLM parameter advisor](llm-parameter-advisor.md) → offline `ratahq-cli` diagnostics and shadow diffs |
 | Tracing why a rule exists | [`knowledge/index.md`](../knowledge/index.md) (the OKF 0.2 bundle) |

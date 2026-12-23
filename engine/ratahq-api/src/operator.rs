@@ -2,7 +2,7 @@
 //!
 //! These commands expose no HTTP surface. Each performs one custody-gated, durable action
 //! against the same PostgreSQL store the served process uses, then prints a bounded JSON
-//! receipt to stdout. Every input is a bounded (≤ [`OPERATOR_INPUT_MAX_BYTES`]) JSON file with
+//! receipt to stdout. Every input file is a bounded (≤ [`OPERATOR_INPUT_MAX_BYTES`]) JSON file with
 //! unknown fields refused; every refusal exits nonzero and writes detail to stderr. These
 //! commands never mint authority, never bypass the Section 6 gates, and never sign under a key
 //! the declared custody does not hold.
@@ -18,6 +18,7 @@
 //! | `ratahq-api trust-release sign --file content.json` | Check a `TrustReleaseContent` (the engine's parameter admission plus the release bounds), sign it under the tenant's custody governor seed and emit the wire for the runtime catalog's `contextual_evidence.trust_releases`. |
 //! | `ratahq-api roster publish --file roster.json` | Resolve a roster's entries through the live identity register (tenant-checked), sign under custody, publish durably. |
 //! | `ratahq-api membership invite --file invite.json` | DEVELOPMENT BUILDS ONLY (`dev-identity`): issue or replace one membership's first-binding invitation, printed once. Release builds refuse: applications issue invitations through `POST /api/v1/memberships/{handle}/invitations`. |
+//! | `ratahq-api operator-access renew` | Give the operator's own client one more year, in the last 60 days before its access ends. No route does this. Takes no input file. |
 //! | `ratahq-api membership transition --file transition.json` | Apply one operator membership lifecycle transition (never `leave` or `close-termination`, which are subject actions) through the sealed service commit path. |
 
 use std::{
@@ -61,7 +62,7 @@ const READINESS_AUDIT_TIMEOUT: Duration = Duration::from_secs(10);
 /// grow one journal entry without limit.
 const MAX_REASON_CLASS_BYTES: usize = 512;
 
-pub(crate) const OPERATOR_USAGE: &str = "trusted offline commands:\n  ratahq-api evidence admit --file <bundle.json>\n  ratahq-api evidence transition --file <transitions.json>\n  ratahq-api evidence retention --file <query.json>\n  ratahq-api grouping sign --file <content.json>\n  ratahq-api trust-release sign --file <content.json>\n  ratahq-api roster publish --file <roster.json>\n  ratahq-api membership transition --file <transition.json>\n  ratahq-api membership invite --file <invite.json>";
+pub(crate) const OPERATOR_USAGE: &str = "trusted offline commands:\n  ratahq-api evidence admit --file <bundle.json>\n  ratahq-api evidence transition --file <transitions.json>\n  ratahq-api evidence retention --file <query.json>\n  ratahq-api grouping sign --file <content.json>\n  ratahq-api trust-release sign --file <content.json>\n  ratahq-api roster publish --file <roster.json>\n  ratahq-api membership transition --file <transition.json>\n  ratahq-api membership invite --file <invite.json>\n  ratahq-api operator-access renew";
 
 /// One parsed operator invocation. `main::parse_mode` recognizes the leading tokens and hands
 /// the whole argument vector here; only `parse` knows the subcommand grammar.
@@ -75,12 +76,14 @@ pub(crate) enum OperatorCommand {
     RosterPublish(PathBuf),
     MembershipTransition(PathBuf),
     MembershipInvite(PathBuf),
+    OperatorAccessRenew,
     Help,
 }
 
 /// Parse the operator command surface. `arguments` is the process argument vector minus the
-/// executable name; `parse_mode` calls here only when `arguments[0]` is one of the four
-/// top-level words below, so the grammar is: `<top> <subcommand> --file <path>`.
+/// executable name; `parse_mode` calls here only when `arguments[0]` is one of the
+/// top-level words below. The grammar is `<top> <subcommand> --file <path>`; only
+/// `operator-access renew` reads no file.
 pub(crate) fn parse(arguments: &[String]) -> Result<OperatorCommand, &'static str> {
     fn file_only(rest: &[String]) -> Result<PathBuf, &'static str> {
         match rest {
@@ -137,6 +140,11 @@ pub(crate) fn parse(arguments: &[String]) -> Result<OperatorCommand, &'static st
             _ if helpish(rest) => Ok(OperatorCommand::Help),
             _ => Err(OPERATOR_USAGE),
         },
+        [top, rest @ ..] if top == "operator-access" => match rest {
+            [sub] if sub == "renew" => Ok(OperatorCommand::OperatorAccessRenew),
+            _ if helpish(rest) => Ok(OperatorCommand::Help),
+            _ => Err(OPERATOR_USAGE),
+        },
         _ => Err(OPERATOR_USAGE),
     }
 }
@@ -152,6 +160,7 @@ pub(crate) async fn run(runtime: LoadedRuntime, command: OperatorCommand) -> Res
         OperatorCommand::TrustReleaseSign(path) => trust_release_sign(&runtime, &path),
         OperatorCommand::RosterPublish(path) => roster_publish(runtime, &path).await,
         OperatorCommand::MembershipTransition(path) => membership_transition(runtime, &path).await,
+        OperatorCommand::OperatorAccessRenew => operator_access_renew(runtime).await,
         OperatorCommand::MembershipInvite(path) => membership_invite(runtime, &path).await,
         OperatorCommand::Help => Ok(()),
     }
@@ -805,6 +814,22 @@ async fn membership_transition(runtime: LoadedRuntime, path: &Path) -> Result<()
         "transition": transition.as_token(),
         "state": state,
     }))
+}
+
+/// Renew the operator's own access: one year from now, and only in its last 60 days.
+async fn operator_access_renew(runtime: LoadedRuntime) -> Result<(), String> {
+    let mut service = open_started_service(runtime).await?.0;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| "system clock is before the Unix epoch".to_owned())?
+        .as_secs();
+    let renewed = service
+        .renew_operator_access(now)
+        .await
+        .map_err(|error| format!("operator access renewal refused: {error}"))?;
+    let receipt = serde_json::to_value(renewed.result)
+        .map_err(|_| "operator access receipt did not encode".to_owned())?;
+    print_receipt(receipt)
 }
 
 /// Issue (or replace) one membership's first-binding invitation. The same addressing shapes
