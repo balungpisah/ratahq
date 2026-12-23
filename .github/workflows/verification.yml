@@ -22,22 +22,6 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # Always passes on a hosted runner. It stays only because the `main` ruleset still requires a
-  # check of this name; delete the job and its script when the ruleset no longer does.
-  app-network-isolation:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - name: Check out admitted isolation script
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-        with:
-          fetch-depth: 1
-          persist-credentials: false
-          clean: true
-          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.sha }}
-      - name: Refuse application-network reachability
-        run: python3 scripts/development/check-ci-app-network-isolation.py
-
   static-and-documentation:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
