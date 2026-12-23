@@ -8,8 +8,8 @@ defmodule RatahqConsumer.Session do
   result — one token endpoint round-trip, success or failure. API
   requests run in the calling process with the shared token and their
   own connection, so a slow read neither blocks
-  the session nor delays a mint. A 401 drops the cached token so the
-  next call mints a fresh one. Authentication stays inside this module.
+  the session nor delays a mint. A 401 drops the cached token, and the
+  same call is sent once more with a fresh one. Authentication stays inside this module.
 
   `nil` in a request body is sent as JSON `null`, at any depth. HTTP response
   objects decode JSON `null` as `nil`, including nested values.
