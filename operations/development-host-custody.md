@@ -40,11 +40,11 @@ Most custody secrets cannot be rotated in place. Stored rows are verified with t
 | `authority_integrity` | The service refuses to start (`row-mac`) |
 | `handle_derivation_key` | The service refuses to start once identity rows exist |
 | `evidence.attestation_secret` | The service starts, but evidence stored under it no longer opens |
-| `evidence.continuity_governor_signing_seeds` | The service starts, but rosters and trust releases signed with the old seed refuse |
-| `evidence_master` | The service starts, but evidence, rosters and releases that relied on a key derived from it refuse. Those are the ones no explicit entry above covered |
+| `evidence.continuity_governor_signing_seeds` | The service refuses to start if a configured trust release was signed with the old seed (`trust release refused`). Otherwise it starts, but stored rosters signed with that seed refuse |
+| `evidence_master` | The same effects as the two rows above, for whatever relied on a key derived from it because no explicit entry covered it |
 
 If the service refuses to start after a replacement, no data is lost: put the old `custody.json` and
-its digest back and restart. An evidence secret gives no such warning. Evidence accepted under the
+its digest back and restart. An evidence secret often gives no such warning. Evidence accepted under the
 new secret stops opening when the old one returns, so withdraw ingress before you put the old one
 back, and escalate to the owner if anything was accepted in between.
 
