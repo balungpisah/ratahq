@@ -2199,8 +2199,9 @@ impl<S: EvidenceV2Store> DurableEvidenceLedger<S> {
         tenant_id: TenantId,
         clock: EvidenceClock,
     ) -> Result<Self, EvidencePersistenceError> {
-        let (view, max_ingested_at, observed_tenant_evidence_revision) =
+        let (mut view, max_ingested_at, observed_tenant_evidence_revision) =
             rebuild_fresh_stable(&store, &keys, &tenant_id).await?;
+        view.settle();
         Ok(Self {
             store,
             keys,
@@ -2252,10 +2253,12 @@ impl<S: EvidenceV2Store> DurableEvidenceLedger<S> {
         }
         let (view, max_ingested_at, observed_tenant_evidence_revision) =
             rebuild_fresh_stable(&self.store, &self.keys, &self.tenant_id).await?;
-        self.view = view;
-        self.max_ingested_at = max_ingested_at;
-        self.observed_tenant_evidence_revision = observed_tenant_evidence_revision;
-        self.erasure_completion_owed = false;
+        self.install_reconciled_view(
+            view,
+            max_ingested_at,
+            observed_tenant_evidence_revision,
+            PendingErasureMode::Complete,
+        );
         Ok(())
     }
 
@@ -2275,10 +2278,11 @@ impl<S: EvidenceV2Store> DurableEvidenceLedger<S> {
     /// erasure-completion debt is left as it was.
     fn install_incremental_view(
         &mut self,
-        view: UnifiedEvidenceLedger,
+        mut view: UnifiedEvidenceLedger,
         max_ingested_at: u64,
         observed_tenant_evidence_revision: u64,
     ) {
+        view.settle();
         self.view = view;
         self.max_ingested_at = max_ingested_at;
         self.observed_tenant_evidence_revision = observed_tenant_evidence_revision;
@@ -5771,6 +5775,8 @@ mod tests {
             Some(LifecycleStatus::Active)
         );
 
+        assert!(ledger.view().is_settled(), "an installed view starts clean");
+
         // The registry holds only verifying keys, so governance signs the seal through the
         // injected closure (W-G); the manifest carries that signature and re-verifies under the
         // governor key on this ledger and on a reopened one.
@@ -5787,6 +5793,7 @@ mod tests {
             .unwrap();
         reopened.verify_state_manifest(&manifest).await.unwrap();
         assert_eq!(reopened.view(), ledger.view());
+        assert!(reopened.view().is_settled(), "a rebuilt view starts clean");
         assert_eq!(
             reopened.view().status(&event_ref("event-1")),
             Some(LifecycleStatus::Active)

@@ -875,8 +875,9 @@ impl DeliveryIdentity {
 /// so two applications of one tenant never share an idempotency key. This type does not isolate
 /// tenants; identical local IDs collide. The durable store remains the live HTTP fence.
 ///
-/// Backed by [`CowMap`]/[`CowSet`] at [`Depth::Two`] so probe clones in admission and lifecycle
-/// transitions are O(1) instead of O(N).
+/// Backed by [`CowMap`]/[`CowSet`] at [`Depth::Two`] so a probe clone in admission and lifecycle
+/// transitions shares every shard. It also copies the keys touched since the last
+/// [`Self::settle`], so a view is settled before it is installed.
 #[derive(Clone, Debug, PartialEq)]
 pub struct UnifiedEvidenceLedger {
     deliveries: CowMap<DeliveryIdentity, String>,
@@ -897,6 +898,19 @@ impl UnifiedEvidenceLedger {
             records: CowMap::with_depth(Depth::Two),
             dependencies: CowSet::with_depth(Depth::Two),
         }
+    }
+
+    /// Forget which keys were touched. Nothing reads them: the ledger is rebuilt from the
+    /// store, never written from this view. Kept, they are copied by every probe clone.
+    pub(crate) fn settle(&mut self) {
+        self.deliveries.take_dirty();
+        self.records.take_dirty();
+        self.dependencies.take_dirty();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_settled(&self) -> bool {
+        !self.deliveries.has_dirty() && !self.records.has_dirty() && !self.dependencies.has_dirty()
     }
 
     pub fn deliver_event(
