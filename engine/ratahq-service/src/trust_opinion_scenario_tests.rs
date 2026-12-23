@@ -1810,7 +1810,7 @@ async fn scenario_cross_application_portable_evidence_and_unclaimed_refusal() {
     let foreign_target = world
         .service
         .commit(|owner| {
-            owner.provision_identity_membership(crate::IdentityMembershipProvisioning {
+            owner.provision_joined_membership(crate::IdentityMembershipProvisioning {
                 application: SECOND_APPLICATION.to_owned(),
                 tenant: TENANT.to_owned(),
                 subject: "scenario-portable-person".to_owned(),
@@ -2002,7 +2002,7 @@ async fn scenario_cross_application_portable_evidence_and_unclaimed_refusal() {
     let local_for_unclaimed = world
         .service
         .commit(|owner| {
-            owner.provision_identity_membership(crate::IdentityMembershipProvisioning {
+            owner.provision_joined_membership(crate::IdentityMembershipProvisioning {
                 application: CONSUMER_APPLICATION.to_owned(),
                 tenant: TENANT.to_owned(),
                 subject: unclaimed_subject_id,
@@ -2089,7 +2089,7 @@ async fn scenario_cross_application_borrowed_trust_yields_to_local_direct_experi
     let foreign_target = world
         .service
         .commit(|owner| {
-            owner.provision_identity_membership(crate::IdentityMembershipProvisioning {
+            owner.provision_joined_membership(crate::IdentityMembershipProvisioning {
                 application: SECOND_APPLICATION.to_owned(),
                 tenant: TENANT.to_owned(),
                 subject: "scenario-transition-person".to_owned(),

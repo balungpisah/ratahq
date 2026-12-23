@@ -1665,6 +1665,7 @@ async fn member(service: &mut PersistedService<InMemoryStore>) -> String {
 
 /// Provision an identity membership for one (subject, application, tenant) triple and return
 /// its handle. Idempotent across calls; the caller chooses whether to cache it.
+/// A subject used in two applications is one person in both (test fixture only).
 async fn provision_member(
     service: &mut PersistedService<InMemoryStore>,
     subject: &str,
@@ -1673,7 +1674,7 @@ async fn provision_member(
 ) -> String {
     service
         .commit(|service| {
-            service.provision_identity_membership(IdentityMembershipProvisioning {
+            service.provision_joined_membership(IdentityMembershipProvisioning {
                 application: application.to_owned(),
                 tenant: tenant.to_owned(),
                 subject: subject.to_owned(),
@@ -5149,11 +5150,28 @@ async fn terminal_membership_transition_reclaims_owner_grants() {
             ..
         })
     ));
+    // Ordinary provisioning does not bring a person who left back in.
+    let again = IdentityMembershipProvisioning {
+        application: CONSUMER_APPLICATION.to_owned(),
+        tenant: TENANT.to_owned(),
+        subject: "subject".to_owned(),
+        participation_epoch: "epoch-consumer".to_owned(),
+        account_user: "user-subject".to_owned(),
+    };
+    assert!(matches!(
+        service
+            .commit(|service| service.provision_identity_membership(again.clone()))
+            .await,
+        Err(ServiceError::ConsumerRefused {
+            code: "identity-provisioning-refused",
+            ..
+        })
+    ));
     // Re-provisioning the same pair yields a fresh generation whose consent ledger is
     // empty — register at revision zero, which would CAS-fail against reclaimed residue.
     let reprovisioned = service
         .commit(|service| {
-            service.provision_identity_membership(IdentityMembershipProvisioning {
+            service.provision_joined_membership(IdentityMembershipProvisioning {
                 application: CONSUMER_APPLICATION.to_owned(),
                 tenant: TENANT.to_owned(),
                 subject: "subject".to_owned(),
@@ -5574,7 +5592,7 @@ async fn source_membership_refusals_do_not_disclose_linkage() {
     let caller_handle = member(&mut service).await;
     let source = service
         .commit(|service| {
-            service.provision_identity_membership(IdentityMembershipProvisioning {
+            service.provision_joined_membership(IdentityMembershipProvisioning {
                 application: "application-secondary".to_owned(),
                 tenant: TENANT.to_owned(),
                 subject: "subject".to_owned(),

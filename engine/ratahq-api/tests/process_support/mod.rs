@@ -252,7 +252,7 @@ impl Fixture {
             (
                 self.names.second_consumer_application.clone(),
                 self.names.second_tenant.clone(),
-                "alice",
+                "bob",
             ),
         ];
         let seed = json!({
@@ -292,7 +292,8 @@ impl Fixture {
         }
     }
 
-    /// The membership handle this fixture's seed granted `alice` in `application`.
+    /// The membership handle this fixture's seed granted in `application`: `alice` in the first
+    /// one and `bob` in the second.
     pub(crate) fn member_handle(&self, application: &str) -> &str {
         self.handles
             .get(application)
@@ -303,7 +304,7 @@ impl Fixture {
         self.member_handle(&self.names.consumer_application)
     }
 
-    pub(crate) fn alice_second(&self) -> &str {
+    pub(crate) fn bob(&self) -> &str {
         self.member_handle(&self.names.second_consumer_application)
     }
 

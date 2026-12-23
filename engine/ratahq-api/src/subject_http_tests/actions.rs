@@ -792,10 +792,10 @@ async fn the_self_view_shows_only_the_signed_in_membership_and_marks_confidentia
     let (bob_handle, bob_invitation) = world.invitations[0].clone();
     let (carol_handle, carol_invitation) = world.invitations[1].clone();
     let at = world.clock.load(Ordering::SeqCst);
-    // Bob also holds a membership of the other application (provisioning joins the person).
+    // Bob also holds a membership of the other application (a test-only fixture joins them).
     let (bob_second_handle, bob_second_invitation) = {
         let mut service = world.service.lock().await;
-        provision(&mut service, MANAGEMENT_APPLICATION, "subject-bob", at).await
+        provision_joined(&mut service, MANAGEMENT_APPLICATION, "subject-bob", at).await
     };
     submit(
         &world,
