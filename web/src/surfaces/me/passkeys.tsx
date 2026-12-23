@@ -18,10 +18,23 @@ interface StartedCeremony<Options> {
   options: { publicKey: Options };
 }
 
+/** Why the device gave no passkey; in each case nothing was sent to the service for it. */
+export type DeviceEnd = "not-used" | "already-there" | "unsupported";
+
 /** How one ceremony ended: with the service's answer, or on the device before that. */
 export type CeremonyEnd =
   | { ended: "answered"; response: ApiResponse<unknown> }
-  | { ended: "device" };
+  | { ended: DeviceEnd };
+
+const supported = () =>
+  typeof PublicKeyCredential !== "undefined" &&
+  "parseRequestOptionsFromJSON" in PublicKeyCredential &&
+  "parseCreationOptionsFromJSON" in PublicKeyCredential;
+
+const MAX_NAME = 64;
+/** What the service accepts, checked before the device makes a passkey. */
+const validName = (name: string) =>
+  name !== "" && [...name].length <= MAX_NAME && !/\p{Cc}/u.test(name);
 
 const PATH = "/api/v1/subject/passkeys";
 
@@ -31,6 +44,7 @@ function post<T>(path: string, csrfToken: string, body?: unknown, idempotencyKey
 
 /** Confirm one action with a passkey of the account. The service rotates the session. */
 export async function confirmWithPasskey(action: string, csrfToken: string): Promise<CeremonyEnd> {
+  if (!supported()) return { ended: "unsupported" };
   const started = await post<StartedCeremony<PublicKeyCredentialRequestOptionsJSON>>(
     `${PATH}/confirmation/start`,
     csrfToken,
@@ -43,9 +57,9 @@ export async function confirmWithPasskey(action: string, csrfToken: string): Pro
       publicKey: PublicKeyCredential.parseRequestOptionsFromJSON(started.data.options.publicKey),
     });
   } catch {
-    return { ended: "device" };
+    return { ended: "not-used" };
   }
-  if (!(credential instanceof PublicKeyCredential)) return { ended: "device" };
+  if (!(credential instanceof PublicKeyCredential)) return { ended: "not-used" };
   return {
     ended: "answered",
     response: await post(`${PATH}/confirmation`, csrfToken, {
@@ -57,6 +71,7 @@ export async function confirmWithPasskey(action: string, csrfToken: string): Pro
 
 /** Add a passkey on this device. The session must be confirmed for `add-passkey`. */
 export async function addPasskey(name: string, csrfToken: string): Promise<CeremonyEnd> {
+  if (!supported()) return { ended: "unsupported" };
   const started = await post<StartedCeremony<PublicKeyCredentialCreationOptionsJSON>>(
     `${PATH}/start`,
     csrfToken,
@@ -67,10 +82,12 @@ export async function addPasskey(name: string, csrfToken: string): Promise<Cerem
     credential = await navigator.credentials.create({
       publicKey: PublicKeyCredential.parseCreationOptionsFromJSON(started.data.options.publicKey),
     });
-  } catch {
-    return { ended: "device" };
+  } catch (error) {
+    // The browser's answer when the device holds one of the account's passkeys.
+    const already = error instanceof DOMException && error.name === "InvalidStateError";
+    return { ended: already ? "already-there" : "not-used" };
   }
-  if (!(credential instanceof PublicKeyCredential)) return { ended: "device" };
+  if (!(credential instanceof PublicKeyCredential)) return { ended: "not-used" };
   return {
     ended: "answered",
     response: await post(
@@ -142,7 +159,10 @@ export function PasskeysPanel(props: PasskeysPanelProps) {
             >
               Keep {passkey.name}
             </Button>
-          ) : passkeys.length > 1 ? (
+          ) : passkeys.some(
+              (other) =>
+                other.passkey !== passkey.passkey && !other.removal_effective_at_unix_seconds,
+            ) ? (
             <Button
               size="sm"
               variant="danger"
@@ -163,12 +183,12 @@ export function PasskeysPanel(props: PasskeysPanelProps) {
           <Field>
             <FieldLabel>Name of the new passkey</FieldLabel>
             <Input value={name} onValueChange={setName} placeholder="e.g. Laptop" />
-            <FieldDescription>Only you see this name.</FieldDescription>
+            <FieldDescription>Only you see this name. At most 64 characters.</FieldDescription>
           </Field>
           <div>
             <Button
               variant="primary"
-              disabled={!name.trim()}
+              disabled={!validName(name.trim())}
               data-agent-confirm="Adds a passkey to this account"
               onPress={async () => {
                 if (await props.add(name.trim())) setName("");

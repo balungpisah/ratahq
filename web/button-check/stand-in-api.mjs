@@ -271,7 +271,11 @@ export function createStandInApi(contract, meStatic) {
         : problem(401, "invalid-token", "no session"),
     beginSubjectLogin: () => contract.fixture("subject-login-start-response"),
     beginInvitationRedemption: () => contract.fixture("subject-login-start-response"),
-    beginSubjectStepUp: () => contract.fixture("subject-login-start-response"),
+    // An account with a passkey confirms with it; the sign-in only cancels a removal.
+    beginSubjectStepUp: ({ body }) =>
+      state.passkeys.length > 0 && body.action !== "cancel-passkey-removal"
+        ? problem(422, "passkey-refused", "confirm this action with a passkey")
+        : contract.fixture("subject-login-start-response"),
     beginSubjectLink: () => contract.fixture("subject-login-start-response"),
     beginSubjectRecovery: () => contract.fixture("subject-recovery-attempt-response"),
     contestSubjectRecovery: () => contract.fixture("subject-action-operation-response"),

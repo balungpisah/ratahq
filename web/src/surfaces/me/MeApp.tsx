@@ -18,6 +18,7 @@ import {
 } from "../../lib/ui";
 import {
   type CeremonyEnd,
+  type DeviceEnd,
   type SubjectPasskey,
   PasskeysPanel,
   addPasskey,
@@ -75,6 +76,12 @@ interface SubjectBinding {
   current_session?: boolean;
   unlink_consequence: string;
 }
+
+const DEVICE_OUTCOMES: Record<DeviceEnd, string> = {
+  "not-used": "The passkey was not used. Nothing was changed.",
+  "already-there": "This device already has a passkey of this account. Use another device.",
+  unsupported: "This browser cannot use passkeys. Nothing was changed.",
+};
 
 const URL_OUTCOMES: Record<string, Record<string, string>> = {
   signin: {
@@ -145,6 +152,7 @@ export function MeApp() {
   const [bindings, setBindings] = useState<SubjectBinding[]>([]);
   // Only a session signed in to RataHQ itself has passkeys; for any other this stays null.
   const [passkeys, setPasskeys] = useState<SubjectPasskey[] | null>(null);
+  const [passkeysUnread, setPasskeysUnread] = useState(false);
   const [generatedCodes, setGeneratedCodes] = useState<string[]>([]);
 
   // Claim link form
@@ -229,9 +237,14 @@ export function MeApp() {
         apiFetch<{ passkeys: SubjectPasskey[] }>("/api/v1/subject/passkeys"),
       ]);
       setPasskeys(passkeyRes.data?.passkeys ?? null);
+      // A refusal means the session has none; any other failure leaves that open.
+      setPasskeysUnread(passkeyRes.networkError || passkeyRes.status >= 500);
       if (bindRes.ok && bindRes.data) {
         setBindings(bindRes.data.bindings ?? []);
       }
+    } else {
+      setPasskeys(null);
+      setPasskeysUnread(false);
     }
   }, []);
 
@@ -266,8 +279,8 @@ export function MeApp() {
   /** Whether the ceremony succeeded; says so when it did not. The session is read again. */
   const finishCeremony = async (end: CeremonyEnd): Promise<boolean> => {
     await refresh();
-    if (end.ended === "device") {
-      say("The passkey was not used. Nothing was changed.", "warn");
+    if (end.ended !== "answered") {
+      say(DEVICE_OUTCOMES[end.ended], "warn");
       return false;
     }
     if (!end.response.ok) say(formatProblemSummary(end.response), "danger");
@@ -277,7 +290,11 @@ export function MeApp() {
   /** Confirm it is the person: with a passkey once the account has one, else by signing in. */
   const confirm = async (action: string) => {
     if (!session) return;
-    if (!passkeys?.length || session.class !== "ordinary") {
+    if (passkeysUnread) {
+      say("Your passkeys could not be read. Reload the page and try again.", "warn");
+      return;
+    }
+    if (!passkeys?.length) {
       await confirmBySignIn(action);
       return;
     }
@@ -805,6 +822,11 @@ export function MeApp() {
               )}
             </section>
 
+            {passkeysUnread ? (
+              <p className="card-subtitle">
+                Your passkeys could not be read. Reload the page and try again.
+              </p>
+            ) : null}
             {passkeys ? (
               <PasskeysPanel
                 passkeys={passkeys}

@@ -92,8 +92,11 @@ export async function openPage(origin, path, coverage) {
   Object.defineProperty(window.navigator, "clipboard", { value: { writeText: async () => {} } });
   // A device that always confirms.
   window.PublicKeyCredential = class {
-    static parseRequestOptionsFromJSON = (options) => options;
-    static parseCreationOptionsFromJSON = (options) => options;
+    static parseRequestOptionsFromJSON(options) {
+      if (!options.challenge) throw new TypeError("these are not passkey options");
+      return options;
+    }
+    static parseCreationOptionsFromJSON = this.parseRequestOptionsFromJSON;
     constructor(response) {
       this.response = response;
     }

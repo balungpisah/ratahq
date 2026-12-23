@@ -445,8 +445,26 @@ async function me({ open, api }) {
   await page.press("Add another passkey", [...confirmed, ...refresh]);
   await page.fill("Name of the new passkey", "Tablet");
   await page.press("Create passkey", [`POST ${passkeys}/start`, `POST ${passkeys}`, ...refresh]);
+  // The last passkey that stays cannot be removed, so first there are two.
+  const [phone, { removal_effective_at_unix_seconds: _pending, ...laptop }] = api.state.passkeys;
+  const pending = api.state.passkeys;
+  api.state.passkeys = [phone, laptop];
+  page = await signIn({ class: "ordinary" });
+  await page.tab("Memberships & Claim Link");
   await page.press("Remove Phone", [...confirmed, ...refresh]);
   await page.press("Remove Phone", [`POST ${passkeys}/*/removal`, ...refresh]);
+  for (const [tab, buttons] of [
+    ["Memberships & Claim Link", ["Link another account", "Remove https://idp.example"]],
+    ["Presentation Grants", ["Create presentation grant"]],
+    ["Recovery Codes", ["Generate recovery codes", "Leave this membership"]],
+  ]) {
+    for (const button of buttons) {
+      page = await signIn({ class: "ordinary" });
+      await page.tab(tab);
+      await page.press(button, [...confirmed, ...refresh]);
+    }
+  }
+  api.state.passkeys = pending;
   page = await signIn(steppedUp("cancel-passkey-removal"));
   await page.tab("Memberships & Claim Link");
   await page.press("Keep Laptop", [`POST ${passkeys}/*/removal/cancel`, ...refresh]);
