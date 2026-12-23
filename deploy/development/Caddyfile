@@ -160,6 +160,15 @@
 		reverse_proxy ratahq:8791
 	}
 
+	# When the calling application's access ends, and whether to ask for a renewal.
+	@access_term {
+		method GET
+		path /api/v1/access
+	}
+	handle @access_term {
+		reverse_proxy ratahq:8791
+	}
+
 	# Workloads enrol and inspect only their own application's memberships.
 	@membership_enrolment {
 		method POST

@@ -248,6 +248,7 @@ def main(root: pathlib.Path) -> None:
         "subject-grant-withdraw-request": "subject-grant-withdraw-request.schema.json",
         "subject-grant-operation-response": "subject-grant-operation-response.schema.json",
         "subject-grant-withdraw-response": "subject-grant-withdraw-response.schema.json",
+        "access-response": "access-response.schema.json",
     }
 
     def max_utf8_bytes(validator: Any, maximum: int, instance: Any, schema: Any) -> Iterator[Any]:

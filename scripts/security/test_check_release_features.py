@@ -17,7 +17,8 @@ class OffendingTests(unittest.TestCase):
         for node in ('ratahq-api feature "dev-identity"', 'ratahq-identity feature "loopback-routes"',
                      'ratahq-api feature "contract-conformance"',
                      'ratahq-service feature "operator-join"',
-                     'ratahq-identity feature "first-passkey-by-sign-in"'):
+                     'ratahq-identity feature "first-passkey-by-sign-in"',
+                     'ratahq-service feature "unpublished-sharing"'):
             self.assertEqual(MODULE.offending(f"ratahq-api v0.1.0\n{node}\n"), [node])
 
     def test_the_test_idp_package_refuses(self):

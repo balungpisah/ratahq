@@ -1,0 +1,7 @@
+{
+  "result": {
+    "application_id": "application-example",
+    "client_id": "client-application-example",
+    "access_ends_at_unix_seconds": 1800000000
+  }
+}

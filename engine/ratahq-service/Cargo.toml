@@ -34,11 +34,14 @@ authority-shadow-oracle = []
 # TEST FIXTURES ONLY: compiles `RataHqService::provision_joined_membership`, which puts one person
 # in two applications without that person's own act. Never enabled in a release graph (same check).
 operator-join = []
+# TESTS ONLY: compiles `PersistedService::publish_sharing_for_test`, which lets a read include
+# another application's records before sharing is published. Never in a release graph (same check).
+unpublished-sharing = []
 
 [dev-dependencies]
 # Holds served trust opinions to the published response schema.
 ratahq-contract-conformance.workspace = true
-ratahq-service = { path = ".", features = ["authority-shadow-oracle", "operator-join"] }
+ratahq-service = { path = ".", features = ["authority-shadow-oracle", "operator-join", "unpublished-sharing"] }
 # Test-only subject-capability forging for setups that need a person-mediated state (for
 # example recovery-held) without a login. Never a normal dependency feature.
 ratahq-identity = { workspace = true, features = ["test-support"] }
