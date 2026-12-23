@@ -1224,6 +1224,7 @@ mod scope_watermark_tests {
             bucket: Some(0),
             journal_head: 5,
             excluded_sources: Vec::new(),
+            excluded_cross_app_sources: Vec::new(),
             cross_app_sources: Vec::new(),
         };
         let built_a = make_area(&app_a, &ctx_a, &platform_a);

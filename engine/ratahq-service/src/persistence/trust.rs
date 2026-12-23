@@ -121,6 +121,14 @@ impl<S: Store + Clone> PreparedTrustOpinion<S> {
     }
 }
 
+/// The authors of an application whose evidence would be read were not checked: refused, never
+/// read as "exclude nobody".
+fn unchecked_application() -> ServiceError {
+    ServiceError::DurableStateUnreadable {
+        detail: "the authors of a trust source application were not checked".to_owned(),
+    }
+}
+
 async fn answer<S: Store>(
     store: &S,
     plan: &TrustOpinionPlan,
@@ -267,7 +275,9 @@ async fn answer<S: Store>(
         .await
         .map_err(compute_refused)??
     };
-    let excluded_sources = excluded.remove(&parts.application).unwrap_or_default();
+    let excluded_sources = excluded
+        .remove(&parts.application)
+        .ok_or_else(unchecked_application)?;
 
     let cross_app_sources = plan.cross_app_sources.clone();
     let key = AreaKey {
@@ -292,6 +302,20 @@ async fn answer<S: Store>(
     };
     let local_subject = frame.subject.clone();
     let cross_app_sources_for_build = cross_app_sources.clone();
+    let cross_sources = cross_app_sources
+        .iter()
+        .map(|(application, subject)| {
+            Ok(CrossAppSource {
+                application: application.clone(),
+                source_subject: subject.clone(),
+                local_subject: local_subject.clone(),
+                excluded_sources: excluded
+                    .get(application)
+                    .cloned()
+                    .ok_or_else(unchecked_application)?,
+            })
+        })
+        .collect::<Result<Vec<_>, ServiceError>>()?;
     let area = parts
         .areas
         .get_or_build(key, || {
@@ -302,15 +326,6 @@ async fn answer<S: Store>(
             let platform = parts.platform.clone();
             async move {
                 let built = compute_trust(move || {
-                    let cross_sources: Vec<CrossAppSource> = cross_app_sources_for_build
-                        .iter()
-                        .map(|(src_app, src_subject)| CrossAppSource {
-                            application: src_app.clone(),
-                            source_subject: src_subject.clone(),
-                            local_subject: local_subject.clone(),
-                            excluded_sources: excluded.get(src_app).cloned().unwrap_or_default(),
-                        })
-                        .collect();
                     let mapped = map_area_with_cross_app(
                         &cut.records,
                         cut.roster.as_ref(),
