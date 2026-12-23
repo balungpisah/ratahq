@@ -478,7 +478,7 @@ function nodeToPlainJs(node) {
     case 'text':
       return node.value;
     case 'unsigned':
-      return Number(node.value);
+      return node.value > BigInt(MAX_SAFE_U64) ? node.value : Number(node.value);
     case 'array':
       return node.items.map(nodeToPlainJs);
     case 'object': {
