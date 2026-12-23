@@ -122,6 +122,7 @@ business_event_kinds! {
     ClientOnboarded => "client-onboarded",
     ClientRotated => "client-rotated",
     ClientDisabled => "client-disabled",
+    ClientRenewed => "client-renewed",
     RegistrationFiled => "registration-filed",
     RegistrationApproved => "registration-approved",
     RegistrationRefused => "registration-refused",

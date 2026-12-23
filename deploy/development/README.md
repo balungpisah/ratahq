@@ -96,6 +96,7 @@ Caddy's local CA. It exposes exactly:
 - `POST /api/v1/passport/reliability-derivation`, `POST /api/v1/passport/room-moderation-projection`,
   and `POST /api/v1/passport/trust-opinion`, authenticated by a scoped bearer token;
 - `GET /api/v1/contribution/claims/{claim_id}/dispute-state`, authenticated by a scoped bearer token;
+- `GET /api/v1/access`, authenticated by a scoped bearer token, for when the caller's own access ends;
 - `POST /api/v1/evidence/records`, `POST /api/v1/evidence/transitions`, and
   `GET /api/v1/evidence/platform-handle`, authenticated by a scoped bearer token (with
   `Idempotency-Key` equal to the signed wire key on writes);

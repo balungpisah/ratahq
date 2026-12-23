@@ -108,6 +108,9 @@ fn tenant_wire(at: u64) -> TenantRecordWire {
     }
 }
 
+/// As the shipped setup records it.
+const OPERATOR_TERM_SECONDS: u64 = 365 * 24 * 60 * 60;
+
 fn genesis_plan(at: u64) -> GenesisRegistryPlan {
     let credential = CredentialReference::new("credential-http-management").unwrap();
     let tenant = TenantRecord::new(tenant_wire(at)).unwrap();
@@ -124,7 +127,7 @@ fn genesis_plan(at: u64) -> GenesisRegistryPlan {
         application,
         credential,
         None,
-        UnixSeconds(at + 10_000),
+        UnixSeconds(at + OPERATOR_TERM_SECONDS),
     )
     .unwrap()
 }
@@ -230,7 +233,7 @@ fn initial_authority(at: u64) -> InitialManagementAuthority {
             mandate_epoch: 1,
             grant_epoch: 1,
             policy_root_epoch: 1,
-            expires_at: at + 3_600,
+            expires_at: at + OPERATOR_TERM_SECONDS,
         },
         approved_packages: vec![ApprovedConsumerPackage {
             tenant_template: tenant_wire(at),

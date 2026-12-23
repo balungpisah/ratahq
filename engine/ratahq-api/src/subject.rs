@@ -933,7 +933,7 @@ pub(crate) async fn begin_step_up<S: Store + 'static>(
 ) -> Result<Response, ApiError> {
     let action = ratahq_identity::StepUpAction::from_token(&request.action).ok_or_else(|| {
         ApiError::MalformedRequest {
-            reason: "action must be leave, link, unlink or recovery-codes".to_owned(),
+            reason: "action must be leave, link, unlink, recovery-codes or create-grant".to_owned(),
         }
     })?;
     let (handle, csrf) = session_and_csrf(&headers)?;
@@ -1361,7 +1361,7 @@ pub struct SubjectCreateGrantRequest {
     pub expected_consent_revision: u64,
 }
 
-/// `POST /subject/grants`: step-up gated subject-controlled presentation grant creation.
+/// `POST /subject/grants`: `create-grant` step-up gated subject-controlled presentation grant creation.
 pub(crate) async fn create_grant<S: Store + 'static>(
     State(state): State<ConsumerAppState<S>>,
     headers: HeaderMap,
