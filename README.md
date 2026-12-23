@@ -184,7 +184,9 @@ The repository includes an executable [engineering evidence procedure](operation
 pinned candidate it records (source commit, image digest, environment) under the owner-delegated
 AI policy — not independent external certification, and not a claim that the current HEAD is
 admitted. Any changed source, image or environment requires refreshed candidate-bound evidence
-before admission may be claimed again.
+before admission may be claimed again. That evidence expired on 2026-12-22: `--require-admitted`
+refuses it until the owner renews it on the real host. Development gates check the stored packet
+as of its own `updated_at` and report the lapse without failing.
 
 The active [v2 policy](operations/production-admission/review-policy.json) allows disclosed AI
 security, privacy, and production-admission approval. External reviews, approval signatures,
