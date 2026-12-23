@@ -1,5 +1,9 @@
 # Knowledge update log
 
+## 2026-12-23
+
+* **Person control decisions**: The owner decided five questions ([person control decisions](passport/person-control-decisions-2026-12-23.md)): a passkey before linking, sharing, disputing, or leaving; all linked accounts on one page after a RataHQ sign-in; no product veto once the person agrees to share; a disputed fact set aside at once and decided by an independent reviewer; erasure on leaving, with consent needed to return. All are decided, not built. No reviewer is named and the law is not checked. Dated notes mark the affected policy cards.
+
 ## 2026-11-10
 
 * **Live trust risk acceptance**: The owner, told that the operator record of 2026-08-30 chose no propagation, that two falsification campaigns rejected `ContextualTypedLipschiTrust-Exp-1`, and that going live needs written risk acceptance, decided the calculation is live ([live trust risk acceptance](trust/live-trust-risk-acceptance-2026-11-10.md)). This is the new written risk-acceptance record the [first-party engine algorithm register](trust/first-party-engine-algorithm-register.md) requires. The same day: both a personal and a community view, unfavourable evidence at the last step only, foundation first and hardening after, algorithm choice delegated to the lead, and a clean cut on everything necessary. What went live is not the rejected candidate but a new design.

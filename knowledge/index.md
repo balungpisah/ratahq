@@ -151,6 +151,7 @@ okf_version: "0.2"
 * [Recipient duties and downstream accountability](passport/recipient-duties.md) - Receipt carries presentation, use, retention, update, audit, and remedy duties.
 * [Coverage, absence, and unobserved contribution](passport/coverage-and-unobserved-contribution.md) - Observation gaps stay distinct from inactivity and distrust.
 * [Identity plurality and linkage](passport/identity-plurality.md) - Legitimate pseudonyms are supported and linkage remains sensitive evidence.
+* [Person control decisions (2026-12-23)](passport/person-control-decisions-2026-12-23.md) - The owner's five decisions on passkeys, the person's page, travelling facts, disputes, and leaving, each with what it replaces and what is not built.
 * [Retention, erasure, and exit](passport/retention-erasure-and-exit.md) - Accountable history remains bounded by purpose, safety, law, source survival, and exit rights.
 
 # Activity and evidence
