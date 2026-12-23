@@ -251,8 +251,10 @@ keys, needs the device to verify the person, and keeps the public key only.
 Once the account has a passkey, a passkey confirms what the account does: `leave`, `link`,
 `unlink`, `recovery-codes` and a grant. `POST /subject/step-up` then answers
 `422 passkey-refused` for these actions. A provider sign-in still confirms closing a departure
-and cancelling a passkey removal. Sessions signed in through a product keep the provider
-step-up.
+and cancelling a passkey removal. A confirmation made with a passkey ends when that passkey is
+removed. Sessions of a product's application keep the provider step-up. A session of RataHQ's own
+application that did not begin with a RataHQ sign-in can use neither, and signs in to RataHQ
+first.
 
 - `GET /subject/passkeys` lists them with the person's own names. At most ten.
 - To confirm an action with a passkey:
