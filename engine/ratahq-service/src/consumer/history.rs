@@ -54,6 +54,10 @@ pub enum AffectedHistoryScope {
     RegisteredClient {
         client_id: String,
     },
+    RegisteredApplication {
+        application_id: String,
+        tenant_id: String,
+    },
 }
 
 #[doc(hidden)]
@@ -108,6 +112,21 @@ pub(super) fn build_operation_history_event(
                 client_id: registration.client_id.clone(),
                 application_id: registration.application_id.clone(),
                 tenant_id: registration.tenant_id.clone(),
+            }),
+        AffectedHistoryScope::RegisteredApplication {
+            application_id,
+            tenant_id,
+        } => service
+            .core
+            .client_authority()
+            .registered_clients()
+            .find(|registration| {
+                registration.application_id == application_id && registration.tenant_id == tenant_id
+            })
+            .map(|registration| ratahq_store::HistoryScope::Workload {
+                client_id: registration.client_id.clone(),
+                application_id,
+                tenant_id,
             }),
     };
     let history_scope = affected_scope.unwrap_or_else(|| ratahq_store::HistoryScope::Workload {

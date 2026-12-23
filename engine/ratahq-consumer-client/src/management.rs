@@ -27,13 +27,6 @@ impl ConsumerClient {
         self.get_with_retry(&url).await
     }
 
-    /// Read one registered application's control roster and admission policies.
-    pub async fn get_application_roster(&self, application_id: &str) -> Result<Value, Error> {
-        validate_consumer_identifier(application_id).map_err(|_| Error::InvalidApplicationId)?;
-        let url = endpoints::management_application_url(&self.origin, application_id, &["roster"])?;
-        self.get_with_retry(&url).await
-    }
-
     /// Apply a key rotation or authority disable request to a managed client.
     ///
     /// The request body is passed through unchanged so the SDK cannot assign
@@ -47,6 +40,22 @@ impl ConsumerClient {
     ) -> Result<Value, Error> {
         validate_consumer_identifier(client_id)?;
         let url = endpoints::management_client_lifecycle_url(&self.origin, client_id)?;
+        self.post_url(&url, body, idempotency, None, None).await
+    }
+
+    /// Suspend or reactivate one application of the manager's tenant.
+    ///
+    /// The request body is passed through unchanged. A lost response can be retried with the
+    /// same caller-supplied idempotency key.
+    pub async fn manage_application_lifecycle(
+        &self,
+        application_id: &str,
+        body: &Value,
+        idempotency: Option<&str>,
+    ) -> Result<Value, Error> {
+        validate_consumer_identifier(application_id).map_err(|_| Error::InvalidApplicationId)?;
+        let url =
+            endpoints::management_application_url(&self.origin, application_id, &["lifecycle"])?;
         self.post_url(&url, body, idempotency, None, None).await
     }
 

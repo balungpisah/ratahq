@@ -6,7 +6,7 @@
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::Signer;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use ratahq_engine::OperatorPrincipal;
 use ratahq_identity::domain::HandleDerivationKey;
@@ -158,10 +158,6 @@ pub async fn try_exchange<S: Store>(
 }
 
 pub async fn install_management<S: Store>(service: &mut PersistedService<S>) {
-    use ratahq_engine::{
-        AdmissionPolicySet, AuthorityGroup, AuthorityGroupId, AuthorityPolicy, ControllerId,
-        EvidenceEpochId, FirstPartyControlRoster, IssuerId, PolicyScopeId, SubjectId,
-    };
     use ratahq_tenancy::lifecycle::RecordedApprovals;
     let registration = |client: &str, app: &str, credential: &str, seed| RegisteredWorkloadClient {
         client_id: client.to_owned(),
@@ -205,27 +201,6 @@ pub async fn install_management<S: Store>(service: &mut PersistedService<S>) {
         reason: TransitionReason::new("reviewed").unwrap(),
         effective_at: at,
     };
-    let operator = OperatorPrincipal::new(OPERATOR).unwrap();
-    let subject = SubjectId::new("alice").unwrap();
-    let issuer = IssuerId::new("issuer").unwrap();
-    let group = AuthorityGroupId::new("group").unwrap();
-    let policy = AuthorityPolicy::new(
-        operator.clone(),
-        subject.clone(),
-        EvidenceEpochId::new("e").unwrap(),
-        PolicyScopeId::new("p").unwrap(),
-        BTreeMap::from([(
-            group,
-            AuthorityGroup {
-                members: BTreeMap::from([(
-                    issuer,
-                    hex::encode(crate::common::signing_key(31).verifying_key().to_bytes()),
-                )]),
-            },
-        )]),
-        1,
-    )
-    .unwrap();
     let mut application: ApplicationRecordWire =
         serde_json::from_value(serde_json::to_value(plan().application()).unwrap()).unwrap();
     application.application = ApplicationId::new("application-consumer").unwrap();
@@ -245,15 +220,6 @@ pub async fn install_management<S: Store>(service: &mut PersistedService<S>) {
                 12,
             ),
             grant: grant("consumer", "application-consumer", "trust-submit"),
-            roster: FirstPartyControlRoster {
-                operator_principal: operator,
-                entries: BTreeMap::from([(
-                    subject.clone(),
-                    ControllerId::new("alice-owner").unwrap(),
-                )]),
-            },
-            admission_policies: AdmissionPolicySet::new(BTreeMap::from([(subject, policy)]))
-                .unwrap(),
             activation: activation(NOW - 2),
             application_registration_at: NOW - 3,
             application_credential_expires_at: NOW + 3_600,

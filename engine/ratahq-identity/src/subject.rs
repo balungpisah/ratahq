@@ -60,14 +60,6 @@ impl StepUpAction {
         }
     }
 
-    /// Whether the action changes the account's passkeys. Its step-up serves nothing else.
-    pub fn is_about_passkeys(self) -> bool {
-        matches!(
-            self,
-            Self::AddPasskey | Self::RemovePasskey | Self::CancelPasskeyRemoval
-        )
-    }
-
     pub fn from_token(token: &str) -> Option<Self> {
         match token {
             "leave" => Some(Self::Leave),

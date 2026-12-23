@@ -5,29 +5,25 @@ mod common;
 #[path = "consumer_service_journey/membership_enrolment.rs"]
 mod membership_enrolment;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
 use base64::Engine as _;
 use common::{quota_with, signing_key};
 use ed25519_dalek::{Signer, VerifyingKey};
-use ratahq_engine::{
-    AdmissionPolicySet, AuthorityGroup, AuthorityGroupId, AuthorityPolicy, ControllerId,
-    EvidenceEpochId, FirstPartyControlRoster, IssuerId, OperatorPrincipal, PolicyScopeId,
-    SubjectId,
-};
+use ratahq_engine::OperatorPrincipal;
 use ratahq_identity::HandleDerivationKey;
 use ratahq_service::{
-    AffectedParties, ApplicationActivationDecision, ApprovedConsumerPackage,
-    BusinessHistoryRequest, ClientLifecycleAction, ClientLifecycleCommand, ContributionClaimState,
-    ContributionClaimType, ContributionEvidenceKind, ContributionLifecycleEvent,
-    ContributionLifecycleKind, ContributionOrigin, ContributionPeriod, ContributionPurpose,
-    ContributionSensitivity, IdentityMembershipProvisioning, InitialManagementAuthority,
-    LocalGenesisApproval, ManagementOnboardingCommand, OwnerPresentedProjectionRequest,
-    PersistedService, RegistrationDecision, RegistrationDecisionCommand, RegistrationFilingCommand,
-    RetentionPolicy, ServiceConfig, ServiceError, SubmitLifecycleEventCommand,
-    SubmitTypedClaimCommand, TestimonyVantage, TypedClaimResult,
-    UnstampedContributionClaimEnvelope, UnstampedTypedClaim,
+    AffectedParties, ApplicationActivationDecision, ApplicationLifecycleAction,
+    ApplicationLifecycleCommand, ApprovedConsumerPackage, BusinessHistoryRequest,
+    ClientLifecycleAction, ClientLifecycleCommand, ContributionClaimState, ContributionClaimType,
+    ContributionEvidenceKind, ContributionLifecycleEvent, ContributionLifecycleKind,
+    ContributionOrigin, ContributionPeriod, ContributionPurpose, ContributionSensitivity,
+    IdentityMembershipProvisioning, InitialManagementAuthority, LocalGenesisApproval,
+    ManagementOnboardingCommand, OwnerPresentedProjectionRequest, PersistedService,
+    RegistrationDecision, RegistrationDecisionCommand, RegistrationFilingCommand, RetentionPolicy,
+    ServiceConfig, ServiceError, SubmitLifecycleEventCommand, SubmitTypedClaimCommand,
+    TestimonyVantage, TypedClaimResult, UnstampedContributionClaimEnvelope, UnstampedTypedClaim,
     client_auth::{
         CLIENT_ASSERTION_TYPE, ClientAssertionRequest, ClientAuthError, RegisteredWorkloadClient,
         TokenEntropy, WorkloadGrant,
@@ -158,57 +154,6 @@ fn config() -> ServiceConfig {
     }
 }
 
-fn roster() -> FirstPartyControlRoster {
-    FirstPartyControlRoster {
-        operator_principal: OperatorPrincipal::new(OPERATOR).unwrap(),
-        entries: BTreeMap::from([
-            (
-                SubjectId::new("alice").unwrap(),
-                ControllerId::new("alice-owner").unwrap(),
-            ),
-            (
-                SubjectId::new("bob").unwrap(),
-                ControllerId::new("bob-owner").unwrap(),
-            ),
-        ]),
-    }
-}
-
-fn admission_policies() -> AdmissionPolicySet {
-    let issuer_key = signing_key(31).verifying_key();
-    let issuer = IssuerId::new("issuer-control").unwrap();
-    let group = AuthorityGroupId::new("authority-one").unwrap();
-    let policies = ["alice", "bob"]
-        .into_iter()
-        .map(|subject| {
-            let subject = SubjectId::new(subject).unwrap();
-            let policy = AuthorityPolicy::new(
-                OperatorPrincipal::new(OPERATOR).unwrap(),
-                subject.clone(),
-                EvidenceEpochId::new("evidence-v1").unwrap(),
-                PolicyScopeId::new("policy-v1").unwrap(),
-                BTreeMap::from([(
-                    group.clone(),
-                    AuthorityGroup {
-                        members: BTreeMap::from([(
-                            issuer.clone(),
-                            issuer_key
-                                .as_bytes()
-                                .iter()
-                                .map(|byte| format!("{byte:02x}"))
-                                .collect(),
-                        )]),
-                    },
-                )]),
-                1,
-            )
-            .unwrap();
-            (subject, policy)
-        })
-        .collect();
-    AdmissionPolicySet::new(policies).unwrap()
-}
-
 fn initial_authority() -> InitialManagementAuthority {
     InitialManagementAuthority {
         registration: RegisteredWorkloadClient {
@@ -274,8 +219,6 @@ fn initial_authority() -> InitialManagementAuthority {
                 policy_root_epoch: 1,
                 expires_at: NOW + 3_600,
             },
-            roster: roster(),
-            admission_policies: admission_policies(),
             activation: ApplicationActivationDecision {
                 approvals: RecordedApprovals::new([
                     ApprovalReference::new("consumer-approval-one").unwrap(),
@@ -678,6 +621,24 @@ async fn management_lifecycle_rotates_and_revokes_durably() {
         (2, 2)
     );
     assert!(!disabled.result.enabled);
+    // A disabled client has no further lifecycle, so its history never holds a rotation that
+    // could not take effect.
+    let mut rotate_disabled = lifecycle_command(
+        "rotate-disabled-consumer",
+        ClientLifecycleAction::RotateKey {
+            key_id: "consumer-key-v3".to_owned(),
+            verifying_key: signing_key(14).verifying_key().to_bytes(),
+        },
+    );
+    rotate_disabled.expected_client_epoch = 2;
+    rotate_disabled.expected_key_epoch = 2;
+    rotate_disabled.expected_grant_epoch = 2;
+    assert!(matches!(
+        service
+            .manage_client_lifecycle(&manager, rotate_disabled, NOW)
+            .await,
+        Err(ServiceError::ClientAuth(ClientAuthError::AuthorityRevoked))
+    ));
     assert!(matches!(
         service
             .submit_typed_claim(
@@ -687,6 +648,233 @@ async fn management_lifecycle_rotates_and_revokes_durably() {
             )
             .await,
         Err(ServiceError::ClientAuth(_))
+    ));
+}
+
+fn application_command(
+    key: &str,
+    application_id: &str,
+    action: ApplicationLifecycleAction,
+) -> ApplicationLifecycleCommand {
+    ApplicationLifecycleCommand {
+        idempotency_key: format!("test_{key:_<22}"),
+        created_at_unix_seconds: NOW,
+        application_id: application_id.to_owned(),
+        action,
+    }
+}
+
+fn refusal_code<T: std::fmt::Debug>(outcome: Result<T, ServiceError>) -> &'static str {
+    match outcome.unwrap_err() {
+        ServiceError::ConsumerRefused { code, .. } => code,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Suspension refuses tokens issued before it and new token requests, survives a restart and can
+/// be undone; the credentials and epochs stay as they were.
+#[tokio::test]
+async fn a_suspended_application_is_refused_until_it_is_reactivated() {
+    use ApplicationLifecycleAction::{Reactivate, Suspend};
+    let store = InMemoryStore::new();
+    let mut service = initialized_with(store.clone(), initial_authority()).await;
+    let manager = token(
+        &mut service,
+        MANAGEMENT_CLIENT,
+        "management-key",
+        11,
+        "manager-application-lifecycle",
+        171,
+    )
+    .await;
+    service
+        .onboard_workload(&manager, onboarding("application-lifecycle"), NOW)
+        .await
+        .unwrap();
+    let subject = provision_member(&mut service, "subject", CONSUMER_APPLICATION, TENANT).await;
+    let consumer = token(
+        &mut service,
+        CONSUMER_CLIENT,
+        "consumer-key",
+        12,
+        "consumer-before-suspension",
+        172,
+    )
+    .await;
+    admit_claim_as(&mut service, &consumer, "claim-before", &subject).await;
+
+    assert_eq!(
+        refusal_code(
+            service
+                .manage_application_lifecycle(
+                    &manager,
+                    application_command("too-early", CONSUMER_APPLICATION, Reactivate),
+                    NOW,
+                )
+                .await
+        ),
+        "application-lifecycle-conflict"
+    );
+    let suspend = application_command("suspend", CONSUMER_APPLICATION, Suspend);
+    let suspended = service
+        .manage_application_lifecycle(&manager, suspend.clone(), NOW)
+        .await
+        .unwrap();
+    assert_eq!(suspended.result.application_id, CONSUMER_APPLICATION);
+    assert_eq!(suspended.result.state, ApplicationLifecycleState::Suspended);
+    assert_eq!(
+        refusal_code(
+            service
+                .manage_application_lifecycle(
+                    &manager,
+                    application_command("suspend-again", CONSUMER_APPLICATION, Suspend),
+                    NOW,
+                )
+                .await
+        ),
+        "application-lifecycle-conflict"
+    );
+    drop(service);
+
+    let mut service = PersistedService::start(config(), store).await.unwrap();
+    assert_eq!(
+        service
+            .manage_application_lifecycle(&manager, suspend, NOW)
+            .await
+            .unwrap(),
+        suspended,
+        "the same command answers with its stored result"
+    );
+    assert_eq!(
+        refusal_code(
+            service
+                .submit_typed_claim(
+                    &consumer,
+                    claim_command("while-suspended", "claim-while-suspended", &subject),
+                    NOW,
+                )
+                .await
+        ),
+        "application-not-active"
+    );
+    let assertion = jwt(CONSUMER_CLIENT, "consumer-key", 12, "while-suspended");
+    assert_eq!(
+        refusal_code(
+            service
+                .commit(|service| service.exchange_client_assertion(
+                    ClientAssertionRequest {
+                        client_id: CONSUMER_CLIENT,
+                        client_assertion_type: CLIENT_ASSERTION_TYPE,
+                        client_assertion: &assertion,
+                    },
+                    TokenEntropy::from_csprng([173; 32]).unwrap(),
+                    NOW,
+                ))
+                .await
+        ),
+        "application-not-active"
+    );
+    let row = |service: &PersistedService<InMemoryStore>| {
+        service
+            .read_authority()
+            .management_client_inventory(&manager, NOW)
+            .unwrap()
+            .clients
+            .into_iter()
+            .find(|client| client.client_id == CONSUMER_CLIENT)
+            .unwrap()
+    };
+    let while_suspended = row(&service);
+    assert_eq!(
+        while_suspended.application_state,
+        ApplicationLifecycleState::Suspended
+    );
+
+    let reactivated = service
+        .manage_application_lifecycle(
+            &manager,
+            application_command("reactivate", CONSUMER_APPLICATION, Reactivate),
+            NOW,
+        )
+        .await
+        .unwrap();
+    assert_eq!(reactivated.result.state, ApplicationLifecycleState::Active);
+    let after = row(&service);
+    assert_eq!(after.application_state, ApplicationLifecycleState::Active);
+    assert_eq!(
+        (after.client_epoch, after.key_epoch, after.grant_epoch),
+        (
+            while_suspended.client_epoch,
+            while_suspended.key_epoch,
+            while_suspended.grant_epoch
+        )
+    );
+    admit_claim_as(&mut service, &consumer, "claim-after", &subject).await;
+
+    // The affected client reads both changes in its own history.
+    let reader = service.read_authority();
+    let prepared = reader
+        .prepare_consumer_business_history(&consumer, BusinessHistoryRequest::default(), NOW)
+        .unwrap();
+    let history = reader
+        .finalize_business_history_read(prepared.fetch().await, NOW)
+        .unwrap();
+    for kind in [
+        ratahq_store::BusinessEventKind::ApplicationSuspended,
+        ratahq_store::BusinessEventKind::ApplicationReactivated,
+    ] {
+        let event = history
+            .events
+            .iter()
+            .find(|event| event.kind == kind)
+            .unwrap();
+        assert_eq!(event.actor_client_id, MANAGEMENT_CLIENT);
+        assert_eq!(event.target.resource_id, CONSUMER_APPLICATION);
+    }
+}
+
+#[tokio::test]
+async fn application_suspension_refuses_management_and_unknown_applications() {
+    let mut service = initialized().await;
+    let manager = token(
+        &mut service,
+        MANAGEMENT_CLIENT,
+        "management-key",
+        11,
+        "manager-application-refusals",
+        174,
+    )
+    .await;
+    assert_eq!(
+        refusal_code(
+            service
+                .manage_application_lifecycle(
+                    &manager,
+                    application_command(
+                        "own",
+                        MANAGEMENT_APPLICATION,
+                        ApplicationLifecycleAction::Suspend,
+                    ),
+                    NOW,
+                )
+                .await
+        ),
+        "client-lifecycle-self-refused"
+    );
+    // Not onboarded yet, so no client of this tenant has it.
+    assert!(matches!(
+        service
+            .manage_application_lifecycle(
+                &manager,
+                application_command(
+                    "unknown",
+                    CONSUMER_APPLICATION,
+                    ApplicationLifecycleAction::Suspend,
+                ),
+                NOW,
+            )
+            .await,
+        Err(ServiceError::ClientAuth(ClientAuthError::ContextMismatch))
     ));
 }
 
@@ -3347,7 +3535,6 @@ fn applicant_decision(
         decision,
         reason: reason.map(str::to_owned),
         // The persistence layer fills the service operator; the request never carries it.
-        operator_principal: String::new(),
     }
 }
 
@@ -3732,11 +3919,9 @@ async fn registration_management_is_scoped_before_decisions_and_receipt_replay()
         legacy.key.application_id = MANAGEMENT_APPLICATION.to_owned();
         legacy.key.tenant_id = TENANT.to_owned();
         legacy.operation_id = format!("legacy-cross-tenant-{label}");
-        let mut fingerprint_command = owner_command.clone();
-        fingerprint_command.operator_principal = OPERATOR.to_owned();
         legacy.semantic_fingerprint_sha256 = format!(
             "sha256:{:x}",
-            Sha256::digest(serde_json::to_vec(&fingerprint_command).unwrap())
+            Sha256::digest(serde_json::to_vec(&owner_command).unwrap())
         );
         let planted_at = service.revision().unwrap();
         service
@@ -4341,6 +4526,87 @@ async fn ended_or_disabled_access_is_not_renewed() {
             ..
         })
     ));
+}
+
+/// A suspended application is not renewed, like disabled access, and nobody is asked to. Its end
+/// does not move, so once it is reactivated in time the same renewal succeeds.
+#[tokio::test]
+async fn a_suspended_applications_access_is_renewed_only_after_reactivation() {
+    const DAY: u64 = 24 * 60 * 60;
+    let (mut service, _) = onboarded_for(30 * DAY).await;
+    let manager = token(
+        &mut service,
+        MANAGEMENT_CLIENT,
+        "management-key",
+        11,
+        "renew-manager-suspended",
+        107,
+    )
+    .await;
+    let row = |service: &PersistedService<InMemoryStore>| {
+        service
+            .read_authority()
+            .management_client_inventory(&manager, NOW)
+            .unwrap()
+            .clients
+            .into_iter()
+            .find(|row| row.client_id == CONSUMER_CLIENT)
+            .unwrap()
+    };
+    let before = row(&service);
+    assert!(before.renewal_due);
+
+    service
+        .manage_application_lifecycle(
+            &manager,
+            application_command(
+                "renew-suspend",
+                CONSUMER_APPLICATION,
+                ApplicationLifecycleAction::Suspend,
+            ),
+            NOW,
+        )
+        .await
+        .unwrap();
+    let mut renew = lifecycle_command("renew-suspended", ClientLifecycleAction::RenewAccess);
+    renew.created_at_unix_seconds = NOW;
+    assert!(matches!(
+        service
+            .manage_client_lifecycle(&manager, renew.clone(), NOW)
+            .await,
+        Err(ServiceError::ConsumerRefused {
+            code: "access-renewal-refused",
+            ..
+        })
+    ));
+    let suspended = row(&service);
+    assert!(!suspended.renewal_due);
+    assert_eq!(
+        suspended.access_ends_at_unix_seconds,
+        before.access_ends_at_unix_seconds
+    );
+
+    service
+        .manage_application_lifecycle(
+            &manager,
+            application_command(
+                "renew-reactivate",
+                CONSUMER_APPLICATION,
+                ApplicationLifecycleAction::Reactivate,
+            ),
+            NOW,
+        )
+        .await
+        .unwrap();
+    assert!(row(&service).renewal_due);
+    let renewed = service
+        .manage_client_lifecycle(&manager, renew, NOW)
+        .await
+        .unwrap();
+    assert_eq!(
+        renewed.result.access_ends_at_unix_seconds,
+        Some(NOW + 365 * DAY)
+    );
 }
 
 /// The operator's own access is renewed on the server, year after year, under the rules of a
@@ -5199,6 +5465,29 @@ async fn owner_grant_mutation_enforces_consent_revision_cas() {
         )
         .await
         .unwrap();
+    // The expected revision is part of the request: the same key with another one conflicts.
+    assert!(matches!(
+        service
+            .register_owner_presentation_grant(
+                &token,
+                ratahq_service::RegisterOwnerPresentationGrantCommand {
+                    idempotency_key: command_key("cas-grant-register"),
+                    created_at_unix_seconds: NOW,
+                    owner_presentation_grant_id: CAS_GRANT.to_owned(),
+                    subject: subject_handle(),
+                    purpose: ContributionPurpose::LivingRecord,
+                    recipient: "recipient".to_owned(),
+                    period: contribution_period(),
+                    expected_consent_revision: 5,
+                },
+                NOW,
+            )
+            .await,
+        Err(ServiceError::ConsumerRefused {
+            code: "idempotency-conflict",
+            ..
+        })
+    ));
     // A period exceeding the stored bounds is refused as a narrow regardless of revision.
     assert!(matches!(
         service

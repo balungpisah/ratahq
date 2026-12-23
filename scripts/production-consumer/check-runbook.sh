@@ -32,8 +32,6 @@ validate_runbook() {
         'previously valid assertion and token refuse' \
         '`max_tokens` or `max_assertion_replays` is refused' \
         '`authority_integrity` secret that keys the authority-row MACs' \
-        '`identity_snapshot` and `registry_snapshot` are retired' \
-        'repin the custody bundle digest' \
         're-initialisation, and no migration or compatibility decoder exists' \
         'Cleanup is part of the same atomic' \
         'Raw HTTP request inputs and submitted' \

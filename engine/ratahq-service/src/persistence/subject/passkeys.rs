@@ -9,9 +9,8 @@ use serde_json::Value;
 
 use super::*;
 use crate::consumer::{
-    PreparedConsumerOperation, SubjectActionCommand, SubjectPasskeyAddedResult,
-    SubjectPasskeyRemovalCancelledResult, SubjectPasskeyRemovalRequestedResult,
-    SubjectPasskeysView, parse_passkey_ref, passkey_refused,
+    SubjectPasskeyAddedResult, SubjectPasskeyRemovalCancelledResult,
+    SubjectPasskeyRemovalRequestedResult, SubjectPasskeysView, parse_passkey_ref, passkey_refused,
 };
 
 /// A receipt and the session that follows it, whose step-up is used up. An exact replay has no
@@ -79,7 +78,10 @@ impl<S: Store> PersistedService<S> {
         now: u64,
     ) -> Result<LiveSession, ServiceError> {
         self.ensure_command_ready()?;
-        let live = self.live_session(handle, Some(csrf_token), now).await?;
+        let live = self
+            .read_authority()
+            .live_session(handle, Some(csrf_token), now)
+            .await?;
         let identity = self.service.identity();
         let cap = identity
             .capability_from_anchor(&live.anchor)
@@ -283,9 +285,8 @@ impl<S: Store> PersistedService<S> {
         let new = site
             .finish_adding(pending, answer)
             .map_err(|_| answer_refused())?;
-        let name = name.to_owned();
-        self.change_passkey(live, prepared, now, move |service, prepared, anchor| {
-            service.subject_add_passkey_operation(prepared, anchor, &new, &name, now)
+        self.run_with_step_up(&live.record, &live.anchor, now, |service| {
+            service.subject_add_passkey_operation(prepared.clone(), &live.anchor, &new, name, now)
         })
         .await
     }
@@ -311,8 +312,13 @@ impl<S: Store> PersistedService<S> {
         if let Some(original) = self.existing_consumer_operation(&prepared, now).await? {
             return Ok((original, None));
         }
-        self.change_passkey(live, prepared, now, move |service, prepared, anchor| {
-            service.subject_request_passkey_removal_operation(prepared, anchor, ordinal, now)
+        self.run_with_step_up(&live.record, &live.anchor, now, |service| {
+            service.subject_request_passkey_removal_operation(
+                prepared.clone(),
+                &live.anchor,
+                ordinal,
+                now,
+            )
         })
         .await
     }
@@ -338,50 +344,14 @@ impl<S: Store> PersistedService<S> {
         if let Some(original) = self.existing_consumer_operation(&prepared, now).await? {
             return Ok((original, None));
         }
-        self.change_passkey(live, prepared, now, move |service, prepared, anchor| {
-            service.subject_cancel_passkey_removal_operation(prepared, anchor, ordinal, now)
-        })
-        .await
-    }
-
-    /// Commit one passkey command with the session's step-up, which serves once: the session
-    /// holding it ends before the command commits, and a successor without it follows. The
-    /// command is rehearsed first (nothing it stages is kept), so a refused one leaves the
-    /// session and its step-up as they were.
-    async fn change_passkey<Result_: ConsumerOperationResult>(
-        &mut self,
-        live: LiveSession,
-        prepared: PreparedConsumerOperation<SubjectActionCommand>,
-        now: u64,
-        command: impl Fn(
-            &mut RataHqService,
-            PreparedConsumerOperation<SubjectActionCommand>,
-            &SubjectSessionAnchor,
-        ) -> Result<OperationView<Result_>, ServiceError>,
-    ) -> Result<Changed<Result_>, ServiceError> {
-        let anchor = live.anchor.clone();
-        let rehearsal = prepared.clone();
-        let (_, _, pending) = self
-            .service
-            .stage_command(|service| command(service, rehearsal, &anchor))?;
-        if let Some(pending) = &pending {
-            self.reject_existing_history_identity(pending).await?;
-        }
-        self.store
-            .revoke_subject_session(
-                &self.operator,
-                &live.record.verifier,
-                "step-up-consumed",
+        self.run_with_step_up(&live.record, &live.anchor, now, |service| {
+            service.subject_cancel_passkey_removal_operation(
+                prepared.clone(),
+                &live.anchor,
+                ordinal,
                 now,
             )
-            .await
-            .map_err(store_failure)?;
-        let receipt = self
-            .run(move |service| command(service, prepared, &anchor))
-            .await?;
-        let successor = self
-            .consume_step_up(&live.record, &live.anchor, now)
-            .await?;
-        Ok((receipt, successor))
+        })
+        .await
     }
 }

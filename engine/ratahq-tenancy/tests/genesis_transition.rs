@@ -204,8 +204,6 @@ fn activate_management(registry: &mut ApplicationRegistry) {
                 approvals,
                 actor_role: ADMIN,
                 now: UnixSeconds(at),
-                reactivation_credential: None,
-                reactivation_rotation_window: None,
             })
             .unwrap();
     }
@@ -847,8 +845,6 @@ fn genesis_restore_matrix_handles_fresh_completed_and_evolved_states() {
                 approvals: RecordedApprovals::none(),
                 actor_role: ADMIN,
                 now: UnixSeconds(at),
-                reactivation_credential: None,
-                reactivation_rotation_window: None,
             })
             .unwrap();
     }

@@ -117,10 +117,7 @@ async fn membership_enrolment_replays_across_time_and_restart_without_new_identi
         .iter()
         .map(|event| event.summary.state.as_deref())
         .collect();
-    assert_eq!(
-        states,
-        BTreeSet::from([Some("created-unclaimed"), Some("existing-unclaimed")])
-    );
+    assert_eq!(states, BTreeSet::from([Some("created"), Some("existing")]));
     // A no-change enrolment receipt must remain exact even after the member leaves.
     // The test-only subject capability performs the lifecycle change independently
     // of any platform claim ceremony.

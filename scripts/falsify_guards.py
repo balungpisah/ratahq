@@ -344,23 +344,17 @@ GUARANTEES: list[Guarantee] = [
         ),
     ),
     Guarantee(
-        name="suspension-revokes-credential",
+        name="suspended-application-does-not-resolve",
         kind="state",
         crate="ratahq-tenancy",
         target=("--lib",),
-        probe="probe_a_presuspension_credential_never_serves_again",
+        probe="a_suspended_application_stops_resolving_and_the_same_credential_resolves_after_reactivation",
         guards=(
             Mutation(
-                name="suspension-revokes-credential",
+                name="suspended-application-does-not-resolve",
                 path="ratahq-tenancy/src/registry.rs",
-                old=(
-                    "        if to == ApplicationLifecycleState::Suspended\n"
-                    "            && let Some(active) = self.credentials.active_epoch(&application)"
-                ),
-                new=(
-                    "        if false\n"
-                    "            && let Some(active) = self.credentials.active_epoch(&application)"
-                ),
+                old="            ApplicationLifecycleState::Suspended => ResolutionOutcome::Suspended { application },",
+                new="            ApplicationLifecycleState::Suspended => ResolutionOutcome::Resolved(context),",
             ),
         ),
     ),
@@ -391,21 +385,6 @@ GUARANTEES: list[Guarantee] = [
                 path="ratahq-tenancy/src/registry.rs",
                 old="        if !allow_predecessor && record.predecessor().is_some() {",
                 new="        if false && record.predecessor().is_some() {",
-            ),
-        ),
-    ),
-    Guarantee(
-        name="lifecycle-gates-before-mint",
-        kind="state",
-        crate="ratahq-tenancy",
-        target=("--lib",),
-        probe="probe_a_refused_reactivation_binds_no_credential_reference",
-        guards=(
-            Mutation(
-                name="lifecycle-gates-before-mint",
-                path="ratahq-tenancy/src/registry.rs",
-                old="            .check(&candidate)?;",
-                new="            .check(&candidate)\n            .map_or((), |()| ());",
             ),
         ),
     ),

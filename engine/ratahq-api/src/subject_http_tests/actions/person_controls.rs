@@ -106,38 +106,47 @@ async fn a_claim_link_is_accepted_only_from_a_ratahq_sign_in_and_keeps_the_handl
     world.idp.set_subject("idp-sub-carol");
     let carol = signed_in(&world, MANAGEMENT_APPLICATION, &carol_invitation).await;
 
+    let (status, _, issued) = claim_link(&world, &handle, "claim-link").await;
+    assert_eq!(status, StatusCode::OK, "{issued}");
+    assert_eq!(issued["result"]["membership_handle"], handle);
     let accept = async |key: &str| {
-        let (status, _, issued) = claim_link(&world, &handle, key).await;
-        assert_eq!(status, StatusCode::OK, "{issued}");
-        assert_eq!(issued["result"]["membership_handle"], handle);
-        let token = issued["result"]["claim_token"].clone();
-        let answer = post_action(
+        post_action(
             &world,
             "/api/v1/subject/claims/accept",
             &carol,
             key,
-            Some(json!({"claim_token": token})),
+            Some(json!({"claim_token": issued["result"]["claim_token"]})),
         )
-        .await;
-        (issued["result"]["ceremony_id"].clone(), answer)
+        .await
     };
-    // The platform's own provider is not a RataHQ sign-in.
-    let (_, refused) = accept("claim-by-platform").await;
+    // The platform's own provider is not a RataHQ sign-in. The refusal leaves the link usable.
     assert_problem(
-        &refused,
+        &accept("claim-by-platform").await,
         StatusCode::FORBIDDEN,
         "subject-session-class-insufficient",
     );
     register_core_route(&world, MANAGEMENT_APPLICATION).await;
-    let (ceremony, (status, _, accepted)) = accept("claim-by-person").await;
+    let (status, _, accepted) = accept("claim-by-person").await;
     assert_eq!(status, StatusCode::OK, "{accepted}");
     assert_eq!(accepted["result"]["membership_handle"], handle);
     assert_eq!(accepted["result"]["application"], APP);
     assert_eq!(accepted["result"]["state"], "claimed");
-    assert_eq!(accepted["result"]["ceremony_id"], ceremony);
+    assert_eq!(
+        accepted["result"]["ceremony_id"],
+        issued["result"]["ceremony_id"]
+    );
     assert!(
         !accepted.to_string().contains("subject-carol"),
         "{accepted}"
+    );
+    // A lost answer: the same request again returns the same receipt. A new one is refused.
+    let (status, _, repeated) = accept("claim-by-person").await;
+    assert_eq!(status, StatusCode::OK, "{repeated}");
+    assert_eq!(repeated, accepted);
+    assert_problem(
+        &accept("claim-second-time").await,
+        StatusCode::UNAUTHORIZED,
+        "invalid-token",
     );
 
     let again = enrol(&world, "member-to-claim", "enrol-claimed").await;

@@ -1,4 +1,4 @@
-//! Replay, succession and reactivation guards for the application registry.
+//! Replay and succession guards for the application registry.
 
 use super::*;
 
@@ -67,83 +67,6 @@ pub(super) fn check_successor_cross_record(
         return Err(TenancyError::SuccessorMustNotReusePredecessorMaterial {
             predecessor: predecessor.clone(),
             what: "owning tenant, which a succession exists to change",
-        });
-    }
-    Ok(())
-}
-
-pub(super) fn check_reactivation_epoch_chronology(
-    history: &LifecycleHistory,
-    credentials: &CredentialLedger,
-) -> Result<(), TenancyError> {
-    let application = history.application();
-    for transition in history.transitions() {
-        let reactivating = is_reactivation(transition.from, transition.to);
-        match (reactivating, transition.credential_epoch) {
-            (false, CredentialEpochSignal::NoNewEpoch) => {}
-            (false, CredentialEpochSignal::NewEpochMinted(epoch)) => {
-                return Err(TenancyError::RestoreRevalidationFailed {
-                    detail: format!(
-                        "application {application} records new epoch {epoch} on {} -> {}, which \
-                         is not a reactivation",
-                        transition.from, transition.to
-                    ),
-                });
-            }
-            (true, CredentialEpochSignal::NoNewEpoch) => {
-                return Err(TenancyError::RestoreRevalidationFailed {
-                    detail: format!(
-                        "application {application} records a reactivation without naming a \
-                         minted epoch"
-                    ),
-                });
-            }
-            (true, CredentialEpochSignal::NewEpochMinted(epoch)) => {
-                let Some(record) = credentials.epoch(application, epoch) else {
-                    return Err(TenancyError::RestoreRevalidationFailed {
-                        detail: format!(
-                            "application {application} records reactivation minting epoch \
-                             {epoch}, which the credential ledger does not hold"
-                        ),
-                    });
-                };
-                let prior_revoked = credentials.epochs(application).any(|existing| {
-                    existing.epoch() < epoch && existing.state() == CredentialEpochState::Revoked
-                });
-                if !prior_revoked {
-                    return Err(TenancyError::RestoreRevalidationFailed {
-                        detail: format!(
-                            "application {application} reactivation names epoch {epoch} without \
-                             a distinct prior revoked epoch"
-                        ),
-                    });
-                }
-                if record.created_at() != transition.effective_at {
-                    return Err(TenancyError::RestoreRevalidationFailed {
-                        detail: format!(
-                            "application {application} reactivation at {} names epoch {epoch} \
-                             created at {}",
-                            transition.effective_at,
-                            record.created_at()
-                        ),
-                    });
-                }
-            }
-        }
-    }
-    // Suspension revokes the live credential epoch (see `transition`), so a suspended
-    // application with an active epoch describes a state live publication never produces. A
-    // stored state that flips a revoked epoch back to active while the lifecycle stays
-    // suspended is refused here rather than trusted (IDTEN-05, independent review).
-    if history.current_state() == ApplicationLifecycleState::Suspended
-        && let Some(active) = credentials.active_epoch(application)
-    {
-        return Err(TenancyError::RestoreRevalidationFailed {
-            detail: format!(
-                "application {application} is suspended but credential epoch {} is active; \
-                 suspension revokes the live epoch",
-                active.epoch()
-            ),
         });
     }
     Ok(())

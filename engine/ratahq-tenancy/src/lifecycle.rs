@@ -7,10 +7,8 @@
 //! The contract's transition table is reproduced here as executable code: `proposed -> review`,
 //! `review -> active`, `active <-> restricted`, `active/restricted -> suspended`,
 //! `suspended -> active/restricted`, any non-terminal `-> decommissioning`, and
-//! `decommissioning -> tombstoned`. Nothing else is a transition. Two of those edges are gated:
-//! `review -> active` needs recorded independent approvals, and reactivation from `suspended`
-//! needs approvals *and* a caller-signalled new credential epoch, because the contract says
-//! reactivation is never automatic after time elapses or payment resumes.
+//! `decommissioning -> tombstoned`. Nothing else is a transition. One of those edges is
+//! gated: `review -> active` needs recorded independent approvals.
 //!
 //! # What this module does NOT establish
 //!
@@ -27,13 +25,6 @@
 //!   references point at two genuinely independent humans, whether either approver was competent
 //!   or unconflicted, or whether the approval was granted for *this* transition. Two references
 //!   minted by one person defeat the count and this module will not notice.
-//!
-//! - **The credential epoch signal is a named claim, not a ledger.** [`CredentialEpochSignal`]
-//!   records whether a new epoch was minted and, when it was, which epoch number the caller
-//!   named. This module owns no credentials and cannot check that the named epoch exists or that
-//!   the previous one was revoked. A caller that names an epoch without minting it still
-//!   reactivates as far as this machine is concerned. Only the registry, which holds both the
-//!   history and the ledger, can make the name true.
 //!
 //! - **The role is presented, not authenticated.** [`LifecycleTransition::actor_role`] is a
 //!   field on a struct the caller builds. Competence is checked against the presented role; that
@@ -59,21 +50,14 @@
 //! approvals — and the recorded `current` and `last_effective_at` must be the ones the replay
 //! arrives at rather than whatever the bytes claimed. A history has no length bound: authority
 //! rows carry one transition per row.
-//!
-//! What that does NOT establish is the same thing the live path cannot establish: a named
-//! [`CredentialEpochSignal::NewEpochMinted`] in a snapshot is still only a claim. Replay proves
-//! a reactivation *recorded* a specific epoch number; it cannot prove that epoch exists or that
-//! the previous one was revoked, because this module still holds no ledger. Only a restore that
-//! holds both — the registry's — can check that claim against the epoch it names, and that is
-//! where it is checked.
 
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
 use crate::domain::{
-    ApplicationId, ApplicationLifecycleState, ApprovalReference, CredentialEpoch, RegistryRole,
-    TransitionReason, UnixSeconds,
+    ApplicationId, ApplicationLifecycleState, ApprovalReference, RegistryRole, TransitionReason,
+    UnixSeconds,
 };
 use crate::error::TenancyError;
 
@@ -84,82 +68,6 @@ use ApplicationLifecycleState as State;
 /// Two, because one approver approving twice is one approver, and the contract asks for
 /// *independent* approvals.
 pub const INDEPENDENT_APPROVALS_REQUIRED: usize = 2;
-
-/// Whether the caller minted a new credential epoch for this transition.
-///
-/// Deliberately not a `bool`: `true` at a call site says nothing, and the whole point of this
-/// field is that reactivation is a decision somebody made rather than a default that fell out.
-/// [`Self::NewEpochMinted`] names the epoch so a restore that also holds the credential ledger
-/// can check the claim against that epoch rather than against "some active epoch exists".
-/// Not `Deserialize` by derivation — accepting this off a wire would let a serialized document
-/// authorize a reactivation.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(rename_all = "kebab-case", try_from = "CredentialEpochSignalWire")]
-pub enum CredentialEpochSignal {
-    /// No new epoch was minted for this transition.
-    NoNewEpoch,
-    /// A new credential epoch was minted, and the previous one is no longer current.
-    ///
-    /// The number is the minted epoch, not a later one. Epoch `0` is not a mint the ledger
-    /// can produce; restore refuses it.
-    NewEpochMinted(CredentialEpoch),
-}
-
-impl CredentialEpochSignal {
-    pub fn as_token(self) -> &'static str {
-        match self {
-            Self::NoNewEpoch => "no-new-epoch",
-            Self::NewEpochMinted(_) => "new-epoch-minted",
-        }
-    }
-
-    pub fn is_new_epoch(self) -> bool {
-        matches!(self, Self::NewEpochMinted(_))
-    }
-
-    pub fn minted_epoch(self) -> Option<CredentialEpoch> {
-        match self {
-            Self::NoNewEpoch => None,
-            Self::NewEpochMinted(epoch) => Some(epoch),
-        }
-    }
-}
-
-/// The wire form of a [`CredentialEpochSignal`].
-///
-/// It exists so that no path into the signal is a derived `Deserialize`. The unit token
-/// `"new-epoch-minted"` is the previous incomplete schema and is refused: a minted signal must
-/// name the epoch. The claim that the named epoch actually exists is checked where the evidence
-/// is, on [`crate::registry::RegistryLoader::finish`] and
-/// [`crate::registry::ApplicationRegistry::check_committable`].
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum CredentialEpochSignalWire {
-    NoNewEpoch,
-    NewEpochMinted(CredentialEpoch),
-}
-
-impl TryFrom<CredentialEpochSignalWire> for CredentialEpochSignal {
-    type Error = TenancyError;
-
-    fn try_from(wire: CredentialEpochSignalWire) -> Result<Self, Self::Error> {
-        match wire {
-            CredentialEpochSignalWire::NoNewEpoch => Ok(Self::NoNewEpoch),
-            CredentialEpochSignalWire::NewEpochMinted(epoch) if epoch.0 == 0 => {
-                Err(TenancyError::RestoreRevalidationFailed {
-                    detail: "a minted credential epoch signal must name a nonzero epoch".to_owned(),
-                })
-            }
-            CredentialEpochSignalWire::NewEpochMinted(epoch) => Ok(Self::NewEpochMinted(epoch)),
-        }
-    }
-}
-
-impl std::fmt::Display for CredentialEpochSignal {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(self.as_token())
-    }
-}
 
 /// The approvals recorded against one transition, in the order they were presented.
 ///
@@ -244,7 +152,6 @@ pub struct LifecycleTransition {
     pub reason: TransitionReason,
     pub actor_role: RegistryRole,
     pub approvals: RecordedApprovals,
-    pub credential_epoch: CredentialEpochSignal,
     pub effective_at: UnixSeconds,
 }
 
@@ -258,7 +165,6 @@ pub struct LifecycleTransitionWire {
     pub reason: TransitionReason,
     pub actor_role: RegistryRole,
     pub approvals: RecordedApprovals,
-    pub credential_epoch: CredentialEpochSignal,
     pub effective_at: UnixSeconds,
 }
 
@@ -273,7 +179,6 @@ impl TryFrom<LifecycleTransitionWire> for LifecycleTransition {
             reason: wire.reason,
             actor_role: wire.actor_role,
             approvals: wire.approvals,
-            credential_epoch: wire.credential_epoch,
             effective_at: wire.effective_at,
         };
         check_transition(&transition)?;
@@ -317,15 +222,9 @@ pub fn transition_name(from: State, to: State) -> Option<&'static str> {
     Some(name)
 }
 
-/// Whether this edge is a reactivation out of suspension: the one edge that must mint a new
-/// credential epoch.
-pub(crate) fn is_reactivation(from: State, to: State) -> bool {
-    from == State::Suspended && matches!(to, State::Active | State::Restricted)
-}
-
 /// Whether this edge needs recorded independent approvals.
 fn requires_approvals(from: State, to: State) -> bool {
-    (from == State::InReview && to == State::Active) || is_reactivation(from, to)
+    from == State::InReview && to == State::Active
 }
 
 /// Check one proposed transition against the contract's table and gates.
@@ -363,21 +262,6 @@ pub fn check_transition(transition: &LifecycleTransition) -> Result<(), TenancyE
                 presented: distinct,
             });
         }
-    }
-
-    if is_reactivation(transition.from, transition.to)
-        && !transition.credential_epoch.is_new_epoch()
-    {
-        return Err(TenancyError::ReactivationRequiresNewCredentialEpoch {
-            application: transition.application.clone(),
-        });
-    }
-
-    if transition.credential_epoch.minted_epoch() == Some(CredentialEpoch(0)) {
-        return Err(TenancyError::RecordMalformed {
-            field: "credential_epoch",
-            reason: "a minted credential epoch signal must name a nonzero epoch".to_owned(),
-        });
     }
 
     Ok(())
@@ -602,11 +486,6 @@ mod tests {
             reason: TransitionReason::new("reviewed-decision").unwrap(),
             actor_role: RegistryRole::TenantApplicationAdministrator,
             approvals: two_distinct_approvals(),
-            credential_epoch: if is_reactivation(from, to) {
-                CredentialEpochSignal::NewEpochMinted(CredentialEpoch(2))
-            } else {
-                CredentialEpochSignal::NoNewEpoch
-            },
             effective_at: UnixSeconds(at),
         }
     }
@@ -712,47 +591,6 @@ mod tests {
             let mut transition = well_formed(from, to, 10);
             transition.approvals = RecordedApprovals::none();
             assert_eq!(check_transition(&transition), Ok(()), "{from} -> {to}");
-        }
-    }
-
-    #[test]
-    fn reactivation_from_suspension_refuses_without_a_new_credential_epoch() {
-        for to in [State::Active, State::Restricted] {
-            let mut transition = well_formed(State::Suspended, to, 10);
-            transition.credential_epoch = CredentialEpochSignal::NoNewEpoch;
-            assert_eq!(
-                check_transition(&transition),
-                Err(TenancyError::ReactivationRequiresNewCredentialEpoch {
-                    application: application()
-                }),
-                "suspended -> {to}"
-            );
-        }
-    }
-
-    #[test]
-    fn reactivation_from_suspension_refuses_without_approvals_even_with_a_new_epoch() {
-        for to in [State::Active, State::Restricted] {
-            let mut transition = well_formed(State::Suspended, to, 10);
-            transition.approvals = RecordedApprovals::none();
-            assert_eq!(
-                check_transition(&transition),
-                Err(TenancyError::TransitionRequiresApprovals {
-                    from: State::Suspended,
-                    to,
-                    required: INDEPENDENT_APPROVALS_REQUIRED,
-                    presented: 0,
-                }),
-                "suspended -> {to}"
-            );
-        }
-    }
-
-    #[test]
-    fn reactivation_from_suspension_succeeds_with_approvals_and_a_new_credential_epoch() {
-        for to in [State::Active, State::Restricted] {
-            let transition = well_formed(State::Suspended, to, 10);
-            assert_eq!(check_transition(&transition), Ok(()), "suspended -> {to}");
         }
     }
 
@@ -932,44 +770,6 @@ mod tests {
                 what: "approvals on one lifecycle transition",
                 limit: RecordedApprovals::MAX,
             })
-        );
-    }
-
-    #[test]
-    fn the_credential_epoch_signal_is_an_explicit_choice_and_renders_as_its_token() {
-        assert!(CredentialEpochSignal::NewEpochMinted(CredentialEpoch(2)).is_new_epoch());
-        assert!(!CredentialEpochSignal::NoNewEpoch.is_new_epoch());
-        assert_eq!(
-            CredentialEpochSignal::NewEpochMinted(CredentialEpoch(2)).minted_epoch(),
-            Some(CredentialEpoch(2))
-        );
-        assert_eq!(
-            CredentialEpochSignal::NewEpochMinted(CredentialEpoch(2)).to_string(),
-            "new-epoch-minted"
-        );
-        assert_eq!(
-            CredentialEpochSignal::NoNewEpoch.to_string(),
-            "no-new-epoch"
-        );
-        assert!(serde_json::from_str::<CredentialEpochSignal>(r#""new-epoch-minted""#).is_err());
-        assert_eq!(
-            serde_json::from_str::<CredentialEpochSignal>(r#"{"new-epoch-minted":2}"#).unwrap(),
-            CredentialEpochSignal::NewEpochMinted(CredentialEpoch(2))
-        );
-        assert!(
-            serde_json::from_str::<CredentialEpochSignal>(r#"{"new-epoch-minted":0}"#).is_err()
-        );
-        let mut zero = well_formed(State::Suspended, State::Active, 10);
-        zero.credential_epoch = CredentialEpochSignal::NewEpochMinted(CredentialEpoch(0));
-        assert!(
-            matches!(
-                check_transition(&zero),
-                Err(TenancyError::RecordMalformed {
-                    field: "credential_epoch",
-                    ..
-                })
-            ),
-            "in-memory epoch 0 must refuse so a recorded history cannot serialize what restore rejects"
         );
     }
 

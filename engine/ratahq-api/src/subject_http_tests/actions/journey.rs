@@ -667,7 +667,7 @@ async fn walk() -> BTreeMap<&'static str, Seen> {
     advance(&world, 11);
     let toko = TOKO.token(&world).await.unwrap();
     let antar = ANTAR.token(&world).await.unwrap();
-    register_route(&world, TOKO.application).await;
+    register_route(&world, TOKO.application, Some(world.idp.jwks_uri())).await;
     let courier = enrol(&world, &antar, "courier-7").await;
     let foreign = format!(
         "/api/v1/memberships/{}",
@@ -824,14 +824,16 @@ async fn walk() -> BTreeMap<&'static str, Seen> {
         },
     );
 
-    // 17. The provider changes its signing key.
+    // 17. The provider changes its signing key and nobody at RataHQ does anything.
     let (outcome, _) = login_from(&world, TOKO.application, peer).await;
     assert_eq!(outcome, "/me?signin=ok");
+    let fetched = world.idp.jwks_requests();
     world.idp.rotate_key(99, "key-after-rotation");
     let (outcome, _) = login_from(&world, TOKO.application, peer).await;
     steps.insert(
         "17",
         if outcome == "/me?signin=ok" {
+            assert_eq!(world.idp.jwks_requests(), fetched + 1);
             Seen::Works
         } else {
             Seen::Refused(outcome)

@@ -10,6 +10,7 @@
 //! `subject` is always the canonical person identifier. A consumer membership handle is never
 //! resolved here, so presenting one names no person.
 
+use ratahq_contract::case_embeds_subject;
 use ratahq_engine::{OperatorPrincipal, SubjectId};
 use ratahq_identity::{
     DuplicateRiskDecision, IdentityError, PersonRecord, UncertaintyState, domain::ResolutionCaseId,
@@ -308,26 +309,6 @@ fn parse_case(case: &str) -> Result<ResolutionCaseId, ServiceError> {
         code: "malformed-request",
         detail: "case is not a canonical resolution case identifier".to_owned(),
     })
-}
-
-fn id_tokens(value: &str) -> Vec<String> {
-    value
-        .split(['-', '_', '.', ':'])
-        .map(str::to_ascii_lowercase)
-        .collect()
-}
-
-/// True when the case id carries the subject id as a run of whole `-`/`_`/`.`/`:`-separated
-/// tokens (case-insensitive). Whole-token matching keeps a short subject id from refusing a
-/// harmless case id that merely contains its letters.
-pub(crate) fn case_embeds_subject(case: &str, subject: &str) -> bool {
-    let case = id_tokens(case);
-    let subject = id_tokens(subject);
-    !subject.is_empty()
-        && subject.len() <= case.len()
-        && case
-            .windows(subject.len())
-            .any(|window| window == subject.as_slice())
 }
 
 /// `reason_class` is a bounded category token, never free text.

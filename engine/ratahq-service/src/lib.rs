@@ -207,12 +207,13 @@ pub use client_auth::{
 };
 pub use consumer::{
     ADJUDICATION_SCOPE, AccessAnswer, AccessEnds, AffectedParties, ApplicationActivationDecision,
-    ApplicationRosterView, ApprovedConsumerPackage, BusinessHistoryPageView,
-    BusinessHistoryRequest, CanonicalizePersonCommand, ClientInventoryRow, ClientInventoryView,
-    ClientLifecycleAction, ClientLifecycleCommand, ClientLifecycleResult,
-    CloseResolutionCaseCommand, CompleteRecoveryCommand, CompromisePersonCommand,
-    ConsumerOperationResult, ContributionClaimEnvelope, ContributionClaimState,
-    ContributionClaimType, ContributionCoverageState, ContributionDomain, ContributionEvidenceKind,
+    ApplicationLifecycleAction, ApplicationLifecycleCommand, ApplicationLifecycleResult,
+    ApprovedConsumerPackage, BusinessHistoryPageView, BusinessHistoryRequest,
+    CanonicalizePersonCommand, ClientInventoryRow, ClientInventoryView, ClientLifecycleAction,
+    ClientLifecycleCommand, ClientLifecycleResult, CloseResolutionCaseCommand,
+    CompleteRecoveryCommand, CompromisePersonCommand, ConsumerOperationResult,
+    ContributionClaimEnvelope, ContributionClaimState, ContributionClaimType,
+    ContributionCoverageState, ContributionDomain, ContributionEvidenceKind,
     ContributionIncentiveContext, ContributionLifecycleEvent, ContributionLifecycleKind,
     ContributionOrigin, ContributionPeriod, ContributionPurpose, ContributionSensitivity,
     DEFAULT_PASSPORT_LIMIT, DisputeState, EnrolMemberCommand, EnrolledMemberResult,
@@ -300,6 +301,6 @@ pub use room_moderation_projection::{
     project_room_moderation, verify_room_moderation_projection,
 };
 pub use service::{
-    IdentityMembershipProvisioning, InstanceId, LocalGenesisApproval, ProvisionedInvitation,
-    ProvisionedMembership, RataHqService, ServiceConfig,
+    IdentityMembershipProvisioning, InstanceId, LocalGenesisApproval, ProvisionedMembership,
+    RataHqService, ServiceConfig,
 };

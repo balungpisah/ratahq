@@ -24,6 +24,15 @@ and open tokens keep working. Earlier than that, after the end or for a disabled
 refused with `access-renewal-refused`. No request renews the operator's own client: that is refused with
 `client-lifecycle-self-refused`, and it is done with a command on the server.
 An identity adjudicator is renewed in the startup configuration, so its row never sets `renewal_due`. Ed25519 public keys use exactly 43 characters of canonical unpadded base64url.
+One application of the manager's tenant is suspended or reactivated at
+`/api/v1/management/applications/{application_id}/lifecycle` with `action` `suspend` or
+`reactivate`. While it is suspended its client gets `422 application-not-active` with every token,
+whenever issued, and `401 invalid-client` at the token exchange. Its keys, epochs and expiry times
+do not change, so after reactivation a token that has not expired works again. An action the current
+state does not allow gets `409 application-lifecycle-conflict`. An application that holds management
+or identity adjudication authority cannot be suspended. While it is suspended,
+`renew-access` for its client is refused with `access-renewal-refused` and `renewal_due` is false;
+the end of its access does not move, so reactivate it before that day and then renew.
 This slice has no public events or webhooks, so it publishes no empty AsyncAPI contract.
 
 Management dispute reads require the application explicitly:
@@ -111,9 +120,9 @@ answer with none, more than eight, or a repeated `kid` changes nothing. A change
 at most once a day, so six to seven days after the last successful refresh). Setting the keys, even
 unchanged ones, starts a new limit. A key change by the provider ends no session. Keys the administrator sets on such a route last
 until the next successful refresh. A current key they leave out is dropped and stays dropped: no
-refresh takes over that key again, under its id or another, nor another key under its id, until the
-administrator sets it. `dropped_key_ids` lists them. A refresh that finds only dropped keys has
-failed. A route without `jwks_uri` changes only through its keys operation and has no
+refresh takes over that key again, under its id or another, until the administrator sets it. Another
+key under its id is refused too, until the administrator sets a key with that id. `dropped_key_ids`
+lists the ids of the dropped keys. A refresh that finds only refused keys has failed. A route without `jwks_uri` changes only through its keys operation and has no
 time limit.
 `token_endpoint_auth_method` is `none` (the default) or `client_secret_basic`, for a provider that
 issues RataHQ a client secret. The secret never travels in this contract: the operator holds it in
@@ -133,8 +142,8 @@ returns the same receipt. Capacity exhaustion returns the existing typed retry-l
 `503 registration-capacity-exhausted` with `Retry-After`. This capacity refusal applies to
 general authority mutations that would exceed the sealed snapshot budget, not only enrolment.
 
-Each committed enrolment operation emits `membership-enrolled` history: `created-unclaimed`
-for a new member and `existing-unclaimed` for an existing member under a new key. The latter
+Each committed enrolment operation emits `membership-enrolled` history: `created`
+for a new member and `existing` for an existing member under a new key. The latter
 records a completed operation, not a second creation. Exact receipt replay emits no new event.
 Historical declared account keys remain reserved after departure or an ambiguous split. If no
 current membership resolves, the platform cannot enrol that account again in this step; no
@@ -165,7 +174,9 @@ valid for 15 minutes. It is held in memory only, so every request, a repeated on
 new link and a restart ends it. The person accepts it while signed in to RataHQ itself with
 `POST /api/v1/subject/claims/accept` (`{claim_token}`, `x-csrf-token`, `Idempotency-Key`); a
 session from the platform's own provider is refused with `403 subject-session-class-insufficient`.
-The receipt reports `state: "claimed"` under the same membership handle. This release has no
+The receipt reports `state: "claimed"` under the same membership handle. A refused accept leaves the
+link usable; repeating an accepted one under its `Idempotency-Key` returns the receipt, for as long as
+the link is valid. This release has no
 supported way to register a RataHQ sign-in route, so a deployment cannot complete a claim yet.
 
 First-binding invitations (owner decision 1): `POST /api/v1/memberships/{handle}/invitations`
@@ -784,7 +795,8 @@ tenant is ever inferable. This is revisited before evidence from other platforms
 The checker requires Python `jsonschema` 4.26 or newer. It checks every schema under Draft
 2020-12, recursively rejects network, escaping, or missing references, validates positive and
 boundary fixtures, proves negative fixtures fail, compares the runtime problem allowlist exactly
-to `problem-types.json`, refuses retired contribution names, and verifies `SHA256SUMS`.
+to `problem-types.json`, refuses retired contribution names, and verifies `SHA256SUMS`,
+which must list every file here.
 
 Run `scripts/production-consumer/check-public-contract.sh` and the `consumer_api` conformance
 tests after any public transport change.

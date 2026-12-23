@@ -23,11 +23,7 @@ use std::{
 };
 
 use ed25519_dalek::{Signer, SigningKey};
-use ratahq_engine::{
-    AdmissionPolicySet, AuthorityGroup, AuthorityGroupId, AuthorityPolicy, ControllerId,
-    EvidenceEpochId, FirstPartyControlRoster, IssuerId, OperatorPrincipal, PolicyScopeId,
-    SubjectId,
-};
+use ratahq_engine::OperatorPrincipal;
 use ratahq_service::{
     ApplicationActivationDecision, ApprovedConsumerPackage, InitialManagementAuthority,
     ManagementOnboardingCommand,
@@ -1256,7 +1252,7 @@ struct PackageSpec<'a> {
     credential: &'a str,
 }
 
-fn approved_package(names: &Names, spec: PackageSpec<'_>, now: u64) -> ApprovedConsumerPackage {
+fn approved_package(spec: PackageSpec<'_>, now: u64) -> ApprovedConsumerPackage {
     let workload = format!("workload-{}", spec.client);
     ApprovedConsumerPackage {
         tenant_template: tenant_wire(spec.tenant, now),
@@ -1289,8 +1285,6 @@ fn approved_package(names: &Names, spec: PackageSpec<'_>, now: u64) -> ApprovedC
             policy_root_epoch: 1,
             expires_at: now + 3_600,
         },
-        roster: roster(names),
-        admission_policies: admission_policies(names),
         activation: ApplicationActivationDecision {
             approvals: approvals(&format!("consumer-{}", spec.client)),
             reason: TransitionReason::new("reviewed-consumer-onboarding").unwrap(),
@@ -1299,52 +1293,6 @@ fn approved_package(names: &Names, spec: PackageSpec<'_>, now: u64) -> ApprovedC
         application_registration_at: now - 3,
         application_credential_expires_at: now + 3_600,
     }
-}
-
-fn roster(names: &Names) -> FirstPartyControlRoster {
-    FirstPartyControlRoster {
-        operator_principal: OperatorPrincipal::new(names.operator.clone()).unwrap(),
-        entries: BTreeMap::from([
-            (
-                SubjectId::new("alice").unwrap(),
-                ControllerId::new("alice-owner").unwrap(),
-            ),
-            (
-                SubjectId::new("bob").unwrap(),
-                ControllerId::new("bob-owner").unwrap(),
-            ),
-        ]),
-    }
-}
-
-fn admission_policies(names: &Names) -> AdmissionPolicySet {
-    let issuer_key = signing_key(31).verifying_key();
-    let issuer = IssuerId::new("issuer-control").unwrap();
-    let group = AuthorityGroupId::new("authority-one").unwrap();
-    AdmissionPolicySet::new(
-        ["alice", "bob"]
-            .into_iter()
-            .map(|subject| {
-                let subject = SubjectId::new(subject).unwrap();
-                let policy = AuthorityPolicy::new(
-                    OperatorPrincipal::new(names.operator.clone()).unwrap(),
-                    subject.clone(),
-                    EvidenceEpochId::new("evidence-v1").unwrap(),
-                    PolicyScopeId::new("policy-v1").unwrap(),
-                    BTreeMap::from([(
-                        group.clone(),
-                        AuthorityGroup {
-                            members: BTreeMap::from([(issuer.clone(), hex(issuer_key.as_bytes()))]),
-                        },
-                    )]),
-                    1,
-                )
-                .unwrap();
-                (subject, policy)
-            })
-            .collect(),
-    )
-    .unwrap()
 }
 
 fn initial_authority(names: &Names, now: u64) -> InitialManagementAuthority {
@@ -1379,7 +1327,6 @@ fn initial_authority(names: &Names, now: u64) -> InitialManagementAuthority {
         },
         approved_packages: vec![
             approved_package(
-                names,
                 PackageSpec {
                     tenant: &names.tenant,
                     application: &names.consumer_application,
@@ -1391,7 +1338,6 @@ fn initial_authority(names: &Names, now: u64) -> InitialManagementAuthority {
                 now,
             ),
             approved_package(
-                names,
                 PackageSpec {
                     tenant: &names.second_tenant,
                     application: &names.second_consumer_application,
@@ -1443,8 +1389,6 @@ struct ApprovedPackageFile<'a> {
     application_template: &'a ApplicationRecordWire,
     registration: &'a RegisteredWorkloadClient,
     grant: &'a WorkloadGrant,
-    roster: &'a FirstPartyControlRoster,
-    admission_policies: &'a AdmissionPolicySet,
     activation: &'a ApplicationActivationDecision,
     application_registration_at: u64,
     application_credential_expires_at: u64,
@@ -1467,8 +1411,6 @@ pub(crate) fn write_fixture_files(root: &Path, address: &str, names: &Names, now
             application_template: &package.application_template,
             registration: &package.registration,
             grant: &package.grant,
-            roster: &package.roster,
-            admission_policies: &package.admission_policies,
             activation: &package.activation,
             application_registration_at: package.application_registration_at,
             application_credential_expires_at: package.application_credential_expires_at,

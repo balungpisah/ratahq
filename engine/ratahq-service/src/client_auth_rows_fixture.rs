@@ -129,7 +129,6 @@ fn decision(key: &str, request_id: &str, approve: bool) -> RegistrationDecisionC
             RegistrationDecision::Refuse
         },
         reason: (!approve).then(|| "rows rejection".to_owned()),
-        operator_principal: String::new(),
     }
 }
 

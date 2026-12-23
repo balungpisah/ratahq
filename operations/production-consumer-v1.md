@@ -30,18 +30,16 @@ digest. `genesis_plan` also carries the canonical, bounded `AttemptId` string. T
 `history_cursor_secret` that MACs consumer history cursors, the mandatory
 `authority_integrity` secret that keys the authority-row MACs and the head tag (without it
 startup refuses as `integrity-secret`; changing it makes stored rows unverifiable), and the
-separate handle-derivation key defined by the owning service. The composite-snapshot keys
-`identity_snapshot` and `registry_snapshot` are retired: a bundle that still names either is
-refused by name ("custody bundle names the retired identity_snapshot secret; remove it and
-repin the custody bundle digest"), never by value. `ratahq-api init` writes seven distinct
+separate handle-derivation key defined by the owning service. A bundle with
+any other member is refused, and the refusal never shows a value. `ratahq-api init` writes seven distinct
 secrets: those four, the evidence attestation secret, one tenant continuity-governor seed and
 the evidence master secret. Configured contextual evidence also requires its attestation secret and
 tenant governor signing seeds. The optional `provider_client_secrets` list holds the client secrets
 that sign-in providers issued (see "Provider client secrets"). The management bootstrap file contains the initial
 management-client authority and between one and 256 exact approved consumer onboarding packages. Each
-package seals its tenant/application templates, client registration and grant, roster and
-admission policy, activation references, and credential timing; the HTTP caller selects only
-the approved application identifier. Contribution records are namespaced by
+package seals its tenant/application templates, client registration and grant, activation
+references, and credential timing; the HTTP caller selects only the approved application
+identifier. Contribution records are namespaced by
 (tenant, application), so each pair admits exactly one registered client — a later
 registration on an occupied pair is refused as `client_registration_conflict`. The retention policy has positive idempotency age/future-skew bounds, a replay horizon covering their
 sum, and positive per-client bounds; a policy that still names the retired
@@ -145,8 +143,14 @@ operations that must never enter HTTP. Each uses the same runtime configuration 
 files as `serve`, reads one bounded (≤ 1 MiB) JSON file that rejects unknown fields (except
 `operator-access renew`, which reads none), prints
 a JSON receipt to stdout, and exits nonzero with detail on stderr for any refusal. None is
-an ingestion API. Stop the serving process before a command that writes: if both write, the
-durable snapshot fence refuses the slower one, and a serving process refused that way stops.
+an ingestion API. Stop the serving process before a command that writes. The serving process,
+`seed` and every command that writes hold one PostgreSQL session lock per operator, so a second
+one refuses with "another ratahq-api process is running on this database; stop it first" and
+changes nothing. `evidence retention` only reads and runs at any time. A starting service waits
+up to 30 seconds for the process it replaces. If a running service loses the lock's session, for
+example in a database restart, it takes the lock again; if another process took it first, the
+service stops (`process-lock-taken`). The lock uses one more database connection and needs a
+direct session: do not put a transaction-mode connection pooler before the database.
 
 ```sh
 ratahq-api evidence admit --file bundle.json        # admit a signed evidence bundle
@@ -308,9 +312,6 @@ applied migrations differ from the binary's, so both `ratahq-api migrate` and st
 answer is re-initialisation, and no migration or compatibility decoder exists. Re-initialise:
 retire the old database (keep its final backup as the record), regenerate bootstrap with
 `ratahq-api init`, start against an empty database and re-onboard consumers.
-The custody secrets `identity_snapshot` and `registry_snapshot` are retired and refused by name.
-To reuse a custody bundle that still has them, remove both and repin the custody bundle digest in
-the runtime configuration; the remaining secrets must not change.
 Startup time and memory now grow with the number of rows; measure them before admitting growth.
 
 The sealed evidence-state manifest is `ratahq-evidence-state-manifest/3`: its
@@ -531,6 +532,7 @@ token, custody value or database URL, and the gate
   `startup-management-bootstrap-settled`, `listening` (with `startup_ms`),
   `database-health-changed`, `service-poisoned`, `mutation-task-failed`,
   `mutation-task-unsettled`, `mutation-deadline-expired`, `clock-stepped`, `backend-failure`,
+  `process-lock-changed` (with `held`),
   `database-close-timed-out` (with `timeout_ms`), `provider-key-refresh` (with `outcome`,
   `application`, `route`, and the `reason` of a failure or the new `key_set_version`),
   `provider-client-secret-missing` and `provider-client-secret-refused` (with `application`
@@ -570,13 +572,15 @@ The service refreshes the signing keys of every active provider route registered
 `jwks_uri`, from that address only: hourly, five minutes after a failure, and at a sign-in whose
 token names a key the route does not hold (at most once a minute per route). A changed set is
 journalled as a new key-set version. A key the administrator dropped stays dropped: each refresh
-leaves it out, and the first time it does is journalled. To bring one back, set it through the
-route's keys operation. The last confirmation is journalled at most once a day.
+leaves it out, and the first time it does is journalled. Its id is refused with it until the
+administrator sets a key with that id. After setting keys, check `dropped_key_ids` in the answer: a
+key left out by mistake is listed there, and setting it again brings it back. The last confirmation is journalled at most once a day.
 
 - `RataHQSignInProviderKeyRefreshFailing`: find the route in the `provider-key-refresh` events. The
   `reason` is `address-refused` (the address may not be contacted), `provider-unreachable`,
   `answer-refused` (not a `200` answer of at most 64 KiB), `keys-unusable`, `only-dropped-keys` (the
-  provider publishes nothing but keys the administrator dropped, so its tokens are refused), or
+  provider publishes nothing but keys the administrator dropped, or other keys under their ids, so
+  its tokens are refused; set the provider's current keys), or
   `not-recorded` (the service could not commit). Sign-in continues with the current keys until the
   route's `keys_valid_until_unix_seconds`, six to seven days after the last successful refresh.
 - `RataHQSignInProviderKeysExpired`: that limit passed and sign-in through the route is refused.
@@ -661,7 +665,9 @@ end it was approved with. Read `GET /api/v1/management/clients` regularly: each 
 carries `access_ends_at_unix_seconds`, and `renewal_due` turns true 60 days before it. To approve
 another year, send `{"action":"renew-access"}` through the lifecycle route described below, with the
 current epochs. The new end is one year after the approval. The client changes nothing. Access that
-has ended is not renewed; the refusal is `access-renewal-refused`.
+has ended is not renewed; the refusal is `access-renewal-refused`. A suspended application gets the
+same refusal and its row does not turn `renewal_due`: its end does not move, so reactivate it before
+that day and then renew.
 
 The operator's own access follows the same rules: one year, `renewal_due` in its last 60 days, and
 no renewal once it has ended or is disabled. No request can renew it.
@@ -725,6 +731,14 @@ exact durable result; stale epochs and conflicting replay refuse. Previously iss
 tokens remain bound to their stored epochs and refuse after rotation or disablement, and the
 old private key can no longer authenticate. Do not extend a token to bridge rotation or use
 direct database intervention.
+
+To stop one application at once and be able to undo it, suspend it through
+`POST /api/v1/management/applications/{application_id}/lifecycle` with `action` `suspend`, and
+later `reactivate`. Suspension refuses every token of the application, also those issued before,
+and every new token request. It keeps keys, epochs and expiry times, so after reactivation a token
+that has not expired works again. If a key has leaked, use client rotation or disablement instead:
+suspension does not replace a key. Both actions are in business history, and
+`GET /api/v1/management/clients` shows `application_state`.
 
 **The secrets that authenticate stored data cannot be rotated.** The stored rows, the authority
 head, the evidence and the removals list are verified with the secrets they were written under, and
