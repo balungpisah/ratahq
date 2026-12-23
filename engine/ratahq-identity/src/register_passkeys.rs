@@ -39,7 +39,7 @@ impl IdentityRegister {
         }
     }
 
-    fn live_passkey(
+    pub(crate) fn live_passkey(
         &self,
         subject: &SubjectId,
         ordinal: u64,
@@ -92,7 +92,8 @@ impl IdentityRegister {
     }
 
     /// Whether the session is of a RataHQ account that has a passkey. Its actions are confirmed
-    /// with a passkey, whichever provider sign-in the session began with. A departure session
+    /// with a passkey, whichever route of RataHQ's own application the session began with; one
+    /// that is not a RataHQ sign-in has to sign in to RataHQ first. A departure session
     /// only closes a leave that was already confirmed, so it keeps the provider sign-in.
     pub fn confirms_with_passkey(&self, cap: &SubjectCapability, now: u64) -> bool {
         let ratahq_account = cap.class == SubjectSessionClass::Ordinary
@@ -853,6 +854,15 @@ mod tests {
                     .stepped_up_for(*action)
             );
         }
+        // A session of another application, or one that only closes a departure, keeps the
+        // provider sign-in even though the person has a passkey.
+        let mut product = alice_cap(&register);
+        assert!(register.confirms_with_passkey(&product, NOW));
+        product.relation.as_mut().unwrap().application = application(APP_B);
+        assert!(!register.confirms_with_passkey(&product, NOW));
+        let mut departure = alice_cap(&register);
+        departure.class = SubjectSessionClass::Departure;
+        assert!(!register.confirms_with_passkey(&departure, NOW));
         // The other person has none and keeps the provider sign-in.
         let bob = register
             .login_session_capability(fresh_login(&register, APP_A, "sub-bob"), NOW)

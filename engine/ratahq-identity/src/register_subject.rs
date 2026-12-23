@@ -524,8 +524,7 @@ impl IdentityRegister {
 
     /// Re-derive the session's capability carrying its recorded step-up for `action`, which
     /// must be for exactly that action and no older than [`STEP_UP_MAX_AGE_SECONDS`] at
-    /// `now`. Where a passkey confirms the account's actions, a provider sign-in is a step-up
-    /// only for cancelling a passkey removal. Otherwise `subject-step-up-required`.
+    /// `now`, and still count ([`Self::step_up_counts`]). Otherwise `subject-step-up-required`.
     pub fn stepped_up_capability_from_anchor(
         &self,
         anchor: &SubjectSessionAnchor,
@@ -535,15 +534,24 @@ impl IdentityRegister {
         let mut cap = self.capability_from_anchor(anchor)?;
         let step_up = anchor
             .step_up
-            .filter(|step_up| step_up_fresh(*step_up, action, now))
-            .filter(|step_up| {
-                step_up.passkey.is_some()
-                    || action == StepUpAction::CancelPasskeyRemoval
-                    || !self.confirms_with_passkey(&cap, now)
-            })
+            .filter(|step_up| step_up.action == action && self.step_up_counts(&cap, *step_up, now))
             .ok_or_else(|| step_up_required(action))?;
         cap.step_up = StepUpProof::Fresh(step_up);
         Ok(cap)
+    }
+
+    /// Whether the session's recorded step-up still confirms its action at `now`. One made with
+    /// a passkey ends with that passkey. Where a passkey confirms the account's actions, a
+    /// provider sign-in only cancels a passkey removal.
+    pub fn step_up_counts(&self, cap: &SubjectCapability, step_up: StepUp, now: u64) -> bool {
+        step_up_fresh(step_up, step_up.action, now)
+            && match step_up.passkey {
+                Some(ordinal) => self.live_passkey(&cap.subject, ordinal, now).is_ok(),
+                None => {
+                    step_up.action == StepUpAction::CancelPasskeyRemoval
+                        || !self.confirms_with_passkey(cap, now)
+                }
+            }
     }
 
     /// Complete a step-up for `action` with a fresh `purpose=step-up` login (plan §4).
