@@ -234,6 +234,9 @@ async function operator({ open, operatorSecret, repoRoot, api }) {
 
   const lifecycle = ["POST /operator/clients/*/lifecycle", ...ONBOARDING];
   await page.press(`Renew access of ${CLIENT}`, lifecycle);
+  const suspension = ["POST /operator/applications/*/lifecycle", ...ONBOARDING];
+  await page.press("Suspend app-alpha", suspension);
+  await page.press("Reactivate app-alpha", suspension);
   await page.fill("Client ID", CLIENT);
   const actions = await page.options("Lifecycle action");
   if (!actions.includes("disable-authority")) {

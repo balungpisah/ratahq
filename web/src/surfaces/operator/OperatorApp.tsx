@@ -38,7 +38,8 @@ export interface OperationRecord {
 
 /**
  * Where an operator `/operator/operations` row is looked up, or null when it has no `Check`
- * button. Each kind of write has its own route; `identity-*` writes have none.
+ * button. Each kind of write has its own route; `identity-*` and
+ * `application-lifecycle` writes have none.
  */
 export function operationCheckPath(op: OperationRecord): string | null {
   const operationId = op.operation_id?.trim();
@@ -438,6 +439,20 @@ export function OperatorApp() {
       true,
     );
 
+  const applicationRequest = (applicationId: string, action: "suspend" | "reactivate") =>
+    operatorRequest(
+      action === "suspend"
+        ? `Suspends the application ${applicationId}: RataHQ refuses it until it is reactivated`
+        : `Reactivates the application ${applicationId}: its unexpired tokens work again`,
+      `/operator/applications/${encodeURIComponent(applicationId)}/lifecycle`,
+      { action },
+      () => {
+        setAuthNotice({ tone: "ok", text: `Application lifecycle action (${action}) submitted.` });
+        return refreshOnboarding();
+      },
+      true,
+    );
+
   const clientLifecycleRequest: PrepareRequest = () => {
     if (!lifecycleClient) return cannotSend("Enter a client ID from the refreshed list.");
     return clientRequest(
@@ -791,15 +806,19 @@ export function OperatorApp() {
                   <h3 className="card-title">Client Access</h3>
                   <p className="field-description">
                     Access can be renewed for one more year in its last 60 days. The operator&apos;s
-                    own access is renewed on the server.
+                    own access is renewed on the server. A suspended application keeps its keys and
+                    its end date, but cannot be renewed until it is reactivated.
                   </p>
                   {clients.map((client) => {
                     const clientId = String(client.client_id);
+                    const applicationId = String(client.application_id);
+                    const suspended = client.application_state === "suspended";
                     return (
                       <div key={clientId} className="card-subtle row-between">
                         <span>
                           <code>{clientId}</code> · access ends{" "}
                           {accessEnd(client.access_ends_at_unix_seconds)}
+                          {suspended ? " · application suspended" : ""}
                         </span>
                         {client.renewal_due === true ? (
                           <Button
@@ -815,6 +834,18 @@ export function OperatorApp() {
                             }
                           >
                             Renew access of {clientId}
+                          </Button>
+                        ) : null}
+                        {suspended || client.application_state === "active" ? (
+                          <Button
+                            size="sm"
+                            variant={suspended ? "default" : "danger"}
+                            disabled={busy}
+                            request={() =>
+                              applicationRequest(applicationId, suspended ? "reactivate" : "suspend")
+                            }
+                          >
+                            {suspended ? "Reactivate" : "Suspend"} {applicationId}
                           </Button>
                         ) : null}
                       </div>

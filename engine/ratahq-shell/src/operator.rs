@@ -92,6 +92,15 @@ struct LifecycleSubmission {
     idempotency_key: String,
 }
 
+/// Suspend or reactivate one application; the creation time is kept across retries as above.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApplicationLifecycleSubmission {
+    action: String,
+    created_at_unix_seconds: u64,
+    idempotency_key: String,
+}
+
 pub fn check_bearer(headers: &HeaderMap, expected: &[u8]) -> bool {
     // Exactly one Authorization header, as the API extractor requires: a duplicate
     // means the request is ambiguous about which credential it presents.
@@ -545,6 +554,60 @@ pub async fn client_lifecycle(
         || {
             role.management()
                 .manage_client_lifecycle(&client_id, &forward, Some(key.as_str()))
+        },
+    )
+    .await
+}
+
+/// Suspend or reactivate one application, journaled like the client lifecycle.
+pub async fn application_lifecycle(
+    State(state): State<ShellState>,
+    request_id: RequestId,
+    headers: HeaderMap,
+    WriteAccess(role): WriteAccess,
+    ShellPath(application_id): ShellPath<String>,
+    ShellBody(body): ShellBody,
+) -> Response {
+    if !ratahq_contract::valid_consumer_identifier(&application_id) {
+        return malformed(&request_id, "application_id is not canonical");
+    }
+    let parsed = match parse_json::<ApplicationLifecycleSubmission>(&headers, &body, &request_id) {
+        Ok(parsed) => parsed,
+        Err(refusal) => return *refusal,
+    };
+    if !matches!(parsed.action.as_str(), "suspend" | "reactivate") {
+        return malformed(&request_id, "action must be suspend or reactivate");
+    }
+    let forward = serde_json::json!({
+        "created_at_unix_seconds": parsed.created_at_unix_seconds,
+        "action": parsed.action,
+    });
+    let key = match required_idempotency_key(parsed.idempotency_key, &request_id) {
+        Ok(key) => key,
+        Err(refusal) => return *refusal,
+    };
+    let console = state.console();
+    write(
+        &state,
+        &request_id,
+        |status, code, value| {
+            console.record_management(ManagementRecord {
+                action: "application-lifecycle",
+                subject: &application_id,
+                request_id_param: None,
+                status: status.as_u16(),
+                code: code.map(str::to_owned),
+                request_id: request_id.as_str(),
+                operation_id: value.and_then(extract_operation_id),
+                last_state: value.and_then(extract_state),
+            });
+        },
+        || {
+            role.management().manage_application_lifecycle(
+                &application_id,
+                &forward,
+                Some(key.as_str()),
+            )
         },
     )
     .await

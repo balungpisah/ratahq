@@ -294,6 +294,41 @@ async fn upstream_lifecycle(
         .into_response()
 }
 
+async fn upstream_application_lifecycle(
+    axum::extract::Path(application_id): axum::extract::Path<String>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<serde_json::Value>,
+) -> Response {
+    let fields = body.as_object().map(serde_json::Map::len);
+    let state = match body["action"].as_str() {
+        Some("suspend") => "suspended",
+        Some("reactivate") => "active",
+        _ => "",
+    };
+    if fields != Some(2) || state.is_empty() || !body["created_at_unix_seconds"].is_u64() {
+        return support::problem(
+            StatusCode::BAD_REQUEST,
+            "malformed-request",
+            "upstream mock: application lifecycle body is not the contract shape",
+        );
+    }
+    if state == "active" {
+        return support::problem(
+            StatusCode::CONFLICT,
+            "application-lifecycle-conflict",
+            "the application is not suspended",
+        );
+    }
+    Json(serde_json::json!({"result": {
+        "operation_id": OP_ID,
+        "application_id": application_id,
+        "tenant_id": "tenant-one",
+        "state": state,
+        "idempotency_seen": headers["idempotency-key"].to_str().unwrap(),
+    }}))
+    .into_response()
+}
+
 fn registration_view(request_id: &str, status: &str) -> serde_json::Value {
     serde_json::json!({
         "request_id": request_id,
@@ -531,6 +566,10 @@ async fn spawn_upstream(upstream: Upstream) -> String {
             get(upstream_operation),
         )
         .route(
+            "/api/v1/management/applications/{application_id}/lifecycle",
+            post(upstream_application_lifecycle),
+        )
+        .route(
             "/api/v1/management/clients/{client_id}/lifecycle",
             post(upstream_lifecycle),
         )
@@ -762,9 +801,8 @@ async fn readiness_and_alerts_reflect_a_healthy_upstream() {
         "RataHQSignInProviderKeyRefreshFailing",
         "RataHQSignInProviderKeysExpired",
         "RataHQDatabaseUnhealthy",
-        "RataHQServicePoisoned",
-        "RataHQClockStepped",
-        "RataHQClockDrifting",
+        "RataHQRestarted",
+        "RataHQRestartLoop",
         "RataHQAccessEnding",
         "RataHQAccessEndingSoon",
         "RataHQAccessEnded",
@@ -924,9 +962,8 @@ async fn unreachable_management_reports_target_down_and_unknown_gauges() {
     for id in [
         "RataHQNotAccepting",
         "RataHQDatabaseUnhealthy",
-        "RataHQServicePoisoned",
-        "RataHQClockStepped",
-        "RataHQClockDrifting",
+        "RataHQRestarted",
+        "RataHQRestartLoop",
     ]
     .into_iter()
     .chain(WINDOWED_RULES)
@@ -1316,6 +1353,49 @@ async fn lifecycle_disable_forwards_and_refusals_journal() {
 }
 
 #[tokio::test]
+async fn application_suspension_forwards_and_its_refusal_is_journaled() {
+    let (shell, _upstream) = healthy_console().await;
+    let post = async |application: &str, action: &str| {
+        let response = client()
+            .post(format!(
+                "{shell}/operator/applications/{application}/lifecycle"
+            ))
+            .header("authorization", format!("Bearer {TOKEN}"))
+            .json(&serde_json::json!({
+                "action": action,
+                "created_at_unix_seconds": 1790269000,
+                "idempotency_key": "lifecycle-idempotency-key-000005",
+            }))
+            .send()
+            .await
+            .unwrap();
+        let status = response.status().as_u16();
+        (status, response.json::<serde_json::Value>().await.unwrap())
+    };
+    let (status, body) = post("application-one", "suspend").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["result"]["state"], "suspended");
+    assert_eq!(
+        body["result"]["idempotency_seen"],
+        "lifecycle-idempotency-key-000005"
+    );
+    let (status, body) = post("application-one", "reactivate").await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["code"], "application-lifecycle-conflict");
+    // Refused here, so neither reaches the service or the journal.
+    assert_eq!(post("application-one", "delete").await.0, 400);
+    assert_eq!(post("Not%20Canonical", "suspend").await.0, 400);
+
+    let (_, history) = get_json(&shell, "/operator/operations").await;
+    let entries = history["operations"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[1]["action"], "application-lifecycle");
+    assert_eq!(entries[1]["application_id"], "application-one");
+    assert_eq!(entries[1]["last_state"], "suspended");
+    assert_eq!(entries[0]["code"], "application-lifecycle-conflict");
+}
+
+#[tokio::test]
 async fn lifecycle_renewal_forwards_and_takes_no_key() {
     let (shell, _upstream) = healthy_console().await;
     let mut renewal = serde_json::json!({
@@ -1650,6 +1730,10 @@ async fn role_disabled_without_bearer_is_not_found() {
         .map(|path| (reqwest::Method::GET, (*path).to_owned()))
         .collect();
     requests.push((reqwest::Method::POST, "/operator/applications".to_owned()));
+    requests.push((
+        reqwest::Method::POST,
+        "/operator/applications/application-demo/lifecycle".to_owned(),
+    ));
     requests.push((
         reqwest::Method::GET,
         format!("/operator/operations/{OP_ID}"),

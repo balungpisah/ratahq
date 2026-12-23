@@ -572,6 +572,10 @@ pub fn build_router(state: ShellState) -> axum::Router {
             get(operator::lifecycle_operation),
         )
         .route(
+            "/applications/{application_id}/lifecycle",
+            post(operator::application_lifecycle),
+        )
+        .route(
             "/applications/{application_id}/claims/{claim_id}/dispute-state",
             get(operator::dispute),
         )

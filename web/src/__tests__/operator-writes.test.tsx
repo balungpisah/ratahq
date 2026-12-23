@@ -224,6 +224,43 @@ describe("client access", () => {
   });
 });
 
+describe("application lifecycle", () => {
+  const list = (application_state: string) => {
+    REPLIES["/operator/clients"] = {
+      clients: [{ ...CLIENT, application_id: "app-alpha", application_state }],
+    };
+  };
+  afterEach(() => {
+    REPLIES["/operator/clients"] = { clients: [CLIENT] };
+  });
+
+  it("suspends an active application and reactivates a suspended one", async () => {
+    list("active");
+    await openTab("Onboarding & Clients");
+    press("Refresh registrations, clients & operations");
+    await screen.findByRole("button", { name: "Suspend app-alpha" });
+    await waitFor(() => expect(isDisabled("Suspend app-alpha")).toBe(false));
+    expect(screen.queryByRole("button", { name: "Reactivate app-alpha" })).toBeNull();
+    expect(button("Suspend app-alpha").getAttribute("data-agent-confirm")).toContain("app-alpha");
+    list("suspended");
+    press("Suspend app-alpha");
+    await screen.findByText(/application suspended/);
+    await waitFor(() => expect(isDisabled("Reactivate app-alpha")).toBe(false));
+    press("Reactivate app-alpha");
+    await waitFor(() => expect(writes).toHaveLength(2));
+    expect(writes.map((write) => [write.path, write.body.action])).toEqual([
+      ["/operator/applications/app-alpha/lifecycle", "suspend"],
+      ["/operator/applications/app-alpha/lifecycle", "reactivate"],
+    ]);
+    expect(writes[0].body.idempotency_key).not.toBe(writes[1].body.idempotency_key);
+    expect(Object.keys(writes[0].body).sort()).toEqual([
+      "action",
+      "created_at_unix_seconds",
+      "idempotency_key",
+    ]);
+  });
+});
+
 describe("registration decisions", () => {
   it("cannot refuse without a reason", async () => {
     await openTab("Onboarding & Clients");

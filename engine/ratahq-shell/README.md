@@ -249,8 +249,8 @@ aborted.
   stamps `last_checked_at_unix_ms` (and `last_state` when the result carries `state`/`status`) on
   matching history entries.
 - `GET /operator/operations`: `{"operations":[...], "capacity":100}`, newest first. Each entry:
-  `action` (`onboard`|`client-lifecycle`|`registration-approve`|`registration-refuse`), `application_id` (the subject: application id for
-  onboard, client id for lifecycle), `submitted_at_unix_ms`, `outcome`
+  `action` (`onboard`|`client-lifecycle`|`application-lifecycle`|`registration-approve`|
+  `registration-refuse`), `application_id` (the subject: client id for `client-lifecycle`), `submitted_at_unix_ms`, `outcome`
   (`accepted`|`refused`|`unavailable`), `status`, `code`, `request_id`, `operation_id`,
   `last_state`, `last_checked_at_unix_ms`, and optional `request_id_param` for a typed
   registration lookup after a decision leaves the pending queue.
@@ -266,6 +266,9 @@ aborted.
   journaled like onboarding with action `client-lifecycle`. Epochs are compare-and-swap
   expectations from the previous result; `created_at_unix_seconds` is minted once per
   logical submission and kept across retries so a replay is byte-identical.
+- `POST /operator/applications/{application_id}/lifecycle`: `{"action":"suspend" or
+  "reactivate","created_at_unix_seconds","idempotency_key"}`; journaled as
+  `application-lifecycle`. The result carries the new `state`; there is no separate lookup.
 - `GET /operator/client-lifecycle-operations/{operation_id}`: lifecycle operation lookup; stamps
   matching history entries like the management lookup.
 - `GET /operator/applications/{application_id}/claims/{claim_id}/dispute-state`: exact
@@ -290,11 +293,10 @@ aborted.
     observation count only if the process started within the window; older counts are the
     baseline and never fire. `rate` divides by the full window length. Windowed rules are `unknown`
     on a failed scrape.
-  - `RataHQClockStepped` fires only when the shell saw `ratahq_clock_steps_total` increase in the
-    last 10 minutes. On the first observation of a process (shell boot, new process start time, or
-    counter reset), a non-zero total fires if `ratahq_process_start_time_seconds` is within the last
-    10 minutes; otherwise it is `unknown` until the shell has watched the counter for 10 minutes
-    without an increase, then `ok`.
+  - `RataHQRestarted` and `RataHQRestartLoop` count the changes of
+    `ratahq_process_start_time_seconds` the shell saw in the last 10 and 30 minutes, also while a
+    scrape fails. A process first seen that soon after its own start may be a restart, so they are
+    `unknown` until the window has passed.
   - Each rule honors its YAML `for:` duration (`ShellEdgeNotReady`: none): a met condition is
     `pending` until it has held on every sample for that long, then `firing`. Any other state, or a
     new process start time, resets the timer.
