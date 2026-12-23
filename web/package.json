@@ -5,7 +5,8 @@
   "type": "module",
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "vitest run",
+    "test": "vitest run && npm run check:buttons",
+    "check:buttons": "node button-check/run.mjs",
     "build": "node scripts/build-all.mjs",
     "verify:csp": "node scripts/verify-csp-clean.mjs"
   },
@@ -21,6 +22,7 @@
     "@types/react": "19.2.10",
     "@types/react-dom": "19.2.3",
     "@vitejs/plugin-react": "4.3.4",
+    "ajv": "8.17.1",
     "esbuild": "0.25.0",
     "jsdom": "26.1.0",
     "typescript": "5.8.3",

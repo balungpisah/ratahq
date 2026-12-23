@@ -348,15 +348,15 @@ async fn upstream_registration_decision(
     headers: axum::http::HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    // Mirror the contract shape: created_at plus an optional reason. Refusals without a
-    // reason are the API's 422; anything else malformed is its 400.
+    // Mirror the contract shape: created_at plus an optional reason, which is a string when
+    // present. Refusals without a reason are the API's 422; anything else malformed is its 400.
     let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
     let created_ok = parsed
         .get("created_at_unix_seconds")
         .is_some_and(|created| created.is_u64());
     let reason_ok = parsed
         .get("reason")
-        .is_none_or(|reason| reason.is_string() || reason.is_null());
+        .is_none_or(serde_json::Value::is_string);
     if !created_ok || !reason_ok || (action != "approve" && action != "refuse") {
         return support::problem(
             StatusCode::BAD_REQUEST,
@@ -364,7 +364,7 @@ async fn upstream_registration_decision(
             "upstream mock: decision body is not the contract shape",
         );
     }
-    if action == "refuse" && parsed.get("reason").is_none_or(|reason| reason.is_null()) {
+    if action == "refuse" && parsed.get("reason").is_none() {
         return support::problem(
             StatusCode::UNPROCESSABLE_ENTITY,
             "registration-decision-invalid",
