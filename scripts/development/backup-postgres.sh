@@ -54,7 +54,7 @@ report_outcome() {
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
-trap 'status=$?; trap - EXIT; report_outcome "$status"; exit "$status"' EXIT
+trap 'status=$?; trap "" HUP INT TERM; trap - EXIT; report_outcome "$status"; exit "$status"' EXIT
 
 for tool in docker age jq sha256sum flock; do
     command -v "$tool" >/dev/null || refuse "missing tool: $tool"
@@ -80,6 +80,8 @@ cipher_partial=
 manifest_partial=
 cleanup() {
     local status=$?
+    # A second signal must not end the run before its alert is sent.
+    trap '' HUP INT TERM
     if declare -F release_holder >/dev/null; then release_holder; fi
     compose exec -T postgres rm -f /tmp/ratahq-pg-snapshot /tmp/ratahq-pg-snapshot.ready >/dev/null 2>&1 || true
     rm -f -- ${cipher_partial:+"$cipher_partial"} ${manifest_partial:+"$manifest_partial"}

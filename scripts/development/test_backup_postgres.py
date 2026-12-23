@@ -19,7 +19,7 @@ case "$*" in
     *'ps --all --quiet ratahq') printf '%b\n' "$FAKE_APP" ;;
     *'ps --status running'*) echo postgres ;;
     *'config --format json') echo '{"services":{"ratahq":{"image":"ratahq:development"}}}' ;;
-    *amtool*) printf '%s\n' "$*" >>"$FAKE_ALERTS" ;;
+    *amtool*) [[ -n $FAKE_DUMP_SIGNAL ]] && kill -s "$FAKE_DUMP_SIGNAL" 0; printf '%s\n' "$*" >>"$FAKE_ALERTS" ;;
     *'cat /tmp/ratahq-pg-snapshot') echo 00000003-0000001B-1 ;;
     *pg_export_snapshot*) exec sleep 5 ;;
     *'SELECT relname'*) echo claims ;;
@@ -62,7 +62,7 @@ class BackupTests(unittest.TestCase):
         }
         return subprocess.run(
             ["bash", "-c", 'echo $$ >"$FAKE_PID"; exec bash "$@"', "bash", str(SCRIPT), "--compose-dir", str(self.root / "compose"), "--backup-dir", str(self.root / "backups")],
-            env=environment, capture_output=True, text=True, timeout=60,
+            env=environment, capture_output=True, text=True, timeout=60, start_new_session=True,
         )
 
     def published(self):
@@ -108,6 +108,7 @@ class BackupTests(unittest.TestCase):
         self.assertGreater(end[0], end[1])
 
     def test_interrupted_run_raises_the_page(self):
+        # The fake sends the signal during the dump, and again to the whole group during the alert.
         for name, status in (("HUP", 129), ("INT", 130), ("TERM", 143)):
             with self.subTest(signal=name):
                 self.alerts.unlink(missing_ok=True)
