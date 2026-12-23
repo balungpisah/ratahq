@@ -24,7 +24,7 @@ The process has two roles:
   and page durable business history scoped by the authenticated workload;
 - **operator** (session login in the browser, bearer secret for scripts; via the
   `operator.<domain>` edge or the SSH tunnel fallback): the `/operator` console for shell
-  health, readiness, alerts, activity, traffic, onboarding, client lifecycle, dispute reads,
+  health, readiness, alerts, activity, onboarding, client lifecycle, dispute reads,
   and management operations. Login exchanges the operator secret once for an `HttpOnly`,
   `Secure`, `SameSite=Strict` session cookie; the secret is never stored by the page, and
   cookie-authenticated mutations send a per-session CSRF token.
@@ -119,9 +119,9 @@ limited to 1 MiB and Passport queries to 8 KiB.
   scripts/styles.
 - `GET /llms.txt`, `/llms-full.txt`: `text/plain; charset=utf-8` agent-discovery index and full
   developer/agent integration handbook (served when demo routes are enabled).
-- `GET /static/ratahq.css`, `/static/runtime.js`, `/static/signing.js`, `/static/operator.js`:
-  shared styles, React/`@ui-sdk`/WebMCP runtime, canonical signing helper, and operator console
-  bundle (served by every role).
+- `GET /static/ratahq.css`, `/static/runtime.js`, `/static/signing.js`: shared styles,
+  React/`@ui-sdk`/WebMCP runtime, and canonical signing helper (served by every role).
+- `GET /static/operator.js`: operator console bundle (served with the operator role).
 - `GET /static/landing.js`, `/static/workbench.js`, `/static/join.js`, `/static/consumer.js`,
   `/static/noble-ed25519.js`: demo/public surface bundles (served when demo routes are enabled).
 - `GET /healthz`: process liveness only.
@@ -180,8 +180,8 @@ limited to 1 MiB and Passport queries to 8 KiB.
   drives stable forward paging.
 
 Every successful demo response body is upstream JSON unchanged. Known upstream problems retain
-their canonical code and status. Unknown or untrusted failures collapse to
-`502 upstream-unavailable`. Every shell response gets a newly minted `x-request-id`; caller values
+their canonical code and status, and an upstream `Retry-After` on a `429` or `503`. Unknown or
+untrusted failures collapse to `503 dependency-unavailable`. Every shell response gets a newly minted `x-request-id`; caller values
 are ignored. There is no `/demo/token`, demo management route, browser credential input, or CORS
 allowance.
 
@@ -204,11 +204,11 @@ allowance.
 - `POST /consumer/history/detail`: reads one authorized event summary. History excludes failed
   attempts, reads, login telemetry, raw claims, evidence, assertions, tokens, and seeds.
 
-The consumer history page renders each committed event with its authorized-detail action.
-“Use in passport” and history’s “Read passport” apply the selected claim’s complete subject,
-grant, purpose, and recipient bindings, replacing the current draft and clearing stale pagination
-and results. Incomplete bindings leave the draft unchanged. Suggested grants follow client
-switches only while untouched; explicit caller edits are preserved.
+Inspecting, withdrawing, superseding and narrowing a presentation grant have no route here: a
+platform does that through the API, with its own credential.
+
+The consumer and operator history pages show one page of committed events, load the next one below
+it, and open each event's authorized detail.
 
 The operator BFF adds `GET /operator/history`, `GET /operator/history/{event_id}`, and
 `GET /operator/clients`. These routes require the existing operator gate and use authoritative
@@ -278,10 +278,6 @@ aborted.
   `/metrics`: `version`, `started_at_unix_seconds`, `components[{name,healthy}]`,
   `clock_drift_seconds`, `clock_steps{backward,forward}`) or `null` with `process_error`
   (`code` `unreachable`|`http-status`|`unparseable`, `http_status`).
-- `GET /operator/traffic`: `observed_at_unix_ms`, `available`, `error`, `requests[{route,method,
-  status,count}]` and `problems[{code,count}]` sorted by count descending, and
-  `latency[{route,count,mean_seconds,p95_upper_bound_seconds}]` (the p95 bound is the smallest
-  finite histogram bucket covering 95% of requests, or `null`).
 - `GET /operator/alerts`: `{"observed_at_unix_ms","source":"shell-derived","alerts":[...]}`.
   Mirrors every rule in `deploy/observability/alerts.yaml` over the series `ratahq-api` exports,
   plus `ShellEdgeNotReady`. The shell samples upstream every 15 seconds in the background (and on
@@ -331,7 +327,7 @@ aborted.
 All require the operator bearer secret or a live session cookie, and return `404 not-found` when management is disabled. Cookie-authenticated mutations additionally require the session CSRF token as `x-csrf-token` (absent or wrong is 403 `access-denied`); a dead session is 401 `invalid-token` like a wrong bearer secret.
 `GET /operator` (with `/static/ratahq.css`, `/static/runtime.js`, `/static/signing.js`, and `/static/operator.js`) is the
 operator console document; it holds no secret, is served only with the operator role (otherwise
-`404 not-found`), and carries the document CSP while `/operator/*` JSON keeps the API CSP. Readiness, traffic, and alerts share one upstream sample cached for two
+`404 not-found`), and carries the document CSP while `/operator/*` JSON keeps the API CSP. Readiness and alerts share one upstream sample cached for two
 seconds, with at most one sample in flight even when callers disconnect mid-sample (the sample
 finishes in the background and is cached); an unauthenticated or wrong-token read never reaches
 upstream. The metrics body is bounded to 1 MiB and only parsed
@@ -357,84 +353,38 @@ operator role, or one that reuses the process credential's client id or key.
   only when this answers 200.
 - `GET /operator/identity/persons/{subject}`: person state (`{subject}` is the canonical
   person id).
-- `POST /operator/identity/persons/{subject}/resolution-cases` `{case, decision, reason_class, idempotency_key}`.
-- `POST /operator/identity/persons/{subject}/resolution-cases/{case}/close`,
-  `…/canonicalize`, `…/compromise`, each `{reason_class, idempotency_key}`.
-- `POST /operator/identity/merge-proposals` `{case, continuing, duplicate, rebind, reason_class, idempotency_key}`
-  and `POST /operator/identity/split-proposals` `{case, merge_case, assignments, reason_class, idempotency_key}`.
+- `POST /operator/identity/persons/{subject}/recovery/complete`
+  `{reason_class, created_at_unix_seconds, idempotency_key}`.
 - `GET /operator/identity/{merge,split}-proposals/{proposal_id}`.
-- `POST /operator/identity/{merge,split}-proposals/{proposal_id}/{approve,withdraw,refuse}`
-  `{reason_class, idempotency_key, expected_payload_digest?}`.
+- `POST /operator/identity/{merge,split}-proposals/{proposal_id}/{approve,refuse}`
+  `{reason_class, created_at_unix_seconds, idempotency_key, expected_payload_digest?}`.
+
+The console reads and decides. Everything that prepares a decision goes through the API's
+`/api/v1/management/identity` routes with the adjudicator credential: opening and closing a
+resolution case, canonicalizing or compromising a person, and filing or withdrawing a merge or
+split proposal.
 
 Bodies are strict (unknown fields are `400 malformed-request`) and the idempotency key is
 validated like the other operator writes and sent as the upstream `Idempotency-Key` header. The
-shell adds `created_at_unix_seconds`. Upstream problem codes pass through with their canonical
-status, and anything else fails closed to `502 upstream-unavailable`. Each write is journaled in
-the operations ring under the case or proposal id, or `identity-person` for canonicalize and
-compromise. The canonical person id is never journaled, and request logs carry route templates
-only. The console page shows person state to the logged-in operator, because it is an
-adjudicator tool. Compromise has its own confirmation dialog. Approve, withdraw and refuse send
-the `payload_digest` from the last proposal read as `expected_payload_digest` unless it is
-cleared.
+page sends one `created_at_unix_seconds` per write and repeats it with the key after a lost answer,
+because the service counts it as part of the request. Upstream problem codes pass through with their
+canonical status, and anything else fails closed to `503 dependency-unavailable`. Each write is
+journaled in the operations ring under the proposal id, or `identity-person` for a completed
+recovery. The canonical person id is never journaled, and request logs carry route templates only.
+The console page shows person state to the logged-in operator, because it is an adjudicator tool.
+Approval needs the `payload_digest` of the proposal that was read, sent as
+`expected_payload_digest`; a refusal sends it when it is known.
 
 One console holds one adjudicator credential. Dual control (merge and split) therefore needs two
-operators, each on their own shell instance with their own adjudicator credential: one proposes,
-the other approves. These routes are tunnel-only: no edge forwards `/operator/identity/*`, not
+adjudicator credentials: one files the proposal through the API, and an operator whose console
+holds the other approves it. These routes are tunnel-only: no edge forwards `/operator/identity/*`, not
 even the operator site.
 
-## Browser verification journeys
+## Browser verification
 
-Run these against a real initialized local stack. Selectors are stable and intended for Playwright
-or manual browser verification.
-
-1. **Boundary and navigation**
-   - Open `/`; expect `#main`, `#capture`, `#lifecycle`, `#passport`, and `#exchange`.
-   - Inspect the document response CSP; `script-src`, `style-src`, and `connect-src` allow only
-     `'self'`.
-   - Confirm there is no password input, token input, `Authorization` request header, local storage
-     credential, or operator control.
-
-2. **Capture an observation**
-   - Select `collaboration` in `#capture-example`.
-   - Keep `#capture-epoch` at `1` and `#capture-grant` at `owner-grant-local-demo`.
-   - Submit `#capture-form`; expect `#exchange-state.is-success`, HTTP `200` in
-     `#response-status`, and non-empty `#response-request-id` and `#response-idempotency`.
-   - Confirm `#response-output` contains the real `result.claim_id`. The claim ID must be copied
-     into `#dispute-claim-id` and the lifecycle editor target.
-
-3. **Capture distinct meanings**
-   - Repeat with `community`, `marketplace`, `learning`, `credential`, and `inference` in
-     `#capture-example`.
-   - Confirm the editor uses `signal_type` and `category`, community and marketplace examples use
-     human `claimed_at`, collaboration uses app `observed_at`, self-declaration has actor equal to
-     subject, and interpretation uses `vantage: inferred` with basis and criteria.
-   - Re-select an example before replaying it so `receipt` is fresh. A negative marketplace
-     reaction must remain a real admitted signal, not a filtered UI result.
-
-4. **Lifecycle and dispute**
-   - With an admitted claim ID present, choose `Dispute` in `#lifecycle-kind` and submit
-     `#lifecycle-form`.
-   - Expect HTTP `200`, a real upstream lifecycle result in `#response-output`, and an admitted
-     state in `#dispute-summary`.
-   - Submit `#dispute-form`; expect the real state and participation epoch. Select `Revocation` or
-     `Finality` only when valid for the current state. `Correction` must leave
-     `replacement_claim_id` null; `Supersession` must name a real admitted replacement claim ID.
-
-5. **Passport and pagination**
-   - Use the same subject, grant, recipient, and a period covering the captured claims in
-     `#passport-form`; set `#passport-limit` to `1`.
-   - Submit the form; expect signal articles under `#passport-results .signal`, raw entries under
-     `#passport-results details`, type counts with separate active and disputed values, and no
-     headline total or person score.
-   - When `next_cursor` is present, `#passport-next` must enable and fetch the next real page.
-     `#passport-previous` must return to the prior cursor. The editable cursor is
-     `#passport-cursor`.
-
-6. **Refusals stay visible**
-   - Enter epoch `0`, malformed JSON, a mismatched grant, or an out-of-range Passport limit.
-   - Local shape errors must produce `#exchange-state.is-error` without claiming a request was
-     sent. Upstream refusals must show their real non-2xx status, problem JSON, and request ID.
-   - `#passport-results` must not retain or render a result page after a failed Passport request.
+`npm run check:buttons` in `web/` runs this binary in both roles against an API that refuses what
+the published contract refuses, fills in every page, and presses every control. It fails when a
+control sends a request the contract does not have, and when a control was never pressed.
 
 ## Local smoke
 
