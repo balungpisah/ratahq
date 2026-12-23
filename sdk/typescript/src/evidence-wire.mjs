@@ -8,7 +8,7 @@
 
 const MAX_U64_BIGINT = (1n << 64n) - 1n;
 const MAX_SAFE_U64 = Number.MAX_SAFE_INTEGER;
-const UTF8 = new TextEncoder();
+const utf8 = (text) => new TextEncoder().encode(text);
 
 export class InvalidEvidenceError extends Error {
   constructor(message) {
@@ -206,7 +206,7 @@ function compareBytes(left, right) {
 
 function compareNodes(left, right) {
   if (left.type === 'text' && right.type === 'text') {
-    return compareBytes(UTF8.encode(left.value), UTF8.encode(right.value));
+    return compareBytes(utf8(left.value), utf8(right.value));
   }
   if (left.type === 'unsigned' && right.type === 'unsigned') {
     return left.value < right.value ? -1 : left.value > right.value ? 1 : 0;
@@ -343,7 +343,7 @@ function canonicalContent(wire, content) {
   const node = canonicalObject(content, wire.content, 'content');
   return {
     schemaVersion: wire.schemaVersion,
-    bytes: UTF8.encode(serializeNode(node)),
+    bytes: utf8(serializeNode(node)),
     content: nodeToPlainJs(node),
   };
 }
