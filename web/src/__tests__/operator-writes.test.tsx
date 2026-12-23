@@ -12,6 +12,8 @@ const CLIENT = {
   key_epoch: 7,
   grant_epoch: 5,
   enabled: true,
+  access_ends_at_unix_seconds: 1_800_000_000,
+  renewal_due: false,
 };
 
 let refusals: Array<{ target: string; status: number; body?: unknown }>;
@@ -185,6 +187,40 @@ describe("client lifecycle", () => {
     expect(writes[1].body.action).toBe("disable-authority");
     expect(writes[1].body).not.toHaveProperty("key_id");
     expect(writes[1].body).not.toHaveProperty("verifying_key");
+  });
+});
+
+describe("client access", () => {
+  const list = (renewal_due: boolean) => {
+    REPLIES["/operator/clients"] = { clients: [{ ...CLIENT, renewal_due }] };
+  };
+  afterEach(() => list(false));
+
+  it("shows when access ends and offers to renew it only when that is due", async () => {
+    await openTab("Onboarding & Clients");
+    press("Refresh registrations, clients & operations");
+    await screen.findByText(/access ends 2027-01-15/);
+    expect(screen.queryByRole("button", { name: "Renew access of client-one" })).toBeNull();
+
+    list(true);
+    await waitFor(() =>
+      expect(isDisabled("Refresh registrations, clients & operations")).toBe(false),
+    );
+    press("Refresh registrations, clients & operations");
+    await screen.findByRole("button", { name: "Renew access of client-one" });
+    await waitFor(() => expect(isDisabled("Renew access of client-one")).toBe(false));
+    press("Renew access of client-one");
+    await waitFor(() => expect(writes).toHaveLength(1));
+    expect(writes[0]).toMatchObject({
+      path: "/operator/clients/client-one/lifecycle",
+      body: {
+        action: "renew-access",
+        expected_client_epoch: 4,
+        expected_key_epoch: 7,
+        expected_grant_epoch: 5,
+      },
+    });
+    expect(writes[0].body).not.toHaveProperty("key_id");
   });
 });
 

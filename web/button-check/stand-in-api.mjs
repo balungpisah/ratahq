@@ -18,6 +18,7 @@ export function createStandInApi(contract, meStatic) {
   const calls = [];
   const state = {
     client: { client_epoch: 4, key_epoch: 7, grant_epoch: 5, enabled: true },
+    renewed: false,
     session: null,
     passkeys: [],
     confirming: null,
@@ -155,8 +156,8 @@ export function createStandInApi(contract, meStatic) {
           workload_id: "workload-one",
           key_id: "key-one",
           registration_status: "approved",
-          access_ends_at_unix_seconds: now() + 200 * 24 * 60 * 60,
-          renewal_due: false,
+          access_ends_at_unix_seconds: now() + (state.renewed ? 365 : 30) * 24 * 60 * 60,
+          renewal_due: !state.renewed && state.client.enabled,
           ...state.client,
         },
       ],
@@ -170,7 +171,10 @@ export function createStandInApi(contract, meStatic) {
           return problem(409, "client-lifecycle-stale", `${epoch} is ${state.client[epoch]}`);
         }
       }
-      if (body.action.action === "rotate-key") state.client.key_epoch += 1;
+      if (body.action.action === "renew-access") {
+        if (state.renewed) return problem(422, "access-renewal-refused", "renewal is not due");
+        state.renewed = true;
+      } else if (body.action.action === "rotate-key") state.client.key_epoch += 1;
       else state.client = { ...state.client, client_epoch: 5, grant_epoch: 6, enabled: false };
       return lifecycle(newOperation("client-lifecycle"));
     },

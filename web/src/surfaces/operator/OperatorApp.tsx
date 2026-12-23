@@ -183,6 +183,10 @@ const CLIENT_ACTIONS = [
   { value: "disable-authority", label: "disable-authority" },
 ];
 
+/** The day, in UTC, on which access ends. */
+const accessEnd = (seconds: unknown) =>
+  typeof seconds === "number" ? new Date(seconds * 1000).toISOString().slice(0, 10) : "unknown";
+
 const PAYLOAD_DIGEST = /^sha256:[0-9a-f]{64}$/;
 
 export function OperatorApp() {
@@ -377,25 +381,38 @@ export function OperatorApp() {
   // The server refuses a change unless it names the client's current epochs.
   const lifecycleClient = clients.find((row) => row.client_id === lifecycleClientId.trim());
 
-  const handleClientLifecycle = async () => {
-    if (!lifecycleClient) return;
+  const changeClient = async (
+    client: Record<string, unknown>,
+    action: string,
+    key: Record<string, string> = {},
+  ) => {
+    const clientId = String(client.client_id);
     const res = await opWrite(
-      `/operator/clients/${encodeURIComponent(lifecycleClientId.trim())}/lifecycle`,
+      `/operator/clients/${encodeURIComponent(clientId)}/lifecycle`,
       {
-        action: lifecycleAction,
-        expected_client_epoch: lifecycleClient.client_epoch,
-        expected_key_epoch: lifecycleClient.key_epoch,
-        expected_grant_epoch: lifecycleClient.grant_epoch,
-        ...(lifecycleAction === "rotate-key"
-          ? { key_id: lifecycleKeyId.trim(), verifying_key: lifecycleVerifyingKey.trim() }
-          : {}),
+        action,
+        expected_client_epoch: client.client_epoch,
+        expected_key_epoch: client.key_epoch,
+        expected_grant_epoch: client.grant_epoch,
+        ...key,
       },
       true,
     );
     if (res) {
-      setAuthNotice({ tone: "ok", text: `Client lifecycle action (${lifecycleAction}) submitted.` });
+      setAuthNotice({ tone: "ok", text: `Client lifecycle action (${action}) submitted.` });
       await refreshOnboarding();
     }
+  };
+
+  const handleClientLifecycle = async () => {
+    if (!lifecycleClient) return;
+    await changeClient(
+      lifecycleClient,
+      lifecycleAction,
+      lifecycleAction === "rotate-key"
+        ? { key_id: lifecycleKeyId.trim(), verifying_key: lifecycleVerifyingKey.trim() }
+        : {},
+    );
   };
 
   const proposalPath = `/operator/identity/${proposalKind}-proposals/${encodeURIComponent(proposalId.trim())}`;
@@ -722,7 +739,36 @@ export function OperatorApp() {
               </div>
 
               {clients.length > 0 ? (
-                <pre>{JSON.stringify(clients, null, 2)}</pre>
+                <div className="stack-xs">
+                  <h3 className="card-title">Client Access</h3>
+                  <p className="field-description">
+                    Access can be renewed for one more year in its last 60 days. The operator&apos;s
+                    own access is renewed on the server.
+                  </p>
+                  {clients.map((client) => {
+                    const clientId = String(client.client_id);
+                    return (
+                      <div key={clientId} className="card-subtle row-between">
+                        <span>
+                          <code>{clientId}</code> · access ends{" "}
+                          {accessEnd(client.access_ends_at_unix_seconds)}
+                        </span>
+                        {client.renewal_due === true ? (
+                          <Button
+                            size="sm"
+                            variant="primary"
+                            disabled={busy}
+                            data-agent-confirm={`Renews the access of ${clientId} for one more year`}
+                            onPress={() => void changeClient(client, "renew-access")}
+                          >
+                            Renew access of {clientId}
+                          </Button>
+                        ) : null}
+                      </div>
+                    );
+                  })}
+                  <pre>{JSON.stringify(clients, null, 2)}</pre>
+                </div>
               ) : null}
 
               <div className="stack-xs">
