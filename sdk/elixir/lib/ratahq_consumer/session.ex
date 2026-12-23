@@ -11,7 +11,8 @@ defmodule RatahqConsumer.Session do
   the session nor delays a mint. A 401 drops the cached token so the
   next call mints a fresh one. Authentication stays inside this module.
 
-  HTTP response objects decode JSON `null` as `nil`, including nested values.
+  `nil` in a request body is sent as JSON `null`, at any depth. HTTP response
+  objects decode JSON `null` as `nil`, including nested values.
   Non-object success bodies and trailing JSON values are refused; an empty
   success body remains `%{}`.
   """
@@ -875,5 +876,9 @@ defmodule RatahqConsumer.Session do
 
   defp encode_body(nil), do: nil
   defp encode_body(body) when is_binary(body), do: body
-  defp encode_body(body), do: body |> :json.encode() |> IO.iodata_to_binary()
+  defp encode_body(body), do: body |> :json.encode(&encode_value/2) |> IO.iodata_to_binary()
+
+  # `:json` writes the atom `nil` as the string "nil"; JSON has `null`.
+  defp encode_value(nil, _encoder), do: "null"
+  defp encode_value(value, encoder), do: :json.encode_value(value, encoder)
 end
