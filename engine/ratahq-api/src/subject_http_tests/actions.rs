@@ -13,6 +13,7 @@ use ratahq_service::{
 use super::*;
 
 mod grants;
+mod person_controls;
 mod recovery;
 
 const LEFT: &str = "subject-left";

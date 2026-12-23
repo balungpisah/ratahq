@@ -117,11 +117,13 @@ Historical declared account keys remain reserved after departure or an ambiguous
 current membership resolves, the platform cannot enrol that account again in this step; no
 independent claim or platform rejoin ceremony is available yet.
 
-Every enrolled member is **unclaimed** in step A. That means the member is known to RataHQ through
+A newly enrolled member is **unclaimed**. That means the member is known to RataHQ through
 this platform only. Its evidence can count inside this application with a provisional budget;
 there is no cross-application source grant. A sign-in through the platform's own provider,
-including its invitation flow, does not claim the member. No claim ceremony is available in this
-step. The separate lifecycle field is one of `provisional`, `active`, `restricted`, `suspended`,
+including its invitation flow, does not claim the member. `state` has two other values, and
+enrolling an account that already has a membership reports the one it has: `operator-declared`
+for a membership the RataHQ operator set up directly, and `claimed` once its person accepted a
+claim link (below). The separate lifecycle field is one of `provisional`, `active`, `restricted`, `suspended`,
 `leaving`, `terminated`, `superseded`, or `tombstoned`.
 
 `GET /api/v1/memberships/{handle}` returns
@@ -130,6 +132,16 @@ the caller's own application. It takes no idempotency key. Unknown and foreign h
 indistinguishable as `422 membership-not-admitted`; the platform handle is refused the same way.
 The POST and GET response shapes are in `schemas/membership-enrolment-response.schema.json` and
 `schemas/membership-response.schema.json`.
+
+`POST /api/v1/memberships/{handle}/claim-links` (`Idempotency-Key`, no body) gives the
+application's own workload (`trust-submit`) a single-use claim link for one `unclaimed`, `active`
+membership: `{"result":{"membership_handle","claim_token","ceremony_id","expires_at_unix_seconds"}}`,
+valid for 15 minutes. It is held in memory only, so every request, a repeated one included, issues a
+new link and a restart ends it. The person accepts it while signed in to RataHQ itself with
+`POST /api/v1/subject/claims/accept` (`{claim_token}`, `x-csrf-token`, `Idempotency-Key`); a
+session from the platform's own provider is refused with `403 subject-session-class-insufficient`.
+The receipt reports `state: "claimed"` under the same membership handle. This release has no
+supported way to register a RataHQ sign-in route, so a deployment cannot complete a claim yet.
 
 First-binding invitations (owner decision 1): `POST /api/v1/memberships/{handle}/invitations`
 (`{created_at_unix_seconds}`, `Idempotency-Key`) is called by the application's **own** workload
@@ -211,11 +223,22 @@ departure session steps up again with the account that left.
   record at the application they signed in through: exactly that one membership (never the
   person's memberships in another application or tenant), with its state and, unless
   terminated, superseded or tombstoned, its claims with their lifecycle state and
-  `contest_path`, newest first (activity time, then latest change), at most 200
-  (`truncated` marks that older ones were left out). Confidential claims are shown to the
+  `contest_path`, newest first (activity time, then latest change), at most 200 a page (`limit`).
+  `truncated` marks that older ones exist; `next_cursor` is then present and is passed back
+  unchanged as `after_claim_id` to read them. Confidential claims are shown to the
   person, marked `confidential: true`; they stay hidden from other platforms. It names no other
   person (no actor, witness or affected party), carries no canonical id, and is not journaled.
-  Filing a contest from `/me` is not offered yet.
+- `POST /subject/claims/{claim_id}/contest` (ordinary or rights session; `x-csrf-token`,
+  `Idempotency-Key`; optional `{reason}`, at most 512 bytes) records a `Dispute` lifecycle event on
+  a claim about this membership and returns the lifecycle receipt platforms get. A claim that is not
+  about this membership is `404 claim-not-found`.
+- `GET /subject/grants` lists the membership's presentation grants with the current
+  `consent_revision`. `POST /subject/grants` creates one (it needs a fresh step-up and rotates the
+  session), `POST /subject/grants/{grant_id}/narrow` shortens its `period`, and
+  `POST /subject/grants/{grant_id}/withdraw` ends it. Each change takes `x-csrf-token`,
+  `Idempotency-Key` and `expected_consent_revision`; a stale revision is
+  `409 owner-presentation-revision`. The period is a nested object here
+  (`"period":{"starts_at_unix_seconds","ends_at_unix_seconds"}`).
 
 Recovery (P4). From an ordinary session with a `recovery-codes` step-up,
 `POST /subject/recovery-codes` (`x-csrf-token`, `Idempotency-Key`) enrols ten codes
@@ -647,7 +670,8 @@ Decimal strings are on the parameter set's grid, rounded in the direction that c
 not a low value**: every value it withholds is absent from the answer, never zero, and an
 explanation then carries no number either. `explain: true` adds the contributing referees — each
 with its weight, its evidence by class, and its strongest path from a seed — naming only this
-application's membership handles and its platform handle.
+application's membership handles and its platform handle. A referee that is the platform handle, and
+a path that passes through it, carries `is_platform: true`; the field is absent otherwise.
 
 `lineage` names the method (`ratahq-evidence-flow-trust/1`); `parameter_source` — `default` with
 `parameter_set_id: "ratahq-trust-defaults/1"` and no `release_digest`, or `release` with the

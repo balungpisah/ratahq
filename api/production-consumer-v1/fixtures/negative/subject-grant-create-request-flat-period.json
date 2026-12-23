@@ -1,0 +1,8 @@
+{
+  "owner_presentation_grant_id": "owner-grant-example-0001",
+  "purpose": "living_record",
+  "recipient": "example://room/one",
+  "expected_consent_revision": 0,
+  "period_starts_at_unix_seconds": 1792000000,
+  "period_ends_at_unix_seconds": 1794000000
+}

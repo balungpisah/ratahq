@@ -360,6 +360,21 @@ async fn wire_ceremony() {
     assert_eq!(status, StatusCode::OK, "{state}");
     assert_eq!(state["state"], "disputed");
 
+    // The operator reads the same state for the application that filed the claim.
+    let manager = token(&app, "client-http-management", "management-http-key", 11).await;
+    let (status, _, managed) = send(
+        &app,
+        request(
+            "GET",
+            "/api/v1/management/applications/application-http-consumer/claims/receipt-role-one/dispute-state",
+            Body::empty(),
+            Some(&manager),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{managed}");
+    assert_eq!(managed["state"], "disputed");
+
     let disputed_projection = format!(
         "/api/v1/passport/subjects/{}/projection?owner_presentation_grant_id=owner-grant-contract-0001&purpose=living_record&recipient=kegiatan-one&period_starts_at_unix_seconds=1767225600&period_ends_at_unix_seconds=1788480000",
         subject_handle("deliverer")

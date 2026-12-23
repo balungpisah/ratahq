@@ -1674,4 +1674,61 @@ async fn standalone_grant_roster_and_management_dispute_state_over_http() {
     assert_eq!(status, StatusCode::OK, "{proj_body}");
     assert_eq!(proj_body["signals"], json!([]));
     assert_eq!(proj_body["coverage_states"], json!(["not-observed"]));
+
+    // 3. Each later change answers with the consent revision the next one must offer.
+    for (revision, action, terms) in [
+        (
+            1,
+            "narrow",
+            json!({"period_starts_at_unix_seconds": 120, "period_ends_at_unix_seconds": 180}),
+        ),
+        (
+            2,
+            "supersede",
+            json!({
+                "purpose": "living_record",
+                "recipient": "room-standalone-2",
+                "period_starts_at_unix_seconds": 100,
+                "period_ends_at_unix_seconds": 200,
+            }),
+        ),
+        (3, "withdraw", json!({})),
+    ] {
+        let mut change = terms;
+        change["subject"] = json!(&subject);
+        change["expected_consent_revision"] = json!(revision);
+        change["idempotency_key"] = json!(format!("grant-{action}"));
+        let (status, _, changed) = send(
+            &app,
+            command_request(
+                &format!("/api/v1/passport/grants/{grant_id}/{action}"),
+                change,
+                &workload,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{action} {changed}");
+        assert_eq!(changed["result"]["consent_revision"], revision + 1);
+    }
+
+    // 4. The operator's client inventory names the onboarded workload.
+    let (status, _, inventory) = send(
+        &app,
+        request(
+            "GET",
+            "/api/v1/management/clients",
+            Body::empty(),
+            Some(&manager),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{inventory}");
+    assert!(
+        inventory["clients"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|client| client["client_id"] == "client-http-consumer"),
+        "{inventory}"
+    );
 }

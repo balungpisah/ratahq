@@ -88,7 +88,8 @@ same file the workbench accepts. The membership handle itself comes from operato
 or `Session.enrol_member/3` and is not in that summary.
 
 `Session.enrol_member/3` accepts a stable application-local `account_ref`, returns its
-application-scoped membership handle, and always reports `state: "unclaimed"` in this step. The
+application-scoped membership handle, and reports the membership's `state`: `"unclaimed"` for a new
+member, otherwise the one it has (`"operator-declared"` or `"claimed"`). The
 same reference returns the current non-terminal membership's handle, including after its
 declaration binding is unlinked. Governed merge/split may change the current membership. A login
 through the application's own provider does not claim it or

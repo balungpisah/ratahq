@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """Refuse a release graph that reaches test-only or development-only code.
 
-Four features and one package are forbidden from every release binary graph:
+Five features and two packages are forbidden from every release binary graph:
 - `ratahq-identity` feature `test-support` (compiles `IdentityRegister::test_subject_capability`,
   which mints a subject capability with no verified login; `[dev-dependencies]` only,
   docs/plans/end-person-authentication.md P1)
 - `ratahq-identity` feature `loopback-routes` (dev-only loopback provider routes / token endpoints)
 - `ratahq-api` feature `dev-identity` (dev-only identity routes and operator invitations)
 - `ratahq-service` feature `authority-shadow-oracle` (R8 phase 3 shadow oracle test hook)
+- `ratahq-api` feature `contract-conformance` (test-only response check that panics on a mismatch)
 - `ratahq-test-idp` (dev/test OpenID provider crate)
+- `ratahq-contract-conformance` (test-only public-contract evaluator)
 
 This guard resolves the normal and build feature graphs of every release binary crate and
 verifies the Dockerfile build invocation, refusing if any forbidden feature or package is
@@ -26,11 +28,13 @@ FORBIDDEN = (
     # Development-only loopback provider routes / token endpoints and operator invitations.
     'ratahq-identity feature "loopback-routes"',
     'ratahq-api feature "dev-identity"',
+    # The test-only response check: it panics when an answer leaves the published contract.
+    'ratahq-api feature "contract-conformance"',
     # The R8 phase 3 authority-row shadow oracle: a test hook that panics on divergence.
     'ratahq-service feature "authority-shadow-oracle"',
 )
-# The dev/test OpenID provider must never be reachable from a shipped binary.
-FORBIDDEN_PACKAGES = ("ratahq-test-idp",)
+# Neither the dev/test OpenID provider nor the contract check may be reachable from a shipped binary.
+FORBIDDEN_PACKAGES = ("ratahq-test-idp", "ratahq-contract-conformance")
 RELEASE_BINARIES = ("ratahq-api", "ratahq-shell", "ratahq-consumer")
 
 

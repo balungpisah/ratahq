@@ -228,11 +228,14 @@ if [ "${RATAHQ_PROCESS_GATE_MODE:-journey}" = workspace ]; then
         export RATAHQ_PROCESS_POSTGRES_VOLUME="$VOLUME_NAME"
         export RATAHQ_TEST_DATABASE_URL="$migration_database_url"
         export RATAHQ_REQUIRE_POSTGRES=1
+        export RATAHQ_CONTRACT_OBSERVATIONS="$WORK_DIR/contract-observations"
         run_bounded 2400 cargo test --locked --workspace --all-targets --all-features -- --nocapture --test-threads=1
     ) 2>&1 | tee "$workspace_output"
     workspace_status=${PIPESTATUS[0]}
     set -e
     [ "$workspace_status" -eq 0 ] || fail "locked workspace tests failed with status $workspace_status"
+    python3 "$SCRIPT_DIR/check-response-coverage.py" "$WORK_DIR/contract-observations" || \
+        fail 'a documented response was never checked against its schema'
     if grep -Eiq 'skipped:|database.*unavailable|[1-9][0-9]* ignored;' "$workspace_output"; then
         fail 'locked workspace tests reported an ignored/skip database path'
     fi
