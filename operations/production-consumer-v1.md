@@ -844,10 +844,11 @@ unchecked or pending evidence remains open even when adjacent tests pass.
 
 ### Image provenance
 
-`.github/workflows/release-image.yml` builds the locked release image, pushes it to
-`ghcr.io/<owner>/ratahq` by digest, attaches a BuildKit SPDX SBOM and SLSA provenance
-attestation, signs the digest with Sigstore keyless signing, independently verifies that
-signature, scans the pushed image for fixed CRITICAL/HIGH vulnerabilities, and uploads
+`.github/workflows/release-image.yml` refuses a commit whose Verification run did not pass on
+`main`. It builds the locked release image, pushes it to `ghcr.io/<owner>/ratahq` by digest only
+with a BuildKit SPDX SBOM and SLSA provenance attestation, and scans it for fixed CRITICAL/HIGH
+vulnerabilities. Only an image that passes is signed with Sigstore keyless signing, verified
+independently, and then tagged; a refused image stays an untagged, unsigned digest. It uploads
 `image-digest-record.json` with the digest, tags, source commit, workflow run, attestation and
 signature status. Deployments pin `ghcr.io/<owner>/ratahq@sha256:...` from that record and
 never a tag; `deploy/kubernetes/ratahq.yaml` ships with a placeholder that must be replaced.
