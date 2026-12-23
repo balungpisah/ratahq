@@ -1439,6 +1439,7 @@ mod tests {
             tenant_id: TenantId::new("tenant-1").unwrap(),
             tenant_evidence_revision: 0,
             records: Vec::new(),
+            expiries: Vec::new(),
             roster: Some(roster(&[
                 ("source-1", "control-1"),
                 ("source-2", "control-2"),

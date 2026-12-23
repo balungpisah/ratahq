@@ -5,28 +5,34 @@
 //! # Cache
 //!
 //! One [`AreaGraph<Interval64>`] per (tenant, application, context, governance — the release
-//! content digest or the defaults' version id —, decay bucket, tenant evidence journal head, the area's sources that are not currently
-//! admitted), built once on the trust compute pool with single flight per key, held in a cache
+//! content digest or the defaults' version id —, decay bucket, tenant evidence journal head, the
+//! latest record expiry reached, the area's sources that are not currently admitted), built once on the trust compute pool with single flight per key, held in a cache
 //! of a configured number of entries ([`DEFAULT_CACHED_AREAS`], least recently used evicted
 //! first). A build runs in its own task: a caller that goes away does not stop it, the result is
-//! cached, and a retry joins it. An entry for a newer (bucket, journal head) of the same scope
-//! evicts the older ones; a read older than a cached entry of its scope is computed and answered
+//! cached, and a retry joins it. An entry for a newer (bucket, journal head, expiry) of the same
+//! scope evicts the older ones; a read older than a cached entry of its scope is computed and answered
 //! without being cached, so an older completion never displaces a newer one.
 //!
 //! The journal head is the tenant's: every admitted record of the tenant, in any application or
 //! context, starts a new entry. A per-scope incremental view replaces it in the hardening phase
 //! (`docs/plans/2026-11-10-platform-trust-api.md` §6).
 //!
+//! An expired record stops counting at its `expires_at`, without a journal entry and inside a
+//! decay bucket. The latest expiry the tenant's records have reached is therefore part of the key:
+//! a read past the next expiry selects another graph, so neither a graph nor a memoized opinion
+//! outlives anything it counted. Each record expires once, so expiry starts at most as many entries
+//! as admission does.
+//!
 //! Membership admission is identity state, not journal state, so it is part of the key: a graph
 //! never reads the records of a source that is not currently an admitted member of the
 //! application, and a member leaving or returning selects another graph.
 //!
 //! The decay bucket: when every decay of the parameter set is disabled the bucket is constant and the
-//! graph is evaluated with no time cut (every admitted record counts; nothing ages). Otherwise
+//! graph is evaluated with no time cut (every admitted, unexpired record counts; nothing ages). Otherwise
 //! serving time is quantised to the smallest configured `bucket_seconds` and the graph is
 //! evaluated at the last second of the current bucket (its exclusive end minus one second):
-//! ages, and therefore opinions, change at bucket boundaries, not continuously, while a record
-//! observed at any moment up to serving time counts as soon as the evidence journal head moves.
+//! ages change at bucket boundaries, not continuously, while a record observed at any moment up to
+//! serving time counts as soon as the evidence journal head moves, and stops counting at its expiry.
 //!
 //! The community view's chain run depends only on the graph and the anchors, so it
 //! is run once per entry and kept beside the graph as an engine [`ViewState`]; each new target
@@ -799,7 +805,7 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 /// The part of the cache key one governance serves; its entries differ by position (decay
-/// bucket, journal head) and by the excluded sources.
+/// bucket, journal head, expiry) and by the excluded sources.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct AreaScope {
     pub tenant: TenantId,
@@ -815,6 +821,8 @@ pub(crate) struct AreaKey {
     /// The decay bucket start; `None` when the parameter set configures no decay.
     pub bucket: Option<u64>,
     pub journal_head: u64,
+    /// The latest `expires_at` of the tenant's records reached at serving time.
+    pub last_expiry: Option<u64>,
     /// The area's sources that are not currently admitted members, sorted.
     pub excluded_sources: Vec<MembershipHandle>,
     /// Authorized cross-application source scopes `(source_app, source_subject_handle)`, sorted.
@@ -822,8 +830,8 @@ pub(crate) struct AreaKey {
 }
 
 impl AreaKey {
-    fn position(&self) -> (Option<u64>, u64) {
-        (self.bucket, self.journal_head)
+    fn position(&self) -> (Option<u64>, u64, Option<u64>) {
+        (self.bucket, self.journal_head, self.last_expiry)
     }
 }
 

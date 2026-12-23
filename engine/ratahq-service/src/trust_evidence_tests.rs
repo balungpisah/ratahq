@@ -75,6 +75,7 @@ fn map_full(
             verifiers: verifiers.iter().collect(),
             excluded_sources: &excluded,
             cutoff: CUTOFF,
+            serving_time: CUTOFF,
         },
         &[],
     )
@@ -982,9 +983,8 @@ fn anchors_and_verifiers_must_all_be_established() {
 
 // The platform handle (module docs; design §4).
 
-fn by_platform(record: PersistedRecord) -> PersistedRecord {
-    let mut record = record;
-    let envelope = match &mut record {
+fn envelope_mut(record: &mut PersistedRecord) -> &mut crate::evidence_contracts::EvidenceEnvelope {
+    match record {
         PersistedRecord::Assessment { wire } => &mut wire.content.envelope,
         PersistedRecord::Outcome { wire } => &mut wire.content.envelope,
         PersistedRecord::Resolution { wire } => &mut wire.content.envelope,
@@ -992,8 +992,11 @@ fn by_platform(record: PersistedRecord) -> PersistedRecord {
         PersistedRecord::PortableClaim { wire } => &mut wire.content.envelope,
         PersistedRecord::SafetyReport { wire } => &mut wire.content.envelope,
         PersistedRecord::BoundaryAction { wire } => &mut wire.content.envelope,
-    };
-    envelope.actor_handle = platform();
+    }
+}
+
+fn by_platform(mut record: PersistedRecord) -> PersistedRecord {
+    envelope_mut(&mut record).actor_handle = platform();
     record
 }
 
@@ -1112,6 +1115,7 @@ fn the_platform_as_verifier_counts_its_resolution_of_a_members_observation() {
                 verifiers: BTreeSet::from([&platform]),
                 excluded_sources: &BTreeSet::new(),
                 cutoff: CUTOFF,
+                serving_time: CUTOFF,
             },
             &[],
         )
@@ -1144,4 +1148,150 @@ fn the_platform_as_verifier_counts_its_resolution_of_a_members_observation() {
         area.member(&platform()).is_some(),
         "the anchor is a member even without evidence"
     );
+}
+
+// Expiry (module docs): a record counts while serving time < `expires_at`.
+
+const EXPIRES: u64 = 5_000;
+
+/// Whether a record expiring at `EXPIRES` counts, just before, exactly at and just after it.
+const MOMENTS: [(u64, bool); 3] = [(EXPIRES - 1, true), (EXPIRES, false), (EXPIRES + 1, false)];
+
+fn expiring(mut record: PersistedRecord) -> PersistedRecord {
+    envelope_mut(&mut record).expires_at = EXPIRES;
+    record
+}
+
+/// `records` mapped for `serving_time` inside a bucket that ends at `CUTOFF`, with the member 7
+/// of the other application as the borrowed source of member 2.
+fn map_at(records: &[DerivationLedgerRecord], serving_time: u64) -> MappedArea {
+    let (anchor, verifier) = (platform(), handle(4));
+    map_area(
+        records,
+        Some(&established(&[1, 2, 3, 4, 5, 6])),
+        &AreaSelection {
+            application: &ApplicationId::new(APP).unwrap(),
+            context: &ContextId::new(CONTEXT).unwrap(),
+            platform: &anchor,
+            anchors: vec![&anchor],
+            verifiers: BTreeSet::from([&verifier]),
+            excluded_sources: &BTreeSet::new(),
+            cutoff: CUTOFF,
+            serving_time,
+        },
+        &[CrossAppSource {
+            application: ApplicationId::new(OTHER_APP).unwrap(),
+            source_subject: handle(7),
+            local_subject: handle(2),
+        }],
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_record_of_every_counting_kind_counts_until_exactly_its_expiry() {
+    let assessed = |application: &str, id: &str, subject: u8, meaning: AssessmentMeaning| {
+        assessment_in(
+            application,
+            CONTEXT,
+            Assessed {
+                id,
+                actor: handle(1),
+                subject: handle(subject),
+                meaning,
+                direction: AssessmentDirection::Favorable,
+                fact: &format!("fact-{id}"),
+                occurred_at: 900,
+            },
+        )
+    };
+    let endorsement = assessed(APP, "endorse", 2, AssessmentMeaning::JudgementEndorsement);
+    let borrowed = assessed(OTHER_APP, "borrowed", 7, AssessmentMeaning::Observation);
+    // (kind, record, atoms and endorsements it gives while it counts)
+    let cases = [
+        (
+            "observation",
+            observation("a1", 1, 2, AssessmentDirection::Favorable, 900),
+            (1, 0),
+        ),
+        (
+            "adverse observation",
+            observation("a2", 1, 2, AssessmentDirection::Adverse, 900),
+            (1, 0),
+        ),
+        ("portable claim", portable_claim("c1", 1, 2, 900), (1, 0)),
+        ("event", event("e1", 1, 2, 900), (1, 0)),
+        (
+            "platform attestation",
+            platform_observation("p1", 2, AssessmentDirection::Favorable),
+            (1, 0),
+        ),
+        ("referral endorsement", endorsement, (0, 1)),
+        ("borrowed evidence and its bridge", borrowed, (2, 0)),
+    ];
+    for (kind, stored, expected) in cases {
+        for (now, counts) in MOMENTS {
+            let area = map_at(&[active(expiring(stored.clone()))], now);
+            let given = (area.evidence.atoms.len(), area.evidence.endorsements.len());
+            let expected = if counts { expected } else { (0, 0) };
+            assert_eq!(given, expected, "{kind} at {now}");
+        }
+    }
+}
+
+#[test]
+fn an_expired_dispute_target_is_neither_evidence_nor_counted_as_disputed() {
+    let disputed = with_status(
+        expiring(observation("a1", 1, 2, AssessmentDirection::Adverse, 900)),
+        LifecycleStatus::Disputed,
+    );
+    for (now, counts) in MOMENTS {
+        let area = map_at(std::slice::from_ref(&disputed), now);
+        assert!(area.evidence.atoms.is_empty());
+        assert_eq!(
+            area.exclusions.disputed_about(&handle(2)),
+            usize::from(counts),
+            "at {now}"
+        );
+    }
+}
+
+/// Verification lasts as long as the resolution and the outcome it rests on.
+#[test]
+fn an_expired_resolution_or_outcome_stops_verifying() {
+    for expired in ["resolution", "outcome"] {
+        for bearing in [
+            ResolutionBearing::Corroborates,
+            ResolutionBearing::Contradicts,
+        ] {
+            let of = |kind: &str, record: PersistedRecord| {
+                active(if kind == expired {
+                    expiring(record)
+                } else {
+                    record
+                })
+            };
+            let records = [
+                active(observation("a1", 1, 2, AssessmentDirection::Favorable, 900)),
+                of("outcome", outcome("o1", 3, 2, Some("a1"), 950)),
+                of("resolution", resolution("r1", 4, "a1", "o1", bearing, 960)),
+            ];
+            for (now, counts) in MOMENTS {
+                let area = map_at(&records, now);
+                let case = format!("{expired} {bearing:?} at {now}");
+                if !counts {
+                    assert_unverified(&area, &case);
+                    continue;
+                }
+                assert_eq!(area.evidence.judgements.len(), 1, "{case}");
+                let verified: Vec<EvidenceClass> =
+                    area.evidence.atoms.iter().map(|atom| atom.class).collect();
+                let expected = match bearing {
+                    ResolutionBearing::Corroborates => vec![EvidenceClass::OutcomeVerified],
+                    _ => Vec::new(),
+                };
+                assert_eq!(verified, expected, "{case}");
+            }
+        }
+    }
 }

@@ -23,10 +23,21 @@
 //! admitted member of the application is left out (counted: source not admitted), so a departed
 //! member never carries weight and is never named in an explanation.
 //!
+//! # Expiry
+//!
+//! A record counts while `serving time < expires_at`
+//! ([`crate::evidence_contracts::has_expired`], the rule of admission and of the transitions).
+//! An expired record is left out before anything else is read: it is no evidence, no referral
+//! edge, no verification and no borrowed evidence, and it is not counted as disputed. An expired
+//! resolution or outcome therefore stops verifying its assessment, which falls back to what the
+//! unexpired records say. Expiry is judged at the serving time itself, never at the end of the
+//! decay bucket.
+//!
 //! # Who verifies
 //!
 //! Verification is governance, like anchoring. A resolution *counts* for an observation
-//! assessment only when all of these hold at the graph's evaluation time:
+//! assessment only when it has not expired and all of these hold at the graph's evaluation
+//! time:
 //!
 //! - it is Active, occurred before the evaluation time and was ingested by it, and names the
 //!   assessment;
@@ -41,8 +52,7 @@
 //!
 //! `inconclusive` resolutions are ignored. This is the trust mapping's own rule; the
 //! reliability derivation keeps its terminal-resolution rule
-//! (`crate::reliability_derivation::terminal_resolutions`). Envelope expiry is not read, as in
-//! the reliability derivation.
+//! (`crate::reliability_derivation::terminal_resolutions`).
 //!
 //! # The platform handle
 //!
@@ -129,7 +139,7 @@ use crate::{
     context_contracts::ContextId,
     evidence_contracts::{
         AssessmentContent, AssessmentDirection, AssessmentId, AssessmentMeaning, EvidenceRecordRef,
-        LifecycleStatus, MembershipHandle, ResolutionBearing, ResolutionWire,
+        LifecycleStatus, MembershipHandle, ResolutionBearing, ResolutionWire, has_expired,
     },
     evidence_persistence::{
         CanonicalContinuityRosterWire, ContinuityDisposition, DerivationLedgerRecord,
@@ -381,6 +391,8 @@ pub(crate) struct AreaSelection<'a> {
     pub excluded_sources: &'a BTreeSet<MembershipHandle>,
     /// The graph's evaluation time.
     pub cutoff: u64,
+    /// The moment the opinion is served for: records that have expired at it are left out.
+    pub serving_time: u64,
 }
 
 /// The verification rule of the module docs over one application's records.
@@ -633,8 +645,13 @@ pub(crate) fn map_area(
     cross_app_sources: &[CrossAppSource],
 ) -> Result<MappedArea, MappingDefect> {
     let area = engine_area_id(selection.context)?;
+    let records: Vec<&DerivationLedgerRecord> = records
+        .iter()
+        .filter(|record| !has_expired(record.record.envelope().expires_at, selection.serving_time))
+        .collect();
     let own: Vec<&DerivationLedgerRecord> = records
         .iter()
+        .copied()
         .filter(|record| record.record.envelope().application_id == *selection.application)
         .collect();
     let groups = established_groups(roster);
@@ -784,7 +801,7 @@ pub(crate) fn map_area(
         let cross_area = cross_app_engine_area_id(&source.application, selection.context)?;
         let bridge = cross_app_bridge_handle(&source.application)?;
         let mut earliest_observed_at: Option<u64> = None;
-        for record in records {
+        for record in &records {
             if record.status != LifecycleStatus::Active {
                 continue;
             }
@@ -1109,6 +1126,7 @@ mod ontology_and_hearsay_tests {
                 verifiers: BTreeSet::from([&platform]),
                 excluded_sources: &excluded,
                 cutoff: 1_000,
+                serving_time: 1_000,
             },
             &[],
         )

@@ -4906,6 +4906,7 @@ mod tests {
             tenant_id: TenantId::new("tenant-1").unwrap(),
             tenant_evidence_revision: 0,
             records: records.clone(),
+            expiries: crate::evidence_persistence::distinct_expiries(&records),
             roster: Some(roster.clone()),
             manifest_digest: digest64('7'),
         };

@@ -106,7 +106,7 @@ use crate::evidence_contracts::{
     EvidenceEnvelope, EvidenceLifecycleTransitionWire, EvidenceRecordRef, IdempotencyKey,
     LedgerRecordState, LifecycleStatus, MembershipHandle, OutcomeWire, PortableClaimWire,
     ResolutionWire, SafetyReportWire, SubmissionAuthority, TransitionId, TransitionKind,
-    TypedInteractionEventWire, UnifiedEvidenceLedger, UpstreamFactId, require_digest,
+    TypedInteractionEventWire, UnifiedEvidenceLedger, UpstreamFactId, has_expired, require_digest,
     require_platform_handle_placement, validate_identifier,
 };
 
@@ -1433,8 +1433,33 @@ pub(crate) struct AuthenticatedDerivationCut {
     pub(crate) tenant_id: TenantId,
     pub(crate) tenant_evidence_revision: u64,
     pub(crate) records: Vec<DerivationLedgerRecord>,
+    /// The distinct `expires_at` of `records`, ascending: the moments at which what the records
+    /// say changes without a new journal entry.
+    pub(crate) expiries: Vec<u64>,
     pub(crate) roster: Option<CanonicalContinuityRosterWire>,
     pub(crate) manifest_digest: String,
+}
+
+impl AuthenticatedDerivationCut {
+    /// The latest expiry reached at `now`. Two moments with the same answer have the same
+    /// unexpired records.
+    pub(crate) fn last_expiry(&self, now: u64) -> Option<u64> {
+        let reached = self
+            .expiries
+            .partition_point(|expires_at| has_expired(*expires_at, now));
+        reached.checked_sub(1).map(|index| self.expiries[index])
+    }
+}
+
+/// The distinct `expires_at` of `records`, ascending.
+pub(crate) fn distinct_expiries(records: &[DerivationLedgerRecord]) -> Vec<u64> {
+    let mut expiries: Vec<u64> = records
+        .iter()
+        .map(|record| record.record.envelope().expires_at)
+        .collect();
+    expiries.sort_unstable();
+    expiries.dedup();
+    expiries
 }
 
 /// Default maximum number of tenant derivation cuts retained in [`DerivationCutCache`].
@@ -4437,7 +4462,8 @@ where
                 &transitions,
                 &deliveries,
                 &witnesses,
-            );
+            )
+            .map(|(_, derived)| (distinct_expiries(&derived), derived));
             (coordinates, rebuilt)
         })
         .await
@@ -4447,7 +4473,7 @@ where
             continue;
         }
         let (coordinates, rebuilt) = verified;
-        let (_, derived) = rebuilt?;
+        let (expiries, derived) = rebuilt?;
         let coordinates = coordinates?;
         let mut manifest = EvidenceStateManifest {
             schema_version: EVIDENCE_STATE_MANIFEST_SCHEMA,
@@ -4466,6 +4492,7 @@ where
         return Ok(AuthenticatedDerivationCut {
             tenant_id: tenant_id.clone(),
             tenant_evidence_revision: coordinates.tenant_evidence_revision,
+            expiries,
             records: derived,
             roster,
             manifest_digest,

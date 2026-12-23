@@ -1153,7 +1153,7 @@ impl UnifiedEvidenceLedger {
             // (`knowledge/evidence/claim-lifecycle.md`, "State interaction"). An appeal still
             // answers a dispute. Only re-entry is refused: its author withdrew the record, and
             // may not bring it back once it has lapsed.
-            if content.kind == TransitionKind::ReEntry && now >= state.expires_at {
+            if content.kind == TransitionKind::ReEntry && has_expired(state.expires_at, now) {
                 return Err(EvidenceContractError::OutsideLifecycle {
                     artifact: "evidence-record",
                 });
@@ -1376,7 +1376,7 @@ impl UnifiedEvidenceLedger {
             .records
             .get(record)
             .ok_or(EvidenceContractError::UnknownRecord)?;
-        if now >= state.expires_at {
+        if has_expired(state.expires_at, now) {
             return Err(EvidenceContractError::OutsideLifecycle {
                 artifact: "evidence-record",
             });
@@ -1512,6 +1512,12 @@ fn require_schema(
     }
 }
 
+/// The one expiry rule: `expires_at` is the exclusive end of the validity period, so a record is
+/// valid while `now < expires_at`.
+pub(crate) const fn has_expired(expires_at: u64, now: u64) -> bool {
+    now >= expires_at
+}
+
 fn require_lifecycle(
     effective_at: u64,
     expires_at: u64,
@@ -1521,7 +1527,7 @@ fn require_lifecycle(
     if effective_at >= expires_at {
         return Err(EvidenceContractError::InvalidLifecycle { artifact });
     }
-    if now < effective_at || now >= expires_at {
+    if now < effective_at || has_expired(expires_at, now) {
         return Err(EvidenceContractError::OutsideLifecycle { artifact });
     }
     Ok(())

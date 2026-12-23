@@ -2,6 +2,7 @@
 
 ## 2026-12-24
 
+* **Expired evidence stops counting**: The owner decided that a record counts in a trust opinion only while the serving time is before its `expires_at` ([claim lifecycle](evidence/claim-lifecycle.md), [evidence-flow trust](trust/evidence-flow-trust.md)). An opinion whose evidence has all expired abstains.
 * **First engine retired**: The [algorithm register](trust/first-party-engine-algorithm-register.md)'s five algorithms are deleted from the engine; a dated note marks the page superseded by [evidence-flow trust](trust/evidence-flow-trust.md).
 
 ## 2026-12-23

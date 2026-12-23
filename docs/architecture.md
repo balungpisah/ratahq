@@ -297,15 +297,15 @@ boundaries:
   start; a configured release that cannot serve answers `release-unavailable`, without
   falling back to defaults.
   [`trust_evidence.rs`](../engine/ratahq-service/src/trust_evidence.rs) maps the cut's
-  own-application Active records in the context, from currently admitted sources only, to
-  engine inputs, with control from the continuity roster; only the selected verifiers
+  own-application Active, unexpired records in the context, from currently admitted
+  sources only, to engine inputs, with control from the continuity roster; only the selected verifiers
   (outside the author's and subject's control groups) make resolutions count. One
   `AreaGraph<Interval64>` per (tenant, application, context, release digest, decay
-  bucket, tenant journal head, non-admitted sources) is built in its own task on the trust
-  compute pool (two slots, separate from the passport pool; the tenant cut is opened
+  bucket, tenant journal head, latest record expiry reached, non-admitted sources) is built
+  in its own task on the trust compute pool (two slots, separate from the passport pool; the tenant cut is opened
   single-flight while holding a slot), single flight per key, in an LRU cache of
-  `trust_area_cache_entries` areas (default 8, at most 256); a newer bucket or head evicts
-  older entries of its scope. The community view's chain run is kept beside its graph and
+  `trust_area_cache_entries` areas (default 8, at most 256); a newer bucket, head or
+  expiry evicts older entries of its scope. The community view's chain run is kept beside its graph and
   up to 1,024 finished community opinions are memoized per entry; a personal view runs the
   sparse chain from the viewer per request. The default and release selection is specified in
   ([platform trust API](plans/2026-11-10-platform-trust-api.md) §4, §4a).

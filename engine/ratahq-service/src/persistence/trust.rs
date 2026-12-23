@@ -164,7 +164,9 @@ async fn answer<S: Store>(
             );
         }
     }
-    let (bucket, now) = evaluation_time(governance.decay_bucket_seconds(), plan.prepared_at);
+    // Sampled once, at preparation: one answer has one time.
+    let serving_time = plan.prepared_at;
+    let (bucket, now) = evaluation_time(governance.decay_bucket_seconds(), serving_time);
     let (parameter_source, parameter_set_id) = match governance.release() {
         Some(_) => (ParameterSource::Release, None),
         None => (ParameterSource::Default, Some(TRUST_DEFAULTS_ID)),
@@ -240,6 +242,7 @@ async fn answer<S: Store>(
         },
         bucket,
         journal_head: head,
+        last_expiry: cut.last_expiry(serving_time),
         excluded_sources: excluded_sources.clone(),
         cross_app_sources: cross_app_sources.clone(),
     };
@@ -276,6 +279,7 @@ async fn answer<S: Store>(
                             verifiers: governance.verifier_handles().into_iter().collect(),
                             excluded_sources: &excluded,
                             cutoff: now,
+                            serving_time,
                         },
                         &cross_sources,
                     )?;

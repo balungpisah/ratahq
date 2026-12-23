@@ -497,8 +497,9 @@ The answer is `{"result": {...}}` with the record reference, content digest, out
 names the transition id and the target's resulting `lifecycle_status`. A transition obeys the
 ledger's actor rule (correction, withdrawal and re-entry by the record's actor; dispute by any
 member; appeal, revocation and erasure by another member) and state machine, refused with
-`409 evidence-transition-forbidden`. A record's `expires_at` ends its validity period, not the
-right to contest or repair it: an expired record can still be disputed, appealed, corrected,
+`409 evidence-transition-forbidden`. A record's `expires_at` ends its validity period:
+from that second on it [no longer counts in a trust opinion](#what-enters). It does not end the
+right to contest or repair the record: an expired record can still be disputed, appealed, corrected,
 withdrawn, revoked and erased under the same rules. Only its re-entry is refused, with `422
 evidence-record-invalid`. A new resolution still needs an unexpired, active assessment and
 outcome. A target that does not exist, a target another application
@@ -730,9 +731,9 @@ Decimal strings are on the parameter set's grid, rounded in the direction that c
   no evidence, it falls as evidence accumulates.
 - `band`: `none` | `weak` | `moderate` | `strong`, from the amount of evidence alone.
 - `contributing_referees`, `distinct_dependencies`, `disputed_excluded`: how many reporters
-  carried weight, how many distinct facts they reported, and how many disputed records about
-  this subject were left out. When `resource-budget-exceeded` stopped the computation the first
-  two are absent: nothing was counted.
+  carried weight, how many distinct facts they reported, and how many disputed, unexpired
+  records about this subject were left out. When `resource-budget-exceeded` stopped the
+  computation the first two are absent: nothing was counted.
 
 `abstentions` explain an answer that is not (fully) given: `no-evidence`,
 `insufficient-evidence` (less evidence than the publication floor), `no-reachable-referee`
@@ -751,8 +752,10 @@ release's `release_digest`; the `parameter_digest`; and the evidence journal hea
 built at — a new admitted record advances the head and the opinion with it. When the parameter
 set configures time decay (the defaults do), the graph is evaluated at the last second of the
 current decay bucket (bucket start + `bucket_seconds` − 1), reported as
-`evaluated_at_unix_seconds`: ages, and so opinions, change at bucket boundaries, not
-continuously, while a record observed at any time up to serving counts as soon as it is admitted.
+`evaluated_at_unix_seconds`: ages change at bucket boundaries, not continuously, while a record
+observed at any time up to serving counts as soon as it is admitted. Expiry follows the serving
+time itself, not the bucket: an opinion can change at a record's `expires_at` with the same
+journal head and the same `evaluated_at_unix_seconds`.
 
 ### What enters
 
@@ -763,6 +766,11 @@ enter as attested activity (as outcome-verified when the platform handle authore
 assessments and portable claims as vouches, typed interaction events as interactions. Safety
 reports and boundary actions never enter; disputed, corrected, withdrawn, revoked and erased
 records never enter; nothing about the platform handle as a subject enters.
+
+A record counts while the serving time is before its `expires_at`, and not from that second on.
+This holds for every kind of record, in both views; an expired outcome or resolution no longer
+verifies an assessment. When all evidence has expired the answer abstains, as it does without
+evidence. No field counts expired records.
 
 Verification is governance, like anchoring. A resolution counts for an observation assessment
 only when its actor is one of the verifiers (the platform handle under the defaults), is neither
