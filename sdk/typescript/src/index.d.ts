@@ -108,6 +108,7 @@ export type EvidenceRecordKind =
 export interface SignedEvidenceRequest {
   route: 'record' | 'transition';
   idempotencyKey: string;
+  /** Integers above `Number.MAX_SAFE_INTEGER` are `bigint`, as signed. */
   body: Record<string, unknown>;
 }
 

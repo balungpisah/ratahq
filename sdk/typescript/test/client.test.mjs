@@ -262,6 +262,58 @@ describe('Canonical bytes and Rust vector parity', () => {
     }
   });
 
+  it('sends integers above 2^53 with the exact digits it signed', async () => {
+    const fixture = JSON.parse(
+      readFileSync(join(FIXTURES_DIR, 'evidence-record-request-event.json'), 'utf8'),
+    );
+    const transition = JSON.parse(
+      readFileSync(join(FIXTURES_DIR, 'evidence-transition-request.json'), 'utf8'),
+    );
+    const sent = [];
+    const server = await startMockServer((req, res, body, rawBody) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      if (req.url === '/api/v1/token') {
+        res.end(JSON.stringify({
+          access_token: `rt1_${'a'.repeat(64)}`,
+          token_type: 'Bearer',
+          expires_at: Math.floor(Date.now() / 1000) + 300,
+          scope: ['trust-submit'],
+        }));
+        return;
+      }
+      sent.push(rawBody);
+      res.end('{}');
+    });
+    try {
+      const client = new RatahqClient({ origin: server.origin, credential: fixtureCredential() });
+      for (const epoch of [2n ** 53n + 1n, 2n ** 64n - 1n]) {
+        const content = structuredClone(fixture.record.wire.content);
+        content.envelope.key_epoch = epoch;
+        await client.submitEvidenceRecord({
+          kind: fixture.record.kind,
+          content,
+          provenance: fixture.provenance,
+          authority: fixture.authority,
+          protected_references: fixture.protected_references,
+          retention: fixture.retention,
+        });
+        const signedContent = canonicalEvidenceRecordContent(fixture.record.kind, content);
+        assert.ok(signedContent.includes(`"key_epoch":${epoch}`));
+        assert.ok(sent.at(-1).includes(`"content":${signedContent}`), sent.at(-1));
+
+        const moved = { ...transition.transition.content, key_epoch: epoch };
+        await client.submitEvidenceTransition({
+          content: moved,
+          provenance: transition.provenance,
+        });
+        const signedMove = canonicalEvidenceTransitionContent(moved);
+        assert.ok(sent.at(-1).includes(`"content":${signedMove}`), sent.at(-1));
+      }
+    } finally {
+      await server.close();
+    }
+  });
+
   it('refuses duplicate contexts in canonical evidence', () => {
     const fixture = JSON.parse(
       readFileSync(join(FIXTURES_DIR, 'evidence-record-request-event.json'), 'utf8'),
