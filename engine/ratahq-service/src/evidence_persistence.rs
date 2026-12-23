@@ -4055,6 +4055,10 @@ fn replay_loaded_rows_sync(
         }
     }
 
+    let transitions_by_id: BTreeMap<&str, &ratahq_store::StoredEvidenceTransition> = transitions
+        .iter()
+        .map(|row| (row.transition_id.as_str(), row))
+        .collect();
     for row in records {
         let identity = (row.record_kind.clone(), row.record_id.clone());
         match journal_record_witness.get(&identity) {
@@ -4081,10 +4085,7 @@ fn replay_loaded_rows_sync(
                     row.record_kind, row.record_id
                 )));
             };
-            let candidate = transitions
-                .iter()
-                .find(|candidate| candidate.transition_id == *transition_id);
-            let Some(candidate) = candidate else {
+            let Some(candidate) = transitions_by_id.get(transition_id.as_str()).copied() else {
                 return Err(corrupt(format!(
                     "journal erasure witness for {}/{} names an unknown transition",
                     row.record_kind, row.record_id
@@ -4247,14 +4248,23 @@ fn replay_loaded_rows_sync(
     // identifiers happen to sort to. Every transition was checked to have a journal event above,
     // so the sequence lookup always resolves.
     transition_entries.sort_by_key(|(row, _)| journal_sequence_of[&row.transition_id]);
-    // Retain the erasure transitions before the replay loop consumes the decoded rows: a
+    // Retain each target's latest erasure before the replay loop consumes the decoded rows: a
     // pending erasure (an erasure transition that survived a crash before its tombstone was
     // written) still needs its wire and stamped instant to finish the tombstone.
-    let erasure_entries: Vec<PersistedTransitionEntry> = transition_entries
-        .iter()
-        .filter(|(_, entry)| entry.wire.content.kind == TransitionKind::Erasure)
-        .map(|(_, entry)| entry.clone())
-        .collect();
+    let mut erasure_by_target: BTreeMap<EvidenceRecordRef, PersistedTransitionEntry> =
+        BTreeMap::new();
+    for (_, entry) in &transition_entries {
+        if entry.wire.content.kind != TransitionKind::Erasure {
+            continue;
+        }
+        let target = &entry.wire.content.target;
+        if erasure_by_target
+            .get(target)
+            .is_none_or(|latest| latest.ingested_at_unix_seconds <= entry.ingested_at_unix_seconds)
+        {
+            erasure_by_target.insert(target.clone(), entry.clone());
+        }
+    }
 
     let mut pending = transition_entries;
     loop {
@@ -4370,10 +4380,7 @@ fn replay_loaded_rows_sync(
                         row.record_kind, row.record_id
                     )));
                 }
-                if !erasure_entries
-                    .iter()
-                    .any(|candidate| candidate.wire.content.target == record_ref)
-                {
+                if !erasure_by_target.contains_key(&record_ref) {
                     return Err(corrupt(format!(
                         "erased evidence record {}/{} has no stored erasure transition",
                         row.record_kind, row.record_id
@@ -4384,17 +4391,13 @@ fn replay_loaded_rows_sync(
                 if status != Some(LifecycleStatus::Erased) {
                     continue;
                 }
-                let erasure = erasure_entries
-                    .iter()
-                    .filter(|candidate| candidate.wire.content.target == record_ref)
-                    .max_by_key(|candidate| candidate.ingested_at_unix_seconds)
-                    .ok_or_else(|| {
-                        corrupt(format!(
-                            "stored record {}/{} is erased in the rebuilt view but has no stored \
-                             erasure transition",
-                            row.record_kind, row.record_id
-                        ))
-                    })?;
+                let erasure = erasure_by_target.get(&record_ref).ok_or_else(|| {
+                    corrupt(format!(
+                        "stored record {}/{} is erased in the rebuilt view but has no stored \
+                         erasure transition",
+                        row.record_kind, row.record_id
+                    ))
+                })?;
                 pending_erasures.push((erasure.wire.clone(), erasure.ingested_at_unix_seconds));
             }
         }
@@ -4451,12 +4454,18 @@ fn crosscheck_and_derive_sync(
             )));
         }
     }
-    let stored_records: BTreeSet<(String, String)> = records
+    // Each stored record's identity, and whether its row is erased.
+    let stored_records: BTreeMap<(String, String), bool> = records
         .iter()
-        .map(|row| (row.record_kind.clone(), row.record_id.clone()))
+        .map(|row| {
+            (
+                (row.record_kind.clone(), row.record_id.clone()),
+                matches!(row.payload, EvidencePayload::Erased { .. }),
+            )
+        })
         .collect();
     for identity in journaled_records {
-        if !stored_records.contains(identity) {
+        if !stored_records.contains_key(identity) {
             return Err(corrupt(format!(
                 "journal records evidence record {}/{} with no stored row",
                 identity.0, identity.1
@@ -4475,12 +4484,7 @@ fn crosscheck_and_derive_sync(
         }
     }
     for identity in journaled_erasures {
-        let erased = records.iter().any(|row| {
-            row.record_kind == identity.0
-                && row.record_id == identity.1
-                && matches!(row.payload, EvidencePayload::Erased { .. })
-        });
-        if !erased {
+        if stored_records.get(identity) != Some(&true) {
             return Err(corrupt(format!(
                 "journal records an erasure for {}/{} with no erased row",
                 identity.0, identity.1
