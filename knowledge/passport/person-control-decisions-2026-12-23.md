@@ -1,0 +1,93 @@
+---
+type: Decision Record
+title: Person control decisions (2026-12-23)
+description: The owner's five decisions on passkeys, the person's page, facts that travel between products, disputes, and leaving, with what each one replaces and what is not built.
+tags:
+  - passport
+  - person-control
+  - disputes
+  - erasure
+  - decision
+status: draft
+normative_stability: agreed
+mechanism_maturity: conceptually_selected
+evidence_level: reasoned
+---
+
+# Person control decisions (2026-12-23)
+
+The owner answered five questions about how a person controls their own record when trust earned in one product helps them begin in another. This card records the answers in plain words. A "product" is an application that uses RataHQ. A "fact" is a signed record a product sent about a person.
+
+**All five are decided, not built.** Each section says what exists today. Until the code changes, the public contract (`api/production-consumer-v1/README.md`) still describes what the service does.
+
+## 1. A passkey before sensitive actions, from the start
+
+A person signs in to RataHQ through an independent outside provider and creates a RataHQ passkey the first time. Linking an account, sharing, disputing, and leaving each need the passkey. The person saves recovery codes before linking the first account.
+
+- **Replaces:** "Passkeys (WebAuthn L3) come later" in `docs/plans/end-person-authentication.md` §6. It confirms the direction of the [authentication stack decision](../architecture/authentication-and-cryptographic-stack-decision.md).
+- **Today:** there are no passkeys. A sensitive action asks for a fresh sign-in at the provider. A person cannot yet create a RataHQ account alone.
+
+## 2. All linked accounts on one page
+
+After a RataHQ sign-in, the person sees every account they have linked on one page. The facts open only after a fresh check. A sign-in through a product never shows accounts at other products, and no product ever sees the list.
+
+- **Replaces:** the 2026-10-26 decision "Scope: the signed-in membership only" in `docs/plans/end-person-authentication.md`, for a RataHQ sign-in. That decision still holds for a sign-in through a product.
+- **Today:** the page shows only the membership the person signed in through.
+
+## 3. A product cannot stop facts from travelling once the person agrees
+
+If the person agrees to share, facts about them can count in another product. The other product receives an opinion, never the facts. Two limits stand:
+
+- Safety reports never travel.
+- RataHQ, not the product, sets a narrow rule for facts that would expose another person.
+
+Products are told this before they join. A fact already sent as staying in its own product stays there.
+
+- **Replaces:** any reading of a source's disclosure veto, in [visibility and derivation authority](../trust/visibility-and-derivation-authority.md) or [decision rights](../governance/decision-rights.md), that would let a product block an opinion the person agreed to share. The veto still covers the facts themselves.
+- **Today:** a person cannot link accounts at two products themselves, so they cannot make this choice yet. The narrow rule is not written.
+
+## 4. A disputed fact is set aside at once, and an independent reviewer decides
+
+- The fact stops counting at once. Every reader sees how many disputed facts were left out.
+- A person can have at most three open disputes per product. One dispute can cover several facts from the same event or mistake.
+- The product has 14 days to answer. If it stays silent, the fact stays out and that dispute no longer counts towards the three.
+- The person can take back their own dispute. Otherwise only the independent reviewer can end it.
+- An upheld fact counts again. If nobody can know, the dispute ends as unresolved: the fact stays out and the note stays.
+- The reviewer does not work for, own, or control the product or RataHQ's operation.
+
+**No reviewer is named yet.** Tests use a made-up one. The person's dispute action stays closed until the owner names a person.
+
+- **Replaces:** the contract rule that an appeal by another member lifts a dispute. It applies [dispute due process](../evidence/dispute-due-process.md) and does not change it: setting a fact aside is interim treatment, not a finding of error.
+- **Today:** a disputed record stops counting at once and the opinion reports the number left out. There is no limit, no deadline, and no reviewer. A person can contest a typed claim from their page, but not an evidence record. This decision does not close the existing typed-claim action.
+
+## 5. Leaving erases, and coming back needs consent
+
+| What | When the person leaves RataHQ |
+| --- | --- |
+| What the person wrote, and the links between their accounts | Erased |
+| Facts products sent about the linked accounts | Text erased. They no longer count or show |
+| Facts the person gave about other people | The person's name is removed. The fact stops counting |
+| A protected marker that this person left | Kept. It only recognises the same sign-in or product account, so a returning person is the same person and not a second one |
+| An item in an open dispute or under a legal duty | Hidden until that ends. The person is told |
+
+- A product cannot add the person again unless the person agrees.
+- Products that received a shared opinion are told it is no longer valid.
+- A returning person starts with no record. Old facts do not come back.
+- Leaving one product does this for that product only.
+- Backups keep old data until they expire. The list of erasures is kept apart from them and applied again after a restore.
+
+- **Replaces:** the open choice of erasure outcome in [retention, erasure, and exit](retention-erasure-and-exit.md), for these items. Facts a product sent about a linked account are erased, not kept as independent claims.
+- **Today:** leaving ends the membership and its sessions. Typed claims are not erased. Evidence records can be erased, on the product's or operator's signature.
+
+**The law has not been checked.** No real person's data may be stored until it has.
+
+## Conditions before real people's data
+
+1. The law on erasure and retention is checked.
+2. The owner names the independent reviewer.
+3. The owner decides how RataHQ's own secret keys are replaced.
+
+## Proposals, not decided by the owner
+
+- Refusing reads of another product's facts until sharing is published.
+- How the operator's own access is renewed.

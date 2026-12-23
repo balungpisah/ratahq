@@ -19,6 +19,8 @@ A **Nonparticipant** is an actual human who has never opened participation for t
 
 ## State contract
 
+> **2026-12-23.** When a person leaves RataHQ, facts that products sent about their linked accounts are erased. They are not kept as independent claims. See [person control decisions](../passport/person-control-decisions-2026-12-23.md). Decided, not built.
+
 | Dimension | Nonparticipant | Post-exit subject |
 | --- | --- | --- |
 | **Retention** | RataHQ retains no subject-controlled passport material. An independently governed public claim may remain only under its claimant's separate, declared basis. | Subject-controlled material is erased, restricted, or minimally tombstoned under the exit contract. Independent material requires its own continuing basis, scope, review date, and lifecycle. |

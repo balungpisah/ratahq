@@ -115,7 +115,9 @@ for a new member and `existing-unclaimed` for an existing member under a new key
 records a completed operation, not a second creation. Exact receipt replay emits no new event.
 Historical declared account keys remain reserved after departure or an ambiguous split. If no
 current membership resolves, the platform cannot enrol that account again in this step; no
-independent claim or platform rejoin ceremony is available yet.
+independent claim or platform rejoin ceremony is available yet. Decided 2026-12-23, not built:
+adding a person again after they left will need their consent
+([decisions](../../knowledge/passport/person-control-decisions-2026-12-23.md)).
 
 A newly enrolled member is **unclaimed**. That means the member is known to RataHQ through
 this platform only. Its evidence can count inside this application with a provisional budget;
@@ -228,6 +230,8 @@ departure session steps up again with the account that left.
   unchanged as `after_claim_id` to read them. Confidential claims are shown to the
   person, marked `confidential: true`; they stay hidden from other platforms. It names no other
   person (no actor, witness or affected party), carries no canonical id, and is not journaled.
+  Decided 2026-12-23, not built: after a RataHQ sign-in the person will see all linked accounts
+  ([decisions](../../knowledge/passport/person-control-decisions-2026-12-23.md)).
 - `POST /subject/claims/{claim_id}/contest` (ordinary or rights session; `x-csrf-token`,
   `Idempotency-Key`; optional `{reason}`, at most 512 bytes) records a `Dispute` lifecycle event on
   a claim about this membership and returns the lifecycle receipt platforms get. A claim that is not
@@ -441,6 +445,10 @@ evidence-unavailable`, and the identical request may be retried. A deployment wi
 evidence custody for the tenant nor the evidence master
 ([evidence custody](#evidence-custody-is-derived)) refuses with
 `contextual-evidence-unconfigured`.
+
+Decided 2026-12-23, not built: another member's appeal will no longer lift a dispute. Only the
+person who filed it, or an independent reviewer, will end it
+([decisions](../../knowledge/passport/person-control-decisions-2026-12-23.md)).
 
 ### The platform handle
 
