@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { cleanup, render, screen } from "@testing-library/react";
 import {
-  operationRowSupportsCheck,
+  operationCheckPath,
   ShadowDiffView,
   SimulationSuiteView,
   type OperationRecord,
@@ -77,7 +77,7 @@ const SAMPLE_SHADOW_DIFF: ShadowDiffReport = {
   },
 };
 
-describe("Operator Advisor Lab & Operation Row Check rules", () => {
+describe("Operator Advisor Lab & operation lookup routes", () => {
   it("renders all 6 canonical adversarial & fairness simulation scenario cards", () => {
     render(<SimulationSuiteView report={SIX_SCENARIOS} />);
 
@@ -98,23 +98,27 @@ describe("Operator Advisor Lab & Operation Row Check rules", () => {
     expect(screen.getByText("No Adversarial Regression")).toBeTruthy();
   });
 
-  it("enforces operationRowSupportsCheck eligibility across the 6 canonical cases", () => {
-    const cases: OperationRecord[] = [
-      { action: "identity-merge-propose", operation_id: "op-id-1" },
-      { action: "identity-recovery-complete", operation_id: null },
-      { action: "onboard-application", operation_id: "op-onboard-1" },
-      { action: "client-lifecycle", operation_id: "op-client-1" },
-      { action: "registration-approve", operation_id: "op-reg-1" },
-      { action: "onboard-application", operation_id: "" },
+  it("looks each kind of operation up on its own route", () => {
+    const cases: Array<[OperationRecord, string | null]> = [
+      [{ action: "onboard", operation_id: "op-1" }, "/operator/operations/op-1"],
+      [
+        { action: "client-lifecycle", operation_id: "op-2" },
+        "/operator/client-lifecycle-operations/op-2",
+      ],
+      [
+        { action: "registration-approve", operation_id: "op-3", request_id_param: "req-1" },
+        "/operator/registration-requests/req-1",
+      ],
+      [
+        { action: "registration-refuse", operation_id: "op-4", request_id_param: "req-2" },
+        "/operator/registration-requests/req-2",
+      ],
+      [{ action: "registration-approve", operation_id: "op-5", request_id_param: null }, null],
+      [{ action: "identity-merge-propose", operation_id: "op-6" }, null],
+      [{ action: "identity-recovery-complete", operation_id: null }, null],
+      [{ action: "onboard", operation_id: "" }, null],
     ];
 
-    expect(cases.map(operationRowSupportsCheck)).toEqual([
-      false,
-      false,
-      true,
-      true,
-      true,
-      false,
-    ]);
+    for (const [operation, path] of cases) expect(operationCheckPath(operation)).toBe(path);
   });
 });
