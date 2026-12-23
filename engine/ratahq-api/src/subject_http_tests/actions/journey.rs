@@ -372,7 +372,7 @@ async fn deployment() -> World {
     )
     .unwrap();
     let service = Arc::clone(state.shared_service());
-    let app = consumer_router(state);
+    let app = consumer_router(state.clone());
     let idp_clock = Arc::clone(&clock);
     let idp = TestIdp::spawn(
         CLIENT,
@@ -387,6 +387,7 @@ async fn deployment() -> World {
         app,
         consumer,
         service,
+        state,
         idp,
         clock,
         store,
