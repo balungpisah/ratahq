@@ -32,10 +32,9 @@ const TOKEN: &str = "operator-console-secret-token-1234";
 const OP_ID: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const DOC_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 const API_CSP: &str = "default-src 'none'; frame-ancestors 'none'";
-const CONSOLE_ENDPOINTS: [&str; 8] = [
+const CONSOLE_ENDPOINTS: [&str; 7] = [
     "/operator/status",
     "/operator/readiness",
-    "/operator/traffic",
     "/operator/alerts",
     "/operator/activity",
     "/operator/operations",
@@ -716,7 +715,7 @@ async fn status_reports_shell_start_and_uptime() {
 }
 
 #[tokio::test]
-async fn readiness_traffic_and_alerts_reflect_a_healthy_upstream() {
+async fn readiness_and_alerts_reflect_a_healthy_upstream() {
     let (shell, upstream) = healthy_console().await;
     let (status, readiness) = get_json(&shell, "/operator/readiness").await;
     assert_eq!(status, 200, "{readiness}");
@@ -745,36 +744,6 @@ async fn readiness_traffic_and_alerts_reflect_a_healthy_upstream() {
     assert!(components.iter().all(|c| c["healthy"] == true));
     assert_eq!(components[1]["name"], "database");
     assert!(readiness["process_error"].is_null());
-
-    let (status, traffic) = get_json(&shell, "/operator/traffic").await;
-    assert_eq!(status, 200);
-    assert_eq!(traffic["available"], true);
-    assert!(traffic["error"].is_null());
-    let requests = traffic["requests"].as_array().unwrap();
-    assert_eq!(requests.len(), 3);
-    assert_eq!(
-        requests[0],
-        serde_json::json!({"route": "/api/v1/contribution/typed-claims", "method": "POST", "status": 200, "count": 30})
-    );
-    assert_eq!(requests[1]["count"], 12);
-    assert_eq!(requests[2]["status"], 409);
-    assert_eq!(
-        traffic["problems"],
-        serde_json::json!([{"code": "invalid-client", "count": 5}, {"code": "claim-conflict", "count": 2}])
-    );
-    let latency = traffic["latency"].as_array().unwrap();
-    let token = latency
-        .iter()
-        .find(|l| l["route"] == "/api/v1/token")
-        .unwrap();
-    assert_eq!(token["count"], 12);
-    assert_eq!(token["p95_upper_bound_seconds"], 0.025);
-    assert!((token["mean_seconds"].as_f64().unwrap() - 0.01).abs() < 1e-9);
-    let claims = latency
-        .iter()
-        .find(|l| l["route"] == "/api/v1/contribution/typed-claims")
-        .unwrap();
-    assert_eq!(claims["p95_upper_bound_seconds"], 0.1);
 
     let (status, alerts) = get_json(&shell, "/operator/alerts").await;
     assert_eq!(status, 200);
@@ -813,7 +782,7 @@ async fn readiness_traffic_and_alerts_reflect_a_healthy_upstream() {
     assert_eq!(
         upstream.metrics_hits.load(Ordering::SeqCst),
         1,
-        "three reads inside the TTL share one sample"
+        "reads inside the TTL share one sample"
     );
 }
 
@@ -822,7 +791,7 @@ async fn concurrent_console_reads_share_one_upstream_sample() {
     let (shell, upstream) = healthy_console().await;
     let (a, b, c, d) = tokio::join!(
         get_json(&shell, "/operator/readiness"),
-        get_json(&shell, "/operator/traffic"),
+        get_json(&shell, "/operator/alerts"),
         get_json(&shell, "/operator/alerts"),
         get_json(&shell, "/operator/readiness"),
     );
@@ -938,11 +907,6 @@ async fn unreachable_management_reports_target_down_and_unknown_gauges() {
     assert!(probes[1]["http_status"].is_null());
     assert!(probes[1]["latency_ms"].is_null());
 
-    let (_, traffic) = get_json(&shell, "/operator/traffic").await;
-    assert_eq!(traffic["available"], false);
-    assert_eq!(traffic["error"]["code"], "unreachable");
-    assert_eq!(traffic["requests"], serde_json::json!([]));
-
     let (_, alerts) = get_json(&shell, "/operator/alerts").await;
     let list = alerts["alerts"].as_array().unwrap();
     let state = |id: &str| {
@@ -1036,7 +1000,7 @@ async fn activity_feed_excludes_console_polling_and_keeps_refusals() {
         let response = http.get(format!("{shell}{path}")).send().await.unwrap();
         assert_eq!(response.status(), 200, "{path}");
     }
-    for path in ["/operator/status", "/operator/traffic"] {
+    for path in ["/operator/status", "/operator/alerts"] {
         assert_eq!(get_json(&shell, path).await.0, 200);
     }
     let refused = http
@@ -1655,11 +1619,7 @@ async fn role_disabled_records_no_activity() {
 async fn refused_console_reads_cause_no_upstream_request() {
     let (shell, upstream) = healthy_console().await;
     let http = client();
-    for path in [
-        "/operator/readiness",
-        "/operator/traffic",
-        "/operator/alerts",
-    ] {
+    for path in ["/operator/readiness", "/operator/alerts"] {
         for auth in [
             None,
             Some("Bearer wrong-operator-token-value"),
@@ -1724,10 +1684,6 @@ async fn oversized_metrics_body_is_refused_without_panic() {
         readiness["process_error"],
         serde_json::json!({"code": "unparseable", "http_status": 200})
     );
-    let (status, traffic) = get_json(&shell, "/operator/traffic").await;
-    assert_eq!(status, 200);
-    assert_eq!(traffic["available"], false);
-    assert_eq!(traffic["error"]["code"], "unparseable");
     let (_, alerts) = get_json(&shell, "/operator/alerts").await;
     let target_down = alerts["alerts"]
         .as_array()
@@ -1800,10 +1756,8 @@ async fn aborted_callers_never_put_a_second_sample_in_flight() {
     let started = std::time::Instant::now();
     for path in [
         "/operator/readiness",
-        "/operator/traffic",
         "/operator/alerts",
         "/operator/readiness",
-        "/operator/traffic",
     ] {
         let result = impatient
             .get(format!("{shell}{path}"))

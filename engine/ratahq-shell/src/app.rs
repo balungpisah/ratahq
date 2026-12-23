@@ -555,7 +555,6 @@ pub fn build_router(state: ShellState) -> axum::Router {
     let mut operator_routes = axum::Router::new()
         .route("/status", get(operator::status))
         .route("/readiness", get(operator::readiness))
-        .route("/traffic", get(operator::traffic))
         .route("/alerts", get(operator::alerts))
         .route("/activity", get(operator::activity))
         .route("/applications", post(operator::onboard))
@@ -596,37 +595,13 @@ pub fn build_router(state: ShellState) -> axum::Router {
             "/registration-requests/{request_id}/refuse",
             post(operator::refuse_registration),
         )
-        // Identity adjudication (Phases A to C). Every route answers 404 unless the shell holds
-        // its own adjudicator credential; the operator gates apply on top.
+        // Identity adjudication: what the console page uses. Every route answers 404 unless the
+        // shell holds its own adjudicator credential; the operator gates apply on top.
         .route("/identity", get(crate::identity::status))
         .route("/identity/persons/{subject}", get(crate::identity::person))
         .route(
-            "/identity/persons/{subject}/resolution-cases",
-            post(crate::identity::open_case),
-        )
-        .route(
-            "/identity/persons/{subject}/resolution-cases/{case}/close",
-            post(crate::identity::close_case),
-        )
-        .route(
-            "/identity/persons/{subject}/canonicalize",
-            post(crate::identity::canonicalize),
-        )
-        .route(
-            "/identity/persons/{subject}/compromise",
-            post(crate::identity::compromise),
-        )
-        .route(
             "/identity/persons/{subject}/recovery/complete",
             post(crate::identity::complete_recovery),
-        )
-        .route(
-            "/identity/merge-proposals",
-            post(crate::identity::propose_merge),
-        )
-        .route(
-            "/identity/split-proposals",
-            post(crate::identity::propose_split),
         )
         .route(
             "/identity/merge-proposals/{proposal_id}",
@@ -721,22 +696,6 @@ pub fn build_router(state: ShellState) -> axum::Router {
                 post(crate::consumer::submit_evidence_transition),
             )
             .route("/passport/grants", post(crate::consumer::register_grant))
-            .route(
-                "/passport/grants/inspect",
-                post(crate::consumer::inspect_grant),
-            )
-            .route(
-                "/passport/grants/withdraw",
-                post(crate::consumer::withdraw_grant),
-            )
-            .route(
-                "/passport/grants/supersede",
-                post(crate::consumer::supersede_grant),
-            )
-            .route(
-                "/passport/grants/narrow",
-                post(crate::consumer::narrow_grant),
-            )
             .route(
                 "/passport/trust-opinion",
                 post(crate::consumer::trust_opinion),

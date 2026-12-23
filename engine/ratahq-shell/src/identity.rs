@@ -1,5 +1,7 @@
-//! Operator console identity section: the identity adjudication routes of
-//! `docs/plans/identity-adjudication-api.md` (Phases A to C) behind `/operator/identity/*`.
+//! Operator console identity section: person lookup, recovery completion, and approving or
+//! refusing a merge or split proposal, behind `/operator/identity/*`. Every other adjudication
+//! act (cases, canonicalize, compromise, proposing and withdrawing) goes to the API itself; see
+//! `docs/plans/identity-adjudication-api.md`.
 //!
 //! The section exists only when the shell was given its own adjudicator credential
 //! (`RATAHQ_SHELL_ADJUDICATOR_CREDENTIAL_FILE`): without it every route here is `404 not-found`.
@@ -9,7 +11,7 @@
 //! operator on a second console with a second adjudicator credential.
 //!
 //! Canonical person ids are shown to the logged-in operator (the console is an adjudicator
-//! tool) but never journaled: console journal entries name the case or proposal id instead.
+//! tool) but never journaled: console journal entries name the proposal id instead.
 
 use std::sync::Arc;
 
@@ -19,7 +21,7 @@ use axum::{
     http::{HeaderMap, StatusCode, request::Parts},
     response::{IntoResponse, Response},
 };
-use ratahq_contract::{case_embeds_subject, valid_consumer_identifier, valid_operation_id};
+use ratahq_contract::valid_operation_id;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -33,35 +35,10 @@ use crate::{
     wire::{parse_json, read, required_idempotency_key, write},
 };
 
-/// Journal subject for person writes that name no case: the canonical id is never journaled.
+/// Journal subject for person writes: the canonical id is never journaled.
 const PERSON_JOURNAL_SUBJECT: &str = "identity-person";
-/// Journal subject for a case id that cannot be shown to be opaque.
-const CASE_JOURNAL_PLACEHOLDER: &str = "identity-case";
 /// Journal subject for a proposal path segment that is not a proposal id.
 const PROPOSAL_JOURNAL_PLACEHOLDER: &str = "identity-proposal";
-
-/// The case id to journal: the operator-typed id only when it is a canonical identifier that
-/// embeds none of the subjects the request names; otherwise a fixed placeholder, so a canonical
-/// person id typed into a case id never reaches the journal or the activity feed.
-fn journal_case<'a>(case: &'a str, subjects: &[&str]) -> &'a str {
-    if valid_consumer_identifier(case)
-        && !subjects
-            .iter()
-            .any(|subject| case_embeds_subject(case, subject))
-    {
-        case
-    } else {
-        CASE_JOURNAL_PLACEHOLDER
-    }
-}
-
-/// The subjects a split's assignments name, for the case-id check.
-fn split_subjects(assignments: &serde_json::Map<String, Value>) -> Vec<&str> {
-    assignments
-        .values()
-        .filter_map(|assignment| assignment.get("subject").and_then(Value::as_str))
-        .collect()
-}
 
 /// A proposal id is an operation id; nothing else is journaled.
 fn journal_proposal(proposal_id: &str) -> Option<&str> {
@@ -168,7 +145,6 @@ where
             last_state: value.and_then(|value| {
                 value["result"]["proposal"]["state"]
                     .as_str()
-                    .or_else(|| value["result"]["resolution"].as_str())
                     .map(str::to_owned)
             }),
         });
@@ -201,21 +177,12 @@ pub async fn person(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct OpenCaseBody {
-    case: String,
-    decision: String,
-    reason_class: String,
-    idempotency_key: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct ReasonBody {
     reason_class: String,
     idempotency_key: String,
 }
 
-pub async fn open_case(
+pub async fn complete_recovery(
     State(state): State<ShellState>,
     request_id: RequestId,
     headers: HeaderMap,
@@ -223,42 +190,6 @@ pub async fn open_case(
     ShellPath(subject): ShellPath<String>,
     ShellBody(body): ShellBody,
 ) -> Response {
-    let client = &adjudicator.client;
-    let parsed: OpenCaseBody = match parse_body(&headers, &body, &request_id, |b: &OpenCaseBody| {
-        &b.idempotency_key
-    }) {
-        Ok(parsed) => parsed,
-        Err(refusal) => return *refusal,
-    };
-    let upstream = serde_json::json!({
-        "created_at_unix_seconds": now_unix_seconds(),
-        "case": parsed.case,
-        "decision": parsed.decision,
-        "reason_class": parsed.reason_class,
-    });
-    journaled(
-        &state,
-        &request_id,
-        "identity-case-open",
-        (
-            journal_case(&parsed.case, &[&subject]),
-            CASE_JOURNAL_PLACEHOLDER,
-        ),
-        None,
-        || client.open_identity_resolution_case(&subject, &upstream, Some(&parsed.idempotency_key)),
-    )
-    .await
-}
-
-pub async fn close_case(
-    State(state): State<ShellState>,
-    request_id: RequestId,
-    headers: HeaderMap,
-    AdjudicatorWrite(adjudicator): AdjudicatorWrite,
-    ShellPath((subject, case)): ShellPath<(String, String)>,
-    ShellBody(body): ShellBody,
-) -> Response {
-    let client = &adjudicator.client;
     let parsed: ReasonBody = match parse_body(&headers, &body, &request_id, |b: &ReasonBody| {
         &b.idempotency_key
     }) {
@@ -272,235 +203,16 @@ pub async fn close_case(
     journaled(
         &state,
         &request_id,
-        "identity-case-close",
-        (journal_case(&case, &[&subject]), CASE_JOURNAL_PLACEHOLDER),
+        "identity-person-recovery-complete",
+        (PERSON_JOURNAL_SUBJECT, PERSON_JOURNAL_SUBJECT),
         None,
         || {
-            client.close_identity_resolution_case(
+            adjudicator.client.complete_identity_recovery(
                 &subject,
-                &case,
                 &upstream,
                 Some(&parsed.idempotency_key),
             )
         },
-    )
-    .await
-}
-
-#[derive(Clone, Copy)]
-enum PersonWriteKind {
-    Canonicalize,
-    Compromise,
-    CompleteRecovery,
-}
-
-/// Canonicalize, record a compromise, or complete a begun recovery for one person.
-async fn person_write(
-    state: &ShellState,
-    request_id: &RequestId,
-    headers: &HeaderMap,
-    adjudicator: &Adjudicator,
-    subject: &str,
-    body: &[u8],
-    kind: PersonWriteKind,
-) -> Response {
-    let client = &adjudicator.client;
-    let parsed: ReasonBody = match parse_body(headers, body, request_id, |b: &ReasonBody| {
-        &b.idempotency_key
-    }) {
-        Ok(parsed) => parsed,
-        Err(refusal) => return *refusal,
-    };
-    let upstream = serde_json::json!({
-        "created_at_unix_seconds": now_unix_seconds(),
-        "reason_class": parsed.reason_class,
-    });
-    let key = parsed.idempotency_key;
-    match kind {
-        PersonWriteKind::Compromise => {
-            journaled(
-                state,
-                request_id,
-                "identity-person-compromise",
-                (PERSON_JOURNAL_SUBJECT, PERSON_JOURNAL_SUBJECT),
-                None,
-                || client.compromise_identity_person(subject, &upstream, Some(&key)),
-            )
-            .await
-        }
-        PersonWriteKind::Canonicalize => {
-            journaled(
-                state,
-                request_id,
-                "identity-person-canonicalize",
-                (PERSON_JOURNAL_SUBJECT, PERSON_JOURNAL_SUBJECT),
-                None,
-                || client.canonicalize_identity_person(subject, &upstream, Some(&key)),
-            )
-            .await
-        }
-        PersonWriteKind::CompleteRecovery => {
-            journaled(
-                state,
-                request_id,
-                "identity-person-recovery-complete",
-                (PERSON_JOURNAL_SUBJECT, PERSON_JOURNAL_SUBJECT),
-                None,
-                || client.complete_identity_recovery(subject, &upstream, Some(&key)),
-            )
-            .await
-        }
-    }
-}
-
-pub async fn canonicalize(
-    State(state): State<ShellState>,
-    request_id: RequestId,
-    headers: HeaderMap,
-    AdjudicatorWrite(adjudicator): AdjudicatorWrite,
-    ShellPath(subject): ShellPath<String>,
-    ShellBody(body): ShellBody,
-) -> Response {
-    person_write(
-        &state,
-        &request_id,
-        &headers,
-        &adjudicator,
-        &subject,
-        &body,
-        PersonWriteKind::Canonicalize,
-    )
-    .await
-}
-
-pub async fn compromise(
-    State(state): State<ShellState>,
-    request_id: RequestId,
-    headers: HeaderMap,
-    AdjudicatorWrite(adjudicator): AdjudicatorWrite,
-    ShellPath(subject): ShellPath<String>,
-    ShellBody(body): ShellBody,
-) -> Response {
-    person_write(
-        &state,
-        &request_id,
-        &headers,
-        &adjudicator,
-        &subject,
-        &body,
-        PersonWriteKind::Compromise,
-    )
-    .await
-}
-
-pub async fn complete_recovery(
-    State(state): State<ShellState>,
-    request_id: RequestId,
-    headers: HeaderMap,
-    AdjudicatorWrite(adjudicator): AdjudicatorWrite,
-    ShellPath(subject): ShellPath<String>,
-    ShellBody(body): ShellBody,
-) -> Response {
-    person_write(
-        &state,
-        &request_id,
-        &headers,
-        &adjudicator,
-        &subject,
-        &body,
-        PersonWriteKind::CompleteRecovery,
-    )
-    .await
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct MergeBody {
-    case: String,
-    continuing: String,
-    duplicate: String,
-    rebind: Vec<String>,
-    reason_class: String,
-    idempotency_key: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SplitBody {
-    case: String,
-    merge_case: String,
-    assignments: serde_json::Map<String, Value>,
-    reason_class: String,
-    idempotency_key: String,
-}
-
-pub async fn propose_merge(
-    State(state): State<ShellState>,
-    request_id: RequestId,
-    headers: HeaderMap,
-    AdjudicatorWrite(adjudicator): AdjudicatorWrite,
-    ShellBody(body): ShellBody,
-) -> Response {
-    let client = &adjudicator.client;
-    let parsed: MergeBody = match parse_body(&headers, &body, &request_id, |b: &MergeBody| {
-        &b.idempotency_key
-    }) {
-        Ok(parsed) => parsed,
-        Err(refusal) => return *refusal,
-    };
-    let upstream = serde_json::json!({
-        "created_at_unix_seconds": now_unix_seconds(),
-        "case": parsed.case,
-        "continuing": parsed.continuing,
-        "duplicate": parsed.duplicate,
-        "rebind": parsed.rebind,
-        "reason_class": parsed.reason_class,
-    });
-    journaled(
-        &state,
-        &request_id,
-        "identity-merge-propose",
-        (
-            journal_case(&parsed.case, &[&parsed.continuing, &parsed.duplicate]),
-            CASE_JOURNAL_PLACEHOLDER,
-        ),
-        None,
-        || client.propose_identity_change("merge", &upstream, Some(&parsed.idempotency_key)),
-    )
-    .await
-}
-
-pub async fn propose_split(
-    State(state): State<ShellState>,
-    request_id: RequestId,
-    headers: HeaderMap,
-    AdjudicatorWrite(adjudicator): AdjudicatorWrite,
-    ShellBody(body): ShellBody,
-) -> Response {
-    let client = &adjudicator.client;
-    let parsed: SplitBody = match parse_body(&headers, &body, &request_id, |b: &SplitBody| {
-        &b.idempotency_key
-    }) {
-        Ok(parsed) => parsed,
-        Err(refusal) => return *refusal,
-    };
-    let upstream = serde_json::json!({
-        "created_at_unix_seconds": now_unix_seconds(),
-        "case": parsed.case,
-        "merge_case": parsed.merge_case,
-        "assignments": parsed.assignments,
-        "reason_class": parsed.reason_class,
-    });
-    journaled(
-        &state,
-        &request_id,
-        "identity-split-propose",
-        (
-            journal_case(&parsed.case, &split_subjects(&parsed.assignments)),
-            CASE_JOURNAL_PLACEHOLDER,
-        ),
-        None,
-        || client.propose_identity_change("split", &upstream, Some(&parsed.idempotency_key)),
     )
     .await
 }
@@ -556,10 +268,8 @@ async fn decide(
     let client = &adjudicator.client;
     let action = match (kind, decision) {
         ("merge", "approve") => "identity-merge-approve",
-        ("merge", "withdraw") => "identity-merge-withdraw",
         ("merge", "refuse") => "identity-merge-refuse",
         ("split", "approve") => "identity-split-approve",
-        ("split", "withdraw") => "identity-split-withdraw",
         ("split", "refuse") => "identity-split-refuse",
         _ => {
             return problem_response(

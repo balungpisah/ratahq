@@ -243,7 +243,7 @@ pub struct ComponentView {
     pub healthy: bool,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug)]
 pub struct RequestCount {
     pub route: String,
     pub method: String,
@@ -251,21 +251,17 @@ pub struct RequestCount {
     pub count: u64,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug)]
 pub struct ProblemCount {
     pub code: String,
     pub count: u64,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug)]
 pub struct LatencyView {
     pub route: String,
     pub count: u64,
-    pub mean_seconds: Option<f64>,
-    pub p95_upper_bound_seconds: Option<f64>,
-    /// Cumulative count in the `le` bucket equal to `SLOW_REQUEST_SECONDS`, if exported. Not
-    /// serialized.
-    #[serde(skip)]
+    /// Cumulative count in the `le` bucket equal to `SLOW_REQUEST_SECONDS`, if exported.
     pub within_slow_threshold: Option<u64>,
 }
 
@@ -1188,7 +1184,6 @@ fn count(value: f64) -> u64 {
 #[derive(Default)]
 struct HistogramAcc {
     buckets: Vec<(f64, f64)>,
-    sum: Option<f64>,
     count: Option<f64>,
 }
 
@@ -1274,12 +1269,6 @@ pub fn process_metrics(samples: &[MetricSample]) -> Option<ProcessMetrics> {
                         .push((le, sample.value));
                 }
             }
-            metrics::HTTP_REQUEST_DURATION_SECONDS_SUM => {
-                known = true;
-                if let Some(route) = sample.label("route") {
-                    histograms.entry(route.to_owned()).or_default().sum = finite(sample.value);
-                }
-            }
             metrics::HTTP_REQUEST_DURATION_SECONDS_COUNT => {
                 known = true;
                 if let Some(route) = sample.label("route") {
@@ -1349,16 +1338,10 @@ pub fn process_metrics(samples: &[MetricSample]) -> Option<ProcessMetrics> {
             count,
         })
         .collect();
-    metrics
-        .requests
-        .sort_by_key(|entry| std::cmp::Reverse(entry.count));
     metrics.problems = problems
         .into_iter()
         .map(|(code, count)| ProblemCount { code, count })
         .collect();
-    metrics
-        .problems
-        .sort_by_key(|entry| std::cmp::Reverse(entry.count));
     metrics.latency = histograms
         .into_iter()
         .map(|(route, acc)| latency_view(route, acc))
@@ -1366,40 +1349,20 @@ pub fn process_metrics(samples: &[MetricSample]) -> Option<ProcessMetrics> {
     Some(metrics)
 }
 
-fn latency_view(route: String, mut acc: HistogramAcc) -> LatencyView {
-    let total = acc.count.or_else(|| {
+fn latency_view(route: String, acc: HistogramAcc) -> LatencyView {
+    let cumulative = |bound: f64| {
         acc.buckets
             .iter()
-            .find(|(le, _)| *le == f64::INFINITY)
+            .find(|(le, _)| *le == bound)
             .map(|(_, cumulative)| *cumulative)
-    });
-    let total_count = total.map_or(0, count);
-    let mean_seconds = match (acc.sum, total_count) {
-        (Some(sum), n) if n > 0 => finite(sum / n as f64),
-        _ => None,
-    };
-    let within_slow_threshold = acc
-        .buckets
-        .iter()
-        .find(|(le, _)| *le == SLOW_REQUEST_SECONDS)
-        .map(|(_, cumulative)| count(*cumulative));
-    acc.buckets.retain(|(le, _)| le.is_finite());
-    acc.buckets.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let p95_upper_bound_seconds = if total_count == 0 {
-        None
-    } else {
-        let target = 0.95 * total_count as f64;
-        acc.buckets
-            .iter()
-            .find(|(_, cumulative)| *cumulative >= target)
-            .map(|(le, _)| *le)
     };
     LatencyView {
+        count: acc
+            .count
+            .or_else(|| cumulative(f64::INFINITY))
+            .map_or(0, count),
+        within_slow_threshold: cumulative(SLOW_REQUEST_SECONDS).map(count),
         route,
-        count: total_count,
-        mean_seconds,
-        p95_upper_bound_seconds,
-        within_slow_threshold,
     }
 }
 
@@ -1958,18 +1921,10 @@ ratahq_http_request_duration_seconds_count{route="/slow"} 10
         assert_eq!(metrics.component("accepting"), Some(true));
         assert_eq!(metrics.clock_steps_forward, Some(2));
         assert_eq!(metrics.clock_steps_backward, Some(0));
-        assert_eq!(metrics.requests[0].count, 40);
-        assert_eq!(metrics.problems[0].code, "claim-conflict");
+        assert!(metrics.requests.iter().any(|r| r.count == 40));
+        assert!(metrics.problems.iter().any(|p| p.code == "claim-conflict"));
         let r = metrics.latency.iter().find(|l| l.route == "/r").unwrap();
         assert_eq!(r.count, 100);
-        assert_eq!(r.p95_upper_bound_seconds, Some(0.1));
-        assert_eq!(r.mean_seconds, Some(0.025));
-        let slow = metrics.latency.iter().find(|l| l.route == "/slow").unwrap();
-        assert_eq!(
-            slow.p95_upper_bound_seconds, None,
-            "only +Inf satisfies p95"
-        );
-        assert_eq!(slow.mean_seconds, Some(4.0));
     }
 
     #[test]
@@ -2909,8 +2864,6 @@ ratahq_http_request_duration_seconds_count{route="/slow"} 10
         let old = NOW_UNIX_S - 86_400.0;
         let parsed = latency_metrics(old, &[("/slow", 100, Some(97))]);
         assert_eq!(parsed.latency[0].within_slow_threshold, Some(97));
-        let json = serde_json::to_value(&parsed.latency[0]).unwrap();
-        assert!(json.get("within_slow_threshold").is_none(), "{json}");
 
         let slow = |h: &mut Harness, secs: u64, count: u64, within: u64| {
             let metrics = latency_metrics(

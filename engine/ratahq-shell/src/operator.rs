@@ -275,29 +275,6 @@ pub async fn readiness(State(state): State<ShellState>, ReadAccess(role): ReadAc
     (StatusCode::OK, Json(body)).into_response()
 }
 
-pub async fn traffic(State(state): State<ShellState>, ReadAccess(role): ReadAccess) -> Response {
-    let sample = state.sample(&role).await;
-    let body = match &sample.process {
-        Ok(metrics) => serde_json::json!({
-            "observed_at_unix_ms": sample.observed_at_unix_ms,
-            "available": true,
-            "error": null,
-            "requests": metrics.requests,
-            "problems": metrics.problems,
-            "latency": metrics.latency,
-        }),
-        Err(error) => serde_json::json!({
-            "observed_at_unix_ms": sample.observed_at_unix_ms,
-            "available": false,
-            "error": error,
-            "requests": [],
-            "problems": [],
-            "latency": [],
-        }),
-    };
-    (StatusCode::OK, Json(body)).into_response()
-}
-
 pub async fn alerts(State(state): State<ShellState>, ReadAccess(role): ReadAccess) -> Response {
     let sample = state.sample(&role).await;
     let body = serde_json::json!({
