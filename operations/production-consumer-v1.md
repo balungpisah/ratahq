@@ -631,7 +631,7 @@ is negative after the end. It does not cover products: read the client list for 
 
 | Alert | When | Severity |
 | --- | --- | --- |
-| `RataHQAccessEnding` | 60 days left or less | `warn` |
+| `RataHQAccessEnding` | 60 to 14 days left | `warn` |
 | `RataHQAccessEndingSoon` | 14 days left or less | `page` |
 | `RataHQAccessEnded` | the access has ended | `page` |
 | `RataHQOperatorAccessUnknown` | no value for the operator for 10 minutes | `page` |
@@ -639,10 +639,14 @@ is negative after the end. It does not cover products: read the client list for 
 What to do depends on the `role` in the alert:
 
 - **`operator`:** stop the serving process, run `ratahq-api operator-access renew` on the server, and
-  start again. The section above has the details. Once the access has ended, this is refused.
-- **`adjudicator`:** set a later end in the startup configuration and restart, as
-  [Clean-cut deployment](clean-cut-deployment.md) describes. Delete the entry if the adjudicator is
-  no longer needed.
+  start again. The section above has the details. Once the access has ended or is disabled, this is
+  refused, and this release has no other way to bring it back.
+- **`adjudicator`:** an adjudicator's access never lasts longer than the operator's, so renew the
+  operator first if both end together. Then set a later end in the startup configuration and
+  restart, as [Clean-cut deployment](clean-cut-deployment.md) describes. Delete the entry if the
+  adjudicator is no longer needed.
+
+The console shows the same alerts without the role; read the metric for it.
 
 The alerts stop at the first scrape after the renewal. If the value is missing, the operator's access
 is disabled, or the process does not answer or is older than this metric.

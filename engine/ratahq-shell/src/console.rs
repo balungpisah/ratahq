@@ -275,8 +275,8 @@ pub struct ProcessMetrics {
     pub started_at_unix_seconds: Option<f64>,
     pub components: Vec<ComponentView>,
     pub clock_drift_seconds: Option<f64>,
-    /// The shortest time left among the exported roles, and whether the operator is one of them.
-    pub access_remaining_seconds: Option<f64>,
+    /// The time left for each exported role, and whether the operator is one of them.
+    pub access_remaining_seconds: Vec<f64>,
     pub operator_access_known: bool,
     pub clock_steps_backward: Option<u64>,
     pub clock_steps_forward: Option<u64>,
@@ -1228,11 +1228,9 @@ pub fn process_metrics(samples: &[MetricSample]) -> Option<ProcessMetrics> {
             metrics::ACCESS_REMAINING_SECONDS => {
                 known = true;
                 metrics.operator_access_known |= sample.label("role") == Some("operator");
-                metrics.access_remaining_seconds = metrics
+                metrics
                     .access_remaining_seconds
-                    .into_iter()
-                    .chain(finite(sample.value))
-                    .reduce(f64::min);
+                    .extend(finite(sample.value));
             }
             metrics::CLOCK_STEPS_TOTAL => {
                 known = true;
@@ -1445,8 +1443,11 @@ enum Eval {
     Gauge(&'static str),
     ClockStepped,
     ClockDrifting,
-    /// `ratahq_access_remaining_seconds <= seconds`, for any role
-    AccessRemaining(u32),
+    /// `ratahq_access_remaining_seconds > above <= limit`, for any role
+    AccessRemaining {
+        above: Option<u32>,
+        limit: u32,
+    },
     /// `absent(ratahq_access_remaining_seconds{role="operator"})`
     OperatorAccessUnknown,
     EdgeNotReady,
@@ -1544,7 +1545,10 @@ pub static RULES: &[Rule] = &[
         summary: "Operator or adjudicator access ends within 60 days",
         runbook: Some(RUNBOOK_ACCESS),
         for_duration: Duration::ZERO,
-        eval: Eval::AccessRemaining(5_184_000),
+        eval: Eval::AccessRemaining {
+            above: Some(1_209_600),
+            limit: 5_184_000,
+        },
     },
     Rule {
         id: "RataHQAccessEndingSoon",
@@ -1552,7 +1556,10 @@ pub static RULES: &[Rule] = &[
         summary: "Operator or adjudicator access ends within 14 days",
         runbook: Some(RUNBOOK_ACCESS),
         for_duration: Duration::ZERO,
-        eval: Eval::AccessRemaining(1_209_600),
+        eval: Eval::AccessRemaining {
+            above: Some(0),
+            limit: 1_209_600,
+        },
     },
     Rule {
         id: "RataHQAccessEnded",
@@ -1560,7 +1567,10 @@ pub static RULES: &[Rule] = &[
         summary: "Operator or adjudicator access has ended",
         runbook: Some(RUNBOOK_ACCESS),
         for_duration: Duration::ZERO,
-        eval: Eval::AccessRemaining(0),
+        eval: Eval::AccessRemaining {
+            above: None,
+            limit: 0,
+        },
     },
     Rule {
         id: "RataHQOperatorAccessUnknown",
@@ -1791,9 +1801,15 @@ pub fn evaluate_alerts(
                 Eval::ClockDrifting => metrics
                     .and_then(|m| m.clock_drift_seconds)
                     .map_or("unknown", |drift| firing(drift.abs() > CLOCK_DRIFT_SECONDS)),
-                Eval::AccessRemaining(limit) => metrics
-                    .and_then(|m| m.access_remaining_seconds)
-                    .map_or("unknown", |left| firing(left <= f64::from(limit))),
+                Eval::AccessRemaining { above, limit } => metrics
+                    .map(|m| &m.access_remaining_seconds)
+                    .filter(|roles| !roles.is_empty())
+                    .map_or("unknown", |roles| {
+                        firing(roles.iter().any(|left| {
+                            *left <= f64::from(limit)
+                                && above.is_none_or(|above| *left > f64::from(above))
+                        }))
+                    }),
                 // Like `absent()`, a failed scrape counts as missing.
                 Eval::OperatorAccessUnknown => {
                     firing(!metrics.is_some_and(|m| m.operator_access_known))
@@ -1920,7 +1936,7 @@ ratahq_http_request_duration_seconds_count{route="/slow"} 10
     }
 
     #[test]
-    fn access_alerts_follow_the_shortest_time_left() {
+    fn access_alerts_follow_each_roles_time_left() {
         let states = |text: &str| -> Vec<&'static str> {
             let metrics = process_metrics(&parse_prometheus(&format!("{REALISTIC}{text}")));
             let states: HashMap<_, _> = evaluate_alerts(&[], &Ok(metrics.unwrap()))
@@ -1944,12 +1960,12 @@ ratahq_http_request_duration_seconds_count{route="/slow"} 10
         };
         assert_eq!(states(&operator(61)), ["ok", "ok", "ok", "ok"]);
         assert_eq!(states(&operator(60)), ["firing", "ok", "ok", "ok"]);
-        assert_eq!(states(&operator(14)), ["firing", "firing", "ok", "ok"]);
-        assert_eq!(states(&operator(0)), ["firing", "firing", "firing", "ok"]);
+        assert_eq!(states(&operator(14)), ["ok", "firing", "ok", "ok"]);
+        assert_eq!(states(&operator(0)), ["ok", "ok", "firing", "ok"]);
         assert_eq!(states(""), ["unknown", "unknown", "unknown", "firing"]);
         let adjudicator = "ratahq_access_remaining_seconds{role=\"adjudicator\"} 5\n";
         assert_eq!(
-            states(&format!("{}{adjudicator}", operator(300))),
+            states(&format!("{}{adjudicator}", operator(40))),
             ["firing", "firing", "ok", "ok"]
         );
     }
@@ -2144,8 +2160,9 @@ ratahq_http_request_duration_seconds_count{route="/slow"} 10
                  (rate(ratahq_http_request_duration_seconds_bucket[{}]))) > {SLOW_REQUEST_SECONDS}",
                 promql_window(window)
             ),
-            Eval::AccessRemaining(limit) => {
-                format!("ratahq_access_remaining_seconds <= {limit}")
+            Eval::AccessRemaining { above, limit } => {
+                let above = above.map_or(String::new(), |above| format!(" > {above}"));
+                format!("ratahq_access_remaining_seconds{above} <= {limit}")
             }
             Eval::OperatorAccessUnknown => {
                 "absent(ratahq_access_remaining_seconds{role=\"operator\"})".to_owned()

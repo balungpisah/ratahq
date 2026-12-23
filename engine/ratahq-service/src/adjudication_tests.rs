@@ -1604,4 +1604,24 @@ async fn access_ends_follow_the_operator_and_the_adjudicators() {
     let after = service.read_authority().access_ends();
     assert_eq!(after.operator, Some(NOW + 365 * 24 * 60 * 60));
     assert_eq!(after.adjudicator, first.adjudicator);
+
+    // With two adjudicators, the first one to end counts.
+    let mut second = adjudication_authority();
+    second.registration.client_id = "client-adjudicator-second".to_owned();
+    second.registration.key_id = "adjudicator-second-key".to_owned();
+    second.registration.verifying_key = signing_key(24).verifying_key().to_bytes();
+    second.registration.workload_id = "workload-adjudicator-second".to_owned();
+    second.grant.client_id = second.registration.client_id.clone();
+    second.grant.workload_id = second.registration.workload_id.clone();
+    second.grant.expires_at = NOW + 1;
+    service
+        .commit(move |owner| {
+            owner.reconcile_adjudication_authorities(vec![adjudication_authority(), second])
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        service.read_authority().access_ends().adjudicator,
+        Some(NOW + 1)
+    );
 }

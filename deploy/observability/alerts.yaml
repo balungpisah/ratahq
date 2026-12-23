@@ -71,10 +71,11 @@ groups:
           description: "Sustained drift below the step tolerance still indicates broken time synchronisation."
 
   # Seconds left for the operator, and for the first adjudicator to end. No label names anybody.
+  # The three ranges do not overlap, so each role has one alert at a time.
   - name: ratahq-access
     rules:
       - alert: RataHQAccessEnding
-        expr: ratahq_access_remaining_seconds <= 5184000
+        expr: ratahq_access_remaining_seconds > 1209600 <= 5184000
         for: 0m
         labels:
           severity: warn
@@ -84,7 +85,7 @@ groups:
           runbook: operations/production-consumer-v1.md#when-access-is-about-to-end
 
       - alert: RataHQAccessEndingSoon
-        expr: ratahq_access_remaining_seconds <= 1209600
+        expr: ratahq_access_remaining_seconds > 0 <= 1209600
         for: 0m
         labels:
           severity: page
