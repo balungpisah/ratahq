@@ -10679,10 +10679,14 @@ mod tests {
                 signing.verifying_key().to_bytes(),
             )
             .unwrap();
-        assert!(
+        let refused =
             DurableEvidenceLedger::open(store.clone(), replaced_keys, tenant(), clock_at(NOW))
                 .await
-                .is_err()
+                .err()
+                .unwrap();
+        assert!(
+            format!("{refused:?}").contains("metadata attestation"),
+            "{refused:?}"
         );
 
         // Rotate: add an explicit attestation secret while keeping the historical master.
