@@ -8,20 +8,20 @@ const CONFIDENTIAL: &str = "confidential";
 /// Carries characters that must be form-encoded before they enter the header.
 const SECRET: &str = "s3cret+with/odd:chars%";
 
-/// A world whose provider demands [`SECRET`] and whose custody holds `held` for the route.
-/// The person is already bound: the invitation was redeemed before the demand began.
-async fn confidential_world(held: Option<(&str, &str)>) -> World {
+/// A world whose provider demands [`SECRET`] and whose custody holds `held` for the route,
+/// except that the coordinate numbered `changed` names something else. The person is already
+/// bound: the invitation was redeemed before the demand began.
+async fn confidential_world(held: Option<&str>, changed: Option<usize>) -> World {
     let world = world_with_custody(InMemoryStore::new(), None, |idp, custody| {
+        let mut coordinates = [APP, CONFIDENTIAL, CLIENT, &idp.token_endpoint()].map(str::to_owned);
+        if let Some(changed) = changed {
+            coordinates[changed].push_str("-other");
+        }
         custody.provider_client_secrets = held
-            .map(|(client, secret)| {
-                ProviderClientSecret::new(
-                    APP.to_owned(),
-                    CONFIDENTIAL.to_owned(),
-                    client.to_owned(),
-                    idp.token_endpoint(),
-                    secret.to_owned(),
-                )
-                .unwrap()
+            .map(|secret| {
+                let [application, route, client, endpoint] = coordinates;
+                ProviderClientSecret::new(application, route, client, endpoint, secret.to_owned())
+                    .unwrap()
             })
             .into_iter()
             .collect();
@@ -66,7 +66,7 @@ async fn confidential_world(held: Option<(&str, &str)>) -> World {
 
 #[tokio::test]
 async fn sign_in_works_with_a_provider_that_demands_a_client_secret() {
-    let world = confidential_world(Some((CLIENT, SECRET))).await;
+    let world = confidential_world(Some(SECRET), None).await;
     assert_eq!(
         login_through(&world, APP, CONFIDENTIAL).await.0,
         "/me?signin=ok"
@@ -82,19 +82,19 @@ async fn sign_in_works_with_a_provider_that_demands_a_client_secret() {
 
 #[tokio::test]
 async fn a_wrong_client_secret_is_the_ordinary_failed_sign_in() {
-    let world = confidential_world(Some((CLIENT, "another-secret"))).await;
+    let world = confidential_world(Some("another-secret"), None).await;
     assert_eq!(
         login_through(&world, APP, CONFIDENTIAL).await,
         (FAILED.to_owned(), None)
     );
 }
 
-/// A secret is held for one exact client and endpoint. Without a match nobody is sent to the
+/// A secret is held for one exact application, route, client and endpoint. Without a match nobody is sent to the
 /// provider, and the refusal looks like every other one.
 #[tokio::test]
 async fn a_route_without_its_client_secret_starts_no_sign_in() {
-    for held in [None, Some(("another-client", SECRET))] {
-        let world = confidential_world(held).await;
+    for changed in [None, Some(0), Some(1), Some(2), Some(3)] {
+        let world = confidential_world(changed.map(|_| SECRET), changed).await;
         let body = |route: &str| json!({"application": APP, "route": route});
         let start = |body| start_as(&world, "/api/v1/subject/login", body, None, None);
         let (status, _, refused) = start(body(CONFIDENTIAL)).await;

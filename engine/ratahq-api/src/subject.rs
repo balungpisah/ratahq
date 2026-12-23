@@ -630,6 +630,7 @@ async fn exchange_code(
     route: &SubjectLoginRoute,
     code: &str,
     code_verifier: &str,
+    client_secret_refused: impl FnOnce(),
 ) -> Option<String> {
     let mut form = vec![
         ("grant_type", "authorization_code"),
@@ -657,6 +658,14 @@ async fn exchange_code(
         TokenEndpointAuthentication::SecretMissing => return None,
     };
     let response = request.form(&form).send().await.ok()?;
+    if response.status() == reqwest::StatusCode::UNAUTHORIZED
+        && matches!(
+            route.token_endpoint_authentication,
+            TokenEndpointAuthentication::ClientSecret(_)
+        )
+    {
+        client_secret_refused();
+    }
     let body = bounded_ok_body(response, MAX_TOKEN_RESPONSE_BYTES).await?;
     serde_json::from_slice::<TokenResponse>(&body)
         .ok()
@@ -746,9 +755,29 @@ async fn complete_callback<S: Store + 'static>(
         .subject
         .egress_client(&route.token_endpoint)
         .ok_or(flow)?;
-    let id_token = exchange_code(http, &route, &code, &transaction.code_verifier)
-        .await
-        .ok_or(flow)?;
+    // The provider's 401 to a request carrying the client secret: most likely it expired.
+    let client_secret_refused = || {
+        telemetry::log(
+            telemetry::Level::Warn,
+            "provider-client-secret-refused",
+            &[
+                (
+                    "application",
+                    serde_json::Value::from(transaction.application.as_str()),
+                ),
+                ("route", serde_json::Value::from(transaction.route.as_str())),
+            ],
+        );
+    };
+    let id_token = exchange_code(
+        http,
+        &route,
+        &code,
+        &transaction.code_verifier,
+        client_secret_refused,
+    )
+    .await
+    .ok_or(flow)?;
     state
         .refresh_provider_keys_for_sign_in(&transaction.application, &transaction.route, &id_token)
         .await;

@@ -529,7 +529,8 @@ token, custody value or database URL, and the gate
   `mutation-task-unsettled`, `mutation-deadline-expired`, `clock-stepped`, `backend-failure`,
   `database-close-timed-out` (with `timeout_ms`), `provider-key-refresh` (with `outcome`,
   `application`, `route`, and the `reason` of a failure or the new `key_set_version`),
-  `provider-client-secret-missing` (with `application` and `route`),
+  `provider-client-secret-missing` and `provider-client-secret-refused` (with `application`
+  and `route`),
   `shutdown-begin` (with `reason`), `shutdown-complete` (with `shutdown_ms` and `outcome`), and
   `process-refused`. Every consumer request logs one `http-request` event carrying
   `request_id`, `method`, the matched `route` template, `status`, the typed problem `code` when
@@ -596,6 +597,9 @@ only. Each route has at most one entry. After a change, compute the bundle's new
 the runtime configuration and restart. To replace a secret, add the new one at the provider first,
 then change the entry, restart, and remove the old one at the provider. A sign-in on a route
 whose secret is absent logs `provider-client-secret-missing` with the `application` and `route`.
+When the provider refuses the secret, for example because it expired, each sign-in fails and logs
+`provider-client-secret-refused`. An earlier image does not read `provider_client_secrets`: before
+rolling back to one, remove the list and set the bundle's new SHA-256.
 
 ### Time health
 
