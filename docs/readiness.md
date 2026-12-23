@@ -1,6 +1,6 @@
 # Is RataHQ ready for its job? One journey, step by step
 
-Checked against `origin/main` e2f0662 on 2026-12-23.
+Checked against `origin/main` a15872d on 2026-12-24.
 
 **The job:** products send small signed facts. Trust earned in one place can help a person begin somewhere new, without a universal score.
 
@@ -16,7 +16,7 @@ An automated test walks this journey on every change: [`journey.rs`](../engine/r
 - A step marked `not-ready` is really attempted, and must be refused exactly as it is today. If it starts to work, or fails in a new way, CI fails until this page and the manifest say so.
 - A step marked `not-built` has nothing to try yet. The manifest lists every published operation, so a new one fails CI until somebody has decided whether a step can now be tried.
 - A step behind a missing one is shown as "not reached". A step the test cannot prove is shown as "needs a manual check". A step can also need both: the test, and one check with the real service. Such a step does not count as ready until the check is recorded in `docs/records/`.
-- Refusals that must hold even when every step is ready, such as sharing without consent, are asserted by the test and are not steps.
+- Refusals that must hold even when every step is ready, such as reading another product's records, are asserted by the test and are not steps. That sharing needs the person's consent is covered by `source_scope_selection_fails_closed` in `consumer_service_journey.rs`.
 
 ## Labels
 
@@ -36,8 +36,8 @@ Path short forms: `service/` = `engine/ratahq-service/src/`, `identity/` = `engi
 | 2 | Product A adds Sari's account without asking RataHQ staff | Working | `engine/ratahq-api/tests/consumer_api.rs:494` | none | The reply has a membership handle and the state `unclaimed` |
 | 3 | Product A sends signed facts about Sari and reads an opinion from them | Working | `production_consumer_process.rs:1058`. "Cannot tell": `service/trust_opinion_tests.rs:1089` | M5 (the product states the consent itself) | The opinion for that one subject area has a value, its uncertainty and its sources. With no facts it says it cannot tell |
 | 4 | Sari signs in to RataHQ itself for the first time and gets an account | **Gap** | An unknown person is refused: `subject_http_tests.rs:380`. The function that could create the account, `identity/register.rs:876`, is called only by tests. The function that sets up a RataHQ-level sign-in, `identity/register_enrolment.rs:180`, is also called only by a test | M1, N1 | A person nobody prepared signs in once and sees an empty RataHQ page |
-| 5 | The sign-in page needs no technical knowledge | **Gap** | The page asks for an application ID and a provider route: `web/src/surfaces/me/MeApp.tsx:468-490` | N2 | Sari presses one button, "Sign in to RataHQ" |
-| 6 | Sari links the product A account and sees which account it is before agreeing | **Gap** | The steps exist (`api/subject.rs:1255`, `:1302`) and work in `subject_http_tests/actions/person_controls.rs:100`, where the test sets up the RataHQ sign-in itself. A real person still needs step 4. There is no preview, and pending links are lost on restart (`api/subject.rs:182`). Linking also ends every earlier grant (`service/owner_grants.rs:500-510`) | M1, N1, N3, N10 | The page names the product and account. After Sari agrees, product A reads the state `claimed`, the handle is unchanged, and product A can read its own opinion again after one documented step |
+| 5 | The sign-in page needs no technical knowledge | **Gap** | The page asks for an application ID and a provider route: the "Application" and "Provider route" fields in `web/src/surfaces/me/MeApp.tsx` | N2 | Sari presses one button, "Sign in to RataHQ" |
+| 6 | Sari links the product A account and sees which account it is before agreeing | **Gap** | The steps exist (`api/subject.rs:1255`, `:1302`) and work in `subject_http_tests/actions/person_controls.rs:100`, where the test sets up the RataHQ sign-in itself. A real person still needs step 4. There is no preview, and pending links are lost on restart (`api/subject.rs:182`). Linking also ends every earlier grant (`matches_owner_presentation_grant` in `service/owner_grants.rs`) | M1, N1, N3, N10 | The page names the product and account. After Sari agrees, product A reads the state `claimed`, the handle is unchanged, and product A can read its own opinion again after one documented step |
 | 7 | Sari links the product B account the same way | **Gap** | Same as step 6 | M1, N1, N3, N10 | Both accounts belong to one person. Neither product is told about the other |
 | 8 | Sari can undo a link | **Gap** | No unlink action for a claimed account exists. The existing unlink removes a sign-in method, not an account | M1, N4 | Product A reads `unclaimed` again, and sharing that used the link stops |
 | 9 | Sari agrees to share product A's facts with product B, after seeing what product B will learn | **Gap** | A person can create and withdraw a grant, but only for the account they signed in with. Sharing needs matching grants on both accounts: `service/consumer/projection.rs:255-283`. Decided 2026-12-23, not built: all linked accounts are on one page, facts open only after a fresh check, and once Sari agrees a product cannot stop its facts from counting. Facts already sent as staying in their product stay there, and RataHQ sets a narrow rule for facts that would expose another person | M1, M5, N5 | One confirmation lists the products, subject area, purpose and end date. Nothing is shared before it |
