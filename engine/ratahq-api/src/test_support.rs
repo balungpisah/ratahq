@@ -422,3 +422,13 @@ pub(crate) async fn exchange_token(app: &Router, at: u64) -> String {
 }
 
 pub(crate) const VALID_PASSPORT_QUERY: &str = "owner_presentation_grant_id=owner-grant-test-00001&purpose=living_record&recipient=kegiatan-one&period_starts_at_unix_seconds=1767225600&period_ends_at_unix_seconds=1788480000";
+
+/// The current value of one exported series. The registry is process-wide and tests run in
+/// parallel, so compare two readings with `>=`.
+pub fn exported(series: &str) -> u64 {
+    crate::telemetry::metrics()
+        .render()
+        .lines()
+        .find_map(|line| line.strip_prefix(series)?.strip_prefix(' ')?.parse().ok())
+        .unwrap()
+}
