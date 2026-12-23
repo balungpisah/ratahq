@@ -5,11 +5,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use ratahq_canonical::{is_sha256_digest, sha256_digest};
 use ratahq_engine::Rational;
 use ratahq_store::Store;
 use ratahq_tenancy::domain::ApplicationId;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::{
@@ -1643,14 +1643,6 @@ fn apply_trial_refusals(
         && trial.sensitivity_stable
 }
 
-fn is_sha256_digest(value: &str) -> bool {
-    value.len() == 71
-        && value.starts_with("sha256:")
-        && value[7..]
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
-
 fn checked_posterior_shapes(
     prior_success: &Rational,
     prior_failure: &Rational,
@@ -2193,11 +2185,7 @@ fn registration_digest(
 fn digest_value<T: Serialize>(value: &T) -> Result<String, ReliabilityDerivationError> {
     let bytes = serde_json::to_vec(value)
         .map_err(|error| ReliabilityDerivationError::Serialization(error.to_string()))?;
-    Ok(digest_bytes(&bytes))
-}
-
-fn digest_bytes(bytes: &[u8]) -> String {
-    format!("sha256:{:x}", Sha256::digest(bytes))
+    Ok(sha256_digest(&bytes))
 }
 
 #[cfg(test)]

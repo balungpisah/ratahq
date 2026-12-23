@@ -21,7 +21,6 @@ use std::{collections::BTreeSet, fmt};
 
 use ratahq_state::{CowMap, CowSet, Depth};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use ratahq_tenancy::domain::{ApplicationId, TenantId};
@@ -50,7 +49,6 @@ pub const MAX_SAFETY_CORROBORATIONS: usize = 4;
 /// re-entry cannot be cycled to multiply influence; the documented semantics admit re-entry once.
 pub const MAX_RE_ENTRIES: usize = 1;
 
-const MAX_IDENTIFIER_BYTES: usize = 128;
 const MAX_JUSTIFICATION_BYTES: usize = 1_024;
 
 macro_rules! evidence_identifier {
@@ -1530,14 +1528,7 @@ fn require_lifecycle(
 }
 
 pub(crate) fn require_digest(value: &str) -> Result<(), EvidenceContractError> {
-    let Some(hex) = value.strip_prefix("sha256:") else {
-        return Err(EvidenceContractError::MalformedDigest);
-    };
-    if hex.len() == 64
-        && hex
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
+    if ratahq_canonical::is_sha256_digest(value) {
         Ok(())
     } else {
         Err(EvidenceContractError::MalformedDigest)
@@ -1568,34 +1559,16 @@ pub(crate) fn validate_identifier(
     field: &'static str,
     value: &str,
 ) -> Result<(), EvidenceContractError> {
-    if value.is_empty() {
-        return Err(EvidenceContractError::InvalidIdentifier {
-            field,
-            reason: "must not be empty",
-        });
+    match identifier_defect(value) {
+        Some(reason) => Err(EvidenceContractError::InvalidIdentifier { field, reason }),
+        None => Ok(()),
     }
-    if value.len() > MAX_IDENTIFIER_BYTES {
-        return Err(EvidenceContractError::InvalidIdentifier {
-            field,
-            reason: "exceeds 128 bytes",
-        });
-    }
-    let valid = value
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':'));
-    if !valid {
-        return Err(EvidenceContractError::InvalidIdentifier {
-            field,
-            reason: "contains a non-canonical character",
-        });
-    }
-    Ok(())
 }
 
 fn digest_of_value<T: Serialize>(value: &T) -> Result<String, EvidenceContractError> {
     let bytes = serde_json::to_vec(value)
         .map_err(|error| EvidenceContractError::Serialization(error.to_string()))?;
-    Ok(format!("sha256:{:x}", Sha256::digest(bytes)))
+    Ok(ratahq_canonical::sha256_digest(&bytes))
 }
 
 #[cfg(test)]

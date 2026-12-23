@@ -11,7 +11,6 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use ratahq_tenancy::domain::ApplicationId;
@@ -898,14 +897,7 @@ fn require_dependency_window(
 }
 
 fn require_digest(value: &str) -> Result<(), ContextContractError> {
-    let Some(hex) = value.strip_prefix("sha256:") else {
-        return Err(ContextContractError::MalformedDigest);
-    };
-    if hex.len() == 64
-        && hex
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
+    if ratahq_canonical::is_sha256_digest(value) {
         Ok(())
     } else {
         Err(ContextContractError::MalformedDigest)
@@ -949,34 +941,33 @@ fn unordered_mapping_endpoints<'a>(
 }
 
 fn validate_identifier(field: &'static str, value: &str) -> Result<(), ContextContractError> {
+    match identifier_defect(value) {
+        Some(reason) => Err(ContextContractError::InvalidIdentifier { field, reason }),
+        None => Ok(()),
+    }
+}
+
+/// Why `value` is not an evidence or context identifier; `None` when it is one. The grammar
+/// also accepts `:`, which `ratahq-identifiers` refuses.
+pub(crate) fn identifier_defect(value: &str) -> Option<&'static str> {
     if value.is_empty() {
-        return Err(ContextContractError::InvalidIdentifier {
-            field,
-            reason: "must not be empty",
-        });
-    }
-    if value.len() > MAX_IDENTIFIER_BYTES {
-        return Err(ContextContractError::InvalidIdentifier {
-            field,
-            reason: "exceeds 128 bytes",
-        });
-    }
-    let valid = value
+        Some("must not be empty")
+    } else if value.len() > MAX_IDENTIFIER_BYTES {
+        Some("exceeds 128 bytes")
+    } else if !value
         .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':'));
-    if !valid {
-        return Err(ContextContractError::InvalidIdentifier {
-            field,
-            reason: "contains a non-canonical character",
-        });
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':'))
+    {
+        Some("contains a non-canonical character")
+    } else {
+        None
     }
-    Ok(())
 }
 
 fn digest_of_value<T: Serialize>(value: &T) -> Result<String, ContextContractError> {
     let bytes = serde_json::to_vec(value)
         .map_err(|error| ContextContractError::Serialization(error.to_string()))?;
-    Ok(format!("sha256:{:x}", Sha256::digest(bytes)))
+    Ok(ratahq_canonical::sha256_digest(&bytes))
 }
 
 #[cfg(test)]

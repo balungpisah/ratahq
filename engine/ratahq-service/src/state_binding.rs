@@ -14,6 +14,7 @@
 use std::sync::Arc;
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use ratahq_canonical::{decode_hex_fixed, encode_hex};
 
 use crate::{custody::zeroize_bytes, error::ServiceError};
 
@@ -109,7 +110,7 @@ pub struct StateBindingVerifyingKey {
 impl StateBindingVerifyingKey {
     /// Parse a configured key: 64 lowercase hex characters of a valid ed25519 point.
     pub fn from_configured_hex(hex: &str) -> Result<Self, ServiceError> {
-        let bytes = decode_hex::<VERIFICATION_KEY_BYTES>(hex).ok_or_else(|| {
+        let bytes = decode_hex_fixed::<VERIFICATION_KEY_BYTES>(hex).map_err(|_| {
             ServiceError::CustodyRefused {
                 detail: "state binding verification key is not 64 lowercase hex characters"
                     .to_owned(),
@@ -127,7 +128,7 @@ impl StateBindingVerifyingKey {
         message: &[u8],
         signature_hex: &str,
     ) -> Result<(), ServiceError> {
-        let signature_bytes = decode_hex::<SIGNATURE_BYTES>(signature_hex).ok_or_else(|| {
+        let signature_bytes = decode_hex_fixed::<SIGNATURE_BYTES>(signature_hex).map_err(|_| {
             ServiceError::StateBindingInvalid {
                 detail: "state binding signature is not 128 lowercase hex characters".to_owned(),
             }
@@ -185,31 +186,6 @@ fn canonical_message<'a>(domain: &'a str, fields: impl IntoIterator<Item = &'a s
         message.extend_from_slice(field.as_bytes());
     }
     message
-}
-
-fn decode_hex<const N: usize>(value: &str) -> Option<[u8; N]> {
-    let bytes = value.as_bytes();
-    if bytes.len() != N * 2 {
-        return None;
-    }
-    let mut out = [0_u8; N];
-    let (chunks, _) = bytes.as_chunks::<2>();
-    for (index, pair) in chunks.iter().enumerate() {
-        out[index] = (hex_nibble(pair[0])? << 4) | hex_nibble(pair[1])?;
-    }
-    Some(out)
-}
-
-fn encode_hex(bytes: &[u8]) -> String {
-    hex::encode(bytes)
-}
-
-fn hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        _ => None,
-    }
 }
 
 #[cfg(test)]

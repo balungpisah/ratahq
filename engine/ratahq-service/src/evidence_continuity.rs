@@ -159,7 +159,7 @@ pub(super) fn compute_state_coordinates(
         record_count: records.len(),
         transition_count: transitions.len(),
         delivery_count,
-        state_digest: sha256_hex(&digest_bytes),
+        state_digest: sha256_digest(&digest_bytes),
     })
 }
 
@@ -258,7 +258,7 @@ fn decode_and_verify_stored_roster(
         )));
     }
     let content_bytes = serde_json::to_vec(&wire.content).map_err(serialization_error)?;
-    if sha256_hex(&content_bytes) != wire.content_digest {
+    if sha256_digest(&content_bytes) != wire.content_digest {
         return Err(corrupt(
             "stored continuity roster content digest does not bind its content".to_owned(),
         ));
@@ -316,7 +316,7 @@ pub async fn publish_continuity_roster<S: EvidenceV2Store>(
     require_digest(&wire.signature_sha256)?;
     require_digest(&wire.content_digest)?;
     let content_bytes = serde_json::to_vec(&wire.content).map_err(serialization_error)?;
-    if sha256_hex(&content_bytes) != wire.content_digest {
+    if sha256_digest(&content_bytes) != wire.content_digest {
         return Err(EvidencePersistenceError::Contract(
             EvidenceContractError::ContentDigestMismatch,
         ));

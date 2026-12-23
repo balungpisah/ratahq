@@ -5,16 +5,17 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use ratahq_canonical::{is_sha256_digest, sha256_digest};
 use ratahq_engine::Rational;
 use ratahq_store::Store;
 use ratahq_tenancy::domain::{ApplicationId, TenantId};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::{
     context_contracts::{
         ROOM_CONTEXT_DECLARATION_SCHEMA, RegisteredEventType, RoomContextDeclarationWire, RoomId,
+        identifier_defect,
     },
     evidence_contracts::MembershipHandle,
     evidence_persistence::{
@@ -137,7 +138,7 @@ impl RoomInfluenceGrouping {
         }
         let bytes = serde_json::to_vec(&self.content)
             .map_err(|error| RoomModerationProjectionError::Serialization(error.to_string()))?;
-        if self.content_digest != digest_bytes(&bytes)
+        if self.content_digest != sha256_digest(&bytes)
             || !is_sha256_digest(&self.signature_sha256)
             || self.content.projection_epoch == 0
             || self.content.frozen_at_unix_seconds == 0
@@ -690,29 +691,13 @@ fn ensure_projection_wire_closed(
 }
 
 fn valid_group_identifier(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= MAX_GROUP_IDENTIFIER_BYTES
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':'))
-}
-
-fn is_sha256_digest(value: &str) -> bool {
-    value.len() == 71
-        && value.starts_with("sha256:")
-        && value[7..]
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    value.len() <= MAX_GROUP_IDENTIFIER_BYTES && identifier_defect(value).is_none()
 }
 
 fn digest_value<T: Serialize>(value: &T) -> Result<String, RoomModerationProjectionError> {
     let bytes = serde_json::to_vec(value)
         .map_err(|error| RoomModerationProjectionError::Serialization(error.to_string()))?;
-    Ok(digest_bytes(&bytes))
-}
-
-fn digest_bytes(bytes: &[u8]) -> String {
-    format!("sha256:{:x}", Sha256::digest(bytes))
+    Ok(sha256_digest(&bytes))
 }
 
 #[cfg(test)]
@@ -1449,7 +1434,7 @@ mod tests {
         let grouping_bytes = serde_json::to_vec(&signed_grouping.content).unwrap();
         let sig = governor.sign(&grouping_bytes).to_bytes();
         signed_grouping.signature_hex = hex::encode(sig);
-        signed_grouping.signature_sha256 = digest_bytes(&sig);
+        signed_grouping.signature_sha256 = sha256_digest(&sig);
 
         let cut = AuthenticatedDerivationCut {
             tenant_id: TenantId::new("tenant-1").unwrap(),

@@ -89,9 +89,9 @@ use std::{
 
 use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+use ratahq_canonical::{decode_hex_fixed, sha256_digest};
 use ratahq_store::{
     EvidenceDeliveryKey, EvidenceErasureRequest, EvidencePayload, EvidencePutOutcome,
     EvidenceRecordEnvelope, EvidenceTransitionEnvelope, EvidenceV2Store, SealedContinuityRoster,
@@ -787,10 +787,6 @@ fn verify_strict(
         .map_err(|_| EvidencePersistenceError::SignatureVerificationFailed)
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    format!("sha256:{:x}", Sha256::digest(bytes))
-}
-
 use crate::custody::hmac_sha256;
 use subtle::ConstantTimeEq;
 impl EvidenceKeyRegistry {
@@ -813,7 +809,7 @@ impl EvidenceKeyRegistry {
         bound.push(0);
         bound.extend_from_slice(verifying_key);
         bound.extend_from_slice(message);
-        Ok(sha256_hex(&hmac_sha256(secret, &bound)))
+        Ok(sha256_digest(&hmac_sha256(secret, &bound)))
     }
 
     fn attestation_mac(
@@ -872,7 +868,7 @@ impl EvidenceKeyRegistry {
         }
         bound.extend_from_slice(&key_epoch.to_be_bytes());
         bound.extend_from_slice(message);
-        Ok(sha256_hex(&hmac_sha256(secret, &bound)))
+        Ok(sha256_digest(&hmac_sha256(secret, &bound)))
     }
 
     fn workload_attestation_mac(
@@ -969,7 +965,7 @@ impl EvidenceKeyRegistry {
             } => {
                 let signature_bytes =
                     require_signature_binding(signature_hex, declared_signature_sha256)?;
-                let key = decode_verifying_key_hex(verifying_key_hex)
+                let key = decode_hex_fixed::<32>(verifying_key_hex)
                     .ok_or(EvidencePersistenceError::InvalidVerifyingKey)?;
                 verify_strict(&key, content_bytes, &signature_bytes)
             }
@@ -1016,52 +1012,17 @@ impl EvidenceKeyRegistry {
     }
 }
 
-/// Strict lowercase hex of one 32-byte verifying key.
-fn decode_verifying_key_hex(value: &str) -> Option<[u8; 32]> {
-    let bytes = hex::decode(value).ok()?;
-    let key: [u8; 32] = bytes.try_into().ok()?;
-    (hex::encode(key) == value).then_some(key)
-}
-
 /// Decode a presented signature and require that it hashes to the wire's declared digest.
 fn require_signature_binding(
     signature_hex: &str,
     declared_signature_sha256: &str,
 ) -> Result<[u8; 64], EvidencePersistenceError> {
-    let signature_bytes = decode_signature_hex(signature_hex)
-        .ok_or(EvidencePersistenceError::InvalidSignatureEncoding)?;
-    if sha256_hex(&signature_bytes) != declared_signature_sha256 {
+    let signature_bytes = decode_hex_fixed::<64>(signature_hex)
+        .map_err(|_| EvidencePersistenceError::InvalidSignatureEncoding)?;
+    if sha256_digest(&signature_bytes) != declared_signature_sha256 {
         return Err(EvidencePersistenceError::SignatureDigestMismatch);
     }
     Ok(signature_bytes)
-}
-
-/// Strict lowercase hex decoding of one ed25519 signature: exactly 128 characters, no
-/// uppercase, no separators, no odd length. Anything else is refused, never repaired.
-fn decode_signature_hex(value: &str) -> Option<[u8; 64]> {
-    if value.len() != 128
-        || !value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
-        return None;
-    }
-    let bytes = value.as_bytes();
-    let mut out = [0u8; 64];
-    for (index, slot) in out.iter_mut().enumerate() {
-        let high = hex_nibble(bytes[index * 2])?;
-        let low = hex_nibble(bytes[index * 2 + 1])?;
-        *slot = (high << 4) | low;
-    }
-    Some(out)
-}
-
-fn hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        _ => None,
-    }
 }
 
 // --------------------------------------------------------------------------
@@ -2549,7 +2510,7 @@ impl<S: EvidenceV2Store> DurableEvidenceLedger<S> {
         // The declared content digest must actually bind the canonical content bytes before it
         // is trusted by the duplicate-delivery short-circuit below; otherwise a caller could
         // name any digest and have a redelivery judged against a value the content never had.
-        if sha256_hex(&content_bytes) != wire.content_digest() {
+        if sha256_digest(&content_bytes) != wire.content_digest() {
             return Err(EvidencePersistenceError::Contract(
                 EvidenceContractError::ContentDigestMismatch,
             ));
@@ -2756,7 +2717,7 @@ impl<S: EvidenceV2Store> DurableEvidenceLedger<S> {
         )?;
         // The declared content digest must bind the canonical content bytes before the
         // duplicate-delivery short-circuit below trusts it, exactly as on the admission path.
-        if sha256_hex(&content_bytes) != wire.content_digest {
+        if sha256_digest(&content_bytes) != wire.content_digest {
             return Err(EvidencePersistenceError::Contract(
                 EvidenceContractError::ContentDigestMismatch,
             ));
@@ -4501,7 +4462,7 @@ where
         let seal_bytes = manifest.seal_bytes()?;
         manifest.signature_hex = sign(&seal_bytes);
         let manifest_bytes = serde_json::to_vec(&manifest).map_err(serialization_error)?;
-        let manifest_digest = sha256_hex(&manifest_bytes);
+        let manifest_digest = sha256_digest(&manifest_bytes);
         return Ok(AuthenticatedDerivationCut {
             tenant_id: tenant_id.clone(),
             tenant_evidence_revision: coordinates.tenant_evidence_revision,
@@ -4739,13 +4700,13 @@ mod tests {
             upstream_fact: id(fact, UpstreamFactId::new),
         };
         let content_bytes = serde_json::to_vec(&content).unwrap();
-        let content_digest = sha256_hex(&content_bytes);
+        let content_digest = sha256_digest(&content_bytes);
         let signature = signing.sign(&content_bytes);
         let signature_bytes = signature.to_bytes();
         let wire = TypedInteractionEventWire {
             schema_version: TYPED_INTERACTION_EVENT_SCHEMA.to_owned(),
             content,
-            signature_sha256: sha256_hex(&signature_bytes),
+            signature_sha256: sha256_digest(&signature_bytes),
             content_digest,
         };
         (wire, encode_hex(&signature_bytes))
@@ -4774,13 +4735,13 @@ mod tests {
             expires_at: 2_000,
         };
         let content_bytes = serde_json::to_vec(&content).unwrap();
-        let content_digest = sha256_hex(&content_bytes);
+        let content_digest = sha256_digest(&content_bytes);
         let signature = signing.sign(&content_bytes);
         let signature_bytes = signature.to_bytes();
         let wire = EvidenceLifecycleTransitionWire {
             schema_version: EVIDENCE_LIFECYCLE_TRANSITION_SCHEMA.to_owned(),
             content,
-            signature_sha256: sha256_hex(&signature_bytes),
+            signature_sha256: sha256_digest(&signature_bytes),
             content_digest,
         };
         (wire, encode_hex(&signature_bytes))
@@ -4868,13 +4829,13 @@ mod tests {
             entries,
         };
         let content_bytes = serde_json::to_vec(&content).unwrap();
-        let content_digest = sha256_hex(&content_bytes);
+        let content_digest = sha256_digest(&content_bytes);
         let signature = governor.sign(&content_bytes);
         let signature_bytes = signature.to_bytes();
         let wire = CanonicalContinuityRosterWire {
             schema_version: CANONICAL_CONTINUITY_ROSTER_SCHEMA.to_owned(),
             content,
-            signature_sha256: sha256_hex(&signature_bytes),
+            signature_sha256: sha256_digest(&signature_bytes),
             content_digest,
         };
         (wire, encode_hex(&signature_bytes))
@@ -5201,7 +5162,7 @@ mod tests {
                     {
                         *erasure_transition_id = id("transition-withdraw", TransitionId::new);
                     }
-                    *tombstone_sha256 = sha256_hex(&serde_json::to_vec(&tombstone).unwrap());
+                    *tombstone_sha256 = sha256_digest(&serde_json::to_vec(&tombstone).unwrap());
                 }
             }
             if let Some((_tamper, enabled)) = &self.tombstone_tamper
@@ -5258,7 +5219,7 @@ mod tests {
                 && let EvidencePayload::Erased { tombstone_bytes } = &mut row.payload
             {
                 *tombstone_bytes = tamper_tombstone(tombstone_bytes, *tamper);
-                row.tombstone_sha256 = Some(sha256_hex(tombstone_bytes));
+                row.tombstone_sha256 = Some(sha256_digest(tombstone_bytes));
             }
             Ok(row)
         }
@@ -5303,7 +5264,7 @@ mod tests {
                             *erasure_transition_id = id("transition-withdraw", TransitionId::new);
                         }
                         *tombstone_bytes = serde_json::to_vec(&tombstone).unwrap();
-                        row.tombstone_sha256 = Some(sha256_hex(tombstone_bytes));
+                        row.tombstone_sha256 = Some(sha256_digest(tombstone_bytes));
                     }
                 }
             }
@@ -5313,7 +5274,7 @@ mod tests {
                 for row in &mut rows {
                     if let EvidencePayload::Erased { tombstone_bytes } = &mut row.payload {
                         *tombstone_bytes = tamper_tombstone(tombstone_bytes, *tamper);
-                        row.tombstone_sha256 = Some(sha256_hex(tombstone_bytes));
+                        row.tombstone_sha256 = Some(sha256_digest(tombstone_bytes));
                     }
                 }
             }
@@ -5392,7 +5353,7 @@ mod tests {
                         serde_json::from_slice(&row.transition_bytes).unwrap();
                     entry.ingested_at_unix_seconds += 1;
                     row.transition_bytes = serde_json::to_vec(&entry).unwrap();
-                    row.transition_sha256 = sha256_hex(&row.transition_bytes);
+                    row.transition_sha256 = sha256_digest(&row.transition_bytes);
                 }
             }
             Ok(rows)
@@ -5673,7 +5634,7 @@ mod tests {
         // different content, so it does not verify over the wire's canonical bytes.
         let (mut wire, _) = signed_event_wire("event-1", "actor-1", "idem-1", "fact-1", &signing);
         let forged = signing.sign(b"different content").to_bytes();
-        wire.signature_sha256 = sha256_hex(&forged);
+        wire.signature_sha256 = sha256_digest(&forged);
         let submission = default_submission(wire, encode_hex(&forged));
         assert!(matches!(
             ledger.admit(submission).await,
@@ -6331,7 +6292,7 @@ mod tests {
         let content = br#"{"projection_epoch":2,"room_id":"room-1"}"#;
         let signature = governor.sign(content).to_bytes();
         let signature_hex = encode_hex(&signature);
-        let signature_sha256 = sha256_hex(&signature);
+        let signature_sha256 = sha256_digest(&signature);
         let verify = |tenant_id: &TenantId, content: &[u8]| {
             keys.verify_governor_signature(tenant_id, content, &signature_hex, &signature_sha256)
         };
@@ -6672,8 +6633,8 @@ mod tests {
             (wire.content.occurred_at, wire.content.expires_at) = (EXPIRED - 10, EXPIRED + 1_000);
             let bytes = serde_json::to_vec(&wire.content).unwrap();
             let signature = signer.sign(&bytes).to_bytes();
-            wire.content_digest = sha256_hex(&bytes);
-            wire.signature_sha256 = sha256_hex(&signature);
+            wire.content_digest = sha256_digest(&bytes);
+            wire.signature_sha256 = sha256_digest(&signature);
             let submission = transition_submission(wire, encode_hex(&signature));
             assert_eq!(
                 ledger.submit_transition(submission.clone()).await.unwrap(),
@@ -6799,7 +6760,7 @@ mod tests {
         wire.content.room_id = id("room-2", RoomId::new);
         // The Phase 2 digest is recomputed so admission's own digest check would pass; only
         // the signature — which the tamperer cannot recompute — now disagrees.
-        wire.content_digest = sha256_hex(&serde_json::to_vec(&wire.content).unwrap());
+        wire.content_digest = sha256_digest(&serde_json::to_vec(&wire.content).unwrap());
         let tampered = serde_json::to_vec(&entry).unwrap();
         store
             .overwrite_evidence_record_bytes_for_test(
@@ -8279,9 +8240,9 @@ mod tests {
         envelope.tenant_id = must(TenantId::new("tenant-2"));
         let (mut wire_b, _) = signed_event_wire_in(envelope, "event-shared", "fact-b", &other);
         let content_bytes = serde_json::to_vec(&wire_b.content).unwrap();
-        wire_b.content_digest = sha256_hex(&content_bytes);
+        wire_b.content_digest = sha256_digest(&content_bytes);
         let signature = other.sign(&content_bytes);
-        wire_b.signature_sha256 = sha256_hex(&signature.to_bytes());
+        wire_b.signature_sha256 = sha256_digest(&signature.to_bytes());
         let signature_hex = encode_hex(&signature.to_bytes());
 
         // The partition fence: this ledger refuses an envelope naming tenant-2 before it can
