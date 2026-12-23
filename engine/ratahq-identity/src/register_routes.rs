@@ -1,8 +1,16 @@
 //! Per-application provider routes: tenant-administrator registration, key rotation and
-//! withdrawal (`docs/plans/end-person-authentication.md` §2, P1).
+//! withdrawal (`docs/plans/end-person-authentication.md` §2, P1). In the RataHQ application
+//! the same commands belong to the operator alone.
 
 use super::*;
 use crate::provider_route::{PinnedKey, ProviderRouteConfig};
+
+/// The roles that may present a route command at all. Which of them one application needs is
+/// checked only once the caller's tenant is known to own it, so a foreign tenant learns nothing.
+const ROUTE_AUTHORITIES: [IdentityActorRole; 2] = [
+    IdentityActorRole::TenantAdministrator,
+    IdentityActorRole::ConstitutionalPolicyAuthority,
+];
 
 impl IdentityRegister {
     /// The registered route, if any.
@@ -30,6 +38,23 @@ impl IdentityRegister {
         }
     }
 
+    /// The one role that may change `application`'s routes, after the caller's tenant is
+    /// known to own it: the operator's constitutional policy authority for the RataHQ
+    /// application, the tenant administrator for a product's.
+    fn require_route_authority(
+        &self,
+        cap: &RoleCapability,
+        application: &ApplicationId,
+        action: &'static str,
+    ) -> Result<(), IdentityError> {
+        let required: &'static [IdentityActorRole] = if self.is_ratahq_application(application) {
+            &[IdentityActorRole::ConstitutionalPolicyAuthority]
+        } else {
+            &[IdentityActorRole::TenantAdministrator]
+        };
+        require_capability(cap, required, action)
+    }
+
     fn route_mut(
         &mut self,
         application: &ApplicationId,
@@ -44,7 +69,8 @@ impl IdentityRegister {
     }
 
     /// Register one application's provider route. Tenant administrator only, for an
-    /// application its own tenant owns. A route id is never re-registered.
+    /// application its own tenant owns; the operator only, for the RataHQ application. A route
+    /// id is never re-registered.
     pub fn register_provider_route(
         &mut self,
         cap: &RoleCapability,
@@ -52,12 +78,13 @@ impl IdentityRegister {
         config: ProviderRouteConfig,
     ) -> Result<(), IdentityError> {
         self.preflighted(|register| {
-            require_capability(
+            require_capability(cap, &ROUTE_AUTHORITIES, "register-provider-route")?;
+            let tenant = register.require_tenant_application(caller_tenant, &config.application)?;
+            register.require_route_authority(
                 cap,
-                &[IdentityActorRole::TenantAdministrator],
+                &config.application,
                 "register-provider-route",
             )?;
-            let tenant = register.require_tenant_application(caller_tenant, &config.application)?;
             let key = ProviderRoute::registry_key(&config.application, &config.route);
             if register.provider_routes.contains_key(&key) {
                 return Err(IdentityError::ProviderRouteConflict {
@@ -101,12 +128,9 @@ impl IdentityRegister {
         keys: Vec<PinnedKey>,
     ) -> Result<u64, IdentityError> {
         self.preflighted(|register| {
-            require_capability(
-                cap,
-                &[IdentityActorRole::TenantAdministrator],
-                "rotate-provider-route-keys",
-            )?;
+            require_capability(cap, &ROUTE_AUTHORITIES, "rotate-provider-route-keys")?;
             let tenant = register.require_tenant_application(caller_tenant, application)?;
+            register.require_route_authority(cap, application, "rotate-provider-route-keys")?;
             register.require_sequence_headroom(1)?;
             let mut working = register.route_mut(application, route)?.clone();
             let version = working.rotate(keys)?;
@@ -141,12 +165,9 @@ impl IdentityRegister {
         route: &ProviderRouteId,
     ) -> Result<(), IdentityError> {
         self.preflighted(|register| {
-            require_capability(
-                cap,
-                &[IdentityActorRole::TenantAdministrator],
-                "withdraw-provider-route",
-            )?;
+            require_capability(cap, &ROUTE_AUTHORITIES, "withdraw-provider-route")?;
             let tenant = register.require_tenant_application(caller_tenant, application)?;
+            register.require_route_authority(cap, application, "withdraw-provider-route")?;
             register.require_sequence_headroom(1)?;
             let mut working = register.route_mut(application, route)?.clone();
             working.withdraw()?;
@@ -341,5 +362,97 @@ mod tests {
                 reason: "route-withdrawn"
             }
         );
+    }
+    #[test]
+    fn only_the_operator_changes_routes_in_the_ratahq_application() {
+        let mut register = register();
+        let core = |route: &str| tokens::route_config(APP_B, route);
+        let insufficient = |result: Result<(), IdentityError>| {
+            assert!(
+                matches!(result, Err(IdentityError::AuthorityInsufficient { .. })),
+                "{result:?}"
+            );
+        };
+        // A tenant administrator cannot create the application's first RataHQ-level route.
+        let before = register.register.clone();
+        for cap in [registry(), provisioner(), adjudicator(), controller()] {
+            insufficient(register.register_ratahq_core_provider_route(
+                &cap,
+                &tenant_one(),
+                core("core"),
+            ));
+        }
+        assert_whole_state_eq(&before, &register);
+        register
+            .register_ratahq_core_provider_route(&policy(), &tenant_one(), core("core"))
+            .unwrap();
+
+        // Nor add, rotate or withdraw any route there afterwards, of either kind.
+        let before = register.register.clone();
+        let route = ProviderRouteId::new("core").unwrap();
+        let keys = || vec![tokens::ed_pinned("ed-2", 9)];
+        insufficient(register.register_provider_route(&registry(), &tenant_one(), core("primary")));
+        insufficient(register.register_ratahq_core_provider_route(
+            &registry(),
+            &tenant_one(),
+            core("second"),
+        ));
+        insufficient(
+            register
+                .rotate_provider_route_keys(
+                    &registry(),
+                    &tenant_one(),
+                    &application(APP_B),
+                    &route,
+                    keys(),
+                )
+                .map(|_| ()),
+        );
+        insufficient(register.withdraw_provider_route(
+            &registry(),
+            &tenant_one(),
+            &application(APP_B),
+            &route,
+        ));
+        assert_whole_state_eq(&before, &register);
+
+        // The operator can do each, and the restriction outlives the withdrawal and a restart.
+        register
+            .register_provider_route(&policy(), &tenant_one(), core("primary"))
+            .unwrap();
+        register
+            .rotate_provider_route_keys(
+                &policy(),
+                &tenant_one(),
+                &application(APP_B),
+                &route,
+                keys(),
+            )
+            .unwrap();
+        register
+            .withdraw_provider_route(&policy(), &tenant_one(), &application(APP_B), &route)
+            .unwrap();
+        let mut restored = rows_roundtrip(&register);
+        insufficient(restored.register_provider_route(&registry(), &tenant_one(), core("third")));
+        // Every other application still belongs to its tenant administrator.
+        with_route(&mut register, APP_A);
+    }
+
+    #[test]
+    fn an_application_with_product_routes_never_becomes_the_ratahq_application() {
+        let mut register = register();
+        with_route(&mut register, APP_A);
+        let before = register.register.clone();
+        assert!(matches!(
+            register
+                .register_ratahq_core_provider_route(
+                    &policy(),
+                    &tenant_one(),
+                    tokens::route_config(APP_A, "core"),
+                )
+                .unwrap_err(),
+            IdentityError::ProviderRouteConflict { .. }
+        ));
+        assert_whole_state_eq(&before, &register);
     }
 }

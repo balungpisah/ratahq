@@ -177,6 +177,9 @@ impl IdentityRegister {
     /// Register a RataHQ-core OIDC provider route (`ProviderScope::RataHqCore`), distinct from
     /// application-owned routes. Only sessions authenticated through a RataHQ-core route may
     /// complete the two-sided claim ceremony.
+    ///
+    /// The operator only. The first one makes `config.application` the RataHQ application, so
+    /// it is refused where a tenant administrator already registered a route.
     pub fn register_ratahq_core_provider_route(
         &mut self,
         cap: &RoleCapability,
@@ -186,10 +189,7 @@ impl IdentityRegister {
         self.preflighted(|register| {
             require_capability(
                 cap,
-                &[
-                    IdentityActorRole::TenantAdministrator,
-                    IdentityActorRole::ConstitutionalPolicyAuthority,
-                ],
+                &[IdentityActorRole::ConstitutionalPolicyAuthority],
                 "register-ratahq-core-provider-route",
             )?;
             let tenant = register.owning_tenant(&config.application)?;
@@ -204,6 +204,16 @@ impl IdentityRegister {
             if register.provider_routes.contains_key(&key) {
                 return Err(IdentityError::ProviderRouteConflict {
                     reason: "the route id is already registered for this application",
+                });
+            }
+            if !register.is_ratahq_application(&config.application)
+                && register
+                    .provider_routes
+                    .unordered_iter()
+                    .any(|(_, route)| route.application() == &config.application)
+            {
+                return Err(IdentityError::ProviderRouteConflict {
+                    reason: "the application already has product routes",
                 });
             }
             let route = ProviderRoute::from_config_with_scope(
@@ -1151,7 +1161,7 @@ mod tests {
         app_route_cfg.token_endpoint = format!("{app_issuer}/token");
         app_route_cfg.keys = vec![ed_pinned("app-k1", 11)];
         harness
-            .register_provider_route(&registry(), &tenant, app_route_cfg)
+            .register_provider_route(&policy(), &tenant, app_route_cfg)
             .unwrap();
 
         assert!(

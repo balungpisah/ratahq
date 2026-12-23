@@ -133,7 +133,7 @@ mod tests {
 
     /// Who changes routes in the RataHQ application.
     fn route_operator() -> RoleCapability {
-        registry()
+        policy()
     }
 
     /// Give `app` a RataHQ-level route `core` and an application route `primary`: one issuer,
