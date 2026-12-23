@@ -96,6 +96,7 @@ Caddy's local CA. It exposes exactly:
 - `POST /api/v1/passport/reliability-derivation`, `POST /api/v1/passport/room-moderation-projection`,
   and `POST /api/v1/passport/trust-opinion`, authenticated by a scoped bearer token;
 - `GET /api/v1/contribution/claims/{claim_id}/dispute-state`, authenticated by a scoped bearer token;
+- `GET /api/v1/access`, authenticated by a scoped bearer token, for when the caller's own access ends;
 - `POST /api/v1/evidence/records`, `POST /api/v1/evidence/transitions`, and
   `GET /api/v1/evidence/platform-handle`, authenticated by a scoped bearer token (with
   `Idempotency-Key` equal to the signed wire key on writes);
@@ -260,7 +261,7 @@ the manager credential. Caddy routes `operator.<domain>` to it; the SSH tunnel s
 the fallback when the edge is closed:
 
 ```sh
-openssl rand -hex 32 > /secure/path/operator-token && chmod 600 /secure/path/operator-token
+(umask 077 && openssl rand -hex 32 > /secure/path/operator-token)
 RATAHQ_SHELL_OPERATOR_CREDENTIAL=/secure/path/manager.json \
 RATAHQ_SHELL_OPERATOR_TOKEN_FILE=/secure/path/operator-token \
   docker compose -f compose.yaml -f compose.operator.yaml up -d shell-operator
