@@ -1747,6 +1747,7 @@ impl<S: Store> PersistedService<S> {
         }
         let has_fresh_step_up = live.anchor.step_up.is_some_and(|step_up| {
             now.saturating_sub(step_up.authenticated_at) <= STEP_UP_MAX_AGE_SECONDS
+                && !step_up.action.is_about_passkeys()
         });
         if !has_fresh_step_up {
             return Err(step_up_required());

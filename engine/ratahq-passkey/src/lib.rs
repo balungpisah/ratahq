@@ -347,6 +347,24 @@ mod tests {
             add(&mut SoftwarePasskey::new_ed25519(ORIGIN, 3)).unwrap_err(),
             PasskeyError::Refused
         );
+
+        // The library itself takes this RSA key; only the list above refuses it, when the
+        // passkey is added and again when a stored one is read.
+        let mut rsa = SoftwarePasskey::new_rs256(ORIGIN, 4);
+        let (options, pending) = site().start_adding(PERSON, "RataHQ account", &[]).unwrap();
+        let answer: RegisterPublicKeyCredential =
+            serde_json::from_value(rsa.create(&options)).unwrap();
+        let taken = site()
+            .0
+            .finish_passkey_registration(&answer, &pending.state)
+            .unwrap();
+        assert_eq!(add(&mut rsa).unwrap_err(), PasskeyError::Refused);
+        let stored = StoredPasskey::from_passkey(&taken).unwrap();
+        assert_eq!(stored.credential_id(), Err(PasskeyError::Stored));
+        assert_eq!(
+            site().start_use(&[stored]).unwrap_err(),
+            PasskeyError::Stored
+        );
     }
 
     #[test]

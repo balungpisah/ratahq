@@ -4,6 +4,7 @@
 use ratahq_test_idp::passkey::SoftwarePasskey;
 
 use super::{person_controls::register_core_route, *};
+use crate::passport_concurrency::GatedStore;
 
 const LIST: &str = "/api/v1/subject/passkeys";
 const CONFIRMATION: &str = "/api/v1/subject/passkeys/confirmation";
@@ -290,6 +291,85 @@ async fn a_ceremony_is_for_one_session_once_within_five_minutes() {
     wrong["credential"]["response"]["signature"] = json!("AA");
     refuse(&cookie, &wrong).await;
     refuse(&cookie, &right).await;
+}
+
+#[tokio::test]
+async fn an_addition_belongs_to_the_session_that_started_it() {
+    let world = world().await;
+    let (cookie, mut phone) = person_with_passkey(&world).await;
+    let other = signed_in_again(&world).await;
+    let cookie = confirmed(&world, &cookie, "add-passkey", &mut phone).await;
+    let other = confirmed(&world, &other, "add-passkey", &mut phone).await;
+    let mut laptop = SoftwarePasskey::new(SITE, 2);
+    let body = addition(&world, &cookie, "Laptop", &mut laptop).await;
+    assert_problem(
+        &post_action(&world, LIST, &other, "add-elsewhere", Some(body)).await,
+        REFUSED.0,
+        REFUSED.1,
+    );
+    assert_eq!(listed(&world, &cookie).await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_change_waits_for_its_confirmation_to_be_used_up() {
+    let mut world = world().await;
+    let (cookie, mut phone) = person_with_passkey(&world).await;
+    // The same service over a store that can refuse to end a session.
+    let store = GatedStore::over(world.store.clone());
+    let at = world.clock.load(Ordering::SeqCst);
+    let service = PersistedService::start(config(at), store.clone())
+        .await
+        .unwrap();
+    let state = ConsumerAppState::for_test(
+        service,
+        PUBLIC_ISSUER,
+        Arc::clone(&world.clock),
+        Duration::from_secs(5),
+    )
+    .unwrap()
+    .with_passkeys(Some(Passkeys::new(SITE).unwrap()));
+    world.app = consumer_router(state);
+
+    let cookie = confirmed(&world, &cookie, "add-passkey", &mut phone).await;
+    let mut laptop = SoftwarePasskey::new(SITE, 2);
+    let body = addition(&world, &cookie, "Laptop", &mut laptop).await;
+    store.gate.fail_session_ends.store(true, Ordering::SeqCst);
+    let (status, _, answer) =
+        post_action(&world, LIST, &cookie, "add-interrupted", Some(body)).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
+    store.gate.fail_session_ends.store(false, Ordering::SeqCst);
+    // Nothing changed, so the confirmation still serves its one change.
+    assert_eq!(listed(&world, &cookie).await.len(), 1);
+    let (after, _) = added(&world, &cookie, "Laptop", "add-after", &mut laptop).await;
+    assert_eq!(listed(&world, &after).await.len(), 2);
+    assert_eq!(session(&world, &cookie).await.0, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn a_confirmation_about_passkeys_does_not_create_a_grant() {
+    let world = world().await;
+    let (cookie, mut phone) = person_with_passkey(&world).await;
+    let cookie = confirmed(&world, &cookie, "add-passkey", &mut phone).await;
+    let at = world.clock.load(Ordering::SeqCst);
+    let grant = json!({
+        "owner_presentation_grant_id": "account-made-grant-0001",
+        "purpose": "living_record",
+        "recipient": "example://room/one",
+        "period": {"starts_at_unix_seconds": at - 100, "ends_at_unix_seconds": at + 1_000},
+        "expected_consent_revision": 0,
+    });
+    assert_problem(
+        &post_action(
+            &world,
+            "/api/v1/subject/grants",
+            &cookie,
+            "account-grant",
+            Some(grant),
+        )
+        .await,
+        StatusCode::UNAUTHORIZED,
+        "subject-step-up-required",
+    );
 }
 
 #[tokio::test]

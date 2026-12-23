@@ -936,7 +936,8 @@ pub(crate) async fn begin_step_up<S: Store + 'static>(
 ) -> Result<Response, ApiError> {
     let action = ratahq_identity::StepUpAction::from_token(&request.action).ok_or_else(|| {
         ApiError::MalformedRequest {
-            reason: "action is not one a sign-in confirms".to_owned(),
+            reason: "action must be leave, link, unlink, recovery-codes or cancel-passkey-removal"
+                .to_owned(),
         }
     })?;
     let (handle, csrf) = session_and_csrf(&headers)?;

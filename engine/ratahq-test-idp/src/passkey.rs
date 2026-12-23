@@ -20,6 +20,8 @@ const KEY_INCLUDED: u8 = 0x40;
 enum Key {
     Es256(Box<SigningKey>),
     Ed25519(Box<ed25519_dalek::SigningKey>),
+    /// A public RSA key only: adding a passkey without attestation needs no signature.
+    Rs256,
 }
 
 /// One passkey on one device.
@@ -54,6 +56,11 @@ impl SoftwarePasskey {
         Self::with_key(origin, seed, Key::Ed25519(Box::new(key)))
     }
 
+    /// A device that offers an RSA key whatever the page asked for. It can be added, not used.
+    pub fn new_rs256(origin: &str, seed: u8) -> Self {
+        Self::with_key(origin, seed, Key::Rs256)
+    }
+
     fn with_key(origin: &str, seed: u8, key: Key) -> Self {
         Self {
             key,
@@ -85,8 +92,8 @@ impl SoftwarePasskey {
         // {"fmt": "none", "attStmt": {}, "authData": <bytes>}
         let mut attestation = vec![0xa3];
         attestation.extend_from_slice(b"\x63fmt\x64none\x67attStmt\xa0\x68authData");
-        attestation.push(0x58);
-        attestation.push(auth_data.len() as u8);
+        attestation.push(0x59);
+        attestation.extend_from_slice(&(auth_data.len() as u16).to_be_bytes());
         attestation.extend_from_slice(&auth_data);
         self.answer(json!({
             "attestationObject": URL_SAFE_NO_PAD.encode(attestation),
@@ -107,6 +114,7 @@ impl SoftwarePasskey {
                 signature.to_der().as_bytes().to_vec()
             }
             Key::Ed25519(key) => key.sign(&signed).to_bytes().to_vec(),
+            Key::Rs256 => Vec::new(),
         };
         self.answer(json!({
             "authenticatorData": URL_SAFE_NO_PAD.encode(auth_data),
@@ -167,6 +175,15 @@ impl SoftwarePasskey {
                 // {1: 1 (OKP), 3: -8 (EdDSA), -1: 6 (Ed25519), -2: x}
                 let mut cose = vec![0xa4, 0x01, 0x01, 0x03, 0x27, 0x20, 0x06, 0x21, 0x58, 0x20];
                 cose.extend_from_slice(key.verifying_key().as_bytes());
+                cose
+            }
+            Key::Rs256 => {
+                // {1: 3 (RSA), 3: -257 (RS256), -1: n (2048 bits), -2: e (65537)}
+                let mut cose = vec![
+                    0xa4, 0x01, 0x03, 0x03, 0x39, 0x01, 0x00, 0x20, 0x59, 0x01, 0x00,
+                ];
+                cose.extend_from_slice(&[0xc5; 256]);
+                cose.extend_from_slice(&[0x21, 0x43, 0x01, 0x00, 0x01]);
                 cose
             }
         }

@@ -739,6 +739,49 @@ mod tests {
     }
 
     #[test]
+    fn a_confirmation_ends_with_its_passkey_and_a_new_passkey_gives_none_to_manage() {
+        let mut register = core_register();
+        let (mut phone, mut laptop) = (device(1), device(2));
+        first(&mut register, &mut phone);
+        second(&mut register, &mut phone, &mut laptop, NOW);
+        let cap = confirm(
+            &mut register,
+            &mut phone,
+            StepUpAction::RemovePasskey,
+            SETTLED,
+        )
+        .unwrap();
+        let removal = register.request_passkey_removal(&cap, 2, SETTLED).unwrap();
+        let before = removal.effective_at - 1;
+        let by_laptop =
+            confirm(&mut register, &mut laptop, StepUpAction::AddPasskey, before).unwrap();
+        let tablet = new_passkey(&mut device(3), HANDLE);
+        assert_eq!(
+            refusal(register.add_passkey(&by_laptop, &tablet, "tablet", removal.effective_at)),
+            PasskeyRefusal::NotFound
+        );
+        register
+            .add_passkey(&by_laptop, &tablet, "tablet", before)
+            .unwrap();
+
+        // A use checked for an ordinary action does not become one to manage passkeys.
+        let site = PasskeySite::new(ORIGIN).unwrap();
+        let offered = register
+            .passkeys_for(&alice_cap(&register), StepUpAction::AddPasskey, before)
+            .unwrap();
+        let (options, pending) = site.start_use(&offered).unwrap();
+        let answer = device(3).get(&options);
+        let Ok(UseOutcome::Verified(used)) = site.finish_use(pending, &answer, &offered) else {
+            panic!("the new passkey works");
+        };
+        let cap = alice_cap(&register);
+        assert_eq!(
+            refusal(register.step_up_with_passkey(cap, &used, StepUpAction::RemovePasskey, before)),
+            PasskeyRefusal::New
+        );
+    }
+
+    #[test]
     fn a_removal_is_confirmed_with_a_passkey_and_not_with_a_sign_in() {
         let mut register = core_register();
         let (mut phone, mut laptop) = (device(1), device(2));

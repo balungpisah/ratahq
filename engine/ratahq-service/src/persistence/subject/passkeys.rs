@@ -343,20 +343,38 @@ impl<S: Store> PersistedService<S> {
         .await
     }
 
-    /// Commit one passkey command, then replace the session with one without the step-up. A
-    /// refused command leaves the session and its step-up as they were.
+    /// Commit one passkey command with the session's step-up, which serves once: the session
+    /// holding it ends before the command commits, and a successor without it follows. The
+    /// command is rehearsed first (nothing it stages is kept), so a refused one leaves the
+    /// session and its step-up as they were.
     async fn change_passkey<Result_: ConsumerOperationResult>(
         &mut self,
         live: LiveSession,
         prepared: PreparedConsumerOperation<SubjectActionCommand>,
         now: u64,
-        command: impl FnOnce(
+        command: impl Fn(
             &mut RataHqService,
             PreparedConsumerOperation<SubjectActionCommand>,
             &SubjectSessionAnchor,
         ) -> Result<OperationView<Result_>, ServiceError>,
     ) -> Result<Changed<Result_>, ServiceError> {
         let anchor = live.anchor.clone();
+        let rehearsal = prepared.clone();
+        let (_, _, pending) = self
+            .service
+            .stage_command(|service| command(service, rehearsal, &anchor))?;
+        if let Some(pending) = &pending {
+            self.reject_existing_history_identity(pending).await?;
+        }
+        self.store
+            .revoke_subject_session(
+                &self.operator,
+                &live.record.verifier,
+                "step-up-consumed",
+                now,
+            )
+            .await
+            .map_err(store_failure)?;
         let receipt = self
             .run(move |service| command(service, prepared, &anchor))
             .await?;

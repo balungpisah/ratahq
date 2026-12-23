@@ -157,14 +157,7 @@ pub(crate) async fn start_confirmation<S: Store + 'static>(
     StrictJson(request): StrictJson<SubjectPasskeyConfirmationStartRequest>,
 ) -> Result<Response, ApiError> {
     let action = StepUpAction::from_token(&request.action)
-        .filter(|action| {
-            matches!(
-                action,
-                StepUpAction::AddPasskey
-                    | StepUpAction::RemovePasskey
-                    | StepUpAction::CancelPasskeyRemoval
-            )
-        })
+        .filter(|action| action.is_about_passkeys())
         .ok_or_else(|| ApiError::MalformedRequest {
             reason: "action must be add-passkey, remove-passkey or cancel-passkey-removal"
                 .to_owned(),

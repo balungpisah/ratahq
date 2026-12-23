@@ -237,8 +237,8 @@ departure session steps up again with the account that left.
   a claim about this membership and returns the lifecycle receipt platforms get. A claim that is not
   about this membership is `404 claim-not-found`.
 - `GET /subject/grants` lists the membership's presentation grants with the current
-  `consent_revision`. `POST /subject/grants` creates one (it needs a fresh step-up and rotates the
-  session), `POST /subject/grants/{grant_id}/narrow` shortens its `period`, and
+  `consent_revision`. `POST /subject/grants` creates one (it needs a fresh step-up, not
+  one for a passkey action, and rotates the session), `POST /subject/grants/{grant_id}/narrow` shortens its `period`, and
   `POST /subject/grants/{grant_id}/withdraw` ends it. Each change takes `x-csrf-token`,
   `Idempotency-Key` and `expected_consent_revision`; a stale revision is
   `409 owner-presentation-revision`. The period is a nested object here
