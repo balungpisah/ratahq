@@ -301,6 +301,9 @@ impl<S: Store> ReadAuthority<S> {
         Ok((raw, record))
     }
 
+    /// The live row a verifier names, revalidated exactly as at cookie use. Session-bound
+    /// callbacks (step-up, link) find their session this way: the provider's cross-site
+    /// redirect back carries no `SameSite=Strict` cookie.
     async fn live_record_by_verifier(
         &self,
         verifier: &str,
@@ -333,6 +336,7 @@ impl<S: Store> ReadAuthority<S> {
         Ok(record)
     }
 
+    /// A presented session at use, with its CSRF token checked when the request changes state.
     async fn live_session(
         &self,
         handle: &str,
@@ -467,18 +471,8 @@ impl<S: Store> ReadAuthority<S> {
         })
     }
 
-    /// The person's own record (ordinary or rights session; read-only, no step-up), served
-    /// from published read authority without taking the global writer lock.
-    pub async fn subject_record(
-        &self,
-        handle: &str,
-        now: u64,
-    ) -> Result<SubjectRecordView, ServiceError> {
-        self.subject_record_page(handle, None, None, now).await
-    }
-
-    /// Paginated self-view read (`after_claim_id` / `limit`), removing the hard 200-claim
-    /// ceiling while preserving newest-first `(activity_at DESC, sequence DESC)` ordering.
+    /// A page of the person's own record (ordinary or rights session; read-only, no step-up),
+    /// newest first by `(activity_at DESC, sequence DESC)`, from published read authority.
     pub async fn subject_record_page(
         &self,
         handle: &str,
@@ -695,16 +689,6 @@ impl<S: Store> PersistedService<S> {
         Ok((view, Some(shown)))
     }
 
-    /// The registered endpoints of one active route, or the collapsed refusal.
-    pub fn subject_login_route(
-        &self,
-        application: &str,
-        route: &str,
-    ) -> Result<SubjectLoginRoute, ServiceError> {
-        self.ensure_not_poisoned()?;
-        self.service.core.subject_login_route(application, route)
-    }
-
     /// Complete a login: verify the ID token of a finished code exchange against the route,
     /// resolve it to exactly one subject through its active binding, and issue a fresh durable
     /// session. `previous_handle` is the session cookie the browser presented, if any; it is
@@ -800,18 +784,6 @@ impl<S: Store> PersistedService<S> {
         })
     }
 
-    /// Resolve one presented session handle at use. Unknown, revoked, idle- or
-    /// absolute-expired, or no longer matching identity state: the collapsed refusal, and a
-    /// state mismatch revokes the whole membership family. A live session is touched.
-    pub async fn subject_session(
-        &mut self,
-        handle: &str,
-        now: u64,
-    ) -> Result<SubjectSessionView, ServiceError> {
-        self.ensure_not_poisoned()?;
-        self.read_authority().subject_session(handle, now).await
-    }
-
     /// Log out: the CSRF token must be the one bound to this session.
     pub async fn logout_subject_session(
         &mut self,
@@ -820,7 +792,7 @@ impl<S: Store> PersistedService<S> {
         now: u64,
     ) -> Result<(), ServiceError> {
         self.ensure_not_poisoned()?;
-        let (raw, record) = self.live_record(handle, now).await?;
+        let (raw, record) = self.read_authority().live_record(handle, now).await?;
         let expected =
             URL_SAFE_NO_PAD.encode(self.service.core.custody().subject_session_csrf(&raw));
         if !bool::from(expected.as_bytes().ct_eq(csrf_token.as_bytes())) {
@@ -849,75 +821,6 @@ impl<S: Store> PersistedService<S> {
             .await
             .map_err(store_failure)?;
         Ok(())
-    }
-
-    async fn live_record(
-        &mut self,
-        handle: &str,
-        now: u64,
-    ) -> Result<([u8; HANDLE_BYTES], SubjectSessionRecord), ServiceError> {
-        let raw = parse_handle(handle).ok_or_else(subject_refused)?;
-        let verifier = self.service.core.custody().subject_session_verifier(&raw);
-        let record = self.live_record_by_verifier(&verifier, now).await?;
-        Ok((raw, record))
-    }
-
-    /// The live row a verifier names, revalidated exactly as at cookie use. Session-bound
-    /// callbacks (step-up, link) find their session this way: the provider's cross-site
-    /// redirect back carries no `SameSite=Strict` cookie.
-    async fn live_record_by_verifier(
-        &mut self,
-        verifier: &str,
-        now: u64,
-    ) -> Result<SubjectSessionRecord, ServiceError> {
-        let record = self
-            .store
-            .get_subject_session(&self.operator, verifier)
-            .await
-            .map_err(store_failure)?
-            .filter(|record| record.verifier_key_version == SUBJECT_SESSION_KEY_VERSION)
-            .ok_or_else(subject_refused)?;
-        if record.revoked_at_unix_seconds.is_some()
-            || now >= record.absolute_expires_at_unix_seconds
-            || now.saturating_sub(record.last_used_at_unix_seconds) > record.idle_timeout_seconds
-        {
-            return Err(subject_refused());
-        }
-        let current = serde_json::from_slice::<SubjectSessionAnchor>(&record.anchor)
-            .ok()
-            .and_then(|anchor| self.service.identity().capability_from_anchor(&anchor).ok());
-        if current.is_none() {
-            // Identity state moved under the session: the whole membership family goes.
-            self.store
-                .revoke_subject_session_family(&self.operator, &record.family, "epoch-changed", now)
-                .await
-                .map_err(store_failure)?;
-            return Err(subject_refused());
-        }
-        Ok(record)
-    }
-
-    /// A presented session at use, with its CSRF token checked when the request changes state.
-    async fn live_session(
-        &mut self,
-        handle: &str,
-        csrf_token: Option<&str>,
-        now: u64,
-    ) -> Result<LiveSession, ServiceError> {
-        let (raw, record) = self.live_record(handle, now).await?;
-        if let Some(presented) = csrf_token {
-            let expected =
-                URL_SAFE_NO_PAD.encode(self.service.core.custody().subject_session_csrf(&raw));
-            if !bool::from(expected.as_bytes().ct_eq(presented.as_bytes())) {
-                return Err(subject_refused());
-            }
-        }
-        let anchor = serde_json::from_slice(&record.anchor).map_err(|_| subject_refused())?;
-        Ok(LiveSession {
-            raw,
-            record,
-            anchor,
-        })
     }
 
     /// Consume the step-up of a session row: revoke it and, when the session still matches
@@ -1007,7 +910,10 @@ impl<S: Store> PersistedService<S> {
         ServiceError,
     > {
         self.ensure_command_ready()?;
-        let live = self.live_session(handle, Some(csrf_token), now).await?;
+        let live = self
+            .read_authority()
+            .live_session(handle, Some(csrf_token), now)
+            .await?;
         if live.anchor.class != SubjectSessionClass::Ordinary {
             return Err(class_insufficient());
         }
@@ -1137,7 +1043,10 @@ impl<S: Store> PersistedService<S> {
         now: u64,
     ) -> Result<OperationView<SubjectRecoveryContestedResult>, ServiceError> {
         self.ensure_command_ready()?;
-        let live = self.live_session(handle, Some(csrf_token), now).await?;
+        let live = self
+            .read_authority()
+            .live_session(handle, Some(csrf_token), now)
+            .await?;
         if live.anchor.recovery_code
             || !matches!(
                 live.anchor.class,
@@ -1256,7 +1165,10 @@ impl<S: Store> PersistedService<S> {
         now: u64,
     ) -> Result<SubjectFlowStart, ServiceError> {
         self.ensure_not_poisoned()?;
-        let live = self.live_session(handle, Some(csrf_token), now).await?;
+        let live = self
+            .read_authority()
+            .live_session(handle, Some(csrf_token), now)
+            .await?;
         match (live.anchor.class, action) {
             (SubjectSessionClass::Ordinary, _)
             | (SubjectSessionClass::Departure, StepUpAction::Leave) => {}
@@ -1285,7 +1197,10 @@ impl<S: Store> PersistedService<S> {
         now: u64,
     ) -> Result<IssuedSubjectSession, ServiceError> {
         self.ensure_not_poisoned()?;
-        let record = self.live_record_by_verifier(session_verifier, now).await?;
+        let record = self
+            .read_authority()
+            .live_record_by_verifier(session_verifier, now)
+            .await?;
         let anchor: SubjectSessionAnchor =
             serde_json::from_slice(&record.anchor).map_err(|_| subject_refused())?;
         let (application, route) =
@@ -1329,7 +1244,10 @@ impl<S: Store> PersistedService<S> {
         now: u64,
     ) -> Result<SubjectFlowStart, ServiceError> {
         self.ensure_not_poisoned()?;
-        let live = self.live_session(handle, Some(csrf_token), now).await?;
+        let live = self
+            .read_authority()
+            .live_session(handle, Some(csrf_token), now)
+            .await?;
         if live.anchor.class != SubjectSessionClass::Ordinary {
             return Err(class_insufficient());
         }
@@ -1359,7 +1277,10 @@ impl<S: Store> PersistedService<S> {
         now: u64,
     ) -> Result<SubjectLinkOutcome, ServiceError> {
         self.ensure_command_ready()?;
-        let record = self.live_record_by_verifier(session_verifier, now).await?;
+        let record = self
+            .read_authority()
+            .live_record_by_verifier(session_verifier, now)
+            .await?;
         let anchor: SubjectSessionAnchor =
             serde_json::from_slice(&record.anchor).map_err(|_| subject_refused())?;
         if anchor.class != SubjectSessionClass::Ordinary {
@@ -1460,7 +1381,11 @@ impl<S: Store> PersistedService<S> {
         ServiceError,
     > {
         self.ensure_command_ready()?;
-        let live = match self.live_session(handle, Some(csrf_token), now).await {
+        let live = match self
+            .read_authority()
+            .live_session(handle, Some(csrf_token), now)
+            .await
+        {
             Ok(live) => live,
             Err(refusal) => {
                 // A lost leave response: the leave revoked this very session.
@@ -1519,7 +1444,10 @@ impl<S: Store> PersistedService<S> {
         now: u64,
     ) -> Result<OperationView<SubjectDepartureClosedResult>, ServiceError> {
         self.ensure_command_ready()?;
-        let live = self.live_session(handle, Some(csrf_token), now).await?;
+        let live = self
+            .read_authority()
+            .live_session(handle, Some(csrf_token), now)
+            .await?;
         if live.anchor.class != SubjectSessionClass::Departure {
             return Err(class_insufficient());
         }
@@ -1554,54 +1482,6 @@ impl<S: Store> PersistedService<S> {
         Ok(view)
     }
 
-    fn binding_views(
-        &self,
-        live: &LiveSession,
-    ) -> Result<Vec<(ratahq_identity::domain::BindingId, SubjectBindingView)>, ServiceError> {
-        let identity = self.service.identity();
-        let cap = identity
-            .capability_from_anchor(&live.anchor)
-            .map_err(|_| subject_refused())?;
-        let bindings = identity
-            .subject_bindings(&cap)
-            .map_err(|_| subject_refused())?;
-        let active = bindings.len();
-        let custody = self.service.core.custody();
-        Ok(bindings
-            .into_iter()
-            .map(|binding| {
-                let current = live.anchor.binding.as_ref() == Some(&binding.binding_id);
-                let issuer = match &binding.key {
-                    BindingKey::ExternalPrincipal(principal) => {
-                        principal.canonical_issuer().as_str().to_owned()
-                    }
-                    BindingKey::ApplicationAccount(_) => String::new(),
-                };
-                (
-                    binding.binding_id.clone(),
-                    SubjectBindingView {
-                        binding_ref: URL_SAFE_NO_PAD.encode(
-                            custody.subject_binding_ref(&live.raw, binding.binding_id.as_str()),
-                        ),
-                        issuer,
-                        current_session: current,
-                        unlink_consequence: unlink_consequence(active, current).to_owned(),
-                    },
-                )
-            })
-            .collect())
-    }
-
-    /// The sign-in methods of the session's membership (ordinary session only).
-    pub async fn subject_bindings(
-        &mut self,
-        handle: &str,
-        now: u64,
-    ) -> Result<SubjectBindingsView, ServiceError> {
-        self.ensure_not_poisoned()?;
-        self.read_authority().subject_bindings(handle, now).await
-    }
-
     /// Unlink one sign-in method of the session's membership (ordinary session, fresh
     /// `Unlink` step-up, CSRF). `acknowledged_consequence` must equal the binding's current
     /// [`SubjectBindingView::unlink_consequence`]; a change since it was shown refuses
@@ -1623,7 +1503,10 @@ impl<S: Store> PersistedService<S> {
         ServiceError,
     > {
         self.ensure_command_ready()?;
-        let live = self.live_session(handle, Some(csrf_token), now).await?;
+        let live = self
+            .read_authority()
+            .live_session(handle, Some(csrf_token), now)
+            .await?;
         if live.anchor.class != SubjectSessionClass::Ordinary {
             return Err(class_insufficient());
         }
@@ -1642,6 +1525,7 @@ impl<S: Store> PersistedService<S> {
             .stepped_up_capability_from_anchor(&live.anchor, StepUpAction::Unlink, now)
             .map_err(subject_action_refusal)?;
         let (binding, view) = self
+            .read_authority()
             .binding_views(&live)?
             .into_iter()
             .find(|(_, view)| bool::from(view.binding_ref.as_bytes().ct_eq(binding_ref.as_bytes())))
@@ -1675,44 +1559,6 @@ impl<S: Store> PersistedService<S> {
         Ok((receipt, ended, successor))
     }
 
-    /// The person's own record (ordinary or rights session; read-only, no step-up): the one
-    /// membership this session signed in through, with its state and, unless terminal, its
-    /// claims (confidential ones marked) with their lifecycle state and `contest_path`.
-    /// Nothing about the person's other applications or tenants, nor about any other person,
-    /// is read, and nothing is journaled.
-    pub async fn subject_record(
-        &mut self,
-        handle: &str,
-        now: u64,
-    ) -> Result<SubjectRecordView, ServiceError> {
-        self.ensure_not_poisoned()?;
-        self.read_authority().subject_record(handle, now).await
-    }
-
-    /// Paginated self-view read (`after_claim_id` / `limit`).
-    pub async fn subject_record_page(
-        &mut self,
-        handle: &str,
-        after_claim_id: Option<&str>,
-        limit: Option<u16>,
-        now: u64,
-    ) -> Result<SubjectRecordView, ServiceError> {
-        self.ensure_not_poisoned()?;
-        self.read_authority()
-            .subject_record_page(handle, after_claim_id, limit, now)
-            .await
-    }
-
-    /// List live presentation grants held by the session's current membership.
-    pub async fn subject_grants(
-        &mut self,
-        handle: &str,
-        now: u64,
-    ) -> Result<SubjectGrantsView, ServiceError> {
-        self.ensure_not_poisoned()?;
-        self.read_authority().subject_grants(handle, now).await
-    }
-
     /// Subject-controlled presentation grant creation on `/me` (ordinary session, fresh
     /// step-up, CSRF, `Idempotency-Key`). Consumes the step-up and rotates the session.
     #[allow(clippy::too_many_arguments)]
@@ -1735,7 +1581,10 @@ impl<S: Store> PersistedService<S> {
         ServiceError,
     > {
         self.ensure_command_ready()?;
-        let live = self.live_session(handle, Some(csrf_token), now).await?;
+        let live = self
+            .read_authority()
+            .live_session(handle, Some(csrf_token), now)
+            .await?;
         if live.anchor.class != SubjectSessionClass::Ordinary {
             return Err(class_insufficient());
         }
@@ -1823,7 +1672,10 @@ impl<S: Store> PersistedService<S> {
         now: u64,
     ) -> Result<OperationView<OwnerPresentationGrantNarrowedResult>, ServiceError> {
         self.ensure_command_ready()?;
-        let live = self.live_session(handle, Some(csrf_token), now).await?;
+        let live = self
+            .read_authority()
+            .live_session(handle, Some(csrf_token), now)
+            .await?;
         if live.anchor.class != SubjectSessionClass::Ordinary {
             return Err(class_insufficient());
         }
@@ -1871,7 +1723,10 @@ impl<S: Store> PersistedService<S> {
         now: u64,
     ) -> Result<OperationView<OwnerPresentationGrantWithdrawResult>, ServiceError> {
         self.ensure_command_ready()?;
-        let live = self.live_session(handle, Some(csrf_token), now).await?;
+        let live = self
+            .read_authority()
+            .live_session(handle, Some(csrf_token), now)
+            .await?;
         if !matches!(
             live.anchor.class,
             SubjectSessionClass::Ordinary | SubjectSessionClass::RightsRecovery
@@ -1921,7 +1776,10 @@ impl<S: Store> PersistedService<S> {
         now: u64,
     ) -> Result<OperationView<LifecycleEventResult>, ServiceError> {
         self.ensure_command_ready()?;
-        let live = self.live_session(handle, Some(csrf_token), now).await?;
+        let live = self
+            .read_authority()
+            .live_session(handle, Some(csrf_token), now)
+            .await?;
         if !matches!(
             live.anchor.class,
             SubjectSessionClass::Ordinary | SubjectSessionClass::RightsRecovery
@@ -2013,7 +1871,10 @@ impl<S: Store> PersistedService<S> {
         now: u64,
     ) -> Result<OperationView<SubjectClaimAcceptedResult>, ServiceError> {
         self.ensure_command_ready()?;
-        let live = self.live_session(handle, Some(csrf_token), now).await?;
+        let live = self
+            .read_authority()
+            .live_session(handle, Some(csrf_token), now)
+            .await?;
         if live.anchor.class != SubjectSessionClass::Ordinary {
             return Err(class_insufficient());
         }

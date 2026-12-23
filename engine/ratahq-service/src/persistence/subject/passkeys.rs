@@ -79,7 +79,10 @@ impl<S: Store> PersistedService<S> {
         now: u64,
     ) -> Result<LiveSession, ServiceError> {
         self.ensure_command_ready()?;
-        let live = self.live_session(handle, Some(csrf_token), now).await?;
+        let live = self
+            .read_authority()
+            .live_session(handle, Some(csrf_token), now)
+            .await?;
         let identity = self.service.identity();
         let cap = identity
             .capability_from_anchor(&live.anchor)
