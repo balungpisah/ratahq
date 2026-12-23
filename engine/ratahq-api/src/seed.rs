@@ -231,7 +231,7 @@ pub(crate) async fn seed(
                 &store,
                 &keys,
                 wire,
-                &crate::hex::encode(&signature),
+                &ratahq_canonical::encode_hex(&signature),
             )
             .await
             .map_err(|_| "continuity roster publication refused")?;

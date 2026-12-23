@@ -1440,7 +1440,7 @@ async fn compromise_suspends_every_membership_quarantines_bindings_and_journals_
 
 #[test]
 fn case_ids_are_checked_against_the_subject_as_whole_tokens() {
-    use crate::consumer::adjudication_case_embeds_subject as embeds;
+    use ratahq_contract::case_embeds_subject as embeds;
     // A short subject id no longer refuses harmless case ids that merely contain its letters.
     assert!(!embeds("case-alpha-7", "al"));
     assert!(!embeds("malice-review", "alice"));

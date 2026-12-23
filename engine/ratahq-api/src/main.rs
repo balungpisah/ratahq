@@ -7,7 +7,6 @@
 //! becomes ready. No operator token or maintenance capability enters HTTP state.
 
 mod bootstrap;
-mod hex;
 mod operator;
 mod runtime_config;
 mod seed;

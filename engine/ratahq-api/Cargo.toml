@@ -25,6 +25,7 @@ contract-conformance = ["dep:ratahq-contract-conformance"]
 [dependencies]
 ratahq-telemetry.workspace = true
 ratahq-engine.workspace = true
+ratahq-canonical.workspace = true
 ratahq-contract.workspace = true
 ratahq-contract-conformance = { workspace = true, optional = true }
 ratahq-identity.workspace = true

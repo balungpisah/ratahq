@@ -16,6 +16,7 @@ use std::{
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::SigningKey;
+use ratahq_canonical::encode_hex;
 use ratahq_service::{
     ApplicationActivationDecision, ApprovedConsumerPackage, InitialManagementAuthority,
     client_auth::{RegisteredWorkloadClient, RetentionPolicy, WorkloadGrant},
@@ -36,7 +37,6 @@ use ratahq_tenancy::{
 };
 use serde::Serialize;
 
-use crate::hex;
 use crate::runtime_config::{
     AdjudicatorBootstrap, BootstrapReferences, CustodyBundle, FileReference, GenesisReference,
     ManagementBootstrap, PUBLIC_AUDIENCE, RuntimeConfigFile, canonical_public_origin,
@@ -365,18 +365,18 @@ pub(crate) fn initialize(options: InitOptions) -> Result<BootstrapSummary, Boots
         authority_integrity,
     ] = random_distinct_secrets::<7>()?;
     let custody = CustodyBundle {
-        history_cursor_secret: hex::encode(&history_cursor_secret),
-        state_binding: hex::encode(&state_binding),
-        handle_derivation_key: hex::encode(&handle_derivation_key),
+        history_cursor_secret: encode_hex(&history_cursor_secret),
+        state_binding: encode_hex(&state_binding),
+        handle_derivation_key: encode_hex(&handle_derivation_key),
         evidence: Some(crate::runtime_config::EvidenceCustodyBundle {
-            attestation_secret: Some(hex::encode(&evidence_attestation)),
+            attestation_secret: Some(encode_hex(&evidence_attestation)),
             continuity_governor_signing_seeds: vec![crate::runtime_config::TenantSeed {
                 tenant_id: TENANT_ID.to_owned(),
-                seed: hex::encode(&evidence_governor_seed),
+                seed: encode_hex(&evidence_governor_seed),
             }],
         }),
-        evidence_master: Some(hex::encode(&evidence_master)),
-        authority_integrity: Some(hex::encode(&authority_integrity)),
+        evidence_master: Some(encode_hex(&evidence_master)),
+        authority_integrity: Some(encode_hex(&authority_integrity)),
         provider_client_secrets: Vec::new(),
     };
     let genesis_bytes = json_bytes(&genesis_plan)?;
@@ -676,7 +676,7 @@ fn random_hex<const N: usize>() -> Result<String, BootstrapError> {
     let mut bytes = [0_u8; N];
     getrandom::fill(&mut bytes)
         .map_err(|_| BootstrapError::new("cryptographic random generation failed"))?;
-    Ok(hex::encode(&bytes))
+    Ok(encode_hex(&bytes))
 }
 
 fn random_distinct_secrets<const N: usize>() -> Result<[[u8; 32]; N], BootstrapError> {

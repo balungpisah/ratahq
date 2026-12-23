@@ -2258,6 +2258,7 @@ dependencies = [
  "hyper-util",
  "num-rational",
  "ratahq-api",
+ "ratahq-canonical",
  "ratahq-contract",
  "ratahq-contract-conformance",
  "ratahq-engine",

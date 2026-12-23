@@ -12,6 +12,7 @@ use std::fmt;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ed25519_dalek::{Signature, VerifyingKey};
+use ratahq_canonical::encode_hex;
 use ratahq_state::{CowMap, CowSet, Depth};
 use ratahq_store::{
     ContributionChainHead, ContributionProjectionFields, ContributionRecordKind,
@@ -3113,16 +3114,6 @@ fn valid_token_shape(token: &str) -> bool {
         && token[4..]
             .bytes()
             .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-}
-
-pub(crate) fn encode_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut output = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        output.push(char::from(HEX[usize::from(byte >> 4)]));
-        output.push(char::from(HEX[usize::from(byte & 0x0f)]));
-    }
-    output
 }
 
 fn decode_base64url(input: &str) -> Result<Vec<u8>, ClientAuthError> {

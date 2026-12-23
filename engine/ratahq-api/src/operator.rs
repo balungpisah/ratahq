@@ -604,7 +604,7 @@ async fn grouping_sign(runtime: &LoadedRuntime, path: &Path) -> Result<(), Strin
         content,
         content_digest: sha256_prefixed(&content_bytes),
         signature_sha256: sha256_prefixed(&signature),
-        signature_hex: crate::hex::encode(&signature),
+        signature_hex: ratahq_canonical::encode_hex(&signature),
     };
     let value =
         serde_json::to_value(&grouping).map_err(|_| "grouping wire does not encode".to_owned())?;
@@ -639,7 +639,7 @@ fn trust_release_sign(runtime: &LoadedRuntime, path: &Path) -> Result<(), String
         content,
         content_digest: sha256_prefixed(&content_bytes),
         signature_sha256: sha256_prefixed(&signature),
-        signature_hex: crate::hex::encode(&signature),
+        signature_hex: ratahq_canonical::encode_hex(&signature),
     };
     let value = serde_json::to_value(&release)
         .map_err(|_| "trust release wire does not encode".to_owned())?;
@@ -723,9 +723,14 @@ async fn roster_publish(runtime: LoadedRuntime, path: &Path) -> Result<(), Strin
         content,
         signature_sha256: sha256_prefixed(&signature),
     };
-    publish_continuity_roster(&store, &keys, wire, &crate::hex::encode(&signature))
-        .await
-        .map_err(|_| "continuity roster publication refused".to_owned())?;
+    publish_continuity_roster(
+        &store,
+        &keys,
+        wire,
+        &ratahq_canonical::encode_hex(&signature),
+    )
+    .await
+    .map_err(|_| "continuity roster publication refused".to_owned())?;
     print_receipt(serde_json::json!({
         "tenant_id": roster.tenant_id,
         "roster_version": roster.roster_version,
@@ -998,7 +1003,7 @@ mod tests {
         let bundle = json!({
             "tenant_id": TENANT,
             "records": [{
-                "signature_hex": crate::hex::encode(&signature),
+                "signature_hex": ratahq_canonical::encode_hex(&signature),
                 "provenance": {
                     "channel": "direct-observation",
                     "source_application_id": APPLICATION,
@@ -1058,7 +1063,7 @@ mod tests {
             json!(sha256_prefixed(&content_bytes));
         bundle["records"][0]["record"]["wire"]["signature_sha256"] =
             json!(sha256_prefixed(&signature));
-        bundle["records"][0]["signature_hex"] = json!(crate::hex::encode(&signature));
+        bundle["records"][0]["signature_hex"] = json!(ratahq_canonical::encode_hex(&signature));
         let file: EvidenceBundleFile = serde_json::from_value(bundle).unwrap();
         let record = file.records.into_iter().next().unwrap();
         assert!(
@@ -1177,7 +1182,7 @@ mod tests {
     #[test]
     fn decode_verifying_key_accepts_64_lowercase_hex() {
         let signing = signer();
-        let hex = crate::hex::encode(&signing.verifying_key().to_bytes());
+        let hex = ratahq_canonical::encode_hex(&signing.verifying_key().to_bytes());
         let decoded = decode_verifying_key(&hex).unwrap();
         assert_eq!(decoded, signing.verifying_key().to_bytes());
     }

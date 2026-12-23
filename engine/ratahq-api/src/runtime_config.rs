@@ -14,6 +14,7 @@ use std::{
 };
 
 use ratahq_api::security::ProblemTypeBase;
+use ratahq_canonical::sha256_hex;
 use ratahq_engine::OperatorPrincipal;
 use ratahq_identity::domain::HandleDerivationKey;
 use ratahq_service::{
@@ -29,7 +30,6 @@ use ratahq_tenancy::{
     record::{ApplicationRecordWire, TenantRecordWire},
 };
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 const CONFIG_MAX_BYTES: u64 = 32 * 1024;
 const CUSTODY_MAX_BYTES: u64 = 32 * 1024;
@@ -700,25 +700,7 @@ fn size_error(label: &'static str) -> RuntimeConfigError {
 }
 
 fn decode_secret(value: &str, label: &'static str) -> Result<[u8; 32], RuntimeConfigError> {
-    if value.len() != 64 {
-        return Err(secret_error(label));
-    }
-    let mut output = [0_u8; 32];
-    let (chunks, _) = value.as_bytes().as_chunks::<2>();
-    for (index, pair) in chunks.iter().enumerate() {
-        let high = decode_nibble(pair[0]).ok_or_else(|| secret_error(label))?;
-        let low = decode_nibble(pair[1]).ok_or_else(|| secret_error(label))?;
-        output[index] = (high << 4) | low;
-    }
-    Ok(output)
-}
-
-fn decode_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        _ => None,
-    }
+    ratahq_canonical::decode_hex_fixed(value).map_err(|_| secret_error(label))
 }
 
 fn secret_error(label: &'static str) -> RuntimeConfigError {
@@ -729,10 +711,6 @@ fn secret_error(label: &'static str) -> RuntimeConfigError {
         "authority integrity" => RuntimeConfigError::new("authority integrity key is invalid"),
         _ => RuntimeConfigError::new("custody secret is invalid"),
     }
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    crate::hex::encode(&Sha256::digest(bytes))
 }
 
 #[cfg(test)]

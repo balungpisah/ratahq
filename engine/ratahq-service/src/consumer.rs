@@ -25,7 +25,6 @@ mod subject_passkeys;
 mod trust;
 
 #[cfg(test)]
-pub(crate) use adjudication::case_embeds_subject as adjudication_case_embeds_subject;
 pub use adjudication::{
     CanonicalizePersonCommand, CloseResolutionCaseCommand, CompleteRecoveryCommand,
     CompromisePersonCommand, IdentityAdjudicationOutcome, IdentityPersonState,
