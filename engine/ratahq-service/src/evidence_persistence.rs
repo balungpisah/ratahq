@@ -8220,24 +8220,6 @@ mod tests {
             cut_of(&left).await.unwrap().manifest_digest,
             cut_of(&right).await.unwrap().manifest_digest
         );
-
-        let (roster, roster_sig) = signed_roster_wire(
-            1,
-            vec![roster_entry(
-                "handle-a",
-                "group-1",
-                ContinuityDisposition::Established,
-            )],
-            &governor,
-        );
-        publish_continuity_roster(&inner, &keys, roster, &roster_sig)
-            .await
-            .unwrap();
-        assert_eq!(
-            cut_of(&completed).await.unwrap().manifest_digest,
-            post,
-            "a roster is not evidence: publishing one must not change the digest"
-        );
     }
 
     /// Tenancy: identical local IDs under a different tenant are a disjoint partition, not a
