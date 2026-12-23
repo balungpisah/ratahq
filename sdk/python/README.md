@@ -29,11 +29,13 @@ opinion = client.get_trust_opinion({
     "subject": handle,
     "context_id": "marketplace-fulfillment",
     "view": "community",
-    "owner_presentation_grant_id": "grant-...",
+    "owner_presentation_grant_id": grant_id,  # from onboarding or your own grant registration
     "purpose": "living_record",
     "recipient": "app-consumer",
-    "period_starts_at_unix_seconds": 1700000000,
-    "period_ends_at_unix_seconds": 1800000000,
+    "period": {
+        "starts_at_unix_seconds": 1700000000,
+        "ends_at_unix_seconds": 1800000000,
+    },
 })
 ```
 

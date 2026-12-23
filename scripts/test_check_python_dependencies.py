@@ -4,7 +4,7 @@ import unittest
 
 from packaging.specifiers import InvalidSpecifier
 
-from check_python_dependencies import specifier_matches
+from check_python_dependencies import local_module_names, specifier_matches
 
 
 class SpecifierTests(unittest.TestCase):
@@ -26,6 +26,9 @@ class SpecifierTests(unittest.TestCase):
     def test_malformed_specifier_is_not_silently_accepted(self):
         with self.assertRaises(InvalidSpecifier):
             specifier_matches("4.26", "not-a-specifier")
+
+    def test_the_python_sdk_is_a_local_module(self):
+        self.assertIn("ratahq_consumer", local_module_names())
 
 
 if __name__ == "__main__":

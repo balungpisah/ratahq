@@ -40,8 +40,8 @@ Use this skill whenever integrating an application with **RataHQ** (Production C
 A workload credential file is JSON:
 ```json
 {
-  "client_id": "client-...",
-  "key_id": "key-...",
+  "client_id": "client-example",
+  "key_id": "key-example-1",
   "seed": "<43-char unpadded base64url 32-byte Ed25519 seed>"
 }
 ```
@@ -90,8 +90,7 @@ Zero-dependency ESM + TypeScript declarations using native `node:crypto` and `fe
 import {
   Credential,
   RatahqClient,
-  signEvidenceRecord,
-  signEvidenceTransition,
+  generateIdempotencyKey,
 } from "@ratahq/consumer-sdk";
 
 const credential = Credential.load("/run/secrets/ratahq-consumer.json"); // enforces 0600
@@ -104,9 +103,40 @@ const subject = enrolled.result.membership_handle; // 32 lowercase hex
 // 2. Fetch the application's derived platform handle (default anchor & verifier)
 const { result: { platform_handle } } = await client.getPlatformHandle();
 
-// 3. Submit signed platform evidence
-const signedRecord = signEvidenceRecord(credential, { /* canonical record fields */ });
-await client.submitEvidenceRecord(signedRecord);
+// 3. Submit platform evidence: pass the unsigned record, the client signs it
+await client.submitEvidenceRecord({
+  kind: "event",
+  content: {
+    event_id: "application-example:event-9c1d",
+    envelope: {
+      tenant_id: "tenant-example",
+      application_id: "application-example",
+      actor_handle: platform_handle, // the platform speaking as itself
+      idempotency_key: generateIdempotencyKey(),
+      key_epoch: 1,
+      contexts: [{
+        context_id: "marketplace-fulfillment",
+        vocabulary_pack_id: "community-vocabulary",
+        vocabulary_pack_version: 1,
+      }],
+      visibility: "purpose-bound-recipient",
+      portability: "portable-passport-evidence",
+      occurred_at: occurredAt,
+      expires_at: expiresAt,
+    },
+    subject_handle: subject,
+    room_id: "room-42",
+    event_type: "helpful-answer",
+    upstream_fact: "application-example:exchange-42",
+  },
+  provenance: {
+    channel: "consumer-declaration",
+    observation_opportunity_id: "room-42-session-7",
+  },
+  authority: { purposes: ["moderation"], conflicts: [], independence_dependencies: [] },
+  protected_references: [],
+  retention: "retained-until-expiry",
+});
 
 // 4. Read a contextual trust opinion (read-only POST, no Idempotency-Key)
 const opinion = await client.getTrustOpinion({
@@ -116,12 +146,11 @@ const opinion = await client.getTrustOpinion({
   owner_presentation_grant_id: grantId,
   purpose: "living_record",
   recipient: "app-consumer",
-  period_starts_at_unix_seconds: periodStart,
-  period_ends_at_unix_seconds: periodEnd,
+  period: { starts_at_unix_seconds: periodStart, ends_at_unix_seconds: periodEnd },
 });
 
 // ALWAYS check abstentions before reading any numeric values!
-if (opinion.abstentions && opinion.abstentions.length > 0) {
+if (opinion.result.abstentions.length > 0) {
   // Withheld — render explicit abstention reason, NEVER 0 or distrust
 }
 ```
@@ -151,10 +180,12 @@ opinion = client.get_trust_opinion({
     "owner_presentation_grant_id": grant_id,
     "purpose": "living_record",
     "recipient": "app-consumer",
-    "period_starts_at_unix_seconds": period_start,
-    "period_ends_at_unix_seconds": period_end,
+    "period": {
+        "starts_at_unix_seconds": period_start,
+        "ends_at_unix_seconds": period_end,
+    },
 })
-if opinion.get("abstentions"):
+if opinion["result"]["abstentions"]:
     # Handle withheld values explicitly; never coerce to 0
     ...
 ```
@@ -181,8 +212,10 @@ Pure OTP `:crypto` + `:json` + Mint streaming HTTP.
   "owner_presentation_grant_id" => grant_id,
   "purpose" => "living_record",
   "recipient" => "app-consumer",
-  "period_starts_at_unix_seconds" => period_start,
-  "period_ends_at_unix_seconds" => period_end
+  "period" => %{
+    "starts_at_unix_seconds" => period_start,
+    "ends_at_unix_seconds" => period_end
+  }
 })
 ```
 
@@ -191,14 +224,21 @@ Pure OTP `:crypto` + `:json` + Mint streaming HTTP.
 
 ```sh
 # Generate a 0600 workload credential
-ratahq-consumer key generate --client-id client-app --key-id key-1 --out consumer.json
+ratahq-consumer key generate --client-id client-app --key-id key-1 --output consumer.json
 
 # Submit typed claim / lifecycle / evidence / trust opinion
-ratahq-consumer submit-typed-claim ...
-ratahq-consumer submit-lifecycle-event ...
-ratahq-consumer sign-evidence-record ...
-ratahq-consumer submit-evidence-record ...
-ratahq-consumer get-passport-projection ...
+ratahq-consumer submit-typed-claim --base-url "$ORIGIN" --credential consumer.json \
+  --input claim.json --owner-presentation-grant-id "$GRANT_ID" --expected-participation-epoch 1
+ratahq-consumer submit-lifecycle-event --base-url "$ORIGIN" --credential consumer.json \
+  --input event.json --expected-participation-epoch 1
+ratahq-consumer sign-evidence-record --credential consumer.json --input record.json
+ratahq-consumer submit-evidence-record --base-url "$ORIGIN" --credential consumer.json \
+  --input record.json
+ratahq-consumer get-trust-opinion --base-url "$ORIGIN" --credential consumer.json \
+  --input opinion.json
+ratahq-consumer get-passport-projection --base-url "$ORIGIN" --credential consumer.json \
+  --subject "$MEMBERSHIP_HANDLE" --owner-presentation-grant-id "$GRANT_ID" \
+  --purpose living_record --recipient app-consumer --period-start 1700000000 --period-end 1800000000
 ```
 In Rust library code, use `ConsumerClient::{submit_typed_claim, submit_lifecycle_event, submit_evidence_record, submit_evidence_transition, get_trust_opinion, get_passport_projection, get_history}` and `sign_evidence_content` / `canonical_evidence_*_content`.
 
