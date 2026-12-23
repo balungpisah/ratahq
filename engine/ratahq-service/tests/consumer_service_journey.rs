@@ -776,6 +776,7 @@ async fn a_suspended_application_is_refused_until_it_is_reactivated() {
     );
     let row = |service: &PersistedService<InMemoryStore>| {
         service
+            .read_authority()
             .management_client_inventory(&manager, NOW)
             .unwrap()
             .clients
@@ -811,9 +812,12 @@ async fn a_suspended_application_is_refused_until_it_is_reactivated() {
     admit_claim_as(&mut service, &consumer, "claim-after", &subject).await;
 
     // The affected client reads both changes in its own history.
-    let history = service
-        .consumer_business_history(&consumer, BusinessHistoryRequest::default(), NOW)
-        .await
+    let reader = service.read_authority();
+    let prepared = reader
+        .prepare_consumer_business_history(&consumer, BusinessHistoryRequest::default(), NOW)
+        .unwrap();
+    let history = reader
+        .finalize_business_history_read(prepared.fetch().await, NOW)
         .unwrap();
     for kind in [
         ratahq_store::BusinessEventKind::ApplicationSuspended,
@@ -4522,6 +4526,87 @@ async fn ended_or_disabled_access_is_not_renewed() {
             ..
         })
     ));
+}
+
+/// A suspended application is not renewed, like disabled access, and nobody is asked to. Its end
+/// does not move, so once it is reactivated in time the same renewal succeeds.
+#[tokio::test]
+async fn a_suspended_applications_access_is_renewed_only_after_reactivation() {
+    const DAY: u64 = 24 * 60 * 60;
+    let (mut service, _) = onboarded_for(30 * DAY).await;
+    let manager = token(
+        &mut service,
+        MANAGEMENT_CLIENT,
+        "management-key",
+        11,
+        "renew-manager-suspended",
+        107,
+    )
+    .await;
+    let row = |service: &PersistedService<InMemoryStore>| {
+        service
+            .read_authority()
+            .management_client_inventory(&manager, NOW)
+            .unwrap()
+            .clients
+            .into_iter()
+            .find(|row| row.client_id == CONSUMER_CLIENT)
+            .unwrap()
+    };
+    let before = row(&service);
+    assert!(before.renewal_due);
+
+    service
+        .manage_application_lifecycle(
+            &manager,
+            application_command(
+                "renew-suspend",
+                CONSUMER_APPLICATION,
+                ApplicationLifecycleAction::Suspend,
+            ),
+            NOW,
+        )
+        .await
+        .unwrap();
+    let mut renew = lifecycle_command("renew-suspended", ClientLifecycleAction::RenewAccess);
+    renew.created_at_unix_seconds = NOW;
+    assert!(matches!(
+        service
+            .manage_client_lifecycle(&manager, renew.clone(), NOW)
+            .await,
+        Err(ServiceError::ConsumerRefused {
+            code: "access-renewal-refused",
+            ..
+        })
+    ));
+    let suspended = row(&service);
+    assert!(!suspended.renewal_due);
+    assert_eq!(
+        suspended.access_ends_at_unix_seconds,
+        before.access_ends_at_unix_seconds
+    );
+
+    service
+        .manage_application_lifecycle(
+            &manager,
+            application_command(
+                "renew-reactivate",
+                CONSUMER_APPLICATION,
+                ApplicationLifecycleAction::Reactivate,
+            ),
+            NOW,
+        )
+        .await
+        .unwrap();
+    assert!(row(&service).renewal_due);
+    let renewed = service
+        .manage_client_lifecycle(&manager, renew, NOW)
+        .await
+        .unwrap();
+    assert_eq!(
+        renewed.result.access_ends_at_unix_seconds,
+        Some(NOW + 365 * DAY)
+    );
 }
 
 /// The operator's own access is renewed on the server, year after year, under the rules of a

@@ -862,16 +862,27 @@ impl RataHqService {
         own: bool,
         now: u64,
     ) -> Result<(ClientStanding, u64), ServiceError> {
-        self.core
-            .client_authority()
-            .check_lifecycle_expectation(expectation)?;
-        let registration = self
-            .core
-            .client_authority()
+        let authority = self.core.client_authority();
+        // A renewal says itself that disabled access is not renewed; every other expectation is
+        // checked as for the other actions.
+        if authority
             .registration(&expectation.client_id)
-            .filter(|registration| registration.enabled)
-            .ok_or_else(|| renewal_refused("disabled access cannot be renewed"))?;
+            .is_some_and(|client| client.tenant_id == expectation.tenant_id && !client.enabled)
+        {
+            return Err(renewal_refused("disabled access cannot be renewed"));
+        }
+        authority.check_lifecycle_expectation(expectation)?;
+        let registration = authority
+            .registration(&expectation.client_id)
+            .ok_or(ClientAuthError::ContextMismatch)?;
         let application = ApplicationId::new(registration.application_id.clone())?;
+        if self.core.registry().lifecycle_state(&application)
+            == Some(ApplicationLifecycleState::Suspended)
+        {
+            return Err(renewal_refused(
+                "a suspended application must be reactivated before its access is renewed",
+            ));
+        }
         let term = self
             .core
             .access_term(registration, now)
@@ -924,10 +935,15 @@ impl ReadCore {
         now: u64,
     ) -> Option<AccessTerm> {
         let ends_at = self.access_ends_at(registration)?;
+        let application = ApplicationId::new(registration.application_id.clone()).ok()?;
+        let suspended = self.registry().lifecycle_state(&application)
+            == Some(ApplicationLifecycleState::Suspended);
         Some(AccessTerm {
             ends_at,
             // An adjudicator is renewed by its startup configuration, so nobody is asked to.
+            // A suspended application is reactivated first.
             renewal_due: registration.enabled
+                && !suspended
                 && !self
                     .client_authority()
                     .is_adjudication_client(&registration.client_id)
