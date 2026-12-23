@@ -252,6 +252,15 @@ fn evidence_transition_coordinate_row(
     })
 }
 
+/// Taken by a retried evidence write. Different tenants' writes conflict on shared index pages,
+/// not on each other's rows. Every evidence write locks this table before it writes anything:
+/// a record by its insert, a transition by `FOR UPDATE`, an erasure by its update, and a roster
+/// by [`ROSTER_LOCK`]. All of these conflict with `EXCLUSIVE`; plain reads do not.
+const RETRY_LOCK: &str = "LOCK TABLE evidence_records IN EXCLUSIVE MODE";
+
+/// A roster replacement writes no evidence record, but it appends to the same journal.
+const ROSTER_LOCK: &str = "LOCK TABLE evidence_records IN ROW SHARE MODE";
+
 impl EvidenceV2Store for PostgresStore {
     async fn put_evidence_record(
         &self,
@@ -264,7 +273,7 @@ impl EvidenceV2Store for PostgresStore {
         let envelope = envelope.clone();
 
         self.evidence_writer_handle()
-            .in_serializable_transaction(move |connection| {
+            .in_serializable_transaction(RETRY_LOCK, move |connection| {
                 let (digest, payload_sha256, envelope) =
                     (digest.clone(), payload_sha256.clone(), envelope.clone());
                 Box::pin(async move {
@@ -448,7 +457,7 @@ impl EvidenceV2Store for PostgresStore {
         let envelope = envelope.clone();
 
         self.evidence_writer_handle()
-            .in_serializable_transaction(move |connection| {
+            .in_serializable_transaction(RETRY_LOCK, move |connection| {
                 let (digest, payload_sha256, envelope) =
                     (digest.clone(), payload_sha256.clone(), envelope.clone());
                 Box::pin(async move {
@@ -652,7 +661,7 @@ impl EvidenceV2Store for PostgresStore {
         let request = request.clone();
 
         self.evidence_writer_handle()
-            .in_serializable_transaction(move |connection| {
+            .in_serializable_transaction(RETRY_LOCK, move |connection| {
                 let (tombstone_sha256, payload_sha256, request) = (
                     tombstone_sha256.clone(),
                     payload_sha256.clone(),
@@ -865,10 +874,11 @@ impl EvidenceV2Store for PostgresStore {
         let roster = roster.clone();
 
         self.evidence_writer_handle()
-            .in_serializable_transaction(move |connection| {
+            .in_serializable_transaction(RETRY_LOCK, move |connection| {
                 let (tenant_id, digest, roster) =
                     (tenant_id.clone(), digest.clone(), roster.clone());
                 Box::pin(async move {
+                    sqlx::query(ROSTER_LOCK).execute(&mut *connection).await?;
                     // The compare half of the compare-and-set, read inside the same SERIALIZABLE
                     // transaction as the write so no concurrent publisher can slip a revision in
                     // between the read and the replace — the unfenced read-compare-write this
