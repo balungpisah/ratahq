@@ -13,7 +13,7 @@
 #
 # Usage:
 #   scripts/development/rehearse-restore.sh --backup X.dump.age --manifest X.manifest.json \
-#       --identity ~/.config/sabrang/ratahq-backup.agekey --runtime-dir deploy/development/runtime \
+#       --identity <backup-identity> --runtime-dir deploy/development/runtime \
 #       [--image ratahq:development] [--postgres-image postgres:18.6-bookworm] [--record out.json]
 set -Eeuo pipefail
 umask 077

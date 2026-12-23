@@ -115,7 +115,9 @@ for a new member and `existing-unclaimed` for an existing member under a new key
 records a completed operation, not a second creation. Exact receipt replay emits no new event.
 Historical declared account keys remain reserved after departure or an ambiguous split. If no
 current membership resolves, the platform cannot enrol that account again in this step; no
-independent claim or platform rejoin ceremony is available yet.
+independent claim or platform rejoin ceremony is available yet. Decided 2026-12-23, not built:
+adding a person again after they left will need their consent
+([decisions](../../knowledge/passport/person-control-decisions-2026-12-23.md)).
 
 A newly enrolled member is **unclaimed**. That means the member is known to RataHQ through
 this platform only. Its evidence can count inside this application with a provisional budget;
@@ -183,14 +185,16 @@ control or an open uncertainty case earns a read-only `rights-recovery` session 
 ordinary one (never at compromised control). A sign-in by the account a leave fenced, while
 that membership is still `leaving`, earns only a `departure` session (so a lost leave response
 can still be closed); an ended membership earns none.
-Leave, close-departure, link, unlink, and recovery-codes enrolment need a **step-up** for exactly that action:
-`POST /subject/step-up` (`{route, action}`, `action` one of `leave | link | unlink | recovery-codes`, with
+Leave, close-departure, link, unlink, recovery-codes enrolment and creating a presentation
+grant (`POST /subject/grants`) need a **step-up** for exactly that action:
+`POST /subject/step-up` (`{route, action}`, `action` one of `leave | link | unlink | recovery-codes |
+create-grant`, with
 `x-csrf-token`) starts a sign-in with `prompt=login&max_age=0` bound to the live session; the
 callback requires `auth_time` present and no earlier than that start, answers
 `303 /me?stepup=<action>|failed` and rotates the session cookie. A step-up is **single use**
 and expires after 300 s (`GET /subject/session` shows `step_up_action` and
 `step_up_expires_at_unix_seconds`): the action it authorises consumes it — leave hands over a
-departure session without it, and link and unlink rotate the session (new cookie) without it —
+departure session without it, and link, unlink and creating a grant rotate the session (new cookie) without it —
 so a second action needs a new step-up.
 Without one the action is `401 subject-step-up-required`; the wrong session class is
 `403 subject-session-class-insufficient`. Close-departure is covered by a `leave` step-up; a
@@ -228,6 +232,8 @@ departure session steps up again with the account that left.
   unchanged as `after_claim_id` to read them. Confidential claims are shown to the
   person, marked `confidential: true`; they stay hidden from other platforms. It names no other
   person (no actor, witness or affected party), carries no canonical id, and is not journaled.
+  Decided 2026-12-23, not built: after a RataHQ sign-in the person will see all linked accounts
+  ([decisions](../../knowledge/passport/person-control-decisions-2026-12-23.md)).
 - `POST /subject/claims/{claim_id}/contest` (ordinary or rights session; `x-csrf-token`,
   `Idempotency-Key`; optional `{reason}`, at most 512 bytes) records a `Dispute` lifecycle event on
   a claim about this membership and returns the lifecycle receipt platforms get. A claim that is not
@@ -299,6 +305,10 @@ source requires its own standalone grant registered by that source application f
 same person's active membership handle, matching all presentation bindings. Identity linkage
 and source claim consent fields alone never authorize that selection. Membership and scope
 authorization are checked again before release.
+
+Decided 2026-12-23, not built: once a person agrees to share, a source application will not be able
+to stop it, and the other application will receive an opinion, never the claims. This selection
+works as described until then ([decisions](../../knowledge/passport/person-control-decisions-2026-12-23.md)).
 
 A response returns lossless `signals`, full-selection `counts_by_type`, and `next_cursor`.
 Active/final signals count as `active`; disputed signals remain visible and count only as
@@ -441,6 +451,10 @@ evidence-unavailable`, and the identical request may be retried. A deployment wi
 evidence custody for the tenant nor the evidence master
 ([evidence custody](#evidence-custody-is-derived)) refuses with
 `contextual-evidence-unconfigured`.
+
+Decided 2026-12-23, not built: another member's appeal will no longer lift a dispute. Only the
+person who filed it, or an independent reviewer, will make the record count again
+([decisions](../../knowledge/passport/person-control-decisions-2026-12-23.md)).
 
 ### The platform handle
 

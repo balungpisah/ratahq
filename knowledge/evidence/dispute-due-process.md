@@ -14,6 +14,8 @@ evidence_level: reasoned
 
 # Dispute due process
 
+> **2026-12-23.** Decided, not built: every disputed fact is set aside at once with a visible note, instead of case by case, and an independent reviewer decides. See [person control decisions](../passport/person-control-decisions-2026-12-23.md). No reviewer is named yet.
+
 Contestability is a process, not a warning label. A dispute may be filed by the subject, claimant, source, affected third party, or another party with declared standing. It identifies the challenged claim, grounds, requested remedy, supporting material, conflicts, and the filer's authority or relationship.
 
 Filing alone does not prove error and does not automatically erase, invalidate, or prominently stigmatize the claim. Interim treatment is proportional to credible risk: preserve a neutral “under review” state when relevant, restrict unsafe disclosure, narrow or pause a consequential interpretation when the unresolved issue could change it, and keep unrelated claims usable.

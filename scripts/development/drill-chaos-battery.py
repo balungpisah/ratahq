@@ -21,8 +21,8 @@ originals per local custody afterwards.
 
 Usage:
     scripts/development/drill-chaos-battery.py \
-        --ssh-target ratahq-dev-contabo-01 \
-        --edge-host ratahq.internal --resolve-ip 154.26.135.242 \
+        --ssh-target <ssh-host> \
+        --edge-host ratahq.internal --resolve-ip <public-ipv4> \
         --edge-ca /path/to/edge-root.crt \
         --credential /path/to/demo-credential.json \
         --bootstrap /path/to/bootstrap-summary.json \

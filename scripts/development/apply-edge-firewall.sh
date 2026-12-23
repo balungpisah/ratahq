@@ -12,9 +12,9 @@
 #              EDGE_FIREWALL_OPEN_OK. The allowlist file is not read and need not exist, so the
 #              unit, which always passes --allowlist, runs unchanged. Idempotent.
 #
-# compose.yaml publishes Caddy on 0.0.0.0:80/443 and [::]:80/443. On the Contabo host ufw is
-# inactive and INPUT accepts everything, so without this script only the provider's cloud firewall
-# keeps the edge off the internet. This script makes the host enforce the same boundary itself.
+# compose.yaml publishes Caddy on 0.0.0.0:80/443 and [::]:80/443. Without this script
+# only a provider's cloud firewall, if there is one, can keep the edge off the internet. This
+# script makes the host enforce the same boundary itself.
 #
 # It owns one chain per family, RATAHQ-EDGE, and hooks it first in:
 #   - DOCKER-USER (FORWARD): IPv4 edge traffic is DNATed to the Caddy container and never reaches

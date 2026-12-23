@@ -11,7 +11,8 @@
 # Usage (on the host): scripts/development/check-paging.sh [--compose-dir DIR]
 set -Eeuo pipefail
 
-compose_dir=/opt/sabrang/ratahq/deploy/development
+# Defaults to the Compose directory of this script's checkout.
+compose_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/deploy/development
 while [[ $# -gt 0 ]]; do
     case $1 in
         --compose-dir) compose_dir=$2; shift 2 ;;

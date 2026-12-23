@@ -252,6 +252,11 @@ Step E must also close the old paths, not only add the new one:
 The owner must do one thing for a real deployment: register RataHQ as an OAuth client at each
 provider (client id and secret). Tests use `engine/ratahq-test-idp`.
 
+**Owner decisions, 2026-12-23** (decided, not built): passkeys from the start, one page for all
+linked accounts, no product veto once the person agrees to share, an independent reviewer for
+disputes, and erasure on leaving. See
+[person control decisions](../../knowledge/passport/person-control-decisions-2026-12-23.md).
+
 ### Step F — hardening wave 3: the evidence store
 
 Evidence ledger as an incremental authenticated tenant view, paged store reads, per-scope cache key
@@ -287,6 +292,7 @@ trust cache and a cold open reads the whole tenant.
 
 ## 3. Decisions that stand (do not reopen without the owner)
 
+- 2026-12-23: the five [person control decisions](../../knowledge/passport/person-control-decisions-2026-12-23.md).
 - Clean cut is authorised everywhere; no customer exists. Commit and push are authorised; push when
   the full gate is green. Deploys and destructive host actions still need the owner's word.
 - The calculation is live, not offline. Trust math v2 is the specification; older knowledge cards
