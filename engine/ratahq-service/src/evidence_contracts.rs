@@ -27,7 +27,7 @@ use ratahq_tenancy::domain::{ApplicationId, TenantId};
 
 use crate::context_contracts::{
     ContextId, PortabilityDefault, RegisteredEventType, RegisteredPurposeId, RoomId,
-    VisibilityDefault, VocabularyPackId,
+    VisibilityDefault, VocabularyPackId, identifier_defect,
 };
 
 pub const TYPED_INTERACTION_EVENT_SCHEMA: &str = "ratahq-typed-interaction-event/1";

@@ -1055,6 +1055,7 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+    use crate::trust::parameters::default_trust_parameter_set;
 
     #[test]
     fn adversarial_suite_passes_under_defaults_and_is_deterministic() {

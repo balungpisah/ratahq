@@ -50,6 +50,7 @@ macro_rules! canonical_identifier {
         }
     };
 }
+pub(crate) use canonical_identifier;
 
 canonical_identifier!(
     /// One canonical human or acting subject inside the operator's population.

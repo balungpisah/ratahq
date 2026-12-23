@@ -100,7 +100,7 @@ use ratahq_store::{
 use ratahq_telemetry::metrics::{EVIDENCE_CUT_CACHE_HITS, EVIDENCE_CUT_CACHE_MISSES};
 use ratahq_tenancy::domain::{ApplicationId, TenantId};
 
-use crate::context_contracts::{RegisteredPurposeId, VisibilityDefault};
+use crate::context_contracts::RegisteredPurposeId;
 use crate::evidence_contracts::{
     AssessmentWire, BoundaryActionWire, DeliveryIdentity, DeliveryOutcome, EvidenceContractError,
     EvidenceEnvelope, EvidenceLifecycleTransitionWire, EvidenceRecordRef, IdempotencyKey,
@@ -966,7 +966,7 @@ impl EvidenceKeyRegistry {
                 let signature_bytes =
                     require_signature_binding(signature_hex, declared_signature_sha256)?;
                 let key = decode_hex_fixed::<32>(verifying_key_hex)
-                    .ok_or(EvidencePersistenceError::InvalidVerifyingKey)?;
+                    .map_err(|_| EvidencePersistenceError::InvalidVerifyingKey)?;
                 verify_strict(&key, content_bytes, &signature_bytes)
             }
         }
@@ -4547,7 +4547,8 @@ mod tests {
 
     use super::*;
     use crate::context_contracts::{
-        ContextId, PortabilityDefault, RegisteredEventType, RoomId, VocabularyPackId,
+        ContextId, PortabilityDefault, RegisteredEventType, RoomId, VisibilityDefault,
+        VocabularyPackId,
     };
     use crate::evidence_contracts::{
         EVIDENCE_LIFECYCLE_TRANSITION_SCHEMA, EventId, EvidenceContextRef,

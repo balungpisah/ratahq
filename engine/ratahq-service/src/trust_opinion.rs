@@ -958,7 +958,7 @@ impl TrustAreaCache {
         state
             .entries
             .retain(|cached, _| cached.scope != key.scope || cached.position() >= key.position());
-        if let Some(slot) = state.entries.get_mut(&key) {
+        if let Some(slot) = state.entries.get_mut(key) {
             slot.last_used = tick;
             return match &slot.state {
                 SlotState::Ready(area) => Next::Ready(Arc::clone(area)),

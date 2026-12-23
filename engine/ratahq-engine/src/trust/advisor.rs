@@ -20,7 +20,7 @@ use crate::{
         opinion::{Abstention, Band, Decimal, TrustOpinion},
         parameters::{
             DECIMAL_PLACES, MAX_PAIR_CAP, MAX_QUANTILE_SERIES_TERMS, PRIOR_WEIGHT_FLOOR_BITS,
-            TrustParameterSet, TrustParameters,
+            TrustParameterSet, TrustParameters, parameter_digest,
         },
         request::AreaRequest,
         signal::{AreaId, Dependency, JudgementOutcome},

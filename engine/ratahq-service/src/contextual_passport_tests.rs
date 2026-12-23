@@ -322,7 +322,7 @@ fn resign_grouping(governor: &SigningKey, value: &mut RoomInfluenceGrouping) {
     value.signature_hex = hex(&signature);
 }
 
-async fn cut(
+async fn open_cut(
     store: &InMemoryStore,
     keys: &EvidenceKeyRegistry,
     governor: &SigningKey,
@@ -424,7 +424,7 @@ async fn phase4_public_input_collection_and_lineage_boundaries_are_exact() {
     publish_continuity_roster(&store, &keys, r, &s)
         .await
         .unwrap();
-    let cut = cut(&store, &keys, &governor).await;
+    let cut = open_cut(&store, &keys, &governor).await;
     let params = || PassportDerivationParameterSet::build(parameters()).unwrap();
 
     let empty =
@@ -521,7 +521,7 @@ async fn malformed_declaration_is_refused_at_derivation_not_build() {
     publish_continuity_roster(&store, &keys, r, &s)
         .await
         .unwrap();
-    let cut = cut(&store, &keys, &governor).await;
+    let cut = open_cut(&store, &keys, &governor).await;
     let mut input = derivation_input();
     input.declarations.push(
         TrialEligibilityDeclaration::build(TrialEligibilityDeclarationContent {
@@ -729,7 +729,7 @@ async fn real_phase4_snapshot_drives_real_phase5_and_reopens_byte_identically() 
         .admit(submission(resolution_wire, hex(&resolution_sig), vec![]))
         .await
         .unwrap();
-    let cut = cut(&store, &keys, &governor).await;
+    let cut = open_cut(&store, &keys, &governor).await;
     let mut real_input = derivation_input();
     real_input.declarations.push(declaration);
     let snapshot = derive_reliability_snapshot_from_cut(
@@ -838,7 +838,7 @@ async fn real_phase4_snapshot_drives_real_phase5_and_reopens_byte_identically() 
         serde_json::to_vec(&serde_json::from_slice::<RoomModerationProjection>(&bytes).unwrap())
             .unwrap()
     );
-    let cut2 = cut(&store, &keys, &governor).await;
+    let cut2 = open_cut(&store, &keys, &governor).await;
     assert_eq!(cut.manifest_digest, cut2.manifest_digest);
     let snapshot2 = derive_reliability_snapshot_from_cut(
         &cut2,
@@ -920,7 +920,7 @@ async fn phase5_grouping_empty_duplicate_unsorted_and_identifier_boundaries_are_
     publish_continuity_roster(&store, &keys, r, &s)
         .await
         .unwrap();
-    let cut = cut(&store, &keys, &governor).await;
+    let cut = open_cut(&store, &keys, &governor).await;
     let room = room();
     let input = || RoomModerationProjectionInput {
         projection_epoch: 2,
