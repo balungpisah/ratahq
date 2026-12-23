@@ -485,7 +485,7 @@ A platform supplies a record this way:
    unbound signature is `evidence-signature-refused`; a disabled client's token no longer
    authorizes at all. The key is checked once more when the write holds the tenant's ledger, so a
    key rotated or a client disabled while the write waited refuses it the same way and nothing is
-   written. Operator-configured trusted signers are used only by the offline operator tool,
+   written. An application suspended while the write waited gets `application-not-active`. Operator-configured trusted signers are used only by the offline operator tool,
    through the same intake.
 4. The envelope's signed `idempotency_key` (a transition's `idempotency_key`) is the delivery key,
    and the `Idempotency-Key` header must equal it byte for byte, otherwise `400

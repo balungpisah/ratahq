@@ -19,9 +19,10 @@ use crate::{
     ServiceError,
     client_auth::{CLIENT_ASSERTION_TYPE, ClientAssertionRequest, TokenEntropy},
     consumer::{
-        ClientLifecycleAction, ClientLifecycleCommand, EvidenceRecordRequest,
-        EvidenceTransitionRequest, ManagementOnboardingCommand, SubmittedEvidenceRecord,
-        SubmittedProtectedReference, SubmittedProvenance,
+        ApplicationLifecycleAction, ApplicationLifecycleCommand, ClientLifecycleAction,
+        ClientLifecycleCommand, EvidenceRecordRequest, EvidenceTransitionRequest,
+        ManagementOnboardingCommand, SubmittedEvidenceRecord, SubmittedProtectedReference,
+        SubmittedProvenance,
     },
     context_contracts::{
         ContextId, PortabilityDefault, RegisteredEventType, RegisteredPurposeId, RoomId,
@@ -2029,6 +2030,94 @@ async fn a_key_rotated_or_disabled_while_the_write_waits_refuses_it() {
         .0,
         "evidence-signature-refused"
     );
+}
+
+/// An application suspended between authorization and the write refuses a record and an erasure
+/// with the refusal authorization gives, and stores neither. Both are taken after reactivation.
+#[tokio::test]
+async fn an_application_suspended_while_the_write_waits_refuses_it() {
+    let mut fixture = fixture().await;
+    let (one, two) = (fixture.members[0].clone(), fixture.members[1].clone());
+    let stored = submit(
+        &fixture,
+        &fixture.consumer,
+        assessment_request("stored-before", &one, &two, &key("stored-before")),
+    )
+    .await
+    .unwrap();
+    let erasure = transition_in(
+        CONSUMER_APPLICATION,
+        TransitionKind::Erasure,
+        "erase-waits",
+        &one,
+        stored.record.clone(),
+        &stored.content_digest,
+        &key("erase-waits"),
+        CONSUMER_SEED,
+    );
+    let record = assessment_request("record-waits", &one, &two, &key("record-waits"));
+    let reads = fixture.service.read_authority();
+    let waiting_record = reads
+        .prepare_evidence_record(&fixture.consumer, &wire_key(&record), record.clone(), NOW)
+        .unwrap();
+    let waiting_erasure = reads
+        .prepare_evidence_transition(
+            &fixture.consumer,
+            erasure.transition.content.idempotency_key.as_str(),
+            erasure.clone(),
+            NOW,
+        )
+        .unwrap();
+    let manager = fixture.manager.clone();
+    let command = |label: &str, action| ApplicationLifecycleCommand {
+        idempotency_key: key(label),
+        created_at_unix_seconds: NOW,
+        application_id: CONSUMER_APPLICATION.to_owned(),
+        action,
+    };
+    fixture
+        .service
+        .manage_application_lifecycle(
+            &manager,
+            command("suspend-mid-write", ApplicationLifecycleAction::Suspend),
+            NOW,
+        )
+        .await
+        .unwrap();
+
+    let refusals = [
+        waiting_record
+            .submit(fixture.service.read_authority_handle())
+            .await
+            .unwrap_err(),
+        waiting_erasure
+            .submit(fixture.service.read_authority_handle())
+            .await
+            .unwrap_err(),
+        submit(&fixture, &fixture.consumer, record.clone())
+            .await
+            .unwrap_err(),
+    ]
+    .map(code);
+    assert_eq!(refusals[0].0, "application-not-active");
+    assert!(
+        refusals.iter().all(|refusal| refusal == &refusals[0]),
+        "{refusals:?}"
+    );
+    let entries = fixture.store.list_evidence_records(TENANT).await.unwrap();
+    assert_eq!(entries.len(), 1);
+
+    fixture
+        .service
+        .manage_application_lifecycle(
+            &manager,
+            command("reactivate-after", ApplicationLifecycleAction::Reactivate),
+            NOW,
+        )
+        .await
+        .unwrap();
+    submit(&fixture, &fixture.consumer, record).await.unwrap();
+    transition(&fixture, erasure).await.unwrap();
 }
 
 /// Every identifier that names a ledger identity or lookup must sit in the application's

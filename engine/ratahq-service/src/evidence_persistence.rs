@@ -221,6 +221,8 @@ pub enum EvidencePersistenceError {
     KeyEpochMismatch,
     #[error("the signing client's key was rotated or disabled before the write; sign again")]
     SignerRetired,
+    #[error("registered application is not serving")]
+    ApplicationNotServing,
     #[error("a workload submission's provenance channel is consumer-declaration")]
     WorkloadChannelRefused,
     #[error("the erasure is stored, but the removals list could not record it")]
