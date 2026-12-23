@@ -710,10 +710,13 @@ async fn decide_registration(
         "registration-refuse"
     };
     let console = state.console();
-    let upstream = serde_json::json!({
+    let mut upstream = serde_json::json!({
         "created_at_unix_seconds": crate::console::now_unix_ms() / 1000,
-        "reason": parsed.reason,
     });
+    // The contract has no null reason: an approval without one leaves the field out.
+    if let Some(reason) = parsed.reason {
+        upstream["reason"] = reason.into();
+    }
     write(
         state,
         request_id,
