@@ -524,6 +524,15 @@ shell.{$DEVELOPMENT_DOMAIN} {
 		reverse_proxy ratahq:8890
 	}
 
+	@operator_application_lifecycle {
+		method POST
+		path_regexp operator_application_lifecycle ^/operator/applications/[^/]+/lifecycle$
+	}
+
+	handle @operator_application_lifecycle {
+		reverse_proxy ratahq:8890
+	}
+
 	@operator_lifecycle_operation {
 		method GET
 		path_regexp operator_lifecycle_operation ^/operator/client-lifecycle-operations/.+$

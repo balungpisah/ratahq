@@ -23,6 +23,10 @@ python3 scripts/check_gate_references.py >"$TEST_ROOT/references.out"
 grep -Fq 'GATE_REFERENCES_OK' "$TEST_ROOT/references.out"
 python3 scripts/test_check_gate_references.py >"$TEST_ROOT/references-tests.out" 2>&1
 
+# The proxy forwards exactly the routes that the API and shell routers serve.
+python3 scripts/development/check-edge-route-contract.py --static >"$TEST_ROOT/edge-routes.out"
+grep -Fxq 'DEVELOPMENT_EDGE_ROUTE_CONTRACT_STATIC_OK' "$TEST_ROOT/edge-routes.out"
+
 # The database privileges in the manifest, deployment template and process gate must agree.
 python3 scripts/check_contextual_passport.py --boundary >"$TEST_ROOT/boundary.out"
 grep -Fxq 'CONTEXTUAL_PASSPORT_BOUNDARY_OK' "$TEST_ROOT/boundary.out"

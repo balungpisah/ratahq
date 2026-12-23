@@ -100,9 +100,11 @@ All management paths, `/metrics`, unknown paths, and unsupported methods return 
 The edge accepts at most 1 MiB per request, emits no CORS headers, and does not enable request
 logging. A web browser must call a backend-for-frontend such as a consumer application's own
 backend or `ratahq-shell`; it must never hold a workload's private key or RataHQ bearer token.
-`../../scripts/development/check-edge-route-contract.sh` derives the API allowlist from
-`api/production-consumer-v1/openapi.json` and traverses disposable Caddy handlers with mock
-upstreams (Docker required). That mock sentinel is not T02 acceptance. Live policy checks and
+`../../scripts/development/check-edge-route-contract.sh` reads the routes from the API and shell
+routers and from `api/production-consumer-v1/openapi.json`, and refuses a route that the
+Caddyfile does not forward, or a rule that no route needs. With `--static` it stops there, and
+CI runs that part on every change. Without it, it also sends every route through disposable
+Caddy handlers to mock upstreams (Docker required). That mock sentinel is not T02 acceptance. Live policy checks and
 the real Caddy→API→shell journey run as part of the local smoke and T02 harness below.
 
 RataHQ has no host port. An operator can reach management through an SSH tunnel without
