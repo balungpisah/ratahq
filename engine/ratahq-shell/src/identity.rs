@@ -108,10 +108,6 @@ fn parse_body<T: for<'de> Deserialize<'de>>(
     Ok(parsed)
 }
 
-fn now_unix_seconds() -> u64 {
-    crate::console::now_unix_ms() / 1000
-}
-
 /// Run one adjudication write and journal it. A malformed-request refusal means the
 /// coordinates themselves were not acceptable: it journals only fixed placeholders, never what
 /// the operator typed.
@@ -178,6 +174,7 @@ pub async fn person(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ReasonBody {
+    created_at_unix_seconds: u64,
     reason_class: String,
     idempotency_key: String,
 }
@@ -197,7 +194,7 @@ pub async fn complete_recovery(
         Err(refusal) => return *refusal,
     };
     let upstream = serde_json::json!({
-        "created_at_unix_seconds": now_unix_seconds(),
+        "created_at_unix_seconds": parsed.created_at_unix_seconds,
         "reason_class": parsed.reason_class,
     });
     journaled(
@@ -251,6 +248,7 @@ pub async fn split_proposal(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DecisionBody {
+    created_at_unix_seconds: u64,
     reason_class: String,
     idempotency_key: String,
     #[serde(default)]
@@ -287,7 +285,7 @@ async fn decide(
         Err(refusal) => return *refusal,
     };
     let mut upstream = serde_json::json!({
-        "created_at_unix_seconds": now_unix_seconds(),
+        "created_at_unix_seconds": parsed.created_at_unix_seconds,
         "reason_class": parsed.reason_class,
     });
     if let Some(digest) = parsed.expected_payload_digest {

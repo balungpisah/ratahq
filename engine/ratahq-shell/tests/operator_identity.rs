@@ -256,8 +256,15 @@ async fn call(
 
 const RECOVERY: &str = "/operator/identity/persons/subject-one/recovery/complete";
 
+/// The page keeps one creation time for one write, so the shell forwards it unchanged.
+const CREATED_AT: u64 = 1_800_000_000;
+
 fn reason(reason_class: &str, key: &str) -> Value {
-    json!({"reason_class": reason_class, "idempotency_key": key})
+    json!({
+        "created_at_unix_seconds": CREATED_AT,
+        "reason_class": reason_class,
+        "idempotency_key": key,
+    })
 }
 
 /// Every identity route with a well-formed body, for the gate and 404 checks.
@@ -383,10 +390,7 @@ async fn every_identity_route_forwards_under_the_adjudicator_credential() {
             // The browser's key becomes the header; it never travels in the body.
             assert_eq!(key.as_deref(), Some(KEY), "{label}");
             assert!(body.get("idempotency_key").is_none(), "{label}");
-            assert!(
-                body["created_at_unix_seconds"].as_u64().unwrap() > 0,
-                "{label}"
-            );
+            assert_eq!(body["created_at_unix_seconds"], CREATED_AT, "{label}");
             assert_eq!(body["reason_class"], "review", "{label}");
         }
     }
