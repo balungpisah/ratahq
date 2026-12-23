@@ -12,7 +12,7 @@ use super::{
 };
 use crate::{
     error::ServiceError,
-    owner_grants::{GRANT_ROWS, StoredGrantIdentityBinding, StoredOwnerPresentationGrant},
+    owner_grants::{StoredGrantIdentityBinding, StoredOwnerPresentationGrant},
     service::{RataHqService, ReadCore},
 };
 
@@ -627,41 +627,29 @@ impl ReadCore {
         tenant_id: &str,
         application_id: &str,
         membership_handle: &str,
-    ) -> Result<SubjectGrantsView, ServiceError> {
-        let mut grants = Vec::new();
-        self.owner_grants()
-            .rows(|row| {
-                if row.collection == GRANT_ROWS
-                    && let Some(bytes) = row.value
-                    && let Ok(stored) =
-                        serde_json::from_slice::<StoredOwnerPresentationGrant>(&bytes)
-                    && stored.tenant_id == tenant_id
-                    && stored.application_id == application_id
-                    && stored.subject == membership_handle
-                {
-                    grants.push(OwnerPresentationGrantTerms {
-                        grant_id: stored.grant_id,
-                        subject: stored.subject,
-                        purpose: stored.purpose,
-                        recipient: stored.recipient,
-                        period_starts_at_unix_seconds: stored.period_start,
-                        period_ends_at_unix_seconds: stored.period_end,
-                        registered_at_unix_seconds: stored.registered_at_unix_seconds,
-                    });
-                }
+    ) -> SubjectGrantsView {
+        let grants = self
+            .owner_grants()
+            .membership_grants(tenant_id, application_id, membership_handle)
+            .map(|stored| OwnerPresentationGrantTerms {
+                grant_id: stored.grant_id.clone(),
+                subject: stored.subject.clone(),
+                purpose: stored.purpose,
+                recipient: stored.recipient.clone(),
+                period_starts_at_unix_seconds: stored.period_start,
+                period_ends_at_unix_seconds: stored.period_end,
+                registered_at_unix_seconds: stored.registered_at_unix_seconds,
             })
-            .map_err(|error| ServiceError::DurableStateUnreadable {
-                detail: error.to_string(),
-            })?;
+            .collect();
         let consent_revision = self.owner_grants().owner_grant_consent_revision(
             tenant_id,
             application_id,
             membership_handle,
         );
-        Ok(SubjectGrantsView {
+        SubjectGrantsView {
             consent_revision,
             grants,
-        })
+        }
     }
 
     pub(crate) fn prepare_subject_register_grant(

@@ -15,6 +15,8 @@ evidence_level: reasoned
 
 # Standing successor AI technical review policy
 
+> **Historical, 2026-12-24.** The code, fixtures, commands and evidence files this card names were removed from the repository together with the rejected candidate. They remain in git history up to commit `e7e885c`. No command below can be run from a current checkout.
+
 The repository owner requested this amendment on 2026-09-23 to make an AI agent eligible to perform and approve the technical review. Under the v7 review rule, a disclosed AI reviewer such as OpenAI Codex may satisfy the technical-review gate. The reviewer does not need an organization identity, endpoint, or exclusively controlled signing key. The owner delegates the review and accepts that reviewer identity and independence are not externally authenticated.
 
 This amendment changes reviewer eligibility and review evidence. It does not change a scientific verdict or waive an unresolved finding. A review passes only with an explicit `APPROVE` and zero unresolved Blockers and Majors. An AI reviewer must report defects even when they prevent approval. Editing this rule is not itself an approving review.

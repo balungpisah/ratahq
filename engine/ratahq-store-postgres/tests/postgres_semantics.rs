@@ -562,10 +562,11 @@ impl ratahq_store::ContributionLedgerStore for Witnessed {
         &self,
         operator: &ratahq_engine::OperatorPrincipal,
         scope_key: &str,
+        after: Option<ratahq_store::ContributionScopePosition>,
         limit: u16,
     ) -> Result<Vec<ratahq_store::StoredContributionRecord>, ratahq_store::StoreError> {
         self.store
-            .contribution_scope_claims(operator, scope_key, limit)
+            .contribution_scope_claims(operator, scope_key, after, limit)
             .await
     }
 

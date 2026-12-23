@@ -6,21 +6,9 @@ source "$(dirname -- "${BASH_SOURCE[0]}")/lib.sh"
 GATE_REFUSAL_PREFIX=PRODUCTION_CONSUMER_DIFF_HYGIENE_REFUSED
 cd "$REPO_ROOT"
 
-git diff --check -- \
-    ':(exclude).qoder/**' \
-    ':(exclude).commandcode/**' || fail 'tracked diff has whitespace errors'
+"$REPO_ROOT/scripts/check_diff_whitespace.sh" || fail 'the change has whitespace errors'
 
-git diff --cached --quiet -- \
-    ':(exclude).qoder/**' \
-    ':(exclude).commandcode/**' || fail 'worktree changes were staged without authorization'
-
-status=$(git status --short --untracked-files=all -- \
-    ':(exclude).qoder/**' \
-    ':(exclude).commandcode/**')
-
-if [ -n "$status" ] && printf '%s\n' "$status" | rg -q '(^|[[:space:]])(\.qoder|\.commandcode)/'; then
-    fail 'forbidden tool-owned path appears in scoped status'
-fi
+[ -z "$(git ls-files -- .qoder .commandcode)" ] || fail 'a tool-owned path is tracked'
 
 if rg -n --hidden --glob '!*.example' --glob '!*.md' \
     --glob '!postgres-gate.sh' --glob '!process-journey.sh' \

@@ -12,7 +12,7 @@ Evidence admission, lifecycle/erasure, roster publication and grouping signing u
 the custody-backed offline operator commands with the server stopped. The journey
 never reads a governor signing seed. Fixture evidence authors have their own keys
 explicitly established in the governed catalog; workload authentication is not
-human consent. Production propagation remains unauthorized.
+human consent. It does not request a trust opinion.
 
 Requires built API/consumer binaries, psql, an empty disposable PostgreSQL database,
 and Python cryptography. Runtime and migration roles may be separate.

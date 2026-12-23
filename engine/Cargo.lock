@@ -2256,7 +2256,6 @@ dependencies = [
  "http-body",
  "hyper",
  "hyper-util",
- "num-rational",
  "ratahq-api",
  "ratahq-contract",
  "ratahq-contract-conformance",
@@ -2389,7 +2388,6 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.20",
  "url",
- "uuid",
  "webauthn-rs",
 ]
 

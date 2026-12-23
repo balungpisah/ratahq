@@ -18,7 +18,7 @@ cd "$repository_root/engine"
 min_lines="${COVERAGE_MIN_LINES:-80}"
 
 if ! cargo llvm-cov --version >/dev/null 2>&1; then
-  cargo install cargo-llvm-cov
+  cargo install --locked --version 0.9.4 cargo-llvm-cov
 fi
 rustup component add llvm-tools-preview
 

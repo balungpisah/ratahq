@@ -3,7 +3,7 @@ at the end. Numbers in sections 4 and 9 are estimates until measured. -->
 
 # R8 design: authority as rows, change sets, keyed set digest
 
-All paths below are under `/Users/laptopdp/Developer/sabrang/ratahq/`. Nothing was built or run; every number in sections 4 and 9 is an estimate from reading the code and must be measured.
+All paths below are relative to the repository root. Nothing was built or run; every number in sections 4 and 9 is an estimate from reading the code and must be measured.
 
 ## 0. Summary of the design
 
@@ -600,11 +600,11 @@ About 4–6 rows per person. At 5–10 µs per row single-threaded, that is roug
 
 ### Critical Files for Implementation
 
-- `/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-service/src/service.rs`
-- `/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-service/src/persistence.rs`
-- `/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-identity/src/register.rs`
-- `/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-store/src/service.rs`
-- `/Users/laptopdp/Developer/sabrang/ratahq/engine/ratahq-store-postgres/src/service_operations.rs`
+- `engine/ratahq-service/src/service.rs`
+- `engine/ratahq-service/src/persistence.rs`
+- `engine/ratahq-identity/src/register.rs`
+- `engine/ratahq-store/src/service.rs`
+- `engine/ratahq-store-postgres/src/service_operations.rs`
 
 ## 11. Lead decisions on the open questions (2026-11-10)
 

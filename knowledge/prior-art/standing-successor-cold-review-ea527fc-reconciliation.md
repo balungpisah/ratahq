@@ -16,6 +16,8 @@ evidence_level: reasoned
 
 # Standing successor cold review ea527fc reconciliation
 
+> **Historical, 2026-12-24.** The code, fixtures, commands and evidence files this card names were removed from the repository together with the rejected candidate. They remain in git history up to commit `e7e885c`. No command below can be run from a current checkout.
+
 The independent review of exact target `ea527fcf2f92b37ceb5d5f130da2df97138fd276` returned **Not ready for held-out execution** with **6 Blocker, 6 Major, 1 Minor and 4 Note**. Its 195-line report is preserved verbatim at [standing successor cold review ea527fc](../references/ratahq-standing-successor-cold-review-ea527fc.md), SHA-256 `eec08c1089037060b8b140e3aecdea6085271a9c95ce771e9bc88f6cf5545bf7`, in review-evidence baseline `1c47688843375fb113e6713d561e01f76f52d4bb`.
 
 This register accepts the review and does not reinterpret the target as runnable. All Blockers and Majors remain unresolved prospective repair obligations. The correct terminal state for Stage 15 is execution refused, Pilot 1 still rejected, no propagation retained and production unauthorized.
