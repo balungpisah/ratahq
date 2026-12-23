@@ -111,7 +111,7 @@ reads one bounded JSON file, prints a receipt, and exits nonzero on refusal.
 
 ## Acceptance gate (Phase 1)
 
-On Contabo dev, over the established drill path: log in over TLS, confirm the session
+On the development host, over the established drill path: log in over TLS, confirm the session
 cookie flags, confirm the shell forwards real upstream refusals with exact codes
 (unapproved onboard `422 application-onboarding-not-approved`, repeat demo onboard `422
 application-onboarding-closed`), rotate the demo client's key to a fresh keypair and

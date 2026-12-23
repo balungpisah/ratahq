@@ -33,10 +33,17 @@ python3 scripts/check_production_review.py production-review-evidence.json >"$TE
 grep -Fq 'PRODUCTION DOCUMENTATION REVIEW: verified' "$TEST_ROOT/review.out"
 grep -Fq 'REVIEW BLOCKERS: 0' "$TEST_ROOT/review.out"
 
-if rg -n 'TODO|TBD|FIXME|placeholder|coming soon|fill this' "$BUNDLE" --glob '!**/references/**' >"$TEST_ROOT/placeholders.out"; then
+# git grep exits 1 for "nothing found"; any other failure means the search did not run.
+if git grep -nIE --untracked 'TODO|TBD|FIXME|placeholder|coming soon|fill this' -- "$BUNDLE" ':(exclude,glob)**/references/**' >"$TEST_ROOT/placeholders.out"; then
     echo 'unfinished placeholder language found' >&2
     cat "$TEST_ROOT/placeholders.out" >&2
     exit 1
+else
+    status=$?
+    if [ "$status" -ne 1 ]; then
+        echo "placeholder search failed: git grep exited $status" >&2
+        exit 1
+    fi
 fi
 
 git diff --check

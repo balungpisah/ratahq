@@ -5,6 +5,10 @@ by single-use invitation delivered by the application; (2) replace operator prov
 SubjectController grant with a narrow `IdentityProvisioner` role now; (3) PostgreSQL session
 store from P2. No deployment is authorized.
 
+> **2026-12-23.** The owner replaced two points of this plan: passkeys no longer come later (§6), and a
+> RataHQ sign-in shows all linked accounts (P3 review, decision 1). See
+> [person control decisions](../../knowledge/passport/person-control-decisions-2026-12-23.md). Decided, not built.
+
 Owner intent: a person can do the SubjectController identity actions themselves
 (`leave_application`, `close_departure`, `link_binding`, `unlink_binding`, `begin_recovery`),
 `complete_recovery` is done by an adjudicator who did not start it, and no operator or
@@ -245,7 +249,8 @@ revalidation with no extra plumbing.
   `rc1_<16-byte lookup>_<16-byte secret>` (128-bit secret from the OS CSPRNG), shown once.
   RataHQ stores an HMAC-SHA-256 verifier (custody domain `recovery-code-verifier`) with
   lookup → membership. Re-enrolling rotates the whole set. Passkeys (WebAuthn L3) come later,
-  as a second factor class.
+  as a second factor class. *(Replaced 2026-12-23: a passkey is needed from the start, before
+  linking, sharing, disputing or leaving. Decided, not built.)*
 - **Begin.** `POST /api/v1/subject/recovery/attempts {application, code}` is public,
   rate-limited and non-enumerating. A valid unused code consumes the whole set and issues a
   `rights-recovery` session. `begin_recovery` then runs with the subject-bound capability
@@ -317,6 +322,9 @@ The person can read their own record directly at `/me`, not only through a platf
    narrows "lists only the memberships the session's subject holds" above to that one
    membership. A consequence: a terminated membership issues no session, so its "terminated,
    no live projection" form is never reachable through this route; the response shape keeps it.
+   *(Replaced 2026-12-23 for a RataHQ sign-in: the person sees all linked accounts on one page,
+   and facts open only after a fresh check. It still holds for a sign-in through an application.
+   Decided, not built.)*
 2. **Confidential claims are shown to the person themself**, marked `confidential: true`.
    Confidential still means hidden from other platforms; nothing else changes.
 

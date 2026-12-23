@@ -30,7 +30,7 @@ incompatibility abort the deployment and keep the old binary and old database to
 That protects customer data. There is none. The only durable content today is development
 onboarding (`client-development`, `client-second-development`) and throwaway load-test rows —
 6,208 token requests of which 6,169 were rate-limited. Nothing there is worth a migration path,
-and carrying one has a real cost: it is why `sabrang-dev-01` is still running an image that
+and carrying one has a real cost: it is why the development host is still running an image that
 predates `/api/v1/contribution/typed-claims` (`51f5de7`, 2026-09-04) and answers 404 to every
 contribution write.
 
@@ -92,7 +92,7 @@ sudo mv ../../ratahq-init-tmp/runtime ./runtime && sudo rmdir ../../ratahq-init-
 #         listen_address            = 0.0.0.0:8791
 # 7. Ownership: the service user is 65532 and reads the two secrets; the operator owns
 #    the rest. The directory must stay traversable so `compose cp` can publish the cert.
-sudo chown sabrang:sabrang runtime && sudo chmod 0755 runtime
+sudo chown "$(id -u):$(id -g)" runtime && sudo chmod 0755 runtime
 sudo chown 65532:65532 runtime/custody.json runtime/management-bootstrap.json
 sudo chmod 0400          runtime/custody.json runtime/management-bootstrap.json
 sudo chmod 0600          runtime/demo-credential.json runtime/manager-credential.json runtime/bootstrap-summary.json
@@ -130,7 +130,7 @@ in `.env` before step 1: Compose parses the whole file on every command, not onl
 
 ## Record what you deployed
 
-The host had no revision marker at all before 2026-09-07: `/opt/sabrang/ratahq` was a
+The host had no revision marker at all before 2026-09-07: the deployed tree was a
 hand-copied tree, so nothing could say what was running, and it silently drifted five days
 behind the tested revision. Ship the tree from a known commit and leave the marker behind:
 
@@ -138,16 +138,16 @@ behind the tested revision. Ship the tree from a known commit and leave the mark
 # From the repository, on your workstation. git archive ships exactly the committed tree,
 # so local scratch files and build output never reach the host.
 git rev-parse HEAD
-git archive --format=tar HEAD | ssh <host> 'tar x -C /opt/sabrang/ratahq-new'
+git archive --format=tar HEAD | ssh <host> 'tar x -C <new-checkout>'
 
 # On the host, from the deployment directory, once the stack is up. The tree has no .git, so pass
-# the commit you archived. It writes /opt/sabrang/ratahq/DEPLOYED-REVISION: the commit and time
+# the commit you archived. It writes <checkout>/DEPLOYED-REVISION: the commit and time
 # (first two lines, as before), the sha256 of every tracked deployment file, and every service's
 # resolved and running image. It refuses, writing nothing, if a container runs anything else.
 ../../scripts/development/record-deployment.sh --revision <commit>
 
 # Back on the workstation: the host's files must equal the files at that commit.
-ssh <host> cat /opt/sabrang/ratahq/DEPLOYED-REVISION > deployed-revision.txt
+ssh <host> cat <checkout>/DEPLOYED-REVISION > deployed-revision.txt
 scripts/development/verify-deployment-record.sh deployed-revision.txt   # DEPLOYMENT_RECORD_MATCHES
 ```
 
@@ -216,20 +216,20 @@ DEVELOPMENT_EDGE_CA=runtime/edge-root.crt \
 
 Check the firewall in the same pass. On 2026-09-07 the edge was open to the internet for five
 days while four documents said it was not; the check exists so the documents and the host agree.
-Since 2026-09-24 the development edge on the Contabo host is open to the internet by owner
+Since 2026-09-24 the development edge is open to the internet by owner
 decision (host edge policy `open`; authentication is the boundary, management routes stay 404 at
 the edge, and the demo shell workbench `shell.ratahq.internal` is reachable too, behind its
 per-client rate limit only):
 
 ```sh
 sudo python3 scripts/development/check-firewall-posture.py --host                     # on the host: EDGE_FIREWALL_POSTURE_OK policy=open
-python3 scripts/development/check-firewall-posture.py --expect-open 154.26.135.242 2407:3640:2268:1319::1  # from any machine: EDGE_OPEN_OK
+python3 scripts/development/check-firewall-posture.py --expect-open <public-ipv4> <public-ipv6>  # from any machine: EDGE_OPEN_OK
 ```
 
 Under the `allowlist` policy the probes are instead:
 
 ```sh
-python3 scripts/development/check-firewall-posture.py --firewall sabrang-development   # Hetzner cloud firewall
+python3 scripts/development/check-firewall-posture.py --firewall sabrang-development   # cloud firewall, needs hcloud
 sudo python3 scripts/development/check-firewall-posture.py --host                     # on the host: allowlist chain, policy=allowlist
 python3 scripts/development/check-firewall-posture.py --expect-closed <public-ipv4> <public-ipv6>  # from an unlisted machine
 ```
@@ -238,8 +238,8 @@ The host layer is `apply-edge-firewall.sh` with `ratahq-edge-firewall.service`, 
 `RATAHQ_EDGE_POLICY` in `/etc/ratahq/edge-firewall.env` (`deploy/development/README.md`, "Host
 edge firewall", which also gives how to switch policies and the rollback order).
 
-On the Contabo host, `EDGE_FIREWALL_POSTURE_OK policy=open` and `EDGE_OPEN_OK` (or, under the
-allowlist policy, `EDGE_FIREWALL_POSTURE_OK policy=allowlist`, `EDGE_CLOSED_OK` and, on Hetzner,
+On the deployment host, `EDGE_FIREWALL_POSTURE_OK policy=open` and `EDGE_OPEN_OK` (or, under the
+allowlist policy, `EDGE_FIREWALL_POSTURE_OK policy=allowlist`, `EDGE_CLOSED_OK` and, with a cloud firewall,
 `FIREWALL_POSTURE_OK`) and `DEPLOYED_CONTRACT_OK` together mean the deployed image really
 serves the current public contract, management stays unreachable, and the edge exposure matches the
 selected policy. Anything else names which layer is wrong: `API_STALE` is a stale
