@@ -18,8 +18,8 @@ use crate::{
     },
     trust_opinion::{
         AreaKey, AreaScope, CachedArea, ParameterSource, TRUST_OPINION_METHOD_ID, TrustAbstention,
-        TrustLineage, TrustOpinionAnswer, TrustOpinionRequest, ViewRequest, build_area,
-        evaluation_time, opinion,
+        TrustComputeError, TrustLineage, TrustOpinionAnswer, TrustOpinionRequest, ViewRequest,
+        build_area, evaluation_time, opinion,
     },
     trust_release::TRUST_DEFAULTS_ID,
 };
@@ -197,11 +197,19 @@ async fn answer<S: Store>(
             let cut = Arc::clone(&cut);
             let application = parts.application.clone();
             let context = parts.context.clone();
-            let sources = Arc::new(
-                compute_trust(move || area_sources(&cut.records, &application, &context))
-                    .await
-                    .map_err(compute_refused)?,
-            );
+            let governance = Arc::clone(&governance);
+            let sources = compute_trust(move || {
+                area_sources(
+                    &cut.records,
+                    &application,
+                    &context,
+                    &governance.parameters().set().area_mapping,
+                )
+            })
+            .await
+            .map_err(compute_refused)?
+            .map_err(TrustComputeError::from)?;
+            let sources = Arc::new(sources);
             parts
                 .areas
                 .keep_sources(sources_scope, head, Arc::clone(&sources));

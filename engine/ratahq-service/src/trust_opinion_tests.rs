@@ -343,15 +343,24 @@ async fn restart_with(
 
 /// Suspends the membership of scenario role `role`: it is no longer admitted.
 async fn suspend(fixture: &mut Fixture, role: &str) {
+    transition(
+        fixture,
+        role,
+        ratahq_identity::MembershipTransition::Suspend,
+    )
+    .await;
+}
+
+async fn transition(
+    fixture: &mut Fixture,
+    role: &str,
+    transition: ratahq_identity::MembershipTransition,
+) {
     let membership = fixture.memberships[role].clone();
     fixture
         .service
         .commit(|owner| {
-            owner.transition_identity_membership(
-                &membership,
-                ratahq_identity::MembershipTransition::Suspend,
-                "trust-opinion-test",
-            )
+            owner.transition_identity_membership(&membership, transition, "trust-opinion-test")
         })
         .await
         .unwrap();
@@ -1846,6 +1855,103 @@ async fn a_source_that_leaves_between_two_reads_stops_counting() {
         2,
         "admission is part of the cache key"
     );
+}
+
+/// A source is checked in every context the release maps into the served one. The answer without
+/// a suspended source is the answer from before that source reported: every other number, count
+/// and explanation is the same, and reactivation restores the exact earlier answer.
+#[tokio::test]
+async fn a_suspended_source_in_a_mapped_context_stops_counting_and_nothing_else_changes() {
+    const MAPPED: &str = "context-mapped";
+    let mapped_record = |id: &str, actor: &str, subject: &str| {
+        let mut content = match assessment(
+            id,
+            actor,
+            subject,
+            AssessmentMeaning::InferredCapability,
+            AssessmentDirection::Favorable,
+            NOW - 100,
+        )
+        .record
+        {
+            SubmittedEvidenceRecord::Assessment { wire } => wire.content,
+            other => panic!("expected an assessment, got {other:?}"),
+        };
+        content.envelope.contexts = BTreeSet::from([EvidenceContextRef {
+            context_id: ContextId::new(MAPPED).unwrap(),
+            vocabulary_pack_id: VocabularyPackId::new("vocabulary-1").unwrap(),
+            vocabulary_pack_version: 1,
+        }]);
+        let (signature_sha256, content_digest, signature_hex) = sign(&content);
+        submission(
+            SubmittedEvidenceRecord::Assessment {
+                wire: AssessmentWire {
+                    schema_version: ASSESSMENT_SCHEMA.to_owned(),
+                    content,
+                    signature_sha256,
+                    content_digest,
+                },
+            },
+            signature_hex,
+        )
+    };
+    let fixture = served().await;
+    let mut parameters = parameter_set();
+    parameters
+        .area_mapping
+        .push(ratahq_engine::trust::parameters::AreaMapping {
+            from: crate::trust_evidence::engine_area_id(&ContextId::new(MAPPED).unwrap()).unwrap(),
+            to: crate::trust_evidence::engine_area_id(&ContextId::new(CONTEXT).unwrap()).unwrap(),
+            factor: Rational::new(1, 2),
+        });
+    let release = release_with(&fixture, WINDOW, parameters);
+    let mut fixture = restart(fixture, vec![release]).await;
+    let (referee, other, target) = (
+        fixture.members.referee.clone(),
+        fixture.members.other.clone(),
+        fixture.members.target.clone(),
+    );
+    // The two views; the journal head is the only field that may differ between equal answers.
+    async fn both(fixture: &Fixture) -> [TrustOpinionAnswer; 2] {
+        let anchor = fixture.members.anchor.clone();
+        let mut answers = [
+            read(fixture, community(fixture)).await.unwrap(),
+            read(
+                fixture,
+                request(fixture, TrustOpinionView::Personal, Some(&anchor)),
+            )
+            .await
+            .unwrap(),
+        ];
+        for answer in &mut answers {
+            assert!(answer.lineage.evidence_journal_head.take().is_some());
+        }
+        answers
+    }
+
+    submit(&fixture, mapped_record("m-r-t", &referee, &target)).await;
+    let without = both(&fixture).await;
+    submit(&fixture, mapped_record("m-x-t", &other, &target)).await;
+    let with = both(&fixture).await;
+    for (with, without) in with.iter().zip(&without) {
+        assert_ne!(
+            with.favourable, without.favourable,
+            "the mapped report counts"
+        );
+        assert_eq!(with.contributing_referees, Some(2));
+        assert_eq!(without.contributing_referees, Some(1));
+    }
+
+    suspend(&mut fixture, "other").await;
+    assert_eq!(both(&fixture).await, without);
+
+    transition(
+        &mut fixture,
+        "other",
+        ratahq_identity::MembershipTransition::Reactivate,
+    )
+    .await;
+    assert_eq!(both(&fixture).await, with);
 }
 
 async fn prepared_and_fetched(
