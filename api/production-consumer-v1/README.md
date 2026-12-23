@@ -315,8 +315,8 @@ not the person has an account there, and whatever grants exist. Membership and s
 authorization are checked again before release.
 
 Decided 2026-12-23, not built: once a person agrees to share, a source application will not be able
-to stop it, and the other application will receive an opinion, never the claims. This selection
-works as described until then ([decisions](../../knowledge/passport/person-control-decisions-2026-12-23.md)).
+to stop it, and the other application will receive an opinion, never the claims. Until sharing is
+published, this selection is refused ([decisions](../../knowledge/passport/person-control-decisions-2026-12-23.md)).
 
 A response returns lossless `signals`, full-selection `counts_by_type`, and `next_cursor`.
 Active/final signals count as `active`; disputed signals remain visible and count only as
