@@ -54,6 +54,10 @@ pub(crate) const CONTAINER_GENESIS_PATH: &str = "/run/config/ratahq/genesis-plan
 pub(crate) const CONTAINER_MANAGEMENT_BOOTSTRAP_PATH: &str =
     "/run/secrets/ratahq/management-bootstrap.json";
 
+pub(crate) const CONTAINER_REMOVALS_PATH: &str = "/var/lib/ratahq/removals/removals.jsonl";
+
+const REMOVALS_DIRECTORY: &str = "removals";
+const REMOVALS_FILE: &str = "removals.jsonl";
 const RUNTIME_FILE: &str = "runtime.json";
 const GENESIS_FILE: &str = "genesis-plan.json";
 const MANAGEMENT_BOOTSTRAP_FILE: &str = "management-bootstrap.json";
@@ -446,6 +450,11 @@ pub(crate) fn initialize(options: InitOptions) -> Result<BootstrapSummary, Boots
             directory.join(MANAGEMENT_BOOTSTRAP_FILE),
         )
     };
+    let removals_path = if options.container_paths {
+        PathBuf::from(CONTAINER_REMOVALS_PATH)
+    } else {
+        directory.join(REMOVALS_DIRECTORY).join(REMOVALS_FILE)
+    };
     let runtime = RuntimeConfigFile::for_local_bootstrap(
         listen_address,
         public_origin.clone(),
@@ -456,6 +465,7 @@ pub(crate) fn initialize(options: InitOptions) -> Result<BootstrapSummary, Boots
             genesis_plan: GenesisReference::pinned(genesis_path, &genesis_bytes, attempt),
             management_bootstrap: FileReference::pinned(management_path, &management_bytes),
         },
+        removals_path,
     );
     let runtime_bytes = json_bytes(&runtime)?;
     let summary = BootstrapSummary {
@@ -521,6 +531,7 @@ pub(crate) fn initialize(options: InitOptions) -> Result<BootstrapSummary, Boots
     for (name, bytes) in adjudicator_credential_files {
         owned.write_private(&name, &bytes)?;
     }
+    owned.create_removals_directory()?;
     owned.finish()?;
     Ok(summary)
 }
@@ -881,6 +892,12 @@ impl OwnedDirectory {
             .map_err(|_| BootstrapError::new("bootstrap file could not be written"))
     }
 
+    /// The first start creates the removals list in it.
+    fn create_removals_directory(&self) -> Result<(), BootstrapError> {
+        create_private_directory(&self.staging.join(REMOVALS_DIRECTORY))
+            .map_err(|_| BootstrapError::new("bootstrap directory could not be created"))
+    }
+
     fn finish(mut self) -> Result<(), BootstrapError> {
         File::open(&self.staging)
             .and_then(|directory| directory.sync_all())
@@ -911,6 +928,7 @@ impl Drop for OwnedDirectory {
         for path in self.files.iter().rev() {
             let _ = fs::remove_file(path);
         }
+        let _ = fs::remove_dir(self.staging.join(REMOVALS_DIRECTORY));
         let _ = fs::remove_dir(&self.staging);
         let _ = fs::remove_dir(&self.target);
     }

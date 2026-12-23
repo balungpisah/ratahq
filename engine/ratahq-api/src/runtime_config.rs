@@ -74,7 +74,8 @@ pub(crate) struct LoadedRuntime {
     /// The separately accountable identity adjudicators installed after management (empty
     /// when none is configured).
     pub adjudication_bootstrap: Vec<InitialAdjudicationAuthority>,
-    /// The removals list, kept apart from the database backups; `None` keeps none.
+    /// The removals list, kept apart from the database backups. `None` only when the
+    /// configuration set `development_without_removals_list`.
     pub removals_file: Option<PathBuf>,
 }
 
@@ -99,9 +100,13 @@ pub(crate) struct RuntimeConfigFile {
     pub(crate) contextual_evidence: ratahq_service::ContextualEvidenceCatalog,
     /// Absolute path of the removals list: every departure and erasure, applied again after a
     /// restore before the service opens. Its directory must be writable and must not be part of
-    /// the database backups. Absent means no list is kept, and a restore can undo a removal.
+    /// the database backups. Required unless the next field is set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) removals_file: Option<PathBuf>,
+    /// For a development setup without real people only: run without a removals list, so that a
+    /// restore can undo a removal.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) development_without_removals_list: bool,
 }
 pub(crate) struct BootstrapReferences {
     pub(crate) custody_bundle: FileReference,
@@ -116,6 +121,7 @@ impl RuntimeConfigFile {
         operator_id: String,
         instance_id: String,
         references: BootstrapReferences,
+        removals_file: PathBuf,
     ) -> Self {
         Self {
             config_version: 1,
@@ -130,7 +136,8 @@ impl RuntimeConfigFile {
             max_request_bytes: MAX_REQUEST_BYTES,
             shutdown_grace_seconds: 10,
             contextual_evidence: ratahq_service::ContextualEvidenceCatalog::default(),
-            removals_file: None,
+            removals_file: Some(removals_file),
+            development_without_removals_list: false,
         }
     }
 }
@@ -601,16 +608,20 @@ fn validate_config(config: &RuntimeConfigFile) -> Result<(), RuntimeConfigError>
         "genesis plan",
     )?;
     check_reference(&config.management_bootstrap, "management bootstrap")?;
-    if config
-        .removals_file
-        .as_ref()
-        .is_some_and(|path| !path.is_absolute())
-    {
-        return Err(RuntimeConfigError::new(
+    match (
+        &config.removals_file,
+        config.development_without_removals_list,
+    ) {
+        (Some(path), false) if path.is_absolute() => Ok(()),
+        (Some(_), false) => Err(RuntimeConfigError::new(
             "removals_file path must be absolute",
-        ));
+        )),
+        (None, true) => Ok(()),
+        (None, false) => Err(RuntimeConfigError::new("removals_file is required")),
+        (Some(_), true) => Err(RuntimeConfigError::new(
+            "removals_file and development_without_removals_list exclude each other",
+        )),
     }
-    Ok(())
 }
 
 fn check_reference(
@@ -865,6 +876,39 @@ mod tests {
                 0o600
             );
         }
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn a_configuration_names_a_removals_list_or_opts_out_for_development() {
+        let directory = temporary_directory("removals");
+        initialize(&directory, false);
+        let path = directory.join("runtime.json");
+        let original: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let load_with = |file: Option<&str>, opt_out: bool| {
+            let mut runtime = original.clone();
+            let fields = runtime.as_object_mut().unwrap();
+            fields.remove("removals_file");
+            if let Some(file) = file {
+                fields.insert("removals_file".to_owned(), file.into());
+            }
+            if opt_out {
+                fields.insert("development_without_removals_list".to_owned(), true.into());
+            }
+            std::fs::write(&path, serde_json::to_vec(&runtime).unwrap()).unwrap();
+            load(&path, "postgres://unused.invalid/ratahq".to_owned())
+                .map(|loaded| loaded.removals_file)
+                .map_err(|error| error.to_string())
+        };
+        assert_eq!(load_with(Some("/list"), false), Ok(Some("/list".into())));
+        assert_eq!(load_with(None, true), Ok(None));
+        assert_eq!(
+            load_with(None, false),
+            Err("removals_file is required".to_owned())
+        );
+        assert!(load_with(Some("list"), false).is_err());
+        assert!(load_with(Some("/list"), true).is_err());
         std::fs::remove_dir_all(directory).unwrap();
     }
 

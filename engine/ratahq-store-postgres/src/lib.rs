@@ -18,10 +18,10 @@
 //! - Immutable-record conflicts are decided by reading the existing row and comparing, never
 //!   by `ON CONFLICT DO UPDATE`: an upsert would silently destroy the conflict the contract
 //!   requires be reported.
-//! - Journal coordinates are not PostgreSQL sequences: each tenant's gapless `tenant_sequence`
-//!   and the store-wide `"sequence"` order are assigned inside the writing transaction; see
-//!   [`migrations/0001_schema.sql`](../migrations) and `0005_tenant_journal_streams.sql`.
-//! - Sealed service bytes and opaque evidence payloads live in `bytea`, byte-transparent; their
+//! - The journal coordinate is not a PostgreSQL sequence: each tenant's gapless
+//!   `tenant_sequence` is assigned inside the writing transaction; see
+//!   [`migrations/0001_schema.sql`](../migrations).
+//! - Signed head bytes and opaque evidence payloads live in `bytea`, byte-transparent; their
 //!   detached `sha256` witnesses are re-derived on every read.
 //!
 //! # Projection parity tests
@@ -110,8 +110,8 @@
 //! timeout (SQLSTATE 57014, 55P03 or 25P03) is not retried by the adapter; inside a write
 //! transaction it is raised before `COMMIT` and so is [`StoreError::NotCommitted`].
 //!
-//! A runtime store holds two pools built from the same options: a serving pool for concurrent
-//! reads and a small writer pool for mutating transactions, mutation pre-read probes,
+//! A runtime store holds three pools built from the same options: a serving pool for concurrent
+//! reads, an evidence writer pool, and a small writer pool for mutating transactions, mutation pre-read probes,
 //! snapshot/receipt readback, and public registration status writes. Serving-pool
 //! saturation cannot consume writer connections; writer-side users still compete.
 //!
@@ -142,10 +142,9 @@ mod transaction;
 #[cfg(test)]
 mod tests;
 
-pub use crate::connection::PostgresPoolConfig;
 use crate::connection::{
-    PoolPurpose, audit_runtime_pool, connect_pool, connect_pool_with_limit, probe_writable_primary,
-    run_migrations, verify_runtime_migrations,
+    PoolPurpose, audit_runtime_pool, connect_pool, probe_writable_primary, run_migrations,
+    verify_runtime_migrations,
 };
 use ratahq_store::StoreError;
 use sqlx::postgres::PgConnectOptions;
@@ -212,15 +211,7 @@ impl PostgresStore {
     pub async fn connect_runtime_with_options(
         options: PgConnectOptions,
     ) -> Result<Self, StoreError> {
-        Self::connect_runtime_with_pool_config(options, PostgresPoolConfig::default()).await
-    }
-
-    /// Connect for normal serving with explicit pool size ceilings.
-    pub async fn connect_runtime_with_pool_config(
-        options: PgConnectOptions,
-        pool_config: PostgresPoolConfig,
-    ) -> Result<Self, StoreError> {
-        let store = Self::connect_serving_pools_with_config(options, pool_config).await?;
+        let store = Self::connect_serving_pools(options).await?;
         if let Err(error) = verify_runtime_migrations(&store.pool).await {
             store.close().await;
             return Err(error);
@@ -234,50 +225,22 @@ impl PostgresStore {
     /// conveniently — principally tests, which pin a per-run `search_path`. It leaks the
     /// SQLx type deliberately rather than reimplementing a URL parser.
     pub async fn connect_with_options(options: PgConnectOptions) -> Result<Self, StoreError> {
-        Self::connect_with_options_and_pool_config(options, PostgresPoolConfig::default()).await
-    }
-
-    /// Connect using explicit SQLx connect options and pool size ceilings, then run migrations.
-    pub async fn connect_with_options_and_pool_config(
-        options: PgConnectOptions,
-        pool_config: PostgresPoolConfig,
-    ) -> Result<Self, StoreError> {
         Self::migrate_with_options(options.clone()).await?;
-        Self::connect_serving_pools_with_config(options, pool_config).await
+        Self::connect_serving_pools(options).await
     }
 
     /// Build the serving read pool, authority writer pool, and evidence writer pool from
     /// identical connect options.
-    async fn connect_serving_pools_with_config(
-        options: PgConnectOptions,
-        pool_config: PostgresPoolConfig,
-    ) -> Result<Self, StoreError> {
-        let pool = connect_pool_with_limit(
-            options.clone(),
-            PoolPurpose::Serving,
-            Some(pool_config.serving_max_connections),
-        )
-        .await?;
-        let writer = match connect_pool_with_limit(
-            options.clone(),
-            PoolPurpose::Writer,
-            Some(pool_config.writer_max_connections),
-        )
-        .await
-        {
+    async fn connect_serving_pools(options: PgConnectOptions) -> Result<Self, StoreError> {
+        let pool = connect_pool(options.clone(), PoolPurpose::Serving).await?;
+        let writer = match connect_pool(options.clone(), PoolPurpose::Writer).await {
             Ok(writer) => writer,
             Err(error) => {
                 pool.close().await;
                 return Err(error);
             }
         };
-        let evidence_writer = match connect_pool_with_limit(
-            options,
-            PoolPurpose::EvidenceWriter,
-            Some(pool_config.evidence_writer_max_connections),
-        )
-        .await
-        {
+        let evidence_writer = match connect_pool(options, PoolPurpose::EvidenceWriter).await {
             Ok(evidence_writer) => evidence_writer,
             Err(error) => {
                 writer.close().await;
@@ -314,13 +277,14 @@ impl PostgresStore {
     /// with exactly the table privileges used by the supported Store path. The probe performs
     /// no domain writes and explicitly rolls its read-only metadata transaction back.
     ///
-    /// The full audit runs over both the serving (read) pool and the dedicated writer pool, so
-    /// neither pool can reach a session whose posture differs from the one verified. It costs
+    /// The full audit runs over the serving (read) pool and both writer pools, so
+    /// no pool can reach a session whose posture differs from the one verified. It costs
     /// hundreds of catalog round trips: run it at startup, and use
     /// [`Self::check_runtime_liveness`] for periodic probes.
     pub async fn check_runtime_readiness(&self) -> Result<(), StoreError> {
         audit_runtime_pool(&self.pool).await?;
-        audit_runtime_pool(&self.writer).await
+        audit_runtime_pool(&self.writer).await?;
+        audit_runtime_pool(&self.evidence_writer).await
     }
 
     /// Cheap periodic probe: one round trip per pool proving each can still acquire a session
@@ -328,6 +292,7 @@ impl PostgresStore {
     /// [`Self::check_runtime_readiness`] performs once at startup.
     pub async fn check_runtime_liveness(&self) -> Result<(), StoreError> {
         probe_writable_primary(&self.pool).await?;
-        probe_writable_primary(&self.writer).await
+        probe_writable_primary(&self.writer).await?;
+        probe_writable_primary(&self.evidence_writer).await
     }
 }

@@ -1,15 +1,8 @@
-//! Cryptographically bound sealed service state.
+//! The custody-held Ed25519 key that signs the authority head.
 //!
-//! The components of a sealed service state decide what every authenticated subject may do.
-//! Restoring them without a binding signature would let anyone who can hand the service a
-//! composite splice a stale component onto a current one — the same forgery the wave-one
-//! crates closed for their own state. So the whole state gets the same treatment: its own
-//! signing domain, its own key, and no public path that accepts unsigned bytes.
-//!
-//! The format-11 authority head signs with this key under its own domain
-//! (`authority_integrity::HEAD_SIGNATURE_DOMAIN`). The legacy four-component binding message
-//! below is test-only: it is the attack input proving an old composite signature by the same
-//! key cannot authenticate a head.
+//! The head decides which stored rows are the service state. The format-11 head signs under its
+//! own domain (`authority_integrity::HEAD_SIGNATURE_DOMAIN`); there is no path that accepts an
+//! unsigned one.
 
 use std::sync::Arc;
 
@@ -136,55 +129,9 @@ impl StateBindingVerifyingKey {
         self.key
             .verify_strict(message, &signature)
             .map_err(|_| ServiceError::StateBindingInvalid {
-                detail: "the sealed components were not sealed together".to_owned(),
+                detail: "the state binding signature does not verify".to_owned(),
             })
     }
-}
-
-/// Domain separator for the signature that binds a whole sealed service state together.
-///
-/// `v7` binds the identity, registry, client authority and owner-grant digests plus the durable
-/// revision. Earlier domains bound other component tuples, so their signatures can never
-/// authenticate this composite with a component silently omitted.
-pub const SERVICE_STATE_SIGNING_DOMAIN: &str = "ratahq:service:sealed-state-binding:v7";
-
-/// The message that binds every component of a sealed service state to the others.
-///
-/// Identity and registry carry their own signatures, proving each was sealed by this
-/// operator. Client authority and owner grants carry no separate signature. This binding
-/// authenticates all four components and proves they were sealed *together*: without it,
-/// individually valid components could be spliced between snapshots or raw authority bytes
-/// substituted to revive authority withdrawn in a newer state.
-///
-/// Nor does it prove the composite is *current*, which is why the store revision is a field of
-/// the signed message: sealing binds the four digests to the revision the durable row held at
-/// sealing time, and restore recomputes the same message from the sealed state's own revision.
-/// A revision outside the binding could be stripped while every signature still verified, and
-/// a complete OLDER state would restore.
-#[cfg(test)]
-pub(crate) fn state_binding_message(
-    components: [&[u8]; 4],
-    revision: ratahq_store::SnapshotRevision,
-) -> Vec<u8> {
-    let mut fields: Vec<String> = components
-        .iter()
-        .map(|bytes| format!("sha256:{:x}", <sha2::Sha256 as sha2::Digest>::digest(bytes)))
-        .collect();
-    fields.push(format!("revision:{}", revision.0));
-    canonical_message(
-        SERVICE_STATE_SIGNING_DOMAIN,
-        fields.iter().map(String::as_str),
-    )
-}
-
-#[cfg(test)]
-fn canonical_message<'a>(domain: &'a str, fields: impl IntoIterator<Item = &'a str>) -> Vec<u8> {
-    let mut message = Vec::new();
-    for field in std::iter::once(domain).chain(fields) {
-        message.extend_from_slice(&(field.len() as u64).to_be_bytes());
-        message.extend_from_slice(field.as_bytes());
-    }
-    message
 }
 
 fn decode_hex<const N: usize>(value: &str) -> Option<[u8; N]> {
@@ -226,48 +173,29 @@ mod tests {
         StateBindingVerifyingKey::from_configured_hex(&signer.verification_key_hex()).unwrap()
     }
 
-    const COMPONENTS: [&[u8]; 4] = [b"identity", b"registry", b"client", b"owner_grants"];
-
-    fn binding_message() -> Vec<u8> {
-        state_binding_message(COMPONENTS, ratahq_store::SnapshotRevision(1))
-    }
+    const MESSAGE: &[u8] = b"authority-head";
 
     #[test]
-    fn a_signed_state_binding_verifies() {
+    fn a_signed_message_verifies_and_a_changed_one_refuses() {
         let signer = signer();
         let key = verifying(&signer);
-        let message = binding_message();
-        let signature = signer.sign_message(&message);
-        assert!(key.verify_message(&message, &signature).is_ok());
-    }
-
-    #[test]
-    fn a_mutated_state_binding_refuses() {
-        let signer = signer();
-        let key = verifying(&signer);
-        let signature = signer.sign_message(&binding_message());
-        for (position, component) in COMPONENTS.iter().enumerate() {
-            let mut tampered = component.to_vec();
-            tampered[0] ^= 1;
-            let mut components: [&[u8]; 4] = COMPONENTS;
-            components[position] = &tampered;
-            let mutated = state_binding_message(components, ratahq_store::SnapshotRevision(1));
-            let error = key.verify_message(&mutated, &signature).unwrap_err();
-            assert!(
-                matches!(error, ServiceError::StateBindingInvalid { .. }),
-                "component {position}: {error:?}"
-            );
-        }
-        let moved = state_binding_message(COMPONENTS, ratahq_store::SnapshotRevision(2));
-        assert!(key.verify_message(&moved, &signature).is_err());
+        let signature = signer.sign_message(MESSAGE);
+        assert!(key.verify_message(MESSAGE, &signature).is_ok());
+        let error = key
+            .verify_message(b"authority-heae", &signature)
+            .unwrap_err();
+        assert!(
+            matches!(error, ServiceError::StateBindingInvalid { .. }),
+            "{error:?}"
+        );
     }
 
     #[test]
     fn a_signature_from_the_wrong_key_refuses() {
         let key = verifying(&signer());
         let foreign = StateBindingSigner::from_custody_secret([8u8; 32]);
-        let signature = foreign.sign_message(&binding_message());
-        assert!(key.verify_message(&binding_message(), &signature).is_err());
+        let signature = foreign.sign_message(MESSAGE);
+        assert!(key.verify_message(MESSAGE, &signature).is_err());
     }
 
     #[test]
@@ -275,7 +203,7 @@ mod tests {
         let key = verifying(&signer());
         for malformed in ["", "zz", &"a".repeat(127), &"A".repeat(128)] {
             assert!(
-                key.verify_message(&binding_message(), malformed).is_err(),
+                key.verify_message(MESSAGE, malformed).is_err(),
                 "{malformed:?}"
             );
         }
@@ -295,9 +223,8 @@ mod tests {
     /// share a purpose tag.
     #[test]
     fn every_signing_domain_in_the_workspace_is_distinct() {
-        let domains: [&[u8]; 29] = [
+        let domains: [&[u8]; 28] = [
             // ratahq-service
-            SERVICE_STATE_SIGNING_DOMAIN.as_bytes(),
             crate::authority_integrity::ENTITY_ROW_DOMAIN.as_bytes(),
             crate::authority_integrity::SET_TERM_DOMAIN.as_bytes(),
             crate::authority_integrity::HEAD_TAG_DOMAIN.as_bytes(),

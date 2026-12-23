@@ -45,8 +45,8 @@ pub struct OperationRecord {
     pub created_at_unix_seconds: u64,
     /// Exact canonical result bytes. Result meaning and decoding remain service-owned.
     pub result_bytes: Vec<u8>,
-    /// Service-computed 32-byte HMAC over the operation receipt fields. Stored in `receipt_mac`
-    /// and never serialized onto consumer wire responses.
+    /// Service-computed 32-byte HMAC over the operation receipt fields, set at the final write
+    /// seam; a commit whose receipt has none is refused. Stored in `receipt_mac` and never serialized onto consumer wire responses.
     #[serde(skip)]
     pub receipt_mac: Option<[u8; 32]>,
 }
@@ -166,13 +166,6 @@ pub struct BusinessEventSummary {
     pub proposer_reason_class: Option<String>,
 }
 
-fn default_business_history_provenance() -> String {
-    // Migration 0002 predates the provenance field. Those rows were written by the same
-    // atomic operation path, so deserializing an old event must preserve that meaning rather
-    // than turning a recoverable legacy row into a permanent read failure.
-    "atomic-operation".to_owned()
-}
-
 /// A committed, secret-free business history row, written under a workload scope.
 /// `event_position` is assigned by the store; callers leave it at zero. `service_revision` is
 /// the complete-state revision that committed the row and is filled by the store on write.
@@ -192,7 +185,6 @@ pub struct BusinessHistoryEvent {
     pub result_state: String,
     pub summary: BusinessEventSummary,
     /// `atomic-operation` is assigned to live writes; it is the only accepted provenance.
-    #[serde(default = "default_business_history_provenance")]
     pub provenance: String,
     /// Covered durable snapshot revision. Store adapters replace zero on a live append with
     /// the committed revision.
@@ -202,8 +194,8 @@ pub struct BusinessHistoryEvent {
     pub service_revision: u64,
     #[serde(default)]
     pub event_position: u64,
-    /// Service-computed 32-byte HMAC over the business history row fields. Stored in
-    /// `history_mac` and never serialized into the event JSONB or HTTP responses.
+    /// Service-computed 32-byte HMAC over the business history row fields, set at the final
+    /// write seam; a commit whose event has none is refused. Stored in `history_mac` and never serialized into the event JSONB or HTTP responses.
     #[serde(skip)]
     pub history_mac: Option<[u8; 32]>,
 }

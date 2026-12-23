@@ -18,6 +18,7 @@
     "path": "/run/secrets/ratahq/management-bootstrap.json",
     "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
   },
+  "removals_file": "/var/lib/ratahq/removals/removals.jsonl",
   "max_request_bytes": 1048576,
   "shutdown_grace_seconds": 30
 }

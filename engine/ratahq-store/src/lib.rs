@@ -16,9 +16,7 @@
 //!   and the authority rows' values are stored verbatim. The store never parses or verifies
 //!   them: verification belongs to whoever holds the verifying keys. The store refuses an
 //!   empty head or one over `MAX_AUTHORITY_HEAD_BYTES`. A stored head over that bound is
-//!   refused from its length and a short prefix without being transferred; the prefix is
-//!   compared, not parsed, only to tell an earlier build's format-10 composite
-//!   (`StoreError::LegacyCompositeHead`) from any other oversized value.
+//!   refused from its length alone, without being transferred.
 //! - **Nothing is validated away.** The store refuses invalid input rather than storing
 //!   it: a record that fails its shape gates, and any record containing U+0000 (which no
 //!   backend can represent), refuses. A stored record is one the engine already accepted.
@@ -107,15 +105,6 @@ pub enum StoreError {
     /// rather than serving over it.
     #[error("journal is not gapless: {rows} stored rows reach sequence {high_water}")]
     JournalNotGapless { rows: u64, high_water: u64 },
-    /// The stored authority head is a format-10 sealed composite an earlier build wrote, over
-    /// [`MAX_AUTHORITY_HEAD_BYTES`]. It was recognised from its first bytes
-    /// ([`LEGACY_COMPOSITE_PREFIX`]) and refused without being transferred. Authority rows have
-    /// no migration from it: the deployment is re-initialised.
-    #[error(
-        "the stored authority head is an earlier build's format-10 sealed composite \
-         ({stored_bytes} bytes); re-initialise the deployment to adopt authority rows"
-    )]
-    LegacyCompositeHead { stored_bytes: u64 },
 }
 
 /// One append-only journal event. The store assigns `sequence` (increasing across all tenants;

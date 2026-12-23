@@ -154,3 +154,66 @@ tests:
               summary: "Sign-in is refused: a provider's keys reached their time limit"
               description: "No refresh succeeded for at least six days. Nobody can sign in through the route until a refresh succeeds or its administrator sets the current keys."
               runbook: operations/production-consumer-v1.md#sign-in-provider-keys
+  - name: one restart warns and a restart loop pages
+    interval: 1m
+    input_series:
+      - series: 'ratahq_process_start_time_seconds{job="ratahq"}'
+        values: "100x4 200x9 300x4 400x20"
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: RataHQRestarted
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: RataHQRestarted
+        exp_alerts:
+          - exp_labels:
+              job: ratahq
+              severity: warn
+            exp_annotations:
+              summary: "RataHQ restarted"
+              description: "Expected after a deployment. Otherwise read the last shutdown-begin event: service-poisoned means a durable write became ambiguous, clock-stepped means the host clock jumped. Do not edit rows; reconcile by idempotency key."
+              runbook: operations/production-consumer-v1.md#conflict-poison-and-incident-response
+      - eval_time: 16m
+        alertname: RataHQRestartLoop
+        exp_alerts: []
+      - eval_time: 21m
+        alertname: RataHQRestartLoop
+        exp_alerts:
+          - exp_labels:
+              job: ratahq
+              severity: page
+            exp_annotations:
+              summary: "RataHQ keeps restarting"
+              description: "Three restarts within thirty minutes. The shutdown-begin and process-refused events name the reason: a poisoned service, a stepped clock or a refused start."
+              runbook: operations/production-consumer-v1.md#conflict-poison-and-incident-response
+  - name: the first conflict and the first exhaustion after a start alert
+    interval: 1m
+    input_series:
+      # The process exports every code at 0 from the start; a series born at 1 would not alert.
+      - series: 'ratahq_http_problems_total{code="idempotency-conflict"}'
+        values: "0x2 1x5"
+      - series: 'ratahq_http_problems_total{code="operation-capacity-exhausted"}'
+        values: "0x2 1x5"
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: RataHQIdempotencyConflicts
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: RataHQIdempotencyConflicts
+        exp_alerts:
+          - exp_labels:
+              code: idempotency-conflict
+              severity: warn
+            exp_annotations:
+              summary: "A caller reused an idempotency key with a different request"
+              description: "Preserve the refusal and investigate the caller. Never delete the prior operation."
+              runbook: operations/production-consumer-v1.md#conflict-poison-and-incident-response
+      - eval_time: 4m
+        alertname: RataHQCapacityExhausted
+        exp_alerts:
+          - exp_labels:
+              code: operation-capacity-exhausted
+              severity: page
+            exp_annotations:
+              summary: "Retention-bounded capacity (operation-capacity-exhausted) is exhausted"
+              description: "The service-owned retention policy is saturating. Do not delete rows by hand; review the configured bounds."

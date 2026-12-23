@@ -136,10 +136,12 @@ helper --user 0:0 --entrypoint /bin/sh -v "$scratch/bootstrap:/bootstrap" ratahq
     chown "$1:$2" /bootstrap /bootstrap/runtime runtime.json genesis-plan.json
     chmod 0700 /bootstrap /bootstrap/runtime
     chmod 0644 runtime.json genesis-plan.json
+    # The service writes its removals list here, inside a tree only this user can enter.
+    chmod 0777 removals
 ' sh "$(id -u)" "$(id -g)" >/dev/null
 mv "$scratch/bootstrap/runtime" "$compose_dir/runtime"
 rmdir "$scratch/bootstrap"
-# init embeds absolute paths. Relocate only the three references, never their pinned digests.
+# init embeds absolute paths. Relocate the references and the removals list, never a pinned digest.
 python3 - "$compose_dir/runtime/runtime.json" <<'PY'
 import json, pathlib, sys
 path = pathlib.Path(sys.argv[1])
@@ -150,6 +152,7 @@ for field, target in {
     "management_bootstrap": "/run/secrets/ratahq/management-bootstrap.json",
 }.items():
     config[field]["path"] = target
+config["removals_file"] = "/var/lib/ratahq/removals/removals.jsonl"
 path.write_text(json.dumps(config, indent=2) + "\n")
 PY
 # The scratch tree must stay private: refuse to continue if any directory is wider than 0700, the
@@ -231,6 +234,7 @@ services:
       - ./runtime/genesis-plan.json:/run/config/ratahq/genesis-plan.json:ro
       - ./runtime/custody.json:/run/secrets/ratahq/custody.json:ro
       - ./runtime/management-bootstrap.json:/run/secrets/ratahq/management-bootstrap.json:ro
+      - ./runtime/removals:/var/lib/ratahq/removals
     depends_on:
       grant-runtime:
         condition: service_completed_successfully
@@ -304,14 +308,21 @@ for _ in $(seq 1 120); do
     sleep 1
 done
 
+# The newest copy of the removals list, readable by this user, as an operator would decrypt it.
+removals_copy=$scratch/removals.jsonl
+helper --user 0:0 --entrypoint /bin/sh -v "$compose_dir/runtime/removals:/list:ro" -v "$scratch:/copy" \
+    ratahq:development -ec 'cp /list/removals.jsonl /copy/removals.jsonl; chown "$1:$2" /copy/removals.jsonl' \
+    sh "$(id -u)" "$(id -g)" >/dev/null || refuse "the stack wrote no removals list"
+
 note "T03/T04: normal encrypted backup restores"
 restore_record=$scratch/restore-normal.json
 "$repo/scripts/development/rehearse-restore.sh" \
     --backup "$t03_cipher" --manifest "$t03_manifest" --identity "$scratch/identity.agekey" \
-    --runtime-dir "$compose_dir/runtime" --record "$restore_record" >"$scratch/restore-normal.log" 2>&1 \
+    --runtime-dir "$compose_dir/runtime" --removals "$removals_copy" --record "$restore_record" >"$scratch/restore-normal.log" 2>&1 \
     || { cat "$scratch/restore-normal.log" >&2; refuse "normal restore rehearsal failed"; }
 grep -q '^RESTORE_REHEARSAL_OK' "$scratch/restore-normal.log" || refuse "normal rehearsal did not print RESTORE_REHEARSAL_OK"
 [[ $(jq -r '.outcome' "$restore_record") == RESTORE_REHEARSAL_OK ]] || refuse "restore record outcome is not OK"
+grep -q 'removals' "$scratch/restore-normal.log" || refuse "normal rehearsal did not settle the removals list"
 [[ $(jq -r '.target_destroyed' "$restore_record") == true ]] || refuse "normal rehearsal did not record destruction"
 [[ $(jq -r '.restored_row_counts.drill_writes' "$restore_record") == "$manifest_count" ]] \
     || refuse "restored drill_writes count differs from the manifest"
@@ -332,7 +343,7 @@ PY
 set +e
 "$repo/scripts/development/rehearse-restore.sh" \
     --backup "$scratch/corrupt.dump.age" --manifest "$t03_manifest" --identity "$scratch/identity.agekey" \
-    --runtime-dir "$compose_dir/runtime" >"$scratch/restore-corrupt.log" 2>&1
+    --runtime-dir "$compose_dir/runtime" --removals "$removals_copy" >"$scratch/restore-corrupt.log" 2>&1
 corrupt_status=$?
 set -e
 [[ $corrupt_status -ne 0 ]] || refuse "corrupt archive was accepted"
@@ -429,7 +440,7 @@ note "T05: injected cleanup failure"
 set +e
 RATAHQ_RESTORE_INJECT_CLEANUP_FAILURE=1 "$repo/scripts/development/rehearse-restore.sh" \
     --backup "$t03_cipher" --manifest "$t03_manifest" --identity "$scratch/identity.agekey" \
-    --runtime-dir "$compose_dir/runtime" --record "$inject_record" >"$scratch/restore-inject.log" 2>&1
+    --runtime-dir "$compose_dir/runtime" --removals "$removals_copy" --record "$inject_record" >"$scratch/restore-inject.log" 2>&1
 inject_status=$?
 set -e
 [[ $inject_status -ne 0 ]] || refuse "injected cleanup failure exited zero"
@@ -460,7 +471,7 @@ containers_before=$(docker ps -aq | sort)
 set +e
 "$repo/scripts/development/rehearse-restore.sh" \
     --backup "$t03_cipher" --manifest "$t03_manifest" --identity "$scratch/identity.agekey" \
-    --runtime-dir "$scratch/runtime-changed" >"$scratch/restore-changed.log" 2>&1
+    --runtime-dir "$scratch/runtime-changed" --removals "$removals_copy" >"$scratch/restore-changed.log" 2>&1
 changed_status=$?
 set -e
 [[ $changed_status -ne 0 ]] || refuse "changed runtime.json was accepted"
@@ -472,7 +483,7 @@ printf '\n' >>"$scratch/runtime-changed/genesis-plan.json"
 set +e
 "$repo/scripts/development/rehearse-restore.sh" \
     --backup "$t03_cipher" --manifest "$t03_manifest" --identity "$scratch/identity.agekey" \
-    --runtime-dir "$scratch/runtime-changed" >"$scratch/restore-changed-genesis.log" 2>&1
+    --runtime-dir "$scratch/runtime-changed" --removals "$removals_copy" >"$scratch/restore-changed-genesis.log" 2>&1
 genesis_status=$?
 set -e
 [[ $genesis_status -ne 0 ]] || refuse "changed genesis-plan.json was accepted"
