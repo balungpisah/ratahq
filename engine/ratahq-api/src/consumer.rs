@@ -1604,7 +1604,13 @@ async fn submit_evidence_record<S: Store + 'static>(
             prepared
                 .submit(latest)
                 .await
-                .map(|result| Json(EvidenceRecordResponse { result }))
+                .map(|result| {
+                    telemetry::metrics().record_evidence_intake(
+                        telemetry::EvidenceIntakeKind::Record,
+                        result.outcome.into(),
+                    );
+                    Json(EvidenceRecordResponse { result })
+                })
                 .map_err(map_protected_error)
         })
         .await
@@ -1633,7 +1639,13 @@ async fn submit_evidence_transition<S: Store + 'static>(
             prepared
                 .submit(latest)
                 .await
-                .map(|result| Json(EvidenceTransitionResponse { result }))
+                .map(|result| {
+                    telemetry::metrics().record_evidence_intake(
+                        telemetry::EvidenceIntakeKind::Transition,
+                        result.outcome.into(),
+                    );
+                    Json(EvidenceTransitionResponse { result })
+                })
                 .map_err(map_protected_error)
         })
         .await
@@ -1946,6 +1958,29 @@ async fn get_trust_opinion<S: Store + Clone>(
     token: BearerToken,
     StrictJson(request): StrictJson<ratahq_service::TrustOpinionRequest>,
 ) -> Result<Json<TrustOpinionResponse>, ApiError> {
+    let view = request.view.into();
+    let result = evaluate_trust_opinion(&state, &token, request).await;
+    let outcome = match &result {
+        Ok(answer) if answer.abstentions.is_empty() => {
+            Some(telemetry::TrustOpinionOutcome::Computed)
+        }
+        Ok(_) => Some(telemetry::TrustOpinionOutcome::Abstained),
+        Err(error) if error.status_and_code().0.is_client_error() => {
+            Some(telemetry::TrustOpinionOutcome::Refused)
+        }
+        Err(_) => None,
+    };
+    if let Some(outcome) = outcome {
+        telemetry::metrics().record_trust_opinion(view, outcome);
+    }
+    result.map(|result| Json(TrustOpinionResponse { result }))
+}
+
+async fn evaluate_trust_opinion<S: Store + Clone>(
+    state: &ConsumerAppState<S>,
+    token: &BearerToken,
+    request: ratahq_service::TrustOpinionRequest,
+) -> Result<ratahq_service::TrustOpinionAnswer, ApiError> {
     let prepared = {
         let (read, now) = state.read_for_authorized_now()?;
         read.prepare_trust_opinion(token.expose_to_service(), request, now)
@@ -1954,7 +1989,6 @@ async fn get_trust_opinion<S: Store + Clone>(
     let fetched = prepared.fetch().await;
     let (read, now) = state.read_for_authorized_now()?;
     read.finalize_trust_opinion(fetched, now)
-        .map(|result| Json(TrustOpinionResponse { result }))
         .map_err(map_protected_error)
 }
 

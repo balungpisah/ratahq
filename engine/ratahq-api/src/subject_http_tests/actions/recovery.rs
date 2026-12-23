@@ -7,7 +7,7 @@ use ratahq_service::{
 };
 
 use super::*;
-use crate::test_support::{TOKEN_AUDIENCE, signing_key};
+use crate::test_support::{TOKEN_AUDIENCE, exported, signing_key};
 
 const QUARANTINE: u64 = ratahq_identity::recovery::RECOVERY_QUARANTINE_SECONDS;
 const ADJUDICATOR_A: (&str, &str, u8) = ("client-http-adjudicator-a", "adjudicator-a-key", 21);
@@ -291,6 +291,7 @@ async fn recovery_attempts_are_rate_limited_and_never_say_why_they_failed() {
         bodies.windows(2).all(|pair| pair[0] == pair[1]),
         "{bodies:?}"
     );
+    let limited = exported("ratahq_subject_rate_limited_total");
     // Per membership: wrong guesses from rotating addresses exhaust bob's budget, after which
     // even his real code is refused, identically.
     for index in 0..4 {
@@ -304,6 +305,8 @@ async fn recovery_attempts_are_rate_limited_and_never_say_why_they_failed() {
     );
     let (_, view) = session(&world, &signed_in_again(&world).await).await;
     assert_eq!(view["class"], "ordinary", "the person is untouched");
+    let after_membership = exported("ratahq_subject_rate_limited_total");
+    assert!(after_membership > limited);
     // Per client address: one address soon stops being served at all.
     let mut statuses = Vec::new();
     for _ in 0..(crate::consumer::SUBJECT_RECOVERY_ATTEMPTS_BURST_PER_PEER + 1) {
@@ -314,6 +317,7 @@ async fn recovery_attempts_are_rate_limited_and_never_say_why_they_failed() {
         Some(&StatusCode::SERVICE_UNAVAILABLE),
         "{statuses:?}"
     );
+    assert!(exported("ratahq_subject_rate_limited_total") > after_membership);
 }
 
 /// A fresh ordinary sign-in of bob's from its own address.

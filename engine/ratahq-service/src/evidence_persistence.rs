@@ -87,7 +87,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
-    sync::Arc,
+    sync::{Arc, atomic::Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -101,6 +101,7 @@ use ratahq_store::{
     EvidenceRecordEnvelope, EvidenceTransitionEnvelope, EvidenceV2Store, SealedContinuityRoster,
     StoreError, StoreEvent, StoredContinuityRoster, bytes_sha256,
 };
+use ratahq_telemetry::metrics::{EVIDENCE_CUT_CACHE_HITS, EVIDENCE_CUT_CACHE_MISSES};
 use ratahq_tenancy::domain::{ApplicationId, TenantId};
 
 use crate::context_contracts::{RegisteredPurposeId, VisibilityDefault};
@@ -4630,6 +4631,7 @@ where
             .lock()
             .map_err(|_| corrupt("authenticated derivation cut cache lock poisoned".to_owned()))?;
         if let Some(cached) = state.get_at_head(tenant_id, head) {
+            EVIDENCE_CUT_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
             return Ok(cached);
         }
     }
@@ -4646,10 +4648,12 @@ where
             .lock()
             .map_err(|_| corrupt("authenticated derivation cut cache lock poisoned".to_owned()))?;
         if let Some(cached) = state.get_at_head(tenant_id, head) {
+            EVIDENCE_CUT_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
             return Ok(cached);
         }
     }
 
+    EVIDENCE_CUT_CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
     let cut = Arc::new(open_authenticated_derivation_cut(store, keys, tenant_id, sign).await?);
     let mut state = cache
         .state
@@ -4689,7 +4693,7 @@ mod tests {
         InMemoryStore, JournalRecord, SnapshotRevision, StoredEvidenceRecord,
         StoredEvidenceTransition, TenantJournalRecord,
     };
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
 
     const NOW: u64 = 1_000;
 
@@ -9669,6 +9673,19 @@ mod tests {
         assert!(Arc::ptr_eq(&second, &hit));
         assert_eq!(store.list_calls.load(Ordering::SeqCst), 2);
 
+        // The counters are process-wide and other tests move them too, so many hits must show
+        // as hits and not as misses.
+        let hits = EVIDENCE_CUT_CACHE_HITS.load(Ordering::Relaxed);
+        let misses = EVIDENCE_CUT_CACHE_MISSES.load(Ordering::Relaxed);
+        for _ in 0..1_000 {
+            open_authenticated_derivation_cut_cached(&store, &cache, &keys, &tenant(), sign)
+                .await
+                .unwrap();
+        }
+        assert!(EVIDENCE_CUT_CACHE_HITS.load(Ordering::Relaxed) >= hits + 1_000);
+        assert!(EVIDENCE_CUT_CACHE_MISSES.load(Ordering::Relaxed) < misses + 1_000);
+        let misses = EVIDENCE_CUT_CACHE_MISSES.load(Ordering::Relaxed);
+
         let (wire, signature) = signed_transition_wire(
             "withdraw-1",
             "actor-1",
@@ -9687,6 +9704,7 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(store.list_calls.load(Ordering::SeqCst), 3);
+        assert!(EVIDENCE_CUT_CACHE_MISSES.load(Ordering::Relaxed) > misses);
         assert_eq!(
             withdrawn
                 .records

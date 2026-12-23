@@ -2,9 +2,11 @@
 
 use crate::{MAX_TRANSACTION_ATTEMPTS, PostgresStore};
 use ratahq_store::StoreError;
+use ratahq_telemetry::metrics::STORE_SSI_RETRIES;
 use sqlx::PgConnection;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 /// Backoff granularity between retried attempts. Deliberately small: the retryable classes
@@ -89,6 +91,16 @@ pub(crate) fn autocommit_failed(error: sqlx::Error) -> StoreError {
     }
 }
 
+/// Whether the complete attempt runs again. Counts each serialization failure (`40001`) that
+/// is retried.
+fn retries(code: Option<&str>, retryable: bool, attempts: u32) -> bool {
+    let again = retryable && attempts < MAX_TRANSACTION_ATTEMPTS;
+    if again && code == Some("40001") {
+        STORE_SSI_RETRIES.fetch_add(1, Ordering::Relaxed);
+    }
+    again
+}
+
 fn describe_sql_error(error: &sqlx::Error, attempts: u32, retryable: bool) -> String {
     match (sqlstate_of(error), retryable) {
         (Some(code), true) => {
@@ -137,8 +149,9 @@ impl PostgresStore {
                 // record, serialization). Retrying it would only produce it again.
                 Err(AttemptError::Refused(error)) => return Err(error),
                 Err(AttemptError::Sql(error)) => {
-                    let retryable = is_retryable_sqlstate(sqlstate_of(&error).as_deref());
-                    if retryable && attempts < MAX_TRANSACTION_ATTEMPTS {
+                    let code = sqlstate_of(&error);
+                    let retryable = is_retryable_sqlstate(code.as_deref());
+                    if retries(code.as_deref(), retryable, attempts) {
                         tokio::time::sleep(RETRY_BACKOFF_STEP * attempts).await;
                         continue;
                     }
@@ -149,7 +162,7 @@ impl PostgresStore {
                 Err(AttemptError::Commit(error)) => {
                     let code = sqlstate_of(&error);
                     let aborted = is_commit_abort_sqlstate(code.as_deref());
-                    if aborted && attempts < MAX_TRANSACTION_ATTEMPTS {
+                    if retries(code.as_deref(), aborted, attempts) {
                         tokio::time::sleep(RETRY_BACKOFF_STEP * attempts).await;
                         continue;
                     }
@@ -255,6 +268,20 @@ mod tests {
 
     fn database(code: &'static str) -> sqlx::Error {
         sqlx::Error::Database(Box::new(Sqlstate(code)))
+    }
+
+    #[test]
+    fn only_a_retried_serialization_failure_is_counted() {
+        let counted = |code: &str, retryable, attempts| {
+            let before = STORE_SSI_RETRIES.load(Ordering::Relaxed);
+            let again = retries(Some(code), retryable, attempts);
+            (again, STORE_SSI_RETRIES.load(Ordering::Relaxed) - before)
+        };
+        assert_eq!(counted("40001", true, 1), (true, 1));
+        assert_eq!(counted("40001", true, MAX_TRANSACTION_ATTEMPTS), (false, 0));
+        assert_eq!(counted("40P01", true, 1), (true, 0));
+        assert_eq!(counted("23505", true, 1), (true, 0));
+        assert_eq!(counted("57014", false, 1), (false, 0));
     }
 
     #[test]
