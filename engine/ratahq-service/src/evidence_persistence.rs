@@ -2804,6 +2804,13 @@ impl<S: EvidenceV2Store> DurableEvidenceLedger<S> {
                 EvidenceContractError::TransitionAuthorityMismatch,
             ));
         }
+        // A dispute holds the records that follow a correction, so a workload must own those too.
+        if let EvidenceSigner::WorkloadClient(key) = signer {
+            for record in self.view.held_by_correction(&wire.content) {
+                self.require_owned_record(&record, &key.application_id)
+                    .await?;
+            }
+        }
         let now = self.stamp_ingestion_time()?;
         let mut probe = self.view.clone();
         let next = probe.apply_transition_under(wire.clone(), now, signer.authority())?;
@@ -3854,6 +3861,8 @@ fn replay_loaded_rows_sync(
                         expires_at: tombstone.expires_at,
                         re_entries: 0,
                         disputing_handle: None,
+                        corrected_by: None,
+                        corrects_disputed: false,
                         lifecycle_revision: 0,
                     },
                 );
@@ -4364,7 +4373,7 @@ fn crosscheck_and_derive_sync(
     for entry in admitted_entries {
         let reference = entry.record.record_ref();
         let status = view
-            .status(&reference)
+            .opinion_status(&reference)
             .ok_or(EvidencePersistenceError::LedgerViewDiverged)?;
         if status == LifecycleStatus::Erased {
             continue;

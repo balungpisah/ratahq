@@ -825,6 +825,12 @@ pub(crate) struct LedgerRecordState {
     /// The handle that filed this record's open dispute. A withdrawal leaves the dispute open; a
     /// stored appeal ended it.
     pub(crate) disputing_handle: Option<MembershipHandle>,
+    /// The record that corrected this one.
+    pub(crate) corrected_by: Option<EvidenceRecordRef>,
+    /// Whether this record replaces, directly or through others, one that was disputed when it
+    /// was corrected. The dispute then holds this record too. Whatever ends that dispute must
+    /// also clear this on every record that follows.
+    pub(crate) corrects_disputed: bool,
     /// Per-record lifecycle revision. Starts at 0 on first admission and advances by one on
     /// every successful transition. It is not a tenant partition or a wire field.
     pub(crate) lifecycle_revision: u64,
@@ -1204,6 +1210,7 @@ impl UnifiedEvidenceLedger {
             }
             next
         };
+        let held = self.held_by_correction(content);
         // Every precondition passed: register the delivery and mutate state. Nothing before this
         // point had a side effect, so a refusal anywhere above left the view exactly as it was.
         self.register_delivery(delivery, &wire.content_digest)?;
@@ -1222,7 +1229,49 @@ impl UnifiedEvidenceLedger {
         if content.kind == TransitionKind::Appeal {
             state.disputing_handle = None;
         }
+        if let Some(successor) = &content.successor {
+            state.corrected_by = Some(successor.record.clone());
+        }
+        for record in held {
+            if let Some(state) = self.records.get_mut(&record) {
+                state.corrects_disputed = true;
+            }
+        }
         Ok(next)
+    }
+
+    /// The records an open dispute also holds once `content` corrects its target: the successor
+    /// and every record that already replaced it, in turn.
+    pub(crate) fn held_by_correction(
+        &self,
+        content: &EvidenceLifecycleTransitionContent,
+    ) -> Vec<EvidenceRecordRef> {
+        let mut held = Vec::new();
+        let disputed = content.kind == TransitionKind::Correction
+            && self.records.get(&content.target).is_some_and(|state| {
+                state.status == LifecycleStatus::Disputed || state.corrects_disputed
+            });
+        let mut next = content.successor.as_ref().map(|to| to.record.clone());
+        while disputed
+            && let Some(record) = next.take()
+            && !held.contains(&record)
+        {
+            next = self
+                .records
+                .get(&record)
+                .and_then(|state| state.corrected_by.clone());
+            held.push(record);
+        }
+        held
+    }
+
+    /// The status `record` has for a trust opinion. An Active record that replaces a disputed one
+    /// is Disputed there: it stays out, and counts as left out, until the dispute ends.
+    pub(crate) fn opinion_status(&self, record: &EvidenceRecordRef) -> Option<LifecycleStatus> {
+        self.records.get(record).map(|state| match state.status {
+            LifecycleStatus::Active if state.corrects_disputed => LifecycleStatus::Disputed,
+            status => status,
+        })
     }
 
     /// Whether a new `kind` transition would let a disputed record count again. That belongs to
@@ -1375,6 +1424,8 @@ impl UnifiedEvidenceLedger {
                 expires_at: envelope.expires_at,
                 re_entries: 0,
                 disputing_handle: None,
+                corrected_by: None,
+                corrects_disputed: false,
                 lifecycle_revision: 0,
             },
         );

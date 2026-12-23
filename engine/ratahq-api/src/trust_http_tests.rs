@@ -572,25 +572,41 @@ async fn target_numbers(fixture: &Fixture) -> (Value, Value) {
 /// One transition of the referee's first vouch for the target, signed by the platform: the
 /// status it leaves, or the refusal.
 async fn move_vouch(fixture: &Fixture, step: &str, kind: TransitionKind, actor: &str) -> String {
+    move_record(fixture, step, kind, actor, ("r-t-1", None)).await
+}
+
+/// The same for any copy of that vouch, naming another copy as its successor if asked.
+async fn move_record(
+    fixture: &Fixture,
+    step: &str,
+    kind: TransitionKind,
+    actor: &str,
+    (record, successor): (&str, Option<&str>),
+) -> String {
     let [_, referee, target, ..] = fixture.members.each_ref().map(String::as_str);
-    let digest_of = |record: &EvidenceRecordRequest| match &record.record {
-        SubmittedEvidenceRecord::Assessment { wire } => wire.content_digest.clone(),
-        _ => unreachable!(),
+    let digest_of = |record: &str| {
+        let (_, vouch) = assessment(
+            record,
+            (referee, target),
+            AssessmentMeaning::InferredCapability,
+            AssessmentDirection::Favorable,
+        );
+        match vouch.record {
+            SubmittedEvidenceRecord::Assessment { wire } => wire.content_digest,
+            _ => unreachable!(),
+        }
     };
-    let (_, vouch) = assessment(
-        "r-t-1",
-        (referee, target),
-        AssessmentMeaning::InferredCapability,
-        AssessmentDirection::Favorable,
-    );
     let content: EvidenceLifecycleTransitionContent = serde_json::from_value(json!({
         "transition_id": local(step),
         "actor_handle": actor,
         "idempotency_key": delivery(step),
         "key_epoch": 1,
-        "target": {"kind": "assessment", "id": local("r-t-1")},
+        "target": {"kind": "assessment", "id": local(record)},
         "kind": kind,
-        "predecessor_digest": digest_of(&vouch),
+        "predecessor_digest": digest_of(record),
+        "successor": successor.map(|id| json!({
+            "record": {"kind": "assessment", "id": local(id)}, "content_digest": digest_of(id),
+        })),
         "occurred_at": NOW - 100,
         "expires_at": NOW + 86_400,
     }))
@@ -655,6 +671,55 @@ async fn a_product_cannot_make_a_disputed_record_count_again() {
     let answer = move_vouch(&fixture, "re-enter", ReEntry, referee).await;
     assert_eq!(answer, REFUSED);
     assert_eq!(target_numbers(&fixture).await.0, disputed.0);
+}
+
+/// A correction of a disputed record is accepted, but every record that replaces it, directly or
+/// in turn, stays out of the opinion and counts as left out. The order of the corrections does
+/// not matter. Without a dispute the last record counts.
+#[tokio::test]
+async fn a_dispute_also_holds_the_records_that_correct_the_disputed_one() {
+    use TransitionKind::{Correction, Dispute};
+    let first = ("r-t-1", "r-t-1-b");
+    let second = ("r-t-1-b", "r-t-1-c");
+    for (disputes, order) in [
+        (true, [first, second]),
+        (true, [second, first]),
+        (false, [first, second]),
+        (false, [second, first]),
+    ] {
+        let fixture = fixture().await;
+        let [_, referee, target, ..] = fixture.members.each_ref().map(String::as_str);
+        let counted = target_numbers(&fixture).await;
+        if disputes {
+            let answer = move_vouch(&fixture, "dispute", Dispute, target).await;
+            assert_eq!(answer, "disputed");
+        }
+        let expected = target_numbers(&fixture).await;
+        assert_eq!(expected == counted, !disputes);
+        for copy in ["r-t-1-b", "r-t-1-c"] {
+            let (key, record) = assessment(
+                copy,
+                (referee, target),
+                AssessmentMeaning::InferredCapability,
+                AssessmentDirection::Favorable,
+            );
+            let record = serde_json::to_value(&record).unwrap();
+            let path = "/api/v1/evidence/records";
+            let request = command_request(path, record, &fixture.consumer, &key);
+            let (status, _, body) = send(&fixture.app, request).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+        for (old, new) in order {
+            let step = format!("correct-{old}");
+            let answer = move_record(&fixture, &step, Correction, referee, (old, Some(new))).await;
+            assert_eq!(answer, "corrected");
+        }
+        assert_eq!(
+            target_numbers(&fixture).await,
+            expected,
+            "{disputes} {order:?}"
+        );
+    }
 }
 
 /// A record nobody disputed can still be withdrawn and brought back by its author.

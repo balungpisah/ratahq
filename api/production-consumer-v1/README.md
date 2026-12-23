@@ -440,7 +440,11 @@ ledger's actor rule (correction, withdrawal and re-entry by the record's actor; 
 member; revocation and erasure by another member) and state machine, refused with
 `409 evidence-transition-forbidden`. Nobody can end a dispute with a transition for now: a new
 `appeal` is always refused, and so is the re-entry of a record withdrawn while disputed.
-Correcting or withdrawing a disputed record stays possible. An `appeal` or re-entry stored
+Correcting or withdrawing a disputed record stays possible. Every record that replaces a
+disputed one, directly or in turn, stays out of the [trust opinion](#live-trust-opinions) until
+the dispute ends, whatever it changes, and counts in `disputed_excluded` for its own subject. Such
+a successor must be a record this application submitted, or the answer is `404
+evidence-record-not-found`. An `appeal` or re-entry stored
 earlier keeps its effect. A record's `expires_at` ends its validity period, not the right to
 contest or repair it: an expired record can still be disputed, corrected, withdrawn, revoked and
 erased under the same rules. Its re-entry is refused, with `422
