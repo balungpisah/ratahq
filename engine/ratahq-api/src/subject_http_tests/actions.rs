@@ -15,6 +15,7 @@ use super::*;
 mod grants;
 mod person_controls;
 mod recovery;
+mod served_page;
 
 const LEFT: &str = "subject-left";
 
