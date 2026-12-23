@@ -1754,8 +1754,12 @@ impl<S: Store> PersistedService<S> {
             .service
             .core
             .prepare_subject_register_grant(&live.anchor.membership, command)?;
-        self.service
+        let (_, _, pending) = self
+            .service
             .stage_command(|service| service.register_owner_presentation_grant(rehearsal, now))?;
+        if let Some(pending) = &pending {
+            self.reject_existing_history_identity(pending).await?;
+        }
         self.store
             .revoke_subject_session(
                 &self.operator,

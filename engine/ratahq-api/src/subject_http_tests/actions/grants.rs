@@ -176,3 +176,29 @@ async fn a_refused_create_keeps_the_session_and_a_committed_one_uses_up_the_step
     assert_problem(&refused, StatusCode::UNAUTHORIZED, "invalid-token");
     assert_eq!(session(&world, &bob).await.0, StatusCode::UNAUTHORIZED);
 }
+
+/// The late form of the same rule: a create repeated after its replay horizon is refused by the
+/// retained history, and that refusal keeps the session too.
+#[tokio::test]
+async fn a_create_repeated_after_its_replay_horizon_is_refused_and_keeps_the_session() {
+    const REPLAY_HORIZON: u64 = 7 * 24 * 60 * 60;
+    let world = world().await;
+    let (_, bob_invitation) = world.invitations[0].clone();
+    let bob = signed_in(&world, APP, &bob_invitation).await;
+    let bob = step_up(&world, &bob, "link").await;
+    let body = create_body(&world, "owner-grant-repeated-01", 0);
+    let created = post_action(&world, GRANTS, &bob, "grant-once", Some(body.clone())).await;
+    assert_eq!(created.0, StatusCode::OK, "{}", created.2);
+
+    advance(&world, REPLAY_HORIZON + 301);
+    let bob = login(&world, APP).await.1.unwrap();
+    let bob = step_up(&world, &bob, "link").await;
+    assert_problem(
+        &post_action(&world, GRANTS, &bob, "grant-once", Some(body)).await,
+        StatusCode::CONFLICT,
+        "idempotency-conflict",
+    );
+    let (status, view) = session(&world, &bob).await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(view["step_up_action"], "link");
+}
