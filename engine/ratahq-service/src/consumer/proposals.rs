@@ -12,6 +12,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use ratahq_contract::case_embeds_subject;
 use ratahq_engine::{OperatorPrincipal, SubjectId};
 use ratahq_identity::{
     DualControlApproval, IdentityError, MergeAuthorization, MergeRecord, SplitAssignment,
@@ -23,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use super::{
     ADJUDICATION_SCOPE, AffectedHistoryScope, ConsumerOperationResult, OperationHistoryDescriptor,
     OperationView, PreparedConsumerOperation,
-    adjudication::{case_embeds_subject, identity_refusal, valid_reason_class},
+    adjudication::{identity_refusal, valid_reason_class},
     history::AdjudicationSummary,
     operation::{
         ConsumerOperationIntent, check_command, consumer_refusal, fingerprint, store_view,

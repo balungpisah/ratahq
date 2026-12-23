@@ -5,8 +5,6 @@
 
 use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
-
 use ratahq_engine::{OperatorPrincipal, SubjectId};
 use ratahq_tenancy::{
     GenesisPlanDigest, GenesisRegistryPlan, domain::AttemptId, registry::ApplicationRegistry,
@@ -148,16 +146,6 @@ pub struct IdentityMembershipProvisioning {
     pub participation_epoch: String,
     /// Application-local user the creation ceremony authenticates as.
     pub account_user: String,
-}
-
-/// A provisioned membership with its one-time invitation. `invitation` is shown once and
-/// is never stored or logged by the service.
-#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
-pub struct ProvisionedInvitation {
-    pub membership: String,
-    pub handle: String,
-    pub invitation: String,
-    pub invitation_expires_at: u64,
 }
 
 /// The provisioned membership as the outside world may name it: the membership id for
@@ -871,26 +859,6 @@ impl RataHqService {
             .bootstrap
             .grant(IdentityActorRole::IdentityAdjudicator, actor)?;
         Ok((capability, self.touch_identity()))
-    }
-
-    /// Provision a membership exactly as [`Self::provision_identity_membership`] does, then
-    /// issue its single-use first-binding invitation (owner decision 1). The secret comes from
-    /// the caller's CSPRNG *outside* the commit, so staging stays deterministic, and is
-    /// returned once: only its verifier is stored.
-    pub fn provision_identity_membership_with_invitation(
-        &mut self,
-        provisioning: IdentityMembershipProvisioning,
-        secret: ratahq_identity::InvitationSecret,
-        now: u64,
-    ) -> Result<ProvisionedInvitation, ServiceError> {
-        let provisioned = self.provision_identity_membership(provisioning)?;
-        let expires_at = self.issue_identity_invitation(&provisioned.membership, &secret, now)?;
-        Ok(ProvisionedInvitation {
-            membership: provisioned.membership,
-            handle: provisioned.handle,
-            invitation: secret.expose_once(),
-            invitation_expires_at: expires_at,
-        })
     }
 
     /// Issue (or replace) the first-binding invitation of one membership through the operator

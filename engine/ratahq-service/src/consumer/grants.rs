@@ -470,6 +470,7 @@ impl ReadCore {
             command.purpose,
             &command.recipient,
             &command.period,
+            command.expected_consent_revision,
         ))?;
         let intent = ConsumerOperationIntent::new(
             workload,
@@ -679,6 +680,7 @@ impl ReadCore {
             command.purpose,
             &command.recipient,
             &command.period,
+            command.expected_consent_revision,
         ))?;
         let intent = ConsumerOperationIntent::new(
             workload,

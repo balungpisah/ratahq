@@ -9,7 +9,6 @@
 use std::{
     collections::BTreeMap,
     fmt::Write as _,
-    io::Write as _,
     sync::{
         LazyLock, Mutex,
         atomic::{AtomicI64, AtomicU64, Ordering},
@@ -25,14 +24,11 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use ratahq_service::AccessEnds;
+pub use ratahq_telemetry::log::{Level, log};
 use ratahq_telemetry::metrics::{
     EVIDENCE_CUT_CACHE_HITS, EVIDENCE_CUT_CACHE_MISSES, STORE_SSI_RETRIES,
 };
-use serde_json::{Map, Value};
-
-/// Longest string value a log field may carry. Longer values are truncated, never dropped
-/// silently, so a diagnostic stays recognisable without becoming a payload channel.
-const MAX_FIELD_CHARS: usize = 256;
+use serde_json::Value;
 
 /// Problem bodies are small; anything larger is not one of ours and is left untouched.
 const MAX_PROBLEM_BYTES: usize = 64 * 1024;
@@ -81,51 +77,6 @@ impl ProviderKeyRefreshOutcome {
             Self::Unchanged => "unchanged",
             Self::Failed => "failed",
         }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Level {
-    Info,
-    Warn,
-    Error,
-}
-
-impl Level {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Info => "info",
-            Self::Warn => "warn",
-            Self::Error => "error",
-        }
-    }
-}
-
-/// Emit one structured log line. `event` is a static, closed identifier; fields are bounded.
-pub fn log(level: Level, event: &'static str, fields: &[(&'static str, Value)]) {
-    let mut object = Map::new();
-    object.insert("ts".to_owned(), Value::from(unix_seconds_f64()));
-    object.insert("level".to_owned(), Value::from(level.label()));
-    object.insert("event".to_owned(), Value::from(event));
-    for (name, value) in fields {
-        object.insert((*name).to_owned(), bound_value(value));
-    }
-    let line = Value::Object(object).to_string();
-    let stderr = std::io::stderr();
-    let mut handle = stderr.lock();
-    let _ = handle.write_all(line.as_bytes());
-    let _ = handle.write_all(b"\n");
-}
-
-fn bound_value(value: &Value) -> Value {
-    match value {
-        Value::String(text) if text.chars().count() > MAX_FIELD_CHARS => {
-            let mut truncated: String = text.chars().take(MAX_FIELD_CHARS).collect();
-            truncated.push_str("...[truncated]");
-            Value::String(truncated)
-        }
-        Value::Array(_) | Value::Object(_) => Value::String("[unsupported]".to_owned()),
-        other => other.clone(),
     }
 }
 
@@ -733,21 +684,6 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
-
-    #[test]
-    fn log_fields_are_bounded_and_flat() {
-        let long = "x".repeat(MAX_FIELD_CHARS + 10);
-        assert!(matches!(
-            bound_value(&Value::from(long)),
-            Value::String(text) if text.ends_with("...[truncated]")
-                && text.chars().count() == MAX_FIELD_CHARS + "...[truncated]".len()
-        ));
-        assert_eq!(
-            bound_value(&serde_json::json!({"nested": true})),
-            Value::from("[unsupported]")
-        );
-        assert_eq!(bound_value(&Value::from(7)), Value::from(7));
-    }
 
     #[test]
     fn histogram_is_cumulative() {

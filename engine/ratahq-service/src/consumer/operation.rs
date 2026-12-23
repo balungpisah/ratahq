@@ -254,47 +254,6 @@ pub(super) fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, ServiceErro
     })
 }
 
-pub(super) fn engine_refusal(error: ratahq_engine::EngineError) -> ServiceError {
-    use ratahq_engine::EngineError;
-
-    let code = match &error {
-        EngineError::InvalidIdentifier { .. } => "engine-invalid-identifier",
-        EngineError::RosterIncomplete { .. } => "first-party-roster-entry-absent",
-        EngineError::DuplicateSubject { .. } => "engine-duplicate-subject",
-        EngineError::EmptySubjectSet => "engine-empty-subject-set",
-        EngineError::ArtifactRefused { .. } | EngineError::ControlAuthorityRefused { .. } => {
-            "engine-artifact-refused"
-        }
-        EngineError::AuthorityPolicyRefused { reason_class, .. }
-        | EngineError::AdmissionRefused { reason_class, .. } => reason_class.as_str(),
-        EngineError::EmptyAnchorSet => "engine-empty-anchor-set",
-        EngineError::UnknownAnchorSubject { .. } => "engine-unknown-anchor-subject",
-        EngineError::DuplicateAnchorDesignation { .. } => "engine-duplicate-anchor-designation",
-        EngineError::NonPositiveAnchorWeight { .. } => "engine-non-positive-anchor-weight",
-        EngineError::UnknownObservationEndpoint { .. } => "engine-unknown-observation-endpoint",
-        EngineError::SelfObservation { .. } => "engine-self-observation",
-        EngineError::UnobservedCount { .. } => "engine-unobserved-count",
-        EngineError::ConflictingDuplicateObservation { .. } => {
-            "engine-conflicting-duplicate-observation"
-        }
-        EngineError::ManifestSerialization { .. } => "engine-manifest-serialization",
-        EngineError::ManifestDigestMismatch { .. } => "engine-manifest-digest-mismatch",
-        EngineError::ManifestContentInvalid { .. } => "engine-manifest-content-invalid",
-        EngineError::AttributionUnconserved { .. } => "engine-attribution-unconserved",
-        EngineError::SubjectNotDesignatedAnchor { .. } => "engine-subject-not-designated-anchor",
-        EngineError::LastAnchorRevocation { .. } => "engine-last-anchor-revocation",
-        EngineError::RevocationResidue { .. } => "engine-revocation-residue",
-        EngineError::AnchorGroupAbsent { .. } | EngineError::UnknownAnchorGroup { .. } => {
-            "engine-anchor-group-absent"
-        }
-        EngineError::DerivedValueUnencodable { .. } => "engine-derived-value-unencodable",
-    };
-    ServiceError::ConsumerRefused {
-        code,
-        detail: error.to_string(),
-    }
-}
-
 pub(super) fn consumer_refusal<T>(
     code: &'static str,
     detail: &'static str,

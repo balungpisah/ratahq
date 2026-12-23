@@ -255,7 +255,6 @@ fn decision(key: &str, request_id: &str, approve: bool) -> RegistrationDecisionC
             RegistrationDecision::Refuse
         },
         reason: (!approve).then(|| "oracle rejection".to_owned()),
-        operator_principal: String::new(),
     }
 }
 

@@ -50,11 +50,7 @@ impl ConsumerOperationResult for EnrolledMemberResult {
             kind: ratahq_store::BusinessEventKind::MembershipEnrolled,
             target_id: Some(self.membership_handle.clone()),
             target_secondary_id: None,
-            state: if self.created {
-                "created-unclaimed"
-            } else {
-                "existing-unclaimed"
-            },
+            state: if self.created { "created" } else { "existing" },
             epoch: None,
             affected_scope: AffectedHistoryScope::CallerWorkload,
         }

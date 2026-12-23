@@ -612,19 +612,6 @@ pub async fn dispute(
     .await
 }
 
-/// Read one registered application's control roster and admission policies.
-pub async fn application_roster(
-    State(state): State<ShellState>,
-    request_id: RequestId,
-    ReadAccess(role): ReadAccess,
-    ShellPath(application_id): ShellPath<String>,
-) -> Response {
-    read(&state, &request_id, || {
-        role.management().get_application_roster(&application_id)
-    })
-    .await
-}
-
 /// List registration requests in filing order, filtered by decision state.
 pub async fn registration_requests(
     State(state): State<ShellState>,

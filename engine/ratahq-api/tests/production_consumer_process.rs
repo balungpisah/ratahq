@@ -395,6 +395,15 @@ fn process_proves_the_operator_renews_its_own_access_on_the_server() {
     };
     let (first_end, due, _) = own_access(&fixture, "manager-j9-before");
     assert_eq!((first_end, due), (fixture.now + 3_600, true));
+    // A command that writes refuses beside the running service, and the service keeps writing.
+    let beside = fixture.run_offline(&["operator-access", "renew"]);
+    assert!(!beside.status.success());
+    let detail = String::from_utf8_lossy(&beside.stderr);
+    assert!(
+        detail.contains("another ratahq-api process is running on this database"),
+        "{detail}"
+    );
+    assert_eq!(own_access(&fixture, "manager-j9-beside").0, first_end);
     fixture.stop();
 
     let renewed = fixture.run_offline(&["operator-access", "renew"]);

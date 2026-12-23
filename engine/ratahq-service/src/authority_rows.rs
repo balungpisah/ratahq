@@ -330,7 +330,6 @@ fn known_collection(collection: &str) -> Option<&'static str> {
         client_auth::META_ROWS,
         client_auth::REGISTRATION_ROWS,
         client_auth::GRANT_ROWS,
-        client_auth::APPLICATION_AUTHORITY_ROWS,
         client_auth::ONBOARDING_PACKAGE_ROWS,
         client_auth::CONSUMED_ONBOARDING_PACKAGE_ROWS,
         client_auth::REGISTRATION_APPROVED_ROWS,

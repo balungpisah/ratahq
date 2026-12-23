@@ -733,6 +733,66 @@ async fn required_harness() -> Harness {
     }
 }
 
+/// One holder per operator and schema: a second one refuses, waits only as long as it was told,
+/// and gets the lock when the first session ends. A holder whose session is cut takes the lock
+/// again, unless somebody else has it by then.
+#[tokio::test]
+async fn one_process_holds_the_operators_lock() {
+    use ratahq_store_postgres::{ProcessLock, ProcessLockCheck, ProcessLockError};
+    use std::time::Duration;
+    let harness = required_harness().await;
+    let options = PgConnectOptions::from_str(&env::var("RATAHQ_TEST_DATABASE_URL").unwrap())
+        .unwrap()
+        .options([("search_path", harness.schema.as_str())]);
+    let acquire = |operator: &'static str, wait: u64| {
+        ProcessLock::acquire_with_options(options.clone(), operator, Duration::from_secs(wait))
+    };
+    let cut = async |operator: &str| {
+        let ended: Vec<bool> = sqlx::query_scalar(
+            "SELECT pg_terminate_backend(pid) FROM pg_locks WHERE locktype = 'advisory' \
+             AND granted AND objid = hashtext($1 || '/' || $2)::oid",
+        )
+        .bind(&harness.schema)
+        .bind(operator)
+        .fetch_all(&harness.admin)
+        .await
+        .unwrap();
+        assert_eq!(ended, [true]);
+    };
+
+    let mut first = acquire("operator-one", 0).await.unwrap();
+    assert_eq!(first.check().await, ProcessLockCheck::Held);
+    assert_eq!(
+        acquire("operator-one", 0).await.unwrap_err(),
+        ProcessLockError::Held
+    );
+    let other_operator = acquire("operator-two", 0).await.unwrap();
+    drop(other_operator);
+
+    cut("operator-one").await;
+    assert_eq!(first.check().await, ProcessLockCheck::Held);
+    assert_eq!(
+        acquire("operator-one", 0).await.unwrap_err(),
+        ProcessLockError::Held,
+        "the lock was taken again, not only the session"
+    );
+
+    let waiting = tokio::spawn(acquire("operator-one", 30));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!waiting.is_finished());
+    // The waiting process gets the lock of the cut session before its holder looks again.
+    cut("operator-one").await;
+    let second = waiting.await.unwrap().unwrap();
+    assert_eq!(first.check().await, ProcessLockCheck::Taken);
+    drop(second);
+    assert_eq!(
+        acquire("operator-one", 10).await.map(drop),
+        Ok(()),
+        "a dropped lock is released"
+    );
+    harness.teardown().await;
+}
+
 #[tokio::test]
 async fn explicit_migration_and_runtime_verification_are_separated() {
     let Ok(url) = env::var("RATAHQ_TEST_DATABASE_URL") else {

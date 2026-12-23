@@ -128,8 +128,6 @@ fn generated_registry() -> ApplicationRegistry {
             approvals: two_approvals(),
             actor_role: ADMIN,
             now: UnixSeconds(3_100),
-            reactivation_credential: Some(cred("cred-app-reactivated-2")),
-            reactivation_rotation_window: None,
         })
         .unwrap();
     walk(
@@ -201,14 +199,12 @@ fn generated_registry() -> ApplicationRegistry {
     registry
 }
 
-/// Captured by serializing [`generated_registry`] with the code as it stood before the
-/// registry moved to copy-on-write collections (commit `c9c5711`), when these bytes were the
-/// sealed snapshot. The sealed snapshot and its signature are gone; the serialized form stays
-/// byte-identical.
+/// The serialized form of [`generated_registry`]. A change of these bytes is a change of the
+/// stored form.
 const GOLDEN_SNAPSHOT: &[u8] = include_bytes!("golden_registry_snapshot.json");
 
 #[test]
-fn the_generated_registry_seals_to_the_bytes_captured_before_copy_on_write() {
+fn the_generated_registry_serializes_to_the_recorded_bytes() {
     let registry = generated_registry();
     let mut written = Vec::new();
     registry.write_snapshot(&mut written).unwrap();
@@ -517,11 +513,6 @@ impl RowModel {
                 } else {
                     two_approvals()
                 };
-                let reactivation_credential = match self.rng.below(4) {
-                    0 => None,
-                    1 => Some(cred(&format!("cred-{}", self.rng.below(60)))),
-                    _ => Some(cred(&format!("cred-fresh-{now}"))),
-                };
                 let outcome = self.registry.transition(TransitionApplication {
                     application: app(&application),
                     to,
@@ -529,8 +520,6 @@ impl RowModel {
                     approvals,
                     actor_role: ADMIN,
                     now: UnixSeconds(now),
-                    reactivation_credential,
-                    reactivation_rotation_window: None,
                 });
                 if let (Ok(()), Some(from)) = (&outcome, from) {
                     self.edges.insert((from, to));
@@ -617,7 +606,7 @@ impl RowModel {
 fn base_rows_plus_the_change_set_equal_the_new_rows_over_a_long_random_command_sequence() {
     let mut edges = BTreeSet::new();
     let mut succeeded: BTreeMap<&'static str, usize> = BTreeMap::new();
-    for seed in 1..=6 {
+    for seed in 1..=12 {
         let mut model = RowModel::new(seed);
         for _ in 0..600 {
             model.step();
@@ -691,13 +680,11 @@ fn a_refused_command_yields_an_empty_change_set() {
         registry
             .transition(TransitionApplication {
                 application: app("app-one"),
-                to: ApplicationLifecycleState::Active,
+                to: ApplicationLifecycleState::Proposed,
                 reason: TransitionReason::new("reviewed").unwrap(),
                 approvals: RecordedApprovals::none(),
                 actor_role: ADMIN,
                 now: UnixSeconds(3_020),
-                reactivation_credential: Some(cred("cred-planted")),
-                reactivation_rotation_window: None,
             })
             .unwrap_err(),
     );
@@ -984,7 +971,6 @@ fn the_row_loader_has_no_hidden_bound() {
                 reason: TransitionReason::new("routine").unwrap(),
                 actor_role: ADMIN,
                 approvals: two_approvals(),
-                credential_epoch: crate::lifecycle::CredentialEpochSignal::NoNewEpoch,
                 effective_at: UnixSeconds(at),
             })
             .unwrap();

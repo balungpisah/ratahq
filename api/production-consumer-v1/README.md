@@ -24,6 +24,15 @@ and open tokens keep working. Earlier than that, after the end or for a disabled
 refused with `access-renewal-refused`. No request renews the operator's own client: that is refused with
 `client-lifecycle-self-refused`, and it is done with a command on the server.
 An identity adjudicator is renewed in the startup configuration, so its row never sets `renewal_due`. Ed25519 public keys use exactly 43 characters of canonical unpadded base64url.
+One application of the manager's tenant is suspended or reactivated at
+`/api/v1/management/applications/{application_id}/lifecycle` with `action` `suspend` or
+`reactivate`. While it is suspended its client gets `422 application-not-active` with every token,
+whenever issued, and `401 invalid-client` at the token exchange. Its keys, epochs and expiry times
+do not change, so after reactivation a token that has not expired works again. An action the current
+state does not allow gets `409 application-lifecycle-conflict`. An application that holds management
+or identity adjudication authority cannot be suspended. While it is suspended,
+`renew-access` for its client is refused with `access-renewal-refused` and `renewal_due` is false;
+the end of its access does not move, so reactivate it before that day and then renew.
 This slice has no public events or webhooks, so it publishes no empty AsyncAPI contract.
 
 Management dispute reads require the application explicitly:
@@ -133,8 +142,8 @@ returns the same receipt. Capacity exhaustion returns the existing typed retry-l
 `503 registration-capacity-exhausted` with `Retry-After`. This capacity refusal applies to
 general authority mutations that would exceed the sealed snapshot budget, not only enrolment.
 
-Each committed enrolment operation emits `membership-enrolled` history: `created-unclaimed`
-for a new member and `existing-unclaimed` for an existing member under a new key. The latter
+Each committed enrolment operation emits `membership-enrolled` history: `created`
+for a new member and `existing` for an existing member under a new key. The latter
 records a completed operation, not a second creation. Exact receipt replay emits no new event.
 Historical declared account keys remain reserved after departure or an ambiguous split. If no
 current membership resolves, the platform cannot enrol that account again in this step; no

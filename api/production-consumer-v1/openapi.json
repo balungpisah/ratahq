@@ -273,7 +273,8 @@
             "required": false,
             "schema": {
               "type": "integer",
-              "minimum": 0
+              "minimum": 0,
+              "maximum": 9223372036854775807
             }
           },
           {
@@ -282,7 +283,8 @@
             "required": false,
             "schema": {
               "type": "integer",
-              "minimum": 0
+              "minimum": 0,
+              "maximum": 9223372036854775807
             }
           },
           {
@@ -538,51 +540,6 @@
         }
       }
     },
-    "/management/applications/{application_id}/roster": {
-      "get": {
-        "operationId": "getApplicationRoster",
-        "security": [
-          {
-            "workloadBearer": []
-          }
-        ],
-        "parameters": [
-          {
-            "$ref": "#/components/parameters/ApplicationId"
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Manager-authorized application control roster and admission policies",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "schemas/application-roster-response.schema.json"
-                }
-              }
-            }
-          },
-          "400": {
-            "$ref": "#/components/responses/Problem"
-          },
-          "401": {
-            "$ref": "#/components/responses/Problem"
-          },
-          "403": {
-            "$ref": "#/components/responses/Problem"
-          },
-          "404": {
-            "$ref": "#/components/responses/Problem"
-          },
-          "422": {
-            "$ref": "#/components/responses/Problem"
-          },
-          "503": {
-            "$ref": "#/components/responses/Problem"
-          }
-        }
-      }
-    },
     "/management/operations/{operation_id}": {
       "get": {
         "operationId": "getManagementOperation",
@@ -616,6 +573,69 @@
             "$ref": "#/components/responses/Problem"
           },
           "422": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/management/applications/{application_id}/lifecycle": {
+      "post": {
+        "operationId": "manageApplicationLifecycle",
+        "security": [
+          {
+            "workloadBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ApplicationId"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "schemas/application-lifecycle-request.schema.json"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/ApplicationLifecycleOperation"
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "409": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "413": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "415": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "422": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "429": {
             "$ref": "#/components/responses/Problem"
           },
           "503": {
@@ -5680,6 +5700,16 @@
           "application/json": {
             "schema": {
               "$ref": "schemas/lifecycle-operation-response.schema.json"
+            }
+          }
+        }
+      },
+      "ApplicationLifecycleOperation": {
+        "description": "Application state after a suspension or reactivation",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "schemas/application-lifecycle-operation-response.schema.json"
             }
           }
         }

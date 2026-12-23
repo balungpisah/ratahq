@@ -29,8 +29,7 @@ the start and names the failing check.
 
 The `authority_integrity` custody secret is mandatory: without it the service does not start.
 Do not change or remove it while the database holds rows; the rows would no longer verify.
-The secrets `identity_snapshot` and `registry_snapshot` are retired; a custody bundle that still
-names either is refused by name.
+A custody bundle with an unknown member is refused.
 
 The schema is one baseline migration. A database made by an earlier build is refused by the
 `migrate` service and by the API; nothing is migrated (see "Stored-format cutovers start a fresh

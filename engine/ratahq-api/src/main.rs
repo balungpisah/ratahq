@@ -7,7 +7,6 @@
 //! becomes ready. No operator token or maintenance capability enters HTTP state.
 
 mod bootstrap;
-mod hex;
 mod operator;
 mod runtime_config;
 mod seed;
@@ -26,8 +25,9 @@ use ratahq_api::{
     consumer::{ConsumerAppState, consumer_router_with_limit},
     telemetry::{self, Component, Level},
 };
+use ratahq_engine::OperatorPrincipal;
 use ratahq_service::{PersistedService, PersistenceStatus};
-use ratahq_store_postgres::PostgresStore;
+use ratahq_store_postgres::{PostgresStore, ProcessLock, ProcessLockCheck, ProcessLockError};
 use ratahq_tenancy::domain::UnixSeconds;
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
@@ -50,7 +50,13 @@ const STARTUP_AUDIT_TIMEOUT: Duration = Duration::from_secs(10);
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// Includes sockets still receiving headers, before request admission.
 const MAX_CONNECTIONS: usize = 1024;
-const USAGE: &str = "usage:\n  ratahq-api [serve]\n  ratahq-api migrate-only\n  ratahq-api --migrate-only\n  ratahq-api seed --file <seed.json> [--bootstrap-summary <summary.json>]\n  ratahq-api init --directory <path> --public-origin <https-origin> [--listen <address>] [--container-paths] [--with-adjudicator | --adjudicators <1-5>]\n  ratahq-api evidence admit --file <bundle.json>\n  ratahq-api evidence transition --file <transitions.json>\n  ratahq-api evidence retention --file <query.json>\n  ratahq-api grouping sign --file <content.json>\n  ratahq-api trust-release sign --file <content.json>\n  ratahq-api roster publish --file <roster.json>\n  ratahq-api membership transition --file <transition.json>\n  ratahq-api removals init\n  ratahq-api operator-access renew\n";
+/// How long a starting service waits for the process it replaces. Longer than PostgreSQL needs to
+/// end the session of a host that vanished.
+const PROCESS_LOCK_SERVE_WAIT: Duration = Duration::from_secs(30);
+/// An offline command waits only for the session of a process that has just exited.
+pub(crate) const PROCESS_LOCK_COMMAND_WAIT: Duration = Duration::from_secs(2);
+const PROCESS_LOCK_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+const USAGE: &str = "usage:\n  ratahq-api [serve]\n  ratahq-api migrate-only\n  ratahq-api --migrate-only\n  ratahq-api seed --file <seed.json> [--bootstrap-summary <summary.json>]\n  ratahq-api init --directory <path> --public-origin <https-origin> [--listen <address>] [--container-paths] [--adjudicators <1-5>]\n  ratahq-api evidence admit --file <bundle.json>\n  ratahq-api evidence transition --file <transitions.json>\n  ratahq-api evidence retention --file <query.json>\n  ratahq-api grouping sign --file <content.json>\n  ratahq-api trust-release sign --file <content.json>\n  ratahq-api roster publish --file <roster.json>\n  ratahq-api membership transition --file <transition.json>\n  ratahq-api removals init\n  ratahq-api operator-access renew\n";
 
 #[derive(Debug, Eq, PartialEq)]
 enum Mode {
@@ -67,6 +73,7 @@ enum StopReason {
     Signal,
     Poisoned,
     ClockStepped,
+    LockTaken,
     ServerFinished,
     ServerFailed,
 }
@@ -77,6 +84,7 @@ impl StopReason {
             Self::Signal => "signal",
             Self::Poisoned => "poisoned",
             Self::ClockStepped => "clock-stepped",
+            Self::LockTaken => "process-lock-taken",
             Self::ServerFinished => "server-finished",
             Self::ServerFailed => "server-failed",
         }
@@ -212,14 +220,6 @@ fn parse_init_mode(arguments: &[String]) -> Result<Mode, &'static str> {
             index += 1;
             continue;
         }
-        if flag == "--with-adjudicator" {
-            if adjudicators.is_some() {
-                return Err(USAGE);
-            }
-            adjudicators = Some(1);
-            index += 1;
-            continue;
-        }
         let value = arguments
             .get(index + 1)
             .filter(|value| !value.starts_with("--"))
@@ -301,6 +301,24 @@ pub(crate) fn removals_refused(error: ratahq_service::ServiceError) -> &'static 
     "removals list refused"
 }
 
+/// Take the lock that keeps a second process from writing this operator's records.
+pub(crate) async fn take_process_lock(
+    database_url: &str,
+    operator: &OperatorPrincipal,
+    wait: Duration,
+) -> Result<ProcessLock, &'static str> {
+    ProcessLock::acquire(database_url, operator.as_str(), wait)
+        .await
+        .map_err(|error| match error {
+            ProcessLockError::Held => {
+                "another ratahq-api process is running on this database; stop it first"
+            }
+            ProcessLockError::Unavailable => {
+                "process lock could not be taken: database unavailable"
+            }
+        })
+}
+
 async fn serve(runtime: LoadedRuntime) -> Result<(), &'static str> {
     let startup_started = Instant::now();
     let now = SystemTime::now()
@@ -335,6 +353,14 @@ async fn serve(runtime: LoadedRuntime) -> Result<(), &'static str> {
         .map_err(|_| "runtime database readiness verification failed")?;
     telemetry::log(Level::Info, "startup-database-verified", &[]);
     let close_store = store.clone();
+    // Taken before anything is restored: what this process reads must still be the newest state
+    // when it serves. A predecessor that is still stopping gets a short time to finish.
+    let mut process_lock = take_process_lock(
+        &runtime.database_url,
+        &runtime.service_config.operator,
+        PROCESS_LOCK_SERVE_WAIT,
+    )
+    .await?;
 
     let mut service = PersistedService::start(runtime.service_config, store)
         .await
@@ -557,7 +583,35 @@ async fn serve(runtime: LoadedRuntime) -> Result<(), &'static str> {
         }
     });
 
-    let stop_reason = wait_for_stop(poison_receiver, clock_receiver, &mut server).await;
+    let (lock_sender, lock_receiver) = oneshot::channel::<()>();
+    let lock_monitor = tokio::spawn(async move {
+        let mut previous = ProcessLockCheck::Held;
+        loop {
+            tokio::time::sleep(PROCESS_LOCK_CHECK_INTERVAL).await;
+            let found = process_lock.check().await;
+            if found != previous {
+                telemetry::log(
+                    match found {
+                        ProcessLockCheck::Held => Level::Info,
+                        ProcessLockCheck::Unreachable => Level::Warn,
+                        ProcessLockCheck::Taken => Level::Error,
+                    },
+                    "process-lock-changed",
+                    &[("held", Value::from(found == ProcessLockCheck::Held))],
+                );
+                previous = found;
+            }
+            // Another process may commit now, so what this one holds in memory is no longer
+            // known to be current.
+            if found == ProcessLockCheck::Taken {
+                let _ = lock_sender.send(());
+                return;
+            }
+        }
+    });
+
+    let stop_reason =
+        wait_for_stop(poison_receiver, clock_receiver, lock_receiver, &mut server).await;
     accepting.store(false, Ordering::Release);
     telemetry::metrics().set_readiness(Component::Accepting, false);
     let shutdown_started = Instant::now();
@@ -591,6 +645,9 @@ async fn serve(runtime: LoadedRuntime) -> Result<(), &'static str> {
                     Ok(StopReason::ClockStepped) => {
                         Err("wall clock stepped beyond tolerance; restart required")
                     }
+                    Ok(StopReason::LockTaken) => {
+                        Err("another process took this operator's records; restart required")
+                    }
                     Err(error) => Err(error),
                     Ok(StopReason::ServerFinished | StopReason::ServerFailed) => {
                         unreachable!("server completion was handled before shutdown")
@@ -621,6 +678,9 @@ async fn serve(runtime: LoadedRuntime) -> Result<(), &'static str> {
     clock_monitor.abort();
     let _ = clock_monitor.await;
     close_store_bounded(&close_store).await;
+    // Last: a successor may start once the lock's session has ended.
+    lock_monitor.abort();
+    let _ = lock_monitor.await;
     telemetry::log(
         match outcome {
             Ok(()) => Level::Info,
@@ -752,6 +812,7 @@ fn probe_ready(readiness: &Readiness, persistence: PersistenceStatus) -> bool {
 async fn wait_for_stop(
     mut poison_receiver: oneshot::Receiver<()>,
     mut clock_receiver: oneshot::Receiver<()>,
+    mut lock_receiver: oneshot::Receiver<()>,
     server: &mut tokio::task::JoinHandle<Result<(), std::io::Error>>,
 ) -> Result<StopReason, &'static str> {
     tokio::select! {
@@ -762,6 +823,9 @@ async fn wait_for_stop(
         clock = &mut clock_receiver => clock
             .map(|()| StopReason::ClockStepped)
             .map_err(|_| "clock monitor stopped unexpectedly"),
+        lock = &mut lock_receiver => lock
+            .map(|()| StopReason::LockTaken)
+            .map_err(|_| "process lock monitor stopped unexpectedly"),
         server_result = server => Ok(match server_result {
             Ok(Ok(())) => StopReason::ServerFinished,
             Ok(Err(_)) | Err(_) => StopReason::ServerFailed,
@@ -938,10 +1002,11 @@ mod tests {
     async fn completed_server_task_wins_the_stop_arbiter() {
         let (_poison_sender, poison_receiver) = oneshot::channel();
         let (_clock_sender, clock_receiver) = oneshot::channel();
+        let (_lock_sender, lock_receiver) = oneshot::channel();
         let mut server = tokio::spawn(async { Ok(()) });
 
         assert_eq!(
-            wait_for_stop(poison_receiver, clock_receiver, &mut server).await,
+            wait_for_stop(poison_receiver, clock_receiver, lock_receiver, &mut server).await,
             Ok(StopReason::ServerFinished)
         );
     }
@@ -950,6 +1015,7 @@ mod tests {
     async fn clock_step_stops_the_process_before_server_completion() {
         let (_poison_sender, poison_receiver) = oneshot::channel();
         let (clock_sender, clock_receiver) = oneshot::channel();
+        let (_lock_sender, lock_receiver) = oneshot::channel();
         let mut server = tokio::spawn(async {
             tokio::time::sleep(Duration::from_secs(30)).await;
             Ok(())
@@ -957,7 +1023,7 @@ mod tests {
         clock_sender.send(()).unwrap_or(());
 
         assert_eq!(
-            wait_for_stop(poison_receiver, clock_receiver, &mut server).await,
+            wait_for_stop(poison_receiver, clock_receiver, lock_receiver, &mut server).await,
             Ok(StopReason::ClockStepped)
         );
         server.abort();

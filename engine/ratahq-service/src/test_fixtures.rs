@@ -5,14 +5,10 @@
 
 #![allow(clippy::unwrap_used)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use ed25519_dalek::{Signer, SigningKey};
-use ratahq_engine::{
-    AdmissionPolicySet, AuthorityGroup, AuthorityGroupId, AuthorityPolicy, ControllerId,
-    EvidenceEpochId, FirstPartyControlRoster, IssuerId, OperatorPrincipal, PolicyScopeId,
-    SubjectId,
-};
+use ratahq_engine::OperatorPrincipal;
 use ratahq_identity::domain::HandleDerivationKey;
 use ratahq_tenancy::{
     GenesisDeploymentId, GenesisIdentity, GenesisRegistryPlan,
@@ -138,44 +134,8 @@ pub(crate) fn config() -> ServiceConfig {
     }
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-/// Admission policies for the two rostered subjects, issued by signing key 31.
-fn admission_policies() -> AdmissionPolicySet {
-    let issuer = IssuerId::new("issuer-control").unwrap();
-    let group = AuthorityGroupId::new("authority-one").unwrap();
-    let policies = ["alice", "bob"]
-        .into_iter()
-        .map(|subject| {
-            let subject = SubjectId::new(subject).unwrap();
-            let policy = AuthorityPolicy::new(
-                OperatorPrincipal::new(OPERATOR).unwrap(),
-                subject.clone(),
-                EvidenceEpochId::new("evidence-v1").unwrap(),
-                PolicyScopeId::new("policy-v1").unwrap(),
-                BTreeMap::from([(
-                    group.clone(),
-                    AuthorityGroup {
-                        members: BTreeMap::from([(
-                            issuer.clone(),
-                            hex(signing_key(31).verifying_key().as_bytes()),
-                        )]),
-                    },
-                )]),
-                1,
-            )
-            .unwrap();
-            (subject, policy)
-        })
-        .collect();
-    AdmissionPolicySet::new(policies).unwrap()
-}
-
 /// Production retention bounds (`ratahq-api` bootstrap): 10 000 assertion replays, 1 024 tokens.
 pub(crate) fn initial_management_authority() -> InitialManagementAuthority {
-    let policies = admission_policies();
     let template = ApplicationRecordWire {
         application: ApplicationId::new(CONSUMER_APPLICATION).unwrap(),
         owning_tenant: TenantId::new("tenant-management").unwrap(),
@@ -263,20 +223,6 @@ pub(crate) fn initial_management_authority() -> InitialManagementAuthority {
                 policy_root_epoch: 1,
                 expires_at: 3_000,
             },
-            roster: FirstPartyControlRoster {
-                operator_principal: OperatorPrincipal::new(OPERATOR).unwrap(),
-                entries: BTreeMap::from([
-                    (
-                        SubjectId::new("alice").unwrap(),
-                        ControllerId::new("alice-owner").unwrap(),
-                    ),
-                    (
-                        SubjectId::new("bob").unwrap(),
-                        ControllerId::new("bob-owner").unwrap(),
-                    ),
-                ]),
-            },
-            admission_policies: policies,
             activation: ApplicationActivationDecision {
                 approvals: RecordedApprovals::new([
                     ApprovalReference::new("write-path-consumer-approval-one").unwrap(),

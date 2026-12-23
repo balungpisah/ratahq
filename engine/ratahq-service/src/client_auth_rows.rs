@@ -21,7 +21,6 @@ use super::*;
 pub const META_ROWS: &str = "client/meta";
 pub const REGISTRATION_ROWS: &str = "client/registration";
 pub const GRANT_ROWS: &str = "client/grant";
-pub const APPLICATION_AUTHORITY_ROWS: &str = "client/application-authority";
 pub const ONBOARDING_PACKAGE_ROWS: &str = "client/onboarding-package";
 pub const CONSUMED_ONBOARDING_PACKAGE_ROWS: &str = "client/consumed-onboarding-package";
 pub const REGISTRATION_APPROVED_ROWS: &str = "client/registration-approved";
@@ -283,14 +282,6 @@ impl ClientAuthAuthority {
         })
     }
 
-    fn application_authority_row<'a>(&'a self, application: &'a str) -> Option<Row<'a>> {
-        Self::bytes_row(
-            APPLICATION_AUTHORITY_ROWS,
-            &self.state.application_authority,
-            application,
-        )
-    }
-
     fn onboarding_package_row<'a>(&'a self, application: &'a str) -> Option<Row<'a>> {
         Self::bytes_row(
             ONBOARDING_PACKAGE_ROWS,
@@ -412,12 +403,6 @@ impl ClientAuthAuthority {
             )
             .chain(
                 state
-                    .application_authority
-                    .sorted_iter()
-                    .filter_map(|(application, _)| self.application_authority_row(application)),
-            )
-            .chain(
-                state
                     .onboarding_packages
                     .sorted_iter()
                     .filter_map(|(application, _)| self.onboarding_package_row(application)),
@@ -522,7 +507,6 @@ impl ClientAuthAuthority {
         let state = &mut self.state;
         let registrations = state.registrations.take_dirty();
         let grants = state.grants.take_dirty();
-        let application_authority = state.application_authority.take_dirty();
         let onboarding_packages = state.onboarding_packages.take_dirty();
         let consumed = state.consumed_onboarding_packages.take_dirty();
         let approved = state.registration_approved_clients.take_dirty();
@@ -550,12 +534,6 @@ impl ClientAuthAuthority {
         }
         for client in &grants {
             compare(base.grant_row(client), this.grant_row(client))?;
-        }
-        for application in &application_authority {
-            compare(
-                base.application_authority_row(application),
-                this.application_authority_row(application),
-            )?;
         }
         for application in &onboarding_packages {
             compare(
@@ -705,16 +683,11 @@ impl ClientAuthLoader {
                 require_tenant(row, Some(&grant.tenant_id))?;
                 insert_unique(&mut state.grants, row, grant)?;
             }
-            APPLICATION_AUTHORITY_ROWS | ONBOARDING_PACKAGE_ROWS => {
+            ONBOARDING_PACKAGE_ROWS => {
                 let bytes: BytesRowWire = decode(collection, key, value)?;
                 require_key(row, &bytes.application_id)?;
                 require_tenant(row, None)?;
-                let map = if collection == APPLICATION_AUTHORITY_ROWS {
-                    &mut state.application_authority
-                } else {
-                    &mut state.onboarding_packages
-                };
-                insert_unique(map, row, bytes.bytes)?;
+                insert_unique(&mut state.onboarding_packages, row, bytes.bytes)?;
             }
             CONSUMED_ONBOARDING_PACKAGE_ROWS => {
                 let consumed: ApplicationRowWire = decode(collection, key, value)?;
@@ -840,7 +813,6 @@ impl ClientAuthLoader {
         // Loaded maps are a base, not a change.
         state.registrations.take_dirty();
         state.grants.take_dirty();
-        state.application_authority.take_dirty();
         state.onboarding_packages.take_dirty();
         state.consumed_onboarding_packages.take_dirty();
         state.replay.take_dirty();

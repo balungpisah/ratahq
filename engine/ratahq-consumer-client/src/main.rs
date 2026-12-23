@@ -26,6 +26,7 @@ const USAGE: &str = r#"usage:
   ratahq-consumer key public --credential <file>
   ratahq-consumer onboard --base-url <origin> --credential <file> --application-id <id> [--idempotency-key <key>] [--prepared-request <file>]
   ratahq-consumer manage-client-lifecycle --base-url <origin> --credential <file> --client-id <id> --input <file|-> [--idempotency-key <key>]
+  ratahq-consumer manage-application-lifecycle --base-url <origin> --credential <file> --application-id <id> --input <file|-> [--idempotency-key <key>]
   ratahq-consumer get-client-lifecycle-operation --base-url <origin> --credential <file> --operation-id <id>
   ratahq-consumer submit-typed-claim --base-url <origin> --credential <file> --input <file|-> --expected-participation-epoch <n> --owner-presentation-grant-id <id> [--idempotency-key <key>]
   ratahq-consumer submit-lifecycle-event --base-url <origin> --credential <file> --input <file|-> --expected-participation-epoch <n> [--idempotency-key <key>]
@@ -36,7 +37,6 @@ const USAGE: &str = r#"usage:
   ratahq-consumer get-platform-handle --base-url <origin> --credential <file>
   ratahq-consumer get-dispute-state --base-url <origin> --credential <file> --claim-id <id>
   ratahq-consumer get-management-dispute-state --base-url <origin> --credential <file> --application-id <id> --claim-id <id>
-  ratahq-consumer get-application-roster --base-url <origin> --credential <file> --application-id <id>
   ratahq-consumer register-grant --base-url <origin> --credential <file> --input <file|-> --owner-presentation-grant-id <id> [--idempotency-key <key>]
   ratahq-consumer inspect-grant --base-url <origin> --credential <file> --subject <handle> --owner-presentation-grant-id <id>
   ratahq-consumer withdraw-grant --base-url <origin> --credential <file> --input <file|-> --owner-presentation-grant-id <id> [--idempotency-key <key>]
@@ -173,6 +173,24 @@ async fn dispatch(args: &[String], stdin: &mut impl Read) -> Result<Value, Strin
                 .await
                 .map_err(|e| e.to_string())
         }
+        Command::ManageApplicationLifecycle => {
+            let application_id = req(&flags, "application-id")?;
+            ratahq_consumer_client::validate_consumer_identifier(application_id)
+                .map_err(|_| "invalid application id".to_owned())?;
+            if let Some(key) = flags.get("idempotency-key") {
+                ratahq_consumer_client::validate_idempotency_key(key)
+                    .map_err(|_| "invalid idempotency key".to_owned())?;
+            }
+            let body = read_json_input(&flags, stdin)?;
+            client(&flags, credential()?)?
+                .manage_application_lifecycle(
+                    application_id,
+                    &body,
+                    flags.get("idempotency-key").map(String::as_str),
+                )
+                .await
+                .map_err(|e| e.to_string())
+        }
         Command::SubmitTypedClaim | Command::SubmitLifecycleEvent => {
             let body = read_json_input(&flags, stdin)?;
             let client = client(&flags, credential()?)?;
@@ -250,10 +268,6 @@ async fn dispatch(args: &[String], stdin: &mut impl Read) -> Result<Value, Strin
             .map_err(|e| e.to_string()),
         Command::GetManagementDisputeState => client(&flags, credential()?)?
             .get_management_dispute_state(req(&flags, "application-id")?, req(&flags, "claim-id")?)
-            .await
-            .map_err(|e| e.to_string()),
-        Command::GetApplicationRoster => client(&flags, credential()?)?
-            .get_application_roster(req(&flags, "application-id")?)
             .await
             .map_err(|e| e.to_string()),
         Command::RegisterGrant => {

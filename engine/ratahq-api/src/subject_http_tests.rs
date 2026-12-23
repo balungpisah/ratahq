@@ -67,23 +67,21 @@ async fn provision(
     getrandom::fill(&mut bytes).unwrap();
     let secret = ratahq_identity::InvitationSecret::from_csprng_bytes(bytes);
     let (application, subject) = (application.to_owned(), subject.to_owned());
-    let provisioned = service
+    service
         .commit(move |owner| {
-            owner.provision_identity_membership_with_invitation(
-                IdentityMembershipProvisioning {
+            let provisioned =
+                owner.provision_identity_membership(IdentityMembershipProvisioning {
                     application,
                     tenant: TENANT.to_owned(),
                     subject: subject.clone(),
                     participation_epoch: format!("epoch-{subject}"),
                     account_user: format!("user-{subject}"),
-                },
-                secret,
-                at,
-            )
+                })?;
+            owner.issue_identity_invitation(&provisioned.membership, &secret, at)?;
+            Ok((provisioned.handle, secret.expose_once()))
         })
         .await
-        .unwrap();
-    (provisioned.handle, provisioned.invitation)
+        .unwrap()
 }
 
 /// [`provision`] for a person who already has a membership in another application.

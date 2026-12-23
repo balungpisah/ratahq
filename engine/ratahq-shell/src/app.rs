@@ -577,10 +577,6 @@ pub fn build_router(state: ShellState) -> axum::Router {
             get(operator::dispute),
         )
         .route(
-            "/applications/{application_id}/roster",
-            get(operator::application_roster),
-        )
-        .route(
             "/registration-requests",
             get(operator::registration_requests),
         )

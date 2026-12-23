@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -17,11 +17,7 @@ use ratahq_api::dto::{
     ClientLifecycleRequest, ManagementOnboardingRequest, RegistrationDecisionRequest,
     RegistrationFilingRequest,
 };
-use ratahq_engine::{
-    AdmissionPolicySet, AuthorityGroup, AuthorityGroupId, AuthorityPolicy, ControllerId,
-    EvidenceEpochId, FirstPartyControlRoster, IssuerId, OperatorPrincipal, PolicyScopeId,
-    SubjectId,
-};
+use ratahq_engine::OperatorPrincipal;
 use ratahq_identity::HandleDerivationKey;
 use ratahq_service::{
     ApplicationActivationDecision, ApprovedConsumerPackage, IdentityMembershipProvisioning,
@@ -162,57 +158,6 @@ fn config(at: u64) -> ServiceConfig {
     }
 }
 
-fn roster() -> FirstPartyControlRoster {
-    FirstPartyControlRoster {
-        operator_principal: OperatorPrincipal::new(OPERATOR).unwrap(),
-        entries: BTreeMap::from([
-            (
-                SubjectId::new("alice").unwrap(),
-                ControllerId::new("alice-owner").unwrap(),
-            ),
-            (
-                SubjectId::new("bob").unwrap(),
-                ControllerId::new("bob-owner").unwrap(),
-            ),
-        ]),
-    }
-}
-
-fn admission_policies() -> AdmissionPolicySet {
-    let issuer_key = signing_key(31).verifying_key();
-    let issuer = IssuerId::new("issuer-http-control").unwrap();
-    let group = AuthorityGroupId::new("authority-http-one").unwrap();
-    let policies = ["alice", "bob"]
-        .into_iter()
-        .map(|subject| {
-            let subject = SubjectId::new(subject).unwrap();
-            let policy = AuthorityPolicy::new(
-                OperatorPrincipal::new(OPERATOR).unwrap(),
-                subject.clone(),
-                EvidenceEpochId::new("evidence-http-v1").unwrap(),
-                PolicyScopeId::new("policy-http-v1").unwrap(),
-                BTreeMap::from([(
-                    group.clone(),
-                    AuthorityGroup {
-                        members: BTreeMap::from([(
-                            issuer.clone(),
-                            issuer_key
-                                .as_bytes()
-                                .iter()
-                                .map(|byte| format!("{byte:02x}"))
-                                .collect(),
-                        )]),
-                    },
-                )]),
-                1,
-            )
-            .unwrap();
-            (subject, policy)
-        })
-        .collect();
-    AdmissionPolicySet::new(policies).unwrap()
-}
-
 fn initial_authority(at: u64) -> InitialManagementAuthority {
     InitialManagementAuthority {
         registration: RegisteredWorkloadClient {
@@ -278,8 +223,6 @@ fn initial_authority(at: u64) -> InitialManagementAuthority {
                 policy_root_epoch: 1,
                 expires_at: at + 3_600,
             },
-            roster: roster(),
-            admission_policies: admission_policies(),
             activation: ApplicationActivationDecision {
                 approvals: RecordedApprovals::new([
                     ApprovalReference::new("consumer-approval-http-one").unwrap(),
@@ -314,12 +257,6 @@ fn initial_authority(at: u64) -> InitialManagementAuthority {
 }
 
 async fn initialized_service() -> PersistedService<InMemoryStore> {
-    initialized_service_with_policies(admission_policies()).await
-}
-
-async fn initialized_service_with_policies(
-    policies: AdmissionPolicySet,
-) -> PersistedService<InMemoryStore> {
     let at = now();
     let store = InMemoryStore::new();
     let mut service = PersistedService::start(config(at), store).await.unwrap();
@@ -331,8 +268,7 @@ async fn initialized_service_with_policies(
         )
         .await
         .unwrap();
-    let mut authority = initial_authority(at);
-    authority.approved_packages[0].admission_policies = policies;
+    let authority = initial_authority(at);
     service
         .commit(|owner| owner.install_initial_management_authority(authority))
         .await
@@ -1599,13 +1535,13 @@ async fn registration_refusal_and_conflicts_over_http() {
 }
 
 #[tokio::test]
-async fn standalone_grant_roster_and_management_dispute_state_over_http() {
+async fn standalone_grant_and_management_dispute_state_over_http() {
     let (app, subject) = app_with_subject().await;
     let manager = token(&app, MANAGEMENT_CLIENT, "management-http-key", 11).await;
     let onboard = command_request(
         "/api/v1/management/applications",
         json!({
-            "idempotency_key": "http-onboard-grant-roster",
+            "idempotency_key": "http-onboard-grant",
             "created_at_unix_seconds": now(),
             "application_id": "application-http-consumer",
         }),
@@ -1615,22 +1551,7 @@ async fn standalone_grant_roster_and_management_dispute_state_over_http() {
     assert_eq!(status, StatusCode::OK, "{body}");
     let workload = token(&app, "client-http-consumer", "consumer-http-key", 12).await;
 
-    // 1. Inspect application roster via management endpoint
-    let (status, _, roster_body) = send(
-        &app,
-        request(
-            "GET",
-            "/api/v1/management/applications/application-http-consumer/roster",
-            Body::empty(),
-            Some(&manager),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{roster_body}");
-    assert_eq!(roster_body["application_id"], "application-http-consumer");
-    assert!(roster_body["roster"]["entries"].is_object());
-
-    // 2. Register standalone owner presentation grant and project before any claim is filed
+    // 1. Register standalone owner presentation grant and project before any claim is filed
     let grant_id = "standalone-grant-000001";
     let mut grant_req = request(
         "POST",
@@ -1676,7 +1597,7 @@ async fn standalone_grant_roster_and_management_dispute_state_over_http() {
     assert_eq!(proj_body["signals"], json!([]));
     assert_eq!(proj_body["coverage_states"], json!(["not-observed"]));
 
-    // 3. Each later change answers with the consent revision the next one must offer.
+    // 2. Each later change answers with the consent revision the next one must offer.
     for (revision, action, terms) in [
         (
             1,
@@ -1710,6 +1631,63 @@ async fn standalone_grant_roster_and_management_dispute_state_over_http() {
         .await;
         assert_eq!(status, StatusCode::OK, "{action} {changed}");
         assert_eq!(changed["result"]["consent_revision"], revision + 1);
+    }
+
+    // A time filter beyond the stored range is the caller's mistake, not an outage.
+    for (method, path, body, bearer) in [
+        (
+            "GET",
+            "/api/v1/management/history?from=9223372036854775808",
+            String::new(),
+            &manager,
+        ),
+        (
+            "POST",
+            "/api/v1/history",
+            json!({"to_unix_seconds": 9_223_372_036_854_775_808_u64}).to_string(),
+            &workload,
+        ),
+    ] {
+        let (status, _, refused) = send(&app, request(method, path, body, Some(bearer))).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{path} {refused}");
+        assert_eq!(refused["code"], "history-query-invalid");
+    }
+
+    // 3. A suspended application is refused at once; reactivation lets the same token work.
+    let workload_status = async || {
+        let (status, _, body) = send(
+            &app,
+            request("POST", "/api/v1/history", "{}".to_owned(), Some(&workload)),
+        )
+        .await;
+        (status, body["code"].as_str().map(str::to_owned))
+    };
+    assert_eq!(workload_status().await.0, StatusCode::OK);
+    for (action, state) in [("suspend", "suspended"), ("reactivate", "active")] {
+        let (status, _, changed) = send(
+            &app,
+            command_request(
+                "/api/v1/management/applications/application-http-consumer/lifecycle",
+                json!({
+                    "idempotency_key": format!("application-{action}"),
+                    "created_at_unix_seconds": now(),
+                    "action": action,
+                }),
+                &manager,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{action} {changed}");
+        assert_eq!(changed["result"]["state"], state);
+        let expected = if state == "active" {
+            (StatusCode::OK, None)
+        } else {
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Some("application-not-active".to_owned()),
+            )
+        };
+        assert_eq!(workload_status().await, expected, "{action}");
     }
 
     // 4. The operator's client inventory names the onboarded workload.

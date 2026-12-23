@@ -811,7 +811,6 @@ def main() -> int:
         cli("get-dispute-state", extra=["--claim-id", primary_claim])
         cli("get-management-dispute-state", "manager",
             extra=["--application-id", APPLICATION, "--claim-id", primary_claim])
-        cli("get-application-roster", "manager", extra=["--application-id", APPLICATION])
         history = cli("get-history")
         cli("get-history-detail", extra=["--event-id", history["events"][0]["event_id"]])
 

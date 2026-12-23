@@ -698,13 +698,13 @@ pub(crate) struct ConsentWitness {
     pub standalone_matched: bool,
 }
 
-/// The one refusal identity admission emits: no caller can distinguish a malformed handle,
-/// an unknown membership, a foreign tenant, or a person in any non-admitting state.
 /// Whether `handle` is the platform handle of the workload's own application.
 pub(crate) fn is_workload_platform_handle(workload: &AuthorizedWorkload, handle: &str) -> bool {
     ratahq_contract::is_platform_handle(handle, &workload.tenant_id, &workload.application_id)
 }
 
+/// The one refusal identity admission emits: no caller can distinguish a malformed handle,
+/// an unknown membership, a foreign tenant, or a person in any non-admitting state.
 pub(crate) fn membership_not_admitted() -> ServiceError {
     ServiceError::ConsumerRefused {
         code: "membership-not-admitted",

@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -17,11 +17,7 @@ use axum::{
 use ed25519_dalek::{Signer, SigningKey};
 use ratahq_api::consumer::{ConsumerAppState, consumer_router, consumer_router_with_limit};
 use ratahq_api::dto::{ClientLifecycleRequest, ManagementOnboardingRequest};
-use ratahq_engine::{
-    AdmissionPolicySet, AuthorityGroup, AuthorityGroupId, AuthorityPolicy, ControllerId,
-    EvidenceEpochId, FirstPartyControlRoster, IssuerId, OperatorPrincipal, PolicyScopeId,
-    SubjectId,
-};
+use ratahq_engine::OperatorPrincipal;
 use ratahq_identity::HandleDerivationKey;
 use ratahq_service::{
     ApplicationActivationDecision, ApprovedConsumerPackage, InitialManagementAuthority,
@@ -163,57 +159,6 @@ fn config(at: u64) -> ServiceConfig {
     }
 }
 
-fn roster() -> FirstPartyControlRoster {
-    FirstPartyControlRoster {
-        operator_principal: OperatorPrincipal::new(OPERATOR).unwrap(),
-        entries: BTreeMap::from([
-            (
-                SubjectId::new("alice").unwrap(),
-                ControllerId::new("alice-owner").unwrap(),
-            ),
-            (
-                SubjectId::new("bob").unwrap(),
-                ControllerId::new("bob-owner").unwrap(),
-            ),
-        ]),
-    }
-}
-
-fn admission_policies() -> AdmissionPolicySet {
-    let issuer_key = signing_key(31).verifying_key();
-    let issuer = IssuerId::new("issuer-http-control").unwrap();
-    let group = AuthorityGroupId::new("authority-http-one").unwrap();
-    let policies = ["alice", "bob"]
-        .into_iter()
-        .map(|subject| {
-            let subject = SubjectId::new(subject).unwrap();
-            let policy = AuthorityPolicy::new(
-                OperatorPrincipal::new(OPERATOR).unwrap(),
-                subject.clone(),
-                EvidenceEpochId::new("evidence-http-v1").unwrap(),
-                PolicyScopeId::new("policy-http-v1").unwrap(),
-                BTreeMap::from([(
-                    group.clone(),
-                    AuthorityGroup {
-                        members: BTreeMap::from([(
-                            issuer.clone(),
-                            issuer_key
-                                .as_bytes()
-                                .iter()
-                                .map(|byte| format!("{byte:02x}"))
-                                .collect(),
-                        )]),
-                    },
-                )]),
-                1,
-            )
-            .unwrap();
-            (subject, policy)
-        })
-        .collect();
-    AdmissionPolicySet::new(policies).unwrap()
-}
-
 fn initial_authority(at: u64) -> InitialManagementAuthority {
     let consumer_package = ApprovedConsumerPackage {
         tenant_template: tenant_wire(at),
@@ -250,8 +195,6 @@ fn initial_authority(at: u64) -> InitialManagementAuthority {
             policy_root_epoch: 1,
             expires_at: at + 3_600,
         },
-        roster: roster(),
-        admission_policies: admission_policies(),
         activation: ApplicationActivationDecision {
             approvals: RecordedApprovals::new([
                 ApprovalReference::new("consumer-approval-http-one").unwrap(),
@@ -334,12 +277,6 @@ fn initial_authority(at: u64) -> InitialManagementAuthority {
 }
 
 pub(crate) async fn initialized_service() -> PersistedService<InMemoryStore> {
-    initialized_service_with_policies(admission_policies()).await
-}
-
-async fn initialized_service_with_policies(
-    policies: AdmissionPolicySet,
-) -> PersistedService<InMemoryStore> {
     let at = now();
     let store = InMemoryStore::new();
     let mut service = PersistedService::start(config(at), store).await.unwrap();
@@ -351,8 +288,7 @@ async fn initialized_service_with_policies(
         )
         .await
         .unwrap();
-    let mut authority = initial_authority(at);
-    authority.approved_packages[0].admission_policies = policies;
+    let authority = initial_authority(at);
     service
         .commit(|owner| owner.install_initial_management_authority(authority))
         .await

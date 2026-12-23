@@ -16,7 +16,6 @@ pub const HTTP_REQUEST_DURATION_SECONDS_BUCKET: &str =
     "ratahq_http_request_duration_seconds_bucket";
 pub const HTTP_REQUEST_DURATION_SECONDS_SUM: &str = "ratahq_http_request_duration_seconds_sum";
 pub const HTTP_REQUEST_DURATION_SECONDS_COUNT: &str = "ratahq_http_request_duration_seconds_count";
-pub const WORK_DURATION_SECONDS: &str = "ratahq_work_duration_seconds";
 pub const EVIDENCE_INTAKE_TOTAL: &str = "ratahq_evidence_intake_total";
 pub const EVIDENCE_CUT_CACHE_TOTAL: &str = "ratahq_evidence_cut_cache_total";
 pub const TRUST_OPINION_TOTAL: &str = "ratahq_trust_opinion_total";
