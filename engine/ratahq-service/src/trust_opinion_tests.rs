@@ -933,6 +933,98 @@ async fn a_disputed_record_is_counted_and_left_out() {
     assert_ne!(answer.favourable.as_deref(), Some("0.4999"));
 }
 
+/// `request` with its envelope expiring at `expires_at`, signed again.
+fn expiring_at(mut request: EvidenceRecordRequest, expires_at: u64) -> EvidenceRecordRequest {
+    macro_rules! resign {
+        ($wire:expr) => {{
+            $wire.content.envelope.expires_at = expires_at;
+            let (signature_sha256, content_digest, signature_hex) = sign(&$wire.content);
+            $wire.signature_sha256 = signature_sha256;
+            $wire.content_digest = content_digest;
+            request.signature_hex = signature_hex;
+        }};
+    }
+    match &mut request.record {
+        SubmittedEvidenceRecord::Assessment { wire } => resign!(wire),
+        SubmittedEvidenceRecord::Outcome { wire } => resign!(wire),
+        SubmittedEvidenceRecord::Resolution { wire } => resign!(wire),
+        other => panic!("the worked vector has no {other:?}"),
+    }
+    request
+}
+
+const EXPIRES: u64 = NOW + 60;
+const AFTER_EXPIRY: u64 = NOW + 120;
+
+/// The served scenario with every record expiring at `EXPIRES`, and its evidence clock.
+async fn served_expiring() -> (Fixture, Arc<AtomicU64>) {
+    let mut fixture = provisioned().await;
+    for record in worked_vector(&fixture.members) {
+        submit(&fixture, expiring_at(record, EXPIRES)).await;
+    }
+    register_grant(&mut fixture, GRANT_PERIOD).await;
+    let release = release(&fixture, WINDOW);
+    let mut fixture = restart(fixture, vec![release]).await;
+    let clock = Arc::new(AtomicU64::new(NOW));
+    let ledger_clock = Arc::clone(&clock);
+    fixture
+        .service
+        .set_evidence_clock(Arc::new(move || ledger_clock.load(Ordering::SeqCst)));
+    (fixture, clock)
+}
+
+/// Expiry alone moves no trust result: the worked vector reads the same before and after it.
+#[tokio::test]
+async fn expiry_alone_changes_no_opinion() {
+    let (fixture, clock) = served_expiring().await;
+    let live = read_at(&fixture, community(&fixture), NOW).await.unwrap();
+    assert_worked_vector(&live, &fixture);
+    clock.store(AFTER_EXPIRY, Ordering::SeqCst);
+    let expired = read_at(&fixture, community(&fixture), AFTER_EXPIRY)
+        .await
+        .unwrap();
+    assert_worked_vector(&expired, &fixture);
+}
+
+/// The subject may still contest a record after it expired, through the platform's own route,
+/// and that dispute has exactly the effect of the same dispute filed before.
+#[tokio::test]
+async fn a_dispute_after_expiry_counts_like_one_before_it() {
+    let mut answers = Vec::new();
+    for disputed_at in [NOW, AFTER_EXPIRY] {
+        let (fixture, clock) = served_expiring().await;
+        clock.store(disputed_at, Ordering::SeqCst);
+        let target = fixture.members.target.clone();
+        let vouch = expiring_at(
+            assessment(
+                "r-t-1",
+                &fixture.members.referee,
+                &target,
+                AssessmentMeaning::InferredCapability,
+                AssessmentDirection::Favorable,
+                NOW - 500,
+            ),
+            EXPIRES,
+        );
+        dispute(
+            &fixture,
+            "r-t-1",
+            &target,
+            EvidenceRecordRef::Assessment(AssessmentId::new(local("r-t-1")).unwrap()),
+            &vouch,
+        )
+        .await;
+        let answer = read_at(&fixture, community(&fixture), AFTER_EXPIRY)
+            .await
+            .unwrap();
+        assert_eq!(answer.disputed_excluded, Some(1));
+        assert_eq!(answer.distinct_dependencies, Some(3));
+        answers.push((answer.favourable, answer.unfavourable, answer.evidence));
+    }
+    assert!(answers[0].0.is_some());
+    assert_eq!(answers[0], answers[1]);
+}
+
 #[tokio::test]
 async fn members_without_evidence_get_the_engine_abstentions_and_no_numbers() {
     let mut fixture = provisioned().await;

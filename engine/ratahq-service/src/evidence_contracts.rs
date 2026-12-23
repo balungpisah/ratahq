@@ -1137,7 +1137,11 @@ impl UnifiedEvidenceLedger {
                 .records
                 .get(&content.target)
                 .ok_or(EvidenceContractError::UnknownRecord)?;
-            if now >= state.expires_at {
+            // Expiry ends the record's validity period, not the right to contest or repair it
+            // (`knowledge/evidence/claim-lifecycle.md`, "State interaction"). An appeal still
+            // answers a dispute. Only re-entry is refused: its author withdrew the record, and
+            // may not bring it back once it has lapsed.
+            if content.kind == TransitionKind::ReEntry && now >= state.expires_at {
                 return Err(EvidenceContractError::OutsideLifecycle {
                     artifact: "evidence-record",
                 });
@@ -2558,6 +2562,167 @@ mod tests {
                 NOW
             ),
             Err(EvidenceContractError::TransitionForbidden)
+        );
+    }
+
+    fn transition_at(
+        actor: &str,
+        key: &str,
+        kind: TransitionKind,
+        digest: &str,
+        successor: Option<SuccessorRef>,
+        window: (u64, u64),
+    ) -> EvidenceLifecycleTransitionWire {
+        let target = EvidenceRecordRef::Event(id("event-1", EventId::new));
+        let mut wire = transition_wire(actor, key, target, kind, digest, successor);
+        (wire.content.occurred_at, wire.content.expires_at) = window;
+        wire.content_digest = must(digest_of_value(&wire.content));
+        wire
+    }
+
+    /// Expiry ends a record's validity period, not the right to contest or repair it: every
+    /// verb but re-entry applies to an expired record exactly as it does to a live one.
+    #[test]
+    fn an_expired_record_stays_disputable_correctable_withdrawable_and_erasable() {
+        use LifecycleStatus as Status;
+        use TransitionKind as Kind;
+        let target = EvidenceRecordRef::Event(id("event-1", EventId::new));
+        let actor_of = |kind| match kind {
+            Kind::Correction | Kind::Withdrawal | Kind::ReEntry => "actor-1",
+            Kind::Dispute => "contestant-1",
+            Kind::Appeal | Kind::Revocation | Kind::Erasure => "reviewer-1",
+        };
+        // (steps while live, the step after expiry, its result)
+        let cases: [(&[Kind], Kind, Status); 10] = [
+            (&[], Kind::Dispute, Status::Disputed),
+            (&[Kind::Dispute], Kind::Appeal, Status::Active),
+            (&[], Kind::Correction, Status::Corrected),
+            (&[Kind::Dispute], Kind::Correction, Status::Corrected),
+            (&[], Kind::Withdrawal, Status::Withdrawn),
+            (&[Kind::Dispute], Kind::Withdrawal, Status::Withdrawn),
+            (&[], Kind::Revocation, Status::Revoked),
+            (&[], Kind::Erasure, Status::Erased),
+            (&[Kind::Dispute], Kind::Erasure, Status::Erased),
+            (&[Kind::Withdrawal], Kind::Erasure, Status::Erased),
+        ];
+        for (before, kind, expected) in cases {
+            // The record expires at 2000; the last second it is live and two after it.
+            for now in [1_999, 2_000, 3_000] {
+                let mut ledger = UnifiedEvidenceLedger::new();
+                let event = event_wire("event-1", "actor-1", "delivery-1", "fact-1");
+                let digest = event.content_digest.clone();
+                must(ledger.deliver_event(event, NOW));
+                let successor = admit_successor(&mut ledger);
+                for (step, earlier) in before.iter().enumerate() {
+                    must(ledger.apply_transition(
+                        transition_at(
+                            actor_of(*earlier),
+                            &format!("before-{step}"),
+                            *earlier,
+                            &digest,
+                            None,
+                            (950, 2_000),
+                        ),
+                        NOW,
+                    ));
+                }
+                let wire = transition_at(
+                    actor_of(kind),
+                    "delivery-after",
+                    kind,
+                    &digest,
+                    (kind == Kind::Correction).then_some(successor),
+                    (1_990, 4_000),
+                );
+                assert_eq!(
+                    ledger.apply_transition(wire.clone(), now),
+                    Ok(expected),
+                    "{before:?} then {kind:?} at {now}"
+                );
+                assert_eq!(ledger.status(&target), Some(expected));
+                // A redelivery changes nothing.
+                let settled = ledger.clone();
+                assert_eq!(ledger.apply_transition(wire, now), Ok(expected));
+                assert_eq!(ledger, settled);
+            }
+        }
+    }
+
+    /// What expiry does still refuse, and that the ordinary rules are not relaxed by it.
+    #[test]
+    fn an_expired_record_is_never_revived_and_keeps_every_other_transition_rule() {
+        const LATER: (u64, u64) = (2_500, 4_000);
+        let mut ledger = UnifiedEvidenceLedger::new();
+        let event = event_wire("event-1", "actor-1", "delivery-1", "fact-1");
+        let digest = event.content_digest.clone();
+        must(ledger.deliver_event(event, NOW));
+        let refuse = |ledger: &mut UnifiedEvidenceLedger, wire, error| {
+            let before = ledger.clone();
+            assert_eq!(ledger.apply_transition(wire, 3_000), Err(error));
+            assert_eq!(*ledger, before);
+        };
+        // The record's actor may not erase it; another handle may not withdraw it.
+        for (actor, kind) in [
+            ("actor-1", TransitionKind::Erasure),
+            ("reviewer-1", TransitionKind::Withdrawal),
+        ] {
+            refuse(
+                &mut ledger,
+                transition_at(actor, "delivery-2", kind, &digest, None, LATER),
+                EvidenceContractError::TransitionAuthorityMismatch,
+            );
+        }
+        // The transition's own window still binds.
+        refuse(
+            &mut ledger,
+            transition_at(
+                "actor-1",
+                "delivery-2",
+                TransitionKind::Withdrawal,
+                &digest,
+                None,
+                (950, 2_000),
+            ),
+            EvidenceContractError::OutsideLifecycle {
+                artifact: "evidence-lifecycle-transition",
+            },
+        );
+        must(ledger.apply_transition(
+            transition_at(
+                "actor-1",
+                "delivery-2",
+                TransitionKind::Withdrawal,
+                &digest,
+                None,
+                LATER,
+            ),
+            3_000,
+        ));
+        // Withdrawn twice, and disputed once withdrawn: the state machine, not expiry.
+        for (actor, kind) in [
+            ("actor-1", TransitionKind::Withdrawal),
+            ("contestant-1", TransitionKind::Dispute),
+        ] {
+            refuse(
+                &mut ledger,
+                transition_at(actor, "delivery-3", kind, &digest, None, LATER),
+                EvidenceContractError::TransitionForbidden,
+            );
+        }
+        // Re-entry would make lapsed evidence active again.
+        refuse(
+            &mut ledger,
+            transition_at(
+                "actor-1",
+                "delivery-3",
+                TransitionKind::ReEntry,
+                &digest,
+                None,
+                LATER,
+            ),
+            EvidenceContractError::OutsideLifecycle {
+                artifact: "evidence-record",
+            },
         );
     }
 
