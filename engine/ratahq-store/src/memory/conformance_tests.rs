@@ -255,8 +255,8 @@ async fn erasure_requires_its_stored_transition_and_tombstones_without_reconstru
 }
 
 #[tokio::test]
-async fn evidence_keyset_pages_and_snapshot_cut() {
-    conformance::check_evidence_keyset_pages_and_snapshot_cut(&InMemoryStore::new())
+async fn evidence_keyset_pages() {
+    conformance::check_evidence_keyset_pages(&InMemoryStore::new())
         .await
         .unwrap();
 }
@@ -277,9 +277,9 @@ async fn remediation_persist_06_memory_adapter_shape_cas_and_conflict() {
 }
 
 #[tokio::test]
-async fn oversized_stored_heads_are_refused_by_kind() {
+async fn oversized_stored_heads_are_refused() {
     let store = InMemoryStore::new();
-    conformance::check_oversized_stored_heads_are_refused_by_kind(&store, |operator, bytes| {
+    conformance::check_oversized_stored_heads_are_refused(&store, |operator, bytes| {
         let result = store
             .overwrite_service_snapshot_bytes_for_test(&operator, bytes)
             .map_err(|error| error.to_string());

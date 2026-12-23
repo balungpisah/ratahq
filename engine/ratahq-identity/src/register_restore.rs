@@ -331,12 +331,7 @@ impl RestoredRegisterView<'_> {
             }
         }
         for membership in self.memberships.values() {
-            let ordinal = membership
-                .membership_id
-                .as_str()
-                .strip_prefix("mem-")
-                .and_then(|digits| digits.parse::<u64>().ok());
-            if let Some(ordinal) = ordinal
+            if let Some(ordinal) = super::membership_ordinal(&membership.membership_id)
                 && ordinal >= self.next_membership_ordinal
             {
                 return Self::refuse_restore(format!(

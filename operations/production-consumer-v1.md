@@ -260,27 +260,15 @@ The authority is stored as rows: `authority_entities` (identity, tenancy, client
 owner-grant entities) and `authority_tokens`, plus one signed head of format 11 in
 `service_snapshots.snapshot_bytes`. Each commit writes its changed rows, the head and the
 operation in one serializable transaction under the revision fence. The head is at most
-4,096 bytes: the store refuses a larger head before writing, and migration
-`0010_authority_head_bound.sql` adds a `NOT VALID` CHECK with the same bound for every later
-insert or update (existing rows are not scanned). Migration
-`0011_operation_service_revision.sql` stamps each operation receipt with the revision of the
-commit that wrote it; a receipt stored before it takes the maximum `BIGINT`, a revision reserved
-for that meaning (commits stop one below it), so such a database refuses start-up
-(`operation-revision`) whatever its head and needs re-initialisation. Migration
-`0012_retire_engine_artifacts_and_global_journal.sql` drops the unused `rosters`, `snapshots`,
-`manifests` and `artifacts` tables, deletes journal rows without a tenant and makes the
-journal's tenant coordinates NOT NULL; run it with the service stopped (it scans `journal`
-under lock). `history-revision` and
+4,096 bytes: the store refuses a larger head before writing, and the column has a CHECK with the
+same bound. The schema is one baseline migration, `0001_schema.sql`. Each operation receipt is
+stamped with the revision of the commit that wrote it. `history-revision` and
 `operation-revision` refuse a rollback of the head and its rows that left newer history or
 receipts untouched (a partial restore, or tampering that does not rewrite those tables). They
-do not stop an attacker who can write `operations` or `business_history`. Migration
-`0013_integrity_macs_and_journal_pk.sql` added a MAC column to both tables. Every row written
-since then carries a MAC, checked when the row is read to answer a request or a replay: a missing
-or wrong one refuses (`receipt-mac`, `history-mac`). The migration does not fill in older rows, so
-on an upgraded database a row from before it also refuses when read; that alone is not a sign of
-tampering. A receipt's revision stamp is outside its MAC, so such an
-attacker can still lower a stamp. Commands no longer carry composite snapshot, payload or owner-grant byte budgets, and authority commits journal nothing: the `journal` table
-holds only the tenant evidence streams.
+do not stop an attacker who can write `operations` or `business_history`. Every row of both tables carries a MAC, checked when the row
+is read to answer a request or a replay: a wrong one refuses (`receipt-mac`, `history-mac`). A
+receipt's revision stamp is outside its MAC, so such an attacker can still lower a stamp.
+Authority commits journal nothing: the `journal` table holds only the tenant evidence streams.
 
 Startup verifies, in order, before it serves anything: the `authority_integrity` secret is
 configured; the start probe; the head (format, operator, signature, revision equal to the
@@ -315,14 +303,14 @@ retired-adjudicator-key ceiling and the owner-grant byte budgets are gone; a ret
 that still names either retired field is refused. The API admits at most 64 requests (32 reads and 32 writes), with a separate
 16-page Passport limit.
 
-The row cutover is a **clean cut**. A store written before it — a format-10 composite head,
-or the reserved head row of the earlier dual-write build — does not start; the refusal names
-re-initialisation, and no migration or compatibility decoder exists. Re-initialise: retire the
-old database (keep its final backup as the record), regenerate bootstrap with `ratahq-api
-init`, start against an empty database and re-onboard consumers. For an existing deployment
-that already runs on rows, remove `identity_snapshot` and `registry_snapshot` from the custody
-bundle, compute the new file's SHA-256, and set it as the custody bundle's digest in the
-runtime configuration before starting the new image; the remaining secrets must not change.
+The baseline schema is a **clean cut**. A database made by an earlier build does not start: its
+applied migrations differ from the binary's, so both `ratahq-api migrate` and startup refuse. The
+answer is re-initialisation, and no migration or compatibility decoder exists. Re-initialise:
+retire the old database (keep its final backup as the record), regenerate bootstrap with
+`ratahq-api init`, start against an empty database and re-onboard consumers.
+The custody secrets `identity_snapshot` and `registry_snapshot` are retired and refused by name.
+To reuse a custody bundle that still has them, remove both and repin the custody bundle digest in
+the runtime configuration; the remaining secrets must not change.
 Startup time and memory now grow with the number of rows; measure them before admitting growth.
 
 The sealed evidence-state manifest is `ratahq-evidence-state-manifest/3`: its
@@ -495,7 +483,8 @@ Before applying the supplied Kubernetes objects, the operator must create `ratah
 with key `production-consumer-v1.json`, `ratahq-genesis-plan` with key
 `genesis-plan.json`, `ratahq-custody` with keys `custody-bundle.json` and
 `management-bootstrap.json`, and `ratahq-database` with distinct `migration-url` and
-`runtime-url` keys. These are governed prerequisites, not repository defaults. Apply and
+`runtime-url` keys. The manifest claims a volume `ratahq-removals` for the removals list; copy the
+list off that volume often (see "The removals list"). These are governed prerequisites, not repository defaults. Apply and
 observe the `ratahq-migrate` Job to successful completion before creating the Deployment.
 
 ## Genesis and first startup
@@ -538,6 +527,7 @@ token, custody value or database URL, and the gate
 - **Structured logs** on standard error, one JSON object per line with `ts`, `level`, `event`
   and a closed field set. Lifecycle events: `startup-begin`, `startup-database-verified`,
   `startup-service-restored`, `startup-genesis-settled`, `startup-removals-settled`,
+  `startup-removals-disabled-for-development`,
   `startup-management-bootstrap-settled`, `listening` (with `startup_ms`),
   `database-health-changed`, `service-poisoned`, `mutation-task-failed`,
   `mutation-task-unsettled`, `mutation-deadline-expired`, `clock-stepped`, `backend-failure`,
@@ -568,7 +558,7 @@ token, custody value or database URL, and the gate
   improvements alone are not evidence of increased throughput.
 
 `deploy/observability/alerts.yaml` holds the alert rules bound to those series: target down,
-readiness withdrawn, database unhealthy, service poisoned, clock stepped or drifting,
+readiness withdrawn, database unhealthy, a restart, a restart loop,
 authentication/authorization/stale-authority refusal surges, idempotency conflicts, capacity
 exhaustion, oversized requests, dependency failures, 5xx responses, p99 latency, access that is about
 to end, and sign-in provider keys that cannot be refreshed or ran out. Load them
@@ -665,6 +655,9 @@ only through the same complete startup reconciliation.
 
 ## Access renewal
 
+**Rolling back after a renewal:** a release without renewal cannot read the `client-renewed` history
+event. History pages that contain the event fail there until it passes retention.
+
 A self-registered client's access lasts at most one year; a package approved at startup keeps the
 end it was approved with. Read `GET /api/v1/management/clients` regularly: each row
 carries `access_ends_at_unix_seconds`, and `renewal_due` turns true 60 days before it. To approve
@@ -673,8 +666,13 @@ current epochs. The new end is one year after the approval. The client changes n
 has ended is not renewed; the refusal is `access-renewal-refused`.
 
 The operator's own access follows the same rules: one year, `renewal_due` in its last 60 days, and
-no renewal once it has ended or is disabled. No request can renew it. Stop the serving process, run
-this on the server with the same configuration and custody files as `serve`, and start again:
+no renewal once it has ended or is disabled. No request can renew it.
+
+**Do not roll back past an operator renewal:** a release without this command does not start on a
+database where the operator was renewed.
+
+Stop the serving process, run this on the server with the same configuration and custody files as
+`serve`, and start again:
 
 ```sh
 ratahq-api operator-access renew
@@ -682,10 +680,9 @@ ratahq-api operator-access renew
 
 It takes no input file. It prints the new end, one year from now, and writes a `client-renewed`
 history event for the operator's own client. The setup files do not change: they keep the first end,
-and the stored later end counts. An earlier end written into them is ignored and does not shorten access. If the output is
-lost, start the service and read the operator's row in the client list, or its history: a second run
-is refused because the new end is a year away. A release without this command does not start on a renewed
-database, so do not roll back past it. **Do this in time: after the end, neither the operator nor
+and the stored later end counts. An earlier `expires_at` for the management grant is ignored and does
+not shorten access. If the output is lost, start the service and read the operator's row in the client
+list, or its history: a second run is refused because the new end is a year away. **Do this in time: after the end, neither the operator nor
 any other client can be renewed.** Where [admission governance](production-admission/operations.md)
 applies, a second person must approve it, because nobody approves their own access. An identity
 adjudicator is renewed separately, in
@@ -731,11 +728,13 @@ tokens remain bound to their stored epochs and refuse after rotation or disablem
 old private key can no longer authenticate. Do not extend a token to bridge rotation or use
 direct database intervention.
 
-Management-bootstrap and custody rotation require a reviewed ceremony and an
-implementation-supported authority transition. AI review may approve the ceremony under
-the production admission policy; actual operational custody is still required. If no repository-supported transition is
-available, stop the release; do not replace mounted signing material underneath a running
-process and do not edit authority rows.
+**The secrets that authenticate stored data cannot be rotated.** The stored rows, the authority
+head, the evidence and the removals list are verified with the secrets they were written under, and
+the service keeps no older ones. Only `history_cursor_secret` (every person signs in again, history
+cursors end) and the provider client secrets can be replaced. If any other custody secret leaks,
+start a new ledger with new custody (`operations/clean-cut-deployment.md`); what the old ledger
+holds does not move over. Management-bootstrap changes require a reviewed ceremony. Do not replace
+mounted signing material underneath a running process and do not edit authority rows.
 
 For urgent containment while management authority or the lifecycle endpoint itself is
 unavailable, withdraw ingress and let bounded tokens expire; record this as containment, not a
@@ -755,9 +754,10 @@ after each supported authority transition.
   convenient revision, or deserialize unverified state into authority.
 - For PostgreSQL commit ambiguity, retry only through the supported idempotent operation
   boundary and read the durable operation record. Do not assume an error means no effect.
-- For suspected key exposure, withdraw ingress, revoke at the external provider where
-  available, preserve forensic copies under policy, and require freshly reviewed and approved
-  custody before recovery.
+- For suspected exposure of a workload key, rotate or disable the client. For suspected exposure of
+  a custody secret, withdraw ingress, preserve forensic copies under policy, and start a new ledger
+  with freshly generated custody: the old one can no longer prove its own rows (see "Rotation and
+  revocation", which also names the two exceptions).
 
 ## Backup, restore and restart rehearsal
 
@@ -798,7 +798,7 @@ A backup is older than what happened after it. Without more, a restore brings ba
 left after the backup was taken, and the content of a record that was erased after it. The
 removals list prevents this. It is one file, kept apart from the database backups, with every
 departure and every erasure. At each start, before the service answers anybody, it applies what
-the database lacks. **Configure it before real people use the service.**
+the database lacks. Without a list the service does not start.
 
 Set `removals_file` in `runtime.json` to an absolute path in a directory that the process may
 write and that is not part of the database or its backups. Then:
@@ -810,7 +810,7 @@ write and that is not part of the database or its backups. Then:
 | Normal start | Both sides are compared. The log event `startup-removals-settled` gives the counts: `listed`, `departures_applied`, `erasures_applied`, `not_present`, `appended`. |
 | A person leaves or closes the departure, or a record is erased | The entry is on disk before the request is answered. If it cannot be written, the request fails and the process stops. The database already holds the removal, and the next start adds it to the list or is refused. |
 | A changed, missing, reordered or foreign line | The start is refused. |
-| `removals_file` is not set | The service starts with the warning `startup-removals-not-configured`, and a restore can undo a removal. |
+| `removals_file` is not set | The start is refused. Only a development setup without real people may set `"development_without_removals_list": true` instead; every start then logs the warning `startup-removals-disabled-for-development`, and a restore can undo a removal. |
 
 To restore: put the **newest** copy of the list in place, then start the restored database. Lines
 that are missing at the end of an old copy cannot be noticed, so an old copy silently forgets the

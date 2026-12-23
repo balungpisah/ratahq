@@ -223,6 +223,13 @@ async fn a_grant_from_the_account_needs_its_passkey_too() {
         StatusCode::UNAUTHORIZED,
         "subject-step-up-required",
     );
+    // A passkey confirmation counts only for the action it was made for.
+    let cookie = confirmed(&world, &cookie, "leave", &mut phone).await;
+    assert_problem(
+        &create(&cookie).await,
+        StatusCode::UNAUTHORIZED,
+        "subject-step-up-required",
+    );
     let cookie = confirmed(&world, &cookie, "create-grant", &mut phone).await;
     let (status, _, body) = create(&cookie).await;
     assert_eq!(status, StatusCode::OK, "{body}");

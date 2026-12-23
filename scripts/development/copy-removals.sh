@@ -11,17 +11,25 @@
 # `offsite-sync.sh` documents. Use another path there, and if possible another store, than the
 # database backups have: losing both together is what this copy protects against.
 #
+# One copy directory belongs to one list: the number of lines orders the copies. After a new ledger
+# started a new list, use a new copy directory and a new OFFSITE_PATH, and keep the old ones.
+#
+# A failed run raises the page RataHQRemovalsCopyFailed in Alertmanager and the next successful run
+# resolves it. A run that never started raises nothing.
+#
 # Usage (on the host):
-#   scripts/development/copy-removals.sh [--list FILE] [--copy-dir DIR] [--local-only]
+#   scripts/development/copy-removals.sh [--compose-dir DIR] [--list FILE] [--copy-dir DIR] [--local-only]
 set -Eeuo pipefail
 umask 077
 
 tree=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
-list=$tree/deploy/development/runtime/removals/removals.jsonl
+compose_dir=$tree/deploy/development
+list=
 copy_dir=$(dirname "$tree")/removals-copies
 local_only=false
 while [[ $# -gt 0 ]]; do
     case $1 in
+        --compose-dir) compose_dir=$2; shift 2 ;;
         --list) list=$2; shift 2 ;;
         --copy-dir) copy_dir=$2; shift 2 ;;
         --local-only) local_only=true; shift ;;
@@ -29,10 +37,39 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+list=${list:-$compose_dir/runtime/removals/removals.jsonl}
+
 refuse() {
     printf 'REMOVALS_COPY_REFUSED: %s\n' "$1" >&2
     exit 1
 }
+
+# The same way to page as backup-postgres.sh: Alertmanager's own amtool, inside its network.
+signal_copy_alert() {
+    docker compose --project-directory "$compose_dir" -f "$compose_dir/compose.yaml" \
+        exec -T alertmanager amtool alert add --alertmanager.url=http://127.0.0.1:9093 \
+        --start="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+        --end="$(date -u -d "$1" +%Y-%m-%dT%H:%M:%SZ)" \
+        --annotation=summary='The removals list could not be copied; see its log on the host' \
+        --annotation=runbook='deploy/development/README.md#the-removals-list' \
+        alertname=RataHQRemovalsCopyFailed severity=page instance=copy-removals </dev/null >/dev/null 2>&1 \
+        || printf 'REMOVALS_COPY_ALERT_UNDELIVERED: Alertmanager did not accept the update\n' >&2
+}
+partial=
+finish() {
+    local status=$?
+    trap '' HUP INT TERM
+    trap - EXIT
+    rm -f -- ${partial:+"$partial"}
+    # An alert that has already ended resolves the one a failed run raised.
+    if [[ $status -eq 0 ]]; then signal_copy_alert now; else signal_copy_alert '+7 days'; fi
+    exit "$status"
+}
+# A signal must end the run with its own status: bash otherwise enters the EXIT trap with status 0.
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap finish EXIT
 for tool in age sha256sum flock; do
     command -v "$tool" >/dev/null || refuse "missing tool: $tool"
 done
@@ -52,7 +89,7 @@ lines=$(wc -l <"$list")
 digest=$(head -n "$lines" "$list" | sha256sum | cut -d' ' -f1)
 copy=$copy_dir/$(printf 'removals-%012d-%s.jsonl.age' "$lines" "${digest:0:16}")
 if [[ ! -e $copy ]]; then
-    trap 'rm -f -- "$copy.partial"' EXIT
+    partial=$copy.partial
     head -n "$lines" "$list" \
         | age --encrypt --recipient "$(cat "$recipient_file")" --output "$copy.partial" \
         || refuse "encryption failed"
