@@ -795,7 +795,8 @@ tenant is ever inferable. This is revisited before evidence from other platforms
 The checker requires Python `jsonschema` 4.26 or newer. It checks every schema under Draft
 2020-12, recursively rejects network, escaping, or missing references, validates positive and
 boundary fixtures, proves negative fixtures fail, compares the runtime problem allowlist exactly
-to `problem-types.json`, refuses retired contribution names, and verifies `SHA256SUMS`.
+to `problem-types.json`, refuses retired contribution names, and verifies `SHA256SUMS`,
+which must list every file here.
 
 Run `scripts/production-consumer/check-public-contract.sh` and the `consumer_api` conformance
 tests after any public transport change.
