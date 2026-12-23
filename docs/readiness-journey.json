@@ -18,7 +18,7 @@
     {"step": "15", "status": "manual-check", "needs": ["N7"], "last_check": "never"},
     {"step": "16", "status": "not-reached", "because_of": "6", "needs": ["M1", "N7"], "last_check": "never"},
     {"step": "17", "status": "not-ready", "needs": ["N8"], "today": "/me?signin=failed", "last_check": "never"},
-    {"step": "18", "status": "not-ready", "needs": ["M4"], "today": "renewed once, then the operator is refused (401 invalid-client)"},
+    {"step": "18", "status": "ready"},
     {"step": "19", "status": "manual-check", "needs": [], "last_check": "never"},
     {"step": "20", "status": "not-reached", "because_of": "6", "needs": ["M1"]},
     {"step": "21", "status": "not-ready", "needs": ["N9"], "today": "sign-in failed and no alert names it"},

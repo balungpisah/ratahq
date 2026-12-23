@@ -109,10 +109,15 @@ fn tenant_wire(tenant: &str) -> TenantRecordWire {
 }
 
 fn plan() -> GenesisRegistryPlan {
-    plan_expiring(NOW + 10_000)
+    plan_with(None, NOW + 10_000)
 }
 
-fn plan_expiring(management_credential_expires_at: u64) -> GenesisRegistryPlan {
+/// As the shipped setup records it: the operator's credential ends too.
+fn plan_expiring(expires_at: u64) -> GenesisRegistryPlan {
+    plan_with(Some(UnixSeconds(expires_at)), expires_at)
+}
+
+fn plan_with(credential_expires_at: Option<UnixSeconds>, expires_at: u64) -> GenesisRegistryPlan {
     let credential = CredentialReference::new("credential-management-v1").unwrap();
     let tenant = TenantRecord::new(tenant_wire(TENANT)).unwrap();
     let application = ApplicationRecord::new(application_wire(
@@ -127,8 +132,8 @@ fn plan_expiring(management_credential_expires_at: u64) -> GenesisRegistryPlan {
         tenant,
         application,
         credential,
-        None,
-        UnixSeconds(management_credential_expires_at),
+        credential_expires_at,
+        UnixSeconds(expires_at),
     )
     .unwrap()
 }
@@ -4030,7 +4035,11 @@ async fn token_at(
 }
 
 /// The shared fixture's credentials last an hour; the lapse test needs them past seven days.
-async fn onboarded_for(lifetime: u64) -> (PersistedService<InMemoryStore>, String) {
+/// Start as the server does, first or again: every access of the setup ends after `lifetime`.
+async fn started_for(
+    store: InMemoryStore,
+    lifetime: u64,
+) -> Result<PersistedService<InMemoryStore>, ServiceError> {
     let expires_at = NOW + lifetime;
     let mut config = config();
     config.local_genesis_approval = Some(
@@ -4040,17 +4049,14 @@ async fn onboarded_for(lifetime: u64) -> (PersistedService<InMemoryStore>, Strin
         )
         .unwrap(),
     );
-    let mut service = PersistedService::start(config, InMemoryStore::new())
-        .await
-        .unwrap();
+    let mut service = PersistedService::start(config, store).await?;
     service
         .genesis(
             plan_expiring(expires_at),
             AttemptId::new("attempt-consumer-path").unwrap(),
             UnixSeconds(NOW),
         )
-        .await
-        .unwrap();
+        .await?;
     let mut authority = initial_authority();
     authority.grant.expires_at = expires_at;
     for package in &mut authority.approved_packages {
@@ -4059,8 +4065,12 @@ async fn onboarded_for(lifetime: u64) -> (PersistedService<InMemoryStore>, Strin
     }
     service
         .commit(|service| service.install_initial_management_authority(authority))
-        .await
-        .unwrap();
+        .await?;
+    Ok(service)
+}
+
+async fn onboarded_for(lifetime: u64) -> (PersistedService<InMemoryStore>, String) {
+    let mut service = started_for(InMemoryStore::new(), lifetime).await.unwrap();
     let manager = token(
         &mut service,
         MANAGEMENT_CLIENT,
@@ -4267,9 +4277,16 @@ async fn ended_or_disabled_access_is_not_renewed() {
         .read_authority()
         .management_client_inventory(&manager, NOW)
         .unwrap();
-    assert!(
-        inventory.clients.iter().all(|row| !row.renewal_due),
-        "neither the disabled client nor the operator itself can be renewed"
+    let due: Vec<_> = inventory
+        .clients
+        .iter()
+        .filter(|row| row.renewal_due)
+        .map(|row| row.client_id.as_str())
+        .collect();
+    assert_eq!(
+        due,
+        [MANAGEMENT_CLIENT],
+        "the disabled client is not listed"
     );
 
     // Ended: the operator's own access outlives the product's.
@@ -4323,6 +4340,129 @@ async fn ended_or_disabled_access_is_not_renewed() {
             ..
         })
     ));
+}
+
+/// The operator's own access is renewed on the server, year after year, under the rules of a
+/// product's renewal, and every start after it accepts the later end.
+#[tokio::test]
+async fn the_operators_own_access_is_renewed_on_the_server_every_year() {
+    const DAY: u64 = 24 * 60 * 60;
+    const YEAR: u64 = 365 * DAY;
+    let store = InMemoryStore::new();
+    let mut service = started_for(store.clone(), YEAR).await.unwrap();
+    let operator_at =
+        async |service: &mut PersistedService<InMemoryStore>, jti: &str, entropy, now| {
+            token_at(
+                service,
+                MANAGEMENT_CLIENT,
+                "management-key",
+                11,
+                jti,
+                entropy,
+                now,
+            )
+            .await
+        };
+    let own_row = |service: &PersistedService<InMemoryStore>, bearer: &str, now: u64| {
+        let clients = service
+            .read_authority()
+            .management_client_inventory(bearer, now)
+            .unwrap()
+            .clients;
+        let row = clients
+            .into_iter()
+            .find(|row| row.client_id == MANAGEMENT_CLIENT)
+            .unwrap();
+        (row.access_ends_at_unix_seconds, row.renewal_due)
+    };
+    let mut ends_at = NOW + YEAR;
+    for year in 1..=4_u8 {
+        // Not before the notice period, and only then a warning.
+        let early = ends_at - 60 * DAY - 1;
+        let refused = service.renew_operator_access(early).await.unwrap_err();
+        assert!(
+            matches!(
+                refused,
+                ServiceError::ConsumerRefused {
+                    code: "access-renewal-refused",
+                    ..
+                }
+            ),
+            "{refused:?}"
+        );
+        let due = early + 1;
+        let bearer = operator_at(&mut service, &format!("own-{year}"), 120 + year, early).await;
+        assert_eq!(own_row(&service, &bearer, early), (ends_at, false));
+        assert_eq!(own_row(&service, &bearer, due), (ends_at, true));
+
+        // Still not over HTTP: a bearer cannot renew itself.
+        let mut own = lifecycle_command(
+            &format!("own-over-http-{year}"),
+            ClientLifecycleAction::RenewAccess,
+        );
+        own.client_id = MANAGEMENT_CLIENT.to_owned();
+        own.created_at_unix_seconds = due;
+        assert!(matches!(
+            service.manage_client_lifecycle(&bearer, own, due).await,
+            Err(ServiceError::ConsumerRefused {
+                code: "client-lifecycle-self-refused",
+                ..
+            })
+        ));
+
+        let renewed = service.renew_operator_access(due).await.unwrap();
+        ends_at = due + YEAR;
+        assert_eq!(renewed.result.client_id, MANAGEMENT_CLIENT);
+        assert_eq!(renewed.result.access_ends_at_unix_seconds, Some(ends_at));
+        // The open token goes on, and the history says who was renewed.
+        assert_eq!(own_row(&service, &bearer, due), (ends_at, false));
+        let query = BusinessHistoryRequest {
+            cursor_position: None,
+            upper_revision: None,
+            limit: None,
+            kind: Some(ratahq_store::BusinessEventKind::ClientRenewed),
+            state: None,
+            from_unix_seconds: Some(due),
+            to_unix_seconds: None,
+            identifier: None,
+        };
+        let page = service
+            .read_authority_handle()
+            .management_business_history(&bearer, query, due)
+            .await
+            .unwrap();
+        assert_eq!(page.events.len(), 1, "{:?}", page.events);
+        assert_eq!(
+            page.events[0].operation_id.as_deref(),
+            Some(renewed.result.operation_id.as_str())
+        );
+        // A second run reaches no further, so it is refused.
+        assert!(service.renew_operator_access(due + 1).await.is_err());
+
+        // The server starts again with the setup files it has always had.
+        service = started_for(store.clone(), YEAR)
+            .await
+            .unwrap_or_else(|error| panic!("start after renewal {year}: {error}"));
+    }
+}
+
+/// Access that ended is not brought back on the server either.
+#[tokio::test]
+async fn ended_operator_access_is_not_renewed() {
+    const DAY: u64 = 24 * 60 * 60;
+    let mut service = started_for(InMemoryStore::new(), 30 * DAY).await.unwrap();
+    let refused = service
+        .renew_operator_access(NOW + 30 * DAY)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            &refused,
+            ServiceError::ConsumerRefused { code: "access-renewal-refused", detail }
+                if detail == "this access has already ended"
+        ),
+        "{refused:?}"
+    );
 }
 
 /// Pending requests lapse after seven days: a queue filled by one burst refuses until then,

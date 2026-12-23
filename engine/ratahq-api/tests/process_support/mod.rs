@@ -396,6 +396,17 @@ impl Fixture {
         serde_json::from_slice(&output.stdout).unwrap()
     }
 
+    /// Run one trusted offline command that reads no input file.
+    pub(crate) fn run_offline(&self, words: &[&str]) -> std::process::Output {
+        Command::new(env!("CARGO_BIN_EXE_ratahq-api"))
+            .args(words)
+            .env("RATAHQ_CONFIG_PATH", &self.config)
+            .env("RATAHQ_DATABASE_URL", &self.database_url)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    }
+
     pub(crate) fn stop_database_while_serving(&mut self) {
         let container = std::env::var("RATAHQ_PROCESS_POSTGRES_CONTAINER")
             .expect("RATAHQ_PROCESS_POSTGRES_CONTAINER is required; database restart never skips");
@@ -1186,7 +1197,7 @@ fn plan(names: &Names, now: u64) -> GenesisRegistryPlan {
         tenant,
         application,
         credential,
-        None,
+        Some(UnixSeconds(now + 3_600)),
         UnixSeconds(now + 3_600),
     )
     .unwrap()

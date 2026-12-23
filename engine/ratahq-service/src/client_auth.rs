@@ -168,6 +168,19 @@ pub struct WorkloadGrant {
     pub expires_at: u64,
 }
 
+impl WorkloadGrant {
+    /// Whether this is `configured`, unchanged or with its end moved later by a renewal. The
+    /// setup files keep the first end; the stored, later one is what counts.
+    fn is_grant_or_its_renewal(&self, configured: &Self) -> bool {
+        self.expires_at >= configured.expires_at
+            && *self
+                == Self {
+                    expires_at: self.expires_at,
+                    ..configured.clone()
+                }
+    }
+}
+
 /// One filed self-service registration request and, once decided, its decision. Pending
 /// means no operator has ruled; a decision records who ruled, when, under which operation,
 /// and — for approvals — the client that ruling created.
@@ -1280,7 +1293,11 @@ impl ClientAuthAuthority {
                 self.state.onboarding_packages.get(application_id) == Some(bytes)
             });
         if self.state.registrations.get(&client_id) == Some(&registration)
-            && self.state.grants.get(&client_id) == Some(&grant)
+            && self
+                .state
+                .grants
+                .get(&client_id)
+                .is_some_and(|installed| installed.is_grant_or_its_renewal(&grant))
             && same_packages
             && self.state.retention_policy.as_ref() == Some(&retention_policy)
         {

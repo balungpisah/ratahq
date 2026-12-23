@@ -21,8 +21,9 @@ a workload when its own access ends and, in the last 60 days, sets `renewal_due`
 the same two values for every client in `GET /api/v1/management/clients`. In those 60 days the
 operator's `renew-access` action gives one more year from the day it is accepted, and keys, epochs
 and open tokens keep working. Earlier than that, after the end or for a disabled client it is
-refused with `access-renewal-refused`. The operator cannot renew its own client: that is refused with
-`client-lifecycle-self-refused`. Ed25519 public keys use exactly 43 characters of canonical unpadded base64url.
+refused with `access-renewal-refused`. No request renews the operator's own client: that is refused with
+`client-lifecycle-self-refused`, and it is done with a command on the server.
+An identity adjudicator is renewed in the startup configuration, so its row never sets `renewal_due`. Ed25519 public keys use exactly 43 characters of canonical unpadded base64url.
 This slice has no public events or webhooks, so it publishes no empty AsyncAPI contract.
 
 Management dispute reads require the application explicitly:

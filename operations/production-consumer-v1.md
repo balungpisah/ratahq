@@ -132,10 +132,11 @@ application's records is refused until sharing is published.
 
 Beyond `seed`, the `ratahq-api` binary carries offline subcommands for custody-gated
 operations that must never enter HTTP. Each uses the same runtime configuration and custody
-files as `serve`, reads one bounded (≤ 1 MiB) JSON file that rejects unknown fields, prints
+files as `serve`, reads one bounded (≤ 1 MiB) JSON file that rejects unknown fields (except
+`operator-access renew`, which reads none), prints
 a JSON receipt to stdout, and exits nonzero with detail on stderr for any refusal. None is
-an ingestion API, and none runs while the serving process is live on the same database —
-the durable snapshot fence refuses concurrent commits.
+an ingestion API. Stop the serving process before a command that writes: if both write, the
+durable snapshot fence refuses the slower one, and a serving process refused that way stops.
 
 ```sh
 ratahq-api evidence admit --file bundle.json        # admit a signed evidence bundle
@@ -144,6 +145,7 @@ ratahq-api evidence retention --file query.json     # one record's retention dis
 ratahq-api grouping sign --file content.json        # governor-sign a grouping content
 ratahq-api roster publish --file roster.json        # publish a continuity roster
 ratahq-api membership transition --file x.json      # apply one membership transition
+ratahq-api operator-access renew                    # renew the operator's own access
 ```
 
 `evidence admit` takes `{"tenant_id", "records": [...]}` where each record carries
@@ -600,9 +602,30 @@ end it was approved with. Read `GET /api/v1/management/clients` regularly: each 
 carries `access_ends_at_unix_seconds`, and `renewal_due` turns true 60 days before it. To approve
 another year, send `{"action":"renew-access"}` through the lifecycle route described below, with the
 current epochs. The new end is one year after the approval. The client changes nothing. Access that
-has ended is not renewed; the refusal is `access-renewal-refused`. The operator's own
-access ends as the reviewed bootstrap recorded, one year after setup with the shipped tool. It cannot
-be renewed, its row never says `renewal_due`, and after it ends nobody can renew the other clients.
+has ended is not renewed; the refusal is `access-renewal-refused`.
+
+The operator's own access follows the same rules: one year, `renewal_due` in its last 60 days, and
+no renewal once it has ended or is disabled. No request can renew it.
+
+**Do not roll back past an operator renewal:** a release without this command does not start on a
+database where the operator was renewed.
+
+Stop the serving process, run this on the server with the same configuration and custody files as
+`serve`, and start again:
+
+```sh
+ratahq-api operator-access renew
+```
+
+It takes no input file. It prints the new end, one year from now, and writes a `client-renewed`
+history event for the operator's own client. The setup files do not change: they keep the first end,
+and the stored later end counts. An earlier `expires_at` for the management grant is ignored and does
+not shorten access. If the output is lost, start the service and read the operator's row in the client
+list, or its history: a second run is refused because the new end is a year away. **Do this in time: after the end, neither the operator nor
+any other client can be renewed.** Where [admission governance](production-admission/operations.md)
+applies, a second person must approve it, because nobody approves their own access. An identity
+adjudicator is renewed separately, in
+[its startup configuration](clean-cut-deployment.md).
 
 ## Rotation and revocation
 
