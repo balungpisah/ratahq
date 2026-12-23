@@ -18,6 +18,11 @@ done
 python3 scripts/check_gate_wiring.py --wiring-only >"$TEST_ROOT/wiring.out"
 grep -Fq 'GATE WIRING: noncircular' "$TEST_ROOT/wiring.out"
 
+# Every test and file that a gate or a workflow names must exist.
+python3 scripts/check_gate_references.py >"$TEST_ROOT/references.out"
+grep -Fq 'GATE_REFERENCES_OK' "$TEST_ROOT/references.out"
+python3 scripts/test_check_gate_references.py >"$TEST_ROOT/references-tests.out" 2>&1
+
 # The database privileges in the manifest, deployment template and process gate must agree.
 python3 scripts/check_contextual_passport.py --boundary >"$TEST_ROOT/boundary.out"
 grep -Fxq 'CONTEXTUAL_PASSPORT_BOUNDARY_OK' "$TEST_ROOT/boundary.out"

@@ -1135,6 +1135,15 @@ mod tests {
         ));
     }
 
+    /// Weights are frozen before voting opens, so a projection request cannot carry votes.
+    #[test]
+    fn projection_input_refuses_a_vote_field() {
+        let mut wire = serde_json::to_value(input(&[handle("source-1")])).unwrap();
+        serde_json::from_value::<RoomModerationProjectionInput>(wire.clone()).unwrap();
+        wire["current_votes"] = serde_json::json!([]);
+        assert!(serde_json::from_value::<RoomModerationProjectionInput>(wire).is_err());
+    }
+
     #[test]
     fn consumer_policy_cannot_change_passport_parameters_or_bounds() {
         let mut invalid = policy(Rational::new(2, 1)).content;

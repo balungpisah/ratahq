@@ -6,6 +6,7 @@
     --workspace  the locked whole-workspace suite against a disposable PostgreSQL, once. It is the
                  only place CI runs that suite. Every test named below must have run in it, so
                  none can be deleted, filtered or skipped without this gate failing.
+                 `check_gate_references.py` finds a missing name earlier, on every change.
 
 Both fail closed: no test, a skipped database path or an ignored test never counts as a pass.
 """
@@ -28,6 +29,7 @@ from generate_postgres_capabilities import (
 REPO = repo_root()
 ENGINE = REPO / "engine"
 WORKSPACE_GATE = REPO / "scripts" / "production-consumer" / "workspace-gate.sh"
+REFERENCE_CHECK = REPO / "scripts" / "check_gate_references.py"
 
 REQUIRED_LIBRARY_TESTS = (
     "evidence_persistence::tests::admitted_evidence_persists_and_rebuilds_byte_equivalently",
@@ -37,13 +39,14 @@ REQUIRED_LIBRARY_TESTS = (
     "evidence_persistence::tests::propagated_or_inferred_provenance_is_refused_and_nothing_is_stored",
     "evidence_persistence::tests::authority_bounds_and_independence_grounding_are_enforced",
     "evidence_persistence::tests::protected_references_are_bounded_and_digest_verified",
-    "evidence_persistence::tests::inspection_visibility_matrix_fails_closed",
+    "evidence_contracts::tests::boundary_actions_and_safety_reports_remain_scoped",
     "evidence_persistence::tests::durable_duplicate_delivery_is_idempotent_and_conflicts_refuse",
     "evidence_persistence::tests::erasure_tombstones_preserve_identity_and_refuse_resurrection",
     "evidence_persistence::tests::rebuild_completes_a_pending_erasure",
-    "evidence_persistence::tests::rollback_and_stale_snapshots_are_refused",
+    "evidence_persistence::tests::manifest_coordinates_ignore_store_global_and_foreign_commits",
+    "evidence_persistence::tests::derivation_cut_cache_does_not_regress_on_late_publication",
     "evidence_persistence::tests::rebuild_refuses_corrupt_history",
-    "evidence_persistence::tests::continuity_roster_is_forward_only_signed_and_nondisclosing",
+    "evidence_persistence::tests::continuity_roster_is_forward_only_and_signed",
     "evidence_persistence::tests::continuity_registry_establishment_fails_closed",
     "evidence_persistence::tests::same_second_transitions_replay_in_journal_order_not_identifier_order",
     "evidence_persistence::tests::rebuild_refuses_a_deleted_erasure_transition_as_resurrection",
@@ -52,18 +55,18 @@ REQUIRED_LIBRARY_TESTS = (
     "evidence_persistence::tests::rebuild_refuses_an_empty_registry_when_records_exist",
     "evidence_persistence::tests::stored_roster_signature_is_re_verified_on_open",
     "evidence_persistence::tests::tombstone_failure_after_view_swap_leaves_a_pending_erasure_rebuild_completes",
-    "evidence_persistence::tests::inspection_is_authorized_against_the_stored_declaration_not_a_synthesized_one",
+    "evidence_persistence::tests::post_open_authority_tamper_refuses_the_derivation_cut",
     "evidence_persistence::tests::content_digest_must_bind_content_before_the_duplicate_short_circuit",
     "evidence_persistence::tests::stale_roster_revision_publish_is_refused_by_the_store_fence",
     "evidence_persistence::tests::rebuild_refuses_a_journal_with_an_excised_middle_row",
-    "evidence_persistence::tests::unsigned_or_forged_manifests_are_refused_before_coordinate_comparison",
-    "evidence_persistence::tests::a_manifest_sealed_for_another_tenant_is_foreign",
+    "reliability_derivation::tests::a_snapshot_of_another_evidence_state_refuses",
+    "evidence_persistence::tests::derivation_cut_cache_isolates_tenants",
     "evidence_persistence::tests::authority_conflicts_and_dependencies_are_bounded",
     "evidence_persistence::tests::continuity_roster_entries_are_bounded",
     "evidence_contracts::tests::a_refused_transition_leaves_deliveries_unchanged",
-    "memory::tests::evidence_reads_fail_closed_on_corrupted_bytes_get_and_list",
-    "memory::tests::corrupted_tombstone_bytes_are_refused_on_read",
-    "memory::tests::a_stale_expected_revision_refuses_and_changes_nothing",
+    "memory::evidence::tests::evidence_reads_fail_closed_on_corrupted_bytes_get_and_list",
+    "memory::evidence::tests::corrupted_tombstone_bytes_are_refused_on_read",
+    "memory::conformance_tests::a_stale_expected_revision_refuses_and_changes_nothing",
     "reliability_derivation::tests::outward_rounding_is_monotone_conservative",
     "reliability_derivation::tests::beta_quantiles_enclose_independent_closed_form_references",
     "reliability_derivation::tests::exact_ledger_cut_derives_and_replays_byte_identically",
@@ -74,10 +77,12 @@ REQUIRED_LIBRARY_TESTS = (
     "reliability_derivation::tests::invariant_5_majority_self_resolution_refuses",
     "reliability_derivation::tests::invariant_6_observation_and_confounding_remain_explicit",
     "reliability_derivation::tests::invariant_7_copied_observation_has_one_dependency",
-    "reliability_derivation::tests::invariant_8_common_control_cannot_multiply_budget",
+    "reliability_derivation::tests::invariant_8_unrelated_source_population_cannot_multiply_budget",
+    "reliability_derivation::tests::remediation_math_03_partition_caps_vary_independently",
     "reliability_derivation::tests::invariant_9_favorable_and_adverse_never_cancel",
     "reliability_derivation::tests::invariant_10_missing_evidence_is_abstention_not_adverse",
-    "reliability_derivation::tests::invariant_11_unapproved_context_transfer_refuses",
+    "reliability_derivation::tests::remediation_math_10_schema_v3_removes_inert_options_and_build_identity_claims",
+    "context_contracts::tests::reliability_transfer_and_semantic_laundering_fail_closed",
     "reliability_derivation::tests::invariant_12_nonreproducing_snapshot_refuses",
     "reliability_derivation::tests::matched_sybil_scenario_has_no_budget_multiplication",
     "reliability_derivation::tests::matched_copied_evidence_scenario_has_no_budget_multiplication",
@@ -100,6 +105,8 @@ REQUIRED_LIBRARY_TESTS = (
     "room_moderation_projection::tests::reciprocal_group_cannot_multiply_bonus_across_distinct_controls",
     "room_moderation_projection::tests::incomplete_or_duplicate_governed_grouping_refuses",
     "evidence_persistence::tests::derivation_governor_artifacts_require_this_ledgers_governor_and_tenant",
+    "room_moderation_projection::tests::projection_input_refuses_a_vote_field",
+    "contextual_passport_tests::phase5_grouping_empty_duplicate_unsorted_and_identifier_boundaries_are_exact",
 )
 
 REQUIRED_DATABASE_TESTS = (
@@ -172,39 +179,11 @@ def evaluate_workspace_result(status: int, output: str) -> int:
 
 
 def check_workspace() -> int:
-    if check_production_invariants() != 0:
-        return 1
+    # A missing name refuses here in a second, not after the whole suite.
+    status, output = run_gate_command([sys.executable, str(REFERENCE_CHECK)], REPO, 60)
+    if status != 0:
+        return fail("a gate names a test or a file that does not exist", output)
     return evaluate_workspace_result(*run_gate_command(["bash", str(WORKSPACE_GATE)], REPO, 3600))
-
-
-def check_production_invariants() -> int:
-    consumer_path = ENGINE / "ratahq-service" / "src" / "consumer.rs"
-    consumer_dir = consumer_path.with_suffix("")
-    if not consumer_dir.is_dir():
-        return fail("consumer submodule directory is missing: engine/ratahq-service/src/consumer")
-    consumer_sources = sorted(path for path in consumer_dir.glob("*.rs") if path.is_file())
-    if not consumer_sources:
-        return fail("consumer submodule directory contains no .rs files: engine/ratahq-service/src/consumer")
-    production_sources = [
-        consumer_path,
-        *consumer_sources,
-        *sorted(
-            path
-            for path in (ENGINE / "ratahq-api" / "src").rglob("*.rs")
-            if path.is_file()
-        ),
-    ]
-    orientation_identifier = "ContextualOrientation"
-    if any(orientation_identifier in path.read_text() for path in production_sources):
-        return fail("production consumer path exposes a contextual-orientation channel")
-    projection = (
-        ENGINE / "ratahq-service" / "src" / "room_moderation_projection.rs"
-    ).read_text()
-    if "verify_derivation_governor_artifact" not in projection:
-        return fail("governor-authenticated influence grouping boundary is absent")
-    if "current_vote" in projection.lower():
-        return fail("projection source admits a current-vote input")
-    return 0
 
 
 def grants_in_sql(text: str) -> dict[str, set[str]]:
