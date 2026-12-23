@@ -39,6 +39,15 @@ opinion = client.get_trust_opinion({
 })
 ```
 
+## Scope
+
+This client covers members, consent and grants, typed claims, signed evidence,
+history, trust opinions and passport projections. It does not cover the
+reliability derivation, the room moderation projection, claim links, or filing an
+application registration and reading its status; nor the management routes and the
+person's own `/subject` routes. For those, use the
+[contract](../../api/production-consumer-v1/README.md) directly.
+
 ## Contract guarantees
 
 - **`/api/v1` only** — never uses `/v1`.
