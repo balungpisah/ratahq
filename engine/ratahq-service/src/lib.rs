@@ -246,6 +246,7 @@ pub use consumer::{
 pub use consumer::{
     InvitationIssuedResult, InvitationRedeemedResult, IssueInvitationCommand,
     RedeemInvitationCommand, SUBJECT_ACTOR_CLIENT_ID, SubjectLoginRoute,
+    TokenEndpointAuthentication,
 };
 pub use consumer::{
     ProviderKeyRefreshTarget, ProviderRouteKeysRotatedResult, ProviderRouteOutcome,
@@ -259,7 +260,9 @@ pub use consumer::{
     SubjectRecordView, SubjectRecoveryBegunResult, SubjectRecoveryCodesResult,
     SubjectRecoveryContestedResult,
 };
-pub use custody::{ConsumerHistoryCursorMac, EvidenceCustodyMaterial, GovernorSeedMaterial};
+pub use custody::{
+    ConsumerHistoryCursorMac, EvidenceCustodyMaterial, GovernorSeedMaterial, ProviderClientSecret,
+};
 pub use error::ServiceError;
 pub use persistence::registration_status::{
     REGISTRATION_STATUS_CHALLENGE_TTL_SECONDS, REGISTRATION_STATUS_PROOF_AUDIENCE,

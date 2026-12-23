@@ -67,6 +67,75 @@ pub struct CustodyMaterial {
     /// authority rows can be neither written nor verified. The type stays an `Option` so the
     /// custody bundle can be read and that refusal named.
     pub authority_integrity: Option<[u8; 32]>,
+    /// The client secrets sign-in providers issued to RataHQ, one per provider route.
+    pub provider_client_secrets: Vec<ProviderClientSecret>,
+}
+
+/// Longest accepted provider client secret.
+const MAX_PROVIDER_CLIENT_SECRET_BYTES: usize = 1024;
+
+/// The client secret one sign-in provider issued for one provider route.
+///
+/// The operator names the client and the token endpoint it belongs to, and the service sends
+/// it nowhere else: a route registered under the same name with another client or endpoint does
+/// not receive it. Its `Debug` carries no secret, and it is not serializable.
+#[derive(Clone, Eq, PartialEq)]
+pub struct ProviderClientSecret {
+    pub application: String,
+    pub route: String,
+    pub client_id: String,
+    pub token_endpoint: String,
+    secret: Vec<u8>,
+}
+
+impl ProviderClientSecret {
+    /// Refuses an empty, oversized or non-printable secret, never echoing it.
+    pub fn new(
+        application: String,
+        route: String,
+        client_id: String,
+        token_endpoint: String,
+        secret: String,
+    ) -> Result<Self, ServiceError> {
+        let held = Self {
+            application,
+            route,
+            client_id,
+            token_endpoint,
+            secret: secret.into_bytes(),
+        };
+        if held.secret.is_empty()
+            || held.secret.len() > MAX_PROVIDER_CLIENT_SECRET_BYTES
+            || !held.secret.iter().all(u8::is_ascii_graphic)
+        {
+            return Err(ServiceError::CustodyRefused {
+                detail: "a provider client secret must be 1 to 1024 visible ASCII bytes".to_owned(),
+            });
+        }
+        Ok(held)
+    }
+
+    /// The secret, for the one request that authenticates to the token endpoint.
+    pub fn expose(&self) -> &[u8] {
+        &self.secret
+    }
+}
+
+impl Drop for ProviderClientSecret {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.secret);
+    }
+}
+
+impl std::fmt::Debug for ProviderClientSecret {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ProviderClientSecret")
+            .field("application", &self.application)
+            .field("route", &self.route)
+            .field("secret", &"<redacted>")
+            .finish_non_exhaustive()
+    }
 }
 
 impl Drop for CustodyMaterial {
@@ -230,6 +299,7 @@ pub struct ServiceCustody {
     /// service then refuses to start (`integrity-secret`), because the authority rows can be
     /// neither written nor verified without it.
     authority_integrity: Option<crate::authority_integrity::AuthorityIntegrityKeys>,
+    provider_client_secrets: Vec<ProviderClientSecret>,
 }
 
 impl Drop for ServiceCustody {
@@ -410,6 +480,18 @@ impl ServiceCustody {
             }
         }
 
+        let mut secret_routes = std::collections::BTreeSet::new();
+        for held in &material.provider_client_secrets {
+            if !secret_routes.insert((&held.application, &held.route)) {
+                return Err(ServiceError::CustodyRefused {
+                    detail: format!(
+                        "provider route {} of application {} holds two client secrets",
+                        held.route, held.application
+                    ),
+                });
+            }
+        }
+
         let history_cursor_key = derive_history_cursor_key(material.history_cursor_secret);
         let subject_session_key = derive_subject_session_key(material.history_cursor_secret);
         let authority_integrity = material
@@ -428,6 +510,20 @@ impl ServiceCustody {
             historical_evidence_masters: Vec::new(),
             historical_evidence_governors: BTreeMap::new(),
             authority_integrity,
+            provider_client_secrets: material.provider_client_secrets.clone(),
+        })
+    }
+
+    /// The client secret held for exactly this route, client and token endpoint.
+    pub(crate) fn provider_client_secret(
+        &self,
+        route: &ratahq_identity::ProviderRoute,
+    ) -> Option<&ProviderClientSecret> {
+        self.provider_client_secrets.iter().find(|held| {
+            held.application == route.application().as_str()
+                && held.route == route.route().as_str()
+                && held.client_id == route.client_id()
+                && held.token_endpoint == route.token_endpoint()
         })
     }
 
@@ -784,7 +880,40 @@ mod tests {
             state_binding: [5u8; 32],
             evidence: EvidenceCustodyMaterial::default(),
             authority_integrity: Some([0xa1; 32]),
+            provider_client_secrets: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_provider_client_secret_is_bounded_unique_per_route_and_never_shown() {
+        let held = |route: &str, secret: &str| {
+            ProviderClientSecret::new(
+                "app-one".to_owned(),
+                route.to_owned(),
+                "client".to_owned(),
+                "https://idp.example/token".to_owned(),
+                secret.to_owned(),
+            )
+        };
+        let secret = "s3cret-value";
+        for refused in ["", "with space", "line\nbreak", &"x".repeat(1025)] {
+            let error = held("primary", refused).unwrap_err().to_string();
+            assert!(refused.is_empty() || !error.contains(refused), "{error}");
+        }
+        let entry = held("primary", secret).unwrap();
+        assert!(!format!("{entry:?}").contains(secret));
+
+        let mut two = material();
+        two.provider_client_secrets = vec![entry.clone(), held("other", secret).unwrap()];
+        assert!(ServiceCustody::establish(two).is_ok());
+        let mut twice = material();
+        twice.provider_client_secrets = vec![entry, held("primary", "another").unwrap()];
+        let error = ServiceCustody::establish(twice).err().unwrap().to_string();
+        assert!(error.contains("two client secrets"), "{error}");
+        assert!(
+            !error.contains(secret) && !error.contains("another"),
+            "{error}"
+        );
     }
 
     #[test]

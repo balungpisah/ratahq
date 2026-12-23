@@ -1,0 +1,108 @@
+//! Sign-in through a provider that demands a client secret.
+
+use ratahq_service::ProviderClientSecret;
+
+use super::*;
+
+const CONFIDENTIAL: &str = "confidential";
+/// Carries characters that must be form-encoded before they enter the header.
+const SECRET: &str = "s3cret+with/odd:chars%";
+
+/// A world whose provider demands [`SECRET`] and whose custody holds `held` for the route.
+/// The person is already bound: the invitation was redeemed before the demand began.
+async fn confidential_world(held: Option<(&str, &str)>) -> World {
+    let world = world_with_custody(InMemoryStore::new(), None, |idp, custody| {
+        custody.provider_client_secrets = held
+            .map(|(client, secret)| {
+                ProviderClientSecret::new(
+                    APP.to_owned(),
+                    CONFIDENTIAL.to_owned(),
+                    client.to_owned(),
+                    idp.token_endpoint(),
+                    secret.to_owned(),
+                )
+                .unwrap()
+            })
+            .into_iter()
+            .collect();
+    })
+    .await;
+    let (_, invitation) = world.invitations[0].clone();
+    assert_eq!(
+        redeem(&world, APP, &invitation).await,
+        "/me?signin=redeemed"
+    );
+    let (status, _, response) = send(
+        &world.app,
+        command_request(
+            &format!("/api/v1/management/identity/applications/{APP}/provider-routes"),
+            json!({
+                "created_at_unix_seconds": world.clock.load(Ordering::SeqCst),
+                "route": CONFIDENTIAL,
+                "issuer": world.idp.issuer(),
+                "client_id": CLIENT,
+                "redirect_uri": CALLBACK,
+                "authorization_endpoint": world.idp.authorization_endpoint(),
+                "token_endpoint": world.idp.token_endpoint(),
+                "token_endpoint_auth_method": "client_secret_basic",
+                "namespace_scope_kind": "application",
+                "namespace_version": "v1",
+                "keys": [world.idp.pinned_key()],
+            }),
+            &world.manager,
+            "route-confidential-registration-key",
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(
+        response["result"]["route"]["token_endpoint_auth_method"],
+        "client_secret_basic"
+    );
+    assert!(!response.to_string().contains(SECRET));
+    world.idp.require_client_secret(Some(SECRET));
+    world
+}
+
+#[tokio::test]
+async fn sign_in_works_with_a_provider_that_demands_a_client_secret() {
+    let world = confidential_world(Some((CLIENT, SECRET))).await;
+    assert_eq!(
+        login_through(&world, APP, CONFIDENTIAL).await.0,
+        "/me?signin=ok"
+    );
+    // A route of a public client sends no secret, and this provider now refuses it.
+    assert_eq!(login(&world, APP).await.0, FAILED);
+    // Nothing recorded carries the secret.
+    let service = world.service.lock().await;
+    let identity = serde_json::to_string(service.service().identity()).unwrap();
+    assert!(identity.contains("client_secret_basic"));
+    assert!(!identity.contains("s3cret"));
+}
+
+#[tokio::test]
+async fn a_wrong_client_secret_is_the_ordinary_failed_sign_in() {
+    let world = confidential_world(Some((CLIENT, "another-secret"))).await;
+    assert_eq!(
+        login_through(&world, APP, CONFIDENTIAL).await,
+        (FAILED.to_owned(), None)
+    );
+}
+
+/// A secret is held for one exact client and endpoint. Without a match nobody is sent to the
+/// provider, and the refusal looks like every other one.
+#[tokio::test]
+async fn a_route_without_its_client_secret_starts_no_sign_in() {
+    for held in [None, Some(("another-client", SECRET))] {
+        let world = confidential_world(held).await;
+        let body = |route: &str| json!({"application": APP, "route": route});
+        let start = |body| start_as(&world, "/api/v1/subject/login", body, None, None);
+        let (status, _, refused) = start(body(CONFIDENTIAL)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (_, _, unknown) = start(body("no-such-route")).await;
+        assert_eq!(
+            (&refused["code"], &refused["detail"]),
+            (&unknown["code"], &unknown["detail"])
+        );
+    }
+}

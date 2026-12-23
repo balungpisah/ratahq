@@ -124,6 +124,24 @@ impl PinnedKey {
     }
 }
 
+/// How the service authenticates itself to the provider's token endpoint, in the names OpenID
+/// Connect registers for `token_endpoint_auth_method`.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenEndpointAuthMethod {
+    /// A public client: PKCE only (default).
+    #[default]
+    None,
+    /// The client id and the custody-held client secret in the `Authorization` header.
+    ClientSecretBasic,
+}
+
+impl TokenEndpointAuthMethod {
+    pub fn is_none(&self) -> bool {
+        matches!(self, Self::None)
+    }
+}
+
 /// A tenant administrator's declaration of one route. Plain configuration, not a mint.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -150,6 +168,8 @@ pub struct ProviderRouteConfig {
     /// replaces them and they carry no time limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_source: Option<ProviderKeySource>,
+    #[serde(default, skip_serializing_if = "TokenEndpointAuthMethod::is_none")]
+    pub token_endpoint_auth_method: TokenEndpointAuthMethod,
 }
 
 /// Whether a provider route is owned by an application (scoped to that application's local
@@ -208,6 +228,8 @@ pub struct ProviderRoute {
     scope: ProviderScope,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     key_source: Option<ProviderKeySource>,
+    #[serde(default, skip_serializing_if = "TokenEndpointAuthMethod::is_none")]
+    token_endpoint_auth_method: TokenEndpointAuthMethod,
 }
 
 /// Crate-private deserialization mirror of [`ProviderRoute`] for store rehydration only.
@@ -232,6 +254,8 @@ pub(crate) struct StoredProviderRoute {
     scope: ProviderScope,
     #[serde(default)]
     key_source: Option<ProviderKeySource>,
+    #[serde(default)]
+    token_endpoint_auth_method: TokenEndpointAuthMethod,
 }
 
 impl StoredProviderRoute {
@@ -251,6 +275,7 @@ impl StoredProviderRoute {
                 namespace_version: self.namespace_version,
                 keys: self.keys,
                 key_source: self.key_source,
+                token_endpoint_auth_method: self.token_endpoint_auth_method,
             },
             self.tenant,
             self.scope,
@@ -314,6 +339,7 @@ impl ProviderRoute {
             withdrawn: false,
             scope,
             key_source: config.key_source,
+            token_endpoint_auth_method: config.token_endpoint_auth_method,
         })
     }
 
@@ -359,6 +385,10 @@ impl ProviderRoute {
 
     pub fn token_endpoint(&self) -> &str {
         &self.token_endpoint
+    }
+
+    pub fn token_endpoint_auth_method(&self) -> TokenEndpointAuthMethod {
+        self.token_endpoint_auth_method
     }
 
     pub fn namespace_scope_kind(&self) -> NamespaceScopeKind {
@@ -701,6 +731,7 @@ mod tests {
             namespace_version: NamespaceVersion::new("v1").unwrap(),
             keys: vec![ed_key("k1")],
             key_source: None,
+            token_endpoint_auth_method: TokenEndpointAuthMethod::None,
         }
     }
 
@@ -721,6 +752,20 @@ mod tests {
         assert_eq!(route.key_set_version(), 1);
         assert!(route.canonical_issuer().as_str().starts_with("oidc-"));
         assert_eq!(route.key_ids(), vec!["k1".to_owned()]);
+    }
+
+    #[test]
+    fn the_token_endpoint_method_is_stored_only_when_it_is_not_the_default() {
+        let public = ProviderRoute::from_config(config(), tenant()).unwrap();
+        let stored = serde_json::to_value(&public).unwrap();
+        assert!(stored.get("token_endpoint_auth_method").is_none());
+        let mut declared = config();
+        declared.token_endpoint_auth_method = TokenEndpointAuthMethod::ClientSecretBasic;
+        let confidential = ProviderRoute::from_config(declared, tenant()).unwrap();
+        let stored = serde_json::to_value(&confidential).unwrap();
+        assert_eq!(stored["token_endpoint_auth_method"], "client_secret_basic");
+        let restored: StoredProviderRoute = serde_json::from_value(stored).unwrap();
+        assert_eq!(restored.into_route().unwrap(), confidential);
     }
 
     #[test]

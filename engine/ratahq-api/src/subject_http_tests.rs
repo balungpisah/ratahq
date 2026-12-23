@@ -15,7 +15,7 @@ use axum::{
     body::Body,
     http::{HeaderMap, Request, StatusCode, header},
 };
-use ratahq_service::{IdentityMembershipProvisioning, PersistedService};
+use ratahq_service::{IdentityMembershipProvisioning, PersistedService, custody::CustodyMaterial};
 use ratahq_store::InMemoryStore;
 use ratahq_test_idp::{Knobs, TestIdp};
 use serde_json::{Value, json};
@@ -25,7 +25,7 @@ use crate::{
     peer::PeerAddress,
     test_support::{
         MANAGEMENT_APPLICATION, PUBLIC_ISSUER, TENANT, assertion, command_request, config,
-        exchange_token, initialized_service_with_store_at, request, send,
+        exchange_token, initialized_service_with_config_at, request, send,
     },
 };
 
@@ -116,9 +116,28 @@ async fn world_with_store(store: InMemoryStore) -> World {
 
 /// A world whose per-route start bucket is `(burst, per_second)` instead of the default.
 async fn world_configured(store: InMemoryStore, route_bucket: Option<(u32, f64)>) -> World {
+    world_with_custody(store, route_bucket, |_, _| {}).await
+}
+
+/// A world whose custody material is adjusted once the provider is known.
+async fn world_with_custody(
+    store: InMemoryStore,
+    route_bucket: Option<(u32, f64)>,
+    adjust: impl FnOnce(&TestIdp, &mut CustodyMaterial),
+) -> World {
     let at = now();
     let clock = Arc::new(AtomicU64::new(at));
-    let mut service = initialized_service_with_store_at(at, store.clone()).await;
+    let idp_clock = Arc::clone(&clock);
+    let idp = TestIdp::spawn(
+        CLIENT,
+        "idp-sub-bob",
+        Arc::new(move || idp_clock.load(Ordering::SeqCst)),
+    )
+    .await
+    .unwrap();
+    let mut service_config = config(at);
+    adjust(&idp, &mut service_config.custody);
+    let mut service = initialized_service_with_config_at(at, store.clone(), service_config).await;
     let bob_handle = service
         .commit(|owner| {
             owner.provision_identity_membership(IdentityMembershipProvisioning {
@@ -146,14 +165,6 @@ async fn world_configured(store: InMemoryStore, route_bucket: Option<(u32, f64)>
     };
     let service = Arc::clone(state.shared_service());
     let app = consumer_router(state.clone());
-    let idp_clock = Arc::clone(&clock);
-    let idp = TestIdp::spawn(
-        CLIENT,
-        "idp-sub-bob",
-        Arc::new(move || idp_clock.load(Ordering::SeqCst)),
-    )
-    .await
-    .unwrap();
     let manager = exchange_token(&app, at).await;
     let consumer = consumer_token(&app, &manager, at).await;
     let bob_invitation = issue_invitation(&app, &consumer, &bob_handle, "bob-first", at)
@@ -1089,4 +1100,5 @@ async fn rotating_ipv6_prefixes_cannot_drain_one_route_past_its_start_bucket() {
 }
 
 mod actions;
+mod client_secret;
 mod provider_keys;

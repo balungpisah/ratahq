@@ -11,6 +11,7 @@ async fn main() -> std::io::Result<()> {
     let mut listen = "127.0.0.1:8899".to_owned();
     let mut client_id = "ratahq-dev".to_owned();
     let mut subject = "dev-subject-1".to_owned();
+    let mut client_secret = None;
     let mut args = std::env::args().skip(1);
     while let Some(flag) = args.next() {
         let value = args.next().unwrap_or_default();
@@ -18,9 +19,11 @@ async fn main() -> std::io::Result<()> {
             "--listen" => listen = value,
             "--client-id" => client_id = value,
             "--subject" => subject = value,
+            "--client-secret" => client_secret = Some(value),
             _ => {
                 eprintln!(
-                    "usage: ratahq-test-idp [--listen ADDR] [--client-id ID] [--subject SUB]"
+                    "usage: ratahq-test-idp [--listen ADDR] [--client-id ID] [--subject SUB] \
+                     [--client-secret SECRET]"
                 );
                 std::process::exit(2);
             }
@@ -33,6 +36,7 @@ async fn main() -> std::io::Result<()> {
             .unwrap_or(0)
     });
     let idp = ratahq_test_idp::TestIdp::spawn_on(&listen, &client_id, &subject, clock).await?;
+    idp.require_client_secret(client_secret.as_deref());
     println!(
         "{}",
         serde_json::json!({
@@ -41,6 +45,10 @@ async fn main() -> std::io::Result<()> {
             "token_endpoint": idp.token_endpoint(),
             "jwks_uri": idp.jwks_uri(),
             "client_id": client_id,
+            "token_endpoint_auth_method": match client_secret {
+                Some(_) => "client_secret_basic",
+                None => "none",
+            },
             "keys": [idp.pinned_key()],
         })
     );

@@ -10,6 +10,7 @@
 use ratahq_identity::{
     IdentityActorRole, IdentityError, KEY_SET_MAX_AGE_SECONDS, NamespaceScopeKind, PinnedKey,
     ProviderKeyRefresh, ProviderKeySource, ProviderRoute, ProviderRouteConfig,
+    TokenEndpointAuthMethod,
     domain::{ActorRef, ApplicationId, NamespaceVersion, ProviderRouteId},
 };
 use serde::{Deserialize, Serialize};
@@ -38,6 +39,8 @@ pub struct RegisterProviderRouteCommand {
     pub redirect_uri: String,
     pub authorization_endpoint: String,
     pub token_endpoint: String,
+    #[serde(default, skip_serializing_if = "TokenEndpointAuthMethod::is_none")]
+    pub token_endpoint_auth_method: TokenEndpointAuthMethod,
     /// The provider's key-set address. With one, the service refreshes the keys itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jwks_uri: Option<String>,
@@ -78,6 +81,8 @@ pub struct ProviderRouteView {
     pub redirect_uri: String,
     pub authorization_endpoint: String,
     pub token_endpoint: String,
+    #[serde(default, skip_serializing_if = "TokenEndpointAuthMethod::is_none")]
+    pub token_endpoint_auth_method: TokenEndpointAuthMethod,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jwks_uri: Option<String>,
     pub namespace_scope_kind: NamespaceScopeKind,
@@ -100,6 +105,7 @@ impl ProviderRouteView {
             redirect_uri: route.redirect_uri().to_owned(),
             authorization_endpoint: route.authorization_endpoint().to_owned(),
             token_endpoint: route.token_endpoint().to_owned(),
+            token_endpoint_auth_method: route.token_endpoint_auth_method(),
             jwks_uri: route.jwks_uri().map(str::to_owned),
             namespace_scope_kind: route.namespace_scope_kind(),
             namespace_version: route.namespace_version().to_string(),
@@ -231,6 +237,7 @@ fn route_config(
         redirect_uri: command.redirect_uri.clone(),
         authorization_endpoint: command.authorization_endpoint.clone(),
         token_endpoint: command.token_endpoint.clone(),
+        token_endpoint_auth_method: command.token_endpoint_auth_method,
         namespace_scope_kind: command.namespace_scope_kind,
         namespace_version: NamespaceVersion::new(command.namespace_version.clone())
             .map_err(route_refusal)?,

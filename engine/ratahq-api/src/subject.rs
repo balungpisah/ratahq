@@ -27,7 +27,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use ratahq_service::{RedeemInvitationCommand, SubjectLoginRoute};
+use ratahq_service::{RedeemInvitationCommand, SubjectLoginRoute, TokenEndpointAuthentication};
 use ratahq_store::Store;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -432,7 +432,10 @@ fn authorization_url(
     if fresh_authentication {
         url.query_pairs_mut()
             .append_pair("prompt", "login")
-            .append_pair("max_age", "0");
+            .append_pair("max_age", "0")
+            // Some providers send the time of the last sign-in only when it is asked for by
+            // name (OpenID Connect Core §5.5.1), and the step-up is refused without it.
+            .append_pair("claims", r#"{"id_token":{"auth_time":{"essential":true}}}"#);
     }
     Ok(url.to_string())
 }
@@ -471,6 +474,18 @@ async fn start<S: Store + 'static>(
             .allow((route.application.clone(), route.route.clone())),
     ) {
         return Err(ApiError::DependencyUnavailable);
+    }
+    // Nobody is sent to a provider whose answer could not be exchanged.
+    if route.token_endpoint_authentication == TokenEndpointAuthentication::SecretMissing {
+        telemetry::log(
+            telemetry::Level::Warn,
+            "provider-client-secret-missing",
+            &[
+                ("application", route.application.as_str().into()),
+                ("route", route.route.as_str().into()),
+            ],
+        );
+        return Err(refused());
     }
     let (transaction_state, nonce, code_verifier, binding) = (
         random_token()?,
@@ -616,19 +631,32 @@ async fn exchange_code(
     code: &str,
     code_verifier: &str,
 ) -> Option<String> {
-    let response = http
+    let mut form = vec![
+        ("grant_type", "authorization_code"),
+        ("code", code),
+        ("redirect_uri", route.redirect_uri.as_str()),
+        ("code_verifier", code_verifier),
+    ];
+    let request = http
         .post(&route.token_endpoint)
-        .header(header::ACCEPT, "application/json")
-        .form(&[
-            ("grant_type", "authorization_code"),
-            ("code", code),
-            ("redirect_uri", route.redirect_uri.as_str()),
-            ("client_id", route.client_id.as_str()),
-            ("code_verifier", code_verifier),
-        ])
-        .send()
-        .await
-        .ok()?;
+        .header(header::ACCEPT, "application/json");
+    let request = match &route.token_endpoint_authentication {
+        TokenEndpointAuthentication::Public => {
+            form.push(("client_id", route.client_id.as_str()));
+            request
+        }
+        // RFC 6749 §2.3.1: both parts are form-encoded first. The header is marked sensitive.
+        TokenEndpointAuthentication::ClientSecret(held) => {
+            let encoded =
+                |bytes: &[u8]| -> String { url::form_urlencoded::byte_serialize(bytes).collect() };
+            request.basic_auth(
+                encoded(route.client_id.as_bytes()),
+                Some(encoded(held.expose())),
+            )
+        }
+        TokenEndpointAuthentication::SecretMissing => return None,
+    };
+    let response = request.form(&form).send().await.ok()?;
     let body = bounded_ok_body(response, MAX_TOKEN_RESPONSE_BYTES).await?;
     serde_json::from_slice::<TokenResponse>(&body)
         .ok()

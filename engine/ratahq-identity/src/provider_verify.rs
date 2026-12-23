@@ -516,6 +516,7 @@ pub(crate) mod test_tokens {
             namespace_version: NamespaceVersion::new("v1").unwrap(),
             keys: vec![ed_pinned(ED_KID, 7), rsa_pinned(RSA_KID)],
             key_source: None,
+            token_endpoint_auth_method: Default::default(),
         }
     }
 

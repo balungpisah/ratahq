@@ -391,6 +391,7 @@ pub(crate) fn initialize(options: InitOptions) -> Result<BootstrapSummary, Boots
         }),
         evidence_master: Some(hex::encode(&evidence_master)),
         authority_integrity: Some(hex::encode(&authority_integrity)),
+        provider_client_secrets: Vec::new(),
     };
     let genesis_bytes = json_bytes(&genesis_plan)?;
     let mut management_bootstrap = ManagementBootstrap::from(&initial_authority);

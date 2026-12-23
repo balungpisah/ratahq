@@ -105,6 +105,9 @@ at most once a day, so six to seven days after the last successful refresh). Set
 unchanged ones, starts a new limit. A key change by the provider ends no session. Keys the administrator sets on such a route last until the next
 successful refresh. A route without `jwks_uri` changes only through its keys operation and has no
 time limit.
+`token_endpoint_auth_method` is `none` (the default) or `client_secret_basic`, for a provider that
+issues RataHQ a client secret. The secret never travels in this contract: the operator holds it in
+the custody bundle, and it is sent only to the route's own token endpoint.
 
 Platform membership enrolment (owner decision A): `POST /api/v1/memberships` accepts exactly
 `{"account_ref":"<stable application-local id>"}` from a workload with the `trust-submit`
