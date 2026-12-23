@@ -524,7 +524,8 @@ impl IdentityRegister {
 
     /// Re-derive the session's capability carrying its recorded step-up for `action`, which
     /// must be for exactly that action and no older than [`STEP_UP_MAX_AGE_SECONDS`] at
-    /// `now`. Otherwise `subject-step-up-required`.
+    /// `now`. Where a passkey confirms the account's actions, a provider sign-in is a step-up
+    /// only for cancelling a passkey removal. Otherwise `subject-step-up-required`.
     pub fn stepped_up_capability_from_anchor(
         &self,
         anchor: &SubjectSessionAnchor,
@@ -535,6 +536,11 @@ impl IdentityRegister {
         let step_up = anchor
             .step_up
             .filter(|step_up| step_up_fresh(*step_up, action, now))
+            .filter(|step_up| {
+                step_up.passkey.is_some()
+                    || action == StepUpAction::CancelPasskeyRemoval
+                    || !self.confirms_with_passkey(&cap, now)
+            })
             .ok_or_else(|| step_up_required(action))?;
         cap.step_up = StepUpProof::Fresh(step_up);
         Ok(cap)

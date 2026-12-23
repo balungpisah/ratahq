@@ -245,12 +245,17 @@ departure session steps up again with the account that left.
   (`"period":{"starts_at_unix_seconds","ends_at_unix_seconds"}`).
 
 Passkeys belong to the person's RataHQ account, so only an ordinary session signed in to RataHQ
-itself has them (any other is `403 subject-session-class-insufficient`). For now they confirm
-changes to the passkeys themselves. RataHQ accepts ES256 keys, needs the device to verify the
-person, and keeps the public key only.
+itself has them (any other is `403 subject-session-class-insufficient`). RataHQ accepts ES256
+keys, needs the device to verify the person, and keeps the public key only.
+
+Once the account has a passkey, a passkey confirms what the account does: `leave`, `link`,
+`unlink`, `recovery-codes` and a grant. `POST /subject/step-up` then answers
+`422 passkey-refused` for these actions. A provider sign-in still confirms closing a departure
+and cancelling a passkey removal. Sessions signed in through a product keep the provider
+step-up.
 
 - `GET /subject/passkeys` lists them with the person's own names. At most ten.
-- To confirm `add-passkey`, `remove-passkey` or `cancel-passkey-removal` with a passkey:
+- To confirm an action with a passkey:
   `POST /subject/passkeys/confirmation/start` (`{action}`) returns `{ceremony, options}`; give
   `options.publicKey` to `navigator.credentials.get()` and send the result to
   `POST /subject/passkeys/confirmation` (`{ceremony, credential}`). This is the step-up for that

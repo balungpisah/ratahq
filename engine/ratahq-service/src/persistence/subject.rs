@@ -1241,7 +1241,7 @@ impl<S: Store> PersistedService<S> {
             | (SubjectSessionClass::Departure, StepUpAction::Leave) => {}
             _ => return Err(class_insufficient()),
         }
-        self.check_sign_in_confirms(&live, action)?;
+        self.check_sign_in_confirms(&live, action, now)?;
         Ok(SubjectFlowStart {
             session_verifier: live.record.verifier,
             application: live.record.application_id,
@@ -1745,9 +1745,14 @@ impl<S: Store> PersistedService<S> {
         if let Some(original) = self.existing_consumer_operation(&prepared, now).await? {
             return Ok((original, None));
         }
+        let identity = self.service.identity();
+        let needs_passkey = identity
+            .capability_from_anchor(&live.anchor)
+            .is_ok_and(|cap| identity.confirms_with_passkey(&cap, now));
         let has_fresh_step_up = live.anchor.step_up.is_some_and(|step_up| {
             now.saturating_sub(step_up.authenticated_at) <= STEP_UP_MAX_AGE_SECONDS
                 && !step_up.action.is_about_passkeys()
+                && (step_up.passkey.is_some() || !needs_passkey)
         });
         if !has_fresh_step_up {
             return Err(step_up_required());
