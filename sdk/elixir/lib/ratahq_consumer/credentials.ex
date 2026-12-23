@@ -67,7 +67,8 @@ defmodule RatahqConsumer.Credentials do
   Writes the credential file (`{"client_id","key_id","seed"}`) at 0600.
 
   Refuses to overwrite an existing path — a second seed does not replace the
-  approved credential, it produces a different, unapproved key. The seed is
+  approved credential, it produces a different, unapproved key. The directory
+  must be writable and its file system must support hard links. The seed is
   base64url-encoded without padding to match `Credential::save_new`.
   """
   @spec save(t(), Path.t()) :: :ok | {:error, RatahqConsumer.Error.t()}
@@ -80,16 +81,8 @@ defmodule RatahqConsumer.Credentials do
       })
 
     case write_new(path, body) do
-      :ok ->
-        # chmod tightens a transient open-perms window; both failures surface
-        # as typed errors rather than raw :file.posix tuples.
-        case File.chmod(path, 0o600) do
-          :ok -> :ok
-          {:error, reason} -> {:error, RatahqConsumer.Error.local({:credential_file, reason})}
-        end
-
-      {:error, %RatahqConsumer.Error{}} = err ->
-        err
+      :ok -> :ok
+      {:error, reason} -> {:error, RatahqConsumer.Error.local({:credential_file, reason})}
     end
   end
 
@@ -103,13 +96,37 @@ defmodule RatahqConsumer.Credentials do
        when byte_size(private_key) == 32,
        do: private_key
 
+  # OTP cannot create a file with a chosen mode, so the file is written inside a new directory
+  # that only this user can enter, then hard-linked into place. The link fails if anything,
+  # including a dangling symbolic link, is already at `path`.
   defp write_new(path, body) do
-    case File.open(path, [:write, :exclusive]) do
-      {:ok, io} ->
-        with :ok <- IO.binwrite(io, body), do: File.close(io)
+    suffix = Base.url_encode64(:crypto.strong_rand_bytes(16), padding: false)
+    directory = Path.join(Path.dirname(path), ".#{Path.basename(path)}.#{suffix}.tmp")
+    temporary = Path.join(directory, "credential")
 
-      {:error, reason} ->
-        {:error, RatahqConsumer.Error.local({:credential_file, reason})}
+    with :ok <- File.mkdir(directory) do
+      try do
+        with :ok <- File.chmod(directory, 0o700),
+             :ok <- write_private(temporary, body) do
+          File.ln(temporary, path)
+        end
+      after
+        File.rm(temporary)
+        File.rmdir(directory)
+      end
+    end
+  end
+
+  defp write_private(path, body) do
+    with {:ok, io} <- :file.open(path, [:write, :exclusive, :raw]) do
+      try do
+        with :ok <- File.chmod(path, 0o600),
+             :ok <- :file.write(io, body) do
+          :file.sync(io)
+        end
+      after
+        :file.close(io)
+      end
     end
   end
 
