@@ -165,7 +165,9 @@ valid for 15 minutes. It is held in memory only, so every request, a repeated on
 new link and a restart ends it. The person accepts it while signed in to RataHQ itself with
 `POST /api/v1/subject/claims/accept` (`{claim_token}`, `x-csrf-token`, `Idempotency-Key`); a
 session from the platform's own provider is refused with `403 subject-session-class-insufficient`.
-The receipt reports `state: "claimed"` under the same membership handle. This release has no
+The receipt reports `state: "claimed"` under the same membership handle. A refused accept leaves the
+link usable; repeating an accepted one under its `Idempotency-Key` returns the receipt, for as long as
+the link is valid. This release has no
 supported way to register a RataHQ sign-in route, so a deployment cannot complete a claim yet.
 
 First-binding invitations (owner decision 1): `POST /api/v1/memberships/{handle}/invitations`

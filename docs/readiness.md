@@ -65,7 +65,7 @@ Path short forms: `service/` = `engine/ratahq-service/src/`, `identity/` = `engi
 
 - **N1** No first sign-up. Setting up the RataHQ sign-in alone is not enough.
 - **N2** The sign-in page is written for developers.
-- **N3** No preview before linking. Pending links live only in memory. If the reply is lost, repeating an accepted link fails.
+- **N3** No preview before linking. Pending links live only in memory.
 - **N4** No way to unlink a claimed account.
 - **N5** No single action to share between two linked accounts.
 - **N6** The person cannot see or dispute evidence records.

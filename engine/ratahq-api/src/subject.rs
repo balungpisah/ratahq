@@ -178,7 +178,7 @@ pub(crate) struct PendingClaimLink {
     pub(crate) expires_at: u64,
 }
 
-/// Server-side login transactions, single-use claim links, their per-peer and per-route
+/// Server-side login transactions, pending claim links, their per-peer and per-route
 /// bounds, and the bounded egress client.
 pub struct SubjectLogins {
     transactions: Mutex<HashMap<String, Transaction>>,
@@ -266,7 +266,7 @@ impl SubjectLogins {
         client_key(peer, headers, &self.trusted)
     }
 
-    /// Store one single-use, short-lived claim link keyed by the SHA-256 digest of its token.
+    /// Store one short-lived claim link keyed by the SHA-256 digest of its token.
     fn insert_claim_link(
         &self,
         token_digest: [u8; 32],
@@ -285,10 +285,13 @@ impl SubjectLogins {
         Ok(())
     }
 
-    /// Remove and return a live claim link by token digest: strictly single-use.
-    fn take_claim_link(&self, token_digest: &[u8; 32], now: u64) -> Option<PendingClaimLink> {
-        let link = self.claim_links.lock().ok()?.remove(token_digest)?;
-        (now < link.expires_at).then_some(link)
+    /// The live claim link a token names. Looking never uses it up: once its membership is
+    /// claimed the register refuses another claim, and the same request again still finds it
+    /// and is answered with its receipt.
+    fn claim_link(&self, token_digest: &[u8; 32], now: u64) -> Option<PendingClaimLink> {
+        let links = self.claim_links.lock().ok()?;
+        let link = links.get(token_digest)?;
+        (now < link.expires_at).then(|| link.clone())
     }
 
     /// Admit one start for `peer`: its token bucket, then the per-peer, per-route and global
@@ -1394,7 +1397,7 @@ pub(crate) async fn accept_claim_link<S: Store + 'static>(
     let now = state.trusted_unix_now()?;
     let link = state
         .subject
-        .take_claim_link(&digest(&request.claim_token), now)
+        .claim_link(&digest(&request.claim_token), now)
         .ok_or_else(refused)?;
     let key = idempotency_key.into_inner();
     let view = state
@@ -1599,7 +1602,7 @@ mod claim_link_tests {
     use super::*;
 
     #[test]
-    fn claim_links_are_single_use_and_expire_at_ttl() {
+    fn a_claim_link_is_found_until_it_expires() {
         let logins = SubjectLogins::new().unwrap();
         let now = 1_700_000_000_u64;
         let token_digest = digest("claim-secret-token-0001");
@@ -1615,28 +1618,15 @@ mod claim_link_tests {
                 now,
             )
             .unwrap();
-        let taken = logins.take_claim_link(&token_digest, now + 10).unwrap();
-        assert_eq!(taken.membership_id, membership_id);
-        assert_eq!(taken.ceremony_id, "claim-0123456789abcdef");
-        // Strictly single-use: second take returns None.
-        assert!(logins.take_claim_link(&token_digest, now + 11).is_none());
-
-        // Expired claim links are refused.
-        let expired_digest = digest("claim-secret-token-0002");
-        logins
-            .insert_claim_link(
-                expired_digest,
-                PendingClaimLink {
-                    membership_id,
-                    ceremony_id: "claim-fedcba9876543210".to_owned(),
-                    expires_at: now + CLAIM_LINK_TTL_SECONDS,
-                },
-                now,
-            )
-            .unwrap();
+        // Looking does not use it up.
+        for at in [now, now + CLAIM_LINK_TTL_SECONDS - 1] {
+            let found = logins.claim_link(&token_digest, at).unwrap();
+            assert_eq!(found.membership_id, membership_id);
+            assert_eq!(found.ceremony_id, "claim-0123456789abcdef");
+        }
         assert!(
             logins
-                .take_claim_link(&expired_digest, now + CLAIM_LINK_TTL_SECONDS)
+                .claim_link(&token_digest, now + CLAIM_LINK_TTL_SECONDS)
                 .is_none()
         );
     }
