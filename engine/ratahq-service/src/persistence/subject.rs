@@ -32,8 +32,7 @@ use crate::{
         SubjectRecoveryCodesResult, SubjectRecoveryContestedResult,
         WithdrawOwnerPresentationGrantCommand, binding_not_found, class_insufficient,
         confirmation_required, contribution_scope_key, parse_contribution_key,
-        self_view_projection_page, self_view_scope_key, step_up_required, subject_action_refusal,
-        subject_refused,
+        self_view_projection_page, self_view_scope_key, subject_action_refusal, subject_refused,
     },
     custody::SUBJECT_SESSION_KEY_VERSION,
     error::ServiceError,
@@ -1669,7 +1668,7 @@ impl<S: Store> PersistedService<S> {
     }
 
     /// Subject-controlled presentation grant creation on `/me` (ordinary session, fresh
-    /// step-up, CSRF, `Idempotency-Key`). Consumes the step-up and rotates the session.
+    /// `create-grant` step-up, CSRF, `Idempotency-Key`). Consumes the step-up and rotates the session.
     #[allow(clippy::too_many_arguments)]
     pub async fn subject_register_grant(
         &mut self,
@@ -1723,12 +1722,10 @@ impl<S: Store> PersistedService<S> {
         if let Some(original) = self.existing_consumer_operation(&prepared, now).await? {
             return Ok((original, None));
         }
-        let has_fresh_step_up = live.anchor.step_up.is_some_and(|step_up| {
-            now.saturating_sub(step_up.authenticated_at) <= STEP_UP_MAX_AGE_SECONDS
-        });
-        if !has_fresh_step_up {
-            return Err(step_up_required());
-        }
+        self.service
+            .identity()
+            .stepped_up_capability_from_anchor(&live.anchor, StepUpAction::CreateGrant, now)
+            .map_err(step_up_refusal)?;
         // Single use: the session holding the step-up ends before the grant commits. Rehearse
         // the command first (nothing it stages is kept), so a refusal of the grant itself is
         // answered while the session and its step-up are still untouched.

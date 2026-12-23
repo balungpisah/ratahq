@@ -80,6 +80,7 @@ const URL_OUTCOMES: Record<string, Record<string, string>> = {
     link: "Confirmed. Now sign in with the account you want to link.",
     unlink: "Confirmed. You can now remove a sign-in method (for five minutes).",
     "recovery-codes": "Confirmed. You can now create recovery codes (for five minutes).",
+    "create-grant": "Confirmed. You can now create one presentation grant (for five minutes).",
     failed: "Confirmation could not be completed. Nothing was changed.",
   },
   link: {
@@ -172,11 +173,6 @@ export function MeApp() {
 
   const steppedUpFor = (action: string): boolean => {
     if (!session || session.step_up_action !== action) return false;
-    return (session.step_up_expires_at_unix_seconds ?? 0) * 1000 > Date.now();
-  };
-
-  const steppedUpAny = (): boolean => {
-    if (!session || !session.step_up_action) return false;
     return (session.step_up_expires_at_unix_seconds ?? 0) * 1000 > Date.now();
   };
 
@@ -298,10 +294,10 @@ export function MeApp() {
   };
 
   const handleCreateGrant = async () => {
-    if (!steppedUpAny()) {
+    if (!steppedUpFor("create-grant")) {
       await beginRedirectFlow(
         "/api/v1/subject/step-up",
-        { route: routeId.trim(), action: "link" },
+        { route: routeId.trim(), action: "create-grant" },
         true,
       );
       return;
