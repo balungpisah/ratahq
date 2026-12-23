@@ -477,7 +477,7 @@ fn record_operation_check(state: &ShellState, operation_id: &str, value: Option<
     }
 }
 
-/// Rotate a client's key or disable its authority through the management origin.
+/// Rotate a client's key, disable its authority or renew its access through the management origin.
 /// Same journaling and refusal discipline as onboarding; the idempotency key
 /// rides the upstream header so a lost response retries safely.
 pub async fn client_lifecycle(
@@ -525,10 +525,16 @@ pub async fn client_lifecycle(
             }
             serde_json::json!({"action": "disable-authority"})
         }
+        "renew-access" => {
+            if parsed.key_id.is_some() || parsed.verifying_key.is_some() {
+                return malformed(&request_id, "renew-access takes no key fields");
+            }
+            serde_json::json!({"action": "renew-access"})
+        }
         _ => {
             return malformed(
                 &request_id,
-                "action must be rotate-key or disable-authority",
+                "action must be rotate-key, disable-authority or renew-access",
             );
         }
     };

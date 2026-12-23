@@ -105,10 +105,15 @@ fn tenant_wire(tenant: &str) -> TenantRecordWire {
 }
 
 fn plan() -> GenesisRegistryPlan {
-    plan_expiring(NOW + 10_000)
+    plan_with(None, NOW + 10_000)
 }
 
-fn plan_expiring(management_credential_expires_at: u64) -> GenesisRegistryPlan {
+/// As the shipped setup records it: the operator's credential ends too.
+fn plan_expiring(expires_at: u64) -> GenesisRegistryPlan {
+    plan_with(Some(UnixSeconds(expires_at)), expires_at)
+}
+
+fn plan_with(credential_expires_at: Option<UnixSeconds>, expires_at: u64) -> GenesisRegistryPlan {
     let credential = CredentialReference::new("credential-management-v1").unwrap();
     let tenant = TenantRecord::new(tenant_wire(TENANT)).unwrap();
     let application = ApplicationRecord::new(application_wire(
@@ -123,8 +128,8 @@ fn plan_expiring(management_credential_expires_at: u64) -> GenesisRegistryPlan {
         tenant,
         application,
         credential,
-        None,
-        UnixSeconds(management_credential_expires_at),
+        credential_expires_at,
+        UnixSeconds(expires_at),
     )
     .unwrap()
 }
@@ -3989,7 +3994,11 @@ async fn token_at(
 }
 
 /// The shared fixture's credentials last an hour; the lapse test needs them past seven days.
-async fn onboarded_for(lifetime: u64) -> (PersistedService<InMemoryStore>, String) {
+/// Start as the server does, first or again: every access of the setup ends after `lifetime`.
+async fn started_for(
+    store: InMemoryStore,
+    lifetime: u64,
+) -> Result<PersistedService<InMemoryStore>, ServiceError> {
     let expires_at = NOW + lifetime;
     let mut config = config();
     config.local_genesis_approval = Some(
@@ -3999,17 +4008,14 @@ async fn onboarded_for(lifetime: u64) -> (PersistedService<InMemoryStore>, Strin
         )
         .unwrap(),
     );
-    let mut service = PersistedService::start(config, InMemoryStore::new())
-        .await
-        .unwrap();
+    let mut service = PersistedService::start(config, store).await?;
     service
         .genesis(
             plan_expiring(expires_at),
             AttemptId::new("attempt-consumer-path").unwrap(),
             UnixSeconds(NOW),
         )
-        .await
-        .unwrap();
+        .await?;
     let mut authority = initial_authority();
     authority.grant.expires_at = expires_at;
     for package in &mut authority.approved_packages {
@@ -4018,8 +4024,12 @@ async fn onboarded_for(lifetime: u64) -> (PersistedService<InMemoryStore>, Strin
     }
     service
         .commit(|service| service.install_initial_management_authority(authority))
-        .await
-        .unwrap();
+        .await?;
+    Ok(service)
+}
+
+async fn onboarded_for(lifetime: u64) -> (PersistedService<InMemoryStore>, String) {
+    let mut service = started_for(InMemoryStore::new(), lifetime).await.unwrap();
     let manager = token(
         &mut service,
         MANAGEMENT_CLIENT,
@@ -4043,6 +4053,375 @@ async fn onboarded_for(lifetime: u64) -> (PersistedService<InMemoryStore>, Strin
     )
     .await;
     (service, consumer)
+}
+
+/// A self-registered product's access lasts one year. In its last 60 days the product and the
+/// operator are both told, and the operator's approval gives one more year from that day. The
+/// product changes nothing: its key works across the old end.
+#[tokio::test]
+async fn a_products_access_is_renewed_before_it_ends() {
+    const DAY: u64 = 24 * 60 * 60;
+    let year_end = NOW + 365 * DAY;
+    let (mut service, consumer) = onboarded_for(1_000 * DAY).await;
+    let manager_at =
+        async |service: &mut PersistedService<InMemoryStore>, jti: &str, entropy, now| {
+            token_at(
+                service,
+                MANAGEMENT_CLIENT,
+                "management-key",
+                11,
+                jti,
+                entropy,
+                now,
+            )
+            .await
+        };
+    let applicant_at =
+        async |service: &mut PersistedService<InMemoryStore>, jti: &str, entropy, now| {
+            token_at(
+                service,
+                APPLICANT_CLIENT,
+                "applicant-key",
+                APPLICANT_SEED,
+                jti,
+                entropy,
+                now,
+            )
+            .await
+        };
+    let manager = manager_at(&mut service, "renew-manager-start", 101, NOW).await;
+    let filed = service
+        .file_registration_request(&consumer, filing("renew-filing"), NOW)
+        .await
+        .unwrap();
+    service
+        .decide_registration_request(
+            &manager,
+            applicant_decision(
+                "renew-approve",
+                &filed.result.request_id,
+                RegistrationDecision::Approve,
+                None,
+            ),
+            NOW,
+        )
+        .await
+        .unwrap();
+    let renew = |key: &str, now: u64| {
+        let mut command = lifecycle_command(key, ClientLifecycleAction::RenewAccess);
+        command.client_id = APPLICANT_CLIENT.to_owned();
+        command.created_at_unix_seconds = now;
+        command
+    };
+    let refusal = |outcome: Result<(), ServiceError>| match outcome {
+        Err(ServiceError::ConsumerRefused { code, .. }) => code,
+        other => panic!("expected a refusal, got {other:?}"),
+    };
+
+    // One second before the notice period nobody is warned, and an approval is refused.
+    let early = year_end - 60 * DAY - 1;
+    let applicant = applicant_at(&mut service, "renew-applicant-early", 102, early).await;
+    let manager = manager_at(&mut service, "renew-manager-early", 103, early).await;
+    let access = service.read_authority().access(&applicant, early).unwrap();
+    assert_eq!(access.application_id, APPLICANT_APPLICATION);
+    assert_eq!(access.client_id, APPLICANT_CLIENT);
+    assert_eq!(access.access_ends_at_unix_seconds, year_end);
+    assert!(!access.renewal_due);
+    let refused = service
+        .manage_client_lifecycle(&manager, renew("renew-early", early), early)
+        .await
+        .map(|_| ());
+    assert_eq!(refusal(refused), "access-renewal-refused");
+
+    // From that second on both are warned.
+    let due = early + 1;
+    assert!(
+        service
+            .read_authority()
+            .access(&applicant, due)
+            .unwrap()
+            .renewal_due
+    );
+    let inventory = service
+        .read_authority()
+        .management_client_inventory(&manager, due)
+        .unwrap();
+    let row = inventory
+        .clients
+        .iter()
+        .find(|row| row.client_id == APPLICANT_CLIENT)
+        .unwrap();
+    assert_eq!(row.access_ends_at_unix_seconds, year_end);
+    assert!(row.renewal_due);
+
+    // The approval gives one year from the day it is given, and replays unchanged.
+    let last = year_end - 60;
+    let applicant = applicant_at(&mut service, "renew-applicant-last", 104, last).await;
+    let manager = manager_at(&mut service, "renew-manager-last", 105, last).await;
+    let renewed = service
+        .manage_client_lifecycle(&manager, renew("renew-approved", last), last)
+        .await
+        .unwrap();
+    assert_eq!(
+        renewed.result.access_ends_at_unix_seconds,
+        Some(last + 365 * DAY)
+    );
+    assert!(renewed.result.enabled);
+    assert_eq!(
+        (
+            renewed.result.client_epoch,
+            renewed.result.key_epoch,
+            renewed.result.grant_epoch
+        ),
+        (1, 1, 1)
+    );
+    let replayed = service
+        .manage_client_lifecycle(&manager, renew("renew-approved", last), last)
+        .await
+        .unwrap();
+    assert_eq!(replayed.result, renewed.result);
+    // A second approval would reach no further, so it is refused until the next notice period.
+    let again = service
+        .manage_client_lifecycle(&manager, renew("renew-again", last), last)
+        .await
+        .map(|_| ());
+    assert_eq!(refusal(again), "access-renewal-refused");
+
+    // The open token was not cut off by the renewal, and the same key works across the old end.
+    assert!(
+        service
+            .read_authority()
+            .access(&applicant, last + 30)
+            .is_ok()
+    );
+    let across = applicant_at(&mut service, "renew-applicant-across", 106, last + 30).await;
+    let after = year_end + 60;
+    let access = service.read_authority().access(&across, after).unwrap();
+    assert_eq!(access.access_ends_at_unix_seconds, last + 365 * DAY);
+    assert!(!access.renewal_due);
+    applicant_at(&mut service, "renew-applicant-after", 110, after).await;
+}
+
+/// Access that has ended or was disabled is not brought back by a renewal.
+#[tokio::test]
+async fn ended_or_disabled_access_is_not_renewed() {
+    const DAY: u64 = 24 * 60 * 60;
+    let (mut service, _) = onboarded_for(30 * DAY).await;
+    let mut disable = lifecycle_command("renew-disable", ClientLifecycleAction::DisableAuthority);
+    disable.created_at_unix_seconds = NOW;
+    let manager = token(
+        &mut service,
+        MANAGEMENT_CLIENT,
+        "management-key",
+        11,
+        "renew-manager-disabled",
+        107,
+    )
+    .await;
+    service
+        .manage_client_lifecycle(&manager, disable, NOW)
+        .await
+        .unwrap();
+    let mut renew = lifecycle_command("renew-disabled", ClientLifecycleAction::RenewAccess);
+    renew.expected_client_epoch = 2;
+    renew.expected_grant_epoch = 2;
+    assert!(matches!(
+        service.manage_client_lifecycle(&manager, renew, NOW).await,
+        Err(ServiceError::ConsumerRefused {
+            code: "access-renewal-refused",
+            ..
+        })
+    ));
+    let inventory = service
+        .read_authority()
+        .management_client_inventory(&manager, NOW)
+        .unwrap();
+    let due: Vec<_> = inventory
+        .clients
+        .iter()
+        .filter(|row| row.renewal_due)
+        .map(|row| row.client_id.as_str())
+        .collect();
+    assert_eq!(
+        due,
+        [MANAGEMENT_CLIENT],
+        "the disabled client is not listed"
+    );
+
+    // Ended: the operator's own access outlives the product's.
+    let (mut service, consumer) = onboarded_for(1_000 * DAY).await;
+    let manager = token(
+        &mut service,
+        MANAGEMENT_CLIENT,
+        "management-key",
+        11,
+        "renew-manager-ended",
+        108,
+    )
+    .await;
+    let filed = service
+        .file_registration_request(&consumer, filing("renew-ended-filing"), NOW)
+        .await
+        .unwrap();
+    service
+        .decide_registration_request(
+            &manager,
+            applicant_decision(
+                "renew-ended-approve",
+                &filed.result.request_id,
+                RegistrationDecision::Approve,
+                None,
+            ),
+            NOW,
+        )
+        .await
+        .unwrap();
+    let ended = NOW + 365 * DAY;
+    let manager = token_at(
+        &mut service,
+        MANAGEMENT_CLIENT,
+        "management-key",
+        11,
+        "renew-manager-after-end",
+        109,
+        ended,
+    )
+    .await;
+    let mut renew = lifecycle_command("renew-ended", ClientLifecycleAction::RenewAccess);
+    renew.client_id = APPLICANT_CLIENT.to_owned();
+    renew.created_at_unix_seconds = ended;
+    assert!(matches!(
+        service
+            .manage_client_lifecycle(&manager, renew, ended)
+            .await,
+        Err(ServiceError::ConsumerRefused {
+            code: "access-renewal-refused",
+            ..
+        })
+    ));
+}
+
+/// The operator's own access is renewed on the server, year after year, under the rules of a
+/// product's renewal, and every start after it accepts the later end.
+#[tokio::test]
+async fn the_operators_own_access_is_renewed_on_the_server_every_year() {
+    const DAY: u64 = 24 * 60 * 60;
+    const YEAR: u64 = 365 * DAY;
+    let store = InMemoryStore::new();
+    let mut service = started_for(store.clone(), YEAR).await.unwrap();
+    let operator_at =
+        async |service: &mut PersistedService<InMemoryStore>, jti: &str, entropy, now| {
+            token_at(
+                service,
+                MANAGEMENT_CLIENT,
+                "management-key",
+                11,
+                jti,
+                entropy,
+                now,
+            )
+            .await
+        };
+    let own_row = |service: &PersistedService<InMemoryStore>, bearer: &str, now: u64| {
+        let clients = service
+            .read_authority()
+            .management_client_inventory(bearer, now)
+            .unwrap()
+            .clients;
+        let row = clients
+            .into_iter()
+            .find(|row| row.client_id == MANAGEMENT_CLIENT)
+            .unwrap();
+        (row.access_ends_at_unix_seconds, row.renewal_due)
+    };
+    let mut ends_at = NOW + YEAR;
+    for year in 1..=4_u8 {
+        // Not before the notice period, and only then a warning.
+        let early = ends_at - 60 * DAY - 1;
+        let refused = service.renew_operator_access(early).await.unwrap_err();
+        assert!(
+            matches!(
+                refused,
+                ServiceError::ConsumerRefused {
+                    code: "access-renewal-refused",
+                    ..
+                }
+            ),
+            "{refused:?}"
+        );
+        let due = early + 1;
+        let bearer = operator_at(&mut service, &format!("own-{year}"), 120 + year, early).await;
+        assert_eq!(own_row(&service, &bearer, early), (ends_at, false));
+        assert_eq!(own_row(&service, &bearer, due), (ends_at, true));
+
+        // Still not over HTTP: a bearer cannot renew itself.
+        let mut own = lifecycle_command(
+            &format!("own-over-http-{year}"),
+            ClientLifecycleAction::RenewAccess,
+        );
+        own.client_id = MANAGEMENT_CLIENT.to_owned();
+        own.created_at_unix_seconds = due;
+        assert!(matches!(
+            service.manage_client_lifecycle(&bearer, own, due).await,
+            Err(ServiceError::ConsumerRefused {
+                code: "client-lifecycle-self-refused",
+                ..
+            })
+        ));
+
+        let renewed = service.renew_operator_access(due).await.unwrap();
+        ends_at = due + YEAR;
+        assert_eq!(renewed.result.client_id, MANAGEMENT_CLIENT);
+        assert_eq!(renewed.result.access_ends_at_unix_seconds, Some(ends_at));
+        // The open token goes on, and the history says who was renewed.
+        assert_eq!(own_row(&service, &bearer, due), (ends_at, false));
+        let query = BusinessHistoryRequest {
+            cursor_position: None,
+            upper_revision: None,
+            limit: None,
+            kind: Some(ratahq_store::BusinessEventKind::ClientRenewed),
+            state: None,
+            from_unix_seconds: Some(due),
+            to_unix_seconds: None,
+            identifier: None,
+        };
+        let page = service
+            .read_authority_handle()
+            .management_business_history(&bearer, query, due)
+            .await
+            .unwrap();
+        assert_eq!(page.events.len(), 1, "{:?}", page.events);
+        assert_eq!(
+            page.events[0].operation_id.as_deref(),
+            Some(renewed.result.operation_id.as_str())
+        );
+        // A second run reaches no further, so it is refused.
+        assert!(service.renew_operator_access(due + 1).await.is_err());
+
+        // The server starts again with the setup files it has always had.
+        service = started_for(store.clone(), YEAR)
+            .await
+            .unwrap_or_else(|error| panic!("start after renewal {year}: {error}"));
+    }
+}
+
+/// Access that ended is not brought back on the server either.
+#[tokio::test]
+async fn ended_operator_access_is_not_renewed() {
+    const DAY: u64 = 24 * 60 * 60;
+    let mut service = started_for(InMemoryStore::new(), 30 * DAY).await.unwrap();
+    let refused = service
+        .renew_operator_access(NOW + 30 * DAY)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            &refused,
+            ServiceError::ConsumerRefused { code: "access-renewal-refused", detail }
+                if detail == "this access has already ended"
+        ),
+        "{refused:?}"
+    );
 }
 
 /// Pending requests lapse after seven days: a queue filled by one burst refuses until then,
@@ -4650,6 +5029,7 @@ async fn source_scope_match_never_authorizes_the_callers_own_scope() {
         57,
     )
     .await;
+    service.publish_sharing_for_test();
     // One person, two per-application membership handles; the caller passes its own handle.
     let caller_handle = member(&mut service).await;
     let source_handle =
@@ -5367,6 +5747,7 @@ async fn standalone_grant(
 #[tokio::test]
 async fn source_scope_union_paginates_colliding_claim_ids_exactly_once() {
     let (mut service, caller, source) = two_app_onboarded().await;
+    service.publish_sharing_for_test();
     let caller_handle = member(&mut service).await;
     let source_handle =
         provision_member(&mut service, "subject", "application-secondary", TENANT).await;
@@ -5479,12 +5860,70 @@ async fn source_scope_union_paginates_colliding_claim_ids_exactly_once() {
     ));
 }
 
+/// Until sharing between applications is published, a read answers from the caller's own
+/// records only. Naming another application is refused in the same way whether or not the
+/// person has an account there, even when that application registered a matching grant.
+#[tokio::test]
+async fn another_applications_records_are_refused_until_sharing_is_published() {
+    let (mut service, caller, source) = two_app_onboarded().await;
+    let caller_handle = member(&mut service).await;
+    let source_handle =
+        provision_member(&mut service, "subject", "application-secondary", TENANT).await;
+    const GRANT: &str = "grant-before-sharing-0001";
+    for (token, handle, key) in [
+        (&caller, &caller_handle, "caller-before-sharing"),
+        (&source, &source_handle, "source-before-sharing"),
+    ] {
+        standalone_grant(&mut service, token, key, GRANT, handle).await;
+    }
+    let request = |sources: &[&str]| {
+        let mut request = projection_request_for(&caller_handle);
+        request.owner_presentation_grant_id = GRANT.to_owned();
+        request.sources = sources.iter().map(|source| (*source).to_owned()).collect();
+        request
+    };
+    let reads = service.read_authority_handle();
+    let mut refusals = Vec::new();
+    for sources in [
+        &["application-secondary"][..],
+        &["application-never-joined"][..],
+        &[CONSUMER_APPLICATION, "application-secondary"][..],
+    ] {
+        match reads
+            .owner_presented_passport_projection(&caller, request(sources), || NOW)
+            .await
+        {
+            Err(ServiceError::ConsumerRefused { code, detail }) => refusals.push((code, detail)),
+            other => panic!("{sources:?} was not refused: {other:?}"),
+        }
+    }
+    assert_eq!(refusals[0].0, "owner-presentation-refused");
+    assert!(refusals.iter().all(|refusal| *refusal == refusals[0]));
+
+    // The caller's own records are unaffected, named or not.
+    for sources in [&[][..], &[CONSUMER_APPLICATION][..]] {
+        reads
+            .owner_presented_passport_projection(&caller, request(sources), || NOW)
+            .await
+            .unwrap();
+    }
+
+    // Control: the same grants admit the same read once sharing is published.
+    service.publish_sharing_for_test();
+    service
+        .read_authority_handle()
+        .owner_presented_passport_projection(&caller, request(&["application-secondary"]), || NOW)
+        .await
+        .unwrap();
+}
+
 /// Cross-application selection refusals: source scopes fail closed. A missing standalone
 /// grant in the source application and a source with no membership for the same person are
 /// refused; malformed source identifiers and empty segments are refused before admission.
 #[tokio::test]
 async fn source_scope_selection_fails_closed() {
     let (mut service, caller, source) = two_app_onboarded().await;
+    service.publish_sharing_for_test();
     let caller_handle = member(&mut service).await;
     let source_handle =
         provision_member(&mut service, "subject", "application-secondary", TENANT).await;
@@ -5571,6 +6010,7 @@ async fn source_scope_selection_fails_closed() {
 #[tokio::test]
 async fn source_membership_refusals_do_not_disclose_linkage() {
     let (mut service, caller, _) = two_app_onboarded().await;
+    service.publish_sharing_for_test();
     let caller_handle = member(&mut service).await;
     let source = service
         .commit(|service| {

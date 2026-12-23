@@ -168,6 +168,19 @@ pub struct WorkloadGrant {
     pub expires_at: u64,
 }
 
+impl WorkloadGrant {
+    /// Whether this is `configured`, unchanged or with its end moved later by a renewal. The
+    /// setup files keep the first end; the stored, later one is what counts.
+    fn is_grant_or_its_renewal(&self, configured: &Self) -> bool {
+        self.expires_at >= configured.expires_at
+            && *self
+                == Self {
+                    expires_at: self.expires_at,
+                    ..configured.clone()
+                }
+    }
+}
+
 /// One filed self-service registration request and, once decided, its decision. Pending
 /// means no operator has ruled; a decision records who ruled, when, under which operation,
 /// and — for approvals — the client that ruling created.
@@ -1265,7 +1278,11 @@ impl ClientAuthAuthority {
                 self.state.onboarding_packages.get(application_id) == Some(bytes)
             });
         if self.state.registrations.get(&client_id) == Some(&registration)
-            && self.state.grants.get(&client_id) == Some(&grant)
+            && self
+                .state
+                .grants
+                .get(&client_id)
+                .is_some_and(|installed| installed.is_grant_or_its_renewal(&grant))
             && same_packages
             && self.state.retention_policy.as_ref() == Some(&retention_policy)
         {
@@ -1720,7 +1737,32 @@ impl ClientAuthAuthority {
         ))
     }
 
-    fn check_lifecycle_expectation(
+    /// Extend one enabled client's grant to `until`. Its key, epochs and tokens stay valid.
+    pub(crate) fn renew_registered_access(
+        &mut self,
+        expectation: &LifecycleExpectation,
+        until: u64,
+    ) -> Result<(u64, u64, u64, bool), ClientAuthError> {
+        self.command(|this| {
+            this.check_lifecycle_expectation(expectation)?;
+            let registration = this
+                .state
+                .registrations
+                .get(&expectation.client_id)
+                .filter(|registration| registration.enabled)
+                .ok_or(ClientAuthError::InvalidGrant)?;
+            let epochs = (registration.client_epoch, registration.key_epoch);
+            let grant = this
+                .state
+                .grants
+                .get_mut(&expectation.client_id)
+                .ok_or(ClientAuthError::InvalidGrant)?;
+            grant.expires_at = grant.expires_at.max(until);
+            Ok((epochs.0, epochs.1, grant.grant_epoch, true))
+        })
+    }
+
+    pub(crate) fn check_lifecycle_expectation(
         &self,
         expectation: &LifecycleExpectation,
     ) -> Result<(), ClientAuthError> {

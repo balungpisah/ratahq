@@ -180,6 +180,10 @@ pub(crate) struct ReadCore {
     custody: Arc<ServiceCustody>,
     contextual_evidence: Option<Arc<crate::contextual_evidence::ContextualEvidence>>,
     history_retention_seconds: u64,
+    /// Whether a read may include another application's records. Sharing between applications
+    /// is not published yet, so this is `false` in every build; only tests of the unpublished
+    /// path change it (`PersistedService::publish_sharing_for_test`).
+    sharing_published: bool,
 }
 
 /// The owning service.
@@ -298,6 +302,7 @@ impl RataHqService {
                 custody: Arc::new(custody),
                 contextual_evidence: contextual_evidence.map(Arc::new),
                 history_retention_seconds,
+                sharing_published: false,
             },
             bootstrap,
             pending_operation: None,
@@ -428,6 +433,17 @@ impl RataHqService {
         request: ratahq_tenancy::registry::TransitionApplication,
     ) -> Result<(), ServiceError> {
         Ok(self.touch_registry().transition(request)?)
+    }
+
+    pub(crate) fn registry_consumer_renewal(
+        &mut self,
+        application: &ratahq_tenancy::domain::ApplicationId,
+        now: ratahq_tenancy::domain::UnixSeconds,
+        until: ratahq_tenancy::domain::UnixSeconds,
+    ) -> Result<(), ServiceError> {
+        Ok(self
+            .touch_registry()
+            .renew_credential(application, now, until)?)
     }
 
     /// Provision an active identity membership through the operator channel.
@@ -1619,6 +1635,15 @@ mod adjudication_tests;
 mod proposal_tests;
 
 impl ReadCore {
+    pub(crate) fn sharing_published(&self) -> bool {
+        self.sharing_published
+    }
+
+    #[cfg(any(test, feature = "unpublished-sharing"))]
+    pub(crate) fn publish_sharing_for_test(&mut self) {
+        self.sharing_published = true;
+    }
+
     /// The public verification halves of the service's keys, for an operator to record.
     pub fn published_verification_keys(&self) -> crate::custody::PublishedVerificationKeys {
         self.custody.published_verification_keys()

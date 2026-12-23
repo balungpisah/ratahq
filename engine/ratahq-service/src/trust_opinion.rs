@@ -97,6 +97,7 @@ pub struct TrustOpinionRequest {
     /// Optional cross-application source applications in the same tenant whose portable
     /// evidence for the same canonical person enters the opinion at a conservative discount.
     /// Empty reads only the requesting application.
+    /// Until sharing is published, any application but the caller's own is refused.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<String>,
     pub owner_presentation_grant_id: String,

@@ -197,20 +197,16 @@ Claim identifiers remain opaque UTF-8 and may be URI-shaped (`example://...`). E
 claim identifier as **one** percent-encoded path segment — `%2F` inside an ID must stay encoded;
 never split on `/`. Membership handles have their separate 32-hex profile.
 
-To select another application, add `sources=application-a,application-b` (at
-most eight). Two independent authorizations then apply. Your own scope is
-authorized either by a standalone grant registered under your application and
-the presented `owner_presentation_grant_id`, or by your admitted claims whose
-consent fields match those bindings exactly. Every named source application's
-scope is authorized only by a standalone grant that source registered through
-`POST /api/v1/passport/grants` under its own credential, keyed by its own
-application and active membership handle for the same person, carrying the
-same grant id, purpose, recipient, and a period containing the request.
-Identity linkage or a source claim's consent fields alone never authorize
-cross-application disclosure. Follow emitted cursors unchanged.
-Missing, inactive, cross-tenant, and unconsented source memberships all return
-the same `422 owner-presentation-refused` problem. A refusal does not reveal
-whether the person belongs to a named source application.
+Your own records are authorized either by a standalone grant registered under your
+application and the presented `owner_presentation_grant_id`, or by your admitted
+claims whose consent fields match those bindings exactly. Follow emitted cursors
+unchanged.
+
+Sharing records between applications is not published yet. The optional
+`sources=application-a,application-b` parameter (at most eight) keeps its shape,
+but naming any application other than your own returns
+`422 owner-presentation-refused`. The answer is the same whether or not the person
+has an account in the named application, and whatever grants exist.
 
 ## Owner consent grants
 

@@ -20,6 +20,96 @@ tests:
             exp_annotations:
               summary: "Sustained stale-authority refusals; a caller is retrying with outdated epochs"
               runbook: operations/production-consumer-v1.md#rotation-and-revocation
+  - name: operator access is silent at 61 days, warns at 60, pages at 14 and at its end, and is silent after a renewal
+    interval: 1m
+    input_series:
+      # One simulated day each minute, from 61 days left to one day after the end, then renewed.
+      - series: 'ratahq_access_remaining_seconds{role="operator"}'
+        values: "5270400-86400x62 31536000 31449600"
+    alert_rule_test:
+      - {eval_time: 0m, alertname: RataHQAccessEnding, exp_alerts: []}
+      - eval_time: 1m
+        alertname: RataHQAccessEnding
+        exp_alerts: &ending
+          - exp_labels: {severity: warn, role: operator}
+            exp_annotations:
+              summary: "The operator's access ends within 60 days"
+              description: "The runbook gives the command. An operator whose access has ended cannot be renewed."
+              runbook: operations/production-consumer-v1.md#when-access-is-about-to-end
+      - {eval_time: 46m, alertname: RataHQAccessEndingSoon, exp_alerts: []}
+      - {eval_time: 46m, alertname: RataHQAccessEnding, exp_alerts: *ending}
+      - {eval_time: 47m, alertname: RataHQAccessEnding, exp_alerts: []}
+      - eval_time: 47m
+        alertname: RataHQAccessEndingSoon
+        exp_alerts: &soon
+          - exp_labels: {severity: page, role: operator}
+            exp_annotations:
+              summary: "The operator's access ends within 14 days"
+              description: "The runbook gives the command. An operator whose access has ended cannot be renewed."
+              runbook: operations/production-consumer-v1.md#when-access-is-about-to-end
+      - {eval_time: 60m, alertname: RataHQAccessEnded, exp_alerts: []}
+      - {eval_time: 60m, alertname: RataHQAccessEndingSoon, exp_alerts: *soon}
+      - {eval_time: 61m, alertname: RataHQAccessEndingSoon, exp_alerts: []}
+      - eval_time: 61m
+        alertname: RataHQAccessEnded
+        exp_alerts: &ended
+          - exp_labels: {severity: page, role: operator}
+            exp_annotations:
+              summary: "The operator's access has ended"
+              runbook: operations/production-consumer-v1.md#when-access-is-about-to-end
+      - {eval_time: 62m, alertname: RataHQAccessEnded, exp_alerts: *ended}
+      - {eval_time: 63m, alertname: RataHQAccessEnding, exp_alerts: []}
+      - {eval_time: 63m, alertname: RataHQAccessEndingSoon, exp_alerts: []}
+      - {eval_time: 63m, alertname: RataHQAccessEnded, exp_alerts: []}
+      - {eval_time: 63m, alertname: RataHQOperatorAccessUnknown, exp_alerts: []}
+  - name: an adjudicator has its own alert at each limit, beside an operator with time left
+    interval: 1m
+    input_series:
+      - series: 'ratahq_access_remaining_seconds{role="operator"}'
+        values: "31536000x3"
+      - series: 'ratahq_access_remaining_seconds{role="adjudicator"}'
+        values: "5270400 5184000 1209600 0"
+    alert_rule_test:
+      - {eval_time: 0m, alertname: RataHQAccessEnding, exp_alerts: []}
+      - eval_time: 1m
+        alertname: RataHQAccessEnding
+        exp_alerts:
+          - exp_labels: {severity: warn, role: adjudicator}
+            exp_annotations:
+              summary: "The adjudicator's access ends within 60 days"
+              description: "The runbook gives the command. An operator whose access has ended cannot be renewed."
+              runbook: operations/production-consumer-v1.md#when-access-is-about-to-end
+      - eval_time: 2m
+        alertname: RataHQAccessEndingSoon
+        exp_alerts:
+          - exp_labels: {severity: page, role: adjudicator}
+            exp_annotations:
+              summary: "The adjudicator's access ends within 14 days"
+              description: "The runbook gives the command. An operator whose access has ended cannot be renewed."
+              runbook: operations/production-consumer-v1.md#when-access-is-about-to-end
+      - eval_time: 3m
+        alertname: RataHQAccessEnded
+        exp_alerts:
+          - exp_labels: {severity: page, role: adjudicator}
+            exp_annotations:
+              summary: "The adjudicator's access has ended"
+              runbook: operations/production-consumer-v1.md#when-access-is-about-to-end
+  - name: a missing operator value pages even when an adjudicator is reported
+    interval: 1m
+    input_series:
+      - series: 'ratahq_access_remaining_seconds{role="adjudicator"}'
+        values: "31536000x20"
+    alert_rule_test:
+      - {eval_time: 9m, alertname: RataHQOperatorAccessUnknown, exp_alerts: []}
+      - eval_time: 10m
+        alertname: RataHQOperatorAccessUnknown
+        exp_alerts:
+          - exp_labels: {severity: page, role: operator}
+            exp_annotations:
+              summary: "The end of the operator's access is not reported"
+              description: "The operator's access is disabled, or the metric is missing. Nobody would be warned before it ends."
+              runbook: operations/production-consumer-v1.md#when-access-is-about-to-end
+      - {eval_time: 10m, alertname: RataHQAccessEnding, exp_alerts: []}
   - name: low-rate stale-authority refusals stay quiet
     interval: 1m
     input_series:

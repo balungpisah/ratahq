@@ -70,10 +70,17 @@ for required in ("accepting", "database", "service", "clock", "ratahq_clock_step
         raise SystemExit(f"PRODUCTION_CONSUMER_OBSERVABILITY_REFUSED: alert rules do not cover {required}")
 PY
 
-# 5. Alert rules parse when a promtool is reachable; otherwise the structural check above stands.
-if command -v promtool >/dev/null 2>&1; then
-    promtool check rules "$ALERTS" >/dev/null || fail 'promtool rejected the alert rules'
-fi
+# 5. The alert rules parse and fire as their tests say, with the promtool the deployment runs.
+promtool_run() {
+    if command -v promtool >/dev/null 2>&1; then
+        (cd "$(dirname -- "$ALERTS")" && promtool "$@")
+    else
+        docker run --rm -v "$(dirname -- "$ALERTS"):/rules:ro" -w /rules \
+            --entrypoint promtool prom/prometheus:v3.5.0 "$@"
+    fi
+}
+promtool_run check rules alerts.yaml >/dev/null || fail 'promtool rejected the alert rules'
+promtool_run test rules alerts_test.yaml >/dev/null || fail 'the alert rule tests failed'
 
 # 6. The edge never forwards metrics, and the runbook names the exported signals.
 if rg -q 'metrics' "$CADDYFILE"; then

@@ -24,7 +24,7 @@ use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 
 use super::*;
-use crate::test_support::{initialized_service_with_config_at, signing_key};
+use crate::test_support::{MANAGEMENT_CLIENT, initialized_service_with_config_at, signing_key};
 
 const PAGE: &str = include_str!("../../../../../docs/readiness.md");
 const CONTRACT: &str = include_str!("../../../../../api/production-consumer-v1/openapi.json");
@@ -304,19 +304,22 @@ impl Product {
 
     /// Exchange this product's key for a token.
     async fn token(&self, world: &World) -> Result<String, String> {
-        let at = world.clock.load(Ordering::SeqCst);
-        let (client, id) = (self.client(), self.key_id);
-        let body = json!({
-            "client_id": client,
-            "client_assertion_type": "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
-            "client_assertion": assertion(&client, id, self.seed, at, 120),
-        });
-        let start = request("POST", "/api/v1/token", body.to_string(), None);
-        let answer = send(&world.app, start).await;
-        match answer.2["access_token"].as_str() {
-            Some(token) => Ok(token.to_owned()),
-            None => Err(refusal(&answer)),
-        }
+        client_token(world, &self.client(), self.key_id, self.seed).await
+    }
+}
+
+async fn client_token(world: &World, client: &str, id: &str, seed: u8) -> Result<String, String> {
+    let at = world.clock.load(Ordering::SeqCst);
+    let body = json!({
+        "client_id": client,
+        "client_assertion_type": "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+        "client_assertion": assertion(client, id, seed, at, 120),
+    });
+    let start = request("POST", "/api/v1/token", body.to_string(), None);
+    let answer = send(&world.app, start).await;
+    match answer.2["access_token"].as_str() {
+        Some(token) => Ok(token.to_owned()),
+        None => Err(refusal(&answer)),
     }
 }
 
@@ -561,6 +564,57 @@ async fn opinion(
     send(&world.app, ask).await
 }
 
+/// Whether TokoContoh, and the operator, see that TokoContoh's access must be renewed.
+async fn access_warnings(world: &World) -> (bool, bool) {
+    let toko = TOKO.token(world).await.unwrap();
+    let own = get(world, &toko, "/api/v1/access").await;
+    let operator = exchange_token(&world.app, world.clock.load(Ordering::SeqCst)).await;
+    let listed = get(world, &operator, "/api/v1/management/clients").await;
+    let row = listed.2["clients"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| row["client_id"] == TOKO.client()))
+        .unwrap_or_else(|| panic!("{}", listed.2));
+    (
+        own.2["result"]["renewal_due"].as_bool().unwrap(),
+        row["renewal_due"].as_bool().unwrap(),
+    )
+}
+
+/// The operator approves one more year for TokoContoh.
+async fn renew(world: &World, key: &str) -> (StatusCode, HeaderMap, Value) {
+    let at = world.clock.load(Ordering::SeqCst);
+    let operator = exchange_token(&world.app, at).await;
+    let path = format!("/api/v1/management/clients/{}/lifecycle", TOKO.client());
+    let body = json!({
+        "created_at_unix_seconds": at,
+        "expected_client_epoch": 1,
+        "expected_key_epoch": 1,
+        "expected_grant_epoch": 1,
+        "action": {"action": "renew-access"},
+    });
+    post(world, &operator, &path, &format!("renew-{key}"), body).await
+}
+
+/// The operator is warned about its own access, then renews it with the command on the server.
+async fn renew_operator(world: &World) -> Result<(), String> {
+    let at = world.clock.load(Ordering::SeqCst);
+    let operator = client_token(world, MANAGEMENT_CLIENT, "management-http-key", 11).await?;
+    let listed = get(world, &operator, "/api/v1/management/clients").await;
+    let own = listed.2["clients"]
+        .as_array()
+        .and_then(|rows| {
+            rows.iter()
+                .find(|row| row["client_id"] == MANAGEMENT_CLIENT)
+        })
+        .unwrap_or_else(|| panic!("{}", listed.2));
+    if own["renewal_due"] != true {
+        return Err("the operator is not warned".to_owned());
+    }
+    let mut service = world.service.lock().await;
+    let renewed = service.renew_operator_access(at).await;
+    renewed.map(|_| ()).map_err(|refused| refused.to_string())
+}
+
 /// A sign-in to RataHQ itself, through no product, by whoever is at the provider now.
 async fn ratahq_sign_in(world: &World) -> Seen {
     let body = json!({"application": "ratahq", "route": ROUTE});
@@ -784,12 +838,42 @@ async fn walk() -> BTreeMap<&'static str, Seen> {
         },
     );
 
-    // Access that nobody renewed ends after its year. Step 18 is the renewal itself.
+    // 18. TokoContoh's access carries on into its second year. Two months before the end both
+    // sides are warned, and the operator's approval changes neither the key nor the token.
     let day = 24 * 60 * 60;
-    advance(&world, 364 * day);
-    assert!(TOKO.token(&world).await.is_ok(), "within the first year");
-    advance(&world, 2 * day);
-    assert_eq!(TOKO.token(&world).await.unwrap_err(), "401 invalid-client");
+    advance(&world, 300 * day);
+    assert_eq!(access_warnings(&world).await, (false, false));
+    let early = renew(&world, "early").await;
+    assert_eq!(refusal(&early), "422 access-renewal-refused");
+    advance(&world, 10 * day);
+    assert_eq!(access_warnings(&world).await, (true, true));
+    let toko = TOKO.token(&world).await.unwrap();
+    let (status, _, renewed) = renew(&world, "in-time").await;
+    assert_eq!(status, StatusCode::OK, "{renewed}");
+    let kept = get(&world, &toko, "/api/v1/access").await;
+    assert_eq!(kept.0, StatusCode::OK, "{}", kept.2);
+    assert_eq!(access_warnings(&world).await, (false, false));
+    renew_operator(&world).await.unwrap();
+    advance(&world, 56 * day);
+    assert!(TOKO.token(&world).await.is_ok(), "the second year");
+    // Access that nobody renewed still ends after its year.
+    assert_eq!(ANTAR.token(&world).await.unwrap_err(), "401 invalid-client");
+    // It carries on year after year: the operator's own access is renewed on the server, so
+    // there is always an operator to approve TokoContoh's next year.
+    advance(&world, 251 * day);
+    let mut later_years = Seen::Works;
+    for year in 2..=5 {
+        assert_eq!(access_warnings(&world).await, (true, true), "year {year}");
+        if let Err(why) = renew_operator(&world).await {
+            later_years = Seen::Refused(format!("the operator's year {year}: {why}"));
+            break;
+        }
+        let (status, _, renewed) = renew(&world, &format!("year-{year}")).await;
+        assert_eq!(status, StatusCode::OK, "year {year}: {renewed}");
+        assert_eq!(access_warnings(&world).await, (false, false), "year {year}");
+        advance(&world, 310 * day);
+    }
+    steps.insert("18", later_years);
     steps
 }
 

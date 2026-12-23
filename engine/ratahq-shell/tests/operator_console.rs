@@ -92,6 +92,8 @@ ratahq_clock_steps_total{{direction=\"forward\"}} 0\n\
 # TYPE ratahq_provider_key_routes gauge\n\
 ratahq_provider_key_routes{{state=\"failing\"}} 0\n\
 ratahq_provider_key_routes{{state=\"expired\"}} 0\n\
+# TYPE ratahq_access_remaining_seconds gauge\n\
+ratahq_access_remaining_seconds{{role=\"operator\"}} 31536000\n\
 # TYPE ratahq_http_requests_total counter\n\
 ratahq_http_requests_total{{route=\"/api/v1/token\",method=\"POST\",status=\"200\"}} 12\n\
 ratahq_http_requests_total{{route=\"/api/v1/contribution/typed-claims\",method=\"POST\",status=\"200\"}} 30\n\
@@ -244,7 +246,7 @@ async fn upstream_lifecycle(
                             .get("verifying_key")
                             .is_some_and(|key| key.is_string())
                 }
-                "disable-authority" => {
+                "disable-authority" | "renew-access" => {
                     inner.get("key_id").is_none() && inner.get("verifying_key").is_none()
                 }
                 _ => false,
@@ -269,6 +271,8 @@ async fn upstream_lifecycle(
     let text = String::from_utf8_lossy(&body);
     let action = if text.contains("disable-authority") {
         "disable-authority"
+    } else if text.contains("renew-access") {
+        "renew-access"
     } else {
         "rotate-key"
     };
@@ -792,6 +796,10 @@ async fn readiness_traffic_and_alerts_reflect_a_healthy_upstream() {
         "RataHQServicePoisoned",
         "RataHQClockStepped",
         "RataHQClockDrifting",
+        "RataHQAccessEnding",
+        "RataHQAccessEndingSoon",
+        "RataHQAccessEnded",
+        "RataHQOperatorAccessUnknown",
         "ShellEdgeNotReady",
         "RataHQServerErrors",
     ] {
@@ -1341,6 +1349,26 @@ async fn lifecycle_disable_forwards_and_refusals_journal() {
     assert_eq!(entries[0]["application_id"], "client-refused");
     assert_eq!(entries[0]["outcome"], "refused");
     assert_eq!(entries[0]["code"], "client-lifecycle-self-refused");
+}
+
+#[tokio::test]
+async fn lifecycle_renewal_forwards_and_takes_no_key() {
+    let (shell, _upstream) = healthy_console().await;
+    let mut renewal = serde_json::json!({
+        "action": "renew-access",
+        "created_at_unix_seconds": 1790269000,
+        "expected_client_epoch": 1,
+        "expected_key_epoch": 1,
+        "expected_grant_epoch": 1,
+        "idempotency_key": "lifecycle-idempotency-key-000004",
+    });
+    let (status, body) = lifecycle_post(&shell, "client-one", renewal.clone()).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["result"]["action"], "renew-access");
+
+    renewal["key_id"] = "key-two".into();
+    let (status, refused) = lifecycle_post(&shell, "client-one", renewal).await;
+    assert_eq!(status, 400, "{refused}");
 }
 
 #[tokio::test]
