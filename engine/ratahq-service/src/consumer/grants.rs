@@ -12,7 +12,7 @@ use super::{
 };
 use crate::{
     error::ServiceError,
-    owner_grants::{StoredGrantIdentityBinding, StoredOwnerPresentationGrant},
+    owner_grants::{GRANT_ROWS, StoredGrantIdentityBinding, StoredOwnerPresentationGrant},
     service::{RataHqService, ReadCore},
 };
 
@@ -630,7 +630,7 @@ impl ReadCore {
         let mut grants = Vec::new();
         self.owner_grants()
             .rows(|row| {
-                if row.collection == "owner_grants.grants"
+                if row.collection == GRANT_ROWS
                     && let Some(bytes) = row.value
                     && let Ok(stored) =
                         serde_json::from_slice::<StoredOwnerPresentationGrant>(&bytes)
