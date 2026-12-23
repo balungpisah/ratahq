@@ -2668,8 +2668,6 @@ fn validate_retention_policy(policy: &RetentionPolicy) -> Result<(), ClientAuthE
     Ok(())
 }
 
-/// Validate a decoded sealed authority: every retained collection must be one live admission
-/// could have produced.
 /// Client ids whose `-`, `_` or `.`-separated tokens include `adjudicator` are reserved for
 /// the startup-installed identity adjudicator.
 pub(crate) fn reserved_for_adjudicator(client_id: &str) -> bool {

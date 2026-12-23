@@ -3007,11 +3007,6 @@ impl<S: Store> PersistedService<S> {
         }
     }
 
-    /// Run one command, then make its effect durable.
-    ///
-    /// A command that refuses changes nothing, so nothing is written and the service is not
-    /// poisoned: only a command that took effect can leave memory ahead of the store.
-    /// A fresh service must cross typed genesis before ordinary durable commands.
     /// Cheap read-only filter for a token exchange, run under the caller's lock before
     /// [`Self::commit`] stages the exchange. It refuses exactly where the staged exchange would
     /// (readiness, registration, serving state, assertion) without sealing state; success
@@ -3037,6 +3032,11 @@ impl<S: Store> PersistedService<S> {
             .await
     }
 
+    /// Run one command, then make its effect durable.
+    ///
+    /// A command that refuses changes nothing, so nothing is written and the service is not
+    /// poisoned: only a command that took effect can leave memory ahead of the store.
+    /// A fresh service must cross typed genesis before ordinary durable commands.
     pub async fn commit<Outcome>(
         &mut self,
         command: impl FnOnce(&mut RataHqService) -> Result<Outcome, ServiceError>,
