@@ -504,6 +504,25 @@ async fn load_refuses_a_head_or_rows_authenticated_under_other_keys() {
     assert_presented_refusal(&store, view(&foreign_store.inner).await, "row-mac").await;
 }
 
+/// `operations/development-host-custody.md`: the history-cursor secret authenticates no durable
+/// row, so it is the one custody secret that can be replaced in place.
+#[tokio::test]
+async fn a_rotated_history_cursor_secret_starts_over_durable_rows() {
+    let (store, views) = persisted().await;
+    let mut rotated = config();
+    rotated.custody.history_cursor_secret = [0x44; 32];
+    let restarted = PersistedService::start(rotated, store).await.unwrap();
+    assert_eq!(
+        restarted.revision(),
+        views
+            .last()
+            .unwrap()
+            .head
+            .as_ref()
+            .map(|head| head.revision)
+    );
+}
+
 /// Design section 8: replaces the restore-freshness tests. A head from another revision than
 /// the store's refuses (`head-revision`); an older head consistent with its own revision but
 /// over newer rows refuses by the rows written after it (`row-revision`).

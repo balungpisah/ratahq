@@ -113,9 +113,10 @@ impl std::fmt::Debug for GovernorSeedMaterial {
 /// `info` `ratahq:evidence-attestation-secret:v1` or `ratahq:evidence-continuity-governor-seed:v1`,
 /// a zero byte, and the tenant id. An explicit entry always wins for signing/writing, while
 /// [`crate::EvidenceKeyRegistry`] retains both active and master-derived (and any registered
-/// historical) verifying keys so adding an explicit entry or rotating a master never bricks
-/// historical evidence rows. An empty value disables the boundary: routes that need it then
-/// refuse as unconfigured instead of minting authority.
+/// historical) verifying keys, so adding an explicit entry while keeping the master leaves
+/// historical evidence rows readable. Replacing the master does not: the custody bundle has no
+/// field that registers a retired one, so rows written under it refuse. An empty value disables
+/// the boundary: routes that need it then refuse as unconfigured instead of minting authority.
 #[derive(Clone, Default)]
 pub struct EvidenceCustodyMaterial {
     /// Service-held metadata attestation secret, 32 bytes, used for every tenant when set.

@@ -29,11 +29,47 @@ Do not copy decrypting identities onto `vmi2681319`. A backup that can be read f
 
 ## Rotation
 
-Scheduled rehearsal date: **2026-10-07**. Procedure:
+Most custody secrets cannot be rotated in place. Stored rows are verified with the current secret
+only, and the custody file has no field for an old one. A wrong secret loses no data: put the old
+`custody.json` and its digest back and restart.
 
-1. Generate a new `HandleDerivationKey` and remaining custody secrets with the same `ratahq-api init` / custody constructors used at bootstrap; keep the old set until the new process is ready.
-2. Write the new `custody.json` (mode `0400`, uid `65532`), restart `ratahq`, confirm `/readyz` and a token exchange.
-3. For backups: add a second age recipient, take one encrypted backup, restore it with the new identity, then retire the old recipient. Never rotate to a key that cannot decrypt retained ciphertext still inside the 14-day window.
-4. Record the date, operator, and restore rehearsal id. Do not commit secret material.
+| Secret | Replacing it on a database that holds rows |
+| --- | --- |
+| `history_cursor_secret` | Works. Signs every person out of `/me` and invalidates history cursors |
+| `state_binding` | The service refuses to start (`head-signature`) |
+| `authority_integrity` | The service refuses to start (`row-mac`) |
+| `handle_derivation_key` | The service refuses to start once identity rows exist |
+| `evidence_master`, or an explicit evidence attestation secret or governor seed | Evidence already stored under it can no longer be opened |
 
-This sitting did not rotate live keys.
+### If a secret that cannot be rotated leaks
+
+Stop and escalate to the owner. Do not edit `custody.json`, and do not restart with a new value:
+no procedure here replaces these secrets and keeps the records. While the owner decides, withdraw
+ingress; that is containment, not revocation. See "Rotation and revocation" in
+[production-consumer-v1](production-consumer-v1.md). Supporting rotation needs a policy the owner
+has not set.
+
+### Rotate `history_cursor_secret`
+
+1. Take a backup, and keep copies of `custody.json` and `runtime.json` until step 3 passes.
+2. In `custody.json`, replace only `history_cursor_secret` with 64 new random hex characters
+   (`openssl rand -hex 32`). Set `custody_bundle.sha256` in `runtime.json` to the SHA-256 of the
+   new `custody.json`; without this the service refuses to start (`custody bundle digest
+   mismatch`). Keep the owner and mode of both files.
+3. Restart `ratahq`, then confirm `/readyz` and a token exchange. If either fails, restore both
+   files and restart.
+
+### Rotate the backup identity
+
+Add a second age recipient, take one encrypted backup, restore it with the new identity, then
+retire the old recipient. Keep the old identity until every backup made only for it has passed the
+14-day window.
+
+### Rotate a workload client key
+
+Use the client lifecycle route, not the custody file: see "Rotation and revocation" in
+[production-consumer-v1](production-consumer-v1.md).
+
+Record the date, operator and, for backups, the restore rehearsal id. Never commit secret material.
+The rehearsal once scheduled here for 2026-10-07 followed a procedure that could not work, and this
+repository holds no record of it.
