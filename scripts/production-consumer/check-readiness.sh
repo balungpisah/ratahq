@@ -26,7 +26,8 @@ validate_readiness() {
         'node-release' \
         'G119' \
         'G122' \
-        'propagation-not-authorized' \
+        'which is not a low value' \
+        'not a universal score' \
         'Hidden control and collusion remain observationally' \
         'Real environment deployment evidence' \
         'Governed production custody and reviewed approval' \
@@ -36,7 +37,7 @@ validate_readiness() {
         'zero unresolved Blockers and Majors' \
         '\-\-require-admitted' \
         'Governed release admission' \
-        'future repository-approved propagation algorithm' \
+        'separately authorized contextual-orientation release' \
         'prevent a claim of actual production admission'; do
         rg -q -- "$required" "$file" || return 1
     done
@@ -48,6 +49,11 @@ tmp_dir=$(mktemp -d)
 trap 'rm -rf -- "$tmp_dir"' EXIT
 sed '/Provider\/ingress integration/d' "$READINESS" >"$tmp_dir/no-ingress.md"
 ! validate_readiness "$tmp_dir/no-ingress.md" || fail 'missing external dependency mutation was accepted'
+
+# Live trust opinions are served, so the retired refusal must not come back as current fact.
+if rg -n 'propagation-not-authorized' "$READINESS"; then
+    fail 'readiness document says the live trust opinions are not authorized'
+fi
 
 if rg -n -i '(is|are|now|fully)[[:space:]-]+production[- ]ready|production admission (is|has been) (approved|complete)' \
     "$READINESS"; then

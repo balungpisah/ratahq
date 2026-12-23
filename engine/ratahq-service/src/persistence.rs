@@ -4556,11 +4556,8 @@ fn refuse_history_above_head(
 /// when its history rows were deleted too.
 ///
 /// This narrows the rollback class; it is not proof against an attacker who can write the
-/// `operations` table. `service_revision` and the receipt carry no MAC (`result_sha256` is a
-/// plain hash), so such an attacker can lower a stamp or forge a receipt. The possible later
-/// hardening, not built: a MAC per receipt under a key derived from `authority_integrity`,
-/// covering operator, key, operation id, fingerprint, `created_at`, `result_sha256` and
-/// `service_revision`, checked on replay reads and on the probe row.
+/// `operations` table. Each receipt written since migration 0013 carries a MAC, checked when it
+/// is read, but `service_revision` is outside it, so such an attacker can still lower a stamp.
 ///
 /// [`ratahq_store::UNVERSIONED_OPERATION_REVISION`] is reserved for receipts stored before
 /// migration 0011; no commit reaches it ([`ratahq_store::MAX_AUTHORITY_REVISION`] is one below),
