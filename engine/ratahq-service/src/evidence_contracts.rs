@@ -1138,8 +1138,9 @@ impl UnifiedEvidenceLedger {
                 .get(&content.target)
                 .ok_or(EvidenceContractError::UnknownRecord)?;
             // Expiry ends the record's validity period, not the right to contest or repair it
-            // (`knowledge/evidence/claim-lifecycle.md`, "State interaction"). Only re-entry is
-            // refused: it would make lapsed evidence active again.
+            // (`knowledge/evidence/claim-lifecycle.md`, "State interaction"). An appeal still
+            // answers a dispute. Only re-entry is refused: its author withdrew the record, and
+            // may not bring it back once it has lapsed.
             if content.kind == TransitionKind::ReEntry && now >= state.expires_at {
                 return Err(EvidenceContractError::OutsideLifecycle {
                     artifact: "evidence-record",
