@@ -196,6 +196,26 @@ pub fn contribution_scope_moved(record_key: &str) -> String {
     format!("contribution record key {record_key} is already bound to another scope")
 }
 
+/// A place in a scope read's newest-first order: the activity time and sequence of a claim's
+/// latest version. A read continues strictly after it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ContributionScopePosition {
+    pub activity_at: u64,
+    pub sequence: u64,
+}
+
+impl ContributionScopePosition {
+    pub fn of(row: &StoredContributionRecord) -> Self {
+        Self {
+            activity_at: row
+                .projection
+                .as_ref()
+                .map_or(0, |fields| fields.activity_at),
+            sequence: row.sequence,
+        }
+    }
+}
+
 /// The gate every adapter applies to a self-view scope read.
 pub fn check_contribution_scope_claims_read(scope_key: &str, limit: u16) -> Result<(), StoreError> {
     check_contribution_record_key(scope_key)?;
@@ -434,13 +454,15 @@ pub trait ContributionLedgerStore: Send + Sync {
     /// the latest version of every claim in exactly one scope, whatever its grant, purpose,
     /// eligibility or confidentiality, newest first — by activity time descending, then by the
     /// latest version's sequence descending — and bounded to `limit + 1` rows so the caller
-    /// can tell a truncated list (the oldest are the ones left out). Verify every returned
+    /// can tell a truncated list (the oldest are the ones left out). With `after`, only claims
+    /// strictly later in that order are read. No other scope's row is read. Verify every returned
     /// payload's digest. A read refused by [`check_contribution_scope_claims_read`] is
     /// `RecordRefused`.
     fn contribution_scope_claims(
         &self,
         operator: &OperatorPrincipal,
         scope_key: &str,
+        after: Option<ContributionScopePosition>,
         limit: u16,
     ) -> impl Future<Output = Result<Vec<StoredContributionRecord>, StoreError>> + Send;
 

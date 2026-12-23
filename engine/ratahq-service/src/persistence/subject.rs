@@ -13,7 +13,7 @@ use ratahq_identity::{
     LoginExpectation, STEP_UP_MAX_AGE_SECONDS, StepUpAction, SubjectSessionAnchor,
     SubjectSessionClass, domain::BindingKey,
 };
-use ratahq_store::{Store, SubjectSessionRecord};
+use ratahq_store::{ContributionScopePosition, Store, SubjectSessionRecord};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -523,58 +523,15 @@ impl<S: Store> ReadAuthority<S> {
         for (application, membership_handle, state, current_session, scope) in held {
             let projection = match scope {
                 Some(scope) => {
-                    let rows = match after_claim_id {
-                        None => self
-                            .store
-                            .contribution_scope_claims(&self.operator, &scope, page_limit)
-                            .await
-                            .map_err(store_failure)?,
-                        Some(cursor) => {
-                            let all = self
-                                .store
-                                .list_contribution_records(&self.operator)
-                                .await
-                                .map_err(store_failure)?;
-                            let mut latest_by_key: std::collections::BTreeMap<
-                                String,
-                                ratahq_store::StoredContributionRecord,
-                            > = std::collections::BTreeMap::new();
-                            for row in all {
-                                if row.kind == ratahq_store::ContributionRecordKind::Claim
-                                    && row.scope_key == scope
-                                {
-                                    latest_by_key.insert(row.record_key.clone(), row);
-                                }
-                            }
-                            let mut ordered: Vec<ratahq_store::StoredContributionRecord> =
-                                latest_by_key.into_values().collect();
-                            ordered.sort_by(|left, right| {
-                                let left_activity = left
-                                    .projection
-                                    .as_ref()
-                                    .map_or(0, |fields| fields.activity_at);
-                                let right_activity = right
-                                    .projection
-                                    .as_ref()
-                                    .map_or(0, |fields| fields.activity_at);
-                                right_activity
-                                    .cmp(&left_activity)
-                                    .then_with(|| right.sequence.cmp(&left.sequence))
-                            });
-                            let start = ordered
-                                .iter()
-                                .position(|row| {
-                                    parse_contribution_key(&row.record_key)
-                                        .is_some_and(|(_, _, id)| id == cursor)
-                                })
-                                .map_or(ordered.len(), |index| index + 1);
-                            ordered
-                                .into_iter()
-                                .skip(start)
-                                .take(usize::from(page_limit) + 1)
-                                .collect()
-                        }
+                    let after = match after_claim_id {
+                        None => None,
+                        Some(cursor) => Some(self.record_cursor(&scope, cursor).await?),
                     };
+                    let rows = self
+                        .store
+                        .contribution_scope_claims(&self.operator, &scope, after, page_limit)
+                        .await
+                        .map_err(store_failure)?;
                     Some(self_view_projection_page(&rows, page_limit)?)
                 }
                 None => None,
@@ -588,6 +545,31 @@ impl<S: Store> ReadAuthority<S> {
             });
         }
         Ok(SubjectRecordView { memberships })
+    }
+
+    /// The place in one membership's record that `cursor` (a claim id of that record) names.
+    /// A claim of any other record is refused exactly like one that does not exist.
+    async fn record_cursor(
+        &self,
+        scope: &str,
+        cursor: &str,
+    ) -> Result<ContributionScopePosition, ServiceError> {
+        let refused = || ServiceError::ConsumerRefused {
+            code: "malformed-request",
+            detail: "after_claim_id does not name a claim of this record".to_owned(),
+        };
+        let (tenant, application, _) = parse_contribution_key(scope).ok_or_else(refused)?;
+        self.store
+            .latest_contribution_record(
+                &self.operator,
+                ratahq_store::ContributionRecordKind::Claim,
+                &contribution_scope_key(tenant, application, cursor),
+            )
+            .await
+            .map_err(store_failure)?
+            .filter(|row| row.scope_key == scope)
+            .map(|row| ContributionScopePosition::of(&row))
+            .ok_or_else(refused)
     }
 
     /// List all live presentation grants held by the session's current membership (ordinary or
@@ -610,11 +592,11 @@ impl<S: Store> ReadAuthority<S> {
             .identity()
             .membership(&live.anchor.membership)
             .ok_or_else(subject_refused)?;
-        self.core.list_membership_grants(
+        Ok(self.core.list_membership_grants(
             membership.tenant.as_str(),
             membership.application.as_str(),
             membership.handle.as_str(),
-        )
+        ))
     }
 
     /// Authorize a workload to initiate a short-lived single-use claim link for one
