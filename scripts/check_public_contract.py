@@ -26,6 +26,9 @@ def iter_refs(value: Any) -> Iterator[str]:
 # Nested objects the first contract published without a field list. Closing one is a contract
 # decision of its own; a new one is refused.
 KNOWN_OPEN_OBJECTS = {
+    # A claim's value is the platform's own typed content.
+    "passport-projection-response.schema.json#/$defs/typedContributionClaim/properties/value",
+    "typed-claim-request.schema.json#/properties/value",
     "identity-proposal-operation-response.schema.json#/properties/result/properties/merge_record/oneOf/1/properties/bindings/items/properties/outcome",
     "identity-proposal-operation-response.schema.json#/properties/result/properties/merge_record/oneOf/1/properties/memberships/items/properties/outcome",
     "reliability-derivation-response.schema.json#/properties/content/properties/parameter_set",
@@ -39,8 +42,14 @@ KNOWN_OPEN_OBJECTS = {
 }
 
 
+# A property schema with none of these accepts any value.
+TYPED_BY = {"type", "$ref", "const", "enum", "allOf", "anyOf", "oneOf"}
+
+
 def open_objects(schema: Any, pointer: str = "") -> Iterator[str]:
-    """Every object a schema accepts without closing its field list."""
+    """Every object a schema accepts without closing its field list, untyped values included."""
+    if schema is True:
+        yield pointer
     if not isinstance(schema, dict):
         return
     kind = schema.get("type")
@@ -56,6 +65,8 @@ def open_objects(schema: Any, pointer: str = "") -> Iterator[str]:
             yield from open_objects(child, f"{pointer}/{keyword}/{index}")
     for keyword in ("properties", "$defs"):
         for name, child in schema.get(keyword, {}).items():
+            if isinstance(child, dict) and not child.keys() & TYPED_BY:
+                yield f"{pointer}/{keyword}/{name}"
             yield from open_objects(child, f"{pointer}/{keyword}/{name}")
 
 
