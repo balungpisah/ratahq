@@ -36,6 +36,8 @@ pub enum StepUpAction {
     Unlink,
     /// Enrol (or replace) the membership's recovery codes (plan §6).
     RecoveryCodes,
+    /// Create one presentation grant on the session's membership.
+    CreateGrant,
 }
 
 impl StepUpAction {
@@ -45,6 +47,7 @@ impl StepUpAction {
             Self::Link => "link",
             Self::Unlink => "unlink",
             Self::RecoveryCodes => "recovery-codes",
+            Self::CreateGrant => "create-grant",
         }
     }
 
@@ -54,6 +57,7 @@ impl StepUpAction {
             "link" => Some(Self::Link),
             "unlink" => Some(Self::Unlink),
             "recovery-codes" => Some(Self::RecoveryCodes),
+            "create-grant" => Some(Self::CreateGrant),
             _ => None,
         }
     }
