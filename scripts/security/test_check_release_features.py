@@ -14,12 +14,17 @@ SPEC.loader.exec_module(MODULE)
 
 class OffendingTests(unittest.TestCase):
     def test_development_identity_features_refuse(self):
-        for node in ('ratahq-api feature "dev-identity"', 'ratahq-identity feature "loopback-routes"'):
+        for node in ('ratahq-api feature "dev-identity"', 'ratahq-identity feature "loopback-routes"',
+                     'ratahq-api feature "contract-conformance"'):
             self.assertEqual(MODULE.offending(f"ratahq-api v0.1.0\n{node}\n"), [node])
 
     def test_the_test_idp_package_refuses(self):
         tree = 'ratahq-api v0.1.0\nratahq-test-idp v0.1.0 (/x/ratahq-test-idp)\n'
         self.assertEqual(MODULE.offending(tree), ["ratahq-test-idp"])
+
+    def test_the_contract_check_package_refuses(self):
+        tree = 'ratahq-api v0.1.0\nratahq-contract-conformance v0.1.0 (/x/ratahq-contract-conformance)\n'
+        self.assertEqual(MODULE.offending(tree), ["ratahq-contract-conformance"])
 
     def test_the_dockerfile_must_build_exactly_the_shipped_binaries(self):
         good = "RUN cargo build --release --bin ratahq-api --bin ratahq-shell --bin ratahq-consumer"

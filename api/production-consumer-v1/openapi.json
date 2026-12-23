@@ -2189,7 +2189,7 @@
     "/memberships": {
       "post": {
         "operationId": "enrolMembership",
-        "description": "The authenticated workload enrolls one user of its own application by the application's stable local account_ref. The service never links this account to an existing person or reactivates a terminal membership. The first enrolment returns created=true; an existing non-terminal membership for the same account_ref returns its same handle and created=false, even with a new Idempotency-Key. In step A, state is always unclaimed; a login through the platform's own provider does not claim it. Capacity exhaustion returns 503 registration-capacity-exhausted for retry after backoff.",
+        "description": "The authenticated workload enrolls one user of its own application by the application's stable local account_ref. The service never links this account to an existing person or reactivates a terminal membership. The first enrolment returns created=true; an existing non-terminal membership for the same account_ref returns its same handle and created=false, even with a new Idempotency-Key. A new member is `unclaimed`; an existing one keeps its state. `state` says who established the membership: `unclaimed` (declared by the application, not yet claimed by a person), `operator-declared` (set up directly by the RataHQ operator) or `claimed` (its person accepted a claim link). A login through the platform's own provider does not claim a member. Capacity exhaustion returns 503 registration-capacity-exhausted for retry after backoff.",
         "security": [
           {
             "workloadBearer": []
@@ -2212,7 +2212,7 @@
         },
         "responses": {
           "200": {
-            "description": "The enrolled member; `state` is `unclaimed` in step A",
+            "description": "The enrolled member and its current claim `state`",
             "content": {
               "application/json": {
                 "schema": {
@@ -2254,7 +2254,7 @@
     "/memberships/{handle}": {
       "get": {
         "operationId": "getMembership",
-        "description": "Read one membership admitted to the caller's application. The platform handle is not a membership. Unknown and foreign handles, including the platform handle, are indistinguishable and return 422 membership-not-admitted. In step A, `state` is always `unclaimed`; `lifecycle` is the membership lifecycle token.",
+        "description": "Read one membership admitted to the caller's application. The platform handle is not a membership. Unknown and foreign handles, including the platform handle, are indistinguishable and return 422 membership-not-admitted. `state` says who established the membership: `unclaimed` (declared by the application, not yet claimed by a person), `operator-declared` (set up directly by the RataHQ operator) or `claimed` (its person accepted a claim link). `lifecycle` is the membership lifecycle token.",
         "security": [
           {
             "workloadBearer": []
@@ -2608,6 +2608,9 @@
           "200": {
             "$ref": "#/components/responses/SubjectRecord"
           },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
           "401": {
             "$ref": "#/components/responses/Problem"
           },
@@ -2617,7 +2620,32 @@
           "503": {
             "$ref": "#/components/responses/Problem"
           }
-        }
+        },
+        "parameters": [
+          {
+            "name": "after_claim_id",
+            "in": "query",
+            "required": false,
+            "description": "Opaque continuation cursor: the next_cursor of the preceding page.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "Maximum claims on this page.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200,
+              "default": 200
+            }
+          }
+        ]
       }
     },
     "/subject/bindings": {
@@ -4505,11 +4533,11 @@
         ],
         "responses": {
           "200": {
-            "description": "Accepted operation result.",
+            "description": "The claim link, shown to the issuing workload",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object"
+                  "$ref": "schemas/membership-claim-link-response.schema.json"
                 }
               }
             }
@@ -4569,18 +4597,18 @@
           "content": {
             "application/json": {
               "schema": {
-                "type": "object"
+                "$ref": "schemas/subject-claim-accept-request.schema.json"
               }
             }
           }
         },
         "responses": {
           "200": {
-            "description": "Accepted operation result.",
+            "description": "Durable claim receipt",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object"
+                  "$ref": "schemas/subject-claim-accept-response.schema.json"
                 }
               }
             }
@@ -4650,18 +4678,18 @@
           "content": {
             "application/json": {
               "schema": {
-                "type": "object"
+                "$ref": "schemas/subject-claim-contest-request.schema.json"
               }
             }
           }
         },
         "responses": {
           "200": {
-            "description": "Accepted operation result.",
+            "description": "Durable dispute receipt",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object"
+                  "$ref": "schemas/lifecycle-event-operation-response.schema.json"
                 }
               }
             }
@@ -4704,11 +4732,11 @@
         ],
         "responses": {
           "200": {
-            "description": "Accepted operation result.",
+            "description": "The membership's live grants and consent revision",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object"
+                  "$ref": "schemas/subject-grants-response.schema.json"
                 }
               }
             }
@@ -4766,18 +4794,18 @@
           "content": {
             "application/json": {
               "schema": {
-                "type": "object"
+                "$ref": "schemas/subject-grant-create-request.schema.json"
               }
             }
           }
         },
         "responses": {
           "200": {
-            "description": "Accepted operation result.",
+            "description": "Durable grant receipt",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object"
+                  "$ref": "schemas/subject-grant-operation-response.schema.json"
                 }
               }
             }
@@ -4826,7 +4854,8 @@
             "schema": {
               "type": "string",
               "minLength": 1,
-              "maxLength": 128
+              "maxLength": 512,
+              "x-maxUtf8Bytes": 512
             }
           },
           {
@@ -4847,18 +4876,18 @@
           "content": {
             "application/json": {
               "schema": {
-                "type": "object"
+                "$ref": "schemas/subject-grant-narrow-request.schema.json"
               }
             }
           }
         },
         "responses": {
           "200": {
-            "description": "Accepted operation result.",
+            "description": "Durable narrowed-grant receipt",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object"
+                  "$ref": "schemas/subject-grant-operation-response.schema.json"
                 }
               }
             }
@@ -4907,7 +4936,8 @@
             "schema": {
               "type": "string",
               "minLength": 1,
-              "maxLength": 128
+              "maxLength": 512,
+              "x-maxUtf8Bytes": 512
             }
           },
           {
@@ -4928,18 +4958,18 @@
           "content": {
             "application/json": {
               "schema": {
-                "type": "object"
+                "$ref": "schemas/subject-grant-withdraw-request.schema.json"
               }
             }
           }
         },
         "responses": {
           "200": {
-            "description": "Accepted operation result.",
+            "description": "Durable withdrawal receipt",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object"
+                  "$ref": "schemas/subject-grant-withdraw-response.schema.json"
                 }
               }
             }

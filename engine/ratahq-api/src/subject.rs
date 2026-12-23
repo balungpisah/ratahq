@@ -992,7 +992,7 @@ pub struct SubjectRecordQuery {
 pub(crate) async fn record<S: Store + 'static>(
     State(state): State<ConsumerAppState<S>>,
     headers: HeaderMap,
-    Query(query): Query<SubjectRecordQuery>,
+    crate::extract::ApiQuery(query): crate::extract::ApiQuery<SubjectRecordQuery>,
 ) -> Result<Response, ApiError> {
     let handle = cookie(&headers, SESSION_COOKIE).ok_or_else(refused)?;
     let (read, now) = state.read_for_authorized_now()?;

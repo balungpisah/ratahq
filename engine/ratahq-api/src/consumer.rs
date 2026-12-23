@@ -1020,7 +1020,7 @@ fn build_consumer_router<S: Store + Clone + 'static>(
 
     state.route_admissions = Arc::new(route_admissions);
 
-    Router::new()
+    let router = Router::new()
         .nest("/api/v1", token.merge(protected).merge(status))
         // The end-person document lives outside the versioned API, on the subject host only.
         .merge(crate::subject_page::router())
@@ -1043,7 +1043,34 @@ fn build_consumer_router<S: Store + Clone + 'static>(
         // Outermost: observes the hardened response, so the recorded status, request id and
         // problem code are exactly what the caller received.
         .layer(middleware::from_fn(telemetry::observe_request))
-        .with_state(state)
+        .with_state(state);
+    // Test builds only, outside everything else: exactly what the caller receives is held to
+    // `api/production-consumer-v1`, and a mismatch panics.
+    #[cfg(feature = "contract-conformance")]
+    let router = router.layer(middleware::from_fn(enforce_published_contract));
+    router
+}
+
+#[cfg(feature = "contract-conformance")]
+#[allow(clippy::panic)]
+async fn enforce_published_contract(request: Request, next: Next) -> Response {
+    let method = request.method().clone();
+    let route = request.extensions().get::<MatchedPath>().cloned();
+    let (parts, body) = next.run(request).await.into_parts();
+    let body = axum::body::to_bytes(body, usize::MAX)
+        .await
+        .unwrap_or_else(|error| panic!("a response body could not be read: {error}"));
+    ratahq_contract_conformance::enforce(&ratahq_contract_conformance::ObservedResponse {
+        method: method.as_str(),
+        route: route.as_ref().map(MatchedPath::as_str),
+        status: parts.status.as_u16(),
+        content_type: parts
+            .headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok()),
+        body: &body,
+    });
+    Response::from_parts(parts, body.into())
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]

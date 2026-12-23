@@ -1,0 +1,65 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ratahq:production-consumer-v1:subject-grants-response",
+  "description": "The live presentation grants on the signed-in membership, and the consent revision a grant change must offer.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "consent_revision",
+    "grants"
+  ],
+  "properties": {
+    "consent_revision": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 18446744073709551615
+    },
+    "grants": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "grant_id",
+          "subject",
+          "purpose",
+          "recipient",
+          "period_starts_at_unix_seconds",
+          "period_ends_at_unix_seconds",
+          "registered_at_unix_seconds"
+        ],
+        "properties": {
+          "grant_id": {
+            "$ref": "urn:ratahq:production-consumer-v1:contribution-common#/$defs/text512"
+          },
+          "subject": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}$",
+            "description": "The membership handle; never a canonical person id."
+          },
+          "purpose": {
+            "$ref": "urn:ratahq:production-consumer-v1:contribution-common#/$defs/purpose"
+          },
+          "recipient": {
+            "$ref": "urn:ratahq:production-consumer-v1:contribution-common#/$defs/text512"
+          },
+          "period_starts_at_unix_seconds": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 18446744073709551615
+          },
+          "period_ends_at_unix_seconds": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 18446744073709551615
+          },
+          "registered_at_unix_seconds": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 18446744073709551615
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "consent_revision": 1,
+  "grants": [
+    {
+      "grant_id": "owner-grant-example-0001",
+      "subject": "00112233445566778899aabbccddeeff",
+      "purpose": "living_record",
+      "recipient": "example://room/one",
+      "period_starts_at_unix_seconds": 1792000000,
+      "period_ends_at_unix_seconds": 1794000000,
+      "registered_at_unix_seconds": 1792000001
+    }
+  ]
+}

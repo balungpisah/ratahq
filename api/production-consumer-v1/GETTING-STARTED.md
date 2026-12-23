@@ -108,10 +108,11 @@ membership handle; save that exact handle for later calls. The same account alwa
 same handle. `created` is `false` when that account already has a non-terminal membership, even
 when you use a new idempotency key.
 
-The response's `state` is always `unclaimed` in this step. That means RataHQ knows the member only
+A new member's `state` is `unclaimed`. That means RataHQ knows the member only
 through this application; its signals count there at once, with a provisional budget. A login
 through your own provider, including an invitation redemption, does not claim the member or allow
-cross-application use. No claim ceremony is available yet. The separate `lifecycle` field in a
+cross-application use. An account that already has a membership reports the state it has, which can
+also be `operator-declared` or `claimed`. The separate `lifecycle` field in a
 membership read is one of `provisional`, `active`, `restricted`, `suspended`, `leaving`,
 `terminated`, `superseded`, or `tombstoned`.
 

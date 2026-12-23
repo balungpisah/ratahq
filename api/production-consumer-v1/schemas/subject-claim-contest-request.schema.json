@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ratahq:production-consumer-v1:subject-claim-contest-request",
+  "description": "Why the person contests the claim. An absent, null or blank reason records `subject-direct-contestation`.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [],
+  "properties": {
+    "reason": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "maxLength": 512,
+      "x-maxUtf8Bytes": 512,
+      "description": "Non-control UTF-8, at most 512 encoded bytes."
+    }
+  }
+}
