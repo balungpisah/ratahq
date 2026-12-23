@@ -477,6 +477,12 @@ class TestRatahqClient(unittest.TestCase):
             self.assertEqual(last["method"], "GET")
             self.assertEqual(last["path"], "/api/v1/evidence/platform-handle")
 
+            client.get_access()
+            last = state["requests"][-1]
+            self.assertEqual(last["method"], "GET")
+            self.assertEqual(last["path"], "/api/v1/access")
+            self.assertNotIn("idempotency-key", last["headers"])
+
             # 10. get_passport_projection
             client.get_passport_projection(
                 subject=handle,

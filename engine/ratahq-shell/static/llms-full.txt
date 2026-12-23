@@ -129,6 +129,9 @@ Response `200 OK`:
     ```
 - `GET /api/v1/contribution/claims/{claim_id}/dispute-state` (percent-encode `{claim_id}` as one path segment).
 
+### Access Term
+- `GET /api/v1/access` — when the calling application's own access ends. In the last 60 days `renewal_due` is `true`: ask the operator to renew. Keys and tokens keep working.
+
 ### Platform Evidence Intake (Canonically Signed)
 - `GET /api/v1/evidence/platform-handle` — returns the calling application's derived platform handle (never compute by hand). The platform speaks as itself by naming this handle as actor.
 - `POST /api/v1/evidence/records` (7 record kinds) and `POST /api/v1/evidence/transitions` (7 lifecycle verbs).

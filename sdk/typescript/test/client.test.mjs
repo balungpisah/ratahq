@@ -506,6 +506,12 @@ describe('RatahqClient full /api/v1 round-trips and contract rules', () => {
       assert.equal(last.method, 'GET');
       assert.equal(last.url, '/api/v1/evidence/platform-handle');
 
+      await client.getAccess();
+      last = recordedRequests.at(-1);
+      assert.equal(last.method, 'GET');
+      assert.equal(last.url, '/api/v1/access');
+      assert.equal(last.headers['idempotency-key'], undefined);
+
       // 10. getPassportProjection
       await client.getPassportProjection({
         subject: handle,

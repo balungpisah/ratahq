@@ -574,6 +574,11 @@ class RatahqClient:
             idempotency_key=signed.idempotency_key,
         )
 
+    def get_access(self) -> dict[str, Any]:
+        """``GET /api/v1/access``: when this application's access ends, and whether it is in its
+        last 60 days (``renewal_due``). Only the operator can renew it."""
+        return self._get_with_retry(f"{self.origin}/api/v1/access")
+
     def get_platform_handle(self) -> dict[str, Any]:
         """``GET /api/v1/evidence/platform-handle``"""
         return self._get_with_retry(f"{self.origin}/api/v1/evidence/platform-handle")

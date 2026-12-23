@@ -24,6 +24,11 @@ handle = enrolled["result"]["membership_handle"]
 # Fetch the application's derived platform handle
 platform = client.get_platform_handle()
 
+# Ask the operator to renew when your access is in its last 60 days
+access = client.get_access()["result"]
+if access["renewal_due"]:
+    print("access ends at", access["access_ends_at_unix_seconds"])
+
 # Read a live trust opinion (read-only POST, no Idempotency-Key)
 opinion = client.get_trust_opinion({
     "subject": handle,

@@ -25,6 +25,10 @@ const handle = enrolled.result.membership_handle;
 // Fetch the application's derived platform handle
 const { result } = await client.getPlatformHandle();
 
+// Ask the operator to renew when your access is in its last 60 days
+const { result: access } = await client.getAccess();
+if (access.renewal_due) console.warn('access ends at', access.access_ends_at_unix_seconds);
+
 // Read a live trust opinion (read-only POST, no Idempotency-Key)
 const opinion = await client.getTrustOpinion({
   subject: handle,

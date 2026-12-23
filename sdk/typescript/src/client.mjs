@@ -603,6 +603,14 @@ export class RatahqClient {
   }
 
   /**
+   * `GET /api/v1/access`: when this application's access ends, and whether it is in its last
+   * 60 days (`renewal_due`). Only the operator can renew it.
+   */
+  async getAccess() {
+    return this.#getWithRetry(`${this.#origin}/api/v1/access`);
+  }
+
+  /**
    * `GET /api/v1/evidence/platform-handle`
    */
   async getPlatformHandle() {

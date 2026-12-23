@@ -581,6 +581,16 @@ defmodule RatahqConsumer.Session do
   end
 
   @doc """
+  Reads when this application's access ends (`GET /api/v1/access`): `%{"result" =>
+  %{"access_ends_at_unix_seconds", "renewal_due", ...}}`. `renewal_due` is true in the
+  last 60 days; only the operator can renew it.
+  """
+  @spec access(GenServer.server()) :: {:ok, map()} | {:error, Error.t()}
+  def access(session) do
+    request(session, :get, "/api/v1/access")
+  end
+
+  @doc """
   Reads this application's platform handle
   (`GET /api/v1/evidence/platform-handle`): `%{"result" => %{"platform_handle",
   "tenant_id", "application_id"}}`. `RatahqConsumer.Evidence.platform_handle/2`

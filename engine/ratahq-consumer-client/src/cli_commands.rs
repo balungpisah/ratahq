@@ -93,6 +93,10 @@ commands! {
         required: ["credential", "input"],
         optional: []
     },
+    GetAccess => "get-access" {
+        required: ["base-url", "credential"],
+        optional: ["token-audience"]
+    },
     GetPlatformHandle => "get-platform-handle" {
         required: ["base-url", "credential"],
         optional: ["token-audience"]
