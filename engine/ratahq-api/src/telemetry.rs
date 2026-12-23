@@ -19,7 +19,7 @@ use std::{
 
 use axum::{
     body::{Body, to_bytes},
-    extract::{MatchedPath, Request, State},
+    extract::{MatchedPath, Request},
     http::{Method, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
@@ -554,6 +554,9 @@ pub async fn observe_request(request: Request, next: Next) -> Response {
 
     let registry = metrics();
     registry.record_request(&route, &method, status, seconds);
+    if let Some(kind) = refused_intake(&route, &method, status) {
+        registry.record_evidence_intake(kind, EvidenceIntakeOutcome::Refused);
+    }
     if let Some(code) = &code {
         registry.record_problem(code);
     }
@@ -582,18 +585,17 @@ pub async fn observe_request(request: Request, next: Next) -> Response {
     response
 }
 
-/// Counts evidence intake requests refused with a client error, including those refused before
-/// the handler runs. The handlers count accepted and replayed writes; a server error is neither.
-pub async fn count_evidence_refusal(
-    State(kind): State<EvidenceIntakeKind>,
-    request: Request,
-    next: Next,
-) -> Response {
-    let response = next.run(request).await;
-    if response.status().is_client_error() {
-        metrics().record_evidence_intake(kind, EvidenceIntakeOutcome::Refused);
+/// The evidence intake a client error refused, including one refused before the handler ran. The
+/// handlers count accepted and replayed writes; a server error is neither.
+fn refused_intake(route: &str, method: &Method, status: StatusCode) -> Option<EvidenceIntakeKind> {
+    if method != Method::POST || !status.is_client_error() {
+        return None;
     }
-    response
+    match route {
+        "/api/v1/evidence/records" => Some(EvidenceIntakeKind::Record),
+        "/api/v1/evidence/transitions" => Some(EvidenceIntakeKind::Transition),
+        _ => None,
+    }
 }
 
 async fn extract_problem_code(response: Response) -> (Response, Option<String>) {
@@ -811,5 +813,32 @@ mod tests {
         );
         assert!(rendered.contains("ratahq_store_ssi_retries_total "));
         assert!(rendered.contains("ratahq_subject_rate_limited_total 2"));
+    }
+
+    #[test]
+    fn only_a_client_error_the_caller_received_is_a_refused_intake() {
+        let records = "/api/v1/evidence/records";
+        let refused = |route, method, status| refused_intake(route, &method, status);
+        assert_eq!(
+            refused(records, Method::POST, StatusCode::BAD_REQUEST),
+            Some(EvidenceIntakeKind::Record)
+        );
+        assert_eq!(
+            refused(
+                "/api/v1/evidence/transitions",
+                Method::POST,
+                StatusCode::CONFLICT
+            ),
+            Some(EvidenceIntakeKind::Transition)
+        );
+        for (route, method, status) in [
+            (records, Method::POST, StatusCode::OK),
+            // A body that arrives too slowly is answered 503.
+            (records, Method::POST, StatusCode::SERVICE_UNAVAILABLE),
+            (records, Method::GET, StatusCode::METHOD_NOT_ALLOWED),
+            ("/api/v1/token", Method::POST, StatusCode::BAD_REQUEST),
+        ] {
+            assert_eq!(refused(route, method, status), None);
+        }
     }
 }

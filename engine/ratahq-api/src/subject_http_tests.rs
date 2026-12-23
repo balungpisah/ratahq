@@ -1040,21 +1040,29 @@ async fn rotating_ipv6_prefixes_cannot_drain_one_route_past_its_start_bucket() {
         );
     }
     // A fresh /64 is refused: the route's bucket, not any per-peer limit, is exhausted.
-    assert_eq!(
-        start_from_v6(&world, APP, v6(burst)).await,
-        StatusCode::SERVICE_UNAVAILABLE
-    );
-    assert_eq!(
-        start_from_v6(&world, APP, v6(burst + 1)).await,
-        StatusCode::SERVICE_UNAVAILABLE
-    );
+    let limited = || crate::test_support::exported("ratahq_subject_rate_limited_total");
+    let before = limited();
+    for index in burst..burst + 50 {
+        assert_eq!(
+            start_from_v6(&world, APP, v6(index)).await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+    // The counter is process-wide, but no other test is limited this often.
+    assert!(limited() >= before + 50);
     // Far fewer than the per-route pending cap were held, so the bucket did the refusing.
     assert!(burst < crate::consumer::SUBJECT_MAX_PENDING_PER_ROUTE as u32);
     // Another route keeps its own bucket.
     assert_eq!(
-        start_from_v6(&world, MANAGEMENT_APPLICATION, v6(burst + 2)).await,
+        start_from_v6(&world, MANAGEMENT_APPLICATION, v6(burst + 50)).await,
         StatusCode::OK
     );
+    // One peer that keeps starting is refused by its own bucket, and that is counted too.
+    let before = limited();
+    for _ in 0..60 {
+        start_from_v6(&world, MANAGEMENT_APPLICATION, v6(burst + 50)).await;
+    }
+    assert!(limited() >= before + 40);
 }
 
 mod actions;

@@ -943,21 +943,12 @@ fn build_consumer_router<S: Store + Clone + 'static>(
         )
         // Platform evidence intake: workload-authenticated writes into the tenant's evidence
         // ledger. Ordinary write admission; no service writer lock.
-        .route(
-            "/evidence/records",
-            post(submit_evidence_record::<S>).route_layer(middleware::from_fn_with_state(
-                telemetry::EvidenceIntakeKind::Record,
-                telemetry::count_evidence_refusal,
-            )),
-        )
+        .route("/evidence/records", post(submit_evidence_record::<S>))
         // The calling application's platform handle: a pure derivation, a read.
         .route("/evidence/platform-handle", get(get_platform_handle::<S>))
         .route(
             "/evidence/transitions",
-            post(submit_evidence_transition::<S>).route_layer(middleware::from_fn_with_state(
-                telemetry::EvidenceIntakeKind::Transition,
-                telemetry::count_evidence_refusal,
-            )),
+            post(submit_evidence_transition::<S>),
         )
         .route(
             "/passport/subjects/{subject}/projection",

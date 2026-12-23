@@ -9684,6 +9684,7 @@ mod tests {
         }
         assert!(EVIDENCE_CUT_CACHE_HITS.load(Ordering::Relaxed) >= hits + 1_000);
         assert!(EVIDENCE_CUT_CACHE_MISSES.load(Ordering::Relaxed) < misses + 1_000);
+        let misses = EVIDENCE_CUT_CACHE_MISSES.load(Ordering::Relaxed);
 
         let (wire, signature) = signed_transition_wire(
             "withdraw-1",
@@ -9703,6 +9704,7 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(store.list_calls.load(Ordering::SeqCst), 3);
+        assert!(EVIDENCE_CUT_CACHE_MISSES.load(Ordering::Relaxed) > misses);
         assert_eq!(
             withdrawn
                 .records
