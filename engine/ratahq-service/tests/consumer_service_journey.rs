@@ -673,6 +673,24 @@ async fn management_lifecycle_rotates_and_revokes_durably() {
         (2, 2)
     );
     assert!(!disabled.result.enabled);
+    // A disabled client has no further lifecycle, so its history never holds a rotation that
+    // could not take effect.
+    let mut rotate_disabled = lifecycle_command(
+        "rotate-disabled-consumer",
+        ClientLifecycleAction::RotateKey {
+            key_id: "consumer-key-v3".to_owned(),
+            verifying_key: signing_key(14).verifying_key().to_bytes(),
+        },
+    );
+    rotate_disabled.expected_client_epoch = 2;
+    rotate_disabled.expected_key_epoch = 2;
+    rotate_disabled.expected_grant_epoch = 2;
+    assert!(matches!(
+        service
+            .manage_client_lifecycle(&manager, rotate_disabled, NOW)
+            .await,
+        Err(ServiceError::ClientAuth(ClientAuthError::AuthorityRevoked))
+    ));
     assert!(matches!(
         service
             .submit_typed_claim(
@@ -4819,6 +4837,29 @@ async fn owner_grant_mutation_enforces_consent_revision_cas() {
         )
         .await
         .unwrap();
+    // The expected revision is part of the request: the same key with another one conflicts.
+    assert!(matches!(
+        service
+            .register_owner_presentation_grant(
+                &token,
+                ratahq_service::RegisterOwnerPresentationGrantCommand {
+                    idempotency_key: command_key("cas-grant-register"),
+                    created_at_unix_seconds: NOW,
+                    owner_presentation_grant_id: CAS_GRANT.to_owned(),
+                    subject: subject_handle(),
+                    purpose: ContributionPurpose::LivingRecord,
+                    recipient: "recipient".to_owned(),
+                    period: contribution_period(),
+                    expected_consent_revision: 5,
+                },
+                NOW,
+            )
+            .await,
+        Err(ServiceError::ConsumerRefused {
+            code: "idempotency-conflict",
+            ..
+        })
+    ));
     // A period exceeding the stored bounds is refused as a narrow regardless of revision.
     assert!(matches!(
         service

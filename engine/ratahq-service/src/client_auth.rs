@@ -1756,6 +1756,11 @@ impl ClientAuthAuthority {
         {
             return Err(ClientAuthError::LifecycleStale);
         }
+        // A disabled client is never enabled again through management, so nothing further can
+        // happen to it.
+        if !registration.enabled {
+            return Err(ClientAuthError::AuthorityRevoked);
+        }
         Ok(())
     }
 

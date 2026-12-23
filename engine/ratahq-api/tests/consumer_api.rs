@@ -1712,6 +1712,26 @@ async fn standalone_grant_roster_and_management_dispute_state_over_http() {
         assert_eq!(changed["result"]["consent_revision"], revision + 1);
     }
 
+    // A time filter beyond the stored range is the caller's mistake, not an outage.
+    for (method, path, body, bearer) in [
+        (
+            "GET",
+            "/api/v1/management/history?from=9223372036854775808",
+            String::new(),
+            &manager,
+        ),
+        (
+            "POST",
+            "/api/v1/history",
+            json!({"to_unix_seconds": 9_223_372_036_854_775_808_u64}).to_string(),
+            &workload,
+        ),
+    ] {
+        let (status, _, refused) = send(&app, request(method, path, body, Some(bearer))).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{path} {refused}");
+        assert_eq!(refused["code"], "history-query-invalid");
+    }
+
     // 4. The operator's client inventory names the onboarded workload.
     let (status, _, inventory) = send(
         &app,

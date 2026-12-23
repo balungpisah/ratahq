@@ -126,8 +126,8 @@ returns the same receipt. Capacity exhaustion returns the existing typed retry-l
 `503 registration-capacity-exhausted` with `Retry-After`. This capacity refusal applies to
 general authority mutations that would exceed the sealed snapshot budget, not only enrolment.
 
-Each committed enrolment operation emits `membership-enrolled` history: `created-unclaimed`
-for a new member and `existing-unclaimed` for an existing member under a new key. The latter
+Each committed enrolment operation emits `membership-enrolled` history: `created`
+for a new member and `existing` for an existing member under a new key. The latter
 records a completed operation, not a second creation. Exact receipt replay emits no new event.
 Historical declared account keys remain reserved after departure or an ambiguous split. If no
 current membership resolves, the platform cannot enrol that account again in this step; no

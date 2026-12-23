@@ -729,6 +729,14 @@ pub fn check_business_history_query(query: &BusinessHistoryQuery) -> Result<(), 
     {
         return refused("business history time range is reversed");
     }
+    // Event times are stored as signed 64-bit seconds, so a later bound can match nothing.
+    if [query.from_unix_seconds, query.to_unix_seconds]
+        .into_iter()
+        .flatten()
+        .any(|bound| i64::try_from(bound).is_err())
+    {
+        return refused("business history time bound is beyond the stored range");
+    }
     if query
         .state
         .as_ref()
