@@ -15,7 +15,6 @@ use crate::{
     error::ServiceError,
     service::{RataHqService, ReadCore},
 };
-use ratahq_engine::{AdmissionPolicySet, FirstPartyControlRoster};
 use ratahq_tenancy::{
     domain::{
         ApplicationId, ApplicationLifecycleState, AttemptId, CredentialReference, RegistryRole,
@@ -59,8 +58,6 @@ pub struct ApprovedConsumerPackage {
     pub application_template: ApplicationRecordWire,
     pub registration: RegisteredWorkloadClient,
     pub grant: WorkloadGrant,
-    pub roster: FirstPartyControlRoster,
-    pub admission_policies: AdmissionPolicySet,
     pub activation: ApplicationActivationDecision,
     pub application_registration_at: u64,
     pub application_credential_expires_at: u64,
@@ -78,20 +75,11 @@ pub struct ApplicationActivationDecision {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct ApplicationAuthority {
-    pub(super) roster: FirstPartyControlRoster,
-    pub(super) admission_policies: AdmissionPolicySet,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
 struct OnboardingAuthority {
     tenant_template: TenantRecordWire,
     application_template: ApplicationRecordWire,
     registration: RegisteredWorkloadClient,
     grant: WorkloadGrant,
-    roster: FirstPartyControlRoster,
-    admission_policies: AdmissionPolicySet,
     activation: ApplicationActivationDecision,
     application_registration_at: u64,
     application_credential_expires_at: u64,
@@ -124,7 +112,6 @@ pub(crate) fn validate_onboarding_package(
         && package.registration.tenant_id == tenant_id
         && package.grant.tenant_id == tenant_id
         && package.registration.credential_reference == credential.as_str()
-        && package.roster.operator_principal == *package.admission_policies.operator_principal()
         && package.application_registration_at < package.activation.effective_at
         && package.application_credential_expires_at
             > package.activation.effective_at.saturating_add(1)
@@ -145,12 +132,6 @@ pub(crate) fn validate_onboarding_package(
         client_id: package.registration.client_id,
         tenant_id,
         tenant_bytes: serde_json::to_vec(&package.tenant_template).unwrap_or_default(),
-    })
-}
-
-pub(crate) fn application_authority_is_valid(bytes: &[u8]) -> bool {
-    serde_json::from_slice::<ApplicationAuthority>(bytes).is_ok_and(|authority| {
-        authority.roster.operator_principal == *authority.admission_policies.operator_principal()
     })
 }
 
@@ -269,16 +250,6 @@ pub struct ClientInventoryView {
     pub clients: Vec<ClientInventoryRow>,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApplicationRosterView {
-    pub application_id: String,
-    pub tenant_id: String,
-    pub operator_principal: String,
-    pub roster: FirstPartyControlRoster,
-    pub admission_policies: AdmissionPolicySet,
-}
-
 /// The complete install set for one approved application, whether its approval came from
 /// a startup package or an operator's registration decision.
 pub(super) struct ApplicationRegistrationParts {
@@ -289,8 +260,6 @@ pub(super) struct ApplicationRegistrationParts {
     pub(super) activation: ApplicationActivationDecision,
     pub(super) registration: RegisteredWorkloadClient,
     pub(super) grant: WorkloadGrant,
-    pub(super) roster: FirstPartyControlRoster,
-    pub(super) admission_policies: AdmissionPolicySet,
 }
 
 pub(super) struct RegisteredApplicationIds {
@@ -416,8 +385,6 @@ impl RataHqService {
                 || package.grant.application_id != application_id
                 || package.registration.tenant_id != tenant_id
                 || package.grant.tenant_id != tenant_id
-                || package.roster.operator_principal
-                    != *package.admission_policies.operator_principal()
             {
                 return consumer_refusal(
                     "management-authority-incoherent",
@@ -446,8 +413,6 @@ impl RataHqService {
                 application_template: package.application_template,
                 registration: package.registration,
                 grant: package.grant,
-                roster: package.roster,
-                admission_policies: package.admission_policies,
                 activation: package.activation,
                 application_registration_at: package.application_registration_at,
                 application_credential_expires_at: package.application_credential_expires_at,
@@ -649,8 +614,6 @@ impl RataHqService {
             activation: onboarding.activation,
             registration: onboarding.registration,
             grant: onboarding.grant,
-            roster: onboarding.roster,
-            admission_policies: onboarding.admission_policies,
         };
         let ids = self.register_consumer_application(operation_key, parts)?;
         let result = OnboardingResult {
@@ -663,7 +626,7 @@ impl RataHqService {
         store_view(self, intent, command.created_at_unix_seconds, now, result)
     }
 
-    /// Register one approved application, client, grant and authority: the shared tail of
+    /// Register one approved application, client and grant: the shared tail of
     /// package onboarding and registration approval. The caller proves approval (a startup
     /// package or an operator decision recorded under the same staged command); this function
     /// proves structural coherence and installs the records.
@@ -703,10 +666,6 @@ impl RataHqService {
             reactivation_credential: None,
             reactivation_rotation_window: None,
         })?;
-        let new_application_authority = encode(&ApplicationAuthority {
-            roster: parts.roster,
-            admission_policies: parts.admission_policies,
-        })?;
         let ids = RegisteredApplicationIds {
             client_id: parts.registration.client_id.clone(),
             workload_id: parts.registration.workload_id.clone(),
@@ -715,8 +674,6 @@ impl RataHqService {
         };
         self.client_authority_mut()
             .register(parts.registration, parts.grant)?;
-        self.client_authority_mut()
-            .put_application_authority(&ids.application_id, new_application_authority)?;
         Ok(ids)
     }
 
@@ -822,44 +779,6 @@ impl ReadCore {
             command,
             intent,
             replay_fingerprint: None,
-        })
-    }
-
-    pub(crate) fn application_roster_view(
-        &self,
-        presented_token: &str,
-        application_id: &str,
-        now: u64,
-    ) -> Result<ApplicationRosterView, ServiceError> {
-        if crate::client_auth::validate_consumer_identifier(application_id).is_err() {
-            return consumer_refusal(
-                "application-context-invalid",
-                "application identifier is not canonical",
-            );
-        }
-        let manager = self.authorize(presented_token, MANAGEMENT_SCOPE, now)?;
-        let registered = self
-            .client_authority()
-            .registered_clients()
-            .find(|r| r.application_id == application_id && r.tenant_id == manager.tenant_id)
-            .ok_or_else(|| ServiceError::ConsumerRefused {
-                code: "application-not-active",
-                detail: "application is not registered in this tenant".to_owned(),
-            })?;
-        let authority_bytes = self
-            .client_authority()
-            .application_authority(&registered.application_id)
-            .ok_or_else(|| ServiceError::ConsumerRefused {
-                code: "application-not-active",
-                detail: "application has no computation authority".to_owned(),
-            })?;
-        let authority: ApplicationAuthority = decode(authority_bytes)?;
-        Ok(ApplicationRosterView {
-            application_id: registered.application_id.clone(),
-            tenant_id: registered.tenant_id.clone(),
-            operator_principal: authority.roster.operator_principal.to_string(),
-            roster: authority.roster,
-            admission_policies: authority.admission_policies,
         })
     }
 }

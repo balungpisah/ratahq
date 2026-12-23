@@ -39,9 +39,9 @@ the evidence master secret. Configured contextual evidence also requires its att
 tenant governor signing seeds. The optional `provider_client_secrets` list holds the client secrets
 that sign-in providers issued (see "Provider client secrets"). The management bootstrap file contains the initial
 management-client authority and between one and 256 exact approved consumer onboarding packages. Each
-package seals its tenant/application templates, client registration and grant, roster and
-admission policy, activation references, and credential timing; the HTTP caller selects only
-the approved application identifier. Contribution records are namespaced by
+package seals its tenant/application templates, client registration and grant, activation
+references, and credential timing; the HTTP caller selects only the approved application
+identifier. Contribution records are namespaced by
 (tenant, application), so each pair admits exactly one registered client — a later
 registration on an occupied pair is refused as `client_registration_conflict`. The retention policy has positive idempotency age/future-skew bounds, a replay horizon covering their
 sum, and positive per-client bounds; a policy that still names the retired

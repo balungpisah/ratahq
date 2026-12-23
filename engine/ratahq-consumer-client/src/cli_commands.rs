@@ -105,10 +105,6 @@ commands! {
         required: ["base-url", "credential", "application-id", "claim-id"],
         optional: ["token-audience"]
     },
-    GetApplicationRoster => "get-application-roster" {
-        required: ["base-url", "credential", "application-id"],
-        optional: ["token-audience"]
-    },
     RegisterGrant => "register-grant"
     | WithdrawGrant => "withdraw-grant"
     | SupersedeGrant => "supersede-grant"

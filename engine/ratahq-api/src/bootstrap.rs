@@ -5,7 +5,7 @@
 //! intent; they are not evidence of independent governance or custody.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     fmt,
     fs::{self, DirBuilder, File, OpenOptions},
     io::Write,
@@ -16,11 +16,6 @@ use std::{
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::SigningKey;
-use ratahq_engine::{
-    AdmissionPolicySet, AuthorityGroup, AuthorityGroupId, AuthorityPolicy, ControllerId,
-    EvidenceEpochId, FirstPartyControlRoster, IssuerId, OperatorPrincipal, PolicyScopeId,
-    SubjectId,
-};
 use ratahq_service::{
     ApplicationActivationDecision, ApprovedConsumerPackage, InitialManagementAuthority,
     client_auth::{RegisteredWorkloadClient, RetentionPolicy, WorkloadGrant},
@@ -106,7 +101,6 @@ const DEMO_CLIENT_ID: &str = "client-local-demo";
 const DEMO_KEY_ID: &str = "key-local-demo";
 const DEMO_CREDENTIAL_REFERENCE: &str = "credential-local-demo";
 const DEMO_SUBJECT: &str = "subject-demo-alex";
-const DEMO_CONTROLLER: &str = "controller-demo-alex";
 const DEMO_OWNER_PRESENTATION_GRANT: &str = "owner-grant-local-demo";
 const DEMO_PURPOSE: &str = "living_record";
 const DEMO_RECIPIENT: &str = "context-local-demo";
@@ -283,7 +277,6 @@ pub(crate) fn initialize(options: InitOptions) -> Result<BootstrapSummary, Boots
         adjudicators.push((names, credential, public));
     }
 
-    let operator = domain(OperatorPrincipal::new(OPERATOR_ID))?;
     let tenant_wire = tenant_wire(times.tenant_created_at)?;
     let management_application_wire = application_wire(
         MANAGEMENT_APPLICATION_ID,
@@ -351,8 +344,6 @@ pub(crate) fn initialize(options: InitOptions) -> Result<BootstrapSummary, Boots
             application_template: demo_application_wire,
             registration: demo_registration,
             grant: demo_grant,
-            roster: roster(&operator)?,
-            admission_policies: admission_policies(&operator, &demo_public)?,
             activation: activation("demo", &suffix, times.activation_at)?,
             application_registration_at: times.application_registration_at,
             application_credential_expires_at: times.credential_expires_at,
@@ -663,39 +654,6 @@ fn grant(
         policy_root_epoch: 1,
         expires_at,
     }
-}
-
-fn roster(operator: &OperatorPrincipal) -> Result<FirstPartyControlRoster, BootstrapError> {
-    Ok(FirstPartyControlRoster {
-        operator_principal: operator.clone(),
-        entries: BTreeMap::from([(
-            domain(SubjectId::new(DEMO_SUBJECT))?,
-            domain(ControllerId::new(DEMO_CONTROLLER))?,
-        )]),
-    })
-}
-
-fn admission_policies(
-    operator: &OperatorPrincipal,
-    verifying_key: &[u8; 32],
-) -> Result<AdmissionPolicySet, BootstrapError> {
-    let subject = domain(SubjectId::new(DEMO_SUBJECT))?;
-    let issuer = domain(IssuerId::new("issuer-local-demo"))?;
-    let group = domain(AuthorityGroupId::new("authority-local-demo"))?;
-    let policy = domain(AuthorityPolicy::new(
-        operator.clone(),
-        subject.clone(),
-        domain(EvidenceEpochId::new("evidence-local-demo-v1"))?,
-        domain(PolicyScopeId::new("policy-local-demo-v1"))?,
-        BTreeMap::from([(
-            group,
-            AuthorityGroup {
-                members: BTreeMap::from([(issuer, hex::encode(verifying_key))]),
-            },
-        )]),
-        1,
-    ))?;
-    domain(AdmissionPolicySet::new(BTreeMap::from([(subject, policy)])))
 }
 
 fn activation(

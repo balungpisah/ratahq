@@ -13,11 +13,7 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
-use ratahq_engine::{
-    AdmissionPolicySet, AuthorityGroup, AuthorityGroupId, AuthorityPolicy, ControllerId,
-    EvidenceEpochId, FirstPartyControlRoster, IssuerId, OperatorPrincipal, PolicyScopeId,
-    SubjectId,
-};
+use ratahq_engine::OperatorPrincipal;
 use ratahq_identity::domain::HandleDerivationKey;
 use ratahq_service::{
     AffectedParties, ApplicationActivationDecision, ApprovedConsumerPackage, ClientLifecycleAction,
@@ -846,32 +842,6 @@ fn config() -> ServiceConfig {
 }
 
 fn initial_management_authority() -> InitialManagementAuthority {
-    let subject = SubjectId::new("subject-restart").unwrap();
-    let issuer = IssuerId::new("issuer-restart").unwrap();
-    let issuer_key: String = signing_key(31)
-        .verifying_key()
-        .as_bytes()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    let policies = AdmissionPolicySet::new(BTreeMap::from([(
-        subject.clone(),
-        AuthorityPolicy::new(
-            OperatorPrincipal::new(OPERATOR).unwrap(),
-            subject.clone(),
-            EvidenceEpochId::new("evidence-restart").unwrap(),
-            PolicyScopeId::new("policy-restart").unwrap(),
-            BTreeMap::from([(
-                AuthorityGroupId::new("group-restart").unwrap(),
-                AuthorityGroup {
-                    members: BTreeMap::from([(issuer, issuer_key)]),
-                },
-            )]),
-            1,
-        )
-        .unwrap(),
-    )]))
-    .unwrap();
     let quota = quota_with("quota-consumer", 50);
     let template = ApplicationRecordWire {
         application: ApplicationId::new("application-consumer-restart").unwrap(),
@@ -970,14 +940,6 @@ fn initial_management_authority() -> InitialManagementAuthority {
                 policy_root_epoch: 1,
                 expires_at: 3_000,
             },
-            roster: FirstPartyControlRoster {
-                operator_principal: OperatorPrincipal::new(OPERATOR).unwrap(),
-                entries: BTreeMap::from([(
-                    subject,
-                    ControllerId::new("controller-restart").unwrap(),
-                )]),
-            },
-            admission_policies: policies,
             activation: ApplicationActivationDecision {
                 approvals: RecordedApprovals::new([
                     ApprovalReference::new("restart-consumer-approval-one").unwrap(),
@@ -3349,7 +3311,6 @@ async fn registration_queue_survives_restart() {
                 request_id: filed.result.request_id.clone(),
                 decision: RegistrationDecision::Approve,
                 reason: None,
-                operator_principal: String::new(),
             },
             NOW,
         )
@@ -3413,7 +3374,6 @@ async fn pruned_registration_receipt_replay_requires_valid_archive_ownership() {
             request_id: filed.result.request_id,
             decision: RegistrationDecision::Refuse,
             reason: Some("owner refusal".to_owned()),
-            operator_principal: String::new(),
         };
         let decided = service
             .decide_registration_request(&fixture.manager, command.clone(), now)
@@ -3581,7 +3541,6 @@ async fn bootstrap_reinstall_accepts_registration_approved_clients_after_restart
                 request_id: filed.result.request_id.clone(),
                 decision: RegistrationDecision::Approve,
                 reason: None,
-                operator_principal: String::new(),
             },
             NOW,
         )

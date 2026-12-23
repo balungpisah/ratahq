@@ -1019,10 +1019,6 @@ fn build_consumer_router<S: Store + Clone + 'static>(
         .route(
             "/passport/grants/{grant_id}/narrow",
             post(narrow_owner_presentation_grant::<S>),
-        )
-        .route(
-            "/management/applications/{application_id}/roster",
-            get(get_application_roster::<S>),
         );
     protected = register_post_read(
         protected,
@@ -1929,17 +1925,6 @@ async fn narrow_owner_presentation_grant<S: Store + 'static>(
             })
         })
         .await
-}
-
-async fn get_application_roster<S: Store>(
-    State(state): State<ConsumerAppState<S>>,
-    token: BearerToken,
-    ApiPath(application_id): ApiPath<String>,
-) -> Result<Json<ratahq_service::ApplicationRosterView>, ApiError> {
-    let (read, now) = state.read_for_authorized_now()?;
-    read.management_application_roster(token.expose_to_service(), &application_id, now)
-        .map(Json)
-        .map_err(map_protected_error)
 }
 
 /// A served reliability-derivation request. The body names only the evidence key, the trial

@@ -239,8 +239,6 @@ impl RegistrationDecisionRequest {
             request_id,
             decision,
             reason: self.reason,
-            // The persistence layer fills the service operator; the request never carries it.
-            operator_principal: String::new(),
         }
     }
 }

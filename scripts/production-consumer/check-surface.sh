@@ -29,7 +29,6 @@ expected_methods = {
     "/registration-status": "post",
     "/management/applications": "post",
     "/management/applications/{application_id}/claims/{claim_id}/dispute-state": "get",
-    "/management/applications/{application_id}/roster": "get",
     "/management/clients/{client_id}/lifecycle": "post",
     "/management/operations/{operation_id}": "get",
     "/management/client-lifecycle-operations/{operation_id}": "get",

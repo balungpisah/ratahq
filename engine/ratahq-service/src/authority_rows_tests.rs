@@ -678,7 +678,7 @@ async fn entity_row_tampering_is_refused_by_the_check_it_breaks() {
         .iter_mut()
         .find(|row| row.collection == "client/onboarding-package")
         .unwrap();
-    row.collection = "client/application-authority".to_owned();
+    row.collection = "client/consumed-onboarding-package".to_owned();
     expect(
         "move a row to another collection",
         scenario.load(&moved_collection, revision),

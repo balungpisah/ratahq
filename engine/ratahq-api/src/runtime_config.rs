@@ -14,7 +14,7 @@ use std::{
 };
 
 use ratahq_api::security::ProblemTypeBase;
-use ratahq_engine::{AdmissionPolicySet, FirstPartyControlRoster, OperatorPrincipal};
+use ratahq_engine::OperatorPrincipal;
 use ratahq_identity::domain::HandleDerivationKey;
 use ratahq_service::{
     ApplicationActivationDecision, ApprovedConsumerPackage, InitialAdjudicationAuthority,
@@ -285,8 +285,6 @@ pub(crate) struct ApprovedConsumerPackageWire {
     pub(crate) application_template: ApplicationRecordWire,
     pub(crate) registration: RegisteredWorkloadClient,
     pub(crate) grant: WorkloadGrant,
-    pub(crate) roster: FirstPartyControlRoster,
-    pub(crate) admission_policies: AdmissionPolicySet,
     pub(crate) activation: ApplicationActivationDecision,
     pub(crate) application_registration_at: u64,
     pub(crate) application_credential_expires_at: u64,
@@ -299,8 +297,6 @@ impl From<&ApprovedConsumerPackage> for ApprovedConsumerPackageWire {
             application_template: value.application_template.clone(),
             registration: value.registration.clone(),
             grant: value.grant.clone(),
-            roster: value.roster.clone(),
-            admission_policies: value.admission_policies.clone(),
             activation: value.activation.clone(),
             application_registration_at: value.application_registration_at,
             application_credential_expires_at: value.application_credential_expires_at,
@@ -315,8 +311,6 @@ impl From<ApprovedConsumerPackageWire> for ApprovedConsumerPackage {
             application_template: value.application_template,
             registration: value.registration,
             grant: value.grant,
-            roster: value.roster,
-            admission_policies: value.admission_policies,
             activation: value.activation,
             application_registration_at: value.application_registration_at,
             application_credential_expires_at: value.application_credential_expires_at,

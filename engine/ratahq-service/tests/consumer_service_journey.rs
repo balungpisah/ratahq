@@ -5,17 +5,13 @@ mod common;
 #[path = "consumer_service_journey/membership_enrolment.rs"]
 mod membership_enrolment;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
 use base64::Engine as _;
 use common::{quota_with, signing_key};
 use ed25519_dalek::{Signer, VerifyingKey};
-use ratahq_engine::{
-    AdmissionPolicySet, AuthorityGroup, AuthorityGroupId, AuthorityPolicy, ControllerId,
-    EvidenceEpochId, FirstPartyControlRoster, IssuerId, OperatorPrincipal, PolicyScopeId,
-    SubjectId,
-};
+use ratahq_engine::OperatorPrincipal;
 use ratahq_identity::HandleDerivationKey;
 use ratahq_service::{
     AffectedParties, ApplicationActivationDecision, ApprovedConsumerPackage,
@@ -153,57 +149,6 @@ fn config() -> ServiceConfig {
     }
 }
 
-fn roster() -> FirstPartyControlRoster {
-    FirstPartyControlRoster {
-        operator_principal: OperatorPrincipal::new(OPERATOR).unwrap(),
-        entries: BTreeMap::from([
-            (
-                SubjectId::new("alice").unwrap(),
-                ControllerId::new("alice-owner").unwrap(),
-            ),
-            (
-                SubjectId::new("bob").unwrap(),
-                ControllerId::new("bob-owner").unwrap(),
-            ),
-        ]),
-    }
-}
-
-fn admission_policies() -> AdmissionPolicySet {
-    let issuer_key = signing_key(31).verifying_key();
-    let issuer = IssuerId::new("issuer-control").unwrap();
-    let group = AuthorityGroupId::new("authority-one").unwrap();
-    let policies = ["alice", "bob"]
-        .into_iter()
-        .map(|subject| {
-            let subject = SubjectId::new(subject).unwrap();
-            let policy = AuthorityPolicy::new(
-                OperatorPrincipal::new(OPERATOR).unwrap(),
-                subject.clone(),
-                EvidenceEpochId::new("evidence-v1").unwrap(),
-                PolicyScopeId::new("policy-v1").unwrap(),
-                BTreeMap::from([(
-                    group.clone(),
-                    AuthorityGroup {
-                        members: BTreeMap::from([(
-                            issuer.clone(),
-                            issuer_key
-                                .as_bytes()
-                                .iter()
-                                .map(|byte| format!("{byte:02x}"))
-                                .collect(),
-                        )]),
-                    },
-                )]),
-                1,
-            )
-            .unwrap();
-            (subject, policy)
-        })
-        .collect();
-    AdmissionPolicySet::new(policies).unwrap()
-}
-
 fn initial_authority() -> InitialManagementAuthority {
     InitialManagementAuthority {
         registration: RegisteredWorkloadClient {
@@ -269,8 +214,6 @@ fn initial_authority() -> InitialManagementAuthority {
                 policy_root_epoch: 1,
                 expires_at: NOW + 3_600,
             },
-            roster: roster(),
-            admission_policies: admission_policies(),
             activation: ApplicationActivationDecision {
                 approvals: RecordedApprovals::new([
                     ApprovalReference::new("consumer-approval-one").unwrap(),
@@ -3360,7 +3303,6 @@ fn applicant_decision(
         decision,
         reason: reason.map(str::to_owned),
         // The persistence layer fills the service operator; the request never carries it.
-        operator_principal: String::new(),
     }
 }
 
@@ -3745,11 +3687,9 @@ async fn registration_management_is_scoped_before_decisions_and_receipt_replay()
         legacy.key.application_id = MANAGEMENT_APPLICATION.to_owned();
         legacy.key.tenant_id = TENANT.to_owned();
         legacy.operation_id = format!("legacy-cross-tenant-{label}");
-        let mut fingerprint_command = owner_command.clone();
-        fingerprint_command.operator_principal = OPERATOR.to_owned();
         legacy.semantic_fingerprint_sha256 = format!(
             "sha256:{:x}",
-            Sha256::digest(serde_json::to_vec(&fingerprint_command).unwrap())
+            Sha256::digest(serde_json::to_vec(&owner_command).unwrap())
         );
         let planted_at = service.revision().unwrap();
         service

@@ -48,7 +48,6 @@
     "enrollSubjectRecoveryCodes",
     "exchangeWorkloadToken",
     "fileRegistrationRequest",
-    "getApplicationRoster",
     "getClientLifecycleOperation",
     "getConsumerBusinessHistory",
     "getConsumerBusinessHistoryDetail",

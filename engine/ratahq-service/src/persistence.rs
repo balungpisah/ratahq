@@ -1235,17 +1235,6 @@ impl<S: Store> ReadAuthority<S> {
         Ok(ClientInventoryView { clients })
     }
 
-    pub fn management_application_roster(
-        &self,
-        presented_token: &str,
-        application_id: &str,
-        now: u64,
-    ) -> Result<crate::consumer::ApplicationRosterView, ServiceError> {
-        self.ensure_not_poisoned()?;
-        self.core
-            .application_roster_view(presented_token, application_id, now)
-    }
-
     /// Read-only grant inspection for the lifecycle endpoints: returns the stored terms
     /// when the grant exists and always the membership's current consent revision.
     pub fn inspect_owner_presentation_grant(
@@ -3124,11 +3113,10 @@ impl<S: Store> PersistedService<S> {
         now: u64,
     ) -> Result<OperationView<RegistrationDecisionResult>, ServiceError> {
         self.ensure_command_ready()?;
-        let prepared = self.service.core.prepare_registration_decision(
-            presented_token,
-            command.with_operator_principal(self.operator.to_string()),
-            now,
-        )?;
+        let prepared =
+            self.service
+                .core
+                .prepare_registration_decision(presented_token, command, now)?;
         if self
             .service
             .core

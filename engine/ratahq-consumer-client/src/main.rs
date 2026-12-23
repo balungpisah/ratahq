@@ -36,7 +36,6 @@ const USAGE: &str = r#"usage:
   ratahq-consumer get-platform-handle --base-url <origin> --credential <file>
   ratahq-consumer get-dispute-state --base-url <origin> --credential <file> --claim-id <id>
   ratahq-consumer get-management-dispute-state --base-url <origin> --credential <file> --application-id <id> --claim-id <id>
-  ratahq-consumer get-application-roster --base-url <origin> --credential <file> --application-id <id>
   ratahq-consumer register-grant --base-url <origin> --credential <file> --input <file|-> --owner-presentation-grant-id <id> [--idempotency-key <key>]
   ratahq-consumer inspect-grant --base-url <origin> --credential <file> --subject <handle> --owner-presentation-grant-id <id>
   ratahq-consumer withdraw-grant --base-url <origin> --credential <file> --input <file|-> --owner-presentation-grant-id <id> [--idempotency-key <key>]
@@ -250,10 +249,6 @@ async fn dispatch(args: &[String], stdin: &mut impl Read) -> Result<Value, Strin
             .map_err(|e| e.to_string()),
         Command::GetManagementDisputeState => client(&flags, credential()?)?
             .get_management_dispute_state(req(&flags, "application-id")?, req(&flags, "claim-id")?)
-            .await
-            .map_err(|e| e.to_string()),
-        Command::GetApplicationRoster => client(&flags, credential()?)?
-            .get_application_roster(req(&flags, "application-id")?)
             .await
             .map_err(|e| e.to_string()),
         Command::RegisterGrant => {

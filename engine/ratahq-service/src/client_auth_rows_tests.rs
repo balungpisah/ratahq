@@ -113,7 +113,6 @@ async fn rows_then_loader_equals_restore() {
         META_ROWS,
         REGISTRATION_ROWS,
         GRANT_ROWS,
-        APPLICATION_AUTHORITY_ROWS,
         ONBOARDING_PACKAGE_ROWS,
         CONSUMED_ONBOARDING_PACKAGE_ROWS,
         REGISTRATION_APPROVED_ROWS,
