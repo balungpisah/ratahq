@@ -255,6 +255,37 @@ fn assert_problem(response: &(StatusCode, HeaderMap, Value), status: StatusCode,
     assert_eq!(response.2["code"], code, "{}", response.2);
 }
 
+/// Some providers send the time of the last sign-in only when the request names it.
+#[tokio::test]
+async fn a_step_up_asks_the_provider_for_the_time_of_the_last_sign_in() {
+    let world = world().await;
+    let (_, invitation) = world.invitations[0].clone();
+    let cookie = signed_in(&world, APP, &invitation).await;
+    world.idp.set_knobs(Knobs {
+        auth_time_only_on_request: true,
+        ..Knobs::default()
+    });
+    let stepped = step_up(&world, &cookie, "leave").await;
+    // Asking is not enough: a time from before the step-up began is still refused.
+    world.idp.set_knobs(Knobs {
+        auth_time_only_on_request: true,
+        auth_time_offset: -3600,
+        ..Knobs::default()
+    });
+    let (url, binding) = begin_bound(
+        &world,
+        "/api/v1/subject/step-up",
+        &stepped,
+        json!({"route": ROUTE, "action": "link"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        finish_bound(&world, &url, &binding).await,
+        ("/me?stepup=failed".to_owned(), None)
+    );
+}
+
 #[tokio::test]
 async fn every_action_needs_a_fresh_step_up_for_itself_and_the_right_session_class() {
     let world = world().await;

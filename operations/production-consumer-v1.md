@@ -36,7 +36,8 @@ refused by name ("custody bundle names the retired identity_snapshot secret; rem
 repin the custody bundle digest"), never by value. `ratahq-api init` writes seven distinct
 secrets: those four, the evidence attestation secret, one tenant continuity-governor seed and
 the evidence master secret. Configured contextual evidence also requires its attestation secret and
-tenant governor signing seeds. The management bootstrap file contains the initial
+tenant governor signing seeds. The optional `provider_client_secrets` list holds the client secrets
+that sign-in providers issued (see "Provider client secrets"). The management bootstrap file contains the initial
 management-client authority and between one and 256 exact approved consumer onboarding packages. Each
 package seals its tenant/application templates, client registration and grant, roster and
 admission policy, activation references, and credential timing; the HTTP caller selects only
@@ -532,6 +533,8 @@ token, custody value or database URL, and the gate
   `mutation-task-unsettled`, `mutation-deadline-expired`, `clock-stepped`, `backend-failure`,
   `database-close-timed-out` (with `timeout_ms`), `provider-key-refresh` (with `outcome`,
   `application`, `route`, and the `reason` of a failure or the new `key_set_version`),
+  `provider-client-secret-missing` and `provider-client-secret-refused` (with `application`
+  and `route`),
   `shutdown-begin` (with `reason`), `shutdown-complete` (with `shutdown_ms` and `outcome`), and
   `process-refused`. Every consumer request logs one `http-request` event carrying
   `request_id`, `method`, the matched `route` template, `status`, the typed problem `code` when
@@ -578,6 +581,36 @@ route's keys operation. The last confirmation is journalled at most once a day.
   Restore the refresh, or let the tenant administrator set the provider's current keys through the
   route's keys operation, which starts a new limit even when the keys are the same. If the provider moved its key-set address,
   register a new route; the address of an existing route cannot change.
+
+### Provider client secrets
+
+A provider route registered with `"token_endpoint_auth_method": "client_secret_basic"` signs people
+in only when the custody bundle holds its client secret:
+
+```json
+"provider_client_secrets": [
+  {
+    "application": "<application id>",
+    "route": "<route id>",
+    "client_id": "<the route's client_id>",
+    "token_endpoint": "<the route's token_endpoint>",
+    "client_secret": "<issued by the provider>"
+  }
+]
+```
+
+All four coordinates must equal the registered route; the secret is sent to that token endpoint
+only. Each route has at most one entry. After a change, compute the bundle's new SHA-256, set it in
+the runtime configuration and restart. To replace a secret, add the new one at the provider first,
+then change the entry, restart, and remove the old one at the provider. A sign-in on a route
+whose secret is absent logs `provider-client-secret-missing` with the `application` and `route`.
+When the provider refuses the secret, for example because it expired, each sign-in fails and logs
+`provider-client-secret-refused`.
+
+An earlier image reads neither the `provider_client_secrets` list nor a stored route that was
+registered with `client_secret_basic`. If no such route was ever registered, remove the list and set
+the bundle's new SHA-256 before going back. Once one was registered, even if it is withdrawn, an
+earlier image cannot load the database; follow "Rollback" below.
 
 ### Time health
 

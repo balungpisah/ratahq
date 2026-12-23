@@ -133,6 +133,7 @@ fn service_config(plan: &GenesisRegistryPlan) -> Result<ServiceConfig, Box<dyn E
             state_binding: [5_u8; 32],
             evidence: EvidenceCustodyMaterial::default(),
             authority_integrity: Some([0xa1_u8; 32]),
+            provider_client_secrets: Vec::new(),
         },
         contextual_evidence: ContextualEvidenceCatalog::default(),
     })

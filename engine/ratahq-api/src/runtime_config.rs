@@ -180,6 +180,20 @@ pub(crate) struct CustodyBundle {
     /// service refuses to start without it (`integrity-secret`).
     #[serde(default)]
     pub(crate) authority_integrity: Option<String>,
+    /// Client secrets that sign-in providers issued, at most one per provider route.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) provider_client_secrets: Vec<ProviderClientSecretEntry>,
+}
+
+/// One provider client secret and exactly where it may be sent.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ProviderClientSecretEntry {
+    pub(crate) application: String,
+    pub(crate) route: String,
+    pub(crate) client_id: String,
+    pub(crate) token_endpoint: String,
+    pub(crate) client_secret: String,
 }
 
 /// Evidence custody: one service-held attestation secret plus per-tenant signing seeds for
@@ -525,6 +539,22 @@ fn load(config_path: &Path, database_url: String) -> Result<LoadedRuntime, Runti
                     .as_deref()
                     .map(|hex| decode_secret(hex, "authority integrity"))
                     .transpose()?,
+                provider_client_secrets: custody
+                    .provider_client_secrets
+                    .into_iter()
+                    .map(|entry| {
+                        ratahq_service::ProviderClientSecret::new(
+                            entry.application,
+                            entry.route,
+                            entry.client_id,
+                            entry.token_endpoint,
+                            entry.client_secret,
+                        )
+                        .map_err(|_| {
+                            RuntimeConfigError::new("custody provider client secret is invalid")
+                        })
+                    })
+                    .collect::<Result<_, _>>()?,
             },
             contextual_evidence: config.contextual_evidence,
         },
@@ -944,6 +974,45 @@ mod tests {
             serde_json::from_slice(&std::fs::read(&runtime_path).unwrap()).unwrap();
         runtime["custody_bundle"]["sha256"] = serde_json::json!(sha256_hex(&bytes));
         std::fs::write(&runtime_path, serde_json::to_vec(&runtime).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn the_loader_admits_provider_client_secrets_and_never_echoes_a_refused_one() {
+        let directory = temporary_directory("provider-client-secret");
+        initialize(&directory, false);
+        let entry = |secret: &str| {
+            serde_json::json!([{
+                "application": "app-one",
+                "route": "primary",
+                "client_id": "client",
+                "token_endpoint": "https://idp.example/token",
+                "client_secret": secret,
+            }])
+        };
+        let read = || {
+            load(
+                &directory.join("runtime.json"),
+                "postgres://unused.invalid/ratahq".to_owned(),
+            )
+        };
+        patch_custody(&directory, |custody| {
+            custody["provider_client_secrets"] = entry("issued-by-the-provider");
+        });
+        let held = &read()
+            .unwrap()
+            .service_config
+            .custody
+            .provider_client_secrets;
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].expose(), b"issued-by-the-provider");
+        patch_custody(&directory, |custody| {
+            custody["provider_client_secrets"] = entry("has a space");
+        });
+        assert_eq!(
+            read().err().unwrap().to_string(),
+            "custody provider client secret is invalid"
+        );
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     /// `init` writes the evidence master, so a tenant onboarded later has evidence custody

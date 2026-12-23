@@ -108,6 +108,9 @@ refresh takes over that key again, under its id or another, nor another key unde
 administrator sets it. `dropped_key_ids` lists them. A refresh that finds only dropped keys has
 failed. A route without `jwks_uri` changes only through its keys operation and has no
 time limit.
+`token_endpoint_auth_method` is `none` (the default) or `client_secret_basic`, for a provider that
+issues RataHQ a client secret. The secret never travels in this contract: the operator holds it in
+the custody bundle, and it is sent only to the route's own token endpoint.
 
 Platform membership enrolment (owner decision A): `POST /api/v1/memberships` accepts exactly
 `{"account_ref":"<stable application-local id>"}` from a workload with the `trust-submit`

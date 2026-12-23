@@ -118,6 +118,7 @@ pub(crate) use subject_actions::{
 pub use subject_invitations::{
     InvitationIssuedResult, InvitationRedeemedResult, IssueInvitationCommand,
     RedeemInvitationCommand, SUBJECT_ACTOR_CLIENT_ID, SubjectLoginRoute,
+    TokenEndpointAuthentication,
 };
 pub(crate) use subject_invitations::{
     parse_route_coordinates as subject_invitations_coordinates, subject_refused,
