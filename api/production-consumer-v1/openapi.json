@@ -581,6 +581,69 @@
         }
       }
     },
+    "/management/applications/{application_id}/lifecycle": {
+      "post": {
+        "operationId": "manageApplicationLifecycle",
+        "security": [
+          {
+            "workloadBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ApplicationId"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "schemas/application-lifecycle-request.schema.json"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/ApplicationLifecycleOperation"
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "409": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "413": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "415": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "422": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "429": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
     "/management/clients/{client_id}/lifecycle": {
       "post": {
         "operationId": "manageClientLifecycle",
@@ -5602,6 +5665,16 @@
           "application/json": {
             "schema": {
               "$ref": "schemas/lifecycle-operation-response.schema.json"
+            }
+          }
+        }
+      },
+      "ApplicationLifecycleOperation": {
+        "description": "Application state after a suspension or reactivation",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "schemas/application-lifecycle-operation-response.schema.json"
             }
           }
         }

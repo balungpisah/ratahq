@@ -164,8 +164,9 @@ fn business_history_query(
 
 use crate::{
     consumer::{
-        BusinessHistoryPageView, BusinessHistoryRequest, ClientInventoryRow, ClientInventoryView,
-        ClientLifecycleCommand, ClientLifecycleResult, LifecycleEventResult, LifecycleEventRows,
+        ApplicationLifecycleCommand, ApplicationLifecycleResult, BusinessHistoryPageView,
+        BusinessHistoryRequest, ClientInventoryRow, ClientInventoryView, ClientLifecycleCommand,
+        ClientLifecycleResult, LifecycleEventResult, LifecycleEventRows,
         ManagementOnboardingCommand, OnboardingResult, OperationView, PreparedConsumerOperation,
         RegistrationDecisionCommand, RegistrationDecisionResult, RegistrationFilingCommand,
         RegistrationFilingResult, RegistrationRequestListView, RegistrationRequestView,
@@ -1228,6 +1229,12 @@ impl<S: Store> ReadAuthority<S> {
                     } else {
                         "configured".to_owned()
                     },
+                    application_state: self.core.registry().lifecycle_state(
+                        &ratahq_tenancy::domain::ApplicationId::new(
+                            registration.application_id.clone(),
+                        )
+                        .ok()?,
+                    )?,
                 })
             })
             .collect::<Vec<_>>();
@@ -3414,6 +3421,21 @@ impl<S: Store> PersistedService<S> {
             return Ok(original);
         }
         self.commit_recovery(move |service| service.manage_client_lifecycle(prepared, now))
+            .await
+    }
+
+    pub async fn manage_application_lifecycle(
+        &mut self,
+        presented_token: &str,
+        command: ApplicationLifecycleCommand,
+        now: u64,
+    ) -> Result<OperationView<ApplicationLifecycleResult>, ServiceError> {
+        self.ensure_command_ready()?;
+        let prepared =
+            self.service
+                .core
+                .prepare_application_lifecycle(presented_token, command, now)?;
+        self.run_consumer_operation(prepared, now, RataHqService::manage_application_lifecycle)
             .await
     }
 

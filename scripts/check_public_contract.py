@@ -183,6 +183,8 @@ def main(root: pathlib.Path) -> None:
         "token-response": "token-response.schema.json",
         "management-onboarding-request": "management-onboarding-request.schema.json",
         "client-lifecycle-request": "client-lifecycle-request.schema.json",
+        "application-lifecycle-request": "application-lifecycle-request.schema.json",
+        "application-lifecycle-operation-response": "application-lifecycle-operation-response.schema.json",
         "onboarding-operation-response": "onboarding-operation-response.schema.json",
         "lifecycle-operation-response": "lifecycle-operation-response.schema.json",
         "problem": "problem.schema.json",

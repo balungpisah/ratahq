@@ -1653,7 +1653,44 @@ async fn standalone_grant_and_management_dispute_state_over_http() {
         assert_eq!(refused["code"], "history-query-invalid");
     }
 
-    // 3. The operator's client inventory names the onboarded workload.
+    // 3. A suspended application is refused at once; reactivation lets the same token work.
+    let workload_status = async || {
+        let (status, _, body) = send(
+            &app,
+            request("POST", "/api/v1/history", "{}".to_owned(), Some(&workload)),
+        )
+        .await;
+        (status, body["code"].as_str().map(str::to_owned))
+    };
+    assert_eq!(workload_status().await.0, StatusCode::OK);
+    for (action, state) in [("suspend", "suspended"), ("reactivate", "active")] {
+        let (status, _, changed) = send(
+            &app,
+            command_request(
+                "/api/v1/management/applications/application-http-consumer/lifecycle",
+                json!({
+                    "idempotency_key": format!("application-{action}"),
+                    "created_at_unix_seconds": now(),
+                    "action": action,
+                }),
+                &manager,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{action} {changed}");
+        assert_eq!(changed["result"]["state"], state);
+        let expected = if state == "active" {
+            (StatusCode::OK, None)
+        } else {
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Some("application-not-active".to_owned()),
+            )
+        };
+        assert_eq!(workload_status().await, expected, "{action}");
+    }
+
+    // 4. The operator's client inventory names the onboarded workload.
     let (status, _, inventory) = send(
         &app,
         request(

@@ -670,6 +670,14 @@ tokens remain bound to their stored epochs and refuse after rotation or disablem
 old private key can no longer authenticate. Do not extend a token to bridge rotation or use
 direct database intervention.
 
+To stop one application at once and be able to undo it, suspend it through
+`POST /api/v1/management/applications/{application_id}/lifecycle` with `action` `suspend`, and
+later `reactivate`. Suspension refuses every token of the application, also those issued before,
+and every new token request. It keeps keys, epochs and expiry times, so after reactivation a token
+that has not expired works again. If a key has leaked, use client rotation or disablement instead:
+suspension does not replace a key. Both actions are in business history, and
+`GET /api/v1/management/clients` shows `application_state`.
+
 Management-bootstrap and custody rotation require a reviewed ceremony and an
 implementation-supported authority transition. AI review may approve the ceremony under
 the production admission policy; actual operational custody is still required. If no repository-supported transition is

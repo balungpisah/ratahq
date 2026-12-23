@@ -9,6 +9,7 @@
   "admission-policy-absent",
   "application-context-invalid",
   "application-context-mismatch",
+  "application-lifecycle-conflict",
   "application-not-active",
   "application-onboarding-not-approved",
   "application-onboarding-closed",

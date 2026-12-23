@@ -734,6 +734,10 @@ fn build_consumer_router<S: Store + Clone + 'static>(
     let mut protected = Router::new()
         .route("/management/applications", post(onboard_application::<S>))
         .route(
+            "/management/applications/{application_id}/lifecycle",
+            post(manage_application_lifecycle::<S>),
+        )
+        .route(
             "/management/clients/{client_id}/lifecycle",
             post(manage_client_lifecycle::<S>),
         )
@@ -2097,6 +2101,30 @@ async fn manage_client_lifecycle<S: Store + 'static>(
                 let token = token.expose_to_service();
                 service
                     .manage_client_lifecycle(token, command, now)
+                    .await
+                    .map(CanonicalOperationResponse::from)
+                    .map_err(map_protected_error)
+            })
+        })
+        .await
+}
+
+async fn manage_application_lifecycle<S: Store + 'static>(
+    State(state): State<ConsumerAppState<S>>,
+    axum::Extension(admission): axum::Extension<Admission>,
+    token: BearerToken,
+    ApiPath(application_id): ApiPath<String>,
+    idempotency_key: IdempotencyKey,
+    StrictJson(request): StrictJson<crate::dto::ApplicationLifecycleRequest>,
+) -> Result<CanonicalOperationResponse, ApiError> {
+    let command = request.into_command(idempotency_key.into_inner(), application_id);
+    state
+        .run_mutation(move |service, now| {
+            Box::pin(async move {
+                let _admission = admission;
+                let token = token.expose_to_service();
+                service
+                    .manage_application_lifecycle(token, command, now)
                     .await
                     .map(CanonicalOperationResponse::from)
                     .map_err(map_protected_error)

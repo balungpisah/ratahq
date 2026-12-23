@@ -26,6 +26,7 @@ const USAGE: &str = r#"usage:
   ratahq-consumer key public --credential <file>
   ratahq-consumer onboard --base-url <origin> --credential <file> --application-id <id> [--idempotency-key <key>] [--prepared-request <file>]
   ratahq-consumer manage-client-lifecycle --base-url <origin> --credential <file> --client-id <id> --input <file|-> [--idempotency-key <key>]
+  ratahq-consumer manage-application-lifecycle --base-url <origin> --credential <file> --application-id <id> --input <file|-> [--idempotency-key <key>]
   ratahq-consumer get-client-lifecycle-operation --base-url <origin> --credential <file> --operation-id <id>
   ratahq-consumer submit-typed-claim --base-url <origin> --credential <file> --input <file|-> --expected-participation-epoch <n> --owner-presentation-grant-id <id> [--idempotency-key <key>]
   ratahq-consumer submit-lifecycle-event --base-url <origin> --credential <file> --input <file|-> --expected-participation-epoch <n> [--idempotency-key <key>]
@@ -166,6 +167,24 @@ async fn dispatch(args: &[String], stdin: &mut impl Read) -> Result<Value, Strin
             client(&flags, credential()?)?
                 .manage_client_lifecycle(
                     client_id,
+                    &body,
+                    flags.get("idempotency-key").map(String::as_str),
+                )
+                .await
+                .map_err(|e| e.to_string())
+        }
+        Command::ManageApplicationLifecycle => {
+            let application_id = req(&flags, "application-id")?;
+            ratahq_consumer_client::validate_consumer_identifier(application_id)
+                .map_err(|_| "invalid application id".to_owned())?;
+            if let Some(key) = flags.get("idempotency-key") {
+                ratahq_consumer_client::validate_idempotency_key(key)
+                    .map_err(|_| "invalid idempotency key".to_owned())?;
+            }
+            let body = read_json_input(&flags, stdin)?;
+            client(&flags, credential()?)?
+                .manage_application_lifecycle(
+                    application_id,
                     &body,
                     flags.get("idempotency-key").map(String::as_str),
                 )

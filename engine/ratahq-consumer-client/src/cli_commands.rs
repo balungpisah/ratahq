@@ -58,6 +58,10 @@ commands! {
         required: ["base-url", "credential", "client-id", "input"],
         optional: ["token-audience", "idempotency-key"]
     },
+    ManageApplicationLifecycle => "manage-application-lifecycle" {
+        required: ["base-url", "credential", "application-id", "input"],
+        optional: ["token-audience", "idempotency-key"]
+    },
     GetClientLifecycleOperation => "get-client-lifecycle-operation"
     | GetManagementOperation => "get-management-operation" {
         required: ["base-url", "credential", "operation-id"],

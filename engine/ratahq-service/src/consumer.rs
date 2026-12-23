@@ -68,8 +68,9 @@ pub use memberships::{
     SubjectClaimAcceptedResult,
 };
 pub use onboarding::{
-    ApplicationActivationDecision, ApprovedConsumerPackage, ClientInventoryRow,
-    ClientInventoryView, ClientLifecycleAction, ClientLifecycleCommand, ClientLifecycleResult,
+    ApplicationActivationDecision, ApplicationLifecycleAction, ApplicationLifecycleCommand,
+    ApplicationLifecycleResult, ApprovedConsumerPackage, ClientInventoryRow, ClientInventoryView,
+    ClientLifecycleAction, ClientLifecycleCommand, ClientLifecycleResult,
     InitialAdjudicationAuthority, InitialManagementAuthority, ManagementOnboardingCommand,
     OnboardingResult,
 };

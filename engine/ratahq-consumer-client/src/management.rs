@@ -43,6 +43,22 @@ impl ConsumerClient {
         self.post_url(&url, body, idempotency, None, None).await
     }
 
+    /// Suspend or reactivate one application of the manager's tenant.
+    ///
+    /// The request body is passed through unchanged. A lost response can be retried with the
+    /// same caller-supplied idempotency key.
+    pub async fn manage_application_lifecycle(
+        &self,
+        application_id: &str,
+        body: &Value,
+        idempotency: Option<&str>,
+    ) -> Result<Value, Error> {
+        validate_consumer_identifier(application_id).map_err(|_| Error::InvalidApplicationId)?;
+        let url =
+            endpoints::management_application_url(&self.origin, application_id, &["lifecycle"])?;
+        self.post_url(&url, body, idempotency, None, None).await
+    }
+
     /// Read one management operation through the management origin. Same
     /// validation, bearer flow, cache, and single-401-retry as contribution reads.
     pub async fn get_management_operation(&self, operation_id: &str) -> Result<Value, Error> {

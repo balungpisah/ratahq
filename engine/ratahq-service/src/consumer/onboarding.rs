@@ -229,6 +229,70 @@ impl ConsumerOperationResult for ClientLifecycleResult {
     }
 }
 
+/// Suspension refuses every client and token of the application, whenever they were issued,
+/// until it is reactivated. Both keep its credentials, keys, epochs and expiry times.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ApplicationLifecycleAction {
+    Suspend,
+    Reactivate,
+}
+
+impl ApplicationLifecycleAction {
+    fn edge(self) -> (ApplicationLifecycleState, ApplicationLifecycleState) {
+        match self {
+            Self::Suspend => (
+                ApplicationLifecycleState::Active,
+                ApplicationLifecycleState::Suspended,
+            ),
+            Self::Reactivate => (
+                ApplicationLifecycleState::Suspended,
+                ApplicationLifecycleState::Active,
+            ),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApplicationLifecycleCommand {
+    pub idempotency_key: String,
+    pub created_at_unix_seconds: u64,
+    pub application_id: String,
+    pub action: ApplicationLifecycleAction,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApplicationLifecycleResult {
+    pub operation_id: String,
+    pub application_id: String,
+    pub tenant_id: String,
+    pub state: ApplicationLifecycleState,
+}
+
+impl ConsumerOperationResult for ApplicationLifecycleResult {
+    const OPERATION_KIND: &'static str = "application-lifecycle";
+
+    fn history_descriptor(&self) -> OperationHistoryDescriptor {
+        OperationHistoryDescriptor {
+            kind: if self.state == ApplicationLifecycleState::Suspended {
+                ratahq_store::BusinessEventKind::ApplicationSuspended
+            } else {
+                ratahq_store::BusinessEventKind::ApplicationReactivated
+            },
+            target_id: Some(self.application_id.clone()),
+            target_secondary_id: None,
+            state: "committed",
+            epoch: None,
+            affected_scope: AffectedHistoryScope::RegisteredApplication {
+                application_id: self.application_id.clone(),
+                tenant_id: self.tenant_id.clone(),
+            },
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClientInventoryRow {
@@ -242,6 +306,7 @@ pub struct ClientInventoryRow {
     pub grant_epoch: u64,
     pub enabled: bool,
     pub registration_status: String,
+    pub application_state: ApplicationLifecycleState,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -335,8 +400,6 @@ impl RataHqService {
                         approvals: RecordedApprovals::none(),
                         actor_role: RegistryRole::TenantApplicationAdministrator,
                         now: UnixSeconds(initial.management_activation.effective_at),
-                        reactivation_credential: None,
-                        reactivation_rotation_window: None,
                     },
                 )?;
                 self.registry_consumer_transition(
@@ -349,8 +412,6 @@ impl RataHqService {
                         now: UnixSeconds(
                             initial.management_activation.effective_at.saturating_add(1),
                         ),
-                        reactivation_credential: None,
-                        reactivation_rotation_window: None,
                     },
                 )?;
             }
@@ -433,24 +494,6 @@ impl RataHqService {
         Ok(())
     }
 
-    /// Install the process-configured identity adjudicator after the management authority.
-    /// Shorthand for [`Self::reconcile_adjudication_authority`] with a configured authority.
-    pub fn install_initial_adjudication_authority(
-        &mut self,
-        initial: InitialAdjudicationAuthority,
-    ) -> Result<(), ServiceError> {
-        self.reconcile_adjudication_authority(Some(initial))
-    }
-
-    /// Reconcile a configuration of at most one adjudicator (the Phase A form). Equivalent
-    /// to [`Self::reconcile_adjudication_authorities`] with zero or one entry.
-    pub fn reconcile_adjudication_authority(
-        &mut self,
-        configured: Option<InitialAdjudicationAuthority>,
-    ) -> Result<(), ServiceError> {
-        self.reconcile_adjudication_authorities(configured.into_iter().collect())
-    }
-
     /// Reconcile the startup configuration's identity adjudicators with sealed authority: the
     /// adjudicators' only lifecycle. Startup work only, run after the management authority.
     ///
@@ -514,14 +557,6 @@ impl RataHqService {
             Ok(()) => probe != *current,
             Err(_) => true,
         }
-    }
-
-    /// [`Self::adjudication_reconcile_needed_for`] for at most one configured adjudicator.
-    pub fn adjudication_reconcile_needed(
-        &self,
-        configured: Option<&InitialAdjudicationAuthority>,
-    ) -> bool {
-        self.adjudication_reconcile_needed_for(&configured.into_iter().cloned().collect::<Vec<_>>())
     }
 
     /// True when sealed authority holds an installed adjudicator (enabled or not), so a
@@ -653,8 +688,6 @@ impl RataHqService {
             approvals: RecordedApprovals::none(),
             actor_role: RegistryRole::TenantApplicationAdministrator,
             now: UnixSeconds(parts.activation.effective_at),
-            reactivation_credential: None,
-            reactivation_rotation_window: None,
         })?;
         self.registry_consumer_transition(TransitionApplication {
             application: application_id.clone(),
@@ -663,8 +696,6 @@ impl RataHqService {
             approvals: parts.activation.approvals,
             actor_role: RegistryRole::TenantApplicationAdministrator,
             now: UnixSeconds(active_at),
-            reactivation_credential: None,
-            reactivation_rotation_window: None,
         })?;
         let ids = RegisteredApplicationIds {
             client_id: parts.registration.client_id.clone(),
@@ -716,6 +747,48 @@ impl RataHqService {
             key_epoch,
             grant_epoch,
             enabled,
+        };
+        store_view(self, intent, command.created_at_unix_seconds, now, result)
+    }
+
+    pub(crate) fn manage_application_lifecycle(
+        &mut self,
+        prepared: PreparedConsumerOperation<ApplicationLifecycleCommand>,
+        now: u64,
+    ) -> Result<OperationView<ApplicationLifecycleResult>, ServiceError> {
+        let PreparedConsumerOperation {
+            command, intent, ..
+        } = prepared;
+        self.client_authority_mut().observe_service_time(now)?;
+        let application = ApplicationId::new(command.application_id.clone())?;
+        let (from, to) = command.action.edge();
+        let registry = self.core.registry();
+        if registry.lifecycle_state(&application) != Some(from) {
+            return consumer_refusal(
+                "application-lifecycle-conflict",
+                "the application is not in the state this action starts from",
+            );
+        }
+        // Transitions of one application are strictly ordered in time.
+        let effective_at = registry
+            .last_transition_at(&application)
+            .map_or(now, |last| now.max(last.0.saturating_add(1)));
+        self.registry_consumer_transition(TransitionApplication {
+            application,
+            to,
+            reason: TransitionReason::new(match command.action {
+                ApplicationLifecycleAction::Suspend => "management-suspended",
+                ApplicationLifecycleAction::Reactivate => "management-reactivated",
+            })?,
+            approvals: RecordedApprovals::none(),
+            actor_role: RegistryRole::TenantApplicationAdministrator,
+            now: UnixSeconds(effective_at),
+        })?;
+        let result = ApplicationLifecycleResult {
+            operation_id: intent.operation_id.clone(),
+            application_id: command.application_id.clone(),
+            tenant_id: intent.workload.tenant_id.clone(),
+            state: to,
         };
         store_view(self, intent, command.created_at_unix_seconds, now, result)
     }
@@ -772,6 +845,59 @@ impl ReadCore {
         let intent = ConsumerOperationIntent::new(
             manager,
             ClientLifecycleResult::OPERATION_KIND,
+            &command.idempotency_key,
+            fingerprint(&command)?,
+        );
+        Ok(PreparedConsumerOperation {
+            command,
+            intent,
+            replay_fingerprint: None,
+        })
+    }
+
+    pub(crate) fn prepare_application_lifecycle(
+        &self,
+        presented_token: &str,
+        command: ApplicationLifecycleCommand,
+        now: u64,
+    ) -> Result<PreparedConsumerOperation<ApplicationLifecycleCommand>, ServiceError> {
+        check_command(&command.idempotency_key, &command)?;
+        crate::client_auth::validate_consumer_identifier(&command.application_id)?;
+        let manager = self.authorize(presented_token, MANAGEMENT_SCOPE, now)?;
+        let authority = self.client_authority();
+        let clients: Vec<&RegisteredWorkloadClient> = authority
+            .registered_clients()
+            .filter(|client| {
+                client.application_id == command.application_id
+                    && client.tenant_id == manager.tenant_id
+            })
+            .collect();
+        if clients.is_empty() {
+            return Err(crate::client_auth::ClientAuthError::ContextMismatch.into());
+        }
+        // The service does not start without a serving management application.
+        if clients.iter().any(|client| {
+            authority
+                .grant(&client.client_id)
+                .is_some_and(|grant| grant.scopes.iter().any(|scope| scope == MANAGEMENT_SCOPE))
+        }) {
+            return consumer_refusal(
+                "client-lifecycle-self-refused",
+                "an application that holds management authority cannot be suspended",
+            );
+        }
+        if clients
+            .iter()
+            .any(|client| authority.is_adjudication_client(&client.client_id))
+        {
+            return consumer_refusal(
+                "identity-authority-insufficient",
+                "management cannot change the identity adjudicator's authority",
+            );
+        }
+        let intent = ConsumerOperationIntent::new(
+            manager,
+            ApplicationLifecycleResult::OPERATION_KIND,
             &command.idempotency_key,
             fingerprint(&command)?,
         );

@@ -76,6 +76,7 @@
     "leaveSubjectMembership",
     "listRegistrationRequests",
     "listSubjectGrants",
+    "manageApplicationLifecycle",
     "manageClientLifecycle",
     "narrowOwnerPresentationGrant",
     "narrowSubjectGrant",

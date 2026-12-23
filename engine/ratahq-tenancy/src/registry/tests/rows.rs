@@ -128,8 +128,6 @@ fn generated_registry() -> ApplicationRegistry {
             approvals: two_approvals(),
             actor_role: ADMIN,
             now: UnixSeconds(3_100),
-            reactivation_credential: Some(cred("cred-app-reactivated-2")),
-            reactivation_rotation_window: None,
         })
         .unwrap();
     walk(
@@ -517,11 +515,6 @@ impl RowModel {
                 } else {
                     two_approvals()
                 };
-                let reactivation_credential = match self.rng.below(4) {
-                    0 => None,
-                    1 => Some(cred(&format!("cred-{}", self.rng.below(60)))),
-                    _ => Some(cred(&format!("cred-fresh-{now}"))),
-                };
                 let outcome = self.registry.transition(TransitionApplication {
                     application: app(&application),
                     to,
@@ -529,8 +522,6 @@ impl RowModel {
                     approvals,
                     actor_role: ADMIN,
                     now: UnixSeconds(now),
-                    reactivation_credential,
-                    reactivation_rotation_window: None,
                 });
                 if let (Ok(()), Some(from)) = (&outcome, from) {
                     self.edges.insert((from, to));
@@ -691,13 +682,11 @@ fn a_refused_command_yields_an_empty_change_set() {
         registry
             .transition(TransitionApplication {
                 application: app("app-one"),
-                to: ApplicationLifecycleState::Active,
+                to: ApplicationLifecycleState::Proposed,
                 reason: TransitionReason::new("reviewed").unwrap(),
                 approvals: RecordedApprovals::none(),
                 actor_role: ADMIN,
                 now: UnixSeconds(3_020),
-                reactivation_credential: Some(cred("cred-planted")),
-                reactivation_rotation_window: None,
             })
             .unwrap_err(),
     );
@@ -984,7 +973,6 @@ fn the_row_loader_has_no_hidden_bound() {
                 reason: TransitionReason::new("routine").unwrap(),
                 actor_role: ADMIN,
                 approvals: two_approvals(),
-                credential_epoch: crate::lifecycle::CredentialEpochSignal::NoNewEpoch,
                 effective_at: UnixSeconds(at),
             })
             .unwrap();

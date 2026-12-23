@@ -21,9 +21,9 @@
 //!   never persisted.
 //! - **A successor inherits nothing.** Not credentials, not attempt coordinates. The
 //!   predecessor link is provenance and confers no authority.
-//! - **Reactivation mints a real credential epoch.** `ratahq-lifecycle` can only take the
-//!   caller's word that a new epoch exists; the registry holds the ledger, so here the epoch is
-//!   minted as part of the transition, named on the lifecycle signal, and re-checked on restore.
+//! - **A suspended application is refused by its state, not by its credential.** Suspension keeps
+//!   the credential reference, its epoch and its expiry, and resolution answers
+//!   [`ResolutionOutcome::Suspended`]; reactivation makes the same credential resolve again.
 //!
 //! # What this module does NOT establish
 //!
@@ -48,7 +48,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use ratahq_state::{CowMap, CowSet, Depth};
 
 use crate::{
-    credential::{CredentialLedger, MintRequest, RotationWindow},
+    credential::{CredentialLedger, MintRequest},
     domain::{
         ApplicationId, ApplicationLifecycleState, AttemptId, ConsequenceClass, CredentialEpoch,
         CredentialEpochState, CredentialReference, Environment, IntegrationCapabilityId,
@@ -58,10 +58,7 @@ use crate::{
     genesis::{
         GenesisDisposition, GenesisOwnerReceipt, GenesisRegistryRequest, GenesisRegistryState,
     },
-    lifecycle::{
-        CredentialEpochSignal, LifecycleHistory, LifecycleTransition, RecordedApprovals,
-        is_reactivation,
-    },
+    lifecycle::{LifecycleHistory, LifecycleTransition, RecordedApprovals},
     record::{ApplicationRecord, QuotaProfile, TenantRecord},
 };
 
@@ -161,10 +158,6 @@ pub struct TransitionApplication {
     pub approvals: RecordedApprovals,
     pub actor_role: RegistryRole,
     pub now: UnixSeconds,
-    /// Supplied only when the transition reactivates a suspended application. The registry mints
-    /// the epoch itself; this names the custody reference it should bind.
-    pub reactivation_credential: Option<CredentialReference>,
-    pub reactivation_rotation_window: Option<RotationWindow>,
 }
 
 /// The control-plane registry.
@@ -258,6 +251,13 @@ impl ApplicationRegistry {
         self.histories
             .get(application)
             .map(LifecycleHistory::current_state)
+    }
+
+    /// When the application's latest transition took effect. The next one must be later.
+    pub fn last_transition_at(&self, application: &ApplicationId) -> Option<UnixSeconds> {
+        self.histories
+            .get(application)
+            .and_then(LifecycleHistory::last_effective_at)
     }
 
     /// Whether this identifier is permanently reserved by a tombstone.
@@ -596,11 +596,6 @@ impl ApplicationRegistry {
     // -- transitions ---------------------------------------------------------------------
 
     /// Drive one lifecycle transition.
-    ///
-    /// Reactivation is the interesting case. The lifecycle machine requires a signal that a new
-    /// credential epoch exists, but it holds no ledger and can only believe the caller. Here the
-    /// registry mints the epoch itself and passes the signal only once the mint has succeeded,
-    /// so the signal reports something that happened rather than something asserted.
     pub fn transition(&mut self, request: TransitionApplication) -> Result<(), TenancyError> {
         self.command(|registry| registry.apply_transition(request))
     }
@@ -613,8 +608,6 @@ impl ApplicationRegistry {
             approvals,
             actor_role,
             now,
-            reactivation_credential,
-            reactivation_rotation_window,
         } = request;
 
         let from = self
@@ -625,62 +618,6 @@ impl ApplicationRegistry {
                 application: application.clone(),
             })?;
 
-        let reactivating = is_reactivation(from, to);
-
-        // Every refusal gate runs before the first mutation. Minting a credential and *then*
-        // discovering the transition is refused leaves the credential installed: it is not
-        // usable while the application stays suspended, but a later legitimate reactivation
-        // rotates it out through a window in which it authenticates. A refused command must
-        // not be able to plant one.
-        let candidate = LifecycleTransition {
-            application: application.clone(),
-            from,
-            to,
-            reason: reason.clone(),
-            actor_role,
-            approvals: approvals.clone(),
-            credential_epoch: if reactivating {
-                // Preflight only needs the variant; the recorded transition names the minted
-                // epoch after the ledger returns it.
-                CredentialEpochSignal::NewEpochMinted(CredentialEpoch(1))
-            } else {
-                CredentialEpochSignal::NoNewEpoch
-            },
-            effective_at: now,
-        };
-        self.histories
-            .get(&application)
-            .ok_or_else(|| TenancyError::ApplicationNotFound {
-                application: application.clone(),
-            })?
-            .check(&candidate)?;
-
-        let credential_epoch = if reactivating {
-            let reference = reactivation_credential.ok_or(
-                TenancyError::ReactivationRequiresNewCredentialEpoch {
-                    application: application.clone(),
-                },
-            )?;
-            let environment = self
-                .applications
-                .get(&application)
-                .ok_or_else(|| TenancyError::ApplicationNotFound {
-                    application: application.clone(),
-                })?
-                .environment();
-            let minted = self.credentials.mint(MintRequest {
-                application: application.clone(),
-                environment,
-                reference,
-                created_at: now,
-                expires_at: None,
-                rotation_window: reactivation_rotation_window,
-            })?;
-            CredentialEpochSignal::NewEpochMinted(minted)
-        } else {
-            CredentialEpochSignal::NoNewEpoch
-        };
-
         let transition = LifecycleTransition {
             application: application.clone(),
             from,
@@ -688,7 +625,6 @@ impl ApplicationRegistry {
             reason,
             actor_role,
             approvals,
-            credential_epoch,
             effective_at: now,
         };
 
@@ -703,18 +639,6 @@ impl ApplicationRegistry {
         // same lifecycle state.
         if let Some(record) = self.applications.get_mut(&application) {
             record.set_lifecycle_state(to);
-        }
-
-        // Suspension revokes the application's live credential. The contract requires it, and
-        // without it "suspended" would only stop the lifecycle state machine while the
-        // application's credential kept authenticating. Revocation is final, so reactivation
-        // must mint a fresh epoch rather than rotate this one — which is what makes the
-        // reactivation mint above real work rather than a formality.
-        if to == ApplicationLifecycleState::Suspended
-            && let Some(active) = self.credentials.active_epoch(&application)
-        {
-            let epoch = active.epoch();
-            self.credentials.revoke(&application, epoch)?;
         }
 
         if to == ApplicationLifecycleState::Tombstoned {
@@ -923,8 +847,7 @@ impl ApplicationRegistry {
     /// necessarily exists for a moment before its application does, and that window is legal in
     /// memory — but the rows are the contract's durable state, so a commit is refused while any
     /// singleton tenant still awaits its one application. A pre-genesis registry may commit only
-    /// while it is completely empty, and every recorded reactivation must name the epoch it
-    /// minted.
+    /// while it is completely empty.
     pub fn check_committable(&self) -> Result<(), TenancyError> {
         if let Some(awaiting) = self.singleton_tenants_without_an_application().first() {
             return Err(TenancyError::SingletonTenantAwaitingApplication {
@@ -934,7 +857,7 @@ impl ApplicationRegistry {
         if self.requires_genesis() && !self.is_completely_empty() {
             return Err(TenancyError::GenesisRequired);
         }
-        self.view().check_reactivation_chronology()
+        Ok(())
     }
 
     /// The cross-record checks the row loader runs. The candidate is dropped on refusal, so rows
@@ -951,7 +874,6 @@ impl ApplicationRegistry {
         view.check_singleton_lifetime()?;
         view.check_live_credentials_and_provenance()?;
         view.check_no_awaiting_singleton()?;
-        view.check_reactivation_chronology()?;
         candidate.forget_changes();
         Ok(candidate)
     }
@@ -1399,8 +1321,7 @@ impl RegistryView<'_> {
                     detail: format!("application {id} holds no credential epoch"),
                 });
             }
-            // A serving application with every epoch revoked is not reachable either: only
-            // suspension revokes, and suspension is not a serving state.
+            // A serving application with every epoch revoked is not reachable either.
             if record.lifecycle_state().serves_ordinary_traffic()
                 && self.credentials.active_epoch(id).is_none()
             {
@@ -1463,13 +1384,6 @@ impl RegistryView<'_> {
                      {awaiting} holds no application"
                 ),
             });
-        }
-        Ok(())
-    }
-
-    fn check_reactivation_chronology(&self) -> Result<(), TenancyError> {
-        for (_, history) in self.histories.sorted_iter() {
-            check_reactivation_epoch_chronology(history, self.credentials)?;
         }
         Ok(())
     }

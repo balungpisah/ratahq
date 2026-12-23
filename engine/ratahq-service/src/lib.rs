@@ -206,7 +206,8 @@ pub use client_auth::{
     MAX_OPEN_IDENTITY_PROPOSALS, MAX_RETAINED_CLOSED_IDENTITY_PROPOSALS,
 };
 pub use consumer::{
-    ADJUDICATION_SCOPE, AffectedParties, ApplicationActivationDecision, ApprovedConsumerPackage,
+    ADJUDICATION_SCOPE, AffectedParties, ApplicationActivationDecision, ApplicationLifecycleAction,
+    ApplicationLifecycleCommand, ApplicationLifecycleResult, ApprovedConsumerPackage,
     BusinessHistoryPageView, BusinessHistoryRequest, CanonicalizePersonCommand, ClientInventoryRow,
     ClientInventoryView, ClientLifecycleAction, ClientLifecycleCommand, ClientLifecycleResult,
     CloseResolutionCaseCommand, CompleteRecoveryCommand, CompromisePersonCommand,

@@ -216,8 +216,6 @@ async fn real_identity_and_tenancy_capture_prove_base_presence_in_both_direction
             approvals: RecordedApprovals::none(),
             actor_role: RegistryRole::TenantApplicationAdministrator,
             now: UnixSeconds(NOW + 1),
-            reactivation_credential: None,
-            reactivation_rotation_window: None,
         })
         .unwrap();
     let mut registry_rows = Vec::<(RowChange, bool)>::new();

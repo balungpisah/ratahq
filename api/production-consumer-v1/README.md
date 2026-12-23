@@ -17,6 +17,13 @@ entropy; clients must not use business identifiers, timestamps, counters, or per
 Lifecycle key rotation and authority disablement are exposed only through the owning service's
 durable command at `/api/v1/management/clients/{client_id}/lifecycle`; the client target occurs
 only in the path. Ed25519 public keys use exactly 43 characters of canonical unpadded base64url.
+One application of the manager's tenant is suspended or reactivated at
+`/api/v1/management/applications/{application_id}/lifecycle` with `action` `suspend` or
+`reactivate`. While it is suspended its client gets `422 application-not-active` with every token,
+whenever issued, and `401 invalid-client` at the token exchange. Its keys, epochs and expiry times
+do not change, so after reactivation a token that has not expired works again. An action the current
+state does not allow gets `409 application-lifecycle-conflict`. An application that holds management
+or identity adjudication authority cannot be suspended.
 This slice has no public events or webhooks, so it publishes no empty AsyncAPI contract.
 
 Management dispute reads require the application explicitly:
