@@ -150,6 +150,7 @@ async fn once_there_is_a_passkey_it_confirms_what_the_account_does() {
     assert_eq!(status, StatusCode::OK, "{body}");
     // Leaving was confirmed with the passkey; closing it for good takes the provider sign-in.
     let departure = set_cookie_value(&headers, SESSION).unwrap();
+    world.idp.set_subject("idp-sub-carol");
     let departure = step_up(&world, &departure, "leave").await;
     let (status, _, body) = close(&world, &departure, "close-ratahq").await;
     assert_eq!(status, StatusCode::OK, "{body}");
