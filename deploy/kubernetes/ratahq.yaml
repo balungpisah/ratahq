@@ -4,6 +4,9 @@
 # custody-bundle.json and management-bootstrap.json) and ratahq-database. See the runbook for
 # exact keys and custody boundaries.
 #
+# The removals list lives on its own volume claim, apart from the database and its backups. The
+# configuration must name it: "removals_file": "/var/lib/ratahq/removals/removals.jsonl".
+#
 # `ratahq:v1-local-build` is a placeholder. A governed deployment replaces both image fields with
 # the signed digest reference recorded by `.github/workflows/release-image.yml`
 # (`ghcr.io/<owner>/ratahq@sha256:...`) and verifies it with cosign before applying. Never pin a
@@ -46,6 +49,18 @@ spec:
             capabilities:
               drop: ["ALL"]
             readOnlyRootFilesystem: true
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: ratahq-removals
+  labels:
+    app.kubernetes.io/name: ratahq
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 1Gi
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -104,6 +119,15 @@ spec:
           ports:
             - name: http
               containerPort: 8791
+          # A start checks every stored authority row and settles the removals list before it
+          # listens. The liveness probe waits until then, at most ten minutes.
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 120
           readinessProbe:
             httpGet:
               path: /readyz
@@ -149,6 +173,8 @@ spec:
               mountPath: /run/secrets/ratahq/management-bootstrap.json
               subPath: management-bootstrap.json
               readOnly: true
+            - name: removals
+              mountPath: /var/lib/ratahq/removals
             - name: tmp
               mountPath: /tmp
       volumes:
@@ -167,6 +193,9 @@ spec:
                 path: custody-bundle.json
               - key: management-bootstrap.json
                 path: management-bootstrap.json
+        - name: removals
+          persistentVolumeClaim:
+            claimName: ratahq-removals
         - name: tmp
           emptyDir:
             sizeLimit: 16Mi
