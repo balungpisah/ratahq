@@ -5031,7 +5031,7 @@
     "/memberships/{handle}/claim-links": {
       "post": {
         "operationId": "issueMembershipClaimLink",
-        "description": "Workload initiates a single-use, short-lived claim link for an unclaimed active membership in its own application. The person must independently sign in to RataHQ via a RataHQ-core OIDC provider to accept it.",
+        "description": "Workload initiates a short-lived claim link for an unclaimed active membership in its own application. The link stays valid until it expires, and stops working once the membership is claimed. The person must independently sign in to RataHQ via a RataHQ-core OIDC provider to accept it.",
         "security": [
           {
             "workloadBearer": []

@@ -168,9 +168,9 @@ The POST and GET response shapes are in `schemas/membership-enrolment-response.s
 `schemas/membership-response.schema.json`.
 
 `POST /api/v1/memberships/{handle}/claim-links` (`Idempotency-Key`, no body) gives the
-application's own workload (`trust-submit`) a single-use claim link for one `unclaimed`, `active`
+application's own workload (`trust-submit`) a claim link for one `unclaimed`, `active`
 membership: `{"result":{"membership_handle","claim_token","ceremony_id","expires_at_unix_seconds"}}`,
-valid for 15 minutes. It is held in memory only, so every request, a repeated one included, issues a
+valid for 15 minutes. It stops working once the membership is claimed. It is held in memory only, so every request, a repeated one included, issues a
 new link and a restart ends it. The person accepts it while signed in to RataHQ itself with
 `POST /api/v1/subject/claims/accept` (`{claim_token}`, `x-csrf-token`, `Idempotency-Key`); a
 session from the platform's own provider is refused with `403 subject-session-class-insufficient`.

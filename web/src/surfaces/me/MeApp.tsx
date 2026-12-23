@@ -859,8 +859,8 @@ export function MeApp() {
             <section className="card stack-sm">
               <h2 className="card-title">Accept a Platform Claim Link</h2>
               <p className="card-subtitle">
-                Paste the single-use two-sided claim token issued by an application to link that
-                membership to your RataHQ identity.
+                Paste the claim token an application gave you to link that membership to your RataHQ
+                identity. It works until it expires or the membership is claimed.
               </p>
               <Field>
                 <FieldLabel>Claim link token</FieldLabel>
