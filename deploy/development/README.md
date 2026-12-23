@@ -6,7 +6,7 @@ PostgreSQL and observability traffic remain on an internal Docker network. Priva
 generated and retained by each workload; they never enter the repository, bootstrap document,
 server, or proxy.
 
-The host (`cx23`: 2 vCPU, 4 GB, no swap) is small, so every service declares a memory and PID
+The host is small (2 vCPU, 4 GB, no swap), so every service declares a memory and PID
 ceiling (API 1 GiB, PostgreSQL 1 GiB, Prometheus 512 MiB, Caddy 256 MiB, shell 256 MiB,
 Alertmanager 128 MiB, oidc-egress 64 MiB; ~3.2 GB in total). Every container runs with a read-only root filesystem,
 `no-new-privileges` and all capabilities dropped. PostgreSQL adds back only the five its
@@ -125,7 +125,7 @@ listener:
 
 ```sh
 RATAHQ_SSH_IDENTITY=~/.ssh/<key> \
-  ../../scripts/development/open-management-tunnel.sh sabrang@<development-host>
+  ../../scripts/development/open-management-tunnel.sh <user>@<development-host>
 ratahq-consumer onboard \
   --base-url http://127.0.0.1:18791 \
   --token-audience https://<development-domain>/api/v1/token \
@@ -188,7 +188,7 @@ grant, purpose, recipient, period, and optional cursor/limit bindings. `/operato
 
 ```sh
 DEVELOPMENT_EDGE_CA=runtime/edge-root.crt \
-DEVELOPMENT_RESOLVE=shell.<domain>:443:154.26.135.242 \
+DEVELOPMENT_RESOLVE=shell.<domain>:443:<public-ipv4> \
   ../../scripts/development/check-shell-edge-policy.sh https://shell.<domain>
 ```
 
@@ -276,7 +276,7 @@ files are mode 0600.
 # From the operator workstation, with the Caddy root trusted (same pinned root as workloads):
 # browse https://operator.<development-host>/operator and log in once with the token.
 # Tunnel fallback:
-../../scripts/development/open-management-tunnel.sh sabrang@<development-host> 18890 8890
+../../scripts/development/open-management-tunnel.sh <user>@<development-host> 18890 8890
 # Browse http://127.0.0.1:18890/operator and log in once with the token.
 ```
 
@@ -527,13 +527,13 @@ images roll together: the runtime (`ratahq:development`, default target), the de
 docker buildx build --platform linux/amd64 -t ratahq:development --load .
 docker buildx build --platform linux/amd64 --target shell -t ratahq-shell:development --load .
 docker buildx build --platform linux/amd64 --target oidc-egress -t ratahq-oidc-egress:development --load .
-docker save ratahq:development ratahq-shell:development ratahq-oidc-egress:development | gzip -1 | ssh -i <key> sabrang@<host> 'gunzip | docker load'
+docker save ratahq:development ratahq-shell:development ratahq-oidc-egress:development | gzip -1 | ssh -i <key> <user>@<host> 'gunzip | docker load'
 rsync -a --exclude=runtime/ --exclude=.env --exclude='*.example' \
-  deploy/development deploy/observability deploy/sql sabrang@<host>:/opt/sabrang/ratahq/deploy/
+  deploy/development deploy/observability deploy/sql <user>@<host>:<checkout>/deploy/
 # The deployment record hashes this one .example; the exclusion above would leave it stale.
-rsync -a deploy/sql/least-privilege.sql.example sabrang@<host>:/opt/sabrang/ratahq/deploy/sql/
-rsync -a scripts/development/ sabrang@<host>:/opt/sabrang/ratahq/scripts/development/
-ssh sabrang@<host> 'cd /opt/sabrang/ratahq/deploy/development && docker compose up -d --remove-orphans --no-build'
+rsync -a deploy/sql/least-privilege.sql.example <user>@<host>:<checkout>/deploy/sql/
+rsync -a scripts/development/ <user>@<host>:<checkout>/scripts/development/
+ssh <user>@<host> 'cd <checkout>/deploy/development && docker compose up -d --remove-orphans --no-build'
 ```
 
 Two roll gotchas, both bitten on 2026-09-25:
@@ -559,7 +559,7 @@ After every roll, record what is running and compare it with the repository:
 # On the host, from the deployment directory; <commit> is the revision the tree was shipped from.
 ../../scripts/development/record-deployment.sh --revision <commit>
 # On a workstation:
-ssh sabrang@<host> cat /opt/sabrang/ratahq/DEPLOYED-REVISION > deployed-revision.txt
+ssh <user>@<host> cat <checkout>/DEPLOYED-REVISION > deployed-revision.txt
 scripts/development/verify-deployment-record.sh deployed-revision.txt
 ```
 
@@ -680,7 +680,7 @@ proves that both directions fail closed whenever the base revision (`RATAHQ_VERS
 name, and the roll is a ledger reset regardless:
 
 ```sh
-ssh sabrang@<host> 'cd /opt/sabrang/ratahq/deploy/development \
+ssh <user>@<host> 'cd <checkout>/deploy/development \
   && ../../scripts/development/backup-postgres.sh \
   && docker compose down \
   && docker volume rm sabrang-development_postgres-data \
@@ -710,12 +710,12 @@ before its `onboard`, exactly as in "Workload onboarding".
 
 ## Backup and restore
 
-`../../scripts/development/backup-postgres.sh` runs on the host from cron (`17 3 * * *` UTC, log
-in `/opt/sabrang/backups/backup.log`) or by hand. It exports one REPEATABLE READ snapshot and
+`../../scripts/development/backup-postgres.sh` runs on the host from cron (log in
+`<backup-dir>/backup.log`) or by hand. It exports one REPEATABLE READ snapshot and
 keeps that transaction open, reads every row count on that snapshot, takes one custom-format
 `pg_dump --snapshot` of the same snapshot while the stack keeps serving, and streams the dump
 bytes straight through age to the single public recipient in
-`/opt/sabrang/backups/age-recipient.txt`. No plaintext dump file is written; the plaintext digest
+`<backup-dir>/age-recipient.txt`. No plaintext dump file is written; the plaintext digest
 is computed from the stream. Ciphertext is written under a `.partial` name and renamed only after
 the whole pipeline succeeds, the manifest (checksums, data cutoff time, versions, row counts,
 the image the `ratahq` container runs and the configuration digests) is written before the
@@ -724,7 +724,7 @@ eight random bytes, and an exclusive lock refuses a second run in the same direc
 than fourteen days are pruned. It refuses to run without a recipient. This is a statement about
 what the script writes, not a guarantee of physical erasure on the host's storage. The
 decrypting identity is generated and kept off the host (`age-keygen -o
-~/.config/sabrang/ratahq-backup.agekey`, mode 0600); a backup readable from the host it protects
+<backup-identity>`, mode 0600); a backup readable from the host it protects
 does not survive losing that host. A failed run raises the `RataHQBackupFailed` page in
 Alertmanager and the next successful run resolves it. It cannot report a run that never started or
 was killed with SIGKILL, so still check that a new pair appears every day.
@@ -738,7 +738,7 @@ the identity lives:
 ```sh
 ../../scripts/development/rehearse-restore.sh \
   --backup ratahq-<stamp>.dump.age --manifest ratahq-<stamp>.manifest.json \
-  --identity ~/.config/sabrang/ratahq-backup.agekey --runtime-dir deploy/development/runtime \
+  --identity <backup-identity> --runtime-dir deploy/development/runtime \
   --record rehearsal.json
 ```
 
@@ -750,25 +750,19 @@ consumer read is refused with a typed problem, stops the process gracefully (exi
 `shutdown-complete`), restarts it, and requires the durable tables unchanged (startup
 reconciliation may append journal entries). It then destroys the target and shreds the plaintext.
 
-Rehearsed 2026-09-03 from a laptop holding only the ciphertext, manifest, identity, image and
-runtime configuration: recovery to readiness in 4 s, data cutoff 73 s before the rehearsal began,
-every step passed, and the source database was confirmed unchanged afterwards. This is a
-development rehearsal, not production evidence: the off-host copy is a manual pull to one
-workstation, not policy-managed storage with retention and dual control, and no workload
-credential was available for an authenticated byte-identical read on real data (the exact
-spawned-binary gate covers that path with synthetic credentials).
+A passing run is a development rehearsal, not production evidence. The exact spawned-binary gate
+covers an authenticated byte-identical read with synthetic credentials.
 
 ### Off-site copy
 
 `../../scripts/development/offsite-sync.sh` pushes ciphertext and manifests, never the recipient
-file or logs, to an rsync-over-SSH store described by `/opt/sabrang/backups/offsite.env` (mode
+file or logs, to an rsync-over-SSH store described by `<backup-dir>/offsite.env` (mode
 0600; see the script header for the four variables). It creates the remote directory, transfers,
 then requires a checksum-mode dry run to report nothing left to change. Deletions are not
-propagated: retention on the store is the store's policy. For a Hetzner Storage Box, enable SSH
-support on the box, add the host's dedicated public key to its authorized keys, use port 23, and
-record the box's host key in the host's `known_hosts` before the first run. Cron chains
-`backup-postgres.sh && offsite-sync.sh`; until `offsite.env` exists the second step refuses loudly
-in `backup.log` rather than pretending a copy left the host.
+propagated: retention on the store is the store's policy. Add the host's dedicated public key to
+the store's authorized keys, and record the store's host key in the host's `known_hosts` before
+the first run. Cron chains `backup-postgres.sh && offsite-sync.sh`; until `offsite.env` exists the
+second step refuses loudly in `backup.log` rather than pretending a copy left the host.
 
 ## Paging
 
@@ -806,7 +800,7 @@ and the receipt retained in the evidence packet.
 ## Private name and pinned root
 
 The edge answers on a private name, for example `ratahq.internal`, resolvable only where the
-operator puts it (a workload `/etc/hosts` entry pointing at the Contabo host). Under the `open`
+operator puts it (a workload `/etc/hosts` entry pointing at the deployment host). Under the `open`
 edge policy anyone can connect to the address; the name, the pinned root and the onboarded
 credential are what a working consumer needs, and authentication is what refuses everyone else.
 Caddy's `tls internal` issues the certificate from a local CA that
@@ -822,7 +816,7 @@ again through the tunnel. Do this only on a trial host whose ledger may be disca
 
 Each consumer workload host then needs three things and nothing else:
 
-1. `<name>` resolving to the Contabo host (`154.26.135.242`), via `/etc/hosts` or a private DNS zone;
+1. `<name>` resolving to the deployment host (`<public-ipv4>`), via `/etc/hosts` or a private DNS zone;
 2. `runtime/edge-root.crt` installed as the only trusted issuer for that origin — pin the file in
    the HTTP client, never disable certificate validation;
 3. `--token-audience https://<name>/api/v1/token` for every consumer credential; the old name
@@ -843,10 +837,9 @@ workloads (the edge ports are already open under the `open` policy).
 
 ## Host edge firewall
 
-The Contabo host itself filters nothing: ufw is inactive, `INPUT` accepts everything,
-`DOCKER-USER` is empty, `nftables.service` is disabled (and its stock `/etc/nftables.conf` would
-flush Docker's chains), and netfilter-persistent is not installed. So before 2026-09-24 only the
-cloud firewall, which no repository file describes, kept the edge private.
+The host applies its own edge policy and does not rely on a provider's cloud firewall, which no
+repository file describes. Do not enable `nftables.service` with its stock `/etc/nftables.conf`:
+it would flush Docker's chains.
 
 ### Policies
 
@@ -855,7 +848,7 @@ cloud firewall, which no repository file describes, kept the edge private.
 on the command line overrides it). Unset or empty means `allowlist`, so an install that predates
 the setting keeps its behaviour; any other value is refused before a rule changes (exit 2).
 
-- `open` (the owner decision of 2026-09-24 for `ratahq-dev-contabo-01`): the edge answers
+- `open` (the owner decision of 2026-09-24): the edge answers
   the internet on tcp/80, tcp/443 and udp/443. Authentication is the boundary (signed client
   assertions, scoped bearer tokens, the pinned edge root) and the Caddyfile keeps management
   routes at 404. The script deletes the `RATAHQ-EDGE` jumps and chains in both families if they
@@ -928,10 +921,10 @@ same env file (or `--policy`):
 sudo python3 ../../scripts/development/check-firewall-posture.py --host   # EDGE_FIREWALL_POSTURE_OK policy=open|allowlist
 # open policy, from any machine:
 python3 scripts/development/check-firewall-posture.py \
-    --expect-open 154.26.135.242 2407:3640:2268:1319::1     # EDGE_OPEN_OK
+    --expect-open <public-ipv4> <public-ipv6>     # EDGE_OPEN_OK
 # allowlist policy, from a machine NOT on the allowlist:
 python3 scripts/development/check-firewall-posture.py \
-    --expect-closed 154.26.135.242 2407:3640:2268:1319::1   # EDGE_CLOSED_OK
+    --expect-closed <public-ipv4> <public-ipv6>   # EDGE_CLOSED_OK
 ```
 
 `--expect-closed` is not meaningful under the open policy (the edge is supposed to answer, so it

@@ -3,7 +3,7 @@
 # deployment host:
 #
 #   docker run --rm --add-host ratahq.internal:host-gateway \
-#     -v "$PWD:/app" -v /opt/sabrang/ratahq/deploy/development/runtime:/creds:ro \
+#     -v "$PWD:/app" -v <checkout>/deploy/development/runtime:/creds:ro \
 #     -w /app elixir:1.18 mix run live_smoke.exs
 #
 # Asserts the full ceremony is accepted server-side (signature, audience,

@@ -14,8 +14,10 @@
 set -Eeuo pipefail
 umask 077
 
-compose_dir=/opt/sabrang/ratahq/deploy/development
-backup_dir=/opt/sabrang/backups
+# Defaults follow this script's checkout: its own Compose directory, and `backups` beside the tree.
+tree=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+compose_dir=$tree/deploy/development
+backup_dir=$(dirname "$tree")/backups
 retention_days=14
 while [[ $# -gt 0 ]]; do
     case $1 in

@@ -7,7 +7,7 @@
 | Deploy or rebuild the development stack | [the stack runbook](../deploy/development/README.md) — edge policy, onboarding, console, smoke |
 | Deploy doctrine / environment contract | [clean-cut-deployment](../operations/clean-cut-deployment.md) |
 | Day-to-day consumer ops | [production-consumer-v1](../operations/production-consumer-v1.md) |
-| Custody and host access rules | [development-host-custody](../operations/development-host-custody.md) |
+| Kinds of host secrets and who is responsible | [development-host-custody](../operations/development-host-custody.md) |
 | Rollback and what is deliberately hard to delete | [rollback-and-deletion-limits](../operations/rollback-and-deletion-limits.md) |
 | Admission evidence packet + validator | [`operations/production-admission/`](../operations/production-admission/) |
 | CI verification & runner isolation | [ci-runner-isolation](../operations/ci-runner-isolation.md) — verification runs on fresh, disposable public GitHub-hosted `ubuntu-24.04` runners ([`verification.yml`](../.github/workflows/verification.yml)) with read-only `contents` scope |
@@ -34,11 +34,11 @@
 
 ## Scheduled duties
 
-- Nightly encrypted backup (03:17 UTC) — manifests bind the running image
+- Nightly encrypted backup — manifests bind the running image
   digest; restore rehearsal procedure and the latest record are in the
   admission packet ([`artifacts/`](../operations/production-admission/artifacts/)).
-- The host source checkout at `/opt/sabrang/ratahq` is a file copy, not a
-  clone — rsync `Dockerfile` + `engine/` before rebuilding `shell-operator`.
+- The host source checkout is a file copy, not a clone — rsync `Dockerfile` + `engine/`
+  before rebuilding `shell-operator`.
 
 ## Verification entry points
 

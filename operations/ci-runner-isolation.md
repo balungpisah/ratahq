@@ -95,10 +95,9 @@ or failed verification can still produce an alert. Until both Telegram secrets e
 ## History
 
 - 2026-09-05: interim cut of verification to GitHub-hosted `ubuntu-24.04`.
-- 2026-09-07: verification on self-hosted Hetzner `sabrang-ci-01`, detached from the
+- 2026-09-07: verification on a self-hosted runner, detached from the
   application private network (`audit/2026-09-05/REMEDIATION-GATES.md`, T08).
-- 2026-09-16 to 2026-10-13: per-run disposable self-hosted runners on Contabo
-  `ratahq-ci-contabo-01`, booted by an on-host controller
+- 2026-09-16 to 2026-10-13: per-run disposable self-hosted runners, booted by an on-host controller
   (`readiness-evidence/ci-per-run-disposable-runners/`). Retired 2026-10-13: controller stopped
   and disabled, host credential deleted, and the runner tooling removed from `operations/ci/`.
 - 2026-10-16: application verification moved to the shared Symbolic pool with bounded job

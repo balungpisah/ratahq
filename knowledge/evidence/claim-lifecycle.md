@@ -18,6 +18,8 @@ Claims change without silently rewriting prior meaning. Every claim facet must d
 
 ## Shared state rules
 
+> **2026-12-23.** Every disputed fact a product sent will be set aside at once, instead of case by case. See [person control decisions](../passport/person-control-decisions-2026-12-23.md). Decided, not built.
+
 | Event | Required semantic |
 | --- | --- |
 | Withdrawal | The claimant asks to stop standing behind or presenting the claim. Where retention remains legitimate, the prior claim is historically addressable with its withdrawn state; erasure or restriction may instead leave only a minimal tombstone. Withdrawal does not assert that the original claim was false. |
