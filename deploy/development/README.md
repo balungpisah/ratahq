@@ -764,6 +764,33 @@ the store's authorized keys, and record the store's host key in the host's `know
 the first run. Cron chains `backup-postgres.sh && offsite-sync.sh`; until `offsite.env` exists the
 second step refuses loudly in `backup.log` rather than pretending a copy left the host.
 
+### The removals list
+
+`operations/production-consumer-v1.md` ("The removals list") says what it is and when a start is
+refused. On this stack its directory is `runtime/removals`, mounted at `/var/lib/ratahq/removals`.
+To turn it on for a host that already runs:
+
+```sh
+sudo install -d -m 0700 -o 65532 -g 65532 runtime/removals
+# add to runtime/runtime.json:  "removals_file": "/var/lib/ratahq/removals/removals.jsonl"
+docker compose stop ratahq
+docker compose run --rm ratahq removals init
+docker compose up -d ratahq
+```
+
+A new host needs only the first two steps: the first start creates the list.
+
+`../../scripts/development/copy-removals.sh` encrypts the list to the recipient in
+`<copy-dir>/age-recipient.txt` and copies it to the store in `<copy-dir>/offsite.env`, in the same
+form as for the off-site copy above but with its own path, and better its own store. Run it from
+root's cron every few minutes: what is not copied yet is lost with the host. The file name starts
+with the number of lines, so the last name in order is the newest. It raises no page when it
+fails; check that new copies arrive after a departure.
+
+To restore, decrypt the newest copy with the identity kept off the host, put it in place with
+owner 65532 and mode 0600, and start the service. For the rehearsal pass it with
+`--removals removals.jsonl`; the record then says how many removals were applied.
+
 ## Paging
 
 Prometheus scrapes the internal `/metrics` endpoint, loads

@@ -36,6 +36,7 @@ pub(crate) const TOKEN_KEY_INFO: &[u8] = b"ratahq:authority-integrity:token-key:
 pub(crate) const WITNESS_KEY_INFO: &[u8] = b"ratahq:authority-integrity:witness-key:v1";
 pub(crate) const RECEIPT_KEY_INFO: &[u8] = b"ratahq:authority:receipt-mac:v1";
 pub(crate) const HISTORY_KEY_INFO: &[u8] = b"ratahq:authority:history-mac:v1";
+pub(crate) const REMOVALS_KEY_INFO: &[u8] = b"ratahq:removals-list:mac:v1";
 
 pub(crate) const ENTITY_ROW_DOMAIN: &str = "ratahq:authority:entity-row:v1";
 pub(crate) const SET_TERM_DOMAIN: &str = "ratahq:authority:set-term:v1";
@@ -60,6 +61,7 @@ pub(crate) const AUTHORITY_HEAD_COLLECTION: &str = "authority/head";
 type Mac = [u8; AUTHORITY_ROW_MAC_BYTES];
 
 /// HMAC-SHA-256 with the key's inner and outer pad blocks absorbed once.
+#[derive(Clone)]
 struct PrecomputedHmac {
     inner: Sha256,
     outer: Sha256,
@@ -103,6 +105,7 @@ pub(crate) struct AuthorityIntegrityKeys {
     witness: PrecomputedHmac,
     receipt: PrecomputedHmac,
     history: PrecomputedHmac,
+    removals: PrecomputedHmac,
     /// Only [`Self::process_local`], a unit-test constructor, sets this: production keys always
     /// come from the configured custody secret.
     ephemeral: bool,
@@ -118,7 +121,27 @@ impl std::fmt::Debug for AuthorityIntegrityKeys {
     }
 }
 
+/// The key of the removals list ([`crate::removals`]). `Debug` redacts.
+#[derive(Clone)]
+pub(crate) struct RemovalsKey(PrecomputedHmac);
+
+impl RemovalsKey {
+    pub(crate) fn tag(&self, message: &[u8]) -> [u8; 32] {
+        self.0.tag(message)
+    }
+}
+
+impl std::fmt::Debug for RemovalsKey {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("RemovalsKey(<redacted>)")
+    }
+}
+
 impl AuthorityIntegrityKeys {
+    pub(crate) fn removals_key(&self) -> RemovalsKey {
+        RemovalsKey(self.removals.clone())
+    }
+
     pub(crate) fn from_secret(secret: &[u8; 32]) -> Self {
         let derive = |info: &[u8]| PrecomputedHmac::new(&crate::custody::hmac_sha256(secret, info));
         Self {
@@ -129,6 +152,7 @@ impl AuthorityIntegrityKeys {
             witness: derive(WITNESS_KEY_INFO),
             receipt: derive(RECEIPT_KEY_INFO),
             history: derive(HISTORY_KEY_INFO),
+            removals: derive(REMOVALS_KEY_INFO),
             ephemeral: false,
         }
     }

@@ -265,6 +265,11 @@ impl ApplicationRegistry {
         self.tombstones.contains(application)
     }
 
+    /// Every registered tenant, in id order.
+    pub fn tenant_ids(&self) -> impl Iterator<Item = &TenantId> {
+        self.tenants.sorted_iter().map(|(tenant, _)| tenant)
+    }
+
     pub fn tenant_count(&self) -> usize {
         self.tenants.len()
     }

@@ -15,7 +15,7 @@
 
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use ratahq_store::{
@@ -33,13 +33,15 @@ use crate::{
     error::ServiceError,
     evidence_contracts::{
         DeliveryOutcome, EvidenceContractError, EvidenceRecordRef, LifecycleStatus, TransitionId,
+        TransitionKind,
     },
     evidence_persistence::{
         DurableEvidenceLedger, EvidenceClock, EvidenceKeyRegistry, EvidencePersistenceError,
         EvidenceProvenance, EvidenceSigner, EvidenceSubmission, PersistedRecord,
-        ProtectedContentReference, RecordAuthorityDeclaration, RetentionPolicy,
-        TransitionSubmission,
+        ProtectedContentReference, RecordAuthorityDeclaration, RetentionPolicy, StoredErasure,
+        TransitionSubmission, erasure_is_missing, unlisted_erasures,
     },
+    removals::{Removal, RemovalsList},
 };
 
 /// Default maximum number of tenant ledger handles retained in memory by [`EvidenceIntake`].
@@ -154,6 +156,8 @@ pub struct EvidenceIntake<S: EvidenceV2Store> {
     keys: Option<EvidenceKeyRegistry>,
     clock: EvidenceClock,
     ledgers: Mutex<LedgerSlotCache<S>>,
+    /// Where stored erasures are listed; empty when no removals list is configured.
+    removals: OnceLock<Arc<RemovalsList>>,
 }
 
 impl<S: EvidenceV2Store> std::fmt::Debug for EvidenceIntake<S> {
@@ -184,7 +188,26 @@ impl<S: EvidenceV2Store> EvidenceIntake<S> {
             keys,
             clock,
             ledgers: Mutex::new(LedgerSlotCache::new(max_tenants)),
+            removals: OnceLock::new(),
         }
+    }
+
+    /// List every erasure stored from now on. The first list stays.
+    pub(crate) fn list_removals(&self, removals: Arc<RemovalsList>) {
+        let _ = self.removals.set(removals);
+    }
+
+    /// Open the removals list at `path` and list every erasure this intake stores in it. The
+    /// served process does this through [`crate::PersistedService::settle_removals`].
+    pub fn open_removals(
+        &self,
+        path: &std::path::Path,
+        operator: &ratahq_engine::OperatorPrincipal,
+        custody: &crate::custody::ServiceCustody,
+    ) -> Result<(), ServiceError> {
+        let (list, _) = RemovalsList::open(path, operator, custody)?;
+        self.list_removals(Arc::new(list));
+        Ok(())
     }
 
     /// Number of tenant ledger handles currently retained in memory.
@@ -282,7 +305,22 @@ impl<S: EvidenceV2Store + 'static> EvidenceIntake<S> {
         if !signer_current() {
             return Err(EvidencePersistenceError::SignerRetired);
         }
+        let erasure = submission.wire.content.kind == TransitionKind::Erasure;
         let admitted = ledger.submit_transition_signed(submission, signer).await;
+        // Also after a refusal: the erasure can be stored with only its cleanup pending.
+        if erasure
+            && let Some(removals) = self.removals.get()
+            && (admitted.is_ok() || !ledger.is_poisoned())
+            && let Some(transition) = ledger.stored_erasure(&transition_id).await?
+        {
+            removals
+                .append(Removal::Erasure {
+                    tenant_id: tenant.clone(),
+                    transition: Box::new(transition),
+                })
+                .await
+                .map_err(|_| EvidencePersistenceError::RemovalNotListed)?;
+        }
         if ledger.is_poisoned() {
             *held = HeldLedger::Closed;
         }
@@ -295,6 +333,43 @@ impl<S: EvidenceV2Store + 'static> EvidenceIntake<S> {
             lifecycle_status: admitted.status,
             ingested_at_unix_seconds: admitted.ingested_at_unix_seconds,
         })
+    }
+
+    /// Apply a listed erasure again if this store still holds the record's content. `None` when
+    /// the store does not hold that record.
+    pub(crate) async fn reapply_erasure(
+        &self,
+        tenant: &TenantId,
+        erasure: &StoredErasure,
+    ) -> Result<Option<bool>, EvidencePersistenceError> {
+        match erasure_is_missing(self.store.as_ref(), tenant, erasure).await? {
+            None => return Ok(None),
+            Some(false) => return Ok(Some(false)),
+            Some(true) => {}
+        }
+        let slot = self.slot(tenant);
+        let mut held = slot.lock().await;
+        let ledger = self.usable(&mut held, tenant).await?;
+        let applied = ledger.reapply_erasure(erasure).await;
+        if ledger.is_poisoned() {
+            *held = HeldLedger::Closed;
+        }
+        Ok(applied?.then_some(true))
+    }
+
+    /// The tenant's stored erasures that `listed` does not know.
+    pub(crate) async fn unlisted_erasures(
+        &self,
+        tenant: &TenantId,
+        listed: impl Fn(&str) -> bool,
+    ) -> Result<Vec<StoredErasure>, EvidencePersistenceError> {
+        match &self.keys {
+            Some(keys) if keys.has_attestation_secret() => {
+                unlisted_erasures(self.store.as_ref(), keys, tenant, listed).await
+            }
+            // Without evidence custody this service stored no evidence.
+            _ => Ok(Vec::new()),
+        }
     }
 
     fn slot(&self, tenant: &TenantId) -> LedgerSlot<S> {
@@ -437,7 +512,8 @@ pub(crate) fn evidence_refusal(error: EvidencePersistenceError) -> ServiceError 
         | E::UnknownContinuityGovernor
         | E::ContinuityUnavailable
         | E::InspectionRefused
-        | E::ProtectedContentMismatch => evidence_unavailable(),
+        | E::ProtectedContentMismatch
+        | E::RemovalNotListed => evidence_unavailable(),
     }
 }
 

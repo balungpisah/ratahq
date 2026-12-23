@@ -101,8 +101,8 @@
 //!   observation are unavailable, the instance still poisons and only restart settles truth;
 //!   "poisoned" therefore does not by itself prove either committed or absent.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use ratahq_store::{
     AtomicServiceOperationOutcome, AuthorityCommit, AuthoritySnapshotLimits, AuthoritySnapshotRead,
@@ -117,6 +117,7 @@ use ratahq_tenancy::{
 
 pub mod evidence;
 pub mod registration_status;
+mod removals;
 pub mod subject;
 pub mod trust;
 
@@ -243,6 +244,9 @@ pub struct PersistedService<S: Store> {
     health: PersistenceHealth,
     reads: ReadAuthorityHandle<S>,
     evidence: Arc<crate::evidence_intake::EvidenceIntake<S>>,
+    /// Where departures and erasures are listed apart from the backups, once
+    /// [`Self::settle_removals`] ran.
+    removals: Option<Arc<crate::removals::RemovalsList>>,
 }
 
 /// Immutable authority from the last acknowledged, installed durable snapshot.
@@ -2170,15 +2174,30 @@ pub enum PersistenceStatus {
 
 /// Cloneable, read-only persistence health for lock-free readiness probes.
 #[derive(Clone, Debug)]
-pub struct PersistenceHealth(Arc<AtomicU8>);
+pub struct PersistenceHealth(
+    Arc<AtomicU8>,
+    /// The removals list. A removal it could not take in poisons the service for good, so the
+    /// process stops and its next start lists that removal or refuses to open.
+    Arc<OnceLock<Arc<crate::removals::RemovalsList>>>,
+);
 
 impl PersistenceHealth {
     fn new() -> Self {
-        Self(Arc::new(AtomicU8::new(PersistenceStatus::Ready as u8)))
+        Self(
+            Arc::new(AtomicU8::new(PersistenceStatus::Ready as u8)),
+            Arc::default(),
+        )
     }
 
-    /// Observe the entire lifecycle with one atomic load.
+    fn watch_removals(&self, list: Arc<crate::removals::RemovalsList>) {
+        let _ = self.1.set(list);
+    }
+
+    /// Observe the entire lifecycle.
     pub fn status(&self) -> PersistenceStatus {
+        if self.1.get().is_some_and(|list| list.failed()) {
+            return PersistenceStatus::Poisoned;
+        }
         match self.0.load(Ordering::SeqCst) {
             0 => PersistenceStatus::Ready,
             1 => PersistenceStatus::Committing,
@@ -2561,6 +2580,7 @@ impl<S: Store> PersistedService<S> {
             health,
             reads,
             evidence,
+            removals: None,
         };
         #[cfg(any(test, feature = "authority-shadow-oracle"))]
         started.assert_authority_shadow().await;
@@ -2595,6 +2615,9 @@ impl<S: Store> PersistedService<S> {
             keys,
             clock,
         ));
+        if let Some(removals) = &self.removals {
+            self.evidence.list_removals(Arc::clone(removals));
+        }
         self.publish_read_authority();
     }
 

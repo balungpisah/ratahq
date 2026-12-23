@@ -223,6 +223,8 @@ pub enum EvidencePersistenceError {
     SignerRetired,
     #[error("a workload submission's provenance channel is consumer-declaration")]
     WorkloadChannelRefused,
+    #[error("the erasure is stored, but the removals list could not record it")]
+    RemovalNotListed,
 }
 
 impl From<EvidenceContractError> for EvidencePersistenceError {
@@ -864,6 +866,11 @@ impl EvidenceKeyRegistry {
     ) -> Result<String, EvidencePersistenceError> {
         let secret = self.attestation_secret_for(tenant_id)?;
         self.attestation_mac_with_secret(&secret, tenant_id, actor_handle, message)
+    }
+
+    /// The tenants a signer is established for.
+    pub(crate) fn signer_tenants(&self) -> impl Iterator<Item = TenantId> + '_ {
+        self.signers.keys().map(|(tenant, _)| tenant.clone())
     }
 
     /// Whether a metadata attestation secret is held, explicit or derivable for every tenant;
@@ -1659,6 +1666,21 @@ struct PersistedTransitionEntry {
     resulting_lifecycle_revision: u64,
     wire: EvidenceLifecycleTransitionWire,
     attestation_mac: String,
+}
+
+/// A stored erasure as the removals list keeps it: the authenticated transition entry.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(transparent)]
+pub(crate) struct StoredErasure(PersistedTransitionEntry);
+
+impl StoredErasure {
+    pub(crate) fn transition_id(&self) -> &str {
+        self.0.wire.content.transition_id.as_str()
+    }
+
+    pub(crate) fn target(&self) -> &EvidenceRecordRef {
+        &self.0.wire.content.target
+    }
 }
 
 /// The minimal non-reconstructing tombstone erasure leaves behind. It preserves identity
@@ -2759,7 +2781,6 @@ impl<S: EvidenceV2Store> DurableEvidenceLedger<S> {
         let tenant_id = state.tenant_id.clone();
         let application_id = state.application_id.clone();
         let delivery = DeliveryIdentity::of_transition(state, &wire.content);
-        let expected_lifecycle_revision = state.lifecycle_revision;
         let current_status = state.status;
         let content_bytes = transition_content_bytes(&wire)?;
         self.keys.verify_submission_signature(
@@ -2797,18 +2818,44 @@ impl<S: EvidenceV2Store> DurableEvidenceLedger<S> {
             None => {}
         }
         let now = self.stamp_ingestion_time()?;
+        self.store_transition(
+            wire,
+            submission.signature_hex,
+            submission.provenance,
+            AdmittedUnder::of(signer),
+            now,
+        )
+        .await
+        .map(|status| (status, DeliveryOutcome::Accepted, Some(now)))
+    }
+
+    /// Apply one authenticated transition at `now` and store it.
+    async fn store_transition(
+        &mut self,
+        wire: EvidenceLifecycleTransitionWire,
+        signature_hex: String,
+        provenance: EvidenceProvenance,
+        admitted_under: AdmittedUnder,
+        now: u64,
+    ) -> Result<LifecycleStatus, EvidencePersistenceError> {
+        let state = self.view.record_state(&wire.content.target).ok_or(
+            EvidencePersistenceError::Contract(EvidenceContractError::UnknownRecord),
+        )?;
+        let tenant_id = state.tenant_id.clone();
+        let application_id = state.application_id.clone();
+        let expected_lifecycle_revision = state.lifecycle_revision;
         let mut probe = self.view.clone();
-        let next = probe.apply_transition_under(wire.clone(), now, signer.authority())?;
+        let next = probe.apply_transition_under(wire.clone(), now, admitted_under.authority())?;
         let resulting_lifecycle_revision = probe
             .lifecycle_revision(&wire.content.target)
             .ok_or(EvidencePersistenceError::LedgerViewDiverged)?;
         let mut entry = PersistedTransitionEntry {
             schema_version: EVIDENCE_TRANSITION_ENTRY_SCHEMA.to_owned(),
-            admitted_under: AdmittedUnder::of(signer),
+            admitted_under,
             application_id,
             ingested_at_unix_seconds: now,
-            signature_hex: submission.signature_hex,
-            provenance: submission.provenance,
+            signature_hex,
+            provenance,
             expected_lifecycle_revision,
             resulting_lifecycle_revision,
             wire: wire.clone(),
@@ -2881,7 +2928,7 @@ impl<S: EvidenceV2Store> DurableEvidenceLedger<S> {
                         if wire.content.kind == TransitionKind::Erasure {
                             self.complete_owned_erasure(&wire, now).await?;
                         }
-                        return Ok((status, DeliveryOutcome::Accepted, Some(now)));
+                        return Ok(status);
                     }
                     None => return Err(EvidencePersistenceError::LedgerPoisoned),
                 }
@@ -2914,7 +2961,7 @@ impl<S: EvidenceV2Store> DurableEvidenceLedger<S> {
                         if wire.content.kind == TransitionKind::Erasure {
                             self.complete_owned_erasure(&wire, now).await?;
                         }
-                        return Ok((status, DeliveryOutcome::Accepted, Some(now)));
+                        return Ok(status);
                     }
                     None => {
                         let (view, max_ingested_at, observed_tenant_evidence_revision) =
@@ -2944,7 +2991,7 @@ impl<S: EvidenceV2Store> DurableEvidenceLedger<S> {
         if wire.content.kind == TransitionKind::Erasure {
             self.complete_owned_erasure(&wire, now).await?;
         }
-        Ok((next, DeliveryOutcome::Accepted, Some(now)))
+        Ok(next)
     }
 
     /// Refuse, as an unknown record, any referenced record that is not a workload record of
@@ -3021,14 +3068,89 @@ impl<S: EvidenceV2Store> DurableEvidenceLedger<S> {
         &self,
         transition_id: &TransitionId,
     ) -> Result<u64, EvidencePersistenceError> {
-        let row = self
-            .store
-            .get_evidence_transition(self.tenant_id.as_str(), transition_id.as_str())
+        self.stored_transition(transition_id.as_str())
             .await?
-            .ok_or(EvidencePersistenceError::LedgerViewDiverged)?;
+            .map(|entry| entry.ingested_at_unix_seconds)
+            .ok_or(EvidencePersistenceError::LedgerViewDiverged)
+    }
+
+    async fn stored_transition(
+        &self,
+        transition_id: &str,
+    ) -> Result<Option<PersistedTransitionEntry>, EvidencePersistenceError> {
+        let Some(row) = self
+            .store
+            .get_evidence_transition(self.tenant_id.as_str(), transition_id)
+            .await?
+        else {
+            return Ok(None);
+        };
         let entry = decode_transition_entry(&row.transition_bytes)?;
         authenticate_transition_entry(&self.keys, &row, &entry)?;
-        Ok(entry.ingested_at_unix_seconds)
+        Ok(Some(entry))
+    }
+
+    /// The stored erasure `transition_id`, if the store has it.
+    pub(crate) async fn stored_erasure(
+        &self,
+        transition_id: &TransitionId,
+    ) -> Result<Option<StoredErasure>, EvidencePersistenceError> {
+        Ok(self
+            .stored_transition(transition_id.as_str())
+            .await?
+            .filter(|entry| entry.wire.content.kind == TransitionKind::Erasure)
+            .map(StoredErasure))
+    }
+
+    /// Apply an erasure again that this ledger, restored from an older backup, no longer has.
+    /// The entry must prove itself like a stored row: the service's own MAC and the signature of
+    /// its author. It is stored at its original time. `false` when the ledger does not hold the
+    /// record the erasure names.
+    pub(crate) async fn reapply_erasure(
+        &mut self,
+        erasure: &StoredErasure,
+    ) -> Result<bool, EvidencePersistenceError> {
+        self.resync_if_stale().await?;
+        let entry = &erasure.0;
+        let content = &entry.wire.content;
+        if entry.schema_version != EVIDENCE_TRANSITION_ENTRY_SCHEMA
+            || content.kind != TransitionKind::Erasure
+        {
+            return Err(corrupt(
+                "a listed erasure is not an erasure entry".to_owned(),
+            ));
+        }
+        let bytes = serde_json::to_vec(entry).map_err(serialization_error)?;
+        let row = ratahq_store::StoredEvidenceTransition {
+            tenant_id: self.tenant_id.as_str().to_owned(),
+            transition_id: content.transition_id.as_str().to_owned(),
+            target_kind: record_kind_of(&content.target).to_owned(),
+            target_id: record_id_of(&content.target),
+            transition_sha256: bytes_sha256(&bytes),
+            delivery: transition_delivery_key(self.tenant_id.as_str(), entry),
+            transition_bytes: bytes,
+        };
+        authenticate_transition_entry(&self.keys, &row, entry)?;
+        // Another record can hold the id by now; the erasure names its content.
+        let Some(state) = self.view.record_state(&content.target).filter(|state| {
+            state.content_digest == content.predecessor_digest
+                && state.application_id == entry.application_id
+        }) else {
+            return Ok(false);
+        };
+        // Opening the ledger already finished an erasure that was only half done.
+        if state.status == LifecycleStatus::Erased {
+            return Ok(true);
+        }
+        self.store_transition(
+            entry.wire.clone(),
+            entry.signature_hex.clone(),
+            entry.provenance.clone(),
+            entry.admitted_under.clone(),
+            entry.ingested_at_unix_seconds,
+        )
+        .await?;
+        Ok(true)
     }
 
     async fn retry_physical_erasure(
@@ -3574,6 +3696,57 @@ async fn load_all_evidence_transitions<S: EvidenceV2Store>(
         }
     }
     Ok(rows)
+}
+
+/// Every stored erasure of one tenant that `listed` does not know, authenticated.
+pub(crate) async fn unlisted_erasures<S: EvidenceV2Store>(
+    store: &S,
+    keys: &EvidenceKeyRegistry,
+    tenant_id: &TenantId,
+    listed: impl Fn(&str) -> bool,
+) -> Result<Vec<StoredErasure>, EvidencePersistenceError> {
+    let mut erasures = Vec::new();
+    let mut after: Option<String> = None;
+    loop {
+        let page = store
+            .evidence_transitions_page(
+                tenant_id.as_str(),
+                after.as_deref(),
+                ratahq_store::MAX_EVIDENCE_PAGE_ROWS,
+            )
+            .await?;
+        for row in &page.rows {
+            if listed(&row.transition_id) {
+                continue;
+            }
+            let entry = decode_transition_entry(&row.transition_bytes)?;
+            if entry.wire.content.kind == TransitionKind::Erasure {
+                authenticate_transition_entry(keys, row, &entry)?;
+                erasures.push(StoredErasure(entry));
+            }
+        }
+        if page.rows.len() < ratahq_store::MAX_EVIDENCE_PAGE_ROWS {
+            return Ok(erasures);
+        }
+        after = page.rows.last().map(|row| row.transition_id.clone());
+    }
+}
+
+/// Whether the store holds the erasure's record with its content still available.
+pub(crate) async fn erasure_is_missing<S: EvidenceV2Store>(
+    store: &S,
+    tenant_id: &TenantId,
+    erasure: &StoredErasure,
+) -> Result<Option<bool>, EvidencePersistenceError> {
+    let target = erasure.target();
+    Ok(store
+        .get_evidence_record(
+            tenant_id.as_str(),
+            record_kind_of(target),
+            &record_id_of(target),
+        )
+        .await?
+        .map(|row| matches!(row.payload, EvidencePayload::Available { .. })))
 }
 
 async fn load_all_evidence_deliveries<S: EvidenceV2Store>(

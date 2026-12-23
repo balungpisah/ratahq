@@ -36,8 +36,9 @@ python3 scripts/production-admission/check_evidence_packet.py --self-test >"$TES
 python3 scripts/production-admission/test_check_evidence_packet.py >"$TEST_ROOT/production-v1-tests.out" 2>&1
 python3 scripts/production-admission/test_ai_admission.py >"$TEST_ROOT/production-ai-tests.out" 2>&1
 
-# The backup script's own regressions, against a fake docker and age (Linux only, like the script).
+# The backup and removals-copy scripts' own regressions, against fake tools (Linux only, like them).
 python3 scripts/development/test_backup_postgres.py >"$TEST_ROOT/backup-tests.out" 2>&1
+python3 scripts/development/test_copy_removals.py >"$TEST_ROOT/removals-copy-tests.out" 2>&1
 
 python3 scripts/check_final_review.py review-evidence.json >"$TEST_ROOT/review.out"
 grep -Fq 'FINAL REVIEW ARTIFACT: verified' "$TEST_ROOT/review.out"

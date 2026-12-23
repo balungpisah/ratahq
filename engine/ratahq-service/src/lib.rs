@@ -106,6 +106,7 @@ pub mod evidence_persistence;
 pub mod owner_grants;
 pub mod persistence;
 pub mod reliability_derivation;
+pub mod removals;
 pub mod room_moderation_projection;
 mod sealed_bytes;
 pub mod service;

@@ -233,8 +233,8 @@ pub use provider_verify::{
 };
 pub use register::DualControlApproval;
 pub use register::{
-    CeremonyBranch, CeremonyRecord, CreateOrBindRequest, DuplicateRiskDecision, Events,
-    IDENTITY_COLLECTIONS, IdentityRegister, MergeAuthorization, MergeBindingOutcome,
+    CeremonyBranch, CeremonyRecord, CreateOrBindRequest, DepartureStage, DuplicateRiskDecision,
+    Events, IDENTITY_COLLECTIONS, IdentityRegister, MergeAuthorization, MergeBindingOutcome,
     MergeMembershipOutcome, MergeRecord, MergedBinding, MergedMembership, RegisterLoader,
     ResolutionOutcome, RetainedEvents, SplitAssignment, SplitAuthorization,
     required_membership_roles,

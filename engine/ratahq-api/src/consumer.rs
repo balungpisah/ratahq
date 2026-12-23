@@ -3040,6 +3040,7 @@ fn map_token_error(error: ServiceError) -> ApiError {
         },
         ServiceError::CustodyRefused { .. }
         | ServiceError::StartRefused { .. }
+        | ServiceError::RemovalsRefused { .. }
         | ServiceError::AuthorityRowsRefused { .. }
         | ServiceError::StateBindingInvalid { .. } => ApiError::DependencyUnavailable,
     }
@@ -3067,6 +3068,7 @@ fn map_protected_error(error: ServiceError) -> ApiError {
         | ServiceError::CheckpointReinstallFailed { .. }
         | ServiceError::DurableStateUnreadable { .. }
         | ServiceError::StartRefused { .. }
+        | ServiceError::RemovalsRefused { .. }
         | ServiceError::AuthorityRowsRefused { .. } => ApiError::DependencyUnavailable,
         ServiceError::PersistenceRetryable { .. } => ApiError::DependencyRetryable,
         // The listed identity refusals carry their registered code; every other identity

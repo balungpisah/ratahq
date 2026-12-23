@@ -1293,6 +1293,94 @@ async fn operator_and_route_share_one_intake_and_one_rebuild() {
     );
 }
 
+/// An erasure is undone by going back to an older copy of the store, and the removals list does
+/// it again. The erased record's content is gone from that copy too.
+#[tokio::test]
+async fn a_listed_erasure_is_applied_again_to_an_older_copy() {
+    let mut fixture = fixture().await;
+    let mut random = [0_u8; 8];
+    getrandom::fill(&mut random).unwrap();
+    let directory = std::env::temp_dir().join(format!("ratahq-erasures-{}", hex(&random)));
+    std::fs::create_dir(&directory).unwrap();
+    let list = directory.join("removals.jsonl");
+    fixture.service.create_removals(&list).unwrap();
+    let settled = fixture.service.settle_removals(&list).await.unwrap();
+    assert_eq!(settled, crate::removals::RemovalsSettled::default());
+
+    let (one, two) = (fixture.members[0].clone(), fixture.members[1].clone());
+    let record = submit(
+        &fixture,
+        &fixture.consumer,
+        assessment_request("erased-later", &one, &two, &key("record")),
+    )
+    .await
+    .unwrap();
+    let older = fixture.store.detached_copy_for_test();
+    let no_custody_store = older.detached_copy_for_test();
+    let erasure = transition_in(
+        CONSUMER_APPLICATION,
+        TransitionKind::Erasure,
+        "erase",
+        &one,
+        record.record.clone(),
+        &record.content_digest,
+        &key("erase"),
+        CONSUMER_SEED,
+    );
+    let erased = transition(&fixture, erasure).await.unwrap();
+    assert_eq!(erased.lifecycle_status, LifecycleStatus::Erased);
+
+    let available = |store: InMemoryStore| async move {
+        let row = store
+            .evidence_records_page(TENANT, None, 10)
+            .await
+            .unwrap()
+            .rows
+            .remove(0);
+        matches!(row.payload, ratahq_store::EvidencePayload::Available { .. })
+    };
+    assert!(!available(fixture.store.clone()).await);
+    // Without the list the older copy has the content again.
+    assert!(available(older.clone()).await);
+    let restarted = || PersistedService::start(evidence_config(true), older.clone());
+    let mut restored = restarted().await.unwrap();
+    let settled = restored.settle_removals(&list).await.unwrap();
+    assert_eq!(
+        settled,
+        crate::removals::RemovalsSettled {
+            listed: 1,
+            erasures_applied: 1,
+            ..Default::default()
+        }
+    );
+    assert!(!available(older.clone()).await);
+    // The next start finds nothing to do.
+    let settled = restarted()
+        .await
+        .unwrap()
+        .settle_removals(&list)
+        .await
+        .unwrap();
+    assert_eq!((settled.listed, settled.erasures_applied), (1, 0));
+
+    // A new list takes in what the database already holds.
+    let second = directory.join("second.jsonl");
+    let mut restarted = restarted().await.unwrap();
+    restarted.create_removals(&second).unwrap();
+    let settled = restarted.settle_removals(&second).await.unwrap();
+    assert_eq!((settled.listed, settled.appended), (1, 1));
+
+    // Without evidence custody the erasure cannot be applied, so the start is refused.
+    let mut without = PersistedService::start(evidence_config(false), no_custody_store)
+        .await
+        .unwrap();
+    assert!(matches!(
+        without.settle_removals(&list).await,
+        Err(ServiceError::RemovalsRefused { .. })
+    ));
+    std::fs::remove_dir_all(&directory).unwrap();
+}
+
 #[tokio::test]
 async fn header_key_must_equal_the_wire_key() {
     let fixture = fixture().await;

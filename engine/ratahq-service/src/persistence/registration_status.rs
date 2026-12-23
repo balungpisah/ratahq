@@ -606,7 +606,7 @@ mod tests {
         // keeps the filing (retained until 1,000) live.
         let store = Arc::new(InMemoryStore::new_with_clock(105));
         let health_state = Arc::new(AtomicU8::new(super::super::PersistenceStatus::Ready as u8));
-        let health = super::super::PersistenceHealth(Arc::clone(&health_state));
+        let health = super::super::PersistenceHealth(Arc::clone(&health_state), Arc::default());
         let authority =
             RegistrationStatusAuthority::new(Arc::clone(&store), operator.clone(), health).clone();
 

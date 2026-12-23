@@ -1,0 +1,605 @@
+//! The removals list: a file, kept apart from the database backups, with every departure and
+//! every erasure. After a restore from an older backup it is applied again before the service
+//! opens, so a person who left stays gone and an erased record stays erased.
+//!
+//! The database stays the source. The file is a copy of what it holds: each removal is appended
+//! right after its commit, and [`crate::persistence::PersistedService::settle_removals`] brings
+//! both sides together at every start, in this order: what the file has and the database lacks is
+//! applied to the database; then what the database has and the file lacks is appended.
+//!
+//! # Format
+//!
+//! One JSON object per line. The first line names the schema and the operator. Every line carries
+//! a MAC over its content and the MAC of the line before it, under a key derived from the
+//! `authority_integrity` custody secret, so a changed, removed, reordered or foreign line refuses
+//! the whole file. Lines missing at the end cannot be told from a list that never had them;
+//! that is why the newest copy must be used.
+//!
+//! The file holds no names and no account references. A departure is a membership id and a keyed
+//! check over the person it belonged to. An erasure is the signed transition itself, which can
+//! carry the justification its author wrote.
+
+use std::{
+    collections::BTreeSet,
+    fs::{File, OpenOptions},
+    io::{self, Read, Seek, SeekFrom, Write},
+    path::Path,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+use ratahq_canonical::{encode_hex, signing_message};
+use ratahq_engine::OperatorPrincipal;
+use ratahq_identity::{DepartureStage, MembershipRecord};
+use ratahq_tenancy::domain::TenantId;
+use serde::{Deserialize, Serialize};
+use subtle::ConstantTimeEq;
+use thiserror::Error;
+
+use crate::{
+    authority_integrity::RemovalsKey, error::ServiceError, evidence_persistence::StoredErasure,
+};
+
+pub const REMOVALS_LIST_SCHEMA: &str = "ratahq-removals-list/1";
+const HEADER_DOMAIN: &str = "ratahq:removals-list:header:v1";
+const LINE_DOMAIN: &str = "ratahq:removals-list:line:v1";
+const PERSON_DOMAIN: &str = "ratahq:removals-list:person:v1";
+
+#[derive(Debug, Error)]
+pub enum RemovalsError {
+    #[error("the removals list does not exist")]
+    Missing,
+    #[error("a removals list already exists at this path")]
+    AlreadyExists,
+    #[error("the removals list belongs to another operator")]
+    OtherOperator,
+    #[error("the removals list is not valid at line {line}")]
+    Invalid { line: u64 },
+    #[error("the removals list cannot be read or written: {0}")]
+    Io(#[from] io::Error),
+    #[error("no authority_integrity custody secret is configured")]
+    KeyAbsent,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Header {
+    schema: String,
+    operator: String,
+    mac: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Line {
+    sequence: u64,
+    removal: Removal,
+    mac: String,
+}
+
+/// One removal. The set is closed: a list with another kind is refused.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+pub(crate) enum Removal {
+    Departure {
+        membership_id: String,
+        /// Ids are numbered, so after a restore another person can get the same one. This keyed
+        /// value names the person without revealing who it is.
+        person_check: String,
+        stage: DepartureStage,
+    },
+    Erasure {
+        tenant_id: TenantId,
+        transition: Box<StoredErasure>,
+    },
+}
+
+/// What makes two entries the same removal.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum RemovalId {
+    Departure(String, String, DepartureStage),
+    Erasure(TenantId, String),
+}
+
+impl Removal {
+    fn id(&self) -> RemovalId {
+        match self {
+            Self::Departure {
+                membership_id,
+                person_check,
+                stage,
+            } => RemovalId::Departure(membership_id.clone(), person_check.clone(), *stage),
+            Self::Erasure {
+                tenant_id,
+                transition,
+            } => RemovalId::Erasure(tenant_id.clone(), transition.transition_id().to_owned()),
+        }
+    }
+}
+
+/// The open list. Appends are serialized here and, between processes, by a lock on the file.
+#[derive(Debug)]
+pub struct RemovalsList {
+    key: RemovalsKey,
+    state: Mutex<State>,
+    failed: AtomicBool,
+}
+
+#[derive(Debug)]
+struct State {
+    file: File,
+    /// Everything before this offset is read and verified.
+    offset: u64,
+    next_sequence: u64,
+    last_mac: [u8; 32],
+    known: BTreeSet<RemovalId>,
+}
+
+impl RemovalsList {
+    /// Create an empty list. The file appears complete or not at all, and never replaces another.
+    pub fn create(
+        path: &Path,
+        operator: &OperatorPrincipal,
+        custody: &crate::custody::ServiceCustody,
+    ) -> Result<(), RemovalsError> {
+        let key = removals_key(custody)?;
+        let header = Header {
+            schema: REMOVALS_LIST_SCHEMA.to_owned(),
+            operator: operator.as_str().to_owned(),
+            mac: encode_hex(&header_mac(&key, operator.as_str())),
+        };
+        let mut name = path.as_os_str().to_owned();
+        name.push(".new");
+        let draft = std::path::PathBuf::from(name);
+        let mut options = OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(&draft)?;
+        file.write_all(&encode_line(&header)?)?;
+        file.sync_all()?;
+        let linked = std::fs::hard_link(&draft, path);
+        std::fs::remove_file(&draft)?;
+        match linked {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                return Err(RemovalsError::AlreadyExists);
+            }
+            linked => linked?,
+        }
+        if let Some(directory) = path.parent().filter(|path| !path.as_os_str().is_empty()) {
+            File::open(directory)?.sync_all()?;
+        }
+        Ok(())
+    }
+
+    /// Open and verify the whole list. An unfinished last line is what a crash during an append
+    /// leaves: that removal was never confirmed here, and the database still has it, so the line
+    /// is cut off.
+    pub(crate) fn open(
+        path: &Path,
+        operator: &OperatorPrincipal,
+        custody: &crate::custody::ServiceCustody,
+    ) -> Result<(Self, Vec<Removal>), RemovalsError> {
+        let key = removals_key(custody)?;
+        let file = OpenOptions::new()
+            .read(true)
+            .append(true)
+            .open(path)
+            .map_err(|error| match error.kind() {
+                io::ErrorKind::NotFound => RemovalsError::Missing,
+                _ => RemovalsError::Io(error),
+            })?;
+        let mut state = State {
+            file,
+            offset: 0,
+            next_sequence: 1,
+            last_mac: header_mac(&key, operator.as_str()),
+            known: BTreeSet::new(),
+        };
+        state.file.lock()?;
+        let read = state.read_new_lines(&key, operator.as_str());
+        state.file.unlock()?;
+        let removals = read?;
+        Ok((
+            Self {
+                key,
+                state: Mutex::new(state),
+                failed: AtomicBool::new(false),
+            },
+            removals,
+        ))
+    }
+
+    /// Append one removal and wait until it is on disk. One that is already listed is left alone.
+    pub(crate) async fn append(self: &Arc<Self>, removal: Removal) -> Result<(), RemovalsError> {
+        let list = Arc::clone(self);
+        // A blocking task runs to its end even if the caller stops waiting.
+        let appended = tokio::task::spawn_blocking(move || {
+            let result = list.append_blocking(&removal);
+            if result.is_err() {
+                list.failed.store(true, Ordering::SeqCst);
+            }
+            result
+        })
+        .await;
+        appended.unwrap_or_else(|error| {
+            self.failed.store(true, Ordering::SeqCst);
+            Err(RemovalsError::Io(io::Error::other(error)))
+        })
+    }
+
+    /// Whether an append failed. The database then holds a removal this list lacks, so the
+    /// process must stop; its next start appends it or refuses to open.
+    pub(crate) fn failed(&self) -> bool {
+        self.failed.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn len(&self) -> u64 {
+        self.state().next_sequence - 1
+    }
+
+    pub(crate) fn lists_erasure(&self, tenant: &TenantId, transition_id: &str) -> bool {
+        self.state().known.contains(&RemovalId::Erasure(
+            tenant.clone(),
+            transition_id.to_owned(),
+        ))
+    }
+
+    /// The entry of one departure.
+    pub(crate) fn departure(
+        &self,
+        membership: &MembershipRecord,
+        stage: DepartureStage,
+    ) -> Removal {
+        Removal::Departure {
+            membership_id: membership.membership_id.as_str().to_owned(),
+            person_check: self.person_check(membership),
+            stage,
+        }
+    }
+
+    /// The keyed value that ties a membership id to the person who held it.
+    pub(crate) fn person_check(&self, membership: &MembershipRecord) -> String {
+        encode_hex(&self.key.tag(&signing_message(
+            PERSON_DOMAIN,
+            [
+                membership.membership_id.as_str().as_bytes(),
+                membership.application.as_str().as_bytes(),
+                membership.subject.as_str().as_bytes(),
+            ],
+        )))
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn append_blocking(&self, removal: &Removal) -> Result<(), RemovalsError> {
+        let mut state = self.state();
+        if state.known.contains(&removal.id()) {
+            return Ok(());
+        }
+        state.file.lock()?;
+        let result = state.append_locked(&self.key, removal);
+        state.file.unlock()?;
+        result
+    }
+}
+
+impl State {
+    fn append_locked(&mut self, key: &RemovalsKey, removal: &Removal) -> Result<(), RemovalsError> {
+        // An operator command may have appended since; its lines come first in the chain.
+        self.read_new_lines(key, "")?;
+        let id = removal.id();
+        if self.known.contains(&id) {
+            return Ok(());
+        }
+        let mac = line_mac(key, &self.last_mac, self.next_sequence, removal)?;
+        let bytes = encode_line(&Line {
+            sequence: self.next_sequence,
+            removal: removal.clone(),
+            mac: encode_hex(&mac),
+        })?;
+        self.file.write_all(&bytes)?;
+        self.file.sync_data()?;
+        self.advance(bytes.len() as u64, mac, id);
+        Ok(())
+    }
+
+    fn advance(&mut self, bytes: u64, mac: [u8; 32], id: RemovalId) {
+        self.offset += bytes;
+        self.last_mac = mac;
+        self.next_sequence += 1;
+        self.known.insert(id);
+    }
+
+    /// Verify and take in every line after `offset`, the header first. The file must be locked.
+    fn read_new_lines(
+        &mut self,
+        key: &RemovalsKey,
+        operator: &str,
+    ) -> Result<Vec<Removal>, RemovalsError> {
+        if self.file.metadata()?.len() < self.offset {
+            return Err(RemovalsError::Invalid {
+                line: self.next_sequence,
+            });
+        }
+        self.file.seek(SeekFrom::Start(self.offset))?;
+        let mut bytes = Vec::new();
+        self.file.read_to_end(&mut bytes)?;
+        let complete = bytes
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+            .map_or(0, |end| end + 1);
+        let mut lines = bytes[..complete].split_inclusive(|byte| *byte == b'\n');
+        if self.offset == 0 {
+            let line = lines.next().ok_or(RemovalsError::Invalid { line: 1 })?;
+            let header: Header = decode_line(line, 1)?;
+            if header.schema != REMOVALS_LIST_SCHEMA {
+                return Err(RemovalsError::Invalid { line: 1 });
+            }
+            if header.operator != operator {
+                return Err(RemovalsError::OtherOperator);
+            }
+            if !mac_matches(&self.last_mac, &header.mac) {
+                return Err(RemovalsError::Invalid { line: 1 });
+            }
+            self.offset = line.len() as u64;
+        }
+        let mut removals = Vec::new();
+        for line in lines {
+            let number = self.next_sequence + 1;
+            let entry: Line = decode_line(line, number)?;
+            let mac = line_mac(key, &self.last_mac, self.next_sequence, &entry.removal)?;
+            if entry.sequence != self.next_sequence || !mac_matches(&mac, &entry.mac) {
+                return Err(RemovalsError::Invalid { line: number });
+            }
+            self.advance(line.len() as u64, mac, entry.removal.id());
+            removals.push(entry.removal);
+        }
+        if complete < bytes.len() {
+            self.file.set_len(self.offset)?;
+            self.file.sync_data()?;
+        }
+        Ok(removals)
+    }
+}
+
+fn removals_key(custody: &crate::custody::ServiceCustody) -> Result<RemovalsKey, RemovalsError> {
+    custody
+        .authority_integrity()
+        .map(crate::authority_integrity::AuthorityIntegrityKeys::removals_key)
+        .ok_or(RemovalsError::KeyAbsent)
+}
+
+fn header_mac(key: &RemovalsKey, operator: &str) -> [u8; 32] {
+    key.tag(&signing_message(
+        HEADER_DOMAIN,
+        [REMOVALS_LIST_SCHEMA.as_bytes(), operator.as_bytes()],
+    ))
+}
+
+fn line_mac(
+    key: &RemovalsKey,
+    previous: &[u8; 32],
+    sequence: u64,
+    removal: &Removal,
+) -> Result<[u8; 32], RemovalsError> {
+    let removal = serde_json::to_vec(removal).map_err(io::Error::from)?;
+    Ok(key.tag(&signing_message(
+        LINE_DOMAIN,
+        [
+            previous.as_slice(),
+            &sequence.to_be_bytes(),
+            removal.as_slice(),
+        ],
+    )))
+}
+
+fn mac_matches(expected: &[u8; 32], presented: &str) -> bool {
+    encode_hex(expected)
+        .as_bytes()
+        .ct_eq(presented.as_bytes())
+        .into()
+}
+
+fn encode_line<T: Serialize>(value: &T) -> Result<Vec<u8>, RemovalsError> {
+    let mut bytes = serde_json::to_vec(value).map_err(io::Error::from)?;
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+/// Decode one line, accepting only the exact bytes this release writes for it.
+fn decode_line<T: Serialize + for<'de> Deserialize<'de>>(
+    bytes: &[u8],
+    line: u64,
+) -> Result<T, RemovalsError> {
+    serde_json::from_slice::<T>(bytes)
+        .ok()
+        .filter(|value| encode_line(value).is_ok_and(|encoded| encoded == bytes))
+        .ok_or(RemovalsError::Invalid { line })
+}
+
+/// What one start did with the list.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RemovalsSettled {
+    /// Every removal in the list now.
+    pub listed: u64,
+    /// Departures and erasures the database lacked and now has.
+    pub departures_applied: u64,
+    pub erasures_applied: u64,
+    /// Removals of a membership or record this database never had, or holds as somebody else's.
+    pub not_present: u64,
+    /// Removals the database had and the list lacked.
+    pub appended: u64,
+}
+
+impl From<RemovalsError> for ServiceError {
+    fn from(error: RemovalsError) -> Self {
+        Self::RemovalsRefused {
+            detail: error.to_string(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use crate::{custody::ServiceCustody, test_fixtures::config};
+
+    /// A directory of one test, removed when the test ends.
+    struct Directory(std::path::PathBuf);
+
+    impl Directory {
+        fn new() -> Self {
+            let mut random = [0_u8; 8];
+            getrandom::fill(&mut random).unwrap();
+            let path =
+                std::env::temp_dir().join(format!("ratahq-removals-{}", encode_hex(&random)));
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+
+        fn list(&self) -> std::path::PathBuf {
+            self.0.join("removals.jsonl")
+        }
+    }
+
+    impl Drop for Directory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn custody() -> ServiceCustody {
+        ServiceCustody::establish(config().custody).unwrap()
+    }
+
+    fn operator() -> OperatorPrincipal {
+        config().operator
+    }
+
+    fn departure(number: u32) -> Removal {
+        Removal::Departure {
+            membership_id: format!("mem-{number:012}"),
+            person_check: "00".repeat(32),
+            stage: DepartureStage::Left,
+        }
+    }
+
+    fn open(path: &Path) -> Result<(Arc<RemovalsList>, usize), RemovalsError> {
+        RemovalsList::open(path, &operator(), &custody())
+            .map(|(list, removals)| (Arc::new(list), removals.len()))
+    }
+
+    /// A list with three departures, and its lines.
+    async fn three() -> (Directory, Vec<String>) {
+        let directory = Directory::new();
+        RemovalsList::create(&directory.list(), &operator(), &custody()).unwrap();
+        let (list, _) = open(&directory.list()).unwrap();
+        for number in 1..=3 {
+            list.append(departure(number)).await.unwrap();
+        }
+        let text = std::fs::read_to_string(directory.list()).unwrap();
+        let lines = text.split_inclusive('\n').map(str::to_owned).collect();
+        (directory, lines)
+    }
+
+    #[tokio::test]
+    async fn a_list_is_created_once_and_keeps_each_removal_once() {
+        let (directory, lines) = three().await;
+        assert_eq!(lines.len(), 4);
+        assert!(matches!(
+            RemovalsList::create(&directory.list(), &operator(), &custody()),
+            Err(RemovalsError::AlreadyExists)
+        ));
+        let (list, removals) = open(&directory.list()).unwrap();
+        assert_eq!((removals, list.len()), (3, 3));
+        list.append(departure(2)).await.unwrap();
+        assert_eq!(list.len(), 3);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(directory.list()).unwrap().permissions();
+            assert_eq!(mode.mode() & 0o777, 0o600);
+        }
+    }
+
+    #[tokio::test]
+    async fn two_open_handles_continue_one_chain() {
+        let (directory, _) = three().await;
+        let (one, _) = open(&directory.list()).unwrap();
+        let (two, _) = open(&directory.list()).unwrap();
+        one.append(departure(4)).await.unwrap();
+        two.append(departure(5)).await.unwrap();
+        two.append(departure(4)).await.unwrap();
+        one.append(departure(6)).await.unwrap();
+        assert_eq!(open(&directory.list()).unwrap().1, 6);
+    }
+
+    #[tokio::test]
+    async fn a_changed_missing_reordered_or_foreign_line_refuses_the_list() {
+        let (directory, lines) = three().await;
+        let [header, one, two, three] = lines.as_slice() else {
+            panic!("a header and three lines");
+        };
+        let changed = one.replace("mem-000000000001", "mem-000000000009");
+        for (text, line) in [
+            (
+                [header, &changed, two, three].map(String::as_str).concat(),
+                2,
+            ),
+            ([header, two, three].map(String::as_str).concat(), 2),
+            ([header, one, three].map(String::as_str).concat(), 3),
+            ([header, one, three, two].map(String::as_str).concat(), 3),
+            ([header, one, one].map(String::as_str).concat(), 3),
+            ([one, two].map(String::as_str).concat(), 1),
+            (String::new(), 1),
+        ] {
+            std::fs::write(directory.list(), &text).unwrap();
+            match open(&directory.list()) {
+                Err(RemovalsError::Invalid { line: refused }) => assert_eq!(refused, line),
+                other => panic!("{other:?} for {text}"),
+            }
+        }
+        std::fs::write(directory.list(), lines.concat()).unwrap();
+        let other = OperatorPrincipal::new("operator-other").unwrap();
+        assert!(matches!(
+            RemovalsList::open(&directory.list(), &other, &custody()),
+            Err(RemovalsError::OtherOperator)
+        ));
+        std::fs::remove_file(directory.list()).unwrap();
+        assert!(matches!(
+            open(&directory.list()),
+            Err(RemovalsError::Missing)
+        ));
+    }
+
+    #[tokio::test]
+    async fn an_unfinished_last_line_is_cut_off_and_the_chain_goes_on() {
+        let (directory, lines) = three().await;
+        let half = &lines[3][..lines[3].len() / 2];
+        std::fs::write(directory.list(), [&lines[..3].concat(), half].concat()).unwrap();
+        let (list, removals) = open(&directory.list()).unwrap();
+        assert_eq!(removals, 2);
+        list.append(departure(3)).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(directory.list()).unwrap(),
+            lines.concat()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_append_is_remembered() {
+        let (directory, lines) = three().await;
+        let (list, _) = open(&directory.list()).unwrap();
+        assert!(!list.failed());
+        // The file lost lines behind the open list.
+        std::fs::write(directory.list(), &lines[0]).unwrap();
+        assert!(list.append(departure(4)).await.is_err());
+        assert!(list.failed());
+    }
+}

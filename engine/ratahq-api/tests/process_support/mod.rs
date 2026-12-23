@@ -205,7 +205,7 @@ impl Fixture {
         self.assert_durable_state_absent();
     }
 
-    fn run_candidate(&self, database_url: &str) -> std::process::Output {
+    pub(crate) fn run_candidate(&self, database_url: &str) -> std::process::Output {
         Command::new(env!("CARGO_BIN_EXE_ratahq-api"))
             .arg("serve")
             .env("RATAHQ_CONFIG_PATH", &self.config)
@@ -336,6 +336,25 @@ impl Fixture {
             thread::sleep(Duration::from_millis(50));
         }
         panic!("ratahq-api did not become ready");
+    }
+
+    /// Configure the removals list beside the fixture's other files and return its path.
+    pub(crate) fn enable_removals(&self) -> PathBuf {
+        let path = self.root.join("removals.jsonl");
+        let mut config: Value = serde_json::from_slice(&fs::read(&self.config).unwrap()).unwrap();
+        config["removals_file"] = json!(path);
+        fs::write(&self.config, serde_json::to_vec(&config).unwrap()).unwrap();
+        path
+    }
+
+    pub(crate) fn removals_init(&self) -> std::process::Output {
+        Command::new(env!("CARGO_BIN_EXE_ratahq-api"))
+            .args(["removals", "init"])
+            .env("RATAHQ_CONFIG_PATH", &self.config)
+            .env("RATAHQ_DATABASE_URL", &self.database_url)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
     }
 
     /// Add evidence custody (ledger attestation secret, the consumer tenant's continuity

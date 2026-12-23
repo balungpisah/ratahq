@@ -586,7 +586,13 @@ fn process_proves_backup_restore_into_isolated_database() {
     let _guard = JOURNEY_LOCK
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    let mut source = Fixture::start("j6");
+    let mut source = Fixture::prepare("j6");
+    let source_removals = source.enable_removals();
+    source.launch();
+    assert!(
+        source_removals.is_file(),
+        "the first start creates the list"
+    );
     let manager = access_token(&source.manager_token("manager-j6"));
     assert_eq!(onboard(&source, &manager, "onboard-j6").status, 200);
     let consumer = access_token(&source.consumer_token("consumer-j6"));
@@ -693,6 +699,24 @@ fn process_proves_backup_restore_into_isolated_database() {
         now: source.now,
         child: None,
     };
+    // A database with a history and no list: the list is lost, so the service does not open.
+    let restored_removals = restored.enable_removals();
+    let refused = restored.run_candidate(&restored.database_url);
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8(refused.stderr).unwrap();
+    assert!(
+        stderr.contains("the removals list does not exist"),
+        "{stderr}"
+    );
+    assert!(!restored_removals.exists());
+    let created = restored.removals_init();
+    assert!(
+        created.status.success(),
+        "{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    assert!(!restored.removals_init().status.success());
+    fs::copy(&source_removals, &restored_removals).unwrap();
     restored.launch();
 
     let restored_consumer = access_token(&restored.consumer_token("consumer-restored-j6"));
