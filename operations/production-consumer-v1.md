@@ -258,9 +258,11 @@ under lock). `history-revision` and
 `operation-revision` refuse a rollback of the head and its rows that left newer history or
 receipts untouched (a partial restore, or tampering that does not rewrite those tables). They
 do not stop an attacker who can write `operations` or `business_history`. Migration
-`0013_integrity_macs_and_journal_pk.sql` added a MAC to every receipt and history row, checked
-when the row is read to answer a request or a replay: a missing or wrong one refuses
-(`receipt-mac`, `history-mac`). A receipt's revision stamp is outside its MAC, so such an
+`0013_integrity_macs_and_journal_pk.sql` added a MAC column to both tables. Every row written
+since then carries a MAC, checked when the row is read to answer a request or a replay: a missing
+or wrong one refuses (`receipt-mac`, `history-mac`). The migration does not fill in older rows, so
+on an upgraded database a row from before it also refuses when read; that alone is not a sign of
+tampering. A receipt's revision stamp is outside its MAC, so such an
 attacker can still lower a stamp. Commands no longer carry composite snapshot, payload or owner-grant byte budgets, and authority commits journal nothing: the `journal` table
 holds only the tenant evidence streams.
 
@@ -697,7 +699,9 @@ backup require reconciliation; they cannot be declared rolled back.
 This section concerns only the experimental contextual-orientation channel, which no consumer
 surface emits. It does not cover the live trust opinions of
 `POST /api/v1/passport/trust-opinion`: those use a different method, live since 2026-11-10 under
-the owner's [risk acceptance](../knowledge/trust/live-trust-risk-acceptance-2026-11-10.md).
+the owner's [risk acceptance](../knowledge/trust/live-trust-risk-acceptance-2026-11-10.md). That
+record describes the code of its date, before the built-in defaults; for the current rules see
+[evidence-flow trust](../knowledge/trust/evidence-flow-trust.md).
 Consumer input and local synthetic results cannot authorize the experimental channel.
 
 A future release must authenticate both the byte-exact technical advancement package frozen

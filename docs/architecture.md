@@ -219,9 +219,9 @@ boundaries:
   The history and receipt checks (`history-revision`, `operation-revision`) refuse a
   head-and-rows rollback that left newer history or receipts untouched (a partial restore, or
   tampering that does not rewrite those tables). They are not proof against an attacker who
-  can write those tables. Every receipt and history row carries a MAC under a key derived from
-  `authority_integrity`, checked when the row is read to answer a request or a replay: a
-  missing or wrong one refuses (`receipt-mac`, `history-mac`). A receipt's revision stamp is
+  can write those tables. Every receipt and history row written since migration 0013 carries a
+  MAC under a key derived from `authority_integrity`, checked when the row is read to answer a request or a replay: a
+  missing or wrong one refuses (`receipt-mac`, `history-mac`), so an older row refuses too. A receipt's revision stamp is
   outside its MAC, so such an attacker can still lower a stamp.
   Without a head, any entity row, token row, contribution record, operation receipt or
   history row refuses the start; there too the deciding probe is read last, after the
@@ -290,7 +290,8 @@ boundaries:
   start; a configured release that cannot serve answers `release-unavailable`, without
   falling back to defaults.
   [`trust_evidence.rs`](../engine/ratahq-service/src/trust_evidence.rs) maps the cut's
-  own-application Active records in the context, from currently admitted sources only, to
+  own-application Active records in the context, from currently admitted sources only, and any
+  authorized evidence from the applications the request names in `sources`, at a discount, to
   engine inputs, with control from the continuity roster; only the selected verifiers
   (outside the author's and subject's control groups) make resolutions count. One
   `AreaGraph<Interval64>` per (tenant, application, context, release digest, decay

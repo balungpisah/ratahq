@@ -4556,8 +4556,8 @@ fn refuse_history_above_head(
 /// when its history rows were deleted too.
 ///
 /// This narrows the rollback class; it is not proof against an attacker who can write the
-/// `operations` table. Each receipt carries a MAC, checked when it is read, but
-/// `service_revision` is outside it, so such an attacker can still lower a stamp.
+/// `operations` table. Each receipt written since migration 0013 carries a MAC, checked when it
+/// is read, but `service_revision` is outside it, so such an attacker can still lower a stamp.
 ///
 /// [`ratahq_store::UNVERSIONED_OPERATION_REVISION`] is reserved for receipts stored before
 /// migration 0011; no commit reaches it ([`ratahq_store::MAX_AUTHORITY_REVISION`] is one below),
