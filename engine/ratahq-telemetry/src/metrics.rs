@@ -6,6 +6,7 @@ use std::sync::atomic::AtomicU64;
 pub const BUILD_INFO: &str = "ratahq_build_info";
 pub const PROCESS_START_TIME_SECONDS: &str = "ratahq_process_start_time_seconds";
 pub const READINESS: &str = "ratahq_readiness";
+pub const ACCESS_REMAINING_SECONDS: &str = "ratahq_access_remaining_seconds";
 pub const CLOCK_DRIFT_SECONDS: &str = "ratahq_clock_drift_seconds";
 pub const CLOCK_STEPS_TOTAL: &str = "ratahq_clock_steps_total";
 pub const HTTP_REQUESTS_TOTAL: &str = "ratahq_http_requests_total";

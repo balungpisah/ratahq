@@ -611,8 +611,9 @@ defmodule RatahqConsumer.Session do
   `"standing_evidence"`, or `"safety"`), `recipient`,
   `period_starts_at_unix_seconds`, and `period_ends_at_unix_seconds`.
   Options: `:limit` (1..200), `:after_claim_id` (a `next_cursor` from a
-  previous page), `:sources` (a list of up to 8 additional application ids whose
-  same-person scopes are unioned into the read). Returns the decoded page.
+  previous page), `:sources` (a list of up to 8 application ids; until
+  sharing between applications is published, naming any application but your own
+  is refused). Returns the decoded page.
   """
   @spec projection(GenServer.server(), String.t(), map() | keyword(), keyword()) ::
           {:ok, map()} | {:error, Error.t()}
@@ -691,7 +692,8 @@ defmodule RatahqConsumer.Session do
 
   defp check_after_claim_id(id), do: {:error, Error.local({:invalid_after_claim_id, id})}
 
-  # `:sources` names additional applications whose scopes are unioned into the read. Each
+  # `:sources` names applications whose scopes the read asks for. Until sharing between
+  # applications is published, the server refuses any but the caller's own. Each
   # entry must be a canonical application id (1..128 ASCII bytes of `[A-Za-z0-9._-]`,
   # starting and ending alphanumeric), which also keeps the comma-joined wire form unambiguous.
   defp check_sources(nil), do: :ok

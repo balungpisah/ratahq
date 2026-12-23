@@ -78,7 +78,8 @@ person score or a reverse admission path for pair integers.
 
 The subject coordinate is an active application-scoped membership handle resolved by the
 service-owned IdentityRegister. Trusted operator provisioning is separate from workload
-authentication. An explicitly selected source application contributes only when that source
-registered a matching standalone owner-presentation grant for its active membership handle.
+authentication. Sharing between applications is not published: naming another application as a
+source is refused. Once it is published, a selected source application contributes only when that
+source registered a matching standalone owner-presentation grant for its active membership handle.
 Shared person continuity or a source claim's consent fields alone never widen disclosure.
 Authorization is checked again before releasing a fetched page.

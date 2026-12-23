@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ratahq:production-consumer-v1:access-response",
+  "description": "GET /access: when the calling application's access ends, and whether to ask the operator to renew it.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "result"
+  ],
+  "properties": {
+    "result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "application_id",
+        "client_id",
+        "access_ends_at_unix_seconds",
+        "renewal_due"
+      ],
+      "properties": {
+        "application_id": {
+          "$ref": "urn:ratahq:production-consumer-v1:common#/$defs/identifier"
+        },
+        "client_id": {
+          "$ref": "urn:ratahq:production-consumer-v1:common#/$defs/identifier"
+        },
+        "access_ends_at_unix_seconds": {
+          "description": "The first second at which this client's requests are refused.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "renewal_due": {
+          "description": "True during the last 60 days of access.",
+          "type": "boolean"
+        }
+      }
+    }
+  }
+}

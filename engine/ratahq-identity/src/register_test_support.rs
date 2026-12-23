@@ -268,9 +268,8 @@ impl RegisterHarness {
         self.register.create_or_bind(&provisioner(), request)
     }
 
-    /// The production path by which an existing person enters a further application:
-    /// operator provisioning joins the person, and the person links the account into that
-    /// new membership with its own capability.
+    /// A fixture for one person in two applications: the provisioning role joins the person,
+    /// and the person links the account into that new membership with its own capability.
     pub(super) fn join_existing(
         &mut self,
         who: &str,

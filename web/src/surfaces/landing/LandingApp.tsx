@@ -48,7 +48,7 @@ Integrate our Elixir/Phoenix application using \`sdk/elixir\`:
 Integrate our Rust service using \`engine/ratahq-consumer-client\`:
 1. Load our 0600 Ed25519 credential via \`Credential::from_file(path)\` and construct \`ConsumerClient\`.
 2. Call \`submit_typed_claim\`, \`submit_lifecycle_event\`, \`get_passport_projection\`, and \`submit_evidence_record\` with canonical signing (\`sign_evidence_content\`).
-3. Call \`get_trust_opinion\` and render \`abstentions\` before any numeric value; preserve \`is_platform\` and cross-application \`sources\` lineage.`,
+3. Call \`get_trust_opinion\` and render \`abstentions\` before any numeric value; preserve \`is_platform\` lineage.`,
   },
 };
 
