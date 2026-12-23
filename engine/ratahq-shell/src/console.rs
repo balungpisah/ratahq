@@ -275,6 +275,9 @@ pub struct ProcessMetrics {
     pub started_at_unix_seconds: Option<f64>,
     pub components: Vec<ComponentView>,
     pub clock_drift_seconds: Option<f64>,
+    /// The shortest time left among the exported roles, and whether the operator is one of them.
+    pub access_remaining_seconds: Option<f64>,
+    pub operator_access_known: bool,
     pub clock_steps_backward: Option<u64>,
     pub clock_steps_forward: Option<u64>,
     pub requests: Vec<RequestCount>,
@@ -1222,6 +1225,15 @@ pub fn process_metrics(samples: &[MetricSample]) -> Option<ProcessMetrics> {
                 known = true;
                 metrics.clock_drift_seconds = finite(sample.value);
             }
+            metrics::ACCESS_REMAINING_SECONDS => {
+                known = true;
+                metrics.operator_access_known |= sample.label("role") == Some("operator");
+                metrics.access_remaining_seconds = metrics
+                    .access_remaining_seconds
+                    .into_iter()
+                    .chain(finite(sample.value))
+                    .reduce(f64::min);
+            }
             metrics::CLOCK_STEPS_TOTAL => {
                 known = true;
                 match sample.label("direction") {
@@ -1433,6 +1445,10 @@ enum Eval {
     Gauge(&'static str),
     ClockStepped,
     ClockDrifting,
+    /// `ratahq_access_remaining_seconds <= seconds`, for any role
+    AccessRemaining(u32),
+    /// `absent(ratahq_access_remaining_seconds{role="operator"})`
+    OperatorAccessUnknown,
     EdgeNotReady,
     /// `increase(<selector>[window]) > 0`
     Increase {
@@ -1469,6 +1485,7 @@ const RUNBOOK_DATABASE: &str =
     "operations/production-consumer-v1.md#database-preparation-and-least-privilege";
 const RUNBOOK_INCIDENT: &str =
     "operations/production-consumer-v1.md#conflict-poison-and-incident-response";
+const RUNBOOK_ACCESS: &str = "operations/production-consumer-v1.md#when-access-is-about-to-end";
 const RUNBOOK_ROTATION: &str = "operations/production-consumer-v1.md#rotation-and-revocation";
 
 /// Mirror of `deploy/observability/alerts.yaml` plus the shell-only edge rule.
@@ -1520,6 +1537,38 @@ pub static RULES: &[Rule] = &[
         runbook: None,
         for_duration: Duration::from_secs(300),
         eval: Eval::ClockDrifting,
+    },
+    Rule {
+        id: "RataHQAccessEnding",
+        severity: "warn",
+        summary: "Operator or adjudicator access ends within 60 days",
+        runbook: Some(RUNBOOK_ACCESS),
+        for_duration: Duration::ZERO,
+        eval: Eval::AccessRemaining(5_184_000),
+    },
+    Rule {
+        id: "RataHQAccessEndingSoon",
+        severity: "page",
+        summary: "Operator or adjudicator access ends within 14 days",
+        runbook: Some(RUNBOOK_ACCESS),
+        for_duration: Duration::ZERO,
+        eval: Eval::AccessRemaining(1_209_600),
+    },
+    Rule {
+        id: "RataHQAccessEnded",
+        severity: "page",
+        summary: "Operator or adjudicator access has ended",
+        runbook: Some(RUNBOOK_ACCESS),
+        for_duration: Duration::ZERO,
+        eval: Eval::AccessRemaining(0),
+    },
+    Rule {
+        id: "RataHQOperatorAccessUnknown",
+        severity: "page",
+        summary: "The end of the operator's access is not reported",
+        runbook: Some(RUNBOOK_ACCESS),
+        for_duration: Duration::from_secs(600),
+        eval: Eval::OperatorAccessUnknown,
     },
     Rule {
         id: "ShellEdgeNotReady",
@@ -1742,6 +1791,13 @@ pub fn evaluate_alerts(
                 Eval::ClockDrifting => metrics
                     .and_then(|m| m.clock_drift_seconds)
                     .map_or("unknown", |drift| firing(drift.abs() > CLOCK_DRIFT_SECONDS)),
+                Eval::AccessRemaining(limit) => metrics
+                    .and_then(|m| m.access_remaining_seconds)
+                    .map_or("unknown", |left| firing(left <= f64::from(limit))),
+                // Like `absent()`, a failed scrape counts as missing.
+                Eval::OperatorAccessUnknown => {
+                    firing(!metrics.is_some_and(|m| m.operator_access_known))
+                }
                 Eval::EdgeNotReady => firing(
                     probes
                         .iter()
@@ -1861,6 +1917,41 @@ ratahq_http_request_duration_seconds_count{route="/slow"} 10
     fn unknown_text_is_unparseable() {
         assert!(process_metrics(&parse_prometheus("other_metric 1\n")).is_none());
         assert!(process_metrics(&parse_prometheus("<html>nope</html>")).is_none());
+    }
+
+    #[test]
+    fn access_alerts_follow_the_shortest_time_left() {
+        let states = |text: &str| -> Vec<&'static str> {
+            let metrics = process_metrics(&parse_prometheus(&format!("{REALISTIC}{text}")));
+            let states: HashMap<_, _> = evaluate_alerts(&[], &Ok(metrics.unwrap()))
+                .into_iter()
+                .map(|(rule, state)| (rule.id, state))
+                .collect();
+            [
+                "RataHQAccessEnding",
+                "RataHQAccessEndingSoon",
+                "RataHQAccessEnded",
+                "RataHQOperatorAccessUnknown",
+            ]
+            .map(|id| states[id])
+            .to_vec()
+        };
+        let operator = |days: i64| {
+            format!(
+                "ratahq_access_remaining_seconds{{role=\"operator\"}} {}\n",
+                days * 86_400
+            )
+        };
+        assert_eq!(states(&operator(61)), ["ok", "ok", "ok", "ok"]);
+        assert_eq!(states(&operator(60)), ["firing", "ok", "ok", "ok"]);
+        assert_eq!(states(&operator(14)), ["firing", "firing", "ok", "ok"]);
+        assert_eq!(states(&operator(0)), ["firing", "firing", "firing", "ok"]);
+        assert_eq!(states(""), ["unknown", "unknown", "unknown", "firing"]);
+        let adjudicator = "ratahq_access_remaining_seconds{role=\"adjudicator\"} 5\n";
+        assert_eq!(
+            states(&format!("{}{adjudicator}", operator(300))),
+            ["firing", "firing", "ok", "ok"]
+        );
     }
 
     #[test]
@@ -2053,6 +2144,12 @@ ratahq_http_request_duration_seconds_count{route="/slow"} 10
                  (rate(ratahq_http_request_duration_seconds_bucket[{}]))) > {SLOW_REQUEST_SECONDS}",
                 promql_window(window)
             ),
+            Eval::AccessRemaining(limit) => {
+                format!("ratahq_access_remaining_seconds <= {limit}")
+            }
+            Eval::OperatorAccessUnknown => {
+                "absent(ratahq_access_remaining_seconds{role=\"operator\"})".to_owned()
+            }
             Eval::EdgeNotReady => return None,
         })
     }
