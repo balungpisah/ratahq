@@ -61,11 +61,12 @@ export function createStandInApi(contract, meStatic) {
     service_revision: 1,
     event_position: 1,
   });
-  const history = (workload) => ({
-    events: [event(workload)],
-    next_cursor: null,
+  // A page may be empty; the one after the first is, so every control keeps its own name.
+  const history = (workload, cursor) => ({
+    events: cursor ? [] : [event(workload)],
+    next_cursor: cursor ? null : "cursor-1",
     upper_revision: 1,
-    has_more: false,
+    has_more: !cursor,
   });
   const registration = {
     request_id: hex("1", 64),
@@ -142,7 +143,7 @@ export function createStandInApi(contract, meStatic) {
       scope: ["contribution-read"],
     }),
     // Operator console
-    getManagementBusinessHistory: () => history(false),
+    getManagementBusinessHistory: ({ query }) => history(false, query.get("cursor")),
     getManagementBusinessHistoryDetail: () => ({ event: event(false), detail: { label: "claim" } }),
     getManagementClientInventory: () => ({
       observed_at_unix_seconds: now(),
@@ -264,7 +265,7 @@ export function createStandInApi(contract, meStatic) {
     getEvidencePlatformHandle: () => contract.fixture("platform-handle-response"),
     submitEvidenceRecord: () => contract.fixture("evidence-record-response"),
     submitEvidenceTransition: () => contract.fixture("evidence-transition-response"),
-    getConsumerBusinessHistory: () => history(true),
+    getConsumerBusinessHistory: ({ body }) => history(true, body.cursor),
     getConsumerBusinessHistoryDetail: () => ({ event: event(true), detail: { label: "claim" } }),
     // The person's page
     getSubjectSession: () =>

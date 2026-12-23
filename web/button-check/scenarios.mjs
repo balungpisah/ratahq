@@ -140,7 +140,9 @@ async function consumer({ open, contract, credential }) {
     const { record, signature_hex: _signature, ...draft } = contract.fixture(
       `evidence-record-request${fixtures[kind]}`,
     );
-    await page.fill("Evidence record draft JSON", json({ content: record.wire.content, ...draft }));
+    // A person may write the members in any order.
+    const content = Object.fromEntries(Object.entries(record.wire.content).reverse());
+    await page.fill("Evidence record draft JSON", json({ content, ...draft }));
     await page.press("Sign & submit evidence record", ["POST /consumer/evidence/records"]);
   }
   const { transition, provenance } = contract.fixture("evidence-transition-request");
@@ -191,6 +193,7 @@ async function consumer({ open, contract, credential }) {
 
   await page.tab("History & Reconcile");
   await page.press("Load business history", ["POST /consumer/history"]);
+  await page.press("Load more history", ["POST /consumer/history"]);
   await page.press(`Inspect ${EVENT.slice(0, 8)}`, ["POST /consumer/history/detail"]);
   await page.press("Load event detail", ["POST /consumer/history/detail"]);
   await page.tab("Claims & Lifecycle");
@@ -261,6 +264,7 @@ async function operator({ open, operatorSecret, repoRoot, api }) {
 
   await page.tab("Ledger & Disputes");
   await page.press("Load operator history", ["GET /operator/history"]);
+  await page.press("Load more history", ["GET /operator/history"]);
   await page.press(`Detail ${EVENT.slice(0, 8)}`, ["GET /operator/history/*"]);
   await page.fill("Application ID", "app-alpha");
   await page.fill("Claim ID", "claim-1");
@@ -270,7 +274,7 @@ async function operator({ open, operatorSecret, repoRoot, api }) {
 
   await page.tab("Identity & Recovery");
   await page.press("Check adjudicator status", ["GET /operator/identity"]);
-  await page.fill("Subject / membership handle", "subject-demo-alex");
+  await page.fill("Canonical person ID", "subject-demo-alex");
   await page.fill("Reason class", "same-human-evidence");
   await page.press("Look up person", ["GET /operator/identity/persons/*"]);
   await page.press("Complete recovery", ["POST /operator/identity/persons/*/recovery/complete"]);

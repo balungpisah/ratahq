@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { SurfaceNav } from "../../components/SurfaceNav";
 import { AgentStatusPill } from "../../lib/agent-bridge";
-import { apiFetch, formatProblemSummary } from "../../lib/api";
-import { newIdempotencyKey } from "../../crypto/signing";
+import { type ApiResponse, apiFetch, formatProblemSummary } from "../../lib/api";
+import { usePendingWrites } from "../../lib/pending-write";
 import {
   Badge,
   Button,
@@ -188,6 +188,7 @@ const PAYLOAD_DIGEST = /^sha256:[0-9a-f]{64}$/;
 export function OperatorApp() {
   const [csrfToken, setCsrfToken] = useState<string | null>(null);
   const [unlocked, setUnlocked] = useState(false);
+  const [ssoAvailable, setSsoAvailable] = useState(false);
   const [secretInput, setSecretInput] = useState("");
   const [authNotice, setAuthNotice] = useState<{
     tone: "info" | "ok" | "warn" | "danger";
@@ -217,6 +218,7 @@ export function OperatorApp() {
   // Tab 3: Ledger & Disputes
   const [historyRows, setHistoryRows] = useState<Array<Record<string, unknown>>>([]);
   const [historyDetail, setHistoryDetail] = useState<unknown>(null);
+  const [historyCursor, setHistoryCursor] = useState<string | null>(null);
   const [disputeAppId, setDisputeAppId] = useState("");
   const [disputeClaimId, setDisputeClaimId] = useState("");
   const [disputeResult, setDisputeResult] = useState<unknown>(null);
@@ -241,6 +243,8 @@ export function OperatorApp() {
   const [proposalJson, setProposalJson] = useState("");
   const [shadowDiffReport, setShadowDiffReport] = useState<ShadowDiffReport | null>(null);
 
+  const writes = usePendingWrites();
+
   const checkSession = useCallback(async () => {
     const res = await apiFetch<{ csrf_token?: string; authenticated?: boolean }>(
       "/operator/session",
@@ -251,6 +255,7 @@ export function OperatorApp() {
     } else {
       setCsrfToken(null);
       setUnlocked(false);
+      setSsoAvailable(res.problem?.sso_available === true);
     }
   }, []);
 
@@ -275,38 +280,52 @@ export function OperatorApp() {
   };
 
   const handleLogout = async () => {
-    await apiFetch("/operator/session", { method: "DELETE" });
-    setCsrfToken(null);
-    setUnlocked(false);
+    const res = await apiFetch("/operator/session", { method: "DELETE" });
+    if (!res.ok) {
+      setAuthNotice({ tone: "danger", text: formatProblemSummary(res) });
+      return;
+    }
+    await checkSession();
     setAuthNotice({ tone: "info", text: "Operator session closed." });
+  };
+
+  /** The answer's data, or its problem shown; a refused session brings the sign-in form back. */
+  const opAnswer = async <T,>(res: ApiResponse<T>): Promise<T | null> => {
+    setBusy(false);
+    if (res.ok) return res.data;
+    setErrorMsg(formatProblemSummary(res));
+    if (res.status === 401) await checkSession();
+    return null;
   };
 
   const opGet = async <T = unknown>(path: string): Promise<T | null> => {
     setBusy(true);
     setErrorMsg("");
-    const res = await apiFetch<T>(path);
-    setBusy(false);
-    if (!res.ok) {
-      setErrorMsg(formatProblemSummary(res));
-      return null;
-    }
-    return res.data;
+    return opAnswer(await apiFetch<T>(path));
   };
 
-  const opPost = async <T = unknown>(path: string, body: unknown): Promise<T | null> => {
+  const postOperator = <T,>(path: string, body: unknown) => {
     setBusy(true);
     setErrorMsg("");
-    const res = await apiFetch<T>(path, {
-      method: "POST",
-      body,
-      csrfToken: csrfToken ?? undefined,
+    return apiFetch<T>(path, { method: "POST", body, csrfToken: csrfToken ?? undefined });
+  };
+
+  const opPost = async <T = unknown>(path: string, body: unknown): Promise<T | null> =>
+    opAnswer(await postOperator<T>(path, body));
+
+  /**
+   * A write whose answer was lost is repeated under the same key when it is pressed again. A
+   * `dated` one also repeats its creation time, which the service counts as part of the request.
+   */
+  const opWrite = async (path: string, input: Record<string, unknown>, dated = false) => {
+    const write = writes.begin(path, input);
+    const res = await postOperator<unknown>(path, {
+      ...input,
+      idempotency_key: write.key,
+      ...(dated ? { created_at_unix_seconds: write.createdAtUnixSeconds } : {}),
     });
-    setBusy(false);
-    if (!res.ok) {
-      setErrorMsg(formatProblemSummary(res));
-      return null;
-    }
-    return res.data;
+    writes.settle(path, res);
+    return opAnswer(res);
   };
 
   const refreshOverview = async () => {
@@ -334,8 +353,7 @@ export function OperatorApp() {
   };
 
   const handleDecideRegistration = async (requestId: string, decision: "approve" | "refuse") => {
-    const res = await opPost(`/operator/registration-requests/${encodeURIComponent(requestId)}/${decision}`, {
-      idempotency_key: newIdempotencyKey(),
+    const res = await opWrite(`/operator/registration-requests/${encodeURIComponent(requestId)}/${decision}`, {
       reason: decisionReason.trim() || undefined,
     });
     if (res) {
@@ -346,9 +364,8 @@ export function OperatorApp() {
 
   const handleOnboardApp = async () => {
     if (!onboardAppId.trim()) return;
-    const res = await opPost("/operator/applications", {
+    const res = await opWrite("/operator/applications", {
       application_id: onboardAppId.trim(),
-      idempotency_key: newIdempotencyKey(),
     });
     if (res) {
       setOnboardAppId("");
@@ -362,19 +379,18 @@ export function OperatorApp() {
 
   const handleClientLifecycle = async () => {
     if (!lifecycleClient) return;
-    const res = await opPost(
+    const res = await opWrite(
       `/operator/clients/${encodeURIComponent(lifecycleClientId.trim())}/lifecycle`,
       {
         action: lifecycleAction,
-        created_at_unix_seconds: Math.floor(Date.now() / 1000),
         expected_client_epoch: lifecycleClient.client_epoch,
         expected_key_epoch: lifecycleClient.key_epoch,
         expected_grant_epoch: lifecycleClient.grant_epoch,
         ...(lifecycleAction === "rotate-key"
           ? { key_id: lifecycleKeyId.trim(), verifying_key: lifecycleVerifyingKey.trim() }
           : {}),
-        idempotency_key: newIdempotencyKey(),
       },
+      true,
     );
     if (res) {
       setAuthNotice({ tone: "ok", text: `Client lifecycle action (${lifecycleAction}) submitted.` });
@@ -405,11 +421,11 @@ export function OperatorApp() {
   const handleDecideProposal = async (decision: "approve" | "refuse") => {
     const digest = expectedDigest.trim();
     if (decision === "approve" && !PAYLOAD_DIGEST.test(digest)) return;
-    const res = await opPost(`${proposalPath}/${decision}`, {
-      idempotency_key: newIdempotencyKey(),
-      reason_class: reasonClass.trim(),
-      expected_payload_digest: digest || undefined,
-    });
+    const res = await opWrite(
+      `${proposalPath}/${decision}`,
+      { reason_class: reasonClass.trim(), expected_payload_digest: digest || undefined },
+      true,
+    );
     if (res) setIdentityOutput(res);
   };
 
@@ -420,9 +436,16 @@ export function OperatorApp() {
     if (res) setCheckedOp(res);
   };
 
-  const handleLoadHistory = async () => {
-    const res = await opGet<{ events?: Array<Record<string, unknown>> }>("/operator/history");
-    if (res) setHistoryRows(res.events ?? []);
+  /** Loads the first page, or the page after `cursor` below the rows already shown. */
+  const handleLoadHistory = async (cursor?: string) => {
+    const res = await opGet<{
+      events?: Array<Record<string, unknown>>;
+      next_cursor?: string | null;
+    }>(`/operator/history${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ""}`);
+    if (!res) return;
+    const events = res.events ?? [];
+    setHistoryRows((rows) => (cursor ? [...rows, ...events] : events));
+    setHistoryCursor(res.next_cursor ?? null);
   };
 
   const handleInspectDispute = async () => {
@@ -518,9 +541,11 @@ export function OperatorApp() {
               <Button variant="primary" onPress={() => void handleSecretLogin()}>
                 Unlock operator session
               </Button>
-              <a className="btn" href="/operator/oidc/login">
-                Sign in with OIDC
-              </a>
+              {ssoAvailable ? (
+                <a className="btn" href="/operator/oidc/login">
+                  Sign in with OIDC
+                </a>
+              ) : null}
             </div>
           ) : (
             <div className="row-between">
@@ -783,6 +808,17 @@ export function OperatorApp() {
                   })}
                 </div>
               ) : null}
+              {historyCursor ? (
+                <div>
+                  <Button
+                    size="sm"
+                    disabled={busy}
+                    onPress={() => void handleLoadHistory(historyCursor)}
+                  >
+                    Load more history
+                  </Button>
+                </div>
+              ) : null}
               {historyDetail ? <pre>{JSON.stringify(historyDetail, null, 2)}</pre> : null}
 
               <div className="card-subtle stack-sm">
@@ -838,7 +874,7 @@ export function OperatorApp() {
                 <div className="card-subtle stack-sm">
                   <h3 className="card-title">Person Lookup &amp; Recovery Completion</h3>
                   <Field>
-                    <FieldLabel>Subject / membership handle</FieldLabel>
+                    <FieldLabel>Canonical person ID</FieldLabel>
                     <Input value={personSubject} onValueChange={setPersonSubject} />
                   </Field>
                   <div className="row">
@@ -860,12 +896,10 @@ export function OperatorApp() {
                       disabled={busy || !personSubject.trim() || !reasonClass.trim()}
                       data-agent-confirm="Completes identity recovery for this person after quarantine"
                       onPress={async () => {
-                        const res = await opPost(
+                        const res = await opWrite(
                           `/operator/identity/persons/${encodeURIComponent(personSubject.trim())}/recovery/complete`,
-                          {
-                            idempotency_key: newIdempotencyKey(),
-                            reason_class: reasonClass.trim(),
-                          },
+                          { reason_class: reasonClass.trim() },
+                          true,
                         );
                         if (res) setIdentityOutput(res);
                       }}

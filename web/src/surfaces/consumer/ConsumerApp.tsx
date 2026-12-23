@@ -1,10 +1,11 @@
 import React, { useState } from "react";
 import { SurfaceNav } from "../../components/SurfaceNav";
 import { AgentStatusPill } from "../../lib/agent-bridge";
-import { apiFetch, formatProblemSummary } from "../../lib/api";
+import { type ApiResponse, apiFetch, formatProblemSummary } from "../../lib/api";
+import { usePendingWrites } from "../../lib/pending-write";
+import { wholeNumber } from "../../lib/whole-number";
 import {
   base64urlDecode,
-  newIdempotencyKey,
   signCanonicalEvidenceRecord,
   signCanonicalEvidenceTransition,
   signClientAssertion,
@@ -218,7 +219,7 @@ export function ConsumerApp() {
   const [platformHandle, setPlatformHandle] = useState<string | null>(null);
   const [evidenceKind, setEvidenceKind] = useState("event");
   const [evidenceDraftJson, setEvidenceDraftJson] = useState(
-    '{\n  "content": {},\n  "provenance": {},\n  "authority": {},\n  "protected_references": []\n}',
+    '{\n  "content": {},\n  "provenance": {},\n  "authority": {},\n  "protected_references": [],\n  "retention": "retained-until-expiry"\n}',
   );
   const [transitionDraftJson, setTransitionDraftJson] = useState(
     '{\n  "content": {},\n  "provenance": {}\n}',
@@ -252,7 +253,10 @@ export function ConsumerApp() {
   const [historyRows, setHistoryRows] = useState<Array<Record<string, unknown>>>([]);
   const [historyDetail, setHistoryDetail] = useState<unknown>(null);
 
+  const [historyCursor, setHistoryCursor] = useState<string | null>(null);
+
   const [lastError, setLastError] = useState("");
+  const writes = usePendingWrites();
 
   const signFreshAssertion = async (cred: UnlockedCredential) =>
     signClientAssertion({
@@ -286,7 +290,17 @@ export function ConsumerApp() {
         throw new Error("Credential seed must be exactly 32 bytes.");
       }
       const cfgRes = await apiFetch<{ token_audience?: string }>("/consumer/config");
-      const audience = cfgRes.data?.token_audience || "https://ratahq.internal/api/v1/token";
+      const audience = cfgRes.data?.token_audience;
+      if (!audience) {
+        seed.fill(0);
+        setUnlockNotice({
+          tone: "danger",
+          text: cfgRes.ok
+            ? "This console did not name the token audience to sign for."
+            : formatProblemSummary(cfgRes),
+        });
+        return;
+      }
       const assertion = await signClientAssertion({
         clientId: parsed.client_id,
         keyId: parsed.key_id,
@@ -337,6 +351,7 @@ export function ConsumerApp() {
   const callConsumer = async <T = unknown>(
     path: string,
     extra: Record<string, unknown>,
+    onAnswer?: (res: ApiResponse<unknown>) => void,
   ): Promise<T | null> => {
     if (!credential) {
       setLastError("Unlock an approved workload credential first.");
@@ -354,6 +369,7 @@ export function ConsumerApp() {
           ...extra,
         },
       });
+      onAnswer?.(res);
       if (!res.ok) {
         setLastError(formatProblemSummary(res));
         return null;
@@ -367,32 +383,49 @@ export function ConsumerApp() {
     }
   };
 
+  /** A write whose answer was lost is repeated under the same key when it is pressed again. */
+  const writeConsumer = (path: string, input: Record<string, unknown>) => {
+    const { key } = writes.begin(path, [credential?.clientId, input]);
+    return callConsumer(path, { ...input, idempotency_key: key }, (res) =>
+      writes.settle(path, res),
+    );
+  };
+
+  /** What the person typed as JSON, or a message naming the field. */
+  const parseJson = (text: string, field: string) => {
+    try {
+      return JSON.parse(text);
+    } catch {
+      throw new Error(`${field} JSON is invalid.`);
+    }
+  };
+
+  /** Shows why a request could not be built from what was typed. */
+  const reportInput = (err: unknown) =>
+    setLastError(err instanceof Error ? err.message : "The request could not be built.");
+
   const handleSubmitClaim = async () => {
     try {
-      const claim = JSON.parse(claimJson);
-      const data = await callConsumer("/consumer/typed-claims", {
-        claim,
-        expected_participation_epoch: Number.parseInt(claimEpoch, 10) || 1,
+      const data = await writeConsumer("/consumer/typed-claims", {
+        claim: parseJson(claimJson, "Claim"),
+        expected_participation_epoch: wholeNumber(claimEpoch, "Expected participation epoch", 1),
         owner_presentation_grant_id: claimGrant.trim(),
-        idempotency_key: newIdempotencyKey(),
       });
       if (data) setClaimOutput(data);
-    } catch {
-      setLastError("Claim JSON is invalid.");
+    } catch (err) {
+      reportInput(err);
     }
   };
 
   const handleSubmitLifecycle = async () => {
     try {
-      const event = JSON.parse(lifecycleJson);
-      const data = await callConsumer("/consumer/lifecycle-events", {
-        event,
-        expected_participation_epoch: Number.parseInt(claimEpoch, 10) || 1,
-        idempotency_key: newIdempotencyKey(),
+      const data = await writeConsumer("/consumer/lifecycle-events", {
+        event: parseJson(lifecycleJson, "Lifecycle"),
+        expected_participation_epoch: wholeNumber(claimEpoch, "Expected participation epoch", 1),
       });
       if (data) setClaimOutput(data);
-    } catch {
-      setLastError("Lifecycle JSON is invalid.");
+    } catch (err) {
+      reportInput(err);
     }
   };
 
@@ -435,7 +468,7 @@ export function ConsumerApp() {
                 protected_references: Array.isArray(draft.protected_references)
                   ? draft.protected_references
                   : [],
-                retention: draft.retention as Record<string, unknown> | undefined,
+                retention: draft.retention as string | undefined,
               },
               credential.seed,
             );
@@ -470,62 +503,76 @@ export function ConsumerApp() {
     }
   };
 
+  // An answer belongs to the question it was given for, so it goes when the next one is asked.
+  const forgetPassportAnswers = () => {
+    setPassportOutput(null);
+    setTrustOpinionData(null);
+  };
+
   const handleQueryProjection = async () => {
-    const data = await callConsumer("/consumer/projection", {
-      subject: passportSubject.trim(),
-      owner_presentation_grant_id: passportGrant.trim(),
-      purpose: passportPurpose,
-      recipient: passportRecipient.trim(),
-      period_starts_at_unix_seconds: Number.parseInt(passportStart, 10) || 0,
-      period_ends_at_unix_seconds: Number.parseInt(passportEnd, 10) || 0,
-    });
-    if (data) setPassportOutput(data);
+    forgetPassportAnswers();
+    try {
+      const data = await callConsumer("/consumer/projection", {
+        subject: passportSubject.trim(),
+        owner_presentation_grant_id: passportGrant.trim(),
+        purpose: passportPurpose,
+        recipient: passportRecipient.trim(),
+        period_starts_at_unix_seconds: wholeNumber(passportStart, "Period start"),
+        period_ends_at_unix_seconds: wholeNumber(passportEnd, "Period end"),
+      });
+      if (data) setPassportOutput(data);
+    } catch (err) {
+      reportInput(err);
+    }
   };
 
   const handleRegisterGrant = async () => {
     try {
-      const body = JSON.parse(grantBodyJson);
-      const data = await callConsumer("/consumer/passport/grants", {
+      const data = await writeConsumer("/consumer/passport/grants", {
         owner_presentation_grant_id: passportGrant.trim(),
-        body,
-        idempotency_key: newIdempotencyKey(),
+        body: parseJson(grantBodyJson, "Grant body"),
       });
       if (data) setPassportOutput(data);
-    } catch {
-      setLastError("Grant body JSON is invalid.");
+    } catch (err) {
+      reportInput(err);
     }
   };
 
   const handleQueryTrustOpinion = async () => {
-    const request: Record<string, unknown> = {
-      subject: passportSubject.trim(),
-      context_id: opinionContextId.trim(),
-      view: opinionView,
-      owner_presentation_grant_id: passportGrant.trim(),
-      purpose: passportPurpose,
-      recipient: passportRecipient.trim(),
-      period: {
-        starts_at_unix_seconds: Number.parseInt(passportStart, 10) || 0,
-        ends_at_unix_seconds: Number.parseInt(passportEnd, 10) || 0,
-      },
-      explain: true,
-    };
-    if (opinionView === "personal" && opinionViewer.trim()) {
-      request.viewer = opinionViewer.trim();
-    }
-    const data = await callConsumer<{ result?: TrustOpinionResult }>("/consumer/passport/trust-opinion", {
-      request,
-    });
-    if (data) {
-      setTrustOpinionData(data);
-      setPassportOutput(data);
+    forgetPassportAnswers();
+    try {
+      const request: Record<string, unknown> = {
+        subject: passportSubject.trim(),
+        context_id: opinionContextId.trim(),
+        view: opinionView,
+        owner_presentation_grant_id: passportGrant.trim(),
+        purpose: passportPurpose,
+        recipient: passportRecipient.trim(),
+        period: {
+          starts_at_unix_seconds: wholeNumber(passportStart, "Period start"),
+          ends_at_unix_seconds: wholeNumber(passportEnd, "Period end"),
+        },
+        explain: true,
+      };
+      if (opinionView === "personal" && opinionViewer.trim()) {
+        request.viewer = opinionViewer.trim();
+      }
+      const data = await callConsumer<{ result?: TrustOpinionResult }>(
+        "/consumer/passport/trust-opinion",
+        { request },
+      );
+      if (data) {
+        setTrustOpinionData(data);
+        setPassportOutput(data);
+      }
+    } catch (err) {
+      reportInput(err);
     }
   };
 
   const handleEnrolMember = async () => {
-    const data = await callConsumer("/consumer/memberships", {
+    const data = await writeConsumer("/consumer/memberships", {
       account_ref: accountRef.trim(),
-      idempotency_key: newIdempotencyKey(),
     });
     if (data) setMemberOutput(data);
   };
@@ -537,18 +584,22 @@ export function ConsumerApp() {
     if (data) setMemberOutput(data);
   };
 
-  const handleLoadHistory = async () => {
-    const data = await callConsumer<Record<string, unknown>>("/consumer/history", {
-      limit: Number.parseInt(historyLimit, 10) || 25,
-    });
-    if (data) {
-      const inner = (data.result ?? data) as Record<string, unknown>;
-      const entries = Array.isArray(inner.events)
-        ? inner.events
-        : Array.isArray(inner.entries)
-          ? inner.entries
-          : [];
-      setHistoryRows(entries as Array<Record<string, unknown>>);
+  /** Loads the first page, or the page after `cursor` below the rows already shown. */
+  const handleLoadHistory = async (cursor?: string) => {
+    try {
+      const data = await callConsumer<{
+        events?: Array<Record<string, unknown>>;
+        next_cursor?: string | null;
+      }>("/consumer/history", {
+        limit: wholeNumber(historyLimit, "Page size", 1),
+        ...(cursor ? { cursor } : {}),
+      });
+      if (!data) return;
+      const events = data.events ?? [];
+      setHistoryRows((rows) => (cursor ? [...rows, ...events] : events));
+      setHistoryCursor(data.next_cursor ?? null);
+    } catch (err) {
+      reportInput(err);
     }
   };
 
@@ -1000,6 +1051,17 @@ export function ConsumerApp() {
                       })}
                     </tbody>
                   </table>
+                </div>
+              ) : null}
+              {historyCursor ? (
+                <div>
+                  <Button
+                    size="sm"
+                    disabled={!credential || busy}
+                    onPress={() => void handleLoadHistory(historyCursor)}
+                  >
+                    Load more history
+                  </Button>
                 </div>
               ) : null}
 

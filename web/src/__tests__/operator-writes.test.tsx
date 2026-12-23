@@ -14,6 +14,7 @@ const CLIENT = {
   enabled: true,
 };
 
+let refusals: Array<{ target: string; status: number; body?: unknown }>;
 let writes: Array<{ path: string; body: Record<string, unknown> }>;
 
 const REPLIES: Record<string, unknown> = {
@@ -35,11 +36,18 @@ const REPLIES: Record<string, unknown> = {
 
 beforeEach(() => {
   writes = [];
+  refusals = [];
   // jsdom has no animations, which the tab panels wait for.
   Element.prototype.getAnimations = () => [];
   vi.stubGlobal("fetch", async (target: string, init?: RequestInit) => {
     if (init?.method === "POST") {
       writes.push({ path: target, body: JSON.parse(String(init.body)) });
+    }
+    // The first refusal for this path answers once.
+    const refused = refusals.findIndex((refusal) => refusal.target === target);
+    if (refused >= 0) {
+      const [{ status, body }] = refusals.splice(refused, 1);
+      return new Response(JSON.stringify(body ?? {}), { status });
     }
     return new Response(JSON.stringify(REPLIES[target] ?? {}), {
       status: 200,
@@ -133,7 +141,7 @@ describe("identity decisions", () => {
   it("needs a reason to refuse a proposal or complete a recovery, and sends it", async () => {
     await openTab("Identity & Recovery");
     type("Proposal ID", PROPOSAL);
-    type("Subject / membership handle", "subject-one");
+    type("Canonical person ID", "subject-one");
     expect(isDisabled("Refuse proposal")).toBe(true);
     expect(isDisabled("Complete recovery")).toBe(true);
     type("Reason class", "insufficient-evidence");
@@ -200,5 +208,54 @@ describe("recent operations", () => {
     press("Refresh registrations, clients & operations");
     const row = (await screen.findByRole("button", { name: "Check 01234567" })).closest("tr");
     expect(row?.textContent).toContain("client-one");
+  });
+});
+
+describe("lost answers", () => {
+  it("repeats an approval with the same key and creation time, and only then", async () => {
+    const path = `/operator/identity/merge-proposals/${PROPOSAL}/approve`;
+    refusals = [{ target: path, status: 503 }];
+    await openTab("Identity & Recovery");
+    type("Reason class", "same-human-evidence");
+    type("Proposal ID", PROPOSAL);
+    press("Read proposal");
+    for (let count = 1; count <= 3; count += 1) {
+      await waitFor(() => expect(isDisabled("Approve proposal")).toBe(false));
+      press("Approve proposal");
+      await waitFor(() => expect(writes).toHaveLength(count));
+      vi.setSystemTime(Date.now() + 5000);
+    }
+    vi.useRealTimers();
+    const [first, again, next] = writes.map(({ body }) => body);
+    expect(first.created_at_unix_seconds).toBeTypeOf("number");
+    expect(again).toEqual(first);
+    expect(next.idempotency_key).not.toBe(first.idempotency_key);
+  });
+});
+
+describe("operator session", () => {
+  const signedOut = (sso: boolean) => ({
+    target: "/operator/session",
+    status: 401,
+    body: { code: "invalid-token", sso_available: sso },
+  });
+
+  it("asks to sign in again when the session has ended", async () => {
+    render(<OperatorApp />);
+    await screen.findByText("Session active");
+    refusals = [
+      { target: "/operator/status", status: 401, body: { code: "invalid-token" } },
+      signedOut(false),
+    ];
+    press("Refresh system overview");
+    await screen.findByRole("button", { name: "Unlock operator session" });
+  });
+
+  it.each([true, false])("offers OIDC sign-in only where it is set up (%s)", async (sso) => {
+    refusals = [signedOut(sso)];
+    render(<OperatorApp />);
+    await screen.findByRole("button", { name: "Unlock operator session" });
+    if (sso) await screen.findByRole("link", { name: "Sign in with OIDC" });
+    else expect(screen.queryByRole("link", { name: "Sign in with OIDC" })).toBeNull();
   });
 });
