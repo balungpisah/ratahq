@@ -2119,6 +2119,10 @@ impl<S: EvidenceV2Store> DurableEvidenceLedger<S> {
         })
     }
 
+    pub(crate) fn store(&self) -> &S {
+        &self.store
+    }
+
     /// The admission view. Read-only: every mutation goes through the durable path.
     pub fn view(&self) -> &UnifiedEvidenceLedger {
         &self.view

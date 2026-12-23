@@ -15,7 +15,10 @@
 
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use ratahq_store::{
@@ -305,21 +308,33 @@ impl<S: EvidenceV2Store + 'static> EvidenceIntake<S> {
             return Err(EvidencePersistenceError::SignerRetired);
         }
         let erasure = submission.wire.content.kind == TransitionKind::Erasure;
+        let mut unlisted = self.removals.get().filter(|_| erasure).map(|removals| {
+            let sent = Arc::clone(&ledger.store().transition_sent);
+            sent.store(false, Ordering::SeqCst);
+            UnlistedErasure {
+                removals: Arc::clone(removals),
+                sent,
+            }
+        });
         let admitted = ledger.submit_transition_signed(submission, signer).await;
-        // Also after a refusal: the erasure can be stored with only its cleanup pending.
-        if erasure
-            && let Some(removals) = self.removals.get()
+        // Also after a refusal: the erasure can be stored with only its cleanup pending. A
+        // poisoned ledger cannot tell, so the guard fails the list.
+        if let Some(guard) = &mut unlisted
             && (admitted.is_ok() || !ledger.is_poisoned())
-            && let Some(transition) = ledger.stored_erasure(&transition_id).await?
         {
-            removals
-                .append(Removal::Erasure {
-                    tenant_id: tenant.clone(),
-                    transition: Box::new(transition),
-                })
-                .await
-                .map_err(|_| EvidencePersistenceError::RemovalNotListed)?;
+            if let Some(transition) = ledger.stored_erasure(&transition_id).await? {
+                guard
+                    .removals
+                    .append(Removal::Erasure {
+                        tenant_id: tenant.clone(),
+                        transition: Box::new(transition),
+                    })
+                    .await
+                    .map_err(|_| EvidencePersistenceError::RemovalNotListed)?;
+            }
+            guard.sent.store(false, Ordering::SeqCst);
         }
+        drop(unlisted);
         if ledger.is_poisoned() {
             *held = HeldLedger::Closed;
         }
@@ -395,7 +410,10 @@ impl<S: EvidenceV2Store + 'static> EvidenceIntake<S> {
                 Some(keys) if keys.has_attestation_secret() => keys.clone(),
                 Some(_) | None => return Err(EvidencePersistenceError::AttestationSecretAbsent),
             };
-            let store = SharedEvidenceStore(Arc::clone(&self.store));
+            let store = SharedEvidenceStore {
+                store: Arc::clone(&self.store),
+                transition_sent: Arc::default(),
+            };
             let tenant = tenant.clone();
             let clock = Arc::clone(&self.clock);
             *held = HeldLedger::Opening(tokio::spawn(async move {
@@ -573,14 +591,35 @@ fn evidence_unavailable() -> ServiceError {
 
 /// The persisted service owns its store behind an `Arc`; a ledger handle owns its store by
 /// value. This shares one store between them without requiring the store to be `Clone`.
-pub struct SharedEvidenceStore<S>(Arc<S>);
+pub struct SharedEvidenceStore<S> {
+    store: Arc<S>,
+    /// Whether a transition was sent to the store and may be stored: set before the write, and
+    /// cleared by an answer that proves nothing was stored.
+    transition_sent: Arc<AtomicBool>,
+}
+
+/// Held from before an erasure is submitted until it is refused or listed. If it ends in any
+/// other way after the transition was sent (unknown commit, failed read, cancelled request), the
+/// removals list has failed: the process stops, and its next start lists the erasure.
+struct UnlistedErasure {
+    removals: Arc<RemovalsList>,
+    sent: Arc<AtomicBool>,
+}
+
+impl Drop for UnlistedErasure {
+    fn drop(&mut self) {
+        if self.sent.load(Ordering::SeqCst) {
+            self.removals.mark_failed();
+        }
+    }
+}
 
 impl<S: EvidenceV2Store> EvidenceV2Store for SharedEvidenceStore<S> {
     async fn put_evidence_record(
         &self,
         envelope: &EvidenceRecordEnvelope,
     ) -> Result<EvidencePutOutcome, StoreError> {
-        self.0.put_evidence_record(envelope).await
+        self.store.put_evidence_record(envelope).await
     }
 
     async fn get_evidence_record(
@@ -589,7 +628,7 @@ impl<S: EvidenceV2Store> EvidenceV2Store for SharedEvidenceStore<S> {
         record_kind: &str,
         record_id: &str,
     ) -> Result<Option<StoredEvidenceRecord>, StoreError> {
-        self.0
+        self.store
             .get_evidence_record(tenant_id, record_kind, record_id)
             .await
     }
@@ -598,21 +637,27 @@ impl<S: EvidenceV2Store> EvidenceV2Store for SharedEvidenceStore<S> {
         &self,
         tenant_id: &str,
     ) -> Result<Vec<StoredEvidenceRecord>, StoreError> {
-        self.0.list_evidence_records(tenant_id).await
+        self.store.list_evidence_records(tenant_id).await
     }
 
     async fn list_evidence_record_coordinates(
         &self,
         tenant_id: &str,
     ) -> Result<Vec<StoredEvidenceRecordCoordinate>, StoreError> {
-        self.0.list_evidence_record_coordinates(tenant_id).await
+        self.store.list_evidence_record_coordinates(tenant_id).await
     }
 
     async fn put_evidence_transition(
         &self,
         envelope: &EvidenceTransitionEnvelope,
     ) -> Result<EvidencePutOutcome, StoreError> {
-        self.0.put_evidence_transition(envelope).await
+        self.transition_sent.store(true, Ordering::SeqCst);
+        let outcome = self.store.put_evidence_transition(envelope).await;
+        // Only a backend error leaves the commit unknown.
+        if matches!(&outcome, Err(error) if !matches!(error, StoreError::Backend { .. })) {
+            self.transition_sent.store(false, Ordering::SeqCst);
+        }
+        outcome
     }
 
     async fn get_evidence_transition(
@@ -620,7 +665,7 @@ impl<S: EvidenceV2Store> EvidenceV2Store for SharedEvidenceStore<S> {
         tenant_id: &str,
         transition_id: &str,
     ) -> Result<Option<StoredEvidenceTransition>, StoreError> {
-        self.0
+        self.store
             .get_evidence_transition(tenant_id, transition_id)
             .await
     }
@@ -629,35 +674,37 @@ impl<S: EvidenceV2Store> EvidenceV2Store for SharedEvidenceStore<S> {
         &self,
         tenant_id: &str,
     ) -> Result<Vec<StoredEvidenceTransition>, StoreError> {
-        self.0.list_evidence_transitions(tenant_id).await
+        self.store.list_evidence_transitions(tenant_id).await
     }
 
     async fn list_evidence_transition_coordinates(
         &self,
         tenant_id: &str,
     ) -> Result<Vec<StoredEvidenceTransitionCoordinate>, StoreError> {
-        self.0.list_evidence_transition_coordinates(tenant_id).await
+        self.store
+            .list_evidence_transition_coordinates(tenant_id)
+            .await
     }
 
     async fn erase_evidence_record(
         &self,
         request: &EvidenceErasureRequest,
     ) -> Result<(), StoreError> {
-        self.0.erase_evidence_record(request).await
+        self.store.erase_evidence_record(request).await
     }
 
     async fn get_evidence_delivery(
         &self,
         delivery: &EvidenceDeliveryKey,
     ) -> Result<Option<String>, StoreError> {
-        self.0.get_evidence_delivery(delivery).await
+        self.store.get_evidence_delivery(delivery).await
     }
 
     async fn list_evidence_deliveries(
         &self,
         tenant_id: &str,
     ) -> Result<BTreeMap<EvidenceDeliveryKey, String>, StoreError> {
-        self.0.list_evidence_deliveries(tenant_id).await
+        self.store.list_evidence_deliveries(tenant_id).await
     }
 
     async fn put_continuity_roster(
@@ -666,7 +713,7 @@ impl<S: EvidenceV2Store> EvidenceV2Store for SharedEvidenceStore<S> {
         roster: &SealedContinuityRoster,
         expected: Option<SnapshotRevision>,
     ) -> Result<SnapshotRevision, StoreError> {
-        self.0
+        self.store
             .put_continuity_roster(tenant_id, roster, expected)
             .await
     }
@@ -675,7 +722,7 @@ impl<S: EvidenceV2Store> EvidenceV2Store for SharedEvidenceStore<S> {
         &self,
         tenant_id: &str,
     ) -> Result<Option<StoredContinuityRoster>, StoreError> {
-        self.0.get_continuity_roster(tenant_id).await
+        self.store.get_continuity_roster(tenant_id).await
     }
 
     async fn tenant_journal(
@@ -684,13 +731,13 @@ impl<S: EvidenceV2Store> EvidenceV2Store for SharedEvidenceStore<S> {
         after_tenant_sequence: u64,
         limit: usize,
     ) -> Result<Vec<TenantJournalRecord>, StoreError> {
-        self.0
+        self.store
             .tenant_journal(tenant_id, after_tenant_sequence, limit)
             .await
     }
 
     async fn tenant_journal_high_water(&self, tenant_id: &str) -> Result<u64, StoreError> {
-        self.0.tenant_journal_high_water(tenant_id).await
+        self.store.tenant_journal_high_water(tenant_id).await
     }
 
     async fn tenant_journal_high_water_since(
@@ -698,13 +745,13 @@ impl<S: EvidenceV2Store> EvidenceV2Store for SharedEvidenceStore<S> {
         tenant_id: &str,
         verified_floor: u64,
     ) -> Result<u64, StoreError> {
-        self.0
+        self.store
             .tenant_journal_high_water_since(tenant_id, verified_floor)
             .await
     }
 
     async fn tenant_journal_head(&self, tenant_id: &str) -> Result<u64, StoreError> {
-        self.0.tenant_journal_head(tenant_id).await
+        self.store.tenant_journal_head(tenant_id).await
     }
 
     async fn evidence_records_page(
@@ -713,7 +760,9 @@ impl<S: EvidenceV2Store> EvidenceV2Store for SharedEvidenceStore<S> {
         after: Option<&EvidenceRecordKey>,
         limit: usize,
     ) -> Result<EvidenceRecordPage, StoreError> {
-        self.0.evidence_records_page(tenant_id, after, limit).await
+        self.store
+            .evidence_records_page(tenant_id, after, limit)
+            .await
     }
 
     async fn evidence_transitions_page(
@@ -722,7 +771,7 @@ impl<S: EvidenceV2Store> EvidenceV2Store for SharedEvidenceStore<S> {
         after: Option<&str>,
         limit: usize,
     ) -> Result<EvidenceTransitionPage, StoreError> {
-        self.0
+        self.store
             .evidence_transitions_page(tenant_id, after, limit)
             .await
     }
@@ -733,7 +782,7 @@ impl<S: EvidenceV2Store> EvidenceV2Store for SharedEvidenceStore<S> {
         after: Option<&EvidenceDeliveryKey>,
         limit: usize,
     ) -> Result<EvidenceDeliveryPage, StoreError> {
-        self.0
+        self.store
             .evidence_deliveries_page(tenant_id, after, limit)
             .await
     }
