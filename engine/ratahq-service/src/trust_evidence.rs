@@ -18,10 +18,10 @@
 //! | safety report, boundary action | not an input (counted: restricted) |
 //! | outcome, resolution | not an input; they only decide verification |
 //!
-//! A disputed record of an input kind is counted against its subject and left out; corrected,
-//! withdrawn and revoked records are left out. A record whose actor is not currently an
-//! admitted member of the application is left out (counted: source not admitted), so a departed
-//! member never carries weight and is never named in an explanation.
+//! A disputed record of an input kind, or one that replaces a disputed record, is counted against
+//! its subject and left out; corrected, withdrawn and revoked records are left out. A record whose
+//! actor is not currently an admitted member of the application is left out (counted: source not
+//! admitted), so a departed member never carries weight and is never named in an explanation.
 //!
 //! # Who verifies
 //!

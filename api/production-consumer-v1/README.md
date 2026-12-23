@@ -442,12 +442,14 @@ ledger's actor rule (correction, withdrawal and re-entry by the record's actor; 
 member; revocation and erasure by another member) and state machine, refused with
 `409 evidence-transition-forbidden`. Nobody can end a dispute with a transition for now: a new
 `appeal` is always refused, and so is the re-entry of a record withdrawn while disputed.
-Correcting or withdrawing a disputed record stays possible. Every record that replaces a
-disputed one, directly or in turn, stays out of the [trust opinion](#live-trust-opinions) until
-the dispute ends, whatever it changes, and counts in `disputed_excluded` for its own subject. Such
-a successor must be a record this application submitted, or the answer is `404
-evidence-record-not-found`. An `appeal` or re-entry stored
-earlier keeps its effect. A record's `expires_at` ends its validity period, not the right to
+Correcting or withdrawing a disputed record stays possible. Every record of this application that
+replaces a disputed one, directly or in turn, stays out of the
+[trust opinion](#live-trust-opinions), the reliability derivation and the room projection until
+the dispute ends, whatever it changes, and counts in `disputed_excluded` for its own subject. The
+`successor` that corrects a disputed record, or a record held this way, must be one this
+application submitted, or the answer is `404 evidence-record-not-found`. A dispute never holds a
+record that another application or the operator submitted. An `appeal` or re-entry stored earlier
+keeps its effect. A record's `expires_at` ends its validity period, not the right to
 contest or repair it: an expired record can still be disputed, corrected, withdrawn, revoked and
 erased under the same rules. Its re-entry is refused, with `422
 evidence-record-invalid`. A new resolution still needs an unexpired, active assessment and
@@ -460,8 +462,9 @@ evidence custody for the tenant nor the evidence master
 ([evidence custody](#evidence-custody-is-derived)) refuses with
 `contextual-evidence-unconfigured`.
 
-Decided 2026-12-23, not built: another member's appeal will no longer lift a dispute. Only the
-person who filed it, or an independent reviewer, will make the record count again
+Another member's appeal no longer lifts a dispute. Decided 2026-12-23, not built: the person who
+filed a dispute can take it back, and an independent reviewer can end it. Until one of these is
+built, nobody can end a dispute, also one filed by mistake
 ([decisions](../../knowledge/passport/person-control-decisions-2026-12-23.md)).
 
 ### The platform handle
@@ -681,7 +684,7 @@ Decimal strings are on the parameter set's grid, rounded in the direction that c
 - `band`: `none` | `weak` | `moderate` | `strong`, from the amount of evidence alone.
 - `contributing_referees`, `distinct_dependencies`, `disputed_excluded`: how many reporters
   carried weight, how many distinct facts they reported, and how many disputed records about
-  this subject were left out. When `resource-budget-exceeded` stopped the computation the first
+  this subject were left out, including records that replace a disputed one. When `resource-budget-exceeded` stopped the computation the first
   two are absent: nothing was counted.
 
 `abstentions` explain an answer that is not (fully) given: `no-evidence`,

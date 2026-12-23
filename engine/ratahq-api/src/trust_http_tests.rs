@@ -4,7 +4,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -203,13 +203,29 @@ fn submission(record: SubmittedEvidenceRecord, signature_hex: String) -> Evidenc
 
 fn assessment(
     id: &str,
+    members: (&str, &str),
+    meaning: AssessmentMeaning,
+    direction: AssessmentDirection,
+) -> (String, EvidenceRecordRequest) {
+    assessment_in(CONTEXT, id, members, meaning, direction)
+}
+
+fn assessment_in(
+    context: &str,
+    id: &str,
     (actor, subject): (&str, &str),
     meaning: AssessmentMeaning,
     direction: AssessmentDirection,
 ) -> (String, EvidenceRecordRequest) {
+    let mut envelope = envelope(actor, id, NOW - 500);
+    envelope.contexts = BTreeSet::from([EvidenceContextRef {
+        context_id: ContextId::new(context).unwrap(),
+        vocabulary_pack_id: VocabularyPackId::new("vocabulary-1").unwrap(),
+        vocabulary_pack_version: 1,
+    }]);
     let content = AssessmentContent {
         assessment_id: AssessmentId::new(local(id)).unwrap(),
-        envelope: envelope(actor, id, NOW - 500),
+        envelope,
         subject_handle: MembershipHandle::new(subject).unwrap(),
         meaning,
         direction,
@@ -553,14 +569,12 @@ async fn a_published_opinion_answers_its_exact_body() {
 /// The numbers one community opinion about the target publishes, and how many of the disputed
 /// records about it were left out.
 async fn target_numbers(fixture: &Fixture) -> (Value, Value) {
-    let (status, _, answer) = send(
-        &fixture.app,
-        post(
-            Some(&fixture.consumer),
-            &body(fixture, &fixture.members[2], None, CONTEXT),
-        ),
-    )
-    .await;
+    numbers_of(fixture, &fixture.members[2], CONTEXT).await
+}
+
+async fn numbers_of(fixture: &Fixture, subject: &str, context: &str) -> (Value, Value) {
+    let body = body(fixture, subject, None, context);
+    let (status, _, answer) = send(&fixture.app, post(Some(&fixture.consumer), &body)).await;
     assert_eq!(status, StatusCode::OK, "{answer}");
     let answer = &answer["result"];
     (
@@ -575,26 +589,47 @@ async fn move_vouch(fixture: &Fixture, step: &str, kind: TransitionKind, actor: 
     move_record(fixture, step, kind, actor, ("r-t-1", None)).await
 }
 
-/// The same for any copy of that vouch, naming another copy as its successor if asked.
+/// One favourable vouch by the referee: the first one about the target, or a record to correct
+/// it with.
+fn vouch(
+    fixture: &Fixture,
+    record: &str,
+    subject: &str,
+    context: &str,
+) -> (String, EvidenceRecordRequest) {
+    assessment_in(
+        context,
+        record,
+        (&fixture.members[1], subject),
+        AssessmentMeaning::InferredCapability,
+        AssessmentDirection::Favorable,
+    )
+}
+
+/// Submits one record and answers its content digest.
+async fn submit(fixture: &Fixture, (key, record): (String, EvidenceRecordRequest)) -> String {
+    let record = serde_json::to_value(&record).unwrap();
+    let path = "/api/v1/evidence/records";
+    let request = command_request(path, record, &fixture.consumer, &key);
+    let (status, _, body) = send(&fixture.app, request).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body["result"]["content_digest"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+/// The same for any copy of that vouch, naming the record and digest of a successor if asked.
 async fn move_record(
     fixture: &Fixture,
     step: &str,
     kind: TransitionKind,
     actor: &str,
-    (record, successor): (&str, Option<&str>),
+    (record, successor): (&str, Option<(&str, &str)>),
 ) -> String {
-    let [_, referee, target, ..] = fixture.members.each_ref().map(String::as_str);
-    let digest_of = |record: &str| {
-        let (_, vouch) = assessment(
-            record,
-            (referee, target),
-            AssessmentMeaning::InferredCapability,
-            AssessmentDirection::Favorable,
-        );
-        match vouch.record {
-            SubmittedEvidenceRecord::Assessment { wire } => wire.content_digest,
-            _ => unreachable!(),
-        }
+    let (_, vouch) = vouch(fixture, record, &fixture.members[2], CONTEXT);
+    let SubmittedEvidenceRecord::Assessment { wire } = vouch.record else {
+        unreachable!()
     };
     let content: EvidenceLifecycleTransitionContent = serde_json::from_value(json!({
         "transition_id": local(step),
@@ -603,9 +638,9 @@ async fn move_record(
         "key_epoch": 1,
         "target": {"kind": "assessment", "id": local(record)},
         "kind": kind,
-        "predecessor_digest": digest_of(record),
-        "successor": successor.map(|id| json!({
-            "record": {"kind": "assessment", "id": local(id)}, "content_digest": digest_of(id),
+        "predecessor_digest": wire.content_digest,
+        "successor": successor.map(|(id, digest)| json!({
+            "record": {"kind": "assessment", "id": local(id)}, "content_digest": digest,
         })),
         "occurred_at": NOW - 100,
         "expires_at": NOW + 86_400,
@@ -670,7 +705,8 @@ async fn a_product_cannot_make_a_disputed_record_count_again() {
     assert_eq!(answer, "withdrawn");
     let answer = move_vouch(&fixture, "re-enter", ReEntry, referee).await;
     assert_eq!(answer, REFUSED);
-    assert_eq!(target_numbers(&fixture).await.0, disputed.0);
+    // The product took the fact back, so it is no longer reported as left out.
+    assert_eq!(target_numbers(&fixture).await, (disputed.0, json!(0)));
 }
 
 /// A correction of a disputed record is accepted, but every record that replaces it, directly or
@@ -696,22 +732,17 @@ async fn a_dispute_also_holds_the_records_that_correct_the_disputed_one() {
         }
         let expected = target_numbers(&fixture).await;
         assert_eq!(expected == counted, !disputes);
+        let mut digests = BTreeMap::new();
         for copy in ["r-t-1-b", "r-t-1-c"] {
-            let (key, record) = assessment(
+            digests.insert(
                 copy,
-                (referee, target),
-                AssessmentMeaning::InferredCapability,
-                AssessmentDirection::Favorable,
+                submit(&fixture, vouch(&fixture, copy, target, CONTEXT)).await,
             );
-            let record = serde_json::to_value(&record).unwrap();
-            let path = "/api/v1/evidence/records";
-            let request = command_request(path, record, &fixture.consumer, &key);
-            let (status, _, body) = send(&fixture.app, request).await;
-            assert_eq!(status, StatusCode::OK, "{body}");
         }
         for (old, new) in order {
             let step = format!("correct-{old}");
-            let answer = move_record(&fixture, &step, Correction, referee, (old, Some(new))).await;
+            let successor = Some((new, digests[new].as_str()));
+            let answer = move_record(&fixture, &step, Correction, referee, (old, successor)).await;
             assert_eq!(answer, "corrected");
         }
         assert_eq!(
@@ -719,6 +750,54 @@ async fn a_dispute_also_holds_the_records_that_correct_the_disputed_one() {
             expected,
             "{disputes} {order:?}"
         );
+    }
+}
+
+/// A correction that names another member or another context takes the hold with it: the
+/// successor stays out there, and counts there as left out.
+#[tokio::test]
+async fn a_dispute_follows_a_correction_to_another_member_or_context() {
+    use TransitionKind::{Correction, Dispute};
+    const ELSEWHERE: &str = "context-http-elsewhere";
+    for (to_member, disputes) in [(true, true), (true, false), (false, true), (false, false)] {
+        let fixture = fixture().await;
+        let [_, referee, target, _, silent] = fixture.members.each_ref().map(String::as_str);
+        let (subject, context) = if to_member {
+            (silent, CONTEXT)
+        } else {
+            (target, ELSEWHERE)
+        };
+        // The defaults serve elsewhere, and answer only once the platform has spoken there.
+        let platform = ratahq_contract::platform_handle(TENANT, APPLICATION);
+        let attestation = assessment_in(
+            ELSEWHERE,
+            "platform-1",
+            (&platform, referee),
+            AssessmentMeaning::Observation,
+            AssessmentDirection::Favorable,
+        );
+        submit(&fixture, attestation).await;
+        let untouched = numbers_of(&fixture, subject, context).await;
+        assert_eq!(untouched.1, 0);
+        if disputes {
+            let answer = move_vouch(&fixture, "dispute", Dispute, target).await;
+            assert_eq!(answer, "disputed");
+        }
+        let left_out = target_numbers(&fixture).await.0;
+        let digest = submit(&fixture, vouch(&fixture, "r-t-1-b", subject, context)).await;
+        let correction = ("r-t-1", Some(("r-t-1-b", digest.as_str())));
+        let answer = move_record(&fixture, "correct", Correction, referee, correction).await;
+        assert_eq!(answer, "corrected");
+
+        let moved = numbers_of(&fixture, subject, context).await;
+        assert_eq!(moved.1, u64::from(disputes), "{to_member}");
+        if disputes {
+            assert_eq!(moved.0, untouched.0, "{to_member}");
+            // The record itself is gone from where it was, no longer left out there.
+            assert_eq!(target_numbers(&fixture).await, (left_out, json!(0)));
+        } else if to_member {
+            assert_ne!(moved.0, untouched.0);
+        }
     }
 }
 
