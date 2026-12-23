@@ -6,7 +6,7 @@ use ratahq_engine::OperatorPrincipal;
 use crate::{
     ContributionChainHead, ContributionLedgerStore, ContributionProjectionCounts,
     ContributionProjectionPage, ContributionProjectionQuery, ContributionProjectionState,
-    ContributionRecordKind, StoreError, StoredContributionRecord,
+    ContributionRecordKind, ContributionScopePosition, StoreError, StoredContributionRecord,
     check_contribution_projection_query, check_contribution_record_chain,
     check_contribution_record_key, check_contribution_scope_claims_read,
     check_stored_contribution_record, contribution_kind_tag, contribution_projection_row_admitted,
@@ -131,27 +131,23 @@ impl ContributionLedgerStore for InMemoryStore {
         &self,
         operator: &OperatorPrincipal,
         scope_key: &str,
+        after: Option<ContributionScopePosition>,
         limit: u16,
     ) -> Result<Vec<StoredContributionRecord>, StoreError> {
         check_contribution_scope_claims_read(scope_key, limit)?;
         self.with_state(|state| {
+            let order = |position: ContributionScopePosition| {
+                std::cmp::Reverse((position.activity_at, position.sequence))
+            };
             let mut newest = scope_claims(state, operator, scope_key)
-                .map(|(_, row)| row)
+                .map(|(_, row)| (order(ContributionScopePosition::of(row)), row))
+                .filter(|(place, _)| after.is_none_or(|after| *place > order(after)))
                 .collect::<Vec<_>>();
-            newest.sort_by_key(|row| {
-                (
-                    std::cmp::Reverse(
-                        row.projection
-                            .as_ref()
-                            .map_or(0, |fields| fields.activity_at),
-                    ),
-                    std::cmp::Reverse(row.sequence),
-                )
-            });
+            newest.sort_by_key(|(place, _)| *place);
             newest
                 .into_iter()
                 .take(usize::from(limit) + 1)
-                .map(|row| {
+                .map(|(_, row)| {
                     check_stored_contribution_record(row)?;
                     Ok(row.clone())
                 })
