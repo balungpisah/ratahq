@@ -599,14 +599,6 @@ impl MembershipClaimState {
             Self::Claimed { .. } => "claimed",
         }
     }
-
-    pub fn is_claimed(&self) -> bool {
-        matches!(self, Self::Claimed { .. })
-    }
-
-    pub fn is_unclaimed(&self) -> bool {
-        matches!(self, Self::Unclaimed)
-    }
 }
 
 /// Bounded control of one presented principal or account, scoped to one application.

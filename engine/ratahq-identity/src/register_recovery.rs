@@ -485,16 +485,6 @@ impl IdentityRegister {
         self.indexes.recovery_membership(&lookup)
     }
 
-    /// The recovery-code set generation of the capability's own membership, if enrolled.
-    pub fn recovery_codes_generation(&self, cap: &SubjectCapability) -> Option<u64> {
-        let membership = cap.membership()?;
-        self.require_subject(cap, "recovery-codes", &cap.subject)
-            .ok()?;
-        self.recovery_codes
-            .get(membership)
-            .map(|set| set.generation)
-    }
-
     /// Complete recovery: bounded control is restored through new binding epochs.
     ///
     /// It creates no second person, revives no terminal membership, and reactivates nothing.

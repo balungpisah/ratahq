@@ -169,14 +169,6 @@ impl IdentityRegister {
             })
         })
     }
-
-    /// Whether an outstanding, unexpired invitation exists for the membership.
-    pub fn has_outstanding_invitation(&self, membership: &MembershipId, now: u64) -> bool {
-        // Order-insensitive `any`.
-        self.invitations.unordered_iter().any(|(_, invitation)| {
-            &invitation.membership == membership && invitation.expires_at > now
-        })
-    }
 }
 
 #[cfg(test)]
@@ -349,7 +341,13 @@ mod tests {
         // The sealed snapshot is gone: the invitation survives the rows a restart loads.
         let restored = rows_roundtrip(&register);
         assert_whole_state_eq(&register, &restored);
-        assert!(restored.has_outstanding_invitation(&membership, tokens::NOW));
+        assert_eq!(
+            restored
+                .invitations
+                .get(&secret(7).verifier())
+                .map(|invitation| &invitation.membership),
+            Some(&membership)
+        );
         let verifier = secret(7).verifier();
         let error = load_patched_row(&register, "identity/invitation", &verifier, |record, _| {
             record["membership"] = serde_json::json!("membership-nowhere");
