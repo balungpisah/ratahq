@@ -319,7 +319,7 @@ const CSS: &str = "text/css; charset=utf-8";
 enum ServedBy {
     Every,
     /// Without the operator role the console unlock can never complete (session exchange is
-    /// unmounted), so its document falls through to the `404 not-found` fallback.
+    /// unmounted), so its document and script fall through to the `404 not-found` fallback.
     OperatorRole,
     DemoRoutes,
 }
@@ -338,8 +338,8 @@ struct StaticFile {
 }
 
 /// Every document and static asset the shell serves. `/static/*` entries are inert,
-/// credential-free content; `ratahq.css`, `runtime.js`, `signing.js`, and `operator.js` are
-/// shared with the operator console, so they are served by every role.
+/// credential-free content; the public pages and the operator console share `ratahq.css`,
+/// `runtime.js` and `signing.js`, so those are served by every role.
 static STATIC_FILES: &[StaticFile] = &[
     // HTML Documents
     StaticFile {
@@ -408,7 +408,7 @@ static STATIC_FILES: &[StaticFile] = &[
         path: "/static/operator.js",
         content_type: JAVASCRIPT,
         source: Source::Text(OPERATOR_JS),
-        served_by: ServedBy::Every,
+        served_by: ServedBy::OperatorRole,
     },
     // Demo / Public Surface Bundles (ServedBy::DemoRoutes)
     StaticFile {
@@ -1905,6 +1905,7 @@ mod tests {
             (&operator.base, "/llms-full.txt"),
             (&operator.base, "/consumer"),
             (&demo.base, "/operator"),
+            (&demo.base, "/static/operator.js"),
             (&demo.base, "/static/missing.js"),
         ] {
             let response = get(base, path).await;
