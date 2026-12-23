@@ -326,15 +326,22 @@ async function operator({ open, operatorSecret, repoRoot, api }) {
   await unlockOperator(agentPage, operatorSecret);
   await agentPage.tab("Onboarding & Clients");
   await agentPage.fill("Application ID", "app-gamma");
+  const closed = (answer) => {
+    if (agentPage.text().includes("Confirm agent action")) {
+      agentPage.missing(`a confirmation box that closes after ${answer}`);
+    }
+  };
   const step = { steps: [{ ref: "Onboard application", action: "press" }] };
   const cancelled = agentPage.window.__ratahqAgent.act(step);
   await agentPage.settle();
   await agentPage.press("Cancel");
   await cancelled;
+  closed("Cancel");
   const approved = agentPage.window.__ratahqAgent.act(step);
   await agentPage.settle();
   await agentPage.press("Approve action", ["POST /operator/applications", ...ONBOARDING]);
   await approved;
+  closed("Approve action");
 }
 
 async function me({ open, api }) {
