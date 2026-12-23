@@ -9,6 +9,7 @@ import {
   type PrepareRequest,
   type UnpreparedRequest,
 } from "../../lib/confirmed-request";
+import { accessEnd } from "../../lib/access-end";
 import { usePendingWrites } from "../../lib/pending-write";
 import {
   Badge,
@@ -190,10 +191,6 @@ const CLIENT_ACTIONS = [
   { value: "rotate-key", label: "rotate-key" },
   { value: "disable-authority", label: "disable-authority" },
 ];
-
-/** The day, in UTC, on which access ends. */
-const accessEnd = (seconds: unknown) =>
-  typeof seconds === "number" ? new Date(seconds * 1000).toISOString().slice(0, 10) : "unknown";
 
 const PAYLOAD_DIGEST = /^sha256:[0-9a-f]{64}$/;
 

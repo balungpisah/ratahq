@@ -220,6 +220,12 @@ impl AssertionBearer {
         .await
     }
 
+    /// `GET /api/v1/access` with a caller-supplied assertion.
+    pub async fn get_access(&self, client_id: &str, assertion: &str) -> Result<Value, Error> {
+        let url = endpoints::access_url(&self.origin)?;
+        self.get_once(client_id, assertion, &url).await
+    }
+
     /// `GET /api/v1/evidence/platform-handle` with a caller-supplied assertion.
     pub async fn get_platform_handle(
         &self,

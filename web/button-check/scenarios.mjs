@@ -107,7 +107,11 @@ async function consumer({ open, contract, credential }) {
   const page = await open("/consumer");
   await inspectAgent(page);
   await page.fill("Or paste credential JSON", json(credential("client-console")));
-  await page.press("Unlock & verify credential", ["GET /consumer/config", "POST /consumer/verify"]);
+  await page.press("Unlock & verify credential", [
+    "GET /consumer/config",
+    "POST /consumer/verify",
+    "POST /consumer/access",
+  ]);
 
   await page.fill("Owner presentation grant ID", GRANT);
   await page.fill(

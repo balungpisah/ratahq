@@ -202,6 +202,8 @@ allowance.
 - `POST /consumer/verify`, `/consumer/typed-claims`, `/consumer/lifecycle-events`,
   `/consumer/projection`, and `/consumer/dispute-state`: exchange the caller-supplied assertion
   once and forward one scoped request.
+- `POST /consumer/access`: reads `GET /api/v1/access` with the caller-supplied assertion. The page
+  asks once after unlocking and shows the end date, with a warning while `renewal_due` is set.
 - `POST /consumer/history`: pages committed business events with an opaque scope-bound cursor;
   the default page is 50 and the maximum is 200.
 - `POST /consumer/history/detail`: reads one authorized event summary. History excludes failed

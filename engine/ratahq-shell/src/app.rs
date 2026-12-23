@@ -669,6 +669,7 @@ pub fn build_router(state: ShellState) -> axum::Router {
         axum::Router::new()
             .route("/config", get(crate::consumer::config))
             .route("/verify", post(crate::consumer::verify))
+            .route("/access", post(crate::consumer::access))
             .route("/typed-claims", post(crate::consumer::submit_claim))
             .route(
                 "/lifecycle-events",

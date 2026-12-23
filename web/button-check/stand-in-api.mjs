@@ -279,6 +279,7 @@ export function createStandInApi(contract, meStatic) {
     },
     enrolMembership: () => contract.fixture("membership-enrolment-response"),
     getMembership: () => contract.fixture("membership-response"),
+    getWorkloadAccess: () => contract.fixture("access-response-due"),
     getEvidencePlatformHandle: () => contract.fixture("platform-handle-response"),
     submitEvidenceRecord: () => contract.fixture("evidence-record-response"),
     submitEvidenceTransition: () => contract.fixture("evidence-transition-response"),

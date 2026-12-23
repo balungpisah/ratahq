@@ -143,6 +143,23 @@ async fn history_detail(body: axum::body::Bytes) -> axum::response::Response {
         .into_response()
 }
 
+async fn workload_access(headers: axum::http::HeaderMap) -> axum::response::Response {
+    if !headers["authorization"]
+        .to_str()
+        .unwrap()
+        .starts_with("Bearer ")
+    {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    Json(serde_json::json!({"result": {
+        "application_id": "application-one",
+        "client_id": "consumer-one",
+        "access_ends_at_unix_seconds": 1_800_000_000,
+        "renewal_due": true,
+    }}))
+    .into_response()
+}
+
 async fn lifecycle(
     headers: axum::http::HeaderMap,
     body: axum::body::Bytes,
@@ -326,6 +343,7 @@ fn mock_router(state: MockState) -> Router {
         .route("/api/v1/contribution/typed-claims", post(submit))
         .route("/api/v1/history", post(history_page))
         .route("/api/v1/history/detail", post(history_detail))
+        .route("/api/v1/access", get(workload_access))
         .route("/readyz", get(upstream_ready))
         .route("/api/v1/contribution/lifecycle-events", post(lifecycle))
         .route(
@@ -1499,6 +1517,26 @@ async fn consumer_verify_exchanges_once_and_returns_metadata_only() {
         &[("consumer-one".to_owned(), CONSUMER_ASSERTION_ONE.to_owned())],
         "exactly one exchange of the supplied assertion"
     );
+    assert_eq!(fx.mgmt_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn consumer_access_reads_the_callers_own_term_with_one_exchange() {
+    let fx = fixture(false, false).await;
+    let response = client()
+        .post(format!("{}/consumer/access", fx.shell_base))
+        .json(&serde_json::json!({
+            "client_id": "consumer-one",
+            "client_assertion": CONSUMER_ASSERTION_ONE,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(body["result"]["access_ends_at_unix_seconds"], 1_800_000_000);
+    assert_eq!(body["result"]["renewal_due"], true);
+    assert_eq!(fx.token_hits.load(Ordering::SeqCst), 1);
     assert_eq!(fx.mgmt_hits.load(Ordering::SeqCst), 0);
 }
 

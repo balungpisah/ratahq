@@ -75,6 +75,34 @@ async function openTab(name: string) {
 }
 
 describe("consumer console", () => {
+  it.each([
+    [true, 1],
+    [false, 0],
+  ])("shows when access ends, and warns only while renewal is due (%s)", async (due, warnings) => {
+    replies["/consumer/access"] = [
+      { body: { result: { access_ends_at_unix_seconds: 1_800_000_000, renewal_due: due } } },
+    ];
+    await unlock();
+    await screen.findByText(/Access ends on 2027-01-15 \(UTC\)\./);
+    expect(screen.queryAllByText(/Ask the RataHQ operator to renew it/)).toHaveLength(warnings);
+    expect(to("/consumer/access")).toHaveLength(1);
+    // Every assertion is used once.
+    expect(to("/consumer/access")[0].body.client_assertion).not.toBe(
+      to("/consumer/verify")[0].body.client_assertion,
+    );
+    fireEvent.click(button("Lock & wipe seed"));
+    await waitFor(() => expect(screen.queryByText(/Access ends on/)).toBeNull());
+  });
+
+  it("unlocks and says so when the end of access cannot be read", async () => {
+    replies["/consumer/access"] = [
+      { status: 503, body: { code: "dependency-unavailable", title: "Unavailable" } },
+    ];
+    await unlock();
+    await screen.findByText("Unlocked · client-one");
+    expect(screen.getByText(/When access ends could not be read/)).toBeTruthy();
+  });
+
   it("repeats a write with the same key after a lost answer, and only then", async () => {
     replies["/consumer/memberships"] = [
       "lost",
