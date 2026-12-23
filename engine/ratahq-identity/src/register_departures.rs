@@ -45,6 +45,23 @@ impl IdentityRegister {
             })
     }
 
+    /// Whether `departed` is an id this register, restored from an older copy, would give out
+    /// again.
+    pub fn would_reissue(&self, departed: &MembershipId) -> bool {
+        membership_ordinal(departed).is_some_and(|ordinal| ordinal >= self.next_membership_ordinal)
+    }
+
+    /// Never give out `departed`, or an id before it, again: the record of that departure
+    /// would end the new membership.
+    pub fn retire_membership_id(&mut self, departed: &MembershipId) -> Result<(), IdentityError> {
+        if self.would_reissue(departed)
+            && let Some(ordinal) = membership_ordinal(departed)
+        {
+            self.next_membership_ordinal = checked_advance(ordinal, "membership")?;
+        }
+        Ok(())
+    }
+
     /// Whether [`Self::reapply_departure`] would change this register.
     pub fn departure_is_missing(
         &self,
@@ -160,6 +177,24 @@ mod tests {
             older.membership(&membership).unwrap().state,
             MembershipState::Terminated
         );
+    }
+
+    #[test]
+    fn a_retired_membership_id_is_not_issued_again() {
+        let (mut harness, mut older, _) = register_and_copy();
+        let departed = settled_person(&mut harness, "bob", APP_A, "user-2");
+        assert!(older.would_reissue(&departed));
+        older.retire_membership_id(&departed).unwrap();
+        assert!(!older.would_reissue(&departed));
+        harness.register = older;
+        let next = settled_person(&mut harness, "bob", APP_A, "user-2");
+        assert!(next > departed);
+        // An id already behind the counter, or of another form, changes nothing.
+        let settled = harness.register.clone();
+        for id in [departed, MembershipId::new("imported-1").unwrap()] {
+            harness.register.retire_membership_id(&id).unwrap();
+        }
+        assert!(harness.register == settled);
     }
 
     #[test]

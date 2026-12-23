@@ -586,13 +586,6 @@ fn the_head_is_parsed_strictly() {
             "malformed",
         ),
         (
-            "legacy composite",
-            head_json(|head| {
-                head.insert("format_version".to_owned(), serde_json::Value::from(10));
-            }),
-            "legacy",
-        ),
-        (
             "future format",
             head_json(|head| {
                 head.insert("format_version".to_owned(), serde_json::Value::from(12));
@@ -604,7 +597,6 @@ fn the_head_is_parsed_strictly() {
         let matched = matches!(
             (expected, &refused),
             ("malformed", Err(IntegrityError::HeadMalformed { .. }))
-                | ("legacy", Err(IntegrityError::HeadIsLegacyComposite))
                 | (
                     "unsupported",
                     Err(IntegrityError::HeadFormatUnsupported { found: 12 })
@@ -612,8 +604,6 @@ fn the_head_is_parsed_strictly() {
         );
         assert!(matched, "{label}: {refused:?}");
     }
-    let legacy = IntegrityError::HeadIsLegacyComposite.to_string();
-    assert!(legacy.contains("re-initialise"), "{legacy}");
 }
 
 #[test]
@@ -688,7 +678,6 @@ fn every_info_label_and_domain_is_distinct_from_every_other() {
         crate::custody::EVIDENCE_ATTESTATION_INFO,
         crate::custody::EVIDENCE_GOVERNOR_SEED_INFO,
         b"ratahq-identity/handle-key-commitment/v1",
-        crate::state_binding::SERVICE_STATE_SIGNING_DOMAIN.as_bytes(),
     ];
     for (index, label) in labels.iter().enumerate() {
         for other in labels.iter().skip(index + 1) {

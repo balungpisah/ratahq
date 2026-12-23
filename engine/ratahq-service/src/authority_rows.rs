@@ -27,10 +27,9 @@ use ratahq_tenancy::registry::ApplicationRegistry;
 
 use crate::{
     authority_integrity::{
-        AUTHORITY_HEAD_COLLECTION, AdvanceContext, AuthorityAdvance, AuthorityChanges,
-        AuthorityHead, AuthorityIntegrityKeys, BasePresence, CapturedRow, DurableWrites,
-        IntegrityError, IntegrityState, LoadContext, TokenChecker, VerifiedAuthority, WitnessIndex,
-        verify_entities as verify_entities_rows,
+        AdvanceContext, AuthorityAdvance, AuthorityChanges, AuthorityHead, AuthorityIntegrityKeys,
+        BasePresence, CapturedRow, DurableWrites, IntegrityError, IntegrityState, LoadContext,
+        TokenChecker, VerifiedAuthority, WitnessIndex, verify_entities as verify_entities_rows,
     },
     client_auth::{
         self, ClientAuthAuthority, ClientAuthHeadScalars, ClientAuthLoader, TokenRowChange,
@@ -530,12 +529,6 @@ impl From<IntegrityError> for StartRefusal {
     }
 }
 
-/// The start-up refusal of a stored format-10 composite the store refused before transfer
-/// (`StoreError::LegacyCompositeHead`): identical to the head format check's own.
-pub(crate) fn legacy_composite_head_refusal() -> ServiceError {
-    StartRefusal::from(IntegrityError::HeadIsLegacyComposite).into()
-}
-
 impl From<StartRefusal> for ServiceError {
     fn from(refusal: StartRefusal) -> Self {
         ServiceError::AuthorityRowsRefused {
@@ -610,8 +603,8 @@ pub(crate) fn verify_and_load(
 
 /// Step one of the two-step start-up load (design section 5, steps 3 and 4): the entity rows of
 /// the verified head `stored`, verified (shape, schema, MAC, revision, order, witness slot) and
-/// handed to their loaders, then the set's count and head tag. A reserved phase-4 head row
-/// refuses and names re-initialisation. Only the result may admit token rows: the retention
+/// handed to their loaders, then the set's count and head tag.
+/// Only the result may admit token rows: the retention
 /// policy and the registered clients that bound the token read are now authenticated.
 pub(crate) fn verify_entities(
     custody: &ServiceCustody,
@@ -620,17 +613,6 @@ pub(crate) fn verify_entities(
     stored: &StoredServiceSnapshot,
     entities: Vec<EntityRow>,
 ) -> Result<EntityLoad, StartRefusal> {
-    if entities
-        .iter()
-        .any(|row| row.collection == AUTHORITY_HEAD_COLLECTION)
-    {
-        return Err(IntegrityError::HeadRowInvalid {
-            detail: "a reserved authority/head entity row is stored: this store was written by \
-                     the phase-4 dual write; re-initialise the deployment to adopt authority rows"
-                .to_owned(),
-        }
-        .into());
-    }
     let verifying_key = custody
         .state_binding_verifying_key()
         .map_err(|error| StartRefusal {

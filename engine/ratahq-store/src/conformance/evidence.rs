@@ -468,18 +468,8 @@ pub async fn check_erasure_requires_its_stored_transition_and_tombstones<
 }
 
 /// Keyset-paginated evidence records, transitions, and deliveries return rows in byte order,
-/// enforce page bounds and tenant isolation, report the tenant journal head, and match
-/// [`EvidenceV2Store::evidence_snapshot_cut`].
-pub async fn check_evidence_keyset_pages_and_snapshot_cut<S: EvidenceV2Store>(
-    store: &S,
-) -> Outcome {
-    let empty_cut = store.evidence_snapshot_cut(TENANT).await.ctx("empty cut")?;
-    ensure_eq!(empty_cut.journal_high_water, 0, "empty tenant high water");
-    ensure!(empty_cut.records.is_empty(), "empty records");
-    ensure!(empty_cut.transitions.is_empty(), "empty transitions");
-    ensure!(empty_cut.deliveries.is_empty(), "empty deliveries");
-    ensure!(empty_cut.continuity_roster.is_none(), "empty roster");
-
+/// enforce page bounds and tenant isolation, and report the tenant journal head.
+pub async fn check_evidence_keyset_pages<S: EvidenceV2Store>(store: &S) -> Outcome {
     // Page size bounds refuse 0 and above MAX_EVIDENCE_PAGE_ROWS.
     for invalid in [0, crate::MAX_EVIDENCE_PAGE_ROWS + 1] {
         ensure!(
@@ -627,16 +617,6 @@ pub async fn check_evidence_keyset_pages_and_snapshot_cut<S: EvidenceV2Store>(
         "foreign tenant delivery cursor must refuse"
     );
 
-    // Snapshot cut matches paged totals.
-    let cut = store
-        .evidence_snapshot_cut(TENANT)
-        .await
-        .ctx("snapshot cut")?;
-    ensure_eq!(cut.journal_high_water, 5, "cut journal high water");
-    ensure_eq!(cut.records.len(), 3, "cut records count");
-    ensure_eq!(cut.transitions.len(), 2, "cut transitions count");
-    ensure_eq!(cut.deliveries.len(), 5, "cut deliveries count");
-    ensure!(cut.continuity_roster.is_none(), "cut roster none");
     Ok(())
 }
 

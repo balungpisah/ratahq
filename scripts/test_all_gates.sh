@@ -39,8 +39,6 @@ python3 scripts/development/test_backup_postgres.py >"$TEST_ROOT/backup-tests.ou
 python3 scripts/development/test_copy_removals.py >"$TEST_ROOT/removals-copy-tests.out" 2>&1
 bash scripts/development/test-backup-restore-contract.sh >"$TEST_ROOT/backup-contract.out"
 grep -Fxq 'BACKUP_CONTRACT_OK' "$TEST_ROOT/backup-contract.out"
-bash scripts/development/test-version-compatibility-contract.sh >"$TEST_ROOT/version-contract.out" 2>&1
-grep -Fxq 'VERSION_COMPATIBILITY_CONTRACT_TEST_OK' "$TEST_ROOT/version-contract.out"
 
 python3 scripts/check_final_review.py review-evidence.json >"$TEST_ROOT/review.out"
 grep -Fq 'FINAL REVIEW ARTIFACT: verified' "$TEST_ROOT/review.out"

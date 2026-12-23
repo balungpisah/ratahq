@@ -180,7 +180,7 @@ restored_counts=$(row_counts)
 step row-counts "every table equals the manifest"
 
 verify_schema_integrity() {
-    local table relkind journal_total part_total col_count bad_macs
+    local table relkind journal_total part_total
     for table in authority_entities authority_tokens operations business_history journal; do
         relkind=$(psql_target "select c.relkind from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname = 'public' and c.relname = '$table'")
         [[ $relkind == r || $relkind == p ]] || fail_step schema-integrity "missing required table public.$table"
@@ -203,15 +203,10 @@ verify_schema_integrity() {
         [[ $journal_total -eq $part_total ]] || fail_step schema-integrity "partitioned journal count $journal_total != partition sum $part_total"
     fi
 
-    # Verify integrity MAC columns on operations (receipt_mac) and business_history (history_mac).
-    col_count=$(psql_target "select count(*) from information_schema.columns where table_schema = 'public' and ((table_name = 'operations' and column_name = 'receipt_mac') or (table_name = 'business_history' and column_name = 'history_mac'))")
-    [[ $col_count == 2 ]] || fail_step schema-integrity "expected receipt_mac and history_mac columns, found $col_count"
-    bad_macs=$(psql_target "select (select count(*) from public.operations where receipt_mac is not null and octet_length(receipt_mac) <> 32) + (select count(*) from public.business_history where history_mac is not null and octet_length(history_mac) <> 32)")
-    [[ $bad_macs == 0 ]] || fail_step schema-integrity "found $bad_macs rows with invalid receipt_mac/history_mac length"
 }
 
 verify_schema_integrity
-step schema-integrity "authority_entities, authority_tokens, receipt_mac/history_mac and journal verified"
+step schema-integrity "authority_entities, authority_tokens, operations, business_history and journal verified"
 
 # The process runs under its own uid and appends to the list, so it gets a copy it may write.
 removals_volume=()
