@@ -17,6 +17,8 @@ path = "src/main.rs"
 axum.workspace = true
 base64.workspace = true
 ed25519-dalek.workspace = true
+# The software passkey signs with P-256; already in the lockfile through webauthn-rs.
+p256 = { version = "0.14", features = ["ecdsa"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

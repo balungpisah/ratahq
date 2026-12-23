@@ -2546,7 +2546,7 @@
     "/subject/step-up": {
       "post": {
         "operationId": "beginSubjectStepUp",
-        "description": "Begin a forced re-authentication for exactly one action (leave, link or unlink; close-departure is covered by leave), bound to the caller's live session: prompt=login and max_age=0, and the ID token's auth_time must be present and no earlier than this start. The callback rotates the session; the step-up is single use (the action it authorises consumes it) and expires after 300 s. An ordinary session steps up for any action, a departure session only for leave, a rights-recovery session never (403 subject-session-class-insufficient).",
+        "description": "Begin a forced re-authentication for exactly one action (leave, link or unlink; close-departure is covered by leave), bound to the caller's live session: prompt=login and max_age=0, and the ID token's auth_time must be present and no earlier than this start. The callback rotates the session; the step-up is single use (the action it authorises consumes it) and expires after 300 s. A session signed in to RataHQ itself can also step up for cancel-passkey-removal; the other passkey actions are confirmed with a passkey (422 passkey-refused). An ordinary session steps up for any other action, a departure session only for leave, a rights-recovery session never (403 subject-session-class-insufficient).",
         "security": [
           {
             "subjectSession": []
@@ -2590,6 +2590,9 @@
             "$ref": "#/components/responses/Problem"
           },
           "415": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "422": {
             "$ref": "#/components/responses/Problem"
           },
           "503": {
@@ -3007,6 +3010,429 @@
             "$ref": "#/components/responses/Problem"
           },
           "409": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/subject/passkeys": {
+      "get": {
+        "operationId": "listSubjectPasskeys",
+        "description": "The passkeys of the person's RataHQ account that still work. Only an ordinary session signed in to RataHQ itself has them; any other is 403 subject-session-class-insufficient.",
+        "security": [
+          {
+            "subjectSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The account's passkeys",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/subject-passkeys-response.schema.json"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      },
+      "post": {
+        "operationId": "addSubjectPasskey",
+        "description": "Complete an addition started by this session. The step-up is used up and the response sets a rotated session cookie. ES256 keys only, with the person verified by the device; at most ten passkeys. An answer that does not complete the ceremony is 422 passkey-refused. History records subject-passkey-added by handle.",
+        "security": [
+          {
+            "subjectSession": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "x-csrf-token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{43}$"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "schemas/subject-passkey-add-request.schema.json"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Durable receipt",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/subject-passkey-operation-response.schema.json"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "409": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "413": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "415": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "422": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/subject/passkeys/start": {
+      "post": {
+        "operationId": "startSubjectPasskeyAddition",
+        "description": "Start adding a passkey. Needs a fresh add-passkey step-up made with an existing passkey of the account. The first passkey is added when the account is created, not here (422 passkey-refused).",
+        "security": [
+          {
+            "subjectSession": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "x-csrf-token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{43}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The options for navigator.credentials.create()",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/subject-passkey-start-response.schema.json"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "422": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/subject/passkeys/confirmation/start": {
+      "post": {
+        "operationId": "startSubjectPasskeyConfirmation",
+        "description": "Start confirming one passkey action with a passkey of the account. For its first 72 hours a passkey confirms neither remove-passkey nor cancel-passkey-removal.",
+        "security": [
+          {
+            "subjectSession": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "x-csrf-token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{43}$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "schemas/subject-passkey-confirmation-start-request.schema.json"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The options for navigator.credentials.get()",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/subject-passkey-start-response.schema.json"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "413": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "415": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "422": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/subject/passkeys/confirmation": {
+      "post": {
+        "operationId": "confirmSubjectPasskey",
+        "description": "Complete a confirmation started by this session. The response sets a rotated session cookie that carries a step-up for exactly that action: single use, and it expires after 300 s. A use whose counter went back is refused (422 passkey-refused) and recorded; a device that always reports zero keeps working.",
+        "security": [
+          {
+            "subjectSession": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "x-csrf-token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{43}$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "schemas/subject-passkey-confirmation-request.schema.json"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The confirmed action",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/subject-passkey-confirmation-response.schema.json"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "413": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "415": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "422": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/subject/passkeys/{passkey}/removal": {
+      "post": {
+        "operationId": "requestSubjectPasskeyRemoval",
+        "description": "Ask for a passkey to be removed. Needs a fresh remove-passkey step-up made with a passkey. The passkey works until the removal takes effect, 72 hours later. The last passkey cannot be removed. History records subject-passkey-removal-requested by handle.",
+        "security": [
+          {
+            "subjectSession": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "passkey",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^passkey-[1-9][0-9]{0,19}$"
+            }
+          },
+          {
+            "name": "x-csrf-token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{43}$"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Durable receipt",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/subject-passkey-operation-response.schema.json"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "409": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "422": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/subject/passkeys/{passkey}/removal/cancel": {
+      "post": {
+        "operationId": "cancelSubjectPasskeyRemoval",
+        "description": "Cancel a removal that has not taken effect. Needs a fresh cancel-passkey-removal step-up made with any other sign-in method: another passkey, or the RataHQ provider sign-in. History records subject-passkey-removal-cancelled by handle.",
+        "security": [
+          {
+            "subjectSession": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "passkey",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^passkey-[1-9][0-9]{0,19}$"
+            }
+          },
+          {
+            "name": "x-csrf-token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{43}$"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Durable receipt",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/subject-passkey-operation-response.schema.json"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "409": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "422": {
             "$ref": "#/components/responses/Problem"
           },
           "503": {

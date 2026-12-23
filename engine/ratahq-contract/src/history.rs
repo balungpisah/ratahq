@@ -146,6 +146,9 @@ business_event_kinds! {
     SubjectRecoveryBegun => "subject-recovery-begun",
     SubjectRecoveryContested => "subject-recovery-contested",
     IdentityRecoveryCompleted => "identity-recovery-completed",
+    SubjectPasskeyAdded => "subject-passkey-added",
+    SubjectPasskeyRemovalRequested => "subject-passkey-removal-requested",
+    SubjectPasskeyRemovalCancelled => "subject-passkey-removal-cancelled",
 }
 
 #[cfg(test)]

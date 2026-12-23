@@ -35,6 +35,8 @@ boundaries:
   the tenant/application registry every other crate consumes
 - `ratahq-identity` — the key register; every authenticated fact flows through
   here
+- `ratahq-passkey` — adding and using a passkey of the RataHQ account: the one list
+  of accepted key types and the one site address around `webauthn-rs`; keeps no state
 - `ratahq-service` `client_auth` — workload EdDSA assertion verification and the
   `rt1_` scoped bearer token it mints; there is no separate authentication crate
 - `ratahq-service` evidence and trust — `evidence_intake` (the one admission path

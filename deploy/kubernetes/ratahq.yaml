@@ -1,6 +1,6 @@
 # Operator-supplied prerequisites (not defined here): ConfigMaps ratahq-config (keys
-# production-consumer-v1.json and optional trusted-proxy for RATAHQ_API_TRUSTED_PROXY behind
-# ingress) and ratahq-genesis-plan (key genesis-plan.json); Secrets ratahq-custody (keys
+# production-consumer-v1.json, optional trusted-proxy for RATAHQ_API_TRUSTED_PROXY behind
+# ingress, and optional subject-origin for RATAHQ_API_SUBJECT_ORIGIN) and ratahq-genesis-plan (key genesis-plan.json); Secrets ratahq-custody (keys
 # custody-bundle.json and management-bootstrap.json) and ratahq-database. See the runbook for
 # exact keys and custody boundaries.
 #
@@ -93,6 +93,13 @@ spec:
                 configMapKeyRef:
                   name: ratahq-config
                   key: trusted-proxy
+                  optional: true
+            # The https address of the person's page. Passkeys belong to it; absent, they are off.
+            - name: RATAHQ_API_SUBJECT_ORIGIN
+              valueFrom:
+                configMapKeyRef:
+                  name: ratahq-config
+                  key: subject-origin
                   optional: true
           ports:
             - name: http

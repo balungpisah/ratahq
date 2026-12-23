@@ -1,0 +1,23 @@
+[package]
+name = "ratahq-passkey"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+description = "Passkey ceremonies for the RataHQ account, over webauthn-rs"
+
+[dependencies]
+base64.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+url.workspace = true
+uuid = "1"
+# Unmodified upstream (MPL-2.0). No default features: no attestation, and never a `danger-*`
+# feature. It compiles the `rsa` crate; ALLOWED_KEY_TYPES keeps every RSA key out.
+webauthn-rs = { version = "=0.6.3", default-features = false }
+
+[dev-dependencies]
+ratahq-test-idp = { path = "../ratahq-test-idp" }
+
+[lints]
+workspace = true

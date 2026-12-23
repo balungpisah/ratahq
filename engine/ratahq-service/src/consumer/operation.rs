@@ -21,6 +21,7 @@ pub struct OperationView<T> {
 /// construct one; persistence checks its immutable operation row before staging the command.
 type ReplayFingerprint<C> = fn(&C, u64) -> Result<String, ServiceError>;
 
+#[derive(Clone)]
 pub(crate) struct PreparedConsumerOperation<C> {
     pub(super) command: C,
     pub(super) intent: ConsumerOperationIntent,
@@ -73,6 +74,7 @@ pub trait ConsumerOperationResult: DeserializeOwned {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct ConsumerOperationIntent {
     pub(super) workload: AuthorizedWorkload,
     key: ratahq_store::OperationKey,

@@ -262,6 +262,7 @@ pub const DEFAULT_HISTORY_LIMIT: u16 = ratahq_store::DEFAULT_BUSINESS_HISTORY_PA
 mod provider_keys;
 #[path = "subject.rs"]
 mod subject;
+pub use subject::passkeys::Passkeys;
 pub use subject::{
     CSRF_HEADER as SUBJECT_CSRF_HEADER, LOGIN_COOKIE as SUBJECT_LOGIN_COOKIE,
     SESSION_COOKIE as SUBJECT_SESSION_COOKIE,
@@ -299,6 +300,7 @@ pub struct ConsumerAppState<S: Store> {
         ratahq_service::persistence::registration_status::RegistrationStatusAuthority<S>,
     reads: ReadAuthorityHandle<S>,
     subject: Arc<subject::SubjectLogins>,
+    passkeys: Option<Arc<Passkeys>>,
     #[cfg(test)]
     test_unix_now: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
@@ -368,6 +370,7 @@ impl<S: Store> ConsumerAppState<S> {
             registration_status,
             reads,
             subject: Arc::new(subject::SubjectLogins::new()?),
+            passkeys: None,
             #[cfg(test)]
             test_unix_now,
         })
@@ -380,6 +383,12 @@ impl<S: Store> ConsumerAppState<S> {
     ) -> Result<Self, &'static str> {
         self.subject = Arc::new(subject::SubjectLogins::with_trusted_proxy(trusted)?);
         Ok(self)
+    }
+
+    /// The site passkeys belong to; `None` leaves them switched off.
+    pub fn with_passkeys(mut self, passkeys: Option<Passkeys>) -> Self {
+        self.passkeys = passkeys.map(Arc::new);
+        self
     }
 
     /// Test-only: a different per-route start bucket for subject logins.
@@ -687,6 +696,7 @@ impl<S: Store> Clone for ConsumerAppState<S> {
             registration_status: self.registration_status.clone(),
             reads: self.reads.clone(),
             subject: Arc::clone(&self.subject),
+            passkeys: self.passkeys.clone(),
             #[cfg(test)]
             test_unix_now: self.test_unix_now.clone(),
         }
@@ -939,6 +949,30 @@ fn build_consumer_router<S: Store + Clone + 'static>(
         .route(
             "/subject/recovery/contest",
             post(subject::contest_recovery::<S>),
+        )
+        .route(
+            "/subject/passkeys",
+            get(subject::passkeys::list::<S>).post(subject::passkeys::add::<S>),
+        )
+        .route(
+            "/subject/passkeys/start",
+            post(subject::passkeys::start_addition::<S>),
+        )
+        .route(
+            "/subject/passkeys/confirmation/start",
+            post(subject::passkeys::start_confirmation::<S>),
+        )
+        .route(
+            "/subject/passkeys/confirmation",
+            post(subject::passkeys::confirm::<S>),
+        )
+        .route(
+            "/subject/passkeys/{passkey}/removal",
+            post(subject::passkeys::request_removal::<S>),
+        )
+        .route(
+            "/subject/passkeys/{passkey}/removal/cancel",
+            post(subject::passkeys::cancel_removal::<S>),
         )
         .route("/contribution/typed-claims", post(submit_typed_claim::<S>))
         .route(

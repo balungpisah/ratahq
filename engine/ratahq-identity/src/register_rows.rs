@@ -18,7 +18,10 @@ use subtle::ConstantTimeEq;
 
 use super::restore::RegisterParts;
 use super::*;
-use crate::recovery::{RecoveryAttempt, RecoveryCodeSet};
+use crate::{
+    passkey::PasskeySet,
+    recovery::{RecoveryAttempt, RecoveryCodeSet},
+};
 
 pub(super) const META: &str = "identity/meta";
 pub(super) const COUNTERS: &str = "identity/counters";
@@ -28,6 +31,7 @@ pub(super) const PROVIDER_ROUTE: &str = "identity/provider-route";
 pub(super) const INVITATION: &str = "identity/invitation";
 pub(super) const RECOVERY_CODES: &str = "identity/recovery-codes";
 pub(super) const RECOVERY_ATTEMPT: &str = "identity/recovery-attempt";
+pub(super) const PASSKEYS: &str = "identity/passkeys";
 pub(super) const PERSON: &str = "identity/person";
 pub(super) const MEMBERSHIP: &str = "identity/membership";
 pub(super) const BINDING: &str = "identity/binding";
@@ -35,7 +39,7 @@ pub(super) const MERGE: &str = "identity/merge";
 pub(super) const EVENT: &str = "identity/event";
 
 /// Every collection the register writes, in the order [`IdentityRegister::rows`] emits them.
-pub const IDENTITY_COLLECTIONS: [&str; 13] = [
+pub const IDENTITY_COLLECTIONS: [&str; 14] = [
     META,
     COUNTERS,
     APPLICATION,
@@ -44,6 +48,7 @@ pub const IDENTITY_COLLECTIONS: [&str; 13] = [
     INVITATION,
     RECOVERY_CODES,
     RECOVERY_ATTEMPT,
+    PASSKEYS,
     PERSON,
     MEMBERSHIP,
     BINDING,
@@ -165,6 +170,7 @@ enum Entry<'a> {
     Invitation(&'a InvitationRecord),
     RecoveryCodes(&'a RecoveryCodeSet),
     RecoveryAttempt(&'a RecoveryAttempt),
+    Passkeys(&'a PasskeySet),
     Person(&'a PersonRecord),
     Membership(&'a MembershipRecord),
     Binding(&'a BindingRecord),
@@ -183,6 +189,7 @@ impl Entry<'_> {
             Self::Invitation(invitation) => encode(invitation),
             Self::RecoveryCodes(set) => encode(set),
             Self::RecoveryAttempt(attempt) => encode(attempt),
+            Self::Passkeys(set) => encode(set),
             Self::Person(person) => encode(person),
             Self::Membership(membership) => encode(membership),
             Self::Binding(binding) => encode(binding),
@@ -295,6 +302,9 @@ impl IdentityRegister {
                 None,
                 Entry::RecoveryAttempt(attempt),
             )?;
+        }
+        for (subject, set) in self.passkeys.sorted_iter() {
+            visit(PASSKEYS, subject.to_string(), None, Entry::Passkeys(set))?;
         }
         for (subject, person) in self.persons.sorted_iter() {
             visit(PERSON, subject.to_string(), None, Entry::Person(person))?;
@@ -487,6 +497,20 @@ impl IdentityRegister {
                 Change::Delete(subject) => rows.delete(RECOVERY_ATTEMPT, subject.to_string(), None),
             }
         }
+        for change in self.passkeys.changes_against(&base.passkeys) {
+            match change {
+                Change::Upsert(subject, set) => {
+                    rows.upsert(
+                        PASSKEYS,
+                        subject.to_string(),
+                        None,
+                        set,
+                        base.passkeys.contains_key(&subject),
+                    )?;
+                }
+                Change::Delete(subject) => rows.delete(PASSKEYS, subject.to_string(), None),
+            }
+        }
         for change in self.persons.changes_against(&base.persons) {
             match change {
                 Change::Upsert(subject, person) => {
@@ -597,6 +621,7 @@ pub struct RegisterLoader {
     invitations: BTreeMap<String, InvitationRecord>,
     recovery_codes: BTreeMap<MembershipId, RecoveryCodeSet>,
     recovery_attempts: BTreeMap<SubjectId, RecoveryAttempt>,
+    passkeys: BTreeMap<SubjectId, PasskeySet>,
     persons: BTreeMap<SubjectId, PersonRecord>,
     memberships: BTreeMap<MembershipId, MembershipRecord>,
     bindings: BTreeMap<BindingId, BindingRecord>,
@@ -668,6 +693,7 @@ impl RegisterLoader {
             invitations: BTreeMap::new(),
             recovery_codes: BTreeMap::new(),
             recovery_attempts: BTreeMap::new(),
+            passkeys: BTreeMap::new(),
             persons: BTreeMap::new(),
             memberships: BTreeMap::new(),
             bindings: BTreeMap::new(),
@@ -739,6 +765,12 @@ impl RegisterLoader {
                 let attempt = decode(&row, value)?;
                 let subject = parse_key(&row)?;
                 insert_once(&mut self.recovery_attempts, &row, subject, attempt)?;
+            }
+            PASSKEYS => {
+                expect_tenant(&row, None)?;
+                let set = decode(&row, value)?;
+                let subject = parse_key(&row)?;
+                insert_once(&mut self.passkeys, &row, subject, set)?;
             }
             PERSON => {
                 expect_tenant(&row, None)?;
@@ -888,6 +920,7 @@ impl RegisterLoader {
             invitations: self.invitations,
             recovery_codes: self.recovery_codes,
             recovery_attempts: self.recovery_attempts,
+            passkeys: self.passkeys,
             persons: self.persons,
             memberships: self.memberships,
             pair_reservations,
@@ -966,6 +999,7 @@ impl IdentityRegister {
             + self.invitations.len()
             + self.recovery_codes.len()
             + self.recovery_attempts.len()
+            + self.passkeys.len()
             + self.persons.len()
             + self.memberships.len()
             + self.bindings.len()
@@ -992,6 +1026,7 @@ impl IdentityRegister {
             || self.invitations.has_dirty()
             || self.recovery_codes.has_dirty()
             || self.recovery_attempts.has_dirty()
+            || self.passkeys.has_dirty()
             || self.persons.has_dirty()
             || self.memberships.has_dirty()
             || self.pair_reservations.has_dirty()

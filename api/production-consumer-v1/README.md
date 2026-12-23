@@ -202,7 +202,7 @@ ordinary one (never at compromised control). A sign-in by the account a leave fe
 that membership is still `leaving`, earns only a `departure` session (so a lost leave response
 can still be closed); an ended membership earns none.
 Leave, close-departure, link, unlink, and recovery-codes enrolment need a **step-up** for exactly that action:
-`POST /subject/step-up` (`{route, action}`, `action` one of `leave | link | unlink | recovery-codes`, with
+`POST /subject/step-up` (`{route, action}`, `action` one of `leave | link | unlink | recovery-codes | cancel-passkey-removal`, with
 `x-csrf-token`) starts a sign-in with `prompt=login&max_age=0` bound to the live session; the
 callback requires `auth_time` present and no earlier than that start, answers
 `303 /me?stepup=<action>|failed` and rotates the session cookie. A step-up is **single use**
@@ -253,12 +253,42 @@ departure session steps up again with the account that left.
   a claim about this membership and returns the lifecycle receipt platforms get. A claim that is not
   about this membership is `404 claim-not-found`.
 - `GET /subject/grants` lists the membership's presentation grants with the current
-  `consent_revision`. `POST /subject/grants` creates one (it needs a fresh step-up and rotates the
-  session), `POST /subject/grants/{grant_id}/narrow` shortens its `period`, and
+  `consent_revision`. `POST /subject/grants` creates one (it needs a fresh step-up, not
+  one for a passkey action, and rotates the session), `POST /subject/grants/{grant_id}/narrow` shortens its `period`, and
   `POST /subject/grants/{grant_id}/withdraw` ends it. Each change takes `x-csrf-token`,
   `Idempotency-Key` and `expected_consent_revision`; a stale revision is
   `409 owner-presentation-revision`. The period is a nested object here
   (`"period":{"starts_at_unix_seconds","ends_at_unix_seconds"}`).
+
+Passkeys belong to the person's RataHQ account, so only an ordinary session signed in to RataHQ
+itself has them (any other is `403 subject-session-class-insufficient`). For now they confirm
+changes to the passkeys themselves. RataHQ accepts ES256 keys, needs the device to verify the
+person, and keeps the public key only.
+
+- `GET /subject/passkeys` lists them with the person's own names. At most ten.
+- To confirm `add-passkey`, `remove-passkey` or `cancel-passkey-removal` with a passkey:
+  `POST /subject/passkeys/confirmation/start` (`{action}`) returns `{ceremony, options}`; give
+  `options.publicKey` to `navigator.credentials.get()` and send the result to
+  `POST /subject/passkeys/confirmation` (`{ceremony, credential}`). This is the step-up for that
+  action: the session cookie is rotated, and the step-up is single use and expires after 300 s. A
+  ceremony belongs to one session, is used once and ends after 300 s.
+- Adding one: an `add-passkey` step-up with a passkey the account already has, then
+  `POST /subject/passkeys/start` and `navigator.credentials.create()`, then
+  `POST /subject/passkeys` (`{ceremony, name, credential}`, `Idempotency-Key`). The first passkey
+  is added when the account is created.
+- Removing one: a `remove-passkey` step-up, then `POST /subject/passkeys/{passkey}/removal`
+  (`Idempotency-Key`). The removal takes effect after 72 hours, and the passkey works until then.
+  The last passkey cannot be removed. Any other sign-in method can cancel it before that, with a
+  `cancel-passkey-removal` step-up and `POST /subject/passkeys/{passkey}/removal/cancel`
+  (`Idempotency-Key`). For its first 72 hours a new passkey can neither ask for a removal nor
+  cancel one.
+- A device's use counter must go forward. A use whose counter went back is refused and recorded; a
+  device that always reports zero keeps working.
+
+Each call that changes something takes `x-csrf-token`. A refused answer or change is
+`422 passkey-refused`; an unknown passkey is `404 not-found`. History records
+`subject-passkey-added`, `subject-passkey-removal-requested` and
+`subject-passkey-removal-cancelled` by handle.
 
 Recovery (P4). From an ordinary session with a `recovery-codes` step-up,
 `POST /subject/recovery-codes` (`x-csrf-token`, `Idempotency-Key`) enrols ten codes

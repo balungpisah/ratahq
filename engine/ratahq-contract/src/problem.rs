@@ -94,6 +94,7 @@ pub const CONSUMER_PROBLEM_CODES: &[(&str, u16)] = &[
     ("subject-step-up-required", 401),
     ("subject-session-class-insufficient", 403),
     ("subject-confirmation-required", 409),
+    ("passkey-refused", 422),
     ("subject-recovery-quarantine-active", 409),
     ("subject-recovery-contested", 409),
     ("identity-recovery-adjudicator-conflict", 409),

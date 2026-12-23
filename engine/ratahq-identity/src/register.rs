@@ -35,7 +35,7 @@
 //! [`IdentityRegister::transition_membership`] with [`MembershipTransition::Reactivate`],
 //! which exists only for `suspended` and requires the adjudicator role.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[path = "register_enrolment.rs"]
 mod enrolment;
@@ -88,6 +88,8 @@ mod rows;
 pub use rows::{IDENTITY_COLLECTIONS, RegisterLoader};
 #[path = "register_invitations.rs"]
 mod invitations;
+#[path = "register_passkeys.rs"]
+mod passkeys;
 #[path = "register_recovery.rs"]
 mod recovery;
 #[path = "register_restore.rs"]
@@ -118,6 +120,7 @@ mod depths {
     pub(super) const INVITATIONS: Depth = Depth::Three;
     pub(super) const RECOVERY_CODES: Depth = Depth::Three;
     pub(super) const RECOVERY_ATTEMPTS: Depth = Depth::Two;
+    pub(super) const PASSKEYS: Depth = Depth::Three;
     pub(super) const MERGES: Depth = Depth::Two;
 }
 
@@ -287,6 +290,8 @@ pub struct IdentityRegister {
     recovery_codes: CowMap<MembershipId, crate::recovery::RecoveryCodeSet>,
     /// `person -> begun recovery attempt`.
     recovery_attempts: CowMap<SubjectId, crate::recovery::RecoveryAttempt>,
+    /// `person -> passkeys of the RataHQ account` (public keys only).
+    passkeys: CowMap<SubjectId, crate::passkey::PasskeySet>,
     persons: CowMap<SubjectId, PersonRecord>,
     memberships: CowMap<MembershipId, MembershipRecord>,
     /// `subject|application -> membership`, holding the pair reservation.
@@ -376,6 +381,7 @@ impl IdentityRegister {
             invitations: CowMap::with_depth(depths::INVITATIONS),
             recovery_codes: CowMap::with_depth(depths::RECOVERY_CODES),
             recovery_attempts: CowMap::with_depth(depths::RECOVERY_ATTEMPTS),
+            passkeys: CowMap::with_depth(depths::PASSKEYS),
             persons: CowMap::with_depth(depths::POPULATION),
             memberships: CowMap::with_depth(depths::POPULATION),
             pair_reservations: CowMap::with_depth(depths::POPULATION),

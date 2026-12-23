@@ -6,6 +6,8 @@ Six features and two packages are forbidden from every release binary graph:
   which mints a subject capability with no verified login; `[dev-dependencies]` only,
   docs/plans/end-person-authentication.md P1)
 - `ratahq-identity` feature `loopback-routes` (dev-only loopback provider routes / token endpoints)
+- `ratahq-identity` feature `first-passkey-by-sign-in` (test-only: a provider sign-in adds the first
+  passkey of an account)
 - `ratahq-api` feature `dev-identity` (dev-only identity routes and operator invitations)
 - `ratahq-service` feature `authority-shadow-oracle` (R8 phase 3 shadow oracle test hook)
 - `ratahq-api` feature `contract-conformance` (test-only response check that panics on a mismatch)
@@ -29,6 +31,8 @@ FORBIDDEN = (
     # Development-only loopback provider routes / token endpoints and operator invitations.
     'ratahq-identity feature "loopback-routes"',
     'ratahq-api feature "dev-identity"',
+    # Test-only: a provider sign-in alone adds the first passkey of an account.
+    'ratahq-identity feature "first-passkey-by-sign-in"',
     # The test-only response check: it panics when an answer leaves the published contract.
     'ratahq-api feature "contract-conformance"',
     # The R8 phase 3 authority-row shadow oracle: a test hook that panics on divergence.

@@ -14,6 +14,7 @@ use super::*;
 
 mod grants;
 mod journey;
+mod passkeys;
 mod person_controls;
 mod recovery;
 

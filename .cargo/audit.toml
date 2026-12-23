@@ -5,7 +5,9 @@ ignore = [
     # and ratahq-shell uses it solely to verify the IdP's RS256 ID-token signatures with the
     # IdP's public keys. The attack needs RSA private-key decryption or signing; the only
     # private key is a throwaway mock-IdP key in tests/operator_oidc.rs. Drop this entry once
-    # rsa ships a constant-time release.
+    # rsa ships a constant-time release. webauthn-rs also compiles rsa, at a version this advisory
+    # does not cover; ratahq-passkey accepts ES256 keys only, so no RSA key ever reaches it, and it
+    # only checks signatures with public keys.
     "RUSTSEC-2023-0071",
     # sqlx-sqlite / libsqlite3-sys appears in Cargo.lock as an inactive workspace feature
     # entry only; engine/Cargo.toml builds sqlx with default-features = false and

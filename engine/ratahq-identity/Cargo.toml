@@ -12,6 +12,9 @@ test-support = []
 # DEVELOPMENT ONLY: accept loopback `http` provider routes for the local test IdP. Refused in
 # release graphs by scripts/security/check_release_features.py.
 loopback-routes = []
+# TEST ONLY: let a fresh provider sign-in add the first passkey of an account, which the first
+# sign-up will do. Refused in release graphs by scripts/security/check_release_features.py.
+first-passkey-by-sign-in = []
 
 [dependencies]
 base64.workspace = true
@@ -22,6 +25,7 @@ ed25519-dalek.workspace = true
 ring = "0.17"
 ratahq-engine.workspace = true
 ratahq-identifiers.workspace = true
+ratahq-passkey.workspace = true
 ratahq-state.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -31,6 +35,7 @@ thiserror.workspace = true
 url.workspace = true
 
 [dev-dependencies]
+ratahq-test-idp = { path = "../ratahq-test-idp" }
 pretty_assertions.workspace = true
 # Test-only RS256 ID-token minting with a throwaway key, as ratahq-shell's mock IdP does;
 # already in the lockfile. Production verification uses `ring`, not this crate.
