@@ -50,7 +50,22 @@ const matches = (request, wanted) => {
 };
 const text = (element) => (element?.textContent ?? "").replace(/\s+/g, " ").trim();
 
-export async function openPage(origin, path, coverage) {
+/** Keeps the cookies one browser would hold. */
+export function keepCookies(cookies, response) {
+  for (const issued of response.headers.getSetCookie()) {
+    const [pair, ...attributes] = issued.split(";");
+    const at = pair.indexOf("=");
+    const ended = attributes.some((attribute) => /^\s*max-age=0\s*$/i.test(attribute));
+    if (ended) cookies.delete(pair.slice(0, at));
+    else cookies.set(pair.slice(0, at), pair.slice(at + 1));
+  }
+}
+export const cookieHeader = (cookies) =>
+  cookies.size > 0
+    ? { cookie: [...cookies].map(([name, value]) => `${name}=${value}`).join("; ") }
+    : {};
+
+export async function openPage(origin, path, coverage, cookies = new Map()) {
   const documentResponse = await fetch(new URL(path, origin));
   if (!documentResponse.ok) throw new Error(`${path} answered ${documentResponse.status}`);
   const pageErrors = [];
@@ -106,7 +121,6 @@ export async function openPage(origin, path, coverage) {
   window.Element.prototype.getAnimations ??= () => [];
   window.Element.prototype.scrollIntoView ??= () => {};
 
-  let cookie = "";
   let inFlight = 0;
   let requests = [];
   window.fetch = async (target, init = {}) => {
@@ -126,12 +140,11 @@ export async function openPage(origin, path, coverage) {
         ...rest,
         headers: {
           ...init.headers,
-          ...(cookie ? { cookie } : {}),
+          ...cookieHeader(cookies),
           "x-forwarded-for": coverage.nextClientAddress(),
         },
       });
-      const issued = response.headers.get("set-cookie");
-      if (issued) cookie = issued.split(";")[0];
+      keepCookies(cookies, response);
       record.status = response.status;
       if (!response.ok) {
         const { code, detail } = await response.clone().json().catch(() => ({}));
