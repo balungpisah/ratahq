@@ -20,6 +20,11 @@ let confirming: string;
 /** What listing the passkeys answers when the session has none. */
 let listStatus: number;
 let refusal: string | null;
+let sessionStatus: number;
+/** What the record answers, by the claim it is asked to continue after. */
+let record: Record<string, unknown>;
+/** Holds back the passkey list until it is called. */
+let holdPasskeys: Promise<void> | null;
 
 class FakeCredential {
   toJSON() {
@@ -40,7 +45,13 @@ const json = (body: unknown, status = 200) =>
 
 function answer(path: string, init?: RequestInit): Response {
   if (init?.method !== "POST") {
-    if (path === `${SUBJECT}/session`) return json(session);
+    if (path === `${SUBJECT}/session`) {
+      return sessionStatus === 200 ? json(session) : json({ code: "refused" }, sessionStatus);
+    }
+    if (path.startsWith(`${SUBJECT}/record`)) {
+      const after = new URL(path, "https://me.example").searchParams.get("after_claim_id") ?? "";
+      return json(record[after] ?? {});
+    }
     if (path === `${SUBJECT}/passkeys`) {
       return passkeys ? json({ passkeys }) : json({ code: "no-passkeys-here" }, listStatus);
     }
@@ -54,7 +65,7 @@ function answer(path: string, init?: RequestInit): Response {
   }
   const body = init.body ? JSON.parse(String(init.body)) : undefined;
   writes.push({ path, body, csrf: new Headers(init.headers).get("x-csrf-token") });
-  if (refusal && path === `${SUBJECT}/passkeys/confirmation`) {
+  if (refusal && [`${SUBJECT}/passkeys/confirmation`, `${SUBJECT}/step-up`].includes(path)) {
     return json({ code: refusal, detail: "refused" }, 422);
   }
   if (path === `${SUBJECT}/passkeys/confirmation`) {
@@ -79,6 +90,9 @@ beforeEach(() => {
   deviceError = null;
   listStatus = 403;
   refusal = null;
+  sessionStatus = 200;
+  record = {};
+  holdPasskeys = null;
   passkeys = [PHONE, LAPTOP];
   session = {
     application: "ratahq",
@@ -89,7 +103,10 @@ beforeEach(() => {
   };
   // jsdom has no animations, which the tab panels wait for.
   Element.prototype.getAnimations = () => [];
-  vi.stubGlobal("fetch", async (path: string, init?: RequestInit) => answer(path, init));
+  vi.stubGlobal("fetch", async (path: string, init?: RequestInit) => {
+    if (path === `${SUBJECT}/passkeys` && init?.method !== "POST") await holdPasskeys;
+    return answer(path, init);
+  });
   vi.stubGlobal("PublicKeyCredential", FakeCredential);
   const device = async () => {
     if (deviceError) throw new DOMException("no passkey", deviceError);
@@ -286,5 +303,133 @@ describe("Passkeys on the person's page", () => {
     fireEvent.click(screen.getByRole("tab", { name: /Memberships/ }));
     await screen.findByText("Connected Sign-In Methods");
     expect(screen.queryByText("Passkeys")).toBeNull();
+  });
+
+  it("asks again for a passkey action whose confirmation has run out", async () => {
+    session = {
+      ...session,
+      step_up_action: "remove-passkey",
+      step_up_expires_at_unix_seconds: Math.floor(Date.now() / 1000) - 1,
+    };
+    await openTab(/Memberships/);
+    await screen.findByText("Laptop");
+    press("Remove Laptop");
+    await screen.findByText(/You can now remove a passkey/);
+    expect(paths()).toEqual([
+      `${SUBJECT}/passkeys/confirmation/start`,
+      `${SUBJECT}/passkeys/confirmation`,
+    ]);
+  });
+
+  it("offers nothing to confirm before it knows whether there are passkeys", async () => {
+    let release = () => {};
+    holdPasskeys = new Promise((resolve) => {
+      release = resolve;
+    });
+    render(<MeApp />);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(screen.queryByText("Signed in")).toBeNull();
+    release();
+    await screen.findByText("Signed in");
+    fireEvent.click(screen.getByRole("tab", { name: /Recovery Codes/ }));
+    press("Generate recovery codes");
+    await screen.findByText(/^Confirmed/);
+    expect(paths()[0]).toBe(`${SUBJECT}/passkeys/confirmation/start`);
+  });
+
+  it("sends a person with passkeys to RataHQ when another sign-in cannot confirm", async () => {
+    passkeys = null;
+    refusal = "passkey-refused";
+    await openTab(/Recovery Codes/);
+    press("Generate recovery codes");
+    await screen.findByText("Your account has a passkey. Sign in to RataHQ to confirm this.");
+  });
+});
+
+describe("The person's page", () => {
+  const membership = (claims: string[], next_cursor: string | null) => ({
+    memberships: [
+      {
+        application: "ratahq",
+        membership_handle: "0123456789abcdef0123456789abcdef",
+        state: "active",
+        projection: {
+          claims: claims.map((claim_id) => ({
+            claim_id,
+            signal_type: `signal ${claim_id}`,
+            state: "active",
+            contest_path: "platform",
+          })),
+          truncated: next_cursor !== null,
+          next_cursor,
+        },
+      },
+    ],
+  });
+
+  it("adds older records to the account they belong to", async () => {
+    record = { "": membership(["claim-2"], "claim-2"), "claim-2": membership(["claim-1"], null) };
+    render(<MeApp />);
+    await screen.findByText("signal claim-2");
+    press("Load older records");
+    await screen.findByText("signal claim-1");
+    expect(screen.getByText("signal claim-2")).toBeTruthy();
+    expect(screen.getAllByRole("article")).toHaveLength(1);
+    expect(screen.queryByText(/State at commit/)).toBeNull();
+    expect(screen.queryByRole("button", { name: "Load older records" })).toBeNull();
+  });
+
+  it("links through the provider route the person names", async () => {
+    session = {
+      ...session,
+      step_up_action: "link",
+      step_up_expires_at_unix_seconds: Math.floor(Date.now() / 1000) + 300,
+    };
+    await openTab(/Memberships/);
+    fireEvent.input(await screen.findByLabelText("Provider route of the account to link"), {
+      target: { value: " second-provider " },
+    });
+    press("Continue account link");
+    await waitFor(() => expect(paths()).toEqual([`${SUBJECT}/bindings/link`]));
+    expect(writes[0].body).toEqual({ route: "second-provider" });
+  });
+
+  it("does not call a session it could not read signed out", async () => {
+    sessionStatus = 503;
+    render(<MeApp />);
+    await screen.findByText(/Your session could not be read/);
+    expect(screen.queryByRole("button", { name: "Sign in with OIDC" })).toBeNull();
+    cleanup();
+    sessionStatus = 401;
+    render(<MeApp />);
+    await screen.findByRole("button", { name: "Sign in with OIDC" });
+  });
+
+  it("forgets the account's lists when the session becomes a departure", async () => {
+    record = { "": membership(["claim-1"], null) };
+    session = {
+      ...session,
+      step_up_action: "leave",
+      step_up_expires_at_unix_seconds: Math.floor(Date.now() / 1000) + 300,
+    };
+    await openTab(/Recovery Codes/);
+    session = { ...session, class: "departure" };
+    press("Leave this membership");
+    await screen.findByRole("button", { name: "Close departure permanently" });
+    fireEvent.click(screen.getByRole("tab", { name: /Memberships/ }));
+    await screen.findByText("No sign-in methods loaded.");
+    fireEvent.click(screen.getByRole("tab", { name: /My Record/ }));
+    await screen.findByText("No contribution records are loaded yet.");
+  });
+
+  it("forgets that the passkeys were unreadable once signed out", async () => {
+    passkeys = null;
+    listStatus = 503;
+    await openTab(/Memberships/);
+    await screen.findByText(/Your passkeys could not be read/);
+    sessionStatus = 401;
+    press("Sign out");
+    await screen.findByRole("button", { name: "Sign in with OIDC" });
+    expect(screen.queryByText(/Your passkeys could not be read/)).toBeNull();
   });
 });

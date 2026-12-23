@@ -44,7 +44,6 @@ interface SubjectClaim {
   claim_id: string;
   signal_type: string;
   state: string;
-  recorded_state?: string;
   finalized?: boolean;
   confidential?: boolean;
   contest_path: string;
@@ -132,6 +131,26 @@ function readStored(key: string, fallback: string): string {
   }
 }
 
+/** Where the record goes on after these memberships, if any of them has older claims. */
+function cursorAfter(loaded: SubjectMembershipRecord[]): string | null {
+  return (
+    loaded.find((m) => m.projection?.truncated && m.projection.next_cursor)?.projection
+      ?.next_cursor ?? null
+  );
+}
+
+/** Add a page of older claims to the memberships they belong to. */
+function withOlderClaims(
+  loaded: SubjectMembershipRecord[],
+  older: SubjectMembershipRecord[],
+): SubjectMembershipRecord[] {
+  return loaded.map((m) => {
+    const page = older.find((o) => o.membership_handle === m.membership_handle)?.projection;
+    if (!page) return m;
+    return { ...m, projection: { ...page, claims: [...(m.projection?.claims ?? []), ...page.claims] } };
+  });
+}
+
 export function MeApp() {
   const [outcome, setOutcome] = useState<string>(() => readInitialOutcome());
   const [outcomeTone, setOutcomeTone] = useState<"info" | "ok" | "warn" | "danger">("info");
@@ -145,6 +164,7 @@ export function MeApp() {
   const [recoveryCodeInput, setRecoveryCodeInput] = useState("");
 
   const [session, setSession] = useState<SubjectSession | null>(null);
+  const [sessionUnread, setSessionUnread] = useState(false);
   const [memberships, setMemberships] = useState<SubjectMembershipRecord[]>([]);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [grants, setGrants] = useState<SubjectGrant[]>([]);
@@ -154,6 +174,9 @@ export function MeApp() {
   const [passkeys, setPasskeys] = useState<SubjectPasskey[] | null>(null);
   const [passkeysUnread, setPasskeysUnread] = useState(false);
   const [generatedCodes, setGeneratedCodes] = useState<string[]>([]);
+
+  // Where the account to link signs in; often not the route of this session.
+  const [linkRouteId, setLinkRouteId] = useState(routeId);
 
   // Claim link form
   const [claimToken, setClaimToken] = useState("");
@@ -202,29 +225,36 @@ export function MeApp() {
 
   const refresh = useCallback(async () => {
     const res = await apiFetch<SubjectSession>("/api/v1/subject/session");
-    if (!res.ok || !res.data) {
-      setSession(null);
-      setMemberships([]);
-      setGrants([]);
-      setBindings([]);
-      setPasskeys(null);
-      setNextCursor(null);
-      return;
-    }
-    const s = res.data;
+    const s = res.ok ? res.data : null;
+    // Only a refusal says that nobody is signed in; any other failure leaves that open.
+    const unread = !s && res.status !== 401;
+    setSessionUnread(unread);
+    if (unread) return;
+    const ordinary = s?.class === "ordinary";
+    const readsRecord = ordinary || s?.class === "rights-recovery";
+    // The session appears together with its passkeys: they decide how it confirms an action.
+    const passkeyRes = ordinary
+      ? await apiFetch<{ passkeys: SubjectPasskey[] }>("/api/v1/subject/passkeys")
+      : null;
     setSession(s);
-    const ordinary = s.class === "ordinary";
-    if (ordinary || s.class === "rights-recovery") {
+    setPasskeys(passkeyRes?.data?.passkeys ?? null);
+    // A refusal means the session has none; any other failure leaves that open.
+    setPasskeysUnread(!!passkeyRes && (passkeyRes.networkError || passkeyRes.status >= 500));
+    if (!readsRecord) {
+      setMemberships([]);
+      setNextCursor(null);
+      setGrants([]);
+    }
+    if (!ordinary) setBindings([]);
+    if (readsRecord) {
       const [recRes, grantRes] = await Promise.all([
         apiFetch<{ memberships: SubjectMembershipRecord[] }>("/api/v1/subject/record"),
         apiFetch<{ grants?: SubjectGrant[]; consent_revision?: number }>("/api/v1/subject/grants"),
       ]);
       if (recRes.ok && recRes.data) {
-        setMemberships(recRes.data.memberships ?? []);
-        const lastNext =
-          recRes.data.memberships?.find((m) => m.projection?.truncated && m.projection?.next_cursor)
-            ?.projection?.next_cursor ?? null;
-        setNextCursor(lastNext);
+        const loaded = recRes.data.memberships ?? [];
+        setMemberships(loaded);
+        setNextCursor(cursorAfter(loaded));
       }
       if (grantRes.ok && grantRes.data) {
         setGrants(grantRes.data.grants ?? []);
@@ -232,19 +262,10 @@ export function MeApp() {
       }
     }
     if (ordinary) {
-      const [bindRes, passkeyRes] = await Promise.all([
-        apiFetch<{ bindings: SubjectBinding[] }>("/api/v1/subject/bindings"),
-        apiFetch<{ passkeys: SubjectPasskey[] }>("/api/v1/subject/passkeys"),
-      ]);
-      setPasskeys(passkeyRes.data?.passkeys ?? null);
-      // A refusal means the session has none; any other failure leaves that open.
-      setPasskeysUnread(passkeyRes.networkError || passkeyRes.status >= 500);
+      const bindRes = await apiFetch<{ bindings: SubjectBinding[] }>("/api/v1/subject/bindings");
       if (bindRes.ok && bindRes.data) {
         setBindings(bindRes.data.bindings ?? []);
       }
-    } else {
-      setPasskeys(null);
-      setPasskeysUnread(false);
     }
   }, []);
 
@@ -265,6 +286,8 @@ export function MeApp() {
     if (!res.ok || !res.data?.authorization_url) {
       if (res.problem?.code === "subject-step-up-required") {
         say("Please confirm it is you first (step-up required).", "warn");
+      } else if (res.problem?.code === "passkey-refused" && !passkeys) {
+        say("Your account has a passkey. Sign in to RataHQ to confirm this.", "warn");
       } else {
         say(formatProblemSummary(res), "danger");
       }
@@ -345,11 +368,9 @@ export function MeApp() {
       `/api/v1/subject/record?after_claim_id=${encodeURIComponent(nextCursor)}`,
     );
     if (res.ok && res.data) {
-      setMemberships((prev) => [...prev, ...(res.data?.memberships ?? [])]);
-      const lastNext =
-        res.data.memberships?.find((m) => m.projection?.truncated && m.projection?.next_cursor)
-          ?.projection?.next_cursor ?? null;
-      setNextCursor(lastNext);
+      const older = res.data.memberships ?? [];
+      setMemberships((prev) => withOlderClaims(prev, older));
+      setNextCursor(cursorAfter(older));
     }
   };
 
@@ -471,6 +492,12 @@ export function MeApp() {
 
         {outcome ? <Notice tone={outcomeTone}>{outcome}</Notice> : null}
 
+        {sessionUnread ? (
+          <Notice tone="warn">
+            Your session could not be read. Reload the page and try again.
+          </Notice>
+        ) : null}
+
         {session ? (
           <section className="card stack-sm" aria-label="Active session">
             <div className="row-between">
@@ -522,7 +549,7 @@ export function MeApp() {
               </Notice>
             ) : null}
           </section>
-        ) : (
+        ) : sessionUnread ? null : (
           <section className="card stack-md" aria-label="Sign in">
             <h2 className="card-title">Sign In With Your Application Provider</h2>
             <p className="card-subtitle">
@@ -672,9 +699,6 @@ export function MeApp() {
                           <div className="row-between">
                             <strong>{claim.signal_type}</strong>
                             <div className="row">
-                              <Badge tone="neutral">
-                                State at commit: {claim.recorded_state || "recorded"}
-                              </Badge>
                               <Badge
                                 tone={
                                   claim.state.toLowerCase() === "disputed"
@@ -762,33 +786,37 @@ export function MeApp() {
             <section className="card stack-sm">
               <div className="row-between">
                 <h2 className="card-title">Connected Sign-In Methods</h2>
-                <div className="row">
-                  <Button
-                    size="sm"
-                    disabled={!session}
-                    onPress={() =>
-                      void confirm("link")
-                    }
-                  >
-                    Link another account
-                  </Button>
-                  {steppedUpFor("link") ? (
+                <Button size="sm" disabled={!session} onPress={() => void confirm("link")}>
+                  Link another account
+                </Button>
+              </div>
+              {steppedUpFor("link") ? (
+                <div className="card-subtle stack-sm">
+                  <Field>
+                    <FieldLabel>Provider route of the account to link</FieldLabel>
+                    <Input
+                      value={linkRouteId}
+                      onValueChange={setLinkRouteId}
+                      placeholder="primary"
+                    />
+                  </Field>
+                  <div>
                     <Button
                       size="sm"
                       variant="primary"
                       onPress={() =>
                         void beginRedirectFlow(
                           "/api/v1/subject/bindings/link",
-                          { route: routeId.trim() },
+                          { route: linkRouteId.trim() },
                           true,
                         )
                       }
                     >
                       Continue account link
                     </Button>
-                  ) : null}
+                  </div>
                 </div>
-              </div>
+              ) : null}
               {bindings.length === 0 ? (
                 <p className="card-subtitle">No sign-in methods loaded.</p>
               ) : (
