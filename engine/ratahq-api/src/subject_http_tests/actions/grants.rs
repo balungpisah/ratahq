@@ -31,7 +31,7 @@ async fn a_live_grant_is_listed_and_withdrawn_with_what_the_list_returns() {
         list(&world, &bob).await,
         json!({"consent_revision": 0, "grants": []})
     );
-    let bob = step_up(&world, &bob, "link").await;
+    let bob = step_up(&world, &bob, "create-grant").await;
     let body = create_body(&world, "owner-grant-live-0000001", 0);
     let (status, headers, created) =
         post_action(&world, GRANTS, &bob, "grant-create", Some(body.clone())).await;
@@ -105,7 +105,7 @@ async fn a_refused_create_keeps_the_session_and_a_committed_one_uses_up_the_step
         StatusCode::UNAUTHORIZED,
         "subject-step-up-required",
     );
-    let bob = step_up(&world, &bob, "link").await;
+    let bob = step_up(&world, &bob, "create-grant").await;
     let first = create_body(&world, "owner-grant-refused-001", 0);
     let (status, headers, created) =
         post_action(&world, GRANTS, &bob, "grant-first", Some(first.clone())).await;
@@ -121,7 +121,7 @@ async fn a_refused_create_keeps_the_session_and_a_committed_one_uses_up_the_step
             .is_none()
     );
 
-    let bob = step_up(&world, &bob, "link").await;
+    let bob = step_up(&world, &bob, "create-grant").await;
     let mut other_terms = first;
     other_terms["recipient"] = json!("recipient-other");
     other_terms["expected_consent_revision"] = json!(1);
@@ -140,7 +140,7 @@ async fn a_refused_create_keeps_the_session_and_a_committed_one_uses_up_the_step
         assert!(set_cookie_value(&headers, SESSION).is_none(), "{key}");
         let (status, view) = session(&world, &bob).await;
         assert_eq!(status, StatusCode::OK, "{key}: {view}");
-        assert_eq!(view["step_up_action"], "link", "{key}");
+        assert_eq!(view["step_up_action"], "create-grant", "{key}");
     }
     let listed = list(&world, &bob).await;
     assert_eq!(listed["consent_revision"], 1, "{listed}");
@@ -160,7 +160,7 @@ async fn a_refused_create_keeps_the_session_and_a_committed_one_uses_up_the_step
     let bob = set_cookie_value(&headers, SESSION).unwrap();
 
     // A real sign-in failure still ends it: the membership's identity epoch moved.
-    let bob = step_up(&world, &bob, "link").await;
+    let bob = step_up(&world, &bob, "create-grant").await;
     let csrf = csrf_of(&world, &bob).await;
     suspend_bob(&world).await;
     let refused = subject_call(
@@ -185,14 +185,14 @@ async fn a_create_repeated_after_its_replay_horizon_is_refused_and_keeps_the_ses
     let world = world().await;
     let (_, bob_invitation) = world.invitations[0].clone();
     let bob = signed_in(&world, APP, &bob_invitation).await;
-    let bob = step_up(&world, &bob, "link").await;
+    let bob = step_up(&world, &bob, "create-grant").await;
     let body = create_body(&world, "owner-grant-repeated-01", 0);
     let created = post_action(&world, GRANTS, &bob, "grant-once", Some(body.clone())).await;
     assert_eq!(created.0, StatusCode::OK, "{}", created.2);
 
     advance(&world, REPLAY_HORIZON + 301);
     let bob = login(&world, APP).await.1.unwrap();
-    let bob = step_up(&world, &bob, "link").await;
+    let bob = step_up(&world, &bob, "create-grant").await;
     assert_problem(
         &post_action(&world, GRANTS, &bob, "grant-once", Some(body)).await,
         StatusCode::CONFLICT,
@@ -200,5 +200,79 @@ async fn a_create_repeated_after_its_replay_horizon_is_refused_and_keeps_the_ses
     );
     let (status, view) = session(&world, &bob).await;
     assert_eq!(status, StatusCode::OK, "{view}");
-    assert_eq!(view["step_up_action"], "link");
+    assert_eq!(view["step_up_action"], "create-grant");
+}
+
+/// A confirmation counts only for the action it was made for: none made for another action
+/// creates a grant, and one made for a grant does nothing else.
+#[tokio::test]
+async fn a_grant_needs_a_confirmation_made_for_creating_a_grant() {
+    let world = world().await;
+    let (_, bob_invitation) = world.invitations[0].clone();
+    let mut bob = signed_in(&world, APP, &bob_invitation).await;
+    for action in ["leave", "link", "unlink", "recovery-codes"] {
+        bob = step_up(&world, &bob, action).await;
+        assert_problem(
+            &post_action(
+                &world,
+                GRANTS,
+                &bob,
+                &format!("grant-by-{action}"),
+                Some(create_body(&world, "owner-grant-confirm-001", 0)),
+            )
+            .await,
+            StatusCode::UNAUTHORIZED,
+            "subject-step-up-required",
+        );
+        // The refusal used nothing up.
+        assert_eq!(session(&world, &bob).await.1["step_up_action"], action);
+    }
+    assert_eq!(list(&world, &bob).await["grants"], json!([]));
+
+    let bob = step_up(&world, &bob, "create-grant").await;
+    let own_ref = bindings(&world, &bob).await.1["bindings"][0]["binding_ref"].clone();
+    for (path, body) in [
+        ("/api/v1/subject/memberships/current/leave", None),
+        ("/api/v1/subject/recovery-codes", None),
+        (
+            "/api/v1/subject/bindings/link",
+            Some(json!({"route": ROUTE})),
+        ),
+        (
+            "/api/v1/subject/bindings/unlink",
+            Some(json!({
+                "binding_ref": own_ref,
+                "acknowledged_consequence": "removes-last-sign-in",
+            })),
+        ),
+    ] {
+        assert_problem(
+            &post_action(&world, path, &bob, "other-by-create-grant", body).await,
+            StatusCode::UNAUTHORIZED,
+            "subject-step-up-required",
+        );
+    }
+    let (status, headers, created) = post_action(
+        &world,
+        GRANTS,
+        &bob,
+        "grant-confirmed",
+        Some(create_body(&world, "owner-grant-confirm-001", 0)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    // Single use: the next grant needs its own confirmation.
+    let bob = set_cookie_value(&headers, SESSION).unwrap();
+    assert_problem(
+        &post_action(
+            &world,
+            GRANTS,
+            &bob,
+            "grant-second",
+            Some(create_body(&world, "owner-grant-confirm-002", 1)),
+        )
+        .await,
+        StatusCode::UNAUTHORIZED,
+        "subject-step-up-required",
+    );
 }

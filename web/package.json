@@ -7,6 +7,7 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run && npm run check:buttons",
     "check:buttons": "node button-check/run.mjs",
+    "check:grants": "node button-check/grants.mjs",
     "build": "node scripts/build-all.mjs",
     "verify:csp": "node scripts/verify-csp-clean.mjs"
   },

@@ -2546,7 +2546,7 @@
     "/subject/step-up": {
       "post": {
         "operationId": "beginSubjectStepUp",
-        "description": "Begin a forced re-authentication for exactly one action (leave, link or unlink; close-departure is covered by leave), bound to the caller's live session: prompt=login and max_age=0, and the ID token's auth_time must be present and no earlier than this start. The callback rotates the session; the step-up is single use (the action it authorises consumes it) and expires after 300 s. An ordinary session steps up for any action, a departure session only for leave, a rights-recovery session never (403 subject-session-class-insufficient).",
+        "description": "Begin a forced re-authentication for exactly one action (leave, link, unlink, recovery-codes or create-grant; close-departure is covered by leave), bound to the caller's live session: prompt=login and max_age=0, and the ID token's auth_time must be present and no earlier than this start. The callback rotates the session; the step-up is single use (the action it authorises consumes it) and expires after 300 s. An ordinary session steps up for any action, a departure session only for leave, a rights-recovery session never (403 subject-session-class-insufficient).",
         "security": [
           {
             "subjectSession": []
@@ -4772,7 +4772,7 @@
       },
       "post": {
         "operationId": "createSubjectGrant",
-        "description": "Step-up gated subject-controlled registration of an owner-presentation grant on the signed-in subject's membership.",
+        "description": "Subject-controlled registration, with a fresh create-grant step-up (401 subject-step-up-required; consumed: the response rotates the session), of an owner-presentation grant on the signed-in subject's membership.",
         "security": [
           {
             "subjectSession": []
