@@ -142,10 +142,9 @@ mod transaction;
 #[cfg(test)]
 mod tests;
 
-pub use crate::connection::PostgresPoolConfig;
 use crate::connection::{
-    PoolPurpose, audit_runtime_pool, connect_pool, connect_pool_with_limit, probe_writable_primary,
-    run_migrations, verify_runtime_migrations,
+    PoolPurpose, audit_runtime_pool, connect_pool, probe_writable_primary, run_migrations,
+    verify_runtime_migrations,
 };
 use ratahq_store::StoreError;
 use sqlx::postgres::PgConnectOptions;
@@ -212,15 +211,7 @@ impl PostgresStore {
     pub async fn connect_runtime_with_options(
         options: PgConnectOptions,
     ) -> Result<Self, StoreError> {
-        Self::connect_runtime_with_pool_config(options, PostgresPoolConfig::default()).await
-    }
-
-    /// Connect for normal serving with explicit pool size ceilings.
-    pub async fn connect_runtime_with_pool_config(
-        options: PgConnectOptions,
-        pool_config: PostgresPoolConfig,
-    ) -> Result<Self, StoreError> {
-        let store = Self::connect_serving_pools_with_config(options, pool_config).await?;
+        let store = Self::connect_serving_pools(options).await?;
         if let Err(error) = verify_runtime_migrations(&store.pool).await {
             store.close().await;
             return Err(error);
@@ -234,50 +225,22 @@ impl PostgresStore {
     /// conveniently — principally tests, which pin a per-run `search_path`. It leaks the
     /// SQLx type deliberately rather than reimplementing a URL parser.
     pub async fn connect_with_options(options: PgConnectOptions) -> Result<Self, StoreError> {
-        Self::connect_with_options_and_pool_config(options, PostgresPoolConfig::default()).await
-    }
-
-    /// Connect using explicit SQLx connect options and pool size ceilings, then run migrations.
-    pub async fn connect_with_options_and_pool_config(
-        options: PgConnectOptions,
-        pool_config: PostgresPoolConfig,
-    ) -> Result<Self, StoreError> {
         Self::migrate_with_options(options.clone()).await?;
-        Self::connect_serving_pools_with_config(options, pool_config).await
+        Self::connect_serving_pools(options).await
     }
 
     /// Build the serving read pool, authority writer pool, and evidence writer pool from
     /// identical connect options.
-    async fn connect_serving_pools_with_config(
-        options: PgConnectOptions,
-        pool_config: PostgresPoolConfig,
-    ) -> Result<Self, StoreError> {
-        let pool = connect_pool_with_limit(
-            options.clone(),
-            PoolPurpose::Serving,
-            Some(pool_config.serving_max_connections),
-        )
-        .await?;
-        let writer = match connect_pool_with_limit(
-            options.clone(),
-            PoolPurpose::Writer,
-            Some(pool_config.writer_max_connections),
-        )
-        .await
-        {
+    async fn connect_serving_pools(options: PgConnectOptions) -> Result<Self, StoreError> {
+        let pool = connect_pool(options.clone(), PoolPurpose::Serving).await?;
+        let writer = match connect_pool(options.clone(), PoolPurpose::Writer).await {
             Ok(writer) => writer,
             Err(error) => {
                 pool.close().await;
                 return Err(error);
             }
         };
-        let evidence_writer = match connect_pool_with_limit(
-            options,
-            PoolPurpose::EvidenceWriter,
-            Some(pool_config.evidence_writer_max_connections),
-        )
-        .await
-        {
+        let evidence_writer = match connect_pool(options, PoolPurpose::EvidenceWriter).await {
             Ok(evidence_writer) => evidence_writer,
             Err(error) => {
                 writer.close().await;
