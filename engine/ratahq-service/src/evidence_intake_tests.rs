@@ -1302,32 +1302,33 @@ fn scratch_directory() -> std::path::PathBuf {
     directory
 }
 
+async fn join(
+    service: &mut PersistedService<InMemoryStore>,
+    who: &str,
+) -> ratahq_identity::domain::MembershipId {
+    let provisioned = service
+        .commit(|owner| {
+            owner.provision_identity_membership(crate::IdentityMembershipProvisioning {
+                application: CONSUMER_APPLICATION.to_owned(),
+                tenant: TENANT.to_owned(),
+                subject: format!("member-{who}"),
+                participation_epoch: format!("epoch-{who}"),
+                account_user: format!("user-{who}"),
+            })
+        })
+        .await
+        .unwrap();
+    ratahq_identity::domain::MembershipId::new(provisioned.membership).unwrap()
+}
+
 /// Membership ids are a counter, which goes back with an older copy of the store. The id of a
 /// listed departure that the copy does not know is not given out again: the list would end the
 /// new membership at the next start.
 #[tokio::test]
 async fn the_id_of_a_listed_departure_is_not_issued_again() {
-    async fn join(
-        service: &mut PersistedService<InMemoryStore>,
-    ) -> ratahq_identity::domain::MembershipId {
-        let provisioned = service
-            .commit(|owner| {
-                owner.provision_identity_membership(crate::IdentityMembershipProvisioning {
-                    application: CONSUMER_APPLICATION.to_owned(),
-                    tenant: TENANT.to_owned(),
-                    subject: "member-returning".to_owned(),
-                    participation_epoch: "epoch-returning".to_owned(),
-                    account_user: "user-returning".to_owned(),
-                })
-            })
-            .await
-            .unwrap();
-        ratahq_identity::domain::MembershipId::new(provisioned.membership).unwrap()
-    }
-
     let mut fixture = fixture().await;
     let older = fixture.store.detached_copy_for_test();
-    let first = join(&mut fixture.service).await;
+    let first = join(&mut fixture.service, "returning").await;
     fixture
         .service
         .commit(|owner| owner.reapply_departure(&first, ratahq_identity::DepartureStage::Closed))
@@ -1343,7 +1344,7 @@ async fn the_id_of_a_listed_departure_is_not_issued_again() {
     let mut restored = restarted().await.unwrap();
     let settled = restored.settle_removals(&list).await.unwrap();
     assert_eq!((settled.listed, settled.not_present), (1, 1));
-    let second = join(&mut restored).await;
+    let second = join(&mut restored, "returning").await;
     assert_ne!(first, second);
 
     let mut again = restarted().await.unwrap();
@@ -1354,6 +1355,53 @@ async fn the_id_of_a_listed_departure_is_not_issued_again() {
             .service()
             .identity()
             .membership(&second)
+            .unwrap()
+            .state,
+        ratahq_identity::MembershipState::Active
+    );
+    std::fs::remove_dir_all(&directory).unwrap();
+}
+
+/// A copy that went on without the list can have given a departed person's membership id to
+/// somebody else. Neither ending that membership nor passing over the departure is right.
+#[tokio::test]
+async fn a_listed_departure_whose_id_belongs_to_somebody_else_refuses_the_start() {
+    let mut fixture = fixture().await;
+    let older = fixture.store.detached_copy_for_test();
+    let departed = join(&mut fixture.service, "leaving").await;
+    fixture
+        .service
+        .commit(|owner| owner.reapply_departure(&departed, ratahq_identity::DepartureStage::Closed))
+        .await
+        .unwrap();
+    let directory = scratch_directory();
+    let list = directory.join("removals.jsonl");
+    fixture.service.create_removals(&list).unwrap();
+    fixture.service.settle_removals(&list).await.unwrap();
+    let listed = std::fs::read(&list).unwrap();
+
+    let mut other = PersistedService::start(evidence_config(true), older)
+        .await
+        .unwrap();
+    assert_eq!(join(&mut other, "somebody-else").await, departed);
+    let revision = other.revision();
+    match other.settle_removals(&list).await {
+        Err(ServiceError::RemovalsRefused { detail }) => {
+            assert!(
+                detail.starts_with("line 2 is the departure of a membership"),
+                "{detail}"
+            );
+            assert!(!detail.contains(departed.as_str()), "{detail}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(other.revision(), revision);
+    assert_eq!(std::fs::read(&list).unwrap(), listed);
+    assert_eq!(
+        other
+            .service()
+            .identity()
+            .membership(&departed)
             .unwrap()
             .state,
         ratahq_identity::MembershipState::Active

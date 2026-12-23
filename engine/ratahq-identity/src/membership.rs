@@ -225,9 +225,18 @@ pub struct MembershipRecord {
 pub struct ClaimRecord {
     pub claimed_at: u64,
     pub ceremony_id: String,
+    /// The subject its application had declared, which the claim replaced. The same membership
+    /// is recognised by it in a copy from before the claim.
+    pub declared_subject: SubjectId,
 }
 
 impl MembershipRecord {
+    /// Every subject this membership ever had, the present one first.
+    pub fn subjects(&self) -> impl Iterator<Item = &SubjectId> {
+        std::iter::once(&self.subject)
+            .chain(self.claimed.iter().map(|claim| &claim.declared_subject))
+    }
+
     /// The only application-visible projection of this relation.
     pub fn view(&self, participation: ParticipationEpochStatus) -> ApplicationMembershipView {
         ApplicationMembershipView {

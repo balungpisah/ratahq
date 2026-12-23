@@ -352,13 +352,15 @@ impl IdentityRegister {
                 let old_pair = pair_key(&target.subject, &target.application);
                 working.indexes.move_membership(&target, &canonical_subject);
                 let mut updated = target;
-                updated.subject = canonical_subject.clone();
+                let declared_subject =
+                    std::mem::replace(&mut updated.subject, canonical_subject.clone());
                 updated.participation_epoch = canonical_epoch;
                 updated.membership_epoch = next_epoch;
                 updated.controller_confirmed = true;
                 updated.claimed = Some(crate::membership::ClaimRecord {
                     claimed_at: now,
                     ceremony_id: ceremony_id.to_owned(),
+                    declared_subject,
                 });
 
                 working.pair_reservations.remove(&old_pair);
@@ -1396,5 +1398,43 @@ mod tests {
             })
         );
         assert!(restored.membership_claim(&unclaimed_id).is_none());
+
+        // A merge after the claim gives the relation a successor with another id and another
+        // subject. The way back leads to the claimed membership and both subjects it had.
+        settled_person(&mut harness, "carol", APP_B, "carol-user");
+        harness
+            .open_resolution_case(
+                &adjudicator(),
+                &subject("alice"),
+                case("case-claimed"),
+                DuplicateRiskDecision::SuspectedDuplicate,
+                "identity-resolution-case-opened",
+            )
+            .unwrap();
+        harness
+            .merge_persons(
+                &adjudicator(),
+                MergeAuthorization {
+                    case: case("case-claimed"),
+                    continuing: subject("carol"),
+                    duplicate: subject("alice"),
+                    rebind: BTreeSet::new(),
+                },
+            )
+            .unwrap();
+        let successor = harness
+            .pair_reserving_membership(&subject("carol"), &application(APP_A))
+            .unwrap();
+        assert_ne!(successor.membership_id, unclaimed_id);
+        let earlier = harness.earlier_memberships(&successor.membership_id);
+        assert_eq!(earlier.len(), 1);
+        assert_eq!(earlier[0].membership_id, unclaimed_id);
+        assert_eq!(
+            earlier[0].subjects().collect::<Vec<_>>(),
+            [
+                &subject("alice"),
+                &subject("enr-0123456789abcdef0123456789abcdef")
+            ]
+        );
     }
 }

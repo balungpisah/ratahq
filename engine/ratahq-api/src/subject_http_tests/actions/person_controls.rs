@@ -161,6 +161,84 @@ async fn a_claim_link_is_accepted_only_from_a_ratahq_sign_in_and_keeps_the_handl
     );
 }
 
+/// A claim gives the membership its person's subject. The person leaves it; a copy from before the
+/// claim knows it under the subject its platform had declared, and must end it all the same.
+#[tokio::test]
+async fn a_claimed_membership_that_was_left_stays_gone_in_a_copy_from_before_the_claim() {
+    let mut random = [0_u8; 8];
+    getrandom::fill(&mut random).unwrap();
+    let directory =
+        std::env::temp_dir().join(format!("ratahq-claimed-{}", u64::from_le_bytes(random)));
+    std::fs::create_dir(&directory).unwrap();
+    let list = directory.join("removals.jsonl");
+
+    let world = world().await;
+    world.service.lock().await.create_removals(&list).unwrap();
+    world
+        .service
+        .lock()
+        .await
+        .settle_removals(&list)
+        .await
+        .unwrap();
+    let member = enrol(&world, "member-to-claim", "enrol-claim").await;
+    let handle = member["membership_handle"].as_str().unwrap().to_owned();
+    let mut invite = request(
+        "POST",
+        &format!("/api/v1/memberships/{handle}/invitations"),
+        Body::empty(),
+        Some(&world.consumer),
+    );
+    invite.headers_mut().insert(
+        "idempotency-key",
+        format!("{:_<28}", "invite-member").parse().unwrap(),
+    );
+    let (status, _, invited) = send(&world.app, invite).await;
+    assert_eq!(status, StatusCode::OK, "{invited}");
+    world.idp.set_subject("idp-sub-member");
+    let before = signed_in(
+        &world,
+        APP,
+        invited["result"]["invitation"].as_str().unwrap(),
+    )
+    .await;
+    let (_, carol_invitation) = world.invitations[1].clone();
+    world.idp.set_subject("idp-sub-carol");
+    let carol = signed_in(&world, MANAGEMENT_APPLICATION, &carol_invitation).await;
+    let older = world.store.detached_copy_for_test();
+
+    register_core_route(&world, MANAGEMENT_APPLICATION).await;
+    let (status, _, issued) = claim_link(&world, &handle, "claim-link").await;
+    assert_eq!(status, StatusCode::OK, "{issued}");
+    let (status, _, accepted) = post_action(
+        &world,
+        "/api/v1/subject/claims/accept",
+        &carol,
+        "claim-by-person",
+        Some(json!({"claim_token": issued["result"]["claim_token"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{accepted}");
+    world.idp.set_subject("idp-sub-member");
+    let (outcome, member) = login(&world, APP).await;
+    assert_eq!(outcome, "/me?signin=ok");
+    let member = step_up(&world, &member.unwrap(), "leave").await;
+    let (status, _, left) = leave(&world, &member, "member-leaves").await;
+    assert_eq!(status, StatusCode::OK, "{left}");
+
+    let (world, settled) = served_from(world, older, Some(&list)).await;
+    assert_eq!(
+        (
+            settled.departures_applied,
+            settled.not_present,
+            settled.appended
+        ),
+        (1, 0, 0)
+    );
+    assert_eq!(session(&world, &before).await.0, StatusCode::UNAUTHORIZED);
+    std::fs::remove_dir_all(&directory).unwrap();
+}
+
 async fn grants(world: &World, cookie: &str) -> Value {
     let (status, _, body) = subject_call(
         world,

@@ -1573,6 +1573,17 @@ struct PersistedTransitionEntry {
     attestation_mac: String,
 }
 
+/// What applying a listed erasure again found.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ReappliedErasure {
+    Applied,
+    AlreadyErased,
+    /// The store has no record with this id.
+    NotPresent,
+    /// The id belongs to a record with other content.
+    OtherContent,
+}
+
 /// A stored erasure as the removals list keeps it: the authenticated transition entry.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(transparent)]
@@ -3013,12 +3024,11 @@ impl<S: EvidenceV2Store> DurableEvidenceLedger<S> {
 
     /// Apply an erasure again that this ledger, restored from an older backup, no longer has.
     /// The entry must prove itself like a stored row: the service's own MAC and the signature of
-    /// its author. It is stored at its original time. `false` when the ledger does not hold the
-    /// record the erasure names.
+    /// its author. It is stored at its original time.
     pub(crate) async fn reapply_erasure(
         &mut self,
         erasure: &StoredErasure,
-    ) -> Result<bool, EvidencePersistenceError> {
+    ) -> Result<ReappliedErasure, EvidencePersistenceError> {
         self.resync_if_stale().await?;
         let entry = &erasure.0;
         let content = &entry.wire.content;
@@ -3045,11 +3055,11 @@ impl<S: EvidenceV2Store> DurableEvidenceLedger<S> {
             state.content_digest == content.predecessor_digest
                 && state.application_id == entry.application_id
         }) else {
-            return Ok(false);
+            return Ok(ReappliedErasure::OtherContent);
         };
         // Opening the ledger already finished an erasure that was only half done.
         if state.status == LifecycleStatus::Erased {
-            return Ok(true);
+            return Ok(ReappliedErasure::Applied);
         }
         self.store_transition(
             entry.wire.clone(),
@@ -3059,7 +3069,7 @@ impl<S: EvidenceV2Store> DurableEvidenceLedger<S> {
             entry.ingested_at_unix_seconds,
         )
         .await?;
-        Ok(true)
+        Ok(ReappliedErasure::Applied)
     }
 
     async fn retry_physical_erasure(

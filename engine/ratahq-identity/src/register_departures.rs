@@ -45,6 +45,65 @@ impl IdentityRegister {
             })
     }
 
+    /// The memberships that were this same relation of the person to the application before
+    /// `membership_id` was: what it replaced after a merge or an earlier end, and what a merge
+    /// added to it. A copy from an earlier time holds the relation under one of these.
+    ///
+    /// A merge that a split repaired joined two people, so the way through its successor leads
+    /// on only to memberships of this membership's own person.
+    pub fn earlier_memberships(&self, membership_id: &MembershipId) -> Vec<&MembershipRecord> {
+        let Some(person) = self
+            .memberships
+            .get(membership_id)
+            .map(|membership| &membership.subject)
+        else {
+            return Vec::new();
+        };
+        let mut earlier = Vec::new();
+        let mut visited = BTreeSet::from([membership_id.clone()]);
+        let mut pending = vec![membership_id.clone()];
+        while let Some(id) = pending.pop() {
+            let mut origins: Vec<&MembershipId> = Vec::new();
+            let mut mistaken = false;
+            for merge in self
+                .indexes
+                .merges_of(&id)
+                .filter_map(|case| self.merges.get(case))
+            {
+                let mut merged_into = merge
+                    .memberships
+                    .iter()
+                    .filter(|entry| indexes::merge_target(&entry.outcome) == Some(&id));
+                if merge.split_repaired_by.is_none() {
+                    origins.extend(merged_into.map(|entry| &entry.origin_membership));
+                } else {
+                    mistaken |= merged_into.any(|entry| {
+                        matches!(
+                            entry.outcome,
+                            MergeMembershipOutcome::SupersededWithSuccessor { .. }
+                        )
+                    });
+                }
+            }
+            let predecessor = self
+                .memberships
+                .get(&id)
+                .and_then(|membership| membership.predecessor.as_ref())
+                .and_then(|id| self.memberships.get(id))
+                .filter(|before| !mistaken || &before.subject == person)
+                .map(|before| &before.membership_id);
+            for origin in origins.into_iter().chain(predecessor) {
+                if visited.insert(origin.clone())
+                    && let Some(membership) = self.memberships.get(origin)
+                {
+                    earlier.push(membership);
+                    pending.push(origin.clone());
+                }
+            }
+        }
+        earlier
+    }
+
     /// Whether `departed` is an id this register, restored from an older copy, would give out
     /// again.
     pub fn would_reissue(&self, departed: &MembershipId) -> bool {
@@ -195,6 +254,89 @@ mod tests {
             harness.register.retire_membership_id(&id).unwrap();
         }
         assert!(harness.register == settled);
+    }
+
+    #[test]
+    fn a_merge_keeps_the_way_back_to_the_memberships_it_replaced() {
+        let earlier = |harness: &RegisterHarness, membership: &MembershipId| {
+            let mut ids: Vec<_> = harness
+                .register
+                .earlier_memberships(membership)
+                .into_iter()
+                .map(|membership| membership.membership_id.clone())
+                .collect();
+            ids.sort();
+            ids
+        };
+        let split = |harness: &mut RegisterHarness, record: &MergeRecord| {
+            let assignments = record
+                .memberships
+                .iter()
+                .map(|entry| {
+                    let subject = entry.origin_subject.clone();
+                    let assignment = match entry.outcome {
+                        MergeMembershipOutcome::RemainedCurrent => {
+                            SplitAssignment::RemainsWith { subject }
+                        }
+                        _ => SplitAssignment::AssignTo { subject },
+                    };
+                    (entry.origin_membership.clone(), assignment)
+                })
+                .collect();
+            harness
+                .split_merge(
+                    &adjudicator(),
+                    SplitAuthorization {
+                        case: case("case-split"),
+                        merge_case: case("case-merge"),
+                        assignments,
+                    },
+                )
+                .unwrap();
+        };
+        let held = |harness: &RegisterHarness, who: &str| {
+            harness
+                .pair_reserving_membership(&subject(who), &application(APP_B))
+                .unwrap()
+                .membership_id
+                .clone()
+        };
+
+        // Merged into a membership the continuing person already had.
+        let (mut harness, alice_a, alice_b, alias_b) = merge_fixture();
+        assert!(earlier(&harness, &alice_b).is_empty());
+        let record = merge(&mut harness, BTreeSet::new());
+        assert_eq!(earlier(&harness, &alice_b), [alias_b.clone()]);
+        assert!(earlier(&harness, &alice_a).is_empty());
+        split(&mut harness, &record);
+        assert!(earlier(&harness, &alice_b).is_empty());
+        assert_eq!(earlier(&harness, &held(&harness, "alias")), [alias_b]);
+
+        // Merged into a new successor.
+        let mut harness = register();
+        settled_person(&mut harness, "alice", APP_A, "user-1");
+        let alias_b = settled_person(&mut harness, "alias", APP_B, "user-2b");
+        harness
+            .open_resolution_case(
+                &adjudicator(),
+                &subject("alias"),
+                case("case-merge"),
+                DuplicateRiskDecision::SuspectedDuplicate,
+                "identity-resolution-case-opened",
+            )
+            .unwrap();
+        let record = merge(&mut harness, BTreeSet::new());
+        let successor = held(&harness, "alice");
+        assert_eq!(earlier(&harness, &successor), [alias_b.clone()]);
+        // After the repair each person has a way back to their own memberships only. Both had
+        // the successor: one by mistake, the other as the continuation of the relation.
+        split(&mut harness, &record);
+        assert_eq!(
+            earlier(&harness, &held(&harness, "alias")),
+            [alias_b, successor.clone()]
+        );
+        let (joined, _) = harness.join_existing("alice", APP_B, "alice-own").unwrap();
+        assert_eq!(earlier(&harness, &joined), [successor]);
     }
 
     #[test]

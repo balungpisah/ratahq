@@ -819,9 +819,10 @@ write and that is not part of the database or its backups. Then:
 | --- | --- |
 | First start with an empty database | The list is created. |
 | Start with an existing database, and the file is missing | The start is refused. Put back the newest copy. Only if there never was a list, run `ratahq-api removals init`: it creates one from the departures and erasures the database holds. |
-| Normal start | Both sides are compared. The log event `startup-removals-settled` gives the counts: `listed`, `departures_applied`, `erasures_applied`, `not_present`, `appended`. |
+| Normal start | Both sides are compared. The log event `startup-removals-settled` gives the counts: `listed`, `departures_applied`, `erasures_applied`, `not_present`, `other_content`, `appended`. |
 | A person leaves or closes the departure, or a record is erased | The entry is on disk before the request is answered. If it cannot be written, the request fails and the process stops. The database already holds the removal, and the next start adds it to the list or is refused. |
 | A changed, missing, reordered or foreign line | The start is refused. |
+| The database holds a listed membership id for another person | The start is refused, and the message gives the line. The database went on with an older copy of the list, or without one. Use the list this database ran with, or restore the backup again and start it with the newest list. |
 | `removals_file` is not set | The start is refused. Only a development setup without real people may set `"development_without_removals_list": true` instead; every start then logs the warning `startup-removals-disabled-for-development`, and a restore can undo a removal. |
 
 To restore: put the **newest** copy of the list in place, then start the restored database. Lines
@@ -834,7 +835,10 @@ What the list does not do:
 
 - It covers departures and erasures, nothing else.
 - A removal of a membership or record that the restored database does not hold is counted as
-  `not_present`; there is nothing to apply.
+  `not_present`; there is nothing to apply. A departure is looked up under every id and subject the
+  membership had, so a backup from before a claim or a merge is covered.
+- An erasure names one content. If the database holds the record id with other content, that is
+  another record: it stays, and the erasure is counted as `other_content`.
 - It does not delete old backups. See `operations/rollback-and-deletion-limits.md`.
 
 The list is signed with a key from `authority_integrity` custody, so it needs the same custody

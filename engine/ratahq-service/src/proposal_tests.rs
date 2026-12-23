@@ -123,10 +123,18 @@ async fn token(service: &mut PersistedService<InMemoryStore>, who: (&str, &str, 
 }
 
 async fn provision(service: &mut PersistedService<InMemoryStore>, subject: &str) -> String {
+    provision_in(service, CONSUMER_APPLICATION, subject).await
+}
+
+async fn provision_in(
+    service: &mut PersistedService<InMemoryStore>,
+    application: &str,
+    subject: &str,
+) -> String {
     service
         .commit(|owner| {
             owner.provision_identity_membership(IdentityMembershipProvisioning {
-                application: CONSUMER_APPLICATION.to_owned(),
+                application: application.to_owned(),
                 tenant: "tenant-management".to_owned(),
                 subject: subject.to_owned(),
                 participation_epoch: format!("epoch-{subject}"),
@@ -153,6 +161,10 @@ fn refusal_code(error: ServiceError) -> &'static str {
 async fn merge_ready(service: &mut PersistedService<InMemoryStore>, first: &str) {
     provision(service, "alice").await;
     provision(service, "bob").await;
+    open_bobs_case(service, first).await;
+}
+
+async fn open_bobs_case(service: &mut PersistedService<InMemoryStore>, first: &str) {
     service
         .open_identity_resolution_case(
             first,
@@ -1633,4 +1645,94 @@ async fn no_client_may_take_a_key_an_adjudicator_currently_holds() {
         .await
         .unwrap();
     assert!(crate::authority_rows::oracle::agreed_refusals() > agreed_before);
+}
+
+/// A person can leave a membership that a merge made or added to. A copy of the store from before
+/// the merge holds the relation under the merged membership, which must end there too.
+#[tokio::test]
+async fn a_departure_after_a_merge_is_applied_to_a_copy_from_before_it() {
+    use ratahq_identity::{DepartureStage, MembershipState};
+
+    let directory = std::env::temp_dir().join(format!(
+        "ratahq-merged-departure-{}-{}",
+        std::process::id(),
+        ENTROPY.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir(&directory).unwrap();
+    // Alice already has a membership in Bob's application, or the merge gives her a new one.
+    for (alice_in, applied) in [(CONSUMER_APPLICATION, 2), ("application-management", 1)] {
+        let list = directory.join(alice_in);
+        let store = InMemoryStore::new();
+        let mut service = two_adjudicators(store.clone()).await;
+        let first = token(&mut service, FIRST).await;
+        let second = token(&mut service, SECOND).await;
+        provision_in(&mut service, alice_in, "alice").await;
+        let bobs =
+            ratahq_identity::MembershipId::new(provision(&mut service, "bob").await).unwrap();
+        open_bobs_case(&mut service, &first).await;
+        let older = store.detached_copy_for_test();
+
+        let proposal = file_merge(&mut service, &first, "merge-then-leave").await;
+        service
+            .approve_identity_proposal(
+                &second,
+                decide("approve", "merge", &proposal, ProposalDecision::Approve),
+                NOW,
+            )
+            .await
+            .unwrap();
+        let left = service
+            .service()
+            .identity()
+            .pair_reserving_membership(
+                &ratahq_engine::SubjectId::new("alice").unwrap(),
+                &ratahq_identity::ApplicationId::new(CONSUMER_APPLICATION).unwrap(),
+            )
+            .unwrap()
+            .membership_id
+            .clone();
+        assert_ne!(left, bobs);
+        service
+            .commit(|owner| owner.reapply_departure(&left, DepartureStage::Closed))
+            .await
+            .unwrap();
+        service.create_removals(&list).unwrap();
+        let settled = service.settle_removals(&list).await.unwrap();
+        assert_eq!((settled.listed, settled.appended), (1, 1));
+        let text = std::fs::read_to_string(&list).unwrap();
+        assert!(!text.contains("alice") && !text.contains("bob"), "{text}");
+
+        let mut restored = PersistedService::start(config(), older.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            restored
+                .service()
+                .identity()
+                .membership(&bobs)
+                .unwrap()
+                .state,
+            MembershipState::Active
+        );
+        let settled = restored.settle_removals(&list).await.unwrap();
+        assert_eq!(
+            (settled.departures_applied, settled.not_present),
+            (applied, 0),
+            "{alice_in}"
+        );
+        assert_eq!(
+            restored
+                .service()
+                .identity()
+                .membership(&bobs)
+                .unwrap()
+                .state,
+            MembershipState::Terminated
+        );
+        // The next start finds nothing to do.
+        let mut again = PersistedService::start(config(), older).await.unwrap();
+        let settled = again.settle_removals(&list).await.unwrap();
+        assert_eq!((settled.departures_applied, settled.appended), (0, 0));
+    }
+    std::fs::remove_dir_all(&directory).unwrap();
 }
