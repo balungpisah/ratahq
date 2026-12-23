@@ -50,7 +50,7 @@ const STARTUP_AUDIT_TIMEOUT: Duration = Duration::from_secs(10);
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// Includes sockets still receiving headers, before request admission.
 const MAX_CONNECTIONS: usize = 1024;
-const USAGE: &str = "usage:\n  ratahq-api [serve]\n  ratahq-api migrate-only\n  ratahq-api --migrate-only\n  ratahq-api seed --file <seed.json> [--bootstrap-summary <summary.json>]\n  ratahq-api init --directory <path> --public-origin <https-origin> [--listen <address>] [--container-paths] [--with-adjudicator | --adjudicators <1-5>]\n  ratahq-api evidence admit --file <bundle.json>\n  ratahq-api evidence transition --file <transitions.json>\n  ratahq-api evidence retention --file <query.json>\n  ratahq-api grouping sign --file <content.json>\n  ratahq-api trust-release sign --file <content.json>\n  ratahq-api roster publish --file <roster.json>\n  ratahq-api membership transition --file <transition.json>\n  ratahq-api removals init\n";
+const USAGE: &str = "usage:\n  ratahq-api [serve]\n  ratahq-api migrate-only\n  ratahq-api --migrate-only\n  ratahq-api seed --file <seed.json> [--bootstrap-summary <summary.json>]\n  ratahq-api init --directory <path> --public-origin <https-origin> [--listen <address>] [--container-paths] [--adjudicators <1-5>]\n  ratahq-api evidence admit --file <bundle.json>\n  ratahq-api evidence transition --file <transitions.json>\n  ratahq-api evidence retention --file <query.json>\n  ratahq-api grouping sign --file <content.json>\n  ratahq-api trust-release sign --file <content.json>\n  ratahq-api roster publish --file <roster.json>\n  ratahq-api membership transition --file <transition.json>\n  ratahq-api removals init\n";
 
 #[derive(Debug, Eq, PartialEq)]
 enum Mode {
@@ -206,14 +206,6 @@ fn parse_init_mode(arguments: &[String]) -> Result<Mode, &'static str> {
             index += 1;
             continue;
         }
-        if flag == "--with-adjudicator" {
-            if adjudicators.is_some() {
-                return Err(USAGE);
-            }
-            adjudicators = Some(1);
-            index += 1;
-            continue;
-        }
         let value = arguments
             .get(index + 1)
             .filter(|value| !value.starts_with("--"))
@@ -333,19 +325,6 @@ async fn serve(runtime: LoadedRuntime) -> Result<(), &'static str> {
     let mut service = PersistedService::start(runtime.service_config, store)
         .await
         .map_err(|error| {
-            // Print only the generated format-refusal grammar; all other restore details
-            // remain redacted, including arbitrary snapshot or startup error text.
-            if let ratahq_service::ServiceError::StartRefused { detail } = &error
-                && let Some(versions) = detail.strip_prefix("sealed service state format version ")
-                && let Some((actual, expected)) = versions.split_once(" is unsupported; expected ")
-                && let (Ok(actual), Ok(expected)) = (actual.parse::<u32>(), expected.parse::<u32>())
-            {
-                eprintln!(
-                    "ratahq-api sealed-state restore refused: sealed service state format \
-                     version {actual} is unsupported; expected {expected}; fresh-ledger \
-                     cutover: regenerate bootstrap and re-onboard consumers"
-                );
-            }
             // Only the static name of the failed check: the detail can name stored keys.
             if let ratahq_service::ServiceError::AuthorityRowsRefused { check, .. } = &error {
                 eprintln!(

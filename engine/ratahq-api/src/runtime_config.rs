@@ -233,12 +233,8 @@ pub(crate) struct ManagementBootstrap {
     pub(crate) approved_packages: Vec<ApprovedConsumerPackageWire>,
     pub(crate) management_activation: ApplicationActivationDecision,
     pub(crate) retention_policy: RetentionPolicy,
-    /// Optional identity adjudicator client (`identity-adjudication` scope only). Absent unless
-    /// the operator provisioned one; omitted from the file when absent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) adjudicator: Option<AdjudicatorBootstrap>,
-    /// Further identity adjudicators, each its own client, key and lifecycle. Dual-control
-    /// merge and split need at least two adjudicators in total. Omitted when empty.
+    /// The identity adjudicators (`identity-adjudication` scope only), each its own client, key
+    /// and lifecycle. Dual-control merge and split need at least two. Omitted when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) adjudicators: Vec<AdjudicatorBootstrap>,
 }
@@ -272,7 +268,6 @@ impl From<&InitialManagementAuthority> for ManagementBootstrap {
                 .collect(),
             management_activation: value.management_activation.clone(),
             retention_policy: value.retention_policy.clone(),
-            adjudicator: None,
             adjudicators: Vec::new(),
         }
     }
@@ -376,7 +371,7 @@ fn load(config_path: &Path, database_url: String) -> Result<LoadedRuntime, Runti
     validate_config(&config)?;
 
     let custody_bytes = read_verified(&config.custody_bundle, CUSTODY_MAX_BYTES, "custody bundle")?;
-    let custody = parse_custody(&custody_bytes)?;
+    let custody = parse_json(&custody_bytes, "custody bundle")?;
     let genesis_bytes = read_verified_genesis(&config.genesis_plan)?;
     let genesis_plan: GenesisRegistryPlan = parse_json(&genesis_bytes, "genesis plan")?;
     let bootstrap_bytes = read_verified(
@@ -384,12 +379,10 @@ fn load(config_path: &Path, database_url: String) -> Result<LoadedRuntime, Runti
         BOOTSTRAP_MAX_BYTES,
         "management bootstrap",
     )?;
-    let mut management: ManagementBootstrap = parse_json(&bootstrap_bytes, "management bootstrap")?;
+    let management: ManagementBootstrap = parse_json(&bootstrap_bytes, "management bootstrap")?;
     let adjudication_bootstrap: Vec<InitialAdjudicationAuthority> = management
-        .adjudicator
-        .take()
+        .adjudicators
         .into_iter()
-        .chain(std::mem::take(&mut management.adjudicators))
         .map(InitialAdjudicationAuthority::from)
         .collect();
     if management.approved_packages.is_empty()
@@ -688,33 +681,6 @@ fn parse_json<T: for<'de> Deserialize<'de>>(
     })
 }
 
-/// The custody secrets the sealed composite needed. R8 phase 6 retired them; the bundle is
-/// `deny_unknown_fields`, so a bundle that still names one is refused, by the secret's name
-/// (never its value).
-const RETIRED_CUSTODY_SECRETS: [(&str, &str); 2] = [
-    (
-        "identity_snapshot",
-        "custody bundle names the retired identity_snapshot secret; remove it and repin the custody bundle digest",
-    ),
-    (
-        "registry_snapshot",
-        "custody bundle names the retired registry_snapshot secret; remove it and repin the custody bundle digest",
-    ),
-];
-
-fn parse_custody(bytes: &[u8]) -> Result<CustodyBundle, RuntimeConfigError> {
-    parse_json(bytes, "custody bundle").map_err(|invalid| {
-        serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(bytes)
-            .ok()
-            .and_then(|fields| {
-                RETIRED_CUSTODY_SECRETS
-                    .iter()
-                    .find(|(name, _)| fields.contains_key(*name))
-            })
-            .map_or(invalid, |(_, detail)| RuntimeConfigError::new(detail))
-    })
-}
-
 fn file_error(label: &'static str) -> RuntimeConfigError {
     match label {
         "runtime config" => RuntimeConfigError::new("runtime config could not be read"),
@@ -757,10 +723,6 @@ fn decode_nibble(byte: u8) -> Option<u8> {
 
 fn secret_error(label: &'static str) -> RuntimeConfigError {
     match label {
-        "authn snapshot" => RuntimeConfigError::new("authn snapshot key is invalid"),
-        "authz snapshot" => RuntimeConfigError::new("authz snapshot key is invalid"),
-        "session signing" => RuntimeConfigError::new("session signing key is invalid"),
-        "directory snapshot" => RuntimeConfigError::new("directory snapshot key is invalid"),
         "evidence attestation" => RuntimeConfigError::new("evidence attestation key is invalid"),
         "evidence governor seed" => RuntimeConfigError::new("evidence governor seed is invalid"),
         "evidence master" => RuntimeConfigError::new("evidence master secret is invalid"),
@@ -882,17 +844,17 @@ mod tests {
         type Patch = fn(&mut serde_json::Value);
         let cases: [(&str, Patch); 3] = [
             ("management key", |bootstrap| {
-                bootstrap["adjudicator"]["registration"]["verifying_key"] =
+                bootstrap["adjudicators"][0]["registration"]["verifying_key"] =
                     bootstrap["registration"]["verifying_key"].clone();
             }),
             ("package key", |bootstrap| {
-                bootstrap["adjudicator"]["registration"]["verifying_key"] =
+                bootstrap["adjudicators"][0]["registration"]["verifying_key"] =
                     bootstrap["approved_packages"][0]["registration"]["verifying_key"].clone();
             }),
             ("package client id", |bootstrap| {
                 let id = bootstrap["approved_packages"][0]["registration"]["client_id"].clone();
-                bootstrap["adjudicator"]["registration"]["client_id"] = id.clone();
-                bootstrap["adjudicator"]["grant"]["client_id"] = id;
+                bootstrap["adjudicators"][0]["registration"]["client_id"] = id.clone();
+                bootstrap["adjudicators"][0]["grant"]["client_id"] = id;
             }),
         ];
         for (label, patch) in cases {
@@ -933,7 +895,7 @@ mod tests {
             &loaded.adjudication_bootstrap[0],
             &loaded.adjudication_bootstrap[1],
         ];
-        // The first keeps the Phase A names exactly; the second is suffixed.
+        // The first has the plain names; the second is suffixed.
         assert_eq!(first.registration.client_id, "client-local-adjudicator");
         assert_eq!(second.registration.client_id, "client-local-adjudicator-2");
         assert_ne!(
@@ -956,12 +918,11 @@ mod tests {
             &std::fs::read(directory.join("management-bootstrap.json")).unwrap(),
         )
         .unwrap();
-        assert!(bootstrap["adjudicator"].is_object());
-        assert_eq!(bootstrap["adjudicators"].as_array().unwrap().len(), 1);
+        assert_eq!(bootstrap["adjudicators"].as_array().unwrap().len(), 2);
         // Two configured adjudicators with one key refuse to load.
         patch_adjudicator(&directory, |bootstrap| {
-            bootstrap["adjudicators"][0]["registration"]["verifying_key"] =
-                bootstrap["adjudicator"]["registration"]["verifying_key"].clone();
+            bootstrap["adjudicators"][1]["registration"]["verifying_key"] =
+                bootstrap["adjudicators"][0]["registration"]["verifying_key"].clone();
         });
         assert!(
             load(
@@ -1092,14 +1053,11 @@ mod tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
 
-    /// R8 phase 6 retired the two composite snapshot secrets. A custody bundle that still
-    /// carries either is refused by the secret's name, never echoing its value; with both
-    /// removed the same bundle loads and establishes custody.
     #[test]
-    fn a_custody_bundle_naming_a_retired_snapshot_secret_is_refused_by_name() {
-        let directory = temporary_directory("retired-custody-secret");
+    fn a_custody_bundle_with_an_unknown_member_is_refused_without_echoing_it() {
+        let directory = temporary_directory("unknown-custody-member");
         initialize(&directory, false);
-        let load_error = |directory: &Path| {
+        let load_error = || {
             load(
                 &directory.join("runtime.json"),
                 "postgres://unused.invalid/ratahq".to_owned(),
@@ -1107,42 +1065,12 @@ mod tests {
             .err()
             .map(|error| error.to_string())
         };
-        assert_eq!(load_error(&directory), None);
-        let retired_value = "ab".repeat(32);
-        for name in ["identity_snapshot", "registry_snapshot"] {
-            patch_custody(&directory, |custody| {
-                custody[name] = serde_json::json!(retired_value);
-            });
-            let detail = load_error(&directory).unwrap();
-            assert_eq!(
-                detail,
-                format!(
-                    "custody bundle names the retired {name} secret; remove it and repin the custody bundle digest"
-                )
-            );
-            assert!(!detail.contains(&retired_value), "{detail}");
-            patch_custody(&directory, |custody| {
-                custody.as_object_mut().unwrap().remove(name);
-            });
-        }
-        // Any other unknown member is still refused, as before, without naming a secret.
+        assert_eq!(load_error(), None);
         patch_custody(&directory, |custody| {
-            custody["unrelated_member"] = serde_json::json!(retired_value);
+            custody["unrelated_member"] = serde_json::json!("ab".repeat(32));
         });
-        assert_eq!(
-            load_error(&directory).unwrap(),
-            "custody bundle JSON is invalid"
-        );
-        patch_custody(&directory, |custody| {
-            custody.as_object_mut().unwrap().remove("unrelated_member");
-        });
-        let loaded = load(
-            &directory.join("runtime.json"),
-            "postgres://unused.invalid/ratahq".to_owned(),
-        )
-        .unwrap();
-        ratahq_service::custody::ServiceCustody::establish(loaded.service_config.custody).unwrap();
-        std::fs::remove_dir_all(directory).unwrap();
+        assert_eq!(load_error().unwrap(), "custody bundle JSON is invalid");
+        std::fs::remove_dir_all(&directory).unwrap();
     }
 
     #[test]

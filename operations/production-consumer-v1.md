@@ -30,10 +30,8 @@ digest. `genesis_plan` also carries the canonical, bounded `AttemptId` string. T
 `history_cursor_secret` that MACs consumer history cursors, the mandatory
 `authority_integrity` secret that keys the authority-row MACs and the head tag (without it
 startup refuses as `integrity-secret`; changing it makes stored rows unverifiable), and the
-separate handle-derivation key defined by the owning service. The composite-snapshot keys
-`identity_snapshot` and `registry_snapshot` are retired: a bundle that still names either is
-refused by name ("custody bundle names the retired identity_snapshot secret; remove it and
-repin the custody bundle digest"), never by value. `ratahq-api init` writes seven distinct
+separate handle-derivation key defined by the owning service. A bundle with
+any other member is refused, and the refusal never shows a value. `ratahq-api init` writes seven distinct
 secrets: those four, the evidence attestation secret, one tenant continuity-governor seed and
 the evidence master secret. Configured contextual evidence also requires its attestation secret and
 tenant governor signing seeds. The optional `provider_client_secrets` list holds the client secrets
@@ -318,10 +316,7 @@ The row cutover is a **clean cut**. A store written before it — a format-10 co
 or the reserved head row of the earlier dual-write build — does not start; the refusal names
 re-initialisation, and no migration or compatibility decoder exists. Re-initialise: retire the
 old database (keep its final backup as the record), regenerate bootstrap with `ratahq-api
-init`, start against an empty database and re-onboard consumers. For an existing deployment
-that already runs on rows, remove `identity_snapshot` and `registry_snapshot` from the custody
-bundle, compute the new file's SHA-256, and set it as the custody bundle's digest in the
-runtime configuration before starting the new image; the remaining secrets must not change.
+init`, start against an empty database and re-onboard consumers.
 Startup time and memory now grow with the number of rows; measure them before admitting growth.
 
 The sealed evidence-state manifest is `ratahq-evidence-state-manifest/3`: its

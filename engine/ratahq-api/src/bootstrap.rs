@@ -69,8 +69,8 @@ const ADJUDICATOR_WORKLOAD_ID: &str = "workload-local-adjudicator";
 /// Upper bound on `init --adjudicators N`.
 pub(crate) const MAX_BOOTSTRAP_ADJUDICATORS: u8 = 5;
 
-/// Names of the `ordinal`-th bootstrap adjudicator (1-based). The first keeps the Phase A
-/// names exactly; later ones add `-N`. Every client id is in the reserved adjudicator namespace.
+/// Names of the `ordinal`-th bootstrap adjudicator (1-based). The first has the plain
+/// names; later ones add `-N`. Every client id is in the reserved adjudicator namespace.
 struct AdjudicatorNames {
     client_id: String,
     key_id: String,
@@ -142,11 +142,6 @@ pub(crate) struct BootstrapSummary {
     demo_context_ref: &'static str,
     demo_period_starts_at_unix_seconds: u64,
     demo_period_ends_at_unix_seconds: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    adjudicator_client_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    adjudicator_key_id: Option<String>,
-    /// Every adjudicator client id, when more than one is provisioned.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     adjudicator_client_ids: Vec<String>,
     files: BootstrapFiles,
@@ -160,8 +155,8 @@ struct BootstrapFiles {
     custody: &'static str,
     manager_credential: &'static str,
     demo_credential: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    adjudicator_credential: Option<&'static str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    adjudicator_credentials: Vec<String>,
     bootstrap_summary: &'static str,
 }
 
@@ -389,7 +384,7 @@ pub(crate) fn initialize(options: InitOptions) -> Result<BootstrapSummary, Boots
     // The adjudicator shares the management application's registry credential so it resolves
     // as serving, but it is its own client, key and workload with only the
     // identity-adjudication scope. Management cannot rotate or disable it.
-    let mut entries = adjudicators
+    management_bootstrap.adjudicators = adjudicators
         .iter()
         .map(|(names, _, public)| AdjudicatorBootstrap {
             registration: registration(
@@ -409,10 +404,8 @@ pub(crate) fn initialize(options: InitOptions) -> Result<BootstrapSummary, Boots
                 ratahq_service::ADJUDICATION_SCOPE,
                 times.credential_expires_at,
             ),
-        });
-    // The first adjudicator keeps the Phase A single-entry form; further ones are a list.
-    management_bootstrap.adjudicator = entries.next();
-    management_bootstrap.adjudicators = entries.collect();
+        })
+        .collect();
     let management_bytes = json_bytes(&management_bootstrap)?;
     let custody_bytes = json_bytes(&custody)?;
     let manager_credential_bytes = json_bytes(&manager_credential)?;
@@ -471,18 +464,10 @@ pub(crate) fn initialize(options: InitOptions) -> Result<BootstrapSummary, Boots
         demo_context_ref: DEMO_CONTEXT,
         demo_period_starts_at_unix_seconds: times.demo_period_starts_at,
         demo_period_ends_at_unix_seconds: times.demo_period_ends_at,
-        adjudicator_client_id: adjudicators
-            .first()
-            .map(|(names, ..)| names.client_id.clone()),
-        adjudicator_key_id: adjudicators.first().map(|(names, ..)| names.key_id.clone()),
-        adjudicator_client_ids: if adjudicators.len() > 1 {
-            adjudicators
-                .iter()
-                .map(|(names, ..)| names.client_id.clone())
-                .collect()
-        } else {
-            Vec::new()
-        },
+        adjudicator_client_ids: adjudicators
+            .iter()
+            .map(|(names, ..)| names.client_id.clone())
+            .collect(),
         files: BootstrapFiles {
             runtime: RUNTIME_FILE,
             genesis_plan: GENESIS_FILE,
@@ -490,8 +475,10 @@ pub(crate) fn initialize(options: InitOptions) -> Result<BootstrapSummary, Boots
             custody: CUSTODY_FILE,
             manager_credential: MANAGER_CREDENTIAL_FILE,
             demo_credential: DEMO_CREDENTIAL_FILE,
-            adjudicator_credential: (!adjudicators.is_empty())
-                .then_some(ADJUDICATOR_CREDENTIAL_FILE),
+            adjudicator_credentials: adjudicators
+                .iter()
+                .map(|(names, ..)| names.credential_file.clone())
+                .collect(),
             bootstrap_summary: SUMMARY_FILE,
         },
     };
