@@ -11,37 +11,11 @@ const URN = "urn:ratahq:production-consumer-v1:";
 const PROSE_RULES = {
   refuseRegistrationRequest: (body) =>
     typeof body?.reason === "string" ? [] : ["body.reason is required on refusal"],
+  createSubjectGrant: (body) =>
+    /^[A-Za-z0-9_-]{22,128}$/.test(body?.owner_presentation_grant_id)
+      ? []
+      : ["body.owner_presentation_grant_id is not 22 to 128 URL-safe characters"],
 };
-
-// Operations whose published request body is a bare `object`: the field list below mirrors the
-// request structs in engine/ratahq-api/src/subject.rs. An entry is used only while the contract
-// publishes no fields of its own.
-const revision = { type: "integer", minimum: 0 };
-const closed = (properties, optional = []) => ({
-  type: "object",
-  additionalProperties: false,
-  properties,
-  required: Object.keys(properties).filter((name) => !optional.includes(name)),
-});
-const UNPUBLISHED_BODIES = {
-  acceptSubjectClaimLink: closed({ claim_token: { type: "string", minLength: 1, maxLength: 128 } }),
-  contestSubjectClaim: closed({ reason: { type: "string", maxLength: 512 } }, ["reason"]),
-  createSubjectGrant: closed({
-    owner_presentation_grant_id: { type: "string", pattern: "^[A-Za-z0-9_-]{22,128}$" },
-    purpose: { $ref: `${URN}contribution-common#/$defs/purpose` },
-    recipient: { $ref: `${URN}contribution-common#/$defs/text512` },
-    period: { $ref: `${URN}contribution-common#/$defs/period` },
-    expected_consent_revision: revision,
-  }),
-  narrowSubjectGrant: closed({
-    period: { $ref: `${URN}contribution-common#/$defs/period` },
-    expected_consent_revision: revision,
-  }),
-  withdrawSubjectGrant: closed({ expected_consent_revision: revision }),
-};
-
-// Query parameters the server reads but the contract does not list yet.
-const UNPUBLISHED_QUERY = { getSubjectRecord: ["after_claim_id", "limit"] };
 
 const isBareObject = (schema) =>
   schema && Object.keys(schema).every((key) => key === "type") && schema.type === "object";
@@ -143,7 +117,7 @@ export function loadContract(root) {
     /** Everything the contract would refuse about one request. */
     requestProblems({ operation, params }, { query, headers, body }) {
       const problems = [];
-      const known = new Set(UNPUBLISHED_QUERY[operation.id] ?? []);
+      const known = new Set();
       for (const parameter of operation.parameters) {
         const { name, schema } = parameter;
         if (parameter.in === "query") known.add(name);
@@ -162,12 +136,10 @@ export function loadContract(root) {
         if (!known.has(name)) problems.push(`query ${name} is not declared`);
       }
       if (operation.body) {
-        const schema = isBareObject(operation.body)
-          ? (UNPUBLISHED_BODIES[operation.id] ?? null)
-          : operation.body;
-        if (!schema) problems.push("the contract publishes no request fields for this operation");
-        else if (body === undefined) problems.push("a JSON body is required");
-        else problems.push(...check(schema, body, "body"));
+        if (isBareObject(operation.body)) {
+          problems.push("the contract publishes no request fields for this operation");
+        } else if (body === undefined) problems.push("a JSON body is required");
+        else problems.push(...check(operation.body, body, "body"));
         problems.push(...(PROSE_RULES[operation.id]?.(body) ?? []));
       } else if (body !== undefined) {
         problems.push("this operation takes no body");

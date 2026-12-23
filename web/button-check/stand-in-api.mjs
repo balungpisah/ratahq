@@ -337,14 +337,6 @@ export function createStandInApi(contract, meStatic) {
     },
   };
 
-  // The server sends this cursor, but the contract has not published it yet.
-  const published = (operation, result) => {
-    if (operation.id !== "getSubjectRecord") return result;
-    const reply = structuredClone(result);
-    delete reply.memberships[0].projection.next_cursor;
-    return reply;
-  };
-
   function answer(method, url, headers, text) {
     const path = url.pathname.replace(/^\/api\/v1/, "");
     const found = url.pathname.startsWith("/api/v1/") ? contract.find(method, path) : null;
@@ -374,7 +366,7 @@ export function createStandInApi(contract, meStatic) {
     if (!reply) throw new Error(`the stand-in API has no reply for ${operation.id}`);
     const result = reply({ params, ...request });
     if (result?.status && result.body?.code) return result;
-    const unreal = contract.replyProblems(operation, published(operation, result));
+    const unreal = contract.replyProblems(operation, result);
     if (unreal.length > 0) {
       throw new Error(`the stand-in reply for ${operation.id} is not real: ${unreal.join("; ")}`);
     }
