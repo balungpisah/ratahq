@@ -47,9 +47,8 @@ const EVIDENCE_KINDS = [
 
 const PURPOSE_OPTIONS = [
   { value: "living_record", label: "living_record" },
-  { value: "onboarding", label: "onboarding" },
-  { value: "verification", label: "verification" },
-  { value: "audit", label: "audit" },
+  { value: "standing_evidence", label: "standing_evidence" },
+  { value: "safety", label: "safety" },
 ];
 
 const VIEW_OPTIONS = [
@@ -59,94 +58,125 @@ const VIEW_OPTIONS = [
 
 export interface TrustOpinionResult {
   subject?: string;
-  context_id?: string;
+  area?: string;
   view?: string;
-  rule_set?: string;
+  viewer?: string;
+  favourable?: string;
+  unfavourable?: string;
+  evidence?: string;
+  expected?: string;
+  lower_bound?: string;
+  uncertainty?: string;
+  band?: string;
+  contributing_referees?: number;
+  distinct_dependencies?: number;
+  disputed_excluded?: number;
   abstentions?: string[];
-  is_platform?: boolean;
-  sources?: string[];
-  opinion?: Record<string, unknown> | null;
-  [key: string]: unknown;
+  lineage?: {
+    parameter_source?: string;
+    parameter_set_id?: string;
+    release_digest?: string;
+  };
+  explanation?: { referees?: Array<{ is_platform?: boolean }> };
 }
+
+/** The values an abstention can withhold. */
+const OPINION_VALUES = [
+  ["expected", "Expected trust"],
+  ["lower_bound", "Careful lower bound"],
+  ["uncertainty", "Uncertainty"],
+  ["favourable", "Favourable evidence"],
+  ["unfavourable", "Unfavourable evidence"],
+  ["evidence", "Total evidence"],
+  ["band", "Strength band"],
+] as const;
+
+const OPINION_DETAILS = [
+  ["contributing_referees", "Contributing referees"],
+  ["distinct_dependencies", "Distinct dependencies"],
+  ["disputed_excluded", "Disputed records left out"],
+] as const;
 
 /**
  * Renders a contextual trust opinion strictly adhering to RataHQ's rules:
  * 1. `abstentions` is rendered prominently BEFORE any numeric field.
- * 2. Withheld/absent fields remain absent — NEVER rendered as `0` or distrust.
- * 3. Preserves `is_platform` attribution and cross-application `sources` lineage.
+ * 2. A value the answer leaves out is named as withheld — NEVER rendered as `0` or distrust.
+ * 3. Numbers are shown exactly as sent, with the rules and referees they came from.
  */
-export function TrustOpinionView({ data }: { data: TrustOpinionResult }) {
-  const inner =
-    data.result && typeof data.result === "object"
-      ? (data.result as TrustOpinionResult)
-      : data;
-  const abstentions = Array.isArray(inner.abstentions) ? inner.abstentions : [];
-  const opinionEntries =
-    inner.opinion && typeof inner.opinion === "object"
-      ? Object.entries(inner.opinion).filter(([, v]) => v !== null && v !== undefined)
-      : [];
+export function TrustOpinionView({ data }: { data: { result?: TrustOpinionResult } }) {
+  const opinion = data.result ?? {};
+  const abstentions = opinion.abstentions ?? [];
+  const lineage = opinion.lineage ?? {};
+  const rules = lineage.parameter_set_id ?? lineage.release_digest;
 
   return (
     <div className="card-subtle stack-sm" aria-label="Trust opinion result">
       {abstentions.length > 0 ? (
         <Notice tone="warn" role="status">
-          <strong>Abstentions active ({abstentions.join(", ")}):</strong> Withheld dimensions are
+          <strong>Abstentions active ({abstentions.join(", ")}):</strong> Withheld values are
           absent — never treat an abstention as 0 or as distrust.
         </Notice>
-      ) : (
-        <div className="row">
-          <Badge tone="ok">Abstentions: none</Badge>
-          {inner.is_platform === true ? (
-            <Badge tone="accent">Platform-attested (is_platform: true)</Badge>
-          ) : null}
-        </div>
-      )}
+      ) : null}
+      <div className="row">
+        {opinion.abstentions?.length === 0 ? <Badge tone="ok">Abstentions: none</Badge> : null}
+        {opinion.explanation?.referees?.some((referee) => referee.is_platform) ? (
+          <Badge tone="accent">Platform-attested (is_platform: true)</Badge>
+        ) : null}
+      </div>
 
       <dl className="kv-list">
-        {inner.subject ? (
+        {opinion.subject ? (
           <>
             <dt>Subject</dt>
             <dd>
-              <code>{inner.subject}</code>
+              <code>{opinion.subject}</code>
             </dd>
           </>
         ) : null}
-        {inner.context_id ? (
+        {opinion.area ? (
           <>
             <dt>Context</dt>
             <dd>
-              <code>{inner.context_id}</code>
+              <code>{opinion.area}</code>
             </dd>
           </>
         ) : null}
-        {inner.view ? (
+        {opinion.view ? (
           <>
             <dt>View</dt>
-            <dd>{inner.view}</dd>
-          </>
-        ) : null}
-        {inner.rule_set ? (
-          <>
-            <dt>Rule set</dt>
             <dd>
-              <code>{inner.rule_set}</code>
+              {opinion.view}
+              {opinion.viewer ? (
+                <>
+                  {" "}
+                  of <code>{opinion.viewer}</code>
+                </>
+              ) : null}
             </dd>
           </>
         ) : null}
-        {Array.isArray(inner.sources) && inner.sources.length > 0 ? (
-          <>
-            <dt>Cross-app sources</dt>
-            <dd>{inner.sources.join(", ")}</dd>
-          </>
-        ) : null}
-        {opinionEntries.map(([key, val]) => (
+        {OPINION_VALUES.map(([key, label]) => (
           <React.Fragment key={key}>
-            <dt>Opinion · {key}</dt>
-            <dd className="num">
-              {typeof val === "object" ? JSON.stringify(val) : String(val)}
-            </dd>
+            <dt>{label}</dt>
+            <dd className="num">{opinion[key] ?? "withheld (no answer)"}</dd>
           </React.Fragment>
         ))}
+        {OPINION_DETAILS.map(([key, label]) =>
+          opinion[key] === undefined ? null : (
+            <React.Fragment key={key}>
+              <dt>{label}</dt>
+              <dd className="num">{opinion[key]}</dd>
+            </React.Fragment>
+          ),
+        )}
+        {rules ? (
+          <>
+            <dt>Rules</dt>
+            <dd>
+              {lineage.parameter_source}: <code>{rules}</code>
+            </dd>
+          </>
+        ) : null}
       </dl>
     </div>
   );
@@ -210,7 +240,7 @@ export function ConsumerApp() {
   const [opinionViewer, setOpinionViewer] = useState("");
   const [grantBodyJson, setGrantBodyJson] = useState("{}");
   const [passportOutput, setPassportOutput] = useState<unknown>(null);
-  const [trustOpinionData, setTrustOpinionData] = useState<TrustOpinionResult | null>(null);
+  const [trustOpinionData, setTrustOpinionData] = useState<{ result?: TrustOpinionResult } | null>(null);
 
   // Tab 4: Memberships & Invitations
   const [accountRef, setAccountRef] = useState("");
@@ -484,8 +514,10 @@ export function ConsumerApp() {
       owner_presentation_grant_id: passportGrant.trim(),
       purpose: passportPurpose,
       recipient: passportRecipient.trim(),
-      period_starts_at_unix_seconds: Number.parseInt(passportStart, 10) || 0,
-      period_ends_at_unix_seconds: Number.parseInt(passportEnd, 10) || 0,
+      period: {
+        starts_at_unix_seconds: Number.parseInt(passportStart, 10) || 0,
+        ends_at_unix_seconds: Number.parseInt(passportEnd, 10) || 0,
+      },
       explain: true,
     };
     if (opinionView === "personal" && opinionViewer.trim()) {
@@ -494,7 +526,7 @@ export function ConsumerApp() {
     if (sources.length > 0) {
       request.sources = sources;
     }
-    const data = await callConsumer<TrustOpinionResult>("/consumer/passport/trust-opinion", {
+    const data = await callConsumer<{ result?: TrustOpinionResult }>("/consumer/passport/trust-opinion", {
       request,
     });
     if (data) {

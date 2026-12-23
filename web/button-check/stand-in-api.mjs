@@ -293,8 +293,24 @@ export function createStandInApi(contract, meStatic) {
     leaveSubjectMembership: () => contract.fixture("subject-action-operation-response"),
     closeSubjectDeparture: () => contract.fixture("subject-action-operation-response"),
     enrollSubjectRecoveryCodes: () => contract.fixture("subject-recovery-codes-response"),
-    acceptSubjectClaimLink: () => ({ result: { membership_handle: HANDLE } }),
-    contestSubjectClaim: ({ params }) => ({ result: { claim_id: params.claim_id } }),
+    acceptSubjectClaimLink: () => ({
+      result: {
+        operation_id: newOperation("workload"),
+        application: "app-alpha",
+        membership_handle: HANDLE,
+        state: "claimed",
+        ceremony_id: `claim-${hex("c", 16)}`,
+      },
+    }),
+    contestSubjectClaim: ({ params }) => ({
+      result: {
+        operation_id: newOperation("workload"),
+        event_id: "event-0002-dispute",
+        claim_id: params.claim_id,
+        participation_epoch: 1,
+        state: "disputed",
+      },
+    }),
     listSubjectGrants: () => ({ grants: state.grants, consent_revision: state.revision }),
     createSubjectGrant: ({ body }) => {
       if (body.expected_consent_revision !== state.revision) {
@@ -302,12 +318,15 @@ export function createStandInApi(contract, meStatic) {
       }
       state.grants.push({
         grant_id: body.owner_presentation_grant_id,
+        subject: HANDLE,
         purpose: body.purpose,
         recipient: body.recipient,
         period_starts_at_unix_seconds: body.period.starts_at_unix_seconds,
         period_ends_at_unix_seconds: body.period.ends_at_unix_seconds,
+        registered_at_unix_seconds: now(),
       });
-      return grantReply(body.owner_presentation_grant_id, {});
+      const { purpose, recipient, period } = body;
+      return grantReply(body.owner_presentation_grant_id, { purpose, recipient, period });
     },
     withdrawSubjectGrant: ({ params, body }) => {
       if (body.expected_consent_revision !== state.revision) {

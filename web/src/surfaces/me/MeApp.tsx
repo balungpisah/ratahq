@@ -91,9 +91,8 @@ const URL_OUTCOMES: Record<string, Record<string, string>> = {
 
 const PURPOSE_OPTIONS = [
   { value: "living_record", label: "living_record" },
-  { value: "onboarding", label: "onboarding" },
-  { value: "verification", label: "verification" },
-  { value: "audit", label: "audit" },
+  { value: "standing_evidence", label: "standing_evidence" },
+  { value: "safety", label: "safety" },
 ];
 
 function readInitialOutcome(): string {
