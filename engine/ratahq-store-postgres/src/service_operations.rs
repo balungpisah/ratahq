@@ -594,6 +594,12 @@ struct OwnedOperation {
     registration_archive: Option<RegistrationArchiveRecord>,
 }
 
+/// Taken by a retried authority commit. Different operators' commits conflict on the shared
+/// partition numbering and on index pages, not on each other's rows. Every authority commit
+/// starts by reading its `service_snapshots` row `FOR UPDATE`, whose `ROW SHARE` table lock
+/// conflicts with `EXCLUSIVE`; plain reads do not.
+const RETRY_LOCK: &str = "LOCK TABLE service_snapshots IN EXCLUSIVE MODE";
+
 impl PostgresStore {
     /// [`ServiceStateStore::commit_authority`] as one serializable attempt: disposition or
     /// head fence, the revision rule, the head write (with retention when an operation rides),
@@ -663,7 +669,7 @@ impl PostgresStore {
         let head_bytes: Arc<[u8]> = commit.head.snapshot_bytes.as_slice().into();
         let head_digest = bytes_sha256(&head_bytes);
         let recorded_at = now_unix_seconds()?;
-        self.in_serializable_transaction(move |connection| {
+        self.in_serializable_transaction_retrying_alone(Some(RETRY_LOCK), move |connection| {
             let operator = operator.clone();
             let head_bytes = Arc::clone(&head_bytes);
             let head_digest = head_digest.clone();
