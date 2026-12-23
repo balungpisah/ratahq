@@ -88,7 +88,7 @@ Success is `200` with:
 
 ```json
 {"access_token": "rt1_<64 hex>", "token_type": "Bearer",
- "expires_at": <unix>, "scope": ["..."]}
+ "expires_at": <unix>, "scope": ["trust-submit"]}
 ```
 
 Cache the token and refresh it early — the reference client renews at

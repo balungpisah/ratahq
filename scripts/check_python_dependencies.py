@@ -65,7 +65,8 @@ def declared_import_names(requirements: list[tuple[str, str]]) -> set[str]:
 
 
 def local_module_names() -> set[str]:
-    return {path.stem for path in SCRIPTS.rglob("*.py")}
+    packages = (REPO / "sdk" / "python").glob("*/__init__.py")
+    return {path.stem for path in SCRIPTS.rglob("*.py")} | {path.parent.name for path in packages}
 
 
 def iter_python_sources() -> list[Path]:
