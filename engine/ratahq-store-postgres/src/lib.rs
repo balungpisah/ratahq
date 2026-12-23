@@ -40,7 +40,8 @@
 //! except an operation-id collision, which refuses the insert. The *complete* attempt is
 //! re-run, up to [`MAX_TRANSACTION_ATTEMPTS`] attempts, with a
 //! small bounded backoff. A retried authority commit first locks out the other operators'
-//! authority commits, so it cannot collide with them again.
+//! authority commits, and a retried evidence write the other evidence writes, so it cannot
+//! collide with them again.
 //! A retry re-reads current state, so a genuine immutable conflict
 //! still resolves to a conflict rather than being retried away. A database error raised before
 //! `COMMIT` was sent — pool acquisition, `BEGIN`, any statement in the attempt, or retries
