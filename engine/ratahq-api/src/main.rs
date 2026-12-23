@@ -1209,15 +1209,28 @@ mod tests {
         let (_, response) = first.await.unwrap();
         assert!(response.starts_with("HTTP/1.1 200 OK"));
         release.add_permits(1);
-        let (_, response) = tokio::task::spawn_blocking(move || {
-            exchange_raw(
-                address,
-                b"GET / HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n",
-            )
+        // The client sees the first connection close just before the server counts it as finished,
+        // and a connection that arrives in between is still over capacity. Such a refusal is empty
+        // and never reaches the handler, so the released permit stays for the next try.
+        let response = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let (_, response) = tokio::task::spawn_blocking(move || {
+                    exchange_raw(
+                        address,
+                        b"GET / HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n",
+                    )
+                })
+                .await
+                .unwrap();
+                if !response.is_empty() {
+                    break response;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
         })
         .await
-        .unwrap();
-        assert!(response.starts_with("HTTP/1.1 200 OK"));
+        .expect("the completed connection's capacity was not reused");
+        assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
         shutdown.send(()).unwrap();
         tokio::time::timeout(Duration::from_secs(5), server)
             .await
