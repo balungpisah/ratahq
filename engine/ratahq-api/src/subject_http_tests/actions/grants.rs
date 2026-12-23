@@ -51,10 +51,23 @@ async fn a_live_grant_is_listed_and_withdrawn_with_what_the_list_returns() {
         body["period"]["ends_at_unix_seconds"]
     );
 
-    // Another person's list never shows it.
-    world.idp.set_subject("idp-sub-carol");
-    let carol = signed_in(&world, MANAGEMENT_APPLICATION, &carol_invitation).await;
-    assert_eq!(list(&world, &carol).await["grants"], json!([]));
+    // Another person's list never shows it: a member of another application, or one of the
+    // same application.
+    let at = world.clock.load(Ordering::SeqCst);
+    let (_, dave_invitation) =
+        provision(&mut *world.service.lock().await, APP, "subject-dave", at).await;
+    for (application, provider_subject, invitation) in [
+        (MANAGEMENT_APPLICATION, "idp-sub-carol", carol_invitation),
+        (APP, "idp-sub-dave", dave_invitation),
+    ] {
+        world.idp.set_subject(provider_subject);
+        let other = signed_in(&world, application, &invitation).await;
+        assert_eq!(
+            list(&world, &other).await,
+            json!({"consent_revision": 0, "grants": []}),
+            "{provider_subject}"
+        );
+    }
 
     // Withdraw with nothing but the listed id and revision; the list is then empty.
     let (status, _, withdrawn) = post_action(
