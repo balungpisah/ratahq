@@ -211,6 +211,33 @@ describe("other surfaces", () => {
     expect(writes).toHaveLength(1);
   });
 
+  it("operator: names the client whose access is renewed, and sends what was shown", async () => {
+    replies["/operator/session"] = { csrf_token: "csrf" };
+    replies["/operator/clients"] = {
+      clients: ["client-one", "client-two"].map((client_id) => ({
+        client_id,
+        client_epoch: 4,
+        key_epoch: 7,
+        grant_epoch: 5,
+        access_ends_at_unix_seconds: 1_800_000_000,
+        renewal_due: true,
+      })),
+    };
+    render(<OperatorApp />);
+    await screen.findByText("Session active");
+    openTab("Onboarding & Clients");
+    fireEvent.click(
+      screen.getByRole("button", { name: "Refresh registrations, clients & operations" }),
+    );
+    await screen.findByRole("button", { name: "Renew access of client-two" });
+    const renewal = await agentPresses("Renew access of client-two");
+    expect(renewal.text).toContain("Renews the access of client-two for one more year");
+    expect(renewal.path).toBe("/operator/clients/client-two/lifecycle");
+    renewal.answer("Approve action");
+    await waitFor(() => expect(writes).toHaveLength(1));
+    expect(writes[0]).toEqual({ path: renewal.path, body: renewal.body });
+  });
+
   it("me: says so when a protected action only starts a new sign-in", async () => {
     replies["/api/v1/subject/session"] = {
       class: "ordinary",
