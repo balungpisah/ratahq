@@ -2808,16 +2808,7 @@ impl<S: EvidenceV2Store> DurableEvidenceLedger<S> {
                 EvidenceContractError::TransitionAuthorityMismatch,
             ));
         }
-        // A dispute holds only its submitter's records, so a workload corrects a held record to
-        // one of its own or not at all.
-        if let EvidenceSigner::WorkloadClient(key) = signer
-            && self.view.corrects_a_held_record(&wire.content)
-            && let Some(successor) = &wire.content.successor
-            && self
-                .view
-                .record_state(&successor.record)
-                .is_none_or(|state| state.submitted_by.as_ref() != Some(&key.application_id))
-        {
+        if self.view.corrects_past_a_dispute(&wire.content) {
             return Err(EvidencePersistenceError::Contract(
                 EvidenceContractError::UnknownRecord,
             ));
@@ -10949,6 +10940,72 @@ mod tests {
             assert_eq!(status("first").await, Some(LifecycleStatus::Corrected));
             assert_eq!(status("second").await, Some(LifecycleStatus::Corrected));
             assert_eq!(status("foreign").await, Some(LifecycleStatus::Active));
+        }
+    }
+
+    /// The operator corrects a disputed or held record only to one of the same submitter, like a
+    /// workload does. A record nobody disputed may be corrected to any stored record.
+    #[tokio::test]
+    async fn an_operator_correction_does_not_pass_a_dispute_to_another_submitter() {
+        use LifecycleStatus::{Active, Corrected, Disputed};
+        let own = "application-1";
+        let signing = signing_key(WORKLOAD_SEED);
+        for (disputes, through_held) in [(false, false), (true, false), (true, true)] {
+            for product_first in [true, false] {
+                let mut events =
+                    WorkloadEvents::of(&[("product-1", own), ("product-2", own)]).await;
+                // The operator signs with the actor's registered key.
+                events
+                    .keys
+                    .establish_signer(
+                        tenant(),
+                        id("actor-1", MembershipHandle::new),
+                        verifying(&signing),
+                    )
+                    .unwrap();
+                events.reopen().await;
+                for name in ["operator-1", "operator-2"] {
+                    let (wire, sig) = WorkloadEvents::event(name, own);
+                    let submission = default_submission(wire, sig);
+                    events.ledger.admit(submission).await.unwrap();
+                }
+                let [first, same, other] = if product_first {
+                    ["product-1", "product-2", "operator-1"]
+                } else {
+                    ["operator-1", "operator-2", "product-1"]
+                };
+                let mut target = first;
+                let mut steps = Vec::new();
+                if disputes {
+                    steps.push((TransitionKind::Dispute, None, Disputed));
+                }
+                if through_held {
+                    steps.push((TransitionKind::Correction, Some((same, own)), Corrected));
+                    target = same;
+                }
+                for (kind, successor, status) in steps {
+                    let (wire, sig) = events.step(first, kind, successor);
+                    let submission = transition_submission(wire, sig);
+                    let result = events.ledger.submit_transition(submission).await;
+                    assert_eq!(result.unwrap(), status);
+                }
+                let (wire, sig) =
+                    events.step(target, TransitionKind::Correction, Some((other, own)));
+                let submission = transition_submission(wire, sig);
+                let result = events.ledger.submit_transition(submission).await;
+                if disputes {
+                    assert!(matches!(
+                        result,
+                        Err(EvidencePersistenceError::Contract(
+                            EvidenceContractError::UnknownRecord
+                        ))
+                    ));
+                    assert_eq!(events.derived_status(target).await, Some(Disputed));
+                } else {
+                    assert_eq!(result.unwrap(), Corrected);
+                }
+                assert_eq!(events.derived_status(other).await, Some(Active));
+            }
         }
     }
 

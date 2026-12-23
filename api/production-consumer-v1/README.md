@@ -447,9 +447,9 @@ replaces a disputed one, directly or in turn, stays out of the
 [trust opinion](#live-trust-opinions), the reliability derivation and the room projection until
 the dispute ends, whatever it changes, and counts in `disputed_excluded` for its own subject. The
 `successor` that corrects a disputed record, or a record held this way, must be one this
-application submitted, or the answer is `404 evidence-record-not-found`. A dispute never holds a
-record that another application or the operator submitted. An `appeal` or re-entry stored earlier
-keeps its effect. A record's `expires_at` ends its validity period, not the right to
+application submitted, or the answer is `404 evidence-record-not-found`. A dispute about
+one submitter's record never holds a record that another submitter stored. An `appeal` or re-entry
+stored earlier keeps its effect. A record's `expires_at` ends its validity period, not the right to
 contest or repair it: an expired record can still be disputed, corrected, withdrawn, revoked and
 erased under the same rules. Its re-entry is refused, with `422
 evidence-record-invalid`. A new resolution still needs an unexpired, active assessment and

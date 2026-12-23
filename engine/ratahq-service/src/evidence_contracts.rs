@@ -1286,17 +1286,24 @@ impl UnifiedEvidenceLedger {
         }
     }
 
-    /// Whether `content` corrects a record that an open dispute holds, so that the dispute holds
-    /// the successor too.
-    pub(crate) fn corrects_a_held_record(
+    /// Whether `content` corrects a record that an open dispute holds to one that its submitter
+    /// did not submit, or that does not exist. The dispute could not hold that successor, so the
+    /// fact would count again, whoever signs the correction.
+    pub(crate) fn corrects_past_a_dispute(
         &self,
         content: &EvidenceLifecycleTransitionContent,
     ) -> bool {
+        let (Some(target), Some(successor)) =
+            (self.records.get(&content.target), &content.successor)
+        else {
+            return false;
+        };
         content.kind == TransitionKind::Correction
+            && (target.status == LifecycleStatus::Disputed || target.held())
             && self
                 .records
-                .get(&content.target)
-                .is_some_and(|state| state.status == LifecycleStatus::Disputed || state.held())
+                .get(&successor.record)
+                .is_none_or(|state| state.submitted_by != target.submitted_by)
     }
 
     /// The status `record` has for a trust opinion. An Active record that replaces a disputed one
