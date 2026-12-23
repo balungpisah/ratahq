@@ -92,9 +92,22 @@ namespaces are refused) and 1–8 public keys (`OKP`/`Ed25519` for `EdDSA`, `RSA
 `RS256`; the algorithm is implied by the key type). Rotation advances `key_set_version`; withdrawal
 is terminal. Responses and business history carry key ids, never key material. Refusals:
 `identity-provider-route-unknown` (404, also for an application of another tenant),
-`identity-provider-route-conflict` (409: route id taken, route withdrawn, key set unchanged) and
+`identity-provider-route-conflict` (409: route id taken, route withdrawn, key set unchanged on a route without `jwks_uri`) and
 `identity-provider-route-invalid` (422). A route also pins its exact `authorization_endpoint` and
 `token_endpoint`; the token endpoint is the only URL a code exchange is ever sent to.
+A route may also name the provider's `jwks_uri`, fixed at registration. The service then keeps the
+keys current itself, from that address only: every hour, and at a sign-in whose token names a key
+it does not hold. It takes over the published Ed25519 and RS256 signing keys that have a `kid`; an
+answer with none, more than eight, or a repeated `kid` changes nothing. A changed set advances
+`key_set_version`. When a refresh fails the current keys keep working until
+`keys_valid_until_unix_seconds`, seven days after the last recorded confirmation (recorded
+at most once a day, so six to seven days after the last successful refresh). Setting the keys, even
+unchanged ones, starts a new limit. A key change by the provider ends no session. Keys the administrator sets on such a route last
+until the next successful refresh. A current key they leave out is dropped and stays dropped: no
+refresh takes over that key again, under its id or another, nor another key under its id, until the
+administrator sets it. `dropped_key_ids` lists them. A refresh that finds only dropped keys has
+failed. A route without `jwks_uri` changes only through its keys operation and has no
+time limit.
 
 Platform membership enrolment (owner decision A): `POST /api/v1/memberships` accepts exactly
 `{"account_ref":"<stable application-local id>"}` from a workload with the `trust-submit`

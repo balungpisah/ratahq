@@ -258,6 +258,8 @@ pub const BODY_READ_TIMEOUT: Duration = Duration::from_secs(15);
 pub const MAX_IN_FLIGHT_REQUESTS: usize = 64;
 pub const DEFAULT_HISTORY_LIMIT: u16 = ratahq_store::DEFAULT_BUSINESS_HISTORY_PAGE;
 
+#[path = "provider_keys.rs"]
+mod provider_keys;
 #[path = "subject.rs"]
 mod subject;
 pub use subject::{

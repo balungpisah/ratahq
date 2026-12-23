@@ -31,7 +31,7 @@
 //! `auth_time` never after `now` or `iat` (plus skew). The transaction nonce must be at
 //! least [`MIN_NONCE_BYTES`]. Every refusal is one fixed reason class.
 //!
-//! What this does NOT do: discovery, JWKS refresh, the authorization-code exchange, PKCE and
+//! What this does NOT do: discovery, key refresh ([`crate::provider_keys`]), the authorization-code exchange, PKCE and
 //! redirect binding. Those belong to the code-flow transaction (plan P2); the route records
 //! the exact redirect URI the exchange must bind.
 
@@ -83,6 +83,7 @@ pub struct LoginExpectation<'a> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ProviderLoginRejection {
     RouteWithdrawn,
+    KeySetExpired,
     Oversized,
     Malformed,
     KeyIdMissing,
@@ -106,6 +107,7 @@ impl ProviderLoginRejection {
     pub fn reason_class(self) -> &'static str {
         match self {
             Self::RouteWithdrawn => "route-withdrawn",
+            Self::KeySetExpired => "key-set-expired",
             Self::Oversized => "token-oversized",
             Self::Malformed => "token-malformed",
             Self::KeyIdMissing => "key-id-missing",
@@ -219,6 +221,9 @@ pub fn verify_id_token(
     if route.is_withdrawn() {
         return Err(R::RouteWithdrawn);
     }
+    if route.keys_expired(expectation.now_unix_seconds) {
+        return Err(R::KeySetExpired);
+    }
     if expectation.nonce.len() < MIN_NONCE_BYTES {
         return Err(R::NonceTooShort);
     }
@@ -243,6 +248,24 @@ pub fn verify_id_token(
     // Only a verified payload is parsed.
     let claims = strict_object(payload)?;
     check_claims(route, &claims, expectation)
+}
+
+/// Whether a refresh could make this route accept `id_token`: its keys reached their time
+/// limit, or the token names a key that is not pinned. A hint for the service only; it proves
+/// nothing about the token.
+pub(crate) fn needs_key_refresh(route: &ProviderRoute, id_token: &str, now: u64) -> bool {
+    if route.keys_expired(now) {
+        return true;
+    }
+    if id_token.len() > MAX_ID_TOKEN_BYTES {
+        return false;
+    }
+    let Some((header, _)) = id_token.split_once('.') else {
+        return false;
+    };
+    strict_object(header).is_ok_and(|header| {
+        select_pinned_key(route, &header) == Err(ProviderLoginRejection::UnknownKey)
+    })
 }
 
 /// Select the single pinned key the header's `kid` names, and refuse a header whose `alg` is
@@ -492,6 +515,7 @@ pub(crate) mod test_tokens {
             namespace_scope_kind: NamespaceScopeKind::Application,
             namespace_version: NamespaceVersion::new("v1").unwrap(),
             keys: vec![ed_pinned(ED_KID, 7), rsa_pinned(RSA_KID)],
+            key_source: None,
         }
     }
 
@@ -940,7 +964,7 @@ mod tests {
     #[test]
     fn a_rotated_key_set_drops_the_old_key() {
         let mut rotated = route();
-        rotated.rotate(vec![ed_pinned("ed-2", 9)]).unwrap();
+        rotated.rotate(vec![ed_pinned("ed-2", 9)], NOW).unwrap();
         assert_eq!(
             verify_id_token(&rotated, &valid_ed_token("user-1"), &expectation()).unwrap_err(),
             ProviderLoginRejection::UnknownKey

@@ -933,6 +933,22 @@ impl RataHqService {
         Ok((capability, tenant, self.touch_identity()))
     }
 
+    /// Mint one identity role for an action the service performs itself, with no caller.
+    pub(crate) fn identity_service_role(
+        &mut self,
+        role: IdentityActorRole,
+        actor: ratahq_identity::domain::ActorRef,
+    ) -> Result<
+        (
+            ratahq_identity::capability::RoleCapability,
+            &mut IdentityRegister,
+        ),
+        ServiceError,
+    > {
+        let capability = self.bootstrap.grant(role, actor)?;
+        Ok((capability, self.touch_identity()))
+    }
+
     /// Stage one arbitrary service command and return live memory to the pre-command state.
     ///
     /// Each mutating seam captures the pre-command `Arc` of its component on first touch

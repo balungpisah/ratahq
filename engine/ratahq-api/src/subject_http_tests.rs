@@ -40,6 +40,7 @@ struct World {
     app: Router,
     consumer: String,
     service: Arc<tokio::sync::Mutex<PersistedService<InMemoryStore>>>,
+    state: ConsumerAppState<InMemoryStore>,
     idp: TestIdp,
     clock: Arc<AtomicU64>,
     store: InMemoryStore,
@@ -167,7 +168,7 @@ async fn world_configured(store: InMemoryStore, route_bucket: Option<(u32, f64)>
         None => state,
     };
     let service = Arc::clone(state.shared_service());
-    let app = consumer_router(state);
+    let app = consumer_router(state.clone());
     let idp_clock = Arc::clone(&clock);
     let idp = TestIdp::spawn(
         CLIENT,
@@ -187,6 +188,7 @@ async fn world_configured(store: InMemoryStore, route_bucket: Option<(u32, f64)>
         app,
         consumer,
         service,
+        state,
         idp,
         clock,
         store,
@@ -354,7 +356,17 @@ async fn callback(world: &World, path: &str, cookies: &[(&str, &str)]) -> (Statu
 
 /// A complete login: returns the callback outcome location and the session cookie, if any.
 async fn login(world: &World, application: &str) -> (String, Option<String>) {
-    let (url, binding) = begin_login(world, application).await;
+    login_through(world, application, ROUTE).await
+}
+
+/// [`login`] through one named provider route.
+async fn login_through(world: &World, application: &str, route: &str) -> (String, Option<String>) {
+    let (url, binding) = begin(
+        world,
+        "/api/v1/subject/login",
+        json!({"application": application, "route": route}),
+    )
+    .await;
     let path = callback_path(world, &url);
     let (status, headers) = callback(world, &path, &[(LOGIN, &binding)]).await;
     assert_eq!(status, StatusCode::SEE_OTHER);
@@ -1100,3 +1112,4 @@ async fn rotating_ipv6_prefixes_cannot_drain_one_route_past_its_start_bucket() {
 }
 
 mod actions;
+mod provider_keys;

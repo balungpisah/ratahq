@@ -285,6 +285,8 @@ pub struct ProcessMetrics {
     pub trust_opinion_abstained: u64,
     pub store_ssi_retries: u64,
     pub subject_rate_limited: u64,
+    pub provider_key_routes_failing: Option<u64>,
+    pub provider_key_routes_expired: Option<u64>,
 }
 
 impl ProcessMetrics {
@@ -1310,6 +1312,18 @@ pub fn process_metrics(samples: &[MetricSample]) -> Option<ProcessMetrics> {
                     .subject_rate_limited
                     .saturating_add(count(sample.value));
             }
+            metrics::PROVIDER_KEY_ROUTES => {
+                known = true;
+                match sample.label("state") {
+                    Some("failing") => {
+                        metrics.provider_key_routes_failing = Some(count(sample.value));
+                    }
+                    Some("expired") => {
+                        metrics.provider_key_routes_expired = Some(count(sample.value));
+                    }
+                    _ => {}
+                }
+            }
             _ => {}
         }
     }
@@ -1433,6 +1447,10 @@ enum Eval {
     Gauge(&'static str),
     ClockStepped,
     ClockDrifting,
+    /// `ratahq_provider_key_routes{state="failing"} > 0`
+    ProviderKeysFailing,
+    /// `ratahq_provider_key_routes{state="expired"} > 0`
+    ProviderKeysExpired,
     EdgeNotReady,
     /// `increase(<selector>[window]) > 0`
     Increase {
@@ -1470,6 +1488,7 @@ const RUNBOOK_DATABASE: &str =
 const RUNBOOK_INCIDENT: &str =
     "operations/production-consumer-v1.md#conflict-poison-and-incident-response";
 const RUNBOOK_ROTATION: &str = "operations/production-consumer-v1.md#rotation-and-revocation";
+const RUNBOOK_PROVIDER_KEYS: &str = "operations/production-consumer-v1.md#sign-in-provider-keys";
 
 /// Mirror of `deploy/observability/alerts.yaml` plus the shell-only edge rule.
 pub static RULES: &[Rule] = &[
@@ -1704,6 +1723,22 @@ pub static RULES: &[Rule] = &[
             per_second: 1.0,
         },
     },
+    Rule {
+        id: "RataHQSignInProviderKeyRefreshFailing",
+        severity: "warn",
+        summary: "Sign-in provider keys cannot be refreshed",
+        runbook: Some(RUNBOOK_PROVIDER_KEYS),
+        for_duration: Duration::from_secs(900),
+        eval: Eval::ProviderKeysFailing,
+    },
+    Rule {
+        id: "RataHQSignInProviderKeysExpired",
+        severity: "page",
+        summary: "Sign-in is refused: a provider's keys reached their time limit",
+        runbook: Some(RUNBOOK_PROVIDER_KEYS),
+        for_duration: Duration::from_secs(60),
+        eval: Eval::ProviderKeysExpired,
+    },
 ];
 
 fn firing(condition: bool) -> &'static str {
@@ -1742,6 +1777,12 @@ pub fn evaluate_alerts(
                 Eval::ClockDrifting => metrics
                     .and_then(|m| m.clock_drift_seconds)
                     .map_or("unknown", |drift| firing(drift.abs() > CLOCK_DRIFT_SECONDS)),
+                Eval::ProviderKeysFailing => metrics
+                    .and_then(|m| m.provider_key_routes_failing)
+                    .map_or("unknown", |routes| firing(routes > 0)),
+                Eval::ProviderKeysExpired => metrics
+                    .and_then(|m| m.provider_key_routes_expired)
+                    .map_or("unknown", |routes| firing(routes > 0)),
                 Eval::EdgeNotReady => firing(
                     probes
                         .iter()
@@ -1786,6 +1827,8 @@ ratahq_readiness{component="clock"} 1
 ratahq_clock_drift_seconds -0.012
 ratahq_clock_steps_total{direction="backward"} 0
 ratahq_clock_steps_total{direction="forward"} 2
+ratahq_provider_key_routes{state="failing"} 1
+ratahq_provider_key_routes{state="expired"} 0
 ratahq_http_requests_total{route="/api/v1/token",method="POST",status="200"} 3
 ratahq_http_requests_total{route="/api/v1/contribution/typed-claims",method="POST",status="200"} 40
 ratahq_http_problems_total{code="invalid-client"} 1
@@ -1881,6 +1924,8 @@ ratahq_http_request_duration_seconds_count{route="/slow"} 10
         assert_eq!(states["RataHQNotAccepting"], "ok");
         assert_eq!(states["RataHQClockStepped"], "firing");
         assert_eq!(states["RataHQClockDrifting"], "ok");
+        assert_eq!(states["RataHQSignInProviderKeyRefreshFailing"], "firing");
+        assert_eq!(states["RataHQSignInProviderKeysExpired"], "ok");
         assert_eq!(states["ShellEdgeNotReady"], "ok");
         assert_eq!(
             states["RataHQServerErrors"], "unknown",
@@ -1901,6 +1946,7 @@ ratahq_http_request_duration_seconds_count{route="/slow"} 10
         assert_eq!(down["RataHQDatabaseUnhealthy"], "unknown");
         assert_eq!(down["RataHQClockStepped"], "unknown");
         assert_eq!(down["RataHQClockDrifting"], "unknown");
+        assert_eq!(down["RataHQSignInProviderKeyRefreshFailing"], "unknown");
         assert_eq!(down["ShellEdgeNotReady"], "firing");
     }
 
@@ -2033,6 +2079,12 @@ ratahq_http_request_duration_seconds_count{route="/slow"} 10
             ),
             Eval::ClockDrifting => {
                 format!("abs(ratahq_clock_drift_seconds) > {CLOCK_DRIFT_SECONDS}")
+            }
+            Eval::ProviderKeysFailing => {
+                "ratahq_provider_key_routes{state=\"failing\"} > 0".to_owned()
+            }
+            Eval::ProviderKeysExpired => {
+                "ratahq_provider_key_routes{state=\"expired\"} > 0".to_owned()
             }
             Eval::Increase { selector, window } => format!(
                 "increase({}[{}]) > 0",

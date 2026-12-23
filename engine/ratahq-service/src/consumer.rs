@@ -95,9 +95,9 @@ pub use proposals::{
 };
 pub(crate) use provider_routes::route_refusal;
 pub use provider_routes::{
-    ProviderRouteKeysRotatedResult, ProviderRouteOutcome, ProviderRouteRegisteredResult,
-    ProviderRouteView, ProviderRouteWithdrawnResult, RegisterProviderRouteCommand,
-    RotateProviderRouteKeysCommand, WithdrawProviderRouteCommand,
+    ProviderKeyRefreshTarget, ProviderRouteKeysRotatedResult, ProviderRouteOutcome,
+    ProviderRouteRegisteredResult, ProviderRouteView, ProviderRouteWithdrawnResult,
+    RegisterProviderRouteCommand, RotateProviderRouteKeysCommand, WithdrawProviderRouteCommand,
 };
 pub use registration::{
     RegistrationDecision, RegistrationDecisionCommand, RegistrationDecisionResult,

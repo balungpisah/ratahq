@@ -8,8 +8,9 @@
 //! request names a role or a tenant.
 
 use ratahq_identity::{
-    IdentityError, NamespaceScopeKind, PinnedKey, ProviderRoute, ProviderRouteConfig,
-    domain::{ApplicationId, NamespaceVersion, ProviderRouteId},
+    IdentityActorRole, IdentityError, KEY_SET_MAX_AGE_SECONDS, NamespaceScopeKind, PinnedKey,
+    ProviderKeyRefresh, ProviderKeySource, ProviderRoute, ProviderRouteConfig,
+    domain::{ActorRef, ApplicationId, NamespaceVersion, ProviderRouteId},
 };
 use serde::{Deserialize, Serialize};
 
@@ -37,6 +38,9 @@ pub struct RegisterProviderRouteCommand {
     pub redirect_uri: String,
     pub authorization_endpoint: String,
     pub token_endpoint: String,
+    /// The provider's key-set address. With one, the service refreshes the keys itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jwks_uri: Option<String>,
     pub namespace_scope_kind: NamespaceScopeKind,
     pub namespace_version: String,
     pub keys: Vec<PinnedKey>,
@@ -74,10 +78,19 @@ pub struct ProviderRouteView {
     pub redirect_uri: String,
     pub authorization_endpoint: String,
     pub token_endpoint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jwks_uri: Option<String>,
     pub namespace_scope_kind: NamespaceScopeKind,
     pub namespace_version: String,
     pub key_set_version: u64,
     pub key_ids: Vec<String>,
+    /// The keys an administrator dropped from a route with `jwks_uri`; no refresh takes them
+    /// over again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dropped_key_ids: Vec<String>,
+    /// Present with `jwks_uri`: when the current keys stop working unless confirmed again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keys_valid_until_unix_seconds: Option<u64>,
     pub state: String,
 }
 
@@ -91,10 +104,13 @@ impl ProviderRouteView {
             redirect_uri: route.redirect_uri().to_owned(),
             authorization_endpoint: route.authorization_endpoint().to_owned(),
             token_endpoint: route.token_endpoint().to_owned(),
+            jwks_uri: route.jwks_uri().map(str::to_owned),
             namespace_scope_kind: route.namespace_scope_kind(),
             namespace_version: route.namespace_version().to_string(),
             key_set_version: route.key_set_version(),
             key_ids: route.key_ids(),
+            dropped_key_ids: route.dropped_key_ids(),
+            keys_valid_until_unix_seconds: route.keys_valid_until(),
             state: if route.is_withdrawn() {
                 "withdrawn"
             } else {
@@ -210,6 +226,7 @@ fn parse_route(route: &str) -> Result<ProviderRouteId, ServiceError> {
 
 fn route_config(
     command: &RegisterProviderRouteCommand,
+    now: u64,
 ) -> Result<ProviderRouteConfig, ServiceError> {
     Ok(ProviderRouteConfig {
         route: parse_route(&command.route)?,
@@ -223,6 +240,10 @@ fn route_config(
         namespace_version: NamespaceVersion::new(command.namespace_version.clone())
             .map_err(route_refusal)?,
         keys: command.keys.clone(),
+        key_source: command.jwks_uri.clone().map(|jwks_uri| ProviderKeySource {
+            jwks_uri,
+            keys_valid_until: now.saturating_add(KEY_SET_MAX_AGE_SECONDS),
+        }),
     })
 }
 
@@ -250,7 +271,7 @@ impl ReadCore {
     ) -> Result<PreparedConsumerOperation<RegisterProviderRouteCommand>, ServiceError> {
         check_command(&command.idempotency_key, &command)?;
         let manager = self.authorize(presented_token, MANAGEMENT_SCOPE, now)?;
-        route_config(&command)?;
+        route_config(&command, now)?;
         let key = command.idempotency_key.clone();
         prepared(
             manager,
@@ -324,7 +345,102 @@ impl ReadCore {
     }
 }
 
+/// The actor recorded on a key refresh: the service itself, acting on the address the tenant
+/// administrator registered.
+const KEY_REFRESH_ACTOR: &str = "provider-key-refresh";
+
+/// One active route whose keys the service refreshes. The address comes from the registered
+/// route only.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProviderKeyRefreshTarget {
+    pub application: String,
+    pub route: String,
+    pub jwks_uri: String,
+    /// Whether the current keys already reached their time limit.
+    pub expired: bool,
+}
+
+impl ProviderKeyRefreshTarget {
+    fn of(route: &ProviderRoute, now: u64) -> Option<Self> {
+        Some(Self {
+            application: route.application().to_string(),
+            route: route.route().to_string(),
+            jwks_uri: route.jwks_uri()?.to_owned(),
+            expired: route.keys_expired(now),
+        })
+    }
+}
+
+impl ReadCore {
+    pub(crate) fn provider_key_refresh_targets(&self, now: u64) -> Vec<ProviderKeyRefreshTarget> {
+        self.identity()
+            .refreshable_provider_routes()
+            .filter_map(|route| ProviderKeyRefreshTarget::of(route, now))
+            .collect()
+    }
+
+    /// The route to refresh, when that could let this ID token sign its person in.
+    pub(crate) fn login_key_refresh(
+        &self,
+        application: &str,
+        route: &str,
+        id_token: &str,
+        now: u64,
+    ) -> Option<ProviderKeyRefreshTarget> {
+        let (application, route) = (
+            parse_application(application).ok()?,
+            parse_route(route).ok()?,
+        );
+        self.identity()
+            .provider_login_key_refresh(&application, &route, id_token, now)
+            .and_then(|route| ProviderKeyRefreshTarget::of(route, now))
+    }
+
+    /// What a refresh with these published keys comes to when it leaves the route as it is.
+    pub(crate) fn provider_key_refresh_without_change(
+        &self,
+        application: &str,
+        route: &str,
+        keys: &[PinnedKey],
+        now: u64,
+    ) -> Result<Option<ProviderKeyRefresh>, ServiceError> {
+        let (application, route) = (parse_application(application)?, parse_route(route)?);
+        Ok(self
+            .identity()
+            .provider_route(&application, &route)
+            .and_then(|found| found.refresh_without_change(keys, now)))
+    }
+}
+
 impl RataHqService {
+    /// Record the keys the provider published at a route's registered address.
+    pub(crate) fn refresh_provider_route_keys(
+        &mut self,
+        application: &str,
+        route: &str,
+        keys: Vec<PinnedKey>,
+        now: u64,
+    ) -> Result<ProviderKeyRefresh, ServiceError> {
+        self.client_authority_mut().observe_service_time(now)?;
+        let (application, route) = (parse_application(application)?, parse_route(route)?);
+        let (capability, identity) = self.identity_service_role(
+            IdentityActorRole::TenantAdministrator,
+            ActorRef::new(KEY_REFRESH_ACTOR).map_err(ServiceError::Identity)?,
+        )?;
+        let tenant = identity
+            .provider_route(&application, &route)
+            .map(|found| found.tenant().clone())
+            .ok_or_else(|| {
+                route_refusal(IdentityError::ProviderRouteUnknown {
+                    application: application.to_string(),
+                    route: route.to_string(),
+                })
+            })?;
+        identity
+            .refresh_provider_route_keys(&capability, &tenant, &application, &route, keys, now)
+            .map_err(route_refusal)
+    }
+
     fn route_outcome(
         &self,
         intent: &ConsumerOperationIntent,
@@ -355,7 +471,7 @@ impl RataHqService {
             command, intent, ..
         } = prepared;
         self.client_authority_mut().observe_service_time(now)?;
-        let config = route_config(&command)?;
+        let config = route_config(&command, now)?;
         let (application, route) = (config.application.clone(), config.route.clone());
         let (capability, tenant, identity) =
             self.identity_tenant_administration(&intent.workload, &application)?;
@@ -376,7 +492,7 @@ impl RataHqService {
         manager: &crate::client_auth::AuthorizedWorkload,
         command: &RegisterProviderRouteCommand,
     ) -> Result<(), ServiceError> {
-        let config = route_config(command)?;
+        let config = route_config(command, command.created_at_unix_seconds)?;
         let application = config.application.clone();
         let (capability, tenant, identity) =
             self.identity_tenant_administration(manager, &application)?;
@@ -405,6 +521,7 @@ impl RataHqService {
                 &application,
                 &route,
                 command.keys.clone(),
+                now,
             )
             .map_err(route_refusal)?;
         let result =

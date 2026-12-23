@@ -120,7 +120,8 @@ pub struct DependencyFence {
 }
 
 impl DependencyFence {
-    /// Nothing dependent needs fencing. Used only by transitions that create fresh state.
+    /// Nothing dependent needs fencing: a transition that creates fresh state, a provider's
+    /// own routine key change, or a confirmation of unchanged keys, which end no session.
     pub const NONE: Self = Self {
         revoke_sessions: false,
         revoke_oauth_artifacts: false,
@@ -187,6 +188,21 @@ pub enum IdentityEventKind {
     ProviderRouteKeysRotated {
         route: String,
         key_set_version: u64,
+        key_ids: Vec<String>,
+    },
+    /// The service took over the keys the provider published at the route's registered
+    /// address: a new version when they changed, a later time limit when they did not.
+    ProviderRouteKeysRefreshed {
+        route: String,
+        key_set_version: u64,
+        key_ids: Vec<String>,
+        keys_changed: bool,
+        keys_valid_until: u64,
+    },
+    /// A refresh found keys an administrator dropped among the published ones and left them
+    /// out. Recorded once per dropped key.
+    ProviderRouteDroppedKeysSkipped {
+        route: String,
         key_ids: Vec<String>,
     },
     /// A single-use first-binding invitation was issued for the membership. Records the

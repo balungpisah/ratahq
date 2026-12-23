@@ -2,7 +2,10 @@
 //! withdrawal (`docs/plans/end-person-authentication.md` §2, P1).
 
 use super::*;
-use crate::provider_route::{PinnedKey, ProviderRouteConfig};
+use crate::{
+    provider_keys::ProviderKeyRefresh,
+    provider_route::{PinnedKey, ProviderRouteConfig},
+};
 
 impl IdentityRegister {
     /// The registered route, if any.
@@ -99,6 +102,7 @@ impl IdentityRegister {
         application: &ApplicationId,
         route: &ProviderRouteId,
         keys: Vec<PinnedKey>,
+        now: u64,
     ) -> Result<u64, IdentityError> {
         self.preflighted(|register| {
             require_capability(
@@ -109,7 +113,13 @@ impl IdentityRegister {
             let tenant = register.require_tenant_application(caller_tenant, application)?;
             register.require_sequence_headroom(1)?;
             let mut working = register.route_mut(application, route)?.clone();
-            let version = working.rotate(keys)?;
+            // Confirming the current keys withdraws nothing.
+            let fence = if working.same_keys(&keys) {
+                DependencyFence::NONE
+            } else {
+                DependencyFence::BINDING_ONLY
+            };
+            let version = working.rotate(keys, now)?;
             let kind = IdentityEventKind::ProviderRouteKeysRotated {
                 route: route.to_string(),
                 key_set_version: version,
@@ -125,9 +135,95 @@ impl IdentityRegister {
                     ..EventRefs::default()
                 },
                 "provider-route-keys-rotated",
-                DependencyFence::BINDING_ONLY,
+                fence,
             )?;
             Ok(version)
+        })
+    }
+
+    /// Take over the keys the provider published at the route's registered address. The
+    /// service performs it for the tenant administrator who registered that address. Keys
+    /// confirmed recently and unchanged leave the register as it was. Keys an administrator
+    /// dropped are left out, which is recorded once.
+    pub fn refresh_provider_route_keys(
+        &mut self,
+        cap: &RoleCapability,
+        caller_tenant: &TenantId,
+        application: &ApplicationId,
+        route: &ProviderRouteId,
+        keys: Vec<PinnedKey>,
+        now: u64,
+    ) -> Result<ProviderKeyRefresh, IdentityError> {
+        self.preflighted(|register| {
+            require_capability(
+                cap,
+                &[IdentityActorRole::TenantAdministrator],
+                "refresh-provider-route-keys",
+            )?;
+            let tenant = register.require_tenant_application(caller_tenant, application)?;
+            register.require_sequence_headroom(2)?;
+            let mut working = register.route_mut(application, route)?.clone();
+            let (refresh, skipped) = working.refresh(keys, now)?;
+            let refs = EventRefs {
+                application: Some(application.clone()),
+                tenant: Some(tenant),
+                ..EventRefs::default()
+            };
+            *register.route_mut(application, route)? = working.clone();
+            if !skipped.is_empty() {
+                register.append(
+                    cap,
+                    IdentityEventKind::ProviderRouteDroppedKeysSkipped {
+                        route: route.to_string(),
+                        key_ids: skipped,
+                    },
+                    refs.clone(),
+                    "provider-route-dropped-keys-skipped",
+                    DependencyFence::NONE,
+                )?;
+            }
+            if !refresh.changes_route() {
+                return Ok(refresh);
+            }
+            let kind = IdentityEventKind::ProviderRouteKeysRefreshed {
+                route: route.to_string(),
+                key_set_version: working.key_set_version(),
+                key_ids: working.key_ids(),
+                keys_changed: matches!(refresh, ProviderKeyRefresh::Changed { .. }),
+                keys_valid_until: working.keys_valid_until().unwrap_or(now),
+            };
+            register.append(
+                cap,
+                kind,
+                refs,
+                "provider-route-keys-refreshed",
+                DependencyFence::NONE,
+            )?;
+            Ok(refresh)
+        })
+    }
+
+    /// Every active route whose keys the service refreshes.
+    pub fn refreshable_provider_routes(&self) -> impl Iterator<Item = &ProviderRoute> {
+        self.provider_routes
+            .sorted_iter()
+            .map(|(_, route)| route)
+            .filter(|route| !route.is_withdrawn() && route.jwks_uri().is_some())
+    }
+
+    /// The route, when refreshing its keys could let this token verify: the keys reached
+    /// their time limit, or the token names one that is not pinned.
+    pub fn provider_login_key_refresh(
+        &self,
+        application: &ApplicationId,
+        route: &ProviderRouteId,
+        id_token: &str,
+        now: u64,
+    ) -> Option<&ProviderRoute> {
+        self.provider_route(application, route).filter(|route| {
+            !route.is_withdrawn()
+                && route.jwks_uri().is_some()
+                && crate::provider_verify::needs_key_refresh(route, id_token, now)
         })
     }
 
@@ -209,6 +305,7 @@ mod tests {
                     &application(APP_A),
                     &ProviderRouteId::new("primary").unwrap(),
                     vec![tokens::ed_pinned("ed-2", 9)],
+                    tokens::NOW,
                 )
                 .unwrap_err(),
             IdentityError::ProviderRouteForeignTenant { .. }
@@ -303,6 +400,7 @@ mod tests {
                 &application(APP_A),
                 &route,
                 vec![tokens::ed_pinned("ed-1", 7), tokens::ed_pinned("ed-2", 9)],
+                tokens::NOW,
             )
             .unwrap();
         assert_eq!(

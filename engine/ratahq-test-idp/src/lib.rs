@@ -5,7 +5,8 @@
 //! Discovery, authorize, token and JWKS on loopback, enforces PKCE `S256`, exact
 //! `redirect_uri`/`client_id` and single-use codes, and exposes knobs for the negative cases a
 //! relying party must refuse: a wrong nonce, a shifted or missing `auth_time`, key rotation, an error or
-//! redirect from the token endpoint, and an oversized token response.
+//! redirect from the token endpoint, an oversized token response, and a key-set endpoint that
+//! fails, redirects or publishes a chosen document.
 //!
 //! It is excluded from every release build: the container builds name only the shipped
 //! binaries, and `scripts/security/check_release_features.py` refuses a release dependency
@@ -45,6 +46,12 @@ pub struct Knobs {
     pub token_redirect: Option<String>,
     /// Pad the token response past any sane size bound.
     pub oversized_token_response: bool,
+    /// Respond to the key-set endpoint with this status and no keys.
+    pub jwks_error_status: Option<u16>,
+    /// Respond to the key-set endpoint with a redirect to this URL.
+    pub jwks_redirect: Option<String>,
+    /// Publish exactly this document at the key-set endpoint.
+    pub jwks_document: Option<Value>,
 }
 
 struct Pending {
@@ -65,6 +72,7 @@ struct Inner {
     knobs: Knobs,
     codes: HashMap<String, Pending>,
     next_code: u64,
+    jwks_requests: u64,
 }
 
 /// A running provider. Dropping it aborts the server.
@@ -117,6 +125,7 @@ impl TestIdp {
             knobs: Knobs::default(),
             codes: HashMap::new(),
             next_code: 1,
+            jwks_requests: 0,
         }));
         let app = Router::new()
             .route("/.well-known/openid-configuration", get(discovery))
@@ -144,6 +153,15 @@ impl TestIdp {
 
     pub fn token_endpoint(&self) -> String {
         format!("http://{}/token", self.address)
+    }
+
+    pub fn jwks_uri(&self) -> String {
+        format!("http://{}/jwks", self.address)
+    }
+
+    /// How often the key-set endpoint was asked, whatever it answered.
+    pub fn jwks_requests(&self) -> u64 {
+        lock(&self.inner).jwks_requests
     }
 
     /// The current signing key as a pinned-key JWK (`kty`, `kid`, `crv`, `x`).
@@ -234,9 +252,21 @@ async fn discovery(State(inner): State<Shared>) -> Json<Value> {
     }))
 }
 
-async fn jwks(State(inner): State<Shared>) -> Json<Value> {
-    let inner = lock(&inner);
-    Json(json!({"keys": [public_jwk(inner.seed, &inner.kid)]}))
+async fn jwks(State(inner): State<Shared>) -> Response {
+    let mut inner = lock(&inner);
+    inner.jwks_requests += 1;
+    if let Some(location) = inner.knobs.jwks_redirect.clone() {
+        return (StatusCode::FOUND, [(header::LOCATION, location)]).into_response();
+    }
+    if let Some(status) = inner.knobs.jwks_error_status {
+        return StatusCode::from_u16(status)
+            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
+            .into_response();
+    }
+    if let Some(document) = inner.knobs.jwks_document.clone() {
+        return Json(document).into_response();
+    }
+    Json(json!({"keys": [public_jwk(inner.seed, &inner.kid)]})).into_response()
 }
 
 async fn authorize_http(

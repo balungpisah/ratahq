@@ -248,9 +248,9 @@ pub use consumer::{
     RedeemInvitationCommand, SUBJECT_ACTOR_CLIENT_ID, SubjectLoginRoute,
 };
 pub use consumer::{
-    ProviderRouteKeysRotatedResult, ProviderRouteOutcome, ProviderRouteRegisteredResult,
-    ProviderRouteView, ProviderRouteWithdrawnResult, RegisterProviderRouteCommand,
-    RotateProviderRouteKeysCommand, WithdrawProviderRouteCommand,
+    ProviderKeyRefreshTarget, ProviderRouteKeysRotatedResult, ProviderRouteOutcome,
+    ProviderRouteRegisteredResult, ProviderRouteView, ProviderRouteWithdrawnResult,
+    RegisterProviderRouteCommand, RotateProviderRouteKeysCommand, WithdrawProviderRouteCommand,
 };
 pub use consumer::{
     SELF_VIEW_CLAIM_LIMIT, SubjectActionCommand, SubjectBindingLinkedResult,
