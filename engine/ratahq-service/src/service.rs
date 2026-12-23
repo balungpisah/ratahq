@@ -694,6 +694,15 @@ impl RataHqService {
         Ok(after.as_token().to_owned())
     }
 
+    /// Never give out the id of a listed departure again; see
+    /// [`ratahq_identity::IdentityRegister::retire_membership_id`].
+    pub(crate) fn retire_membership_id(
+        &mut self,
+        departed: &ratahq_identity::domain::MembershipId,
+    ) -> Result<(), ServiceError> {
+        Ok(self.touch_identity().retire_membership_id(departed)?)
+    }
+
     /// Apply a departure again that this service, restored from an older backup, no longer has.
     /// Only the removals list calls this: it holds what the person already did. Grants are
     /// reclaimed exactly as when the person closes the departure.

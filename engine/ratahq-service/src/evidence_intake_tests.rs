@@ -1302,6 +1302,65 @@ fn scratch_directory() -> std::path::PathBuf {
     directory
 }
 
+/// Membership ids are a counter, which goes back with an older copy of the store. The id of a
+/// listed departure that the copy does not know is not given out again: the list would end the
+/// new membership at the next start.
+#[tokio::test]
+async fn the_id_of_a_listed_departure_is_not_issued_again() {
+    async fn join(
+        service: &mut PersistedService<InMemoryStore>,
+    ) -> ratahq_identity::domain::MembershipId {
+        let provisioned = service
+            .commit(|owner| {
+                owner.provision_identity_membership(crate::IdentityMembershipProvisioning {
+                    application: CONSUMER_APPLICATION.to_owned(),
+                    tenant: TENANT.to_owned(),
+                    subject: "member-returning".to_owned(),
+                    participation_epoch: "epoch-returning".to_owned(),
+                    account_user: "user-returning".to_owned(),
+                })
+            })
+            .await
+            .unwrap();
+        ratahq_identity::domain::MembershipId::new(provisioned.membership).unwrap()
+    }
+
+    let mut fixture = fixture().await;
+    let older = fixture.store.detached_copy_for_test();
+    let first = join(&mut fixture.service).await;
+    fixture
+        .service
+        .commit(|owner| owner.reapply_departure(&first, ratahq_identity::DepartureStage::Closed))
+        .await
+        .unwrap();
+    let directory = scratch_directory();
+    let list = directory.join("removals.jsonl");
+    fixture.service.create_removals(&list).unwrap();
+    let settled = fixture.service.settle_removals(&list).await.unwrap();
+    assert_eq!((settled.listed, settled.appended), (1, 1));
+
+    let restarted = || PersistedService::start(evidence_config(true), older.clone());
+    let mut restored = restarted().await.unwrap();
+    let settled = restored.settle_removals(&list).await.unwrap();
+    assert_eq!((settled.listed, settled.not_present), (1, 1));
+    let second = join(&mut restored).await;
+    assert_ne!(first, second);
+
+    let mut again = restarted().await.unwrap();
+    let settled = again.settle_removals(&list).await.unwrap();
+    assert_eq!((settled.departures_applied, settled.not_present), (0, 1));
+    assert_eq!(
+        again
+            .service()
+            .identity()
+            .membership(&second)
+            .unwrap()
+            .state,
+        ratahq_identity::MembershipState::Active
+    );
+    std::fs::remove_dir_all(&directory).unwrap();
+}
+
 /// An erasure is undone by going back to an older copy of the store, and the removals list does
 /// it again. The erased record's content is gone from that copy too.
 #[tokio::test]
