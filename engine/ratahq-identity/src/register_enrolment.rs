@@ -386,6 +386,7 @@ impl IdentityRegister {
                     working.memberships.sorted_iter().map(|(_, v)| v),
                     working.bindings.sorted_iter().map(|(_, v)| v),
                     working.recovery_codes.sorted_iter().map(|(_, v)| v),
+                    working.passkeys.sorted_iter(),
                     working.merges.sorted_iter().map(|(_, v)| v),
                 );
                 working.append(

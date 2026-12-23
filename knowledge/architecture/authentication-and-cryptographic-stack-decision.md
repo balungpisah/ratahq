@@ -108,13 +108,19 @@ Versions are dated evaluation baselines, not dependency pins or admission:
 | Component | Disposition | Boundary |
 | --- | --- | --- |
 | `openidconnect` 4.0.1 over `oauth2` 5.0.0 | **Selected OIDC relying-party spike candidate** | Strongly typed code/PKCE/discovery/JWKS building blocks; RataHQ still owns issuer registration, mix-up defense, transaction state, HTTP hardening, claim minimization and lifecycle. It is not a complete identity provider or authorization server. |
-| `webauthn-rs` 0.5.5 | **Selected WebAuthn relying-party spike candidate** | Stable 0.5 line only; default attestation and every `danger-*`/preview feature require explicit review. The 0.6 development line is not a production candidate. |
+| `webauthn-rs` 0.5.5 | **Selected WebAuthn relying-party spike candidate** | Stable 0.5 line only; default attestation and every `danger-*`/preview feature require explicit review. The 0.6 development line is not a production candidate. Updated 2026-12-23: the selected version is the stable 0.6.3, used unchanged, with ES256 as the only accepted key type (see the note below). |
 | `tower-sessions` 0.15.0 | **Adapter counter-candidate, not session authority** | Its middleware/key-value lifecycle may be reused only behind the RataHQ session port after concurrency, invalidation, epoch, PostgreSQL transaction and cookie tests. Memory store and library defaults are prohibited in production. |
 | `rustls` 0.23.43 + `aws-lc-rs` 1.18.0 | **Selected TLS/provider spike baseline** | Explicit one-provider bootstrap and protocol profile; FFI/build, platform, FIPS boundary, PQ preference and supply-chain gates remain open. Development releases are excluded. |
 | `secrecy` 0.10.3 + `zeroize` 1.9.0 | **Preferred secret-handling candidates** | Reduce accidental logging/copy lifetime; zeroization is best effort and does not defeat runtime, swap, register, allocator, core-dump or hardware compromise. |
 | `argon2` 0.6.0 | **Conditional password/recovery-secret hashing candidate** | Argon2id only after parameter and resource-exhaustion tests; not needed for high-entropy opaque token verifiers and does not authorize passwords. |
 | Generic JWT/JOSE crate | **Not selected** | JWT processing is admitted only inside a named OIDC, client-assertion or later credential protocol profile with mutually exclusive validation rules. No decode-first, algorithm-from-input or cross-token parser. |
 | KMS/HSM/vault SDK | **Not selected** | Deployment, jurisdiction, latency, outage, export, recovery and custody evidence must choose the provider behind `CryptoCustody`. |
+
+**Note, 2026-12-23 (passkeys).** `webauthn-rs` 0.6.3 is a stable release and replaces the 0.5.5
+baseline. It is used unchanged and without its optional features, behind `engine/ratahq-passkey`.
+Its licence is MPL-2.0, the first dependency of this repository under that licence. The accepted
+key types are one list in that crate, `ALLOWED_KEY_TYPES`: ES256 only, because this version cannot
+check Ed25519 signatures. RSA keys are not accepted. Attestation is not requested.
 
 The [dated Rust authentication and cryptography ecosystem snapshot](../references/rust-authentication-crypto-ecosystem-snapshot-2026-08-28.md) records the official-source observations and caveats.
 

@@ -673,6 +673,11 @@ impl RataHqService {
             .enroll_recovery_codes(cap, material, now)
     }
 
+    /// The identity register, for the person's own passkey commands.
+    pub(crate) fn passkey_register(&mut self) -> &mut ratahq_identity::IdentityRegister {
+        self.touch_identity()
+    }
+
     /// The person begins recovery with a recovery code (no provider account needed).
     pub(crate) fn subject_begin_recovery_with_code(
         &mut self,

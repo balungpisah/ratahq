@@ -249,6 +249,11 @@ pub enum IdentityError {
     /// consumed or foreign invitation all refuse with the same shape.
     #[error("invitation refused: {reason}")]
     InvitationRefused { reason: &'static str },
+    /// A passkey command was refused.
+    #[error("passkey refused: {refusal}")]
+    PasskeyRefused {
+        refusal: crate::passkey::PasskeyRefusal,
+    },
     /// An ID token failed offline verification against the route's pinned trust material.
     #[error("provider login refused: {reason}")]
     ProviderLoginRefused { reason: &'static str },

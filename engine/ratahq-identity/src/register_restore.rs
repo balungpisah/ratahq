@@ -22,6 +22,7 @@ struct RegisterSnapshot {
     invitations: BTreeMap<String, InvitationRecord>,
     recovery_codes: BTreeMap<MembershipId, crate::recovery::RecoveryCodeSet>,
     recovery_attempts: BTreeMap<SubjectId, crate::recovery::RecoveryAttempt>,
+    passkeys: BTreeMap<SubjectId, crate::passkey::PasskeySet>,
     persons: BTreeMap<SubjectId, StoredPersonRecord>,
     memberships: BTreeMap<MembershipId, MembershipRecord>,
     pair_reservations: BTreeMap<String, MembershipId>,
@@ -45,6 +46,7 @@ struct RestoredRegisterView<'a> {
     invitations: &'a BTreeMap<String, InvitationRecord>,
     recovery_codes: &'a BTreeMap<MembershipId, crate::recovery::RecoveryCodeSet>,
     recovery_attempts: &'a BTreeMap<SubjectId, crate::recovery::RecoveryAttempt>,
+    passkeys: &'a BTreeMap<SubjectId, crate::passkey::PasskeySet>,
     persons: &'a BTreeMap<SubjectId, PersonRecord>,
     memberships: &'a BTreeMap<MembershipId, MembershipRecord>,
     pair_reservations: &'a BTreeMap<String, MembershipId>,
@@ -74,6 +76,7 @@ impl RestoredRegisterView<'_> {
         self.check_provider_routes()?;
         self.check_invitations()?;
         self.check_recovery()?;
+        self.check_passkeys()?;
         self.check_pair_reservations()?;
         self.check_key_reservations()?;
         self.check_membership_handles()?;
@@ -221,6 +224,33 @@ impl RestoredRegisterView<'_> {
                         .saturating_add(crate::recovery::RECOVERY_QUARANTINE_SECONDS)
             {
                 return refuse();
+            }
+        }
+        Ok(())
+    }
+
+    /// Every passkey set belongs to a known person, every passkey is one this service would have
+    /// stored under its own credential id, and no two passkeys share one.
+    fn check_passkeys(&self) -> Result<(), IdentityError> {
+        let mut credential_ids = BTreeSet::new();
+        for (subject, set) in self.passkeys {
+            let handle_ok = hex::decode(&set.user_handle).is_ok_and(|handle| handle.len() == 16);
+            let passkeys_ok = set.passkeys.iter().all(|(ordinal, passkey)| {
+                *ordinal > 0
+                    && *ordinal < set.next_ordinal
+                    && passkey.key.credential_id().as_deref() == Ok(&passkey.credential_id)
+                    && credential_ids.insert(&passkey.credential_id)
+                    && crate::passkey::valid_name(&passkey.name)
+                    && passkey
+                        .removal
+                        .is_none_or(|removal| removal.requested_at <= removal.effective_at)
+            });
+            if !self.persons.contains_key(subject)
+                || !handle_ok
+                || !passkeys_ok
+                || set.next_ordinal == u64::MAX
+            {
+                return Self::refuse_restore("passkey state fails revalidation".to_owned());
             }
         }
         Ok(())
@@ -592,6 +622,7 @@ pub(super) struct RegisterParts {
     pub(super) invitations: BTreeMap<String, InvitationRecord>,
     pub(super) recovery_codes: BTreeMap<MembershipId, crate::recovery::RecoveryCodeSet>,
     pub(super) recovery_attempts: BTreeMap<SubjectId, crate::recovery::RecoveryAttempt>,
+    pub(super) passkeys: BTreeMap<SubjectId, crate::passkey::PasskeySet>,
     pub(super) persons: BTreeMap<SubjectId, PersonRecord>,
     pub(super) memberships: BTreeMap<MembershipId, MembershipRecord>,
     pub(super) pair_reservations: BTreeMap<String, MembershipId>,
@@ -618,6 +649,7 @@ impl RegisterParts {
             invitations: &self.invitations,
             recovery_codes: &self.recovery_codes,
             recovery_attempts: &self.recovery_attempts,
+            passkeys: &self.passkeys,
             persons: &self.persons,
             memberships: &self.memberships,
             pair_reservations: &self.pair_reservations,
@@ -637,6 +669,7 @@ impl RegisterParts {
             self.memberships.values(),
             self.bindings.values(),
             self.recovery_codes.values(),
+            &self.passkeys,
             self.merges.values(),
         );
         Ok(IdentityRegister {
@@ -648,6 +681,7 @@ impl RegisterParts {
             invitations: base_map(depths::INVITATIONS, self.invitations),
             recovery_codes: base_map(depths::RECOVERY_CODES, self.recovery_codes),
             recovery_attempts: base_map(depths::RECOVERY_ATTEMPTS, self.recovery_attempts),
+            passkeys: base_map(depths::PASSKEYS, self.passkeys),
             persons: base_map(depths::POPULATION, self.persons),
             memberships: base_map(depths::POPULATION, self.memberships),
             pair_reservations: base_map(depths::POPULATION, self.pair_reservations),
@@ -696,6 +730,7 @@ impl IdentityRegister {
             invitations: snapshot.invitations,
             recovery_codes: snapshot.recovery_codes,
             recovery_attempts: snapshot.recovery_attempts,
+            passkeys: snapshot.passkeys,
             persons: snapshot
                 .persons
                 .into_iter()

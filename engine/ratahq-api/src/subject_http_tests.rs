@@ -21,7 +21,7 @@ use ratahq_test_idp::{Knobs, TestIdp};
 use serde_json::{Value, json};
 
 use crate::{
-    consumer::{ConsumerAppState, consumer_router},
+    consumer::{ConsumerAppState, Passkeys, consumer_router},
     peer::PeerAddress,
     test_support::{
         MANAGEMENT_APPLICATION, PUBLIC_ISSUER, TENANT, assertion, command_request, config,
@@ -33,6 +33,8 @@ const APP: &str = "application-http-consumer";
 const ROUTE: &str = "primary";
 const CLIENT: &str = "ratahq-subject-client";
 const CALLBACK: &str = "https://api.ratahq.test/api/v1/subject/login/callback";
+/// The configured site of the person's page; passkeys belong to it.
+const SITE: &str = "https://me.ratahq.test";
 const SESSION: &str = "__Host-ratahq-subject";
 const LOGIN: &str = "__Host-ratahq-subject-login";
 
@@ -142,7 +144,8 @@ async fn world_configured(store: InMemoryStore, route_bucket: Option<(u32, f64)>
     let state = match route_bucket {
         Some((burst, per_second)) => state.with_subject_route_bucket(burst, per_second).unwrap(),
         None => state,
-    };
+    }
+    .with_passkeys(Some(Passkeys::new(SITE).unwrap()));
     let service = Arc::clone(state.shared_service());
     let app = consumer_router(state);
     let idp_clock = Arc::clone(&clock);

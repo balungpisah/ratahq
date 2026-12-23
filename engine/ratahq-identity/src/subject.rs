@@ -36,6 +36,12 @@ pub enum StepUpAction {
     Unlink,
     /// Enrol (or replace) the membership's recovery codes (plan §6).
     RecoveryCodes,
+    /// Add a passkey to the RataHQ account.
+    AddPasskey,
+    /// Ask for a passkey to be removed.
+    RemovePasskey,
+    /// Cancel a removal that has not taken effect.
+    CancelPasskeyRemoval,
 }
 
 impl StepUpAction {
@@ -45,6 +51,9 @@ impl StepUpAction {
             Self::Link => "link",
             Self::Unlink => "unlink",
             Self::RecoveryCodes => "recovery-codes",
+            Self::AddPasskey => "add-passkey",
+            Self::RemovePasskey => "remove-passkey",
+            Self::CancelPasskeyRemoval => "cancel-passkey-removal",
         }
     }
 
@@ -54,18 +63,25 @@ impl StepUpAction {
             "link" => Some(Self::Link),
             "unlink" => Some(Self::Unlink),
             "recovery-codes" => Some(Self::RecoveryCodes),
+            "add-passkey" => Some(Self::AddPasskey),
+            "remove-passkey" => Some(Self::RemovePasskey),
+            "cancel-passkey-removal" => Some(Self::CancelPasskeyRemoval),
             _ => None,
         }
     }
 }
 
-/// A completed step-up recorded in a session anchor: the action and the provider's
-/// `auth_time` for it.
+/// A completed step-up recorded in a session anchor: the action, and when and with what the
+/// person confirmed it.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct StepUp {
     pub action: StepUpAction,
+    /// The provider's `auth_time`, or when the passkey was used.
     pub authenticated_at: u64,
+    /// The number of the passkey used; absent for a provider sign-in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passkey: Option<u64>,
 }
 
 /// What a durable subject session stores to re-derive its capability at every use
@@ -129,11 +145,19 @@ impl SubjectSessionAnchor {
         let mut message = Vec::new();
         // A recovery-code origin is covered too; provider-login anchors keep their v2 bytes.
         let origin = ["recovery-code"];
-        let fields: Vec<&str> = if self.recovery_code {
+        let mut fields: Vec<&str> = if self.recovery_code {
             fields.iter().copied().chain(origin).collect()
         } else {
             fields.to_vec()
         };
+        // So is the passkey behind a step-up; a provider step-up keeps its v2 bytes.
+        let passkey = self
+            .step_up
+            .and_then(|step_up| step_up.passkey)
+            .map(|ordinal| ordinal.to_string());
+        if let Some(ordinal) = &passkey {
+            fields.extend(["passkey", ordinal]);
+        }
         for field in fields {
             message.extend_from_slice(&(field.len() as u64).to_be_bytes());
             message.extend_from_slice(field.as_bytes());
@@ -203,6 +227,11 @@ impl StepUpProof {
             #[cfg(any(test, feature = "test-support"))]
             Self::TestSupport => true,
         }
+    }
+
+    /// The number of the passkey the step-up was made with.
+    pub(crate) fn passkey(self) -> Option<u64> {
+        self.recorded().and_then(|step_up| step_up.passkey)
     }
 
     pub(crate) fn recorded(self) -> Option<StepUp> {

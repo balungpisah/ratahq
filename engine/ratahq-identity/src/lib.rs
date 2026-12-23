@@ -196,6 +196,7 @@ pub mod error;
 pub mod event;
 pub mod invitation;
 pub mod membership;
+pub mod passkey;
 pub mod person;
 pub mod provider_route;
 pub mod provider_verify;
@@ -222,6 +223,10 @@ pub use membership::{
     ApplicationMembershipView, BindingCause, BindingFence, BindingRecord, BindingState,
     BindingTransition, BoundedParticipationStatus, CreationRoute, MembershipRecord,
     MembershipState, MembershipTransition, next_binding_state, next_membership_state,
+};
+pub use passkey::{
+    MAX_PASSKEY_NAME_CHARS, NEW_PASSKEY_WAIT_SECONDS, PASSKEY_REMOVAL_WAIT_SECONDS,
+    PasskeyAddition, PasskeyRecord, PasskeyRefusal, PasskeyRemoval, PasskeySet,
 };
 pub use person::{
     ControlState, ParticipationEpochRecord, ParticipationEpochStatus, PersonDisposition,

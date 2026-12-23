@@ -389,7 +389,8 @@ async fn serve(runtime: LoadedRuntime) -> Result<(), &'static str> {
     };
     let state = ConsumerAppState::new(service, &runtime.public_issuer)
         .map_err(|_| "configured public issuer is invalid")?
-        .with_subject_trusted_proxy(trusted_proxies)?;
+        .with_subject_trusted_proxy(trusted_proxies)?
+        .with_passkeys(ratahq_api::consumer::Passkeys::from_env()?);
     let accepting = Arc::new(AtomicBool::new(false));
     let database_healthy = Arc::new(AtomicBool::new(false));
     let clock_healthy = Arc::new(AtomicBool::new(true));

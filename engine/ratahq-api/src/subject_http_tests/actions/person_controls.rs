@@ -34,7 +34,7 @@ async fn claim_link(world: &World, handle: &str, key: &str) -> (StatusCode, Head
 }
 
 /// Make the test provider a RataHQ sign-in route of `application`.
-async fn register_core_route(world: &World, application: &str) {
+pub(super) async fn register_core_route(world: &World, application: &str) {
     let at = world.clock.load(Ordering::SeqCst);
     let manager = AuthorizedWorkload {
         client_id: "client-http-management".to_owned(),

@@ -21,6 +21,7 @@ mod provider_routes;
 mod registration;
 mod subject_actions;
 mod subject_invitations;
+mod subject_passkeys;
 mod trust;
 
 #[cfg(test)]
@@ -122,6 +123,11 @@ pub use subject_invitations::{
 pub(crate) use subject_invitations::{
     parse_route_coordinates as subject_invitations_coordinates, subject_refused,
 };
+pub use subject_passkeys::{
+    SubjectPasskeyAddedResult, SubjectPasskeyRemovalCancelledResult,
+    SubjectPasskeyRemovalRequestedResult, SubjectPasskeyView, SubjectPasskeysView,
+};
+pub(crate) use subject_passkeys::{parse_passkey_ref, passkey_refused};
 pub(crate) use trust::{ReleaseCheck, TrustOpinionPlan, TrustServing};
 
 pub const MANAGEMENT_SCOPE: &str = "management-onboard";

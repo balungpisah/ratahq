@@ -255,6 +255,8 @@ pub use consumer::{
 pub use consumer::{
     SELF_VIEW_CLAIM_LIMIT, SubjectActionCommand, SubjectBindingLinkedResult,
     SubjectBindingUnlinkedResult, SubjectDepartureClosedResult, SubjectLeftResult,
+    SubjectPasskeyAddedResult, SubjectPasskeyRemovalCancelledResult,
+    SubjectPasskeyRemovalRequestedResult, SubjectPasskeyView, SubjectPasskeysView,
     SubjectRecordClaim, SubjectRecordCounts, SubjectRecordMembership, SubjectRecordProjection,
     SubjectRecordView, SubjectRecoveryBegunResult, SubjectRecoveryCodesResult,
     SubjectRecoveryContestedResult,

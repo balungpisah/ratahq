@@ -28,6 +28,7 @@ ratahq-engine.workspace = true
 ratahq-contract.workspace = true
 ratahq-contract-conformance = { workspace = true, optional = true }
 ratahq-identity.workspace = true
+ratahq-passkey.workspace = true
 ratahq-service = { path = "../ratahq-service" }
 ratahq-store.workspace = true
 ratahq-store-postgres = { path = "../ratahq-store-postgres" }
@@ -60,8 +61,8 @@ num-rational.workspace = true
 # DEV/TEST ONLY local OpenID provider for subject-login tests; never a normal dependency.
 ratahq-test-idp = { path = "../ratahq-test-idp" }
 sqlx.workspace = true
-# Tests register loopback routes for the local test IdP.
-ratahq-identity = { workspace = true, features = ["loopback-routes"] }
+# Tests register loopback routes for the local test IdP, and give an account its first passkey.
+ratahq-identity = { workspace = true, features = ["loopback-routes", "first-passkey-by-sign-in"] }
 ratahq-tenancy.workspace = true
 tower.workspace = true
 

@@ -40,6 +40,9 @@ use crate::{
     service::RataHqService,
 };
 
+mod passkeys;
+pub use passkeys::{PasskeyConfirmation, StartedAddition, StartedConfirmation};
+
 /// Idle bound: a session unused this long is refused.
 pub const SUBJECT_SESSION_IDLE_SECONDS: u64 = 15 * 60;
 /// Absolute bound from issue.
@@ -1238,6 +1241,7 @@ impl<S: Store> PersistedService<S> {
             | (SubjectSessionClass::Departure, StepUpAction::Leave) => {}
             _ => return Err(class_insufficient()),
         }
+        self.check_sign_in_confirms(&live, action)?;
         Ok(SubjectFlowStart {
             session_verifier: live.record.verifier,
             application: live.record.application_id,

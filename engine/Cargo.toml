@@ -6,6 +6,7 @@ members = [
     "ratahq-identifiers",
     "ratahq-telemetry",
     "ratahq-identity",
+    "ratahq-passkey",
     "ratahq-store",
     "ratahq-store-postgres",
     "ratahq-service",
@@ -46,6 +47,7 @@ ratahq-engine = { path = "ratahq-engine" }
 ratahq-identifiers = { path = "ratahq-identifiers" }
 ratahq-store = { path = "ratahq-store" }
 ratahq-identity = { path = "ratahq-identity" }
+ratahq-passkey = { path = "ratahq-passkey" }
 ratahq-tenancy = { path = "ratahq-tenancy" }
 ratahq-contract = { path = "ratahq-contract" }
 ratahq-contract-conformance = { path = "ratahq-contract-conformance" }

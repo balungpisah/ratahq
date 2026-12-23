@@ -11,6 +11,8 @@
 //! binaries, and `scripts/security/check_release_features.py` refuses a release dependency
 //! graph that reaches this crate.
 
+pub mod passkey;
+
 use std::{
     collections::HashMap,
     net::SocketAddr,

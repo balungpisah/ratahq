@@ -210,6 +210,28 @@ pub enum IdentityEventKind {
     },
     /// The person contested the pending recovery through a still-working provider sign-in.
     RecoveryContested,
+    /// A person added a passkey to their RataHQ account. Passkey events carry its number only,
+    /// never its name, key or credential id.
+    PasskeyAdded {
+        passkey: u64,
+    },
+    /// A passkey confirmed one action.
+    PasskeyUsed {
+        passkey: u64,
+        action: String,
+    },
+    /// A use was refused because the device's use counter went back.
+    PasskeyCounterWentBack {
+        passkey: u64,
+    },
+    /// A removal was requested; the passkey works until `effective_at`.
+    PasskeyRemovalRequested {
+        passkey: u64,
+        effective_at: u64,
+    },
+    PasskeyRemovalCancelled {
+        passkey: u64,
+    },
     /// A route was withdrawn. Terminal: no login verifies against it again.
     ProviderRouteWithdrawn {
         route: String,

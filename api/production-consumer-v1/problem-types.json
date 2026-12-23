@@ -92,6 +92,7 @@
   "subject-step-up-required",
   "subject-session-class-insufficient",
   "subject-confirmation-required",
+  "passkey-refused",
   "subject-recovery-quarantine-active",
   "subject-recovery-contested",
   "identity-recovery-adjudicator-conflict",

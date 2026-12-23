@@ -575,6 +575,7 @@ impl IdentityRegister {
                 StepUp {
                     action,
                     authenticated_at,
+                    passkey: None,
                 },
                 action,
                 now,
@@ -614,6 +615,7 @@ impl IdentityRegister {
             step_up: StepUpProof::Fresh(StepUp {
                 action,
                 authenticated_at,
+                passkey: None,
             }),
             authenticated_at,
             ..cap
@@ -1451,6 +1453,7 @@ mod tests {
         departure.step_up = StepUpProof::Fresh(StepUp {
             action: StepUpAction::Link,
             authenticated_at: tokens::NOW - 10,
+            passkey: None,
         });
         assert_eq!(
             register
@@ -1561,7 +1564,8 @@ mod tests {
             anchor.step_up,
             Some(StepUp {
                 action: StepUpAction::Leave,
-                authenticated_at: tokens::NOW - 10
+                authenticated_at: tokens::NOW - 10,
+                passkey: None,
             })
         );
         // A plain refresh carries none; a use checked fresh for its action carries it.
@@ -1590,6 +1594,7 @@ mod tests {
         forged.step_up = Some(StepUp {
             action: StepUpAction::Leave,
             authenticated_at: late,
+            passkey: None,
         });
         assert_eq!(
             register.capability_from_anchor(&forged).unwrap_err(),
@@ -1649,6 +1654,7 @@ mod tests {
         stepped.step_up = StepUpProof::Fresh(StepUp {
             action: StepUpAction::Link,
             authenticated_at: tokens::NOW - 10,
+            passkey: None,
         });
         wrong_class(
             register

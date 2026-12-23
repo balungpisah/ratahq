@@ -41,6 +41,9 @@ use crate::{
     telemetry,
 };
 
+#[path = "subject/passkeys.rs"]
+pub(crate) mod passkeys;
+
 /// The session cookie. Host-only, `Secure`, `HttpOnly`, `SameSite=Strict`.
 pub const SESSION_COOKIE: &str = "__Host-ratahq-subject";
 /// The login-transaction browser binding. `SameSite=Lax` so the provider's top-level redirect
@@ -933,7 +936,7 @@ pub(crate) async fn begin_step_up<S: Store + 'static>(
 ) -> Result<Response, ApiError> {
     let action = ratahq_identity::StepUpAction::from_token(&request.action).ok_or_else(|| {
         ApiError::MalformedRequest {
-            reason: "action must be leave, link, unlink or recovery-codes".to_owned(),
+            reason: "action is not one a sign-in confirms".to_owned(),
         }
     })?;
     let (handle, csrf) = session_and_csrf(&headers)?;

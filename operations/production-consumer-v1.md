@@ -108,6 +108,14 @@ from `history_cursor_secret`; rotating that secret signs every person out and in
 cursors. Set `RATAHQ_API_TRUSTED_PROXY` to the edge (for example `caddy`) so per-client sign-in
 limits key on the real client address.
 
+Set `RATAHQ_API_SUBJECT_ORIGIN` to the https address of the person's page (compose derives
+`https://$SUBJECT_HOST`). Passkeys belong to that host name, so keep it stable: passkeys made for one
+host do not work on another. Without the setting no passkey can be added or used. The service logs
+`passkey-counter-went-back` with the application when a passkey's use counter goes backwards; that
+use was refused, and the refusal is recorded. A production build adds no first passkey yet. Once
+passkeys are stored, an image from before this feature refuses to start on that data; go back only to
+an image that has it.
+
 An optional continuity roster declares `tenant_id`, an advancing `roster_version`, and
 `entries` containing `application`, `subject`, `control_group_id`, and `disposition`.
 Every entry must refer to a membership declaration in the same file **under the roster's

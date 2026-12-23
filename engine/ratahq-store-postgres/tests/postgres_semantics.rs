@@ -2133,6 +2133,18 @@ async fn identity_adjudication_history_kinds_persist_and_filter_like_memory() {
             BusinessEventKind::IdentityRecoveryCompleted,
             "identity-recovery-complete",
         ),
+        (
+            BusinessEventKind::SubjectPasskeyAdded,
+            "subject-passkey-add",
+        ),
+        (
+            BusinessEventKind::SubjectPasskeyRemovalRequested,
+            "subject-passkey-removal-request",
+        ),
+        (
+            BusinessEventKind::SubjectPasskeyRemovalCancelled,
+            "subject-passkey-removal-cancel",
+        ),
     ];
     let events = kinds
         .iter()
