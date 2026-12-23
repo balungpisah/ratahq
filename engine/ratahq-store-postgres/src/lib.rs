@@ -132,6 +132,7 @@ mod connection;
 mod contribution;
 mod evidence;
 mod journal;
+mod process_lock;
 mod projection_commit;
 mod registration;
 mod rows;
@@ -147,6 +148,7 @@ use crate::connection::{
     PoolPurpose, audit_runtime_pool, connect_pool, connect_pool_with_limit, probe_writable_primary,
     run_migrations, verify_runtime_migrations,
 };
+pub use crate::process_lock::{ProcessLock, ProcessLockCheck, ProcessLockError};
 use ratahq_store::StoreError;
 use sqlx::postgres::PgConnectOptions;
 use sqlx::postgres::PgPool;
