@@ -10684,6 +10684,29 @@ mod tests {
             DeliveryOutcome::Accepted
         );
 
+        // Another master alone refuses the stored rows, which is why the custody guide does not
+        // rotate `evidence_master`: no configuration registers the retired one.
+        let mut replaced_keys = EvidenceKeyRegistry::new();
+        replaced_keys
+            .establish_derivation_master(explicit_secret)
+            .unwrap();
+        replaced_keys
+            .establish_signer(
+                tenant(),
+                id("actor-1", MembershipHandle::new),
+                signing.verifying_key().to_bytes(),
+            )
+            .unwrap();
+        let refused =
+            DurableEvidenceLedger::open(store.clone(), replaced_keys, tenant(), clock_at(NOW))
+                .await
+                .err()
+                .unwrap();
+        assert!(
+            format!("{refused:?}").contains("metadata attestation"),
+            "{refused:?}"
+        );
+
         // Rotate: add an explicit attestation secret while keeping the historical master.
         let mut rotated_keys = EvidenceKeyRegistry::new();
         rotated_keys
