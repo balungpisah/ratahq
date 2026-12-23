@@ -54,25 +54,19 @@ export function requestHumanConfirmation(
     return Promise.resolve(false);
   }
   return new Promise<boolean>((resolve) => {
+    const onAbort = () => settle(false);
     const settle = (approved: boolean) => {
-      if (activeConfirm?.resolve === settle) {
+      options?.signal?.removeEventListener("abort", onAbort);
+      if (activeConfirm === pending) {
         activeConfirm = null;
         notifyConfirmListeners();
       }
       resolve(approved);
     };
+    const pending: PendingConfirmation = { message, action, resolve: settle };
 
-    const onAbort = () => settle(false);
     options?.signal?.addEventListener("abort", onAbort, { once: true });
-
-    activeConfirm = {
-      message,
-      action,
-      resolve: (approved: boolean) => {
-        options?.signal?.removeEventListener("abort", onAbort);
-        settle(approved);
-      },
-    };
+    activeConfirm = pending;
     notifyConfirmListeners();
   });
 }
