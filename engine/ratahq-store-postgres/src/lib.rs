@@ -110,8 +110,8 @@
 //! timeout (SQLSTATE 57014, 55P03 or 25P03) is not retried by the adapter; inside a write
 //! transaction it is raised before `COMMIT` and so is [`StoreError::NotCommitted`].
 //!
-//! A runtime store holds two pools built from the same options: a serving pool for concurrent
-//! reads and a small writer pool for mutating transactions, mutation pre-read probes,
+//! A runtime store holds three pools built from the same options: a serving pool for concurrent
+//! reads, an evidence writer pool, and a small writer pool for mutating transactions, mutation pre-read probes,
 //! snapshot/receipt readback, and public registration status writes. Serving-pool
 //! saturation cannot consume writer connections; writer-side users still compete.
 //!
@@ -277,13 +277,14 @@ impl PostgresStore {
     /// with exactly the table privileges used by the supported Store path. The probe performs
     /// no domain writes and explicitly rolls its read-only metadata transaction back.
     ///
-    /// The full audit runs over both the serving (read) pool and the dedicated writer pool, so
-    /// neither pool can reach a session whose posture differs from the one verified. It costs
+    /// The full audit runs over the serving (read) pool and both writer pools, so
+    /// no pool can reach a session whose posture differs from the one verified. It costs
     /// hundreds of catalog round trips: run it at startup, and use
     /// [`Self::check_runtime_liveness`] for periodic probes.
     pub async fn check_runtime_readiness(&self) -> Result<(), StoreError> {
         audit_runtime_pool(&self.pool).await?;
-        audit_runtime_pool(&self.writer).await
+        audit_runtime_pool(&self.writer).await?;
+        audit_runtime_pool(&self.evidence_writer).await
     }
 
     /// Cheap periodic probe: one round trip per pool proving each can still acquire a session
@@ -291,6 +292,7 @@ impl PostgresStore {
     /// [`Self::check_runtime_readiness`] performs once at startup.
     pub async fn check_runtime_liveness(&self) -> Result<(), StoreError> {
         probe_writable_primary(&self.pool).await?;
-        probe_writable_primary(&self.writer).await
+        probe_writable_primary(&self.writer).await?;
+        probe_writable_primary(&self.evidence_writer).await
     }
 }
