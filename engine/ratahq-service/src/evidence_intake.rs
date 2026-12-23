@@ -20,11 +20,10 @@ use std::{
 
 use ratahq_store::{
     EvidenceDeliveryKey, EvidenceDeliveryPage, EvidenceErasureRequest, EvidencePutOutcome,
-    EvidenceRecordEnvelope, EvidenceRecordKey, EvidenceRecordPage, EvidenceSnapshotCut,
-    EvidenceTransitionEnvelope, EvidenceTransitionPage, EvidenceV2Store, SealedContinuityRoster,
-    SnapshotRevision, StoreError, StoredContinuityRoster, StoredEvidenceRecord,
-    StoredEvidenceRecordCoordinate, StoredEvidenceTransition, StoredEvidenceTransitionCoordinate,
-    TenantJournalRecord,
+    EvidenceRecordEnvelope, EvidenceRecordKey, EvidenceRecordPage, EvidenceTransitionEnvelope,
+    EvidenceTransitionPage, EvidenceV2Store, SealedContinuityRoster, SnapshotRevision, StoreError,
+    StoredContinuityRoster, StoredEvidenceRecord, StoredEvidenceRecordCoordinate,
+    StoredEvidenceTransition, StoredEvidenceTransitionCoordinate, TenantJournalRecord,
 };
 use ratahq_tenancy::domain::TenantId;
 use serde::Serialize;
@@ -737,13 +736,6 @@ impl<S: EvidenceV2Store> EvidenceV2Store for SharedEvidenceStore<S> {
         self.0
             .evidence_deliveries_page(tenant_id, after, limit)
             .await
-    }
-
-    async fn evidence_snapshot_cut(
-        &self,
-        tenant_id: &str,
-    ) -> Result<EvidenceSnapshotCut, StoreError> {
-        self.0.evidence_snapshot_cut(tenant_id).await
     }
 }
 

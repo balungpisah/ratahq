@@ -252,17 +252,6 @@ pub struct EvidenceDeliveryPage {
     pub journal_head: u64,
 }
 
-/// One consistent multi-table snapshot cut of a tenant's evidence state (PostgreSQL: one
-/// `REPEATABLE READ READ ONLY` transaction; in-memory: one state lock).
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct EvidenceSnapshotCut {
-    pub journal_high_water: u64,
-    pub records: Vec<StoredEvidenceRecord>,
-    pub transitions: Vec<StoredEvidenceTransition>,
-    pub deliveries: BTreeMap<EvidenceDeliveryKey, String>,
-    pub continuity_roster: Option<StoredContinuityRoster>,
-}
-
 /// One v2 evidence lifecycle transition presented for storage. The target record must
 /// already be stored. `expected_lifecycle_revision` is required: exact duplicate delivery
 /// replays are judged first without consulting it; every novel transition atomically compares
@@ -690,30 +679,6 @@ pub trait EvidenceV2Store: Send + Sync {
                 .take(limit)
                 .collect();
             Ok(EvidenceDeliveryPage { rows, journal_head })
-        }
-    }
-
-    /// Read one consistent multi-table snapshot cut of `tenant_id`'s evidence state (journal
-    /// high water, records, transitions, deliveries, and continuity roster). PostgreSQL runs
-    /// this inside a single `REPEATABLE READ READ ONLY` transaction using keyset pagination.
-    fn evidence_snapshot_cut(
-        &self,
-        tenant_id: &str,
-    ) -> impl Future<Output = Result<EvidenceSnapshotCut, StoreError>> + Send {
-        async move {
-            check_key(tenant_id, "evidence tenant id")?;
-            let journal_high_water = self.tenant_journal_high_water(tenant_id).await?;
-            let records = self.list_evidence_records(tenant_id).await?;
-            let transitions = self.list_evidence_transitions(tenant_id).await?;
-            let deliveries = self.list_evidence_deliveries(tenant_id).await?;
-            let continuity_roster = self.get_continuity_roster(tenant_id).await?;
-            Ok(EvidenceSnapshotCut {
-                journal_high_water,
-                records,
-                transitions,
-                deliveries,
-                continuity_roster,
-            })
         }
     }
 }

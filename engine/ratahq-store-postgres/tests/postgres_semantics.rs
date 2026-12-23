@@ -5996,6 +5996,36 @@ async fn erasure_requires_its_stored_transition_and_tombstones_against_postgres(
 }
 
 #[tokio::test]
+async fn evidence_keyset_pages_are_ordered_bounded_and_tenant_scoped_against_postgres() {
+    let harness = required_harness().await;
+    ratahq_store::conformance::check_evidence_keyset_pages(&harness.store)
+        .await
+        .unwrap();
+    harness.teardown().await;
+}
+
+#[tokio::test]
+async fn tenant_journal_high_water_verifies_only_the_new_tail_against_postgres() {
+    let harness = required_harness().await;
+    ratahq_store::conformance::check_tenant_journal_high_water_since(&harness.store)
+        .await
+        .unwrap();
+    harness.teardown().await;
+}
+
+#[tokio::test]
+async fn continuity_rosters_refuse_malformed_signatures_against_postgres() {
+    let harness = required_harness().await;
+    ratahq_store::conformance::check_continuity_signature_store_conformance(
+        &harness.store,
+        &harness.witnessed(),
+    )
+    .await
+    .unwrap();
+    harness.teardown().await;
+}
+
+#[tokio::test]
 async fn evidence_identities_are_tenant_partitioned_against_postgres() {
     // The same evidence identities under two tenants are independent rows on real
     // PostgreSQL too: reads, lists, transitions and erasure all resolve inside the

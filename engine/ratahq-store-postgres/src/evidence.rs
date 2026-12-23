@@ -2,7 +2,7 @@
 //! continuity rosters.
 
 use crate::PostgresStore;
-use crate::journal::{append_journal, tenant_journal_high_water_on};
+use crate::journal::append_journal;
 use crate::rows::{
     now_unix_seconds, read_failed, revision_for_row, revision_from_row, verify_bytes_digest,
 };
@@ -10,11 +10,11 @@ use crate::transaction::AttemptError;
 use ratahq_store::{
     EvidenceDeliveryKey, EvidenceDeliveryPage, EvidenceErasureRequest, EvidencePayload,
     EvidencePutOutcome, EvidenceRecordEnvelope, EvidenceRecordKey, EvidenceRecordPage,
-    EvidenceSnapshotCut, EvidenceTransitionEnvelope, EvidenceTransitionPage, EvidenceV2Store,
-    MAX_EVIDENCE_LIFECYCLE_REVISION, MAX_EVIDENCE_PAGE_ROWS, SealedContinuityRoster,
-    SnapshotRevision, StoreError, StoreEvent, StoredContinuityRoster, StoredEvidenceRecord,
-    StoredEvidenceRecordCoordinate, StoredEvidenceTransition, StoredEvidenceTransitionCoordinate,
-    TenantJournalRecord, bytes_sha256, check_continuity_roster, check_evidence_delivery_key,
+    EvidenceTransitionEnvelope, EvidenceTransitionPage, EvidenceV2Store,
+    MAX_EVIDENCE_LIFECYCLE_REVISION, SealedContinuityRoster, SnapshotRevision, StoreError,
+    StoreEvent, StoredContinuityRoster, StoredEvidenceRecord, StoredEvidenceRecordCoordinate,
+    StoredEvidenceTransition, StoredEvidenceTransitionCoordinate, TenantJournalRecord,
+    bytes_sha256, check_continuity_roster, check_evidence_delivery_key,
     check_evidence_erasure_request, check_evidence_page_limit, check_evidence_record_envelope,
     check_evidence_record_key, check_evidence_transition_envelope, check_sha256, check_store_key,
     evidence_record_witness_mismatch, evidence_transition_witness_mismatch,
@@ -985,80 +985,6 @@ impl EvidenceV2Store for PostgresStore {
         }
         let mut connection = self.pool.acquire().await.map_err(read_failed)?;
         evidence_deliveries_page_on(&mut connection, tenant_id, after, limit).await
-    }
-
-    /// Read one consistent multi-table snapshot cut of `tenant_id`'s evidence state inside a
-    /// single `REPEATABLE READ READ ONLY` transaction using keyset pagination.
-    async fn evidence_snapshot_cut(
-        &self,
-        tenant_id: &str,
-    ) -> Result<EvidenceSnapshotCut, StoreError> {
-        check_store_key(tenant_id, "evidence tenant id")?;
-        let page_limit = evidence_page_limit(MAX_EVIDENCE_PAGE_ROWS)?;
-        let mut connection = self.pool.acquire().await.map_err(read_failed)?;
-        let mut transaction = sqlx::Connection::begin_with(
-            &mut *connection,
-            "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
-        )
-        .await
-        .map_err(read_failed)?;
-        let journal_high_water = tenant_journal_high_water_on(&mut transaction, tenant_id).await?;
-        let mut records = Vec::new();
-        loop {
-            let after = records.last().map(StoredEvidenceRecord::key);
-            let page =
-                evidence_records_page_on(&mut transaction, tenant_id, after.as_ref(), page_limit)
-                    .await?;
-            let short = (page.rows.len() as i64) < page_limit;
-            records.extend(page.rows);
-            if short {
-                break;
-            }
-        }
-        let mut transitions: Vec<StoredEvidenceTransition> = Vec::new();
-        loop {
-            let after = transitions.last().map(|row| row.transition_id.clone());
-            let page = evidence_transitions_page_on(
-                &mut transaction,
-                tenant_id,
-                after.as_deref(),
-                page_limit,
-            )
-            .await?;
-            let short = (page.rows.len() as i64) < page_limit;
-            transitions.extend(page.rows);
-            if short {
-                break;
-            }
-        }
-        let mut deliveries = BTreeMap::new();
-        let mut after_delivery: Option<EvidenceDeliveryKey> = None;
-        loop {
-            let page = evidence_deliveries_page_on(
-                &mut transaction,
-                tenant_id,
-                after_delivery.as_ref(),
-                page_limit,
-            )
-            .await?;
-            let short = (page.rows.len() as i64) < page_limit;
-            after_delivery = page.rows.last().map(|(key, _)| key.clone());
-            for (key, bound) in page.rows {
-                deliveries.insert(key, bound);
-            }
-            if short {
-                break;
-            }
-        }
-        let continuity_roster = continuity_roster_on(&mut transaction, tenant_id).await?;
-        transaction.rollback().await.map_err(read_failed)?;
-        Ok(EvidenceSnapshotCut {
-            journal_high_water,
-            records,
-            transitions,
-            deliveries,
-            continuity_roster,
-        })
     }
 }
 

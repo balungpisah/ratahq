@@ -255,8 +255,8 @@ async fn erasure_requires_its_stored_transition_and_tombstones_without_reconstru
 }
 
 #[tokio::test]
-async fn evidence_keyset_pages_and_snapshot_cut() {
-    conformance::check_evidence_keyset_pages_and_snapshot_cut(&InMemoryStore::new())
+async fn evidence_keyset_pages() {
+    conformance::check_evidence_keyset_pages(&InMemoryStore::new())
         .await
         .unwrap();
 }
