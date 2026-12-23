@@ -1,3 +1,6 @@
+//! Reliability derivation and room moderation over real admitted evidence and one
+//! authenticated derivation cut, as the service runs them.
+
 #![allow(clippy::unwrap_used)]
 
 use std::{
@@ -8,9 +11,7 @@ use std::{
     },
 };
 
-use ed25519_dalek::{Signer, SigningKey};
-use ratahq_engine::Rational;
-use ratahq_service::{
+use crate::{
     ASSESSMENT_SCHEMA, Assessment, AssessmentContent, AssessmentDirection, AssessmentId,
     AssessmentMeaning, AssessmentWire, BaselineMode, CANONICAL_CONTINUITY_ROSTER_SCHEMA,
     CanonicalContinuityRosterContent, CanonicalContinuityRosterWire, ContextDescriptorWire,
@@ -33,9 +34,13 @@ use ratahq_service::{
     TRIAL_ELIGIBILITY_DECLARATION_SCHEMA, TrialEligibilityDeclaration,
     TrialEligibilityDeclarationContent, UpstreamFactId, VisibilityDefault, VocabularyConcept,
     VocabularyConceptId, VocabularyPack, VocabularyPackId, VocabularyPackKind, VocabularyPackWire,
-    derive_reliability_snapshot, project_room_moderation, publish_continuity_roster,
-    verify_room_moderation_projection, verify_snapshot,
+    evidence_persistence::{AuthenticatedDerivationCut, open_authenticated_derivation_cut},
+    publish_continuity_roster,
+    reliability_derivation::{derive_reliability_snapshot_from_cut, verify_snapshot_from_cut},
+    room_moderation_projection::project_room_moderation_from_cut,
 };
+use ed25519_dalek::{Signer, SigningKey};
+use ratahq_engine::Rational;
 use ratahq_store::InMemoryStore;
 use ratahq_tenancy::domain::{ApplicationId, TenantId};
 use serde::Serialize;
@@ -317,6 +322,32 @@ fn resign_grouping(governor: &SigningKey, value: &mut RoomInfluenceGrouping) {
     value.signature_hex = hex(&signature);
 }
 
+async fn cut(
+    store: &InMemoryStore,
+    keys: &EvidenceKeyRegistry,
+    governor: &SigningKey,
+) -> AuthenticatedDerivationCut {
+    open_authenticated_derivation_cut(store, keys, &tenant(), |bytes| {
+        hex(&governor.sign(bytes).to_bytes())
+    })
+    .await
+    .unwrap()
+}
+
+fn verify_snapshot(
+    cut: &AuthenticatedDerivationCut,
+    snapshot: &ReliabilitySnapshot,
+) -> Result<(), ReliabilityDerivationError> {
+    verify_snapshot_from_cut(
+        &cut.records,
+        cut.roster.as_ref().unwrap(),
+        cut.manifest_digest.clone(),
+        &app(),
+        snapshot,
+        &governed(),
+    )
+}
+
 #[test]
 fn phase4_parameter_admission_exact_errors_and_boundaries() {
     let good = PassportDerivationParameterSet::build(parameters()).unwrap();
@@ -393,20 +424,11 @@ async fn phase4_public_input_collection_and_lineage_boundaries_are_exact() {
     publish_continuity_roster(&store, &keys, r, &s)
         .await
         .unwrap();
-    let ledger =
-        DurableEvidenceLedger::open(store, keys, tenant(), Arc::new(|| NOW) as EvidenceClock)
-            .await
-            .unwrap();
-    let manifest = ledger
-        .seal_state_manifest(|b| hex(&governor.sign(b).to_bytes()))
-        .await
-        .unwrap();
+    let cut = cut(&store, &keys, &governor).await;
     let params = || PassportDerivationParameterSet::build(parameters()).unwrap();
 
     let empty =
-        derive_reliability_snapshot(&ledger, &manifest, &app(), params(), derivation_input())
-            .await
-            .unwrap();
+        derive_reliability_snapshot_from_cut(&cut, &app(), params(), derivation_input()).unwrap();
     assert_eq!(empty.content.counts.raw_favorable, 0);
 
     let declaration = TrialEligibilityDeclaration::build(TrialEligibilityDeclarationContent {
@@ -449,7 +471,7 @@ async fn phase4_public_input_collection_and_lineage_boundaries_are_exact() {
     for (count, expected_bound) in [(1_024, false), (1_025, true)] {
         let mut input = derivation_input();
         input.declarations = vec![declaration.clone(); count];
-        let result = derive_reliability_snapshot(&ledger, &manifest, &app(), params(), input).await;
+        let result = derive_reliability_snapshot_from_cut(&cut, &app(), params(), input);
         if expected_bound {
             assert!(matches!(
                 result,
@@ -465,7 +487,7 @@ async fn phase4_public_input_collection_and_lineage_boundaries_are_exact() {
     let mut duplicate = derivation_input();
     duplicate.declarations = vec![declaration.clone(), declaration];
     assert!(matches!(
-        derive_reliability_snapshot(&ledger, &manifest, &app(), params(), duplicate).await,
+        derive_reliability_snapshot_from_cut(&cut, &app(), params(), duplicate),
         Err(ReliabilityDerivationError::LedgerEvidenceMismatch)
     ));
     for mutate in [0, 1] {
@@ -476,7 +498,7 @@ async fn phase4_public_input_collection_and_lineage_boundaries_are_exact() {
             input.mapping_lineage.mapping_set_id = MappingSetId::new("wrong-mapping").unwrap();
         }
         assert!(matches!(
-            derive_reliability_snapshot(&ledger, &manifest, &app(), params(), input).await,
+            derive_reliability_snapshot_from_cut(&cut, &app(), params(), input),
             Err(ReliabilityDerivationError::MissingLineage)
         ));
     }
@@ -499,14 +521,7 @@ async fn malformed_declaration_is_refused_at_derivation_not_build() {
     publish_continuity_roster(&store, &keys, r, &s)
         .await
         .unwrap();
-    let ledger =
-        DurableEvidenceLedger::open(store, keys, tenant(), Arc::new(|| NOW) as EvidenceClock)
-            .await
-            .unwrap();
-    let manifest = ledger
-        .seal_state_manifest(|b| hex(&governor.sign(b).to_bytes()))
-        .await
-        .unwrap();
+    let cut = cut(&store, &keys, &governor).await;
     let mut input = derivation_input();
     input.declarations.push(
         TrialEligibilityDeclaration::build(TrialEligibilityDeclarationContent {
@@ -552,14 +567,12 @@ async fn malformed_declaration_is_refused_at_derivation_not_build() {
         TRIAL_ELIGIBILITY_DECLARATION_SCHEMA
     );
     assert!(matches!(
-        derive_reliability_snapshot(
-            &ledger,
-            &manifest,
+        derive_reliability_snapshot_from_cut(
+            &cut,
             &app(),
             PassportDerivationParameterSet::build(parameters()).unwrap(),
             input
-        )
-        .await,
+        ),
         Err(ReliabilityDerivationError::TrialDeclarationRefused)
     ));
 }
@@ -716,33 +729,26 @@ async fn real_phase4_snapshot_drives_real_phase5_and_reopens_byte_identically() 
         .admit(submission(resolution_wire, hex(&resolution_sig), vec![]))
         .await
         .unwrap();
-    let manifest = ledger
-        .seal_state_manifest(|b| hex(&governor.sign(b).to_bytes()))
-        .await
-        .unwrap();
+    let cut = cut(&store, &keys, &governor).await;
     let mut real_input = derivation_input();
     real_input.declarations.push(declaration);
-    let snapshot = derive_reliability_snapshot(
-        &ledger,
-        &manifest,
+    let snapshot = derive_reliability_snapshot_from_cut(
+        &cut,
         &app(),
         PassportDerivationParameterSet::build(parameters()).unwrap(),
         real_input.clone(),
     )
-    .await
     .unwrap();
     assert_eq!(snapshot.content.counts.raw_favorable, 1);
     assert!(
         matches!(
             snapshot.content.reliability,
-            ratahq_service::DerivedReliability::Published { .. }
+            crate::DerivedReliability::Published { .. }
         ),
         "{:?}",
         snapshot.content.reliability
     );
-    verify_snapshot(&ledger, &manifest, &app(), &snapshot, &governed())
-        .await
-        .unwrap();
+    verify_snapshot(&cut, &snapshot).unwrap();
     // A08: a snapshot carrying a substituted (still self-consistent) parameter set refuses at
     // the governed-parameter gate, before any durable replay work.
     let mut forged_params = snapshot.clone();
@@ -758,7 +764,7 @@ async fn real_phase4_snapshot_drives_real_phase5_and_reopens_byte_identically() 
     forged_params.content.parameter_set_digest = forged_set.content_digest.clone();
     forged_params.content_digest = digest(&forged_params.content);
     assert!(matches!(
-        verify_snapshot(&ledger, &manifest, &app(), &forged_params, &governed()).await,
+        verify_snapshot(&cut, &forged_params),
         Err(ReliabilityDerivationError::SnapshotReplayMismatch)
     ));
     let snapshot_bytes = serde_json::to_vec(&snapshot).unwrap();
@@ -801,61 +807,30 @@ async fn real_phase4_snapshot_drives_real_phase5_and_reopens_byte_identically() 
         vec![snapshot.clone(), snapshot.clone()],
         vec![current_epoch],
         vec![wrong_context],
+        vec![forged_params],
     ] {
         assert!(matches!(
-            project_room_moderation(
-                &ledger,
-                &manifest,
-                &room,
+            project_room_moderation_from_cut(
+                &cut,
+                &keys,
+                room.wire(),
                 &governed(),
                 policy(),
                 grouping.clone(),
                 projection_input(snapshots)
-            )
-            .await,
+            ),
             Err(RoomModerationProjectionError::SnapshotRefused)
         ));
     }
-    // D07: duplicated/non-participant snapshots refuse at the cheap admissibility gate before
-    // any durable read — even with manifest bytes that cannot verify.
-    for snapshots in [
-        vec![snapshot.clone(), snapshot.clone()],
-        vec![forged_params.clone()],
-    ] {
-        assert!(matches!(
-            project_room_moderation(
-                &ledger,
-                b"garbage-manifest",
-                &room,
-                &governed(),
-                policy(),
-                grouping.clone(),
-                projection_input(snapshots)
-            )
-            .await,
-            Err(RoomModerationProjectionError::SnapshotRefused)
-        ));
-    }
-    let projection = project_room_moderation(
-        &ledger,
-        &manifest,
-        &room,
+    let projection = project_room_moderation_from_cut(
+        &cut,
+        &keys,
+        room.wire(),
         &governed(),
         policy(),
         grouping.clone(),
         input,
     )
-    .await
-    .unwrap();
-    verify_room_moderation_projection(
-        &ledger,
-        &manifest,
-        &room,
-        &governed(),
-        grouping.clone(),
-        &projection,
-    )
-    .await
     .unwrap();
     let bytes = serde_json::to_vec(&projection).unwrap();
     assert_eq!(
@@ -863,29 +838,20 @@ async fn real_phase4_snapshot_drives_real_phase5_and_reopens_byte_identically() 
         serde_json::to_vec(&serde_json::from_slice::<RoomModerationProjection>(&bytes).unwrap())
             .unwrap()
     );
-    let reopened =
-        DurableEvidenceLedger::open(store, keys, tenant(), Arc::new(|| NOW) as EvidenceClock)
-            .await
-            .unwrap();
-    let manifest2 = reopened
-        .seal_state_manifest(|b| hex(&governor.sign(b).to_bytes()))
-        .await
-        .unwrap();
-    assert_eq!(manifest, manifest2);
-    let snapshot2 = derive_reliability_snapshot(
-        &reopened,
-        &manifest2,
+    let cut2 = cut(&store, &keys, &governor).await;
+    assert_eq!(cut.manifest_digest, cut2.manifest_digest);
+    let snapshot2 = derive_reliability_snapshot_from_cut(
+        &cut2,
         &app(),
         PassportDerivationParameterSet::build(parameters()).unwrap(),
         real_input,
     )
-    .await
     .unwrap();
     assert_eq!(snapshot, snapshot2);
-    let projection2 = project_room_moderation(
-        &reopened,
-        &manifest2,
-        &room,
+    let projection2 = project_room_moderation_from_cut(
+        &cut2,
+        &keys,
+        room.wire(),
         &governed(),
         policy(),
         grouping,
@@ -897,7 +863,6 @@ async fn real_phase4_snapshot_drives_real_phase5_and_reopens_byte_identically() 
             snapshots: vec![snapshot2],
         },
     )
-    .await
     .unwrap();
     assert_eq!(projection, projection2);
 }
@@ -955,14 +920,7 @@ async fn phase5_grouping_empty_duplicate_unsorted_and_identifier_boundaries_are_
     publish_continuity_roster(&store, &keys, r, &s)
         .await
         .unwrap();
-    let ledger =
-        DurableEvidenceLedger::open(store, keys, tenant(), Arc::new(|| NOW) as EvidenceClock)
-            .await
-            .unwrap();
-    let manifest = ledger
-        .seal_state_manifest(|b| hex(&governor.sign(b).to_bytes()))
-        .await
-        .unwrap();
+    let cut = cut(&store, &keys, &governor).await;
     let room = room();
     let input = || RoomModerationProjectionInput {
         projection_epoch: 2,
@@ -988,16 +946,15 @@ async fn phase5_grouping_empty_duplicate_unsorted_and_identifier_boundaries_are_
         }],
     ] {
         assert!(matches!(
-            project_room_moderation(
-                &ledger,
-                &manifest,
-                &room,
+            project_room_moderation_from_cut(
+                &cut,
+                &keys,
+                room.wire(),
                 &governed(),
                 policy(),
                 grouping(&governor, entries),
                 input()
-            )
-            .await,
+            ),
             Err(RoomModerationProjectionError::GroupingRefused)
         ));
     }
@@ -1006,10 +963,10 @@ async fn phase5_grouping_empty_duplicate_unsorted_and_identifier_boundaries_are_
         let mut bad_input = input();
         bad_input.participants = participants;
         assert!(matches!(
-            project_room_moderation(
-                &ledger,
-                &manifest,
-                &room,
+            project_room_moderation_from_cut(
+                &cut,
+                &keys,
+                room.wire(),
                 &governed(),
                 policy(),
                 grouping(
@@ -1021,8 +978,7 @@ async fn phase5_grouping_empty_duplicate_unsorted_and_identifier_boundaries_are_
                     }]
                 ),
                 bad_input
-            )
-            .await,
+            ),
             Err(RoomModerationProjectionError::ProjectionInputRefused)
         ));
     }
@@ -1031,10 +987,10 @@ async fn phase5_grouping_empty_duplicate_unsorted_and_identifier_boundaries_are_
         .map(|n| handle(&format!("participant-{n}")))
         .collect();
     assert!(matches!(
-        project_room_moderation(
-            &ledger,
-            &manifest,
-            &room,
+        project_room_moderation_from_cut(
+            &cut,
+            &keys,
+            room.wire(),
             &governed(),
             policy(),
             grouping(
@@ -1046,8 +1002,7 @@ async fn phase5_grouping_empty_duplicate_unsorted_and_identifier_boundaries_are_
                 }]
             ),
             too_many
-        )
-        .await,
+        ),
         Err(RoomModerationProjectionError::ProjectionInputRefused)
     ));
 
@@ -1067,16 +1022,15 @@ async fn phase5_grouping_empty_duplicate_unsorted_and_identifier_boundaries_are_
         }],
     );
     assert!(matches!(
-        project_room_moderation(
-            &ledger,
-            &manifest,
-            &room,
+        project_room_moderation_from_cut(
+            &cut,
+            &keys,
+            room.wire(),
             &governed(),
             policy(),
             incomplete,
             input()
-        )
-        .await,
+        ),
         Err(RoomModerationProjectionError::GroupingRefused)
     ));
     for kind in 0..3 {
@@ -1089,40 +1043,38 @@ async fn phase5_grouping_empty_duplicate_unsorted_and_identifier_boundaries_are_
         }
         resign_grouping(&governor, &mut bad_grouping);
         assert!(matches!(
-            project_room_moderation(
-                &ledger,
-                &manifest,
-                &room,
+            project_room_moderation_from_cut(
+                &cut,
+                &keys,
+                room.wire(),
                 &governed(),
                 policy(),
                 bad_grouping,
                 bad_input
-            )
-            .await,
+            ),
             Err(RoomModerationProjectionError::ProjectionInputRefused)
         ));
     }
     let mut unauthenticated = grouping(&governor, valid_entries());
     unauthenticated.signature_hex.replace_range(0..2, "00");
     assert!(matches!(
-        project_room_moderation(
-            &ledger,
-            &manifest,
-            &room,
+        project_room_moderation_from_cut(
+            &cut,
+            &keys,
+            room.wire(),
             &governed(),
             policy(),
             unauthenticated,
             input()
-        )
-        .await,
+        ),
         Err(RoomModerationProjectionError::GroupingUnauthenticated)
     ));
     let max = "x".repeat(MAX_GROUP_IDENTIFIER_BYTES);
     assert!(
-        project_room_moderation(
-            &ledger,
-            &manifest,
-            &room,
+        project_room_moderation_from_cut(
+            &cut,
+            &keys,
+            room.wire(),
             &governed(),
             policy(),
             grouping(
@@ -1135,14 +1087,13 @@ async fn phase5_grouping_empty_duplicate_unsorted_and_identifier_boundaries_are_
             ),
             input()
         )
-        .await
         .is_ok()
     );
     let unsorted = vec![handle("source-2"), handle("source-1")];
-    let projection = project_room_moderation(
-        &ledger,
-        &manifest,
-        &room,
+    let projection = project_room_moderation_from_cut(
+        &cut,
+        &keys,
+        room.wire(),
         &governed(),
         policy(),
         grouping(
@@ -1165,7 +1116,6 @@ async fn phase5_grouping_empty_duplicate_unsorted_and_identifier_boundaries_are_
             snapshots: vec![],
         },
     )
-    .await
     .unwrap();
     assert_eq!(
         projection

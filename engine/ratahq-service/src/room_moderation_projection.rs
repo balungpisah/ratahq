@@ -14,13 +14,12 @@ use thiserror::Error;
 
 use crate::{
     context_contracts::{
-        ROOM_CONTEXT_DECLARATION_SCHEMA, RegisteredEventType, RoomContextDeclaration,
-        RoomContextDeclarationWire, RoomId,
+        ROOM_CONTEXT_DECLARATION_SCHEMA, RegisteredEventType, RoomContextDeclarationWire, RoomId,
     },
     evidence_contracts::MembershipHandle,
     evidence_persistence::{
-        AuthenticatedDerivationCut, CanonicalContinuityRosterWire, DurableEvidenceLedger,
-        EvidenceKeyRegistry, EvidencePersistenceError, derivation_control_group_id,
+        AuthenticatedDerivationCut, CanonicalContinuityRosterWire, EvidenceKeyRegistry,
+        EvidencePersistenceError, derivation_control_group_id,
     },
     reliability_derivation::{
         DerivedReliability, PassportDerivationParameterSet, RELIABILITY_SNAPSHOT_SCHEMA,
@@ -248,90 +247,11 @@ pub enum RoomModerationProjectionError {
     Serialization(String),
 }
 
-/// Verify all durable inputs and derive one in-memory projection. Current votes are deliberately
-/// absent from this interface, and the ledger is borrowed read-only. `parameters` is the
-/// governed derivation parameter set for the workload: every supplied snapshot must carry
-/// exactly that set, and the reliability-bonus ceiling applied below comes from it, never
-/// from snapshot bytes. Cheap snapshot-admissibility refusals run before any durable read.
-pub async fn project_room_moderation<S: Store>(
-    ledger: &DurableEvidenceLedger<S>,
-    manifest_bytes: &[u8],
-    room: &RoomContextDeclaration,
-    parameters: &PassportDerivationParameterSet,
-    policy: RoomModerationPolicy,
-    grouping: RoomInfluenceGrouping,
-    input: RoomModerationProjectionInput,
-) -> Result<RoomModerationProjection, RoomModerationProjectionError> {
-    let policy = RoomModerationPolicy::admit(policy)?;
-    let grouping_bytes = grouping.validate_shape()?;
-    validate_projection_input(room.wire(), &policy, &grouping, &input)?;
-    check_snapshot_admissibility(room.wire(), parameters, &input)?;
-    ledger.verify_state_manifest(manifest_bytes).await?;
-    ledger
-        .verify_derivation_governor_artifact(
-            &grouping.content.tenant_id,
-            &grouping_bytes,
-            &grouping.signature_hex,
-            &grouping.signature_sha256,
-        )
-        .map_err(|_| RoomModerationProjectionError::GroupingUnauthenticated)?;
-    // One authenticated durable cut serves every snapshot replay and the projection below:
-    // the opening manifest check bounds this window and the closing check refuses a run that
-    // straddled a cooperative write. While snapshots remain unverified, durable-load failures
-    // keep the replay path's opaque SnapshotRefused; with no snapshots supplied, no record cut
-    // is needed at all and the roster load keeps its top-level reporting.
-    let manifest_digest = digest_bytes(manifest_bytes);
-    let snapshots_pending = !input.snapshots.is_empty();
-    let records = if snapshots_pending {
-        ledger
-            .derivation_records()
-            .await
-            .map_err(|_| RoomModerationProjectionError::SnapshotRefused)?
-    } else {
-        Vec::new()
-    };
-    let roster = ledger
-        .derivation_continuity_roster()
-        .await
-        .map_err(|error| {
-            if snapshots_pending {
-                RoomModerationProjectionError::SnapshotRefused
-            } else {
-                RoomModerationProjectionError::Persistence(error)
-            }
-        })?
-        .ok_or(if snapshots_pending {
-            RoomModerationProjectionError::SnapshotRefused
-        } else {
-            RoomModerationProjectionError::ContinuityUnavailable
-        })?;
-    for snapshot in &input.snapshots {
-        verify_snapshot_from_cut(
-            &records,
-            &roster,
-            manifest_digest.clone(),
-            &room.wire().application_id,
-            snapshot,
-            parameters,
-        )
-        .map_err(|_| RoomModerationProjectionError::SnapshotRefused)?;
-    }
-    let projection = project_from_cut(
-        room.wire(),
-        manifest_digest,
-        &roster,
-        parameters,
-        policy,
-        grouping,
-        input,
-    )?;
-    ledger.verify_state_manifest(manifest_bytes).await?;
-    Ok(projection)
-}
-
-/// Derive one in-memory room-moderation projection directly from an already-authenticated
-/// derivation cut, preserving the exact validation and refusal precedence of
-/// [`project_room_moderation`].
+/// Derive one in-memory room-moderation projection from an already-authenticated derivation
+/// cut. Current votes are deliberately absent from this interface. `parameters` is the governed
+/// derivation parameter set for the workload: every supplied snapshot must carry exactly that
+/// set, and the reliability-bonus ceiling comes from it, never from snapshot bytes. Cheap
+/// snapshot-admissibility refusals run before any replay.
 pub(crate) fn project_room_moderation_from_cut(
     cut: &AuthenticatedDerivationCut,
     keys: &EvidenceKeyRegistry,
@@ -381,36 +301,6 @@ pub(crate) fn project_room_moderation_from_cut(
         grouping,
         input,
     )
-}
-
-/// Re-verify every declared durable input and require byte-identical projection replay.
-pub async fn verify_room_moderation_projection<S: Store>(
-    ledger: &DurableEvidenceLedger<S>,
-    manifest_bytes: &[u8],
-    room: &RoomContextDeclaration,
-    parameters: &PassportDerivationParameterSet,
-    grouping: RoomInfluenceGrouping,
-    projection: &RoomModerationProjection,
-) -> Result<(), RoomModerationProjectionError> {
-    if projection.schema_version != ROOM_MODERATION_PROJECTION_SCHEMA
-        || projection.content_digest != digest_value(&projection.content)?
-    {
-        return Err(RoomModerationProjectionError::ProjectionReplayMismatch);
-    }
-    let replayed = project_room_moderation(
-        ledger,
-        manifest_bytes,
-        room,
-        parameters,
-        projection.content.policy.clone(),
-        grouping,
-        projection.content.replay_input.clone(),
-    )
-    .await?;
-    if replayed != *projection {
-        return Err(RoomModerationProjectionError::ProjectionReplayMismatch);
-    }
-    Ok(())
 }
 
 /// Cheap, durable-independent snapshot admissibility (D07): refuses an oversized list,

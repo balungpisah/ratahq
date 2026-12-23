@@ -492,8 +492,6 @@ pub(crate) fn evidence_refusal(error: EvidencePersistenceError) -> ServiceError 
         | E::Serialization(_)
         | E::CorruptLedger { .. }
         | E::LedgerViewDiverged
-        | E::RollbackRefused
-        | E::StaleSnapshotRefused
         | E::IngestionTimeRegressed
         | E::LedgerPoisoned
         | E::ErasureCleanupPending
@@ -501,18 +499,13 @@ pub(crate) fn evidence_refusal(error: EvidencePersistenceError) -> ServiceError 
         | E::AttestationSecretAbsent
         | E::AttestationSecretAlreadyEstablished
         | E::AttestationSecretWeak
-        | E::MalformedManifest
-        | E::ForeignManifestRefused
-        | E::ManifestUnauthenticated
-        // Key establishment, continuity, and inspection refusals are not produced by admission.
+        // Key establishment and continuity refusals are not produced by admission.
         | E::SignerAlreadyEstablished
         | E::VerifyingKeyReuse
         | E::RosterVersionRefused
         | E::RosterHandleDuplicate
         | E::UnknownContinuityGovernor
         | E::ContinuityUnavailable
-        | E::InspectionRefused
-        | E::ProtectedContentMismatch
         | E::RemovalNotListed => evidence_unavailable(),
     }
 }

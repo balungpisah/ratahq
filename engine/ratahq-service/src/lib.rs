@@ -96,6 +96,8 @@ pub mod client_auth;
 pub mod consumer;
 pub mod context_contracts;
 pub mod contextual_evidence;
+#[cfg(test)]
+mod contextual_passport_tests;
 pub mod custody;
 pub mod error;
 pub mod evidence_contracts;
@@ -188,17 +190,16 @@ pub use trust_release::{
 
 pub use evidence_persistence::{
     CANONICAL_CONTINUITY_ROSTER_SCHEMA, CanonicalContinuityRosterContent,
-    CanonicalContinuityRosterWire, ContinuityDisposition, ContinuityEntry, ControlBudgetView,
-    ControlGroupId, DurableEvidenceLedger, EVIDENCE_PERSISTENCE_ENTRY_SCHEMA,
-    EVIDENCE_STATE_MANIFEST_SCHEMA, EVIDENCE_TOMBSTONE_SCHEMA, EVIDENCE_TRANSITION_ENTRY_SCHEMA,
-    EvidenceAdmission, EvidenceClock, EvidenceKeyRegistry, EvidencePersistenceError,
-    EvidenceProvenance, EvidenceSigner, EvidenceStateManifest, EvidenceSubmission, EvidenceWire,
-    InspectionRequestor, MAX_AUTHORITY_CONFLICTS, MAX_AUTHORITY_PURPOSES, MAX_CONTINUITY_ENTRIES,
+    CanonicalContinuityRosterWire, ContinuityDisposition, ContinuityEntry, ControlGroupId,
+    DurableEvidenceLedger, EVIDENCE_PERSISTENCE_ENTRY_SCHEMA, EVIDENCE_TOMBSTONE_SCHEMA,
+    EVIDENCE_TRANSITION_ENTRY_SCHEMA, EvidenceAdmission, EvidenceClock, EvidenceKeyRegistry,
+    EvidencePersistenceError, EvidenceProvenance, EvidenceSigner, EvidenceSubmission, EvidenceWire,
+    MAX_AUTHORITY_CONFLICTS, MAX_AUTHORITY_PURPOSES, MAX_CONTINUITY_ENTRIES,
     MAX_INDEPENDENCE_DEPENDENCIES, MAX_PROTECTED_REFERENCES, ObservationOpportunityId,
     PersistedRecord, ProtectedContentReference, ProvenanceChannel, RecordAuthorityDeclaration,
     RetentionDisposition, RetentionPolicy as EvidenceRetentionPolicy, TransitionAdmission,
     TransitionSubmission, WorkloadSigningKey, publish_continuity_roster, record_kind_of,
-    shared_control_budget, system_evidence_clock, verify_protected_content,
+    system_evidence_clock,
 };
 
 pub use client_auth::{
@@ -287,7 +288,7 @@ pub use reliability_derivation::{
     ReliabilityCounts, ReliabilityDerivationError, ReliabilityDerivationInput, ReliabilityKey,
     ReliabilitySnapshot, ReliabilitySnapshotContent, SnapshotRecordLineage, StewardshipSummary,
     TRIAL_ELIGIBILITY_DECLARATION_SCHEMA, TrialEligibilityDeclaration,
-    TrialEligibilityDeclarationContent, derive_reliability_snapshot, verify_snapshot,
+    TrialEligibilityDeclarationContent,
 };
 pub use room_moderation_projection::{
     InfluenceBasis, MAX_GROUP_IDENTIFIER_BYTES, MAX_ROOM_PARTICIPANTS, ModerationWorkflow,
@@ -296,7 +297,6 @@ pub use room_moderation_projection::{
     RoomInfluenceGrouping, RoomInfluenceGroupingContent, RoomInfluenceGroupingEntry,
     RoomModerationPolicy, RoomModerationPolicyContent, RoomModerationProjection,
     RoomModerationProjectionContent, RoomModerationProjectionError, RoomModerationProjectionInput,
-    project_room_moderation, verify_room_moderation_projection,
 };
 pub use service::{
     IdentityMembershipProvisioning, InstanceId, LocalGenesisApproval, ProvisionedInvitation,

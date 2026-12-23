@@ -41,7 +41,7 @@
 //! application, and it may resolve or transition only records its own application submitted
 //! as a workload — never an operator-signed record, which answers exactly like an unknown one.
 //! - **The deferred Section 6 field classes, persisted:** provenance with an always-refused
-//!   propagated-or-inferred channel; digest-only protected references with verification;
+//!   propagated-or-inferred channel; digest-only protected references;
 //!   observation opportunity as a governed identifier; authority scope with bounded purposes,
 //!   conflicts, and ledger-grounded independence dependencies; ledger-stamped ingestion time
 //!   kept distinct from occurrence time; and retention/erasure disposition records. Rebuild
@@ -54,18 +54,18 @@
 //!   bindings survive erasure, so a redelivery stays a duplicate and a fresh delivery identity
 //!   can never resurrect an erased record. Rebuild completes a pending erasure whose
 //!   transition survived a crash.
-//! - **Rebuild, replay, rollback, and stale-snapshot refusal.** [`DurableEvidenceLedger::open`]
+//! - **Rebuild and replay.** [`DurableEvidenceLedger::open`]
 //!   reconstructs the admission view by revalidating stored records at their stamped ingestion
 //!   time and replaying stored transitions, cross-checked against the gapless journal and the
 //!   delivery bindings; anything inconsistent is refused, never validated away.
-//!   [`EvidenceStateManifest`] seals journal high water and an exact state digest so a
-//!   regressed journal is a rollback refusal and a non-reproducing snapshot is stale. The
-//!   digest binds each row's payload discriminator and tombstone coordinates, so a pre-tombstone
-//!   manifest goes stale after physical erasure completes.
+//! - **One derivation cut.** `open_authenticated_derivation_cut` reads the records, roster and
+//!   state coordinates a derivation uses in one journal-stable read. Its manifest digest binds
+//!   the tenant's evidence revision, each row's payload discriminator and its tombstone
+//!   coordinates, so it changes when an erasure completes.
 //! - **Tenant-partitioned ledger.** Record and transition identities are
 //!   `(tenant_id, record_kind, record_id)` / `(tenant_id, transition_id)` keys; the
 //!   `tenant_id` passed to [`DurableEvidenceLedger::open`] is the **storage partition** the
-//!   ledger owns and the governor identity used to seal and verify state manifests. A
+//!   ledger owns and the governor identity of its rosters and manifests. A
 //!   submission whose envelope tenant differs from the ledger's tenant refuses with
 //!   [`EvidencePersistenceError::ForeignEvidenceRefused`]; reads, lists, erasures, manifest
 //!   counts and digests, and journal witnessing are all scoped to the partition. The store
@@ -75,14 +75,10 @@
 //!   the live HTTP fence.
 //! - **Canonical continuity with nondisclosure.** [`CanonicalContinuityRosterWire`] is a
 //!   governor-signed, forward-only, tenant-scoped partition of application membership handles
-//!   into internal control groups. [`shared_control_budget`] answers only *how many* distinct
-//!   influence budgets a set of handles occupies — never which handle shares with which, never
-//!   a group identity. Unknown, contested, or insufficient continuity evidence fails closed as
-//!   unavailable and never becomes suspicion or adverse evidence.
-//! - **Inspection authorization.** `authorize_inspection` enforces the Phase 1 visibility
-//!   defaults as a fail-closed matrix, and [`verify_protected_content`] grants protected
-//!   reference access only to bytes that re-derive the declared digest. Raw consumer content
-//!   remains external by default: no schema in this module can carry it.
+//!   into internal control groups. A group identity never leaves this crate. Unknown,
+//!   contested, or insufficient continuity evidence fails closed as unavailable and never
+//!   becomes suspicion or adverse evidence.
+//! - **Raw consumer content stays external:** no schema in this module can carry it.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -119,7 +115,7 @@ use crate::evidence_contracts::{
 pub const EVIDENCE_PERSISTENCE_ENTRY_SCHEMA: &str = "ratahq-evidence-persistence-entry/3";
 pub const EVIDENCE_TRANSITION_ENTRY_SCHEMA: &str = "ratahq-evidence-transition-entry/3";
 pub const EVIDENCE_TOMBSTONE_SCHEMA: &str = "ratahq-evidence-tombstone/3";
-pub const EVIDENCE_STATE_MANIFEST_SCHEMA: &str = "ratahq-evidence-state-manifest/3";
+const EVIDENCE_STATE_MANIFEST_SCHEMA: &str = "ratahq-evidence-state-manifest/3";
 pub const CANONICAL_CONTINUITY_ROSTER_SCHEMA: &str = "ratahq-canonical-continuity-roster/1";
 
 /// A governed parameter: one record authority declaration may name at most this many purposes.
@@ -177,10 +173,6 @@ pub enum EvidencePersistenceError {
     CorruptLedger { reason: String },
     #[error("store and admission view diverged; the ledger must be rebuilt")]
     LedgerViewDiverged,
-    #[error("journal history regressed behind the manifest high water")]
-    RollbackRefused,
-    #[error("snapshot does not reproduce exactly from its declared inputs")]
-    StaleSnapshotRefused,
     #[error("continuity roster versions only move forward")]
     RosterVersionRefused,
     #[error("one membership handle appears twice in a continuity roster")]
@@ -189,16 +181,6 @@ pub enum EvidencePersistenceError {
     UnknownContinuityGovernor,
     #[error("continuity evidence for this handle is unknown, contested, or insufficient")]
     ContinuityUnavailable,
-    #[error("inspection is refused under the record visibility scope")]
-    InspectionRefused,
-    #[error("presented content does not match the protected reference digest")]
-    ProtectedContentMismatch,
-    #[error("stored manifest does not deserialize or binds the wrong schema")]
-    MalformedManifest,
-    #[error("manifest was sealed for a different tenant ledger")]
-    ForeignManifestRefused,
-    #[error("manifest does not carry a valid governor signature")]
-    ManifestUnauthenticated,
     #[error("ledger-stamped ingestion time regressed behind the durable high water")]
     IngestionTimeRegressed,
     #[error("evidence ledger is poisoned until it is rebuilt from durable truth")]
@@ -782,30 +764,6 @@ impl EvidenceKeyRegistry {
             }
         }
         Err(EvidencePersistenceError::SignatureVerificationFailed)
-    }
-
-    /// Authenticate a governor seal that carries no separate declared digest — the state
-    /// manifest signs its canonical content bytes directly. Refuses an unencodable signature,
-    /// an unestablished governor, or a signature that does not verify, exactly like the roster
-    /// path; a manifest with no governor behind it is unauthenticated, never trusted.
-    fn verify_governor_seal(
-        &self,
-        tenant_id: &TenantId,
-        content_bytes: &[u8],
-        signature_hex: &str,
-    ) -> Result<(), EvidencePersistenceError> {
-        let signature_bytes = decode_signature_hex(signature_hex)
-            .ok_or(EvidencePersistenceError::ManifestUnauthenticated)?;
-        let keys = self.governor_verifying_keys(tenant_id);
-        if keys.is_empty() {
-            return Err(EvidencePersistenceError::ManifestUnauthenticated);
-        }
-        for key_bytes in &keys {
-            if verify_strict(key_bytes, content_bytes, &signature_bytes).is_ok() {
-                return Ok(());
-            }
-        }
-        Err(EvidencePersistenceError::ManifestUnauthenticated)
     }
 }
 
@@ -2189,9 +2147,8 @@ impl<S: EvidenceV2Store> DurableEvidenceLedger<S> {
     /// and re-runs every Section 6 gate under `keys`, so a restart is at least as strict as
     /// admission and an empty registry refuses to open a store that holds records.
     ///
-    /// `tenant_id` is the ledger's **partition and governor identity**: only evidence stored
-    /// under it is rebuilt, read, or mutated, and manifests and continuity rosters are sealed
-    /// under it. `clock` is the single injected ingestion-time source; the ledger stamps every
+    /// `tenant_id` is the ledger's **partition**: only evidence stored under it is rebuilt,
+    /// read, or mutated. `clock` is the single injected ingestion-time source; the ledger stamps every
     /// submission from it and refuses a stamp that regresses behind the durable high water.
     pub async fn open(
         store: S,
@@ -3269,240 +3226,8 @@ impl<S: EvidenceV2Store> DurableEvidenceLedger<S> {
         ))
     }
 
-    /// Seal the current durable state into a manifest binding this ledger's tenant, its
-    /// evidence stream's high water, exact row and binding counts, and a state digest
-    /// registry holds only verifying keys, so the governor signature is produced by the injected
-    /// `sign` closure over the manifest's canonical seal bytes — governance signs, the ledger
-    /// never holds a signing key. The returned manifest carries that signature so any holder of
-    /// the governor verifying key can authenticate it on [`Self::verify_state_manifest`].
-    pub async fn seal_state_manifest<F>(&self, sign: F) -> Result<Vec<u8>, EvidencePersistenceError>
-    where
-        F: FnOnce(&[u8]) -> String,
-    {
-        self.require_usable()?;
-        let coordinates = current_state_coordinates(&self.store, &self.tenant_id).await?;
-        let mut manifest = EvidenceStateManifest {
-            schema_version: EVIDENCE_STATE_MANIFEST_SCHEMA.to_owned(),
-            tenant_id: self.tenant_id.clone(),
-            tenant_evidence_revision: coordinates.tenant_evidence_revision,
-            record_count: coordinates.record_count,
-            transition_count: coordinates.transition_count,
-            delivery_count: coordinates.delivery_count,
-            state_digest: coordinates.state_digest,
-            signature_hex: String::new(),
-        };
-        let seal_bytes = manifest.seal_bytes()?;
-        manifest.signature_hex = sign(&seal_bytes);
-        serde_json::to_vec(&manifest).map_err(serialization_error)
-    }
-
-    /// Verify a sealed manifest against current durable truth. A manifest sealed for a different
-    /// tenant is foreign and is refused first; a manifest whose governor signature does not verify
-    /// over its own seal bytes is unauthenticated and is refused next — an unsigned or replayed
-    /// manifest can never defeat the rollback check below. Only then are the coordinates compared:
-    /// a tenant evidence stream that regressed behind the manifest's high water is a rollback and is refused; a
-    /// state that no longer reproduces the manifest's digest exactly is stale and is refused.
-    /// Neither refusal is recoverable by serving the snapshot: an unavailable snapshot is the only
-    /// outcome.
-    pub async fn verify_state_manifest(
-        &self,
-        manifest_bytes: &[u8],
-    ) -> Result<(), EvidencePersistenceError> {
-        self.require_usable()?;
-        let manifest: EvidenceStateManifest = serde_json::from_slice(manifest_bytes)
-            .map_err(|_| EvidencePersistenceError::MalformedManifest)?;
-        if manifest.schema_version != EVIDENCE_STATE_MANIFEST_SCHEMA {
-            return Err(EvidencePersistenceError::MalformedManifest);
-        }
-        // Tenant identity is checked before anything else: a manifest sealed for another tenant's
-        // ledger is foreign, whatever its coordinates or signature claim.
-        if manifest.tenant_id != self.tenant_id {
-            return Err(EvidencePersistenceError::ForeignManifestRefused);
-        }
-        // Authenticate the seal under this tenant's governor key before trusting any coordinate,
-        // so a forged, unsigned, or replayed manifest is refused rather than compared.
-        let seal_bytes = manifest.seal_bytes()?;
-        self.keys
-            .verify_governor_seal(&self.tenant_id, &seal_bytes, &manifest.signature_hex)?;
-        let coordinates = current_state_coordinates(&self.store, &self.tenant_id).await?;
-        if coordinates.tenant_evidence_revision < manifest.tenant_evidence_revision {
-            return Err(EvidencePersistenceError::RollbackRefused);
-        }
-        if coordinates.record_count != manifest.record_count
-            || coordinates.transition_count != manifest.transition_count
-            || coordinates.delivery_count != manifest.delivery_count
-            || coordinates.state_digest != manifest.state_digest
-        {
-            return Err(EvidencePersistenceError::StaleSnapshotRefused);
-        }
-        Ok(())
-    }
-
-    /// Authorize one requestor to inspect one stored record, enforcing the Phase 1 visibility
-    /// matrix against the record's STORED authority declaration. The declaration is read from
-    /// durable truth, never supplied by the caller, so a requestor cannot synthesize a purpose
-    /// set that grants access the record was never admitted with. An erased record holds only a
-    /// non-reconstructing tombstone with no authority declaration, so inspection of it is refused
-    /// rather than authorized against caller-chosen scope.
-    pub async fn authorize_inspection(
-        &self,
-        requestor: &InspectionRequestor,
-        record: &EvidenceRecordRef,
-    ) -> Result<(), EvidencePersistenceError> {
-        self.require_usable()?;
-        let record_kind = record_kind_of(record);
-        let record_id = record_id_of(record);
-        for _ in 0..3 {
-            // Stability guard on the unverified tenant head: the tenant stream is
-            // append-only, so equal heads mean the identical tenant history. Seal and
-            // rebuild verify gaps.
-            let before = self
-                .store
-                .tenant_journal_head(self.tenant_id.as_str())
-                .await?;
-            let durably_erased = self.durably_erased_set().await?;
-            let row = self
-                .store
-                .get_evidence_record(self.tenant_id.as_str(), record_kind, &record_id)
-                .await?;
-            if self.effective_erasure(record)
-                || durably_erased.contains(&(record_kind, record_id.clone()))
-            {
-                return Err(EvidencePersistenceError::InspectionRefused);
-            }
-            let Some(row) = row else {
-                return Err(EvidencePersistenceError::Contract(
-                    EvidenceContractError::UnknownRecord,
-                ));
-            };
-            let EvidencePayload::Available { ref record_bytes } = row.payload else {
-                return Err(EvidencePersistenceError::InspectionRefused);
-            };
-            let entry = decode_evidence_entry(record_bytes)?;
-            authenticate_available_entry(&self.keys, &row, &entry)?;
-            authenticate_record_coordinates(&self.store, &row, &entry).await?;
-            if before
-                != self
-                    .store
-                    .tenant_journal_head(self.tenant_id.as_str())
-                    .await?
-            {
-                continue;
-            }
-            return authorize_inspection(requestor, entry.record.envelope(), &entry.authority);
-        }
-        Err(corrupt(
-            "evidence state changed throughout an authoritative inspection read".to_owned(),
-        ))
-    }
-
-    /// Return one authenticated read-only cut for the Phase 4 derivation module. Erased records
-    /// are omitted because their non-reconstructing tombstones cannot establish trial semantics;
-    /// a declaration that names one therefore fails its ledger cross-check rather than becoming
-    /// adverse evidence. Rebuild already authenticated the same rows before this ledger opened.
-    pub(crate) async fn derivation_records(
-        &self,
-    ) -> Result<Vec<DerivationLedgerRecord>, EvidencePersistenceError> {
-        self.require_usable()?;
-        for _ in 0..3 {
-            // Stability guard on the unverified tenant head: the tenant stream is
-            // append-only, so equal heads mean the identical tenant history. The loaded
-            // journal witnesses below are checked gapless from 1 by the rebuild.
-            let before = self
-                .store
-                .tenant_journal_head(self.tenant_id.as_str())
-                .await?;
-            let records = load_all_evidence_records(&self.store, &self.tenant_id).await?;
-            let transitions = load_all_evidence_transitions(&self.store, &self.tenant_id).await?;
-            let deliveries = load_all_evidence_deliveries(&self.store, &self.tenant_id).await?;
-            let witnesses = read_journal_witnesses(&self.store, &self.tenant_id).await?;
-            let keys = self.keys.clone();
-            let tenant_id = self.tenant_id.clone();
-            let (_, derived) = tokio::task::spawn_blocking(move || {
-                rebuild_read_only_sync(
-                    &keys,
-                    &tenant_id,
-                    &records,
-                    &transitions,
-                    &deliveries,
-                    &witnesses,
-                )
-            })
-            .await
-            .map_err(|_| corrupt("derivation read verification task panicked".to_owned()))??;
-            if before
-                != self
-                    .store
-                    .tenant_journal_head(self.tenant_id.as_str())
-                    .await?
-            {
-                continue;
-            }
-            return Ok(derived);
-        }
-        Err(corrupt(
-            "evidence state changed throughout an authoritative derivation read".to_owned(),
-        ))
-    }
-
     fn effective_erasure(&self, record: &EvidenceRecordRef) -> bool {
         matches!(self.view.status(record), Some(LifecycleStatus::Erased))
-    }
-
-    async fn durably_erased_set(
-        &self,
-    ) -> Result<BTreeSet<(&'static str, String)>, EvidencePersistenceError> {
-        let mut erased = BTreeSet::new();
-        let transitions = self
-            .store
-            .list_evidence_transitions(self.tenant_id.as_str())
-            .await?;
-        let deliveries = self
-            .store
-            .list_evidence_deliveries(self.tenant_id.as_str())
-            .await?;
-        for row in transitions {
-            let entry = decode_transition_entry(&row.transition_bytes)?;
-            authenticate_transition_entry(&self.keys, &row, &entry)?;
-            authenticate_transition_coordinates_in_map(&deliveries, &row, &entry)?;
-            if entry.wire.content.kind == TransitionKind::Erasure {
-                erased.insert((
-                    record_kind_of(&entry.wire.content.target),
-                    row.target_id.clone(),
-                ));
-            }
-        }
-        Ok(erased)
-    }
-
-    /// Open the authenticated continuity roster for an internal Phase 4 run. Keeping this
-    /// crate-private preserves the Phase 3 nondisclosure boundary; no caller receives it.
-    pub(crate) async fn derivation_continuity_roster(
-        &self,
-    ) -> Result<Option<CanonicalContinuityRosterWire>, EvidencePersistenceError> {
-        open_continuity_roster(&self.store, &self.keys, &self.tenant_id).await
-    }
-
-    /// Authenticate one crate-owned derivation artifact under this ledger's continuity governor.
-    /// The artifact is not persisted here and this seam is deliberately crate-private: it exists
-    /// only so later derivation phases can consume frozen grouping inputs without accepting a
-    /// caller-authored control or reciprocal partition as truth.
-    pub(crate) fn verify_derivation_governor_artifact(
-        &self,
-        tenant_id: &TenantId,
-        content_bytes: &[u8],
-        signature_hex: &str,
-        signature_sha256: &str,
-    ) -> Result<(), EvidencePersistenceError> {
-        if tenant_id != &self.tenant_id {
-            return Err(EvidencePersistenceError::ForeignManifestRefused);
-        }
-        self.keys.verify_governor_signature(
-            tenant_id,
-            content_bytes,
-            signature_hex,
-            signature_sha256,
-        )
     }
 }
 
@@ -4764,7 +4489,7 @@ where
         let (_, derived) = rebuilt?;
         let coordinates = coordinates?;
         let mut manifest = EvidenceStateManifest {
-            schema_version: EVIDENCE_STATE_MANIFEST_SCHEMA.to_owned(),
+            schema_version: EVIDENCE_STATE_MANIFEST_SCHEMA,
             tenant_id: tenant_id.clone(),
             tenant_evidence_revision: coordinates.tenant_evidence_revision,
             record_count: coordinates.record_count,
@@ -4849,11 +4574,11 @@ mod continuity;
 pub(crate) use continuity::derivation_control_group_id;
 pub use continuity::{
     CanonicalContinuityRosterContent, CanonicalContinuityRosterWire, ContinuityDisposition,
-    ContinuityEntry, ControlBudgetView, ControlGroupId, EvidenceStateManifest, InspectionRequestor,
-    publish_continuity_roster, shared_control_budget, verify_protected_content,
+    ContinuityEntry, ControlGroupId, publish_continuity_roster,
 };
-use continuity::{authorize_inspection, compute_state_coordinates, current_state_coordinates};
-use continuity::{open_continuity_roster, open_continuity_roster_with_witness};
+use continuity::{
+    EvidenceStateManifest, compute_state_coordinates, open_continuity_roster_with_witness,
+};
 
 #[cfg(test)]
 mod tests {
@@ -5758,10 +5483,7 @@ mod tests {
     async fn admitted_evidence_persists_and_rebuilds_byte_equivalently() {
         let store = InMemoryStore::new();
         let signing = signing_key(1);
-        let governor = signing_key(9);
-        let mut keys = registry(&[("actor-1", &signing)]);
-        keys.establish_continuity_governor(tenant(), verifying(&governor))
-            .unwrap();
+        let keys = registry(&[("actor-1", &signing)]);
         let mut ledger =
             DurableEvidenceLedger::open(store.clone(), keys.clone(), tenant(), clock_at(NOW))
                 .await
@@ -5781,21 +5503,10 @@ mod tests {
 
         assert!(ledger.view().is_settled(), "an installed view starts clean");
 
-        // The registry holds only verifying keys, so governance signs the seal through the
-        // injected closure (W-G); the manifest carries that signature and re-verifies under the
-        // governor key on this ledger and on a reopened one.
-        let manifest = ledger
-            .seal_state_manifest(|bytes| encode_hex(&governor.sign(bytes).to_bytes()))
-            .await
-            .unwrap();
-        ledger.verify_state_manifest(&manifest).await.unwrap();
-
-        // A fresh ledger over the same store rebuilds the identical admission view and still
-        // satisfies the sealed manifest: rebuild and the incremental path are byte-equivalent.
+        // A fresh ledger over the same store rebuilds the identical admission view.
         let reopened = DurableEvidenceLedger::open(store.clone(), keys, tenant(), clock_at(NOW))
             .await
             .unwrap();
-        reopened.verify_state_manifest(&manifest).await.unwrap();
         assert_eq!(reopened.view(), ledger.view());
         assert!(reopened.view().is_settled(), "a rebuilt view starts clean");
         assert_eq!(
@@ -6203,135 +5914,6 @@ mod tests {
                 ..
             })
         ));
-
-        // verify_protected_content grants access only to bytes that re-derive the digest.
-        let content = b"raw consumer content that stays external";
-        let reference = ProtectedContentReference {
-            content_sha256: sha256_hex(content),
-            custodian_application_id: app(),
-        };
-        assert!(verify_protected_content(&reference, content).is_ok());
-        assert!(matches!(
-            verify_protected_content(&reference, b"something else"),
-            Err(EvidencePersistenceError::ProtectedContentMismatch)
-        ));
-    }
-
-    // ------------------------------------------------------------------
-    // Inspection authorization matrix
-    // ------------------------------------------------------------------
-
-    #[test]
-    fn inspection_visibility_matrix_fails_closed() {
-        let handle = id("actor-1", MembershipHandle::new);
-        let other_handle = id("actor-2", MembershipHandle::new);
-        let purpose = id("capability-evidence", RegisteredPurposeId::new);
-        let other_purpose = id("other-purpose", RegisteredPurposeId::new);
-        let authority = RecordAuthorityDeclaration {
-            purposes: BTreeSet::from([purpose.clone()]),
-            conflicts: BTreeSet::from([other_purpose.clone()]),
-            independence_dependencies: BTreeSet::new(),
-        };
-        let actor = InspectionRequestor::RecordActor {
-            application_id: app(),
-            handle: handle.clone(),
-        };
-        let foreign_actor = InspectionRequestor::RecordActor {
-            application_id: must(ApplicationId::new("application-2")),
-            handle: handle.clone(),
-        };
-        let wrong_handle_actor = InspectionRequestor::RecordActor {
-            application_id: app(),
-            handle: other_handle.clone(),
-        };
-        let consumer = InspectionRequestor::ApplicationConsumer {
-            application_id: app(),
-            purpose: purpose.clone(),
-        };
-        let conflicted_consumer = InspectionRequestor::ApplicationConsumer {
-            application_id: app(),
-            purpose: other_purpose.clone(),
-        };
-        let unregistered_consumer = InspectionRequestor::ApplicationConsumer {
-            application_id: app(),
-            purpose: id("unregistered", RegisteredPurposeId::new),
-        };
-        let safety = InspectionRequestor::RestrictedSafetyProcess;
-
-        // Personal: only the record actor, same application and same handle.
-        let personal = envelope_with(
-            "actor-1",
-            "k",
-            VisibilityDefault::Personal,
-            PortabilityDefault::Personal,
-        );
-        assert!(authorize_inspection(&actor, &personal, &authority).is_ok());
-        assert!(matches!(
-            authorize_inspection(&wrong_handle_actor, &personal, &authority),
-            Err(EvidencePersistenceError::InspectionRefused)
-        ));
-        assert!(matches!(
-            authorize_inspection(&foreign_actor, &personal, &authority),
-            Err(EvidencePersistenceError::InspectionRefused)
-        ));
-        assert!(matches!(
-            authorize_inspection(&consumer, &personal, &authority),
-            Err(EvidencePersistenceError::InspectionRefused)
-        ));
-
-        // ApplicationLocal: record actor or consumer of the same application.
-        let local = envelope_with(
-            "actor-1",
-            "k",
-            VisibilityDefault::ApplicationLocal,
-            PortabilityDefault::ApplicationLocal,
-        );
-        assert!(authorize_inspection(&actor, &local, &authority).is_ok());
-        assert!(authorize_inspection(&consumer, &local, &authority).is_ok());
-        assert!(matches!(
-            authorize_inspection(&foreign_actor, &local, &authority),
-            Err(EvidencePersistenceError::InspectionRefused)
-        ));
-        assert!(matches!(
-            authorize_inspection(&safety, &local, &authority),
-            Err(EvidencePersistenceError::InspectionRefused)
-        ));
-
-        // PurposeBoundRecipient: record actor, or a consumer whose purpose is authorized and
-        // not conflicted.
-        let bound = envelope_with(
-            "actor-1",
-            "k",
-            VisibilityDefault::PurposeBoundRecipient,
-            PortabilityDefault::PortablePassportEvidence,
-        );
-        assert!(authorize_inspection(&actor, &bound, &authority).is_ok());
-        assert!(authorize_inspection(&consumer, &bound, &authority).is_ok());
-        assert!(matches!(
-            authorize_inspection(&conflicted_consumer, &bound, &authority),
-            Err(EvidencePersistenceError::InspectionRefused)
-        ));
-        assert!(matches!(
-            authorize_inspection(&unregistered_consumer, &bound, &authority),
-            Err(EvidencePersistenceError::InspectionRefused)
-        ));
-
-        // RestrictedSafety: only the restricted safety process.
-        let restricted = envelope_with(
-            "actor-1",
-            "k",
-            VisibilityDefault::RestrictedSafety,
-            PortabilityDefault::RestrictedSafety,
-        );
-        assert!(authorize_inspection(&safety, &restricted, &authority).is_ok());
-        assert!(matches!(
-            authorize_inspection(&actor, &restricted, &authority),
-            Err(EvidencePersistenceError::InspectionRefused)
-        ));
-        assert!(matches!(
-            authorize_inspection(&consumer, &restricted, &authority),
-            Err(EvidencePersistenceError::InspectionRefused)
-        ));
     }
 
     // ------------------------------------------------------------------
@@ -6565,79 +6147,19 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
-    // Rollback, stale snapshots, and corrupt history
+    // Cut identity and corrupt history
     // ------------------------------------------------------------------
-
-    #[tokio::test]
-    async fn rollback_and_stale_snapshots_are_refused() {
-        let store = InMemoryStore::new();
-        let signing = signing_key(1);
-        let governor = signing_key(9);
-        let mut keys = registry(&[("actor-1", &signing)]);
-        keys.establish_continuity_governor(tenant(), verifying(&governor))
-            .unwrap();
-        let mut ledger = DurableEvidenceLedger::open(store.clone(), keys, tenant(), clock_at(NOW))
-            .await
-            .unwrap();
-
-        let (wire, sig) = signed_event_wire("event-1", "actor-1", "idem-1", "fact-1", &signing);
-        ledger.admit(default_submission(wire, sig)).await.unwrap();
-        let sign = |bytes: &[u8]| encode_hex(&governor.sign(bytes).to_bytes());
-        let manifest = ledger.seal_state_manifest(&sign).await.unwrap();
-        ledger.verify_state_manifest(&manifest).await.unwrap();
-
-        // A journal that regressed behind the manifest high water is a rollback. The bumped
-        // manifest is re-sealed under the governor key so its signature still authenticates:
-        // what is refused here is the regressed coordinate, not the seal (W-G signs the high
-        // water into the seal, so an unsigned bump would be ManifestUnauthenticated instead).
-        let mut regressed: EvidenceStateManifest = serde_json::from_slice(&manifest).unwrap();
-        regressed.tenant_evidence_revision += 1_000;
-        regressed.signature_hex = sign(&regressed.seal_bytes().unwrap());
-        let regressed_bytes = serde_json::to_vec(&regressed).unwrap();
-        assert!(matches!(
-            ledger.verify_state_manifest(&regressed_bytes).await,
-            Err(EvidencePersistenceError::RollbackRefused)
-        ));
-
-        // Advancing the state makes the old sealed manifest stale.
-        let (wire, sig) = signed_event_wire("event-2", "actor-1", "idem-2", "fact-2", &signing);
-        ledger.admit(default_submission(wire, sig)).await.unwrap();
-        assert!(matches!(
-            ledger.verify_state_manifest(&manifest).await,
-            Err(EvidencePersistenceError::StaleSnapshotRefused)
-        ));
-
-        // A malformed manifest is refused outright.
-        assert!(matches!(
-            ledger.verify_state_manifest(b"not-json").await,
-            Err(EvidencePersistenceError::MalformedManifest)
-        ));
-
-        // A manifest sealed under the retired /2 wire version — the version whose
-        // coordinate field was the store-global `journal_high_water` — is refused as
-        // malformed, never re-interpreted under the tenant-scoped schema.
-        let mut retired: EvidenceStateManifest = serde_json::from_slice(&manifest).unwrap();
-        retired.schema_version = "ratahq-evidence-state-manifest/2".to_owned();
-        retired.signature_hex = sign(&retired.seal_bytes().unwrap());
-        assert!(matches!(
-            ledger
-                .verify_state_manifest(&serde_json::to_vec(&retired).unwrap())
-                .await,
-            Err(EvidencePersistenceError::MalformedManifest)
-        ));
-    }
 
     /// F2/F3/F5: manifest coordinates fence on the tenant's evidence stream, so commits
     /// outside that stream — a service authority commit (every service command, including
     /// token exchange) or another tenant's evidence write — can
-    /// neither invalidate a sealed manifest nor advance this tenant's sealed revision.
-    /// A same-tenant commit still moves the revision and stales the manifest.
+    /// neither change this tenant's manifest digest nor advance its revision. A same-tenant commit
+    /// still moves both.
     #[tokio::test]
     async fn manifest_coordinates_ignore_store_global_and_foreign_commits() {
         let store = InMemoryStore::new();
         let signing = signing_key(1);
         let other_signing = signing_key(2);
-        let governor = signing_key(9);
         let tenant_b = must(TenantId::new("tenant-2"));
         let mut keys = registry(&[("actor-1", &signing)]);
         keys.establish_signer(
@@ -6646,18 +6168,15 @@ mod tests {
             verifying(&other_signing),
         )
         .unwrap();
-        keys.establish_continuity_governor(tenant(), verifying(&governor))
-            .unwrap();
         let mut ledger =
             DurableEvidenceLedger::open(store.clone(), keys.clone(), tenant(), clock_at(NOW))
                 .await
                 .unwrap();
         let (wire, sig) = signed_event_wire("event-1", "actor-1", "idem-1", "fact-1", &signing);
         ledger.admit(default_submission(wire, sig)).await.unwrap();
-        let sign = |bytes: &[u8]| encode_hex(&governor.sign(bytes).to_bytes());
-        let manifest = ledger.seal_state_manifest(&sign).await.unwrap();
+        let before = cut_of(&ledger).await.unwrap();
 
-        // A service authority commit between seal and verify: the kind of commit that, as the
+        // A service authority commit between two cuts: the kind of commit that, as the
         // retired composite service write, used to advance the manifest's bound coordinate. It
         // now journals nothing at all.
         let journal_at_seal = store.journal_len_for_test().unwrap();
@@ -6683,33 +6202,25 @@ mod tests {
             .await
             .unwrap();
 
-        // Two commits landed after the seal and the shared journal really advanced (the foreign
+        // Two commits landed after the cut and the shared journal really advanced (the foreign
         // record took the next store-wide sequence); tenant-1's evidence revision did not move.
-        let sealed: EvidenceStateManifest = serde_json::from_slice(&manifest).unwrap();
-        assert_eq!(sealed.tenant_evidence_revision, 1);
+        assert_eq!(before.tenant_evidence_revision, 1);
         assert_eq!(store.journal_len_for_test().unwrap(), (2, 2));
         assert_eq!(store.tenant_journal_head("tenant-1").await.unwrap(), 1);
         assert_eq!(store.tenant_journal_head("tenant-2").await.unwrap(), 1);
 
-        ledger
-            .verify_state_manifest(&manifest)
-            .await
-            .expect("foreign and authority commits must not stale the manifest");
+        // The digest is stable under unrelated commits, which is what lets a derivation-time
+        // snapshot survive to the projection request (computation-F2).
+        let after = cut_of(&ledger).await.unwrap();
+        assert_eq!(after.manifest_digest, before.manifest_digest);
 
-        // Resealing now yields the identical manifest: the sealed identity is stable under
-        // unrelated commits, which is what lets a derivation-time snapshot survive to the
-        // projection request (computation-F2).
-        let resealed = ledger.seal_state_manifest(&sign).await.unwrap();
-        assert_eq!(manifest, resealed);
-
-        // The tenant's own commit still advances its revision and stales the old manifest.
+        // The tenant's own commit still advances its revision and changes the digest.
         let (wire, sig) = signed_event_wire("event-2", "actor-1", "idem-2", "fact-2", &signing);
         ledger.admit(default_submission(wire, sig)).await.unwrap();
         assert_eq!(store.tenant_journal_head("tenant-1").await.unwrap(), 2);
-        assert!(matches!(
-            ledger.verify_state_manifest(&manifest).await,
-            Err(EvidencePersistenceError::StaleSnapshotRefused)
-        ));
+        let own = cut_of(&ledger).await.unwrap();
+        assert_eq!(own.tenant_evidence_revision, 2);
+        assert_ne!(own.manifest_digest, before.manifest_digest);
     }
 
     /// F5: a foreign tenant's commits during the rebuild window cannot exhaust the
@@ -6808,54 +6319,35 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
-    // Canonical continuity: forward-only, signed, nondisclosing
+    // Canonical continuity: forward-only, signed
     // ------------------------------------------------------------------
 
-    #[tokio::test]
-    async fn derivation_governor_artifacts_require_this_ledgers_governor_and_tenant() {
-        let store = InMemoryStore::new();
+    #[test]
+    fn derivation_governor_artifacts_require_this_ledgers_governor_and_tenant() {
         let governor = signing_key(9);
         let mut keys = attested_keys();
         keys.establish_continuity_governor(tenant(), verifying(&governor))
-            .unwrap();
-        let ledger = DurableEvidenceLedger::open(store, keys, tenant(), clock_at(NOW))
-            .await
             .unwrap();
         let content = br#"{"projection_epoch":2,"room_id":"room-1"}"#;
         let signature = governor.sign(content).to_bytes();
         let signature_hex = encode_hex(&signature);
         let signature_sha256 = sha256_hex(&signature);
-        ledger
-            .verify_derivation_governor_artifact(
-                &tenant(),
-                content,
-                &signature_hex,
-                &signature_sha256,
-            )
-            .unwrap();
+        let verify = |tenant_id: &TenantId, content: &[u8]| {
+            keys.verify_governor_signature(tenant_id, content, &signature_hex, &signature_sha256)
+        };
+        verify(&tenant(), content).unwrap();
         assert!(matches!(
-            ledger.verify_derivation_governor_artifact(
-                &TenantId::new("tenant-2").unwrap(),
-                content,
-                &signature_hex,
-                &signature_sha256,
-            ),
-            Err(EvidencePersistenceError::ForeignManifestRefused)
+            verify(&TenantId::new("tenant-2").unwrap(), content),
+            Err(EvidencePersistenceError::UnknownContinuityGovernor)
         ));
-        assert!(
-            ledger
-                .verify_derivation_governor_artifact(
-                    &tenant(),
-                    b"forged",
-                    &signature_hex,
-                    &signature_sha256,
-                )
-                .is_err()
-        );
+        assert!(matches!(
+            verify(&tenant(), b"forged"),
+            Err(EvidencePersistenceError::SignatureVerificationFailed)
+        ));
     }
 
     #[tokio::test]
-    async fn continuity_roster_is_forward_only_signed_and_nondisclosing() {
+    async fn continuity_roster_is_forward_only_and_signed() {
         let store = InMemoryStore::new();
         let governor = signing_key(9);
         let mut keys = attested_keys();
@@ -6873,70 +6365,8 @@ mod tests {
             .await
             .unwrap();
 
-        let roster = open_continuity_roster(&store, &keys, &tenant())
-            .await
-            .unwrap()
-            .unwrap();
+        let roster = stored_roster(&store, &keys).await.unwrap().unwrap();
         assert_eq!(roster.content.roster_version, 1);
-
-        // Nondisclosure: the answer is only a count of distinct influence budgets, and only the
-        // roster's ENTIRE handle set may be queried (W-I). The published roster holds four
-        // established handles across three groups, so the full-set query discloses only "3".
-        let handle = |name: &str| id(name, MembershipHandle::new);
-        let safety = InspectionRequestor::RestrictedSafetyProcess;
-        let full_set = [
-            handle("handle-a"),
-            handle("handle-b"),
-            handle("handle-c"),
-            handle("handle-d"),
-        ];
-        let whole = shared_control_budget(&safety, &roster, &full_set).unwrap();
-        assert_eq!(
-            whole,
-            ControlBudgetView {
-                distinct_influence_budgets: 3
-            }
-        );
-
-        // W-I: a strict subset is refused rather than answered, so pairwise probing cannot
-        // narrow the partition one query at a time.
-        assert!(matches!(
-            shared_control_budget(&safety, &roster, &[handle("handle-a"), handle("handle-b")]),
-            Err(EvidencePersistenceError::ContinuityUnavailable)
-        ));
-        // W-I: a requestor other than the restricted safety process is refused outright, even
-        // naming the full set.
-        let record_actor = InspectionRequestor::RecordActor {
-            application_id: app(),
-            handle: handle("handle-a"),
-        };
-        assert!(matches!(
-            shared_control_budget(&record_actor, &roster, &full_set),
-            Err(EvidencePersistenceError::InspectionRefused)
-        ));
-        // An empty query is out of bounds.
-        assert!(matches!(
-            shared_control_budget(&safety, &roster, &[]),
-            Err(EvidencePersistenceError::CollectionBound { .. })
-        ));
-        // Contested continuity fails closed as unavailable, never adverse: a roster whose full
-        // handle set includes a contested handle is unavailable rather than counted.
-        let (contested_roster, _) = signed_roster_wire(
-            1,
-            vec![
-                roster_entry("handle-a", "group-1", ContinuityDisposition::Established),
-                roster_entry("handle-b", "group-2", ContinuityDisposition::Contested),
-            ],
-            &governor,
-        );
-        assert!(matches!(
-            shared_control_budget(
-                &safety,
-                &contested_roster,
-                &[handle("handle-a"), handle("handle-b")]
-            ),
-            Err(EvidencePersistenceError::ContinuityUnavailable)
-        ));
 
         // Forward-only: the same version is refused, a higher version advances.
         let (repeat, repeat_sig) = signed_roster_wire(
@@ -6964,7 +6394,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            open_continuity_roster(&store, &keys, &tenant())
+            stored_roster(&store, &keys)
                 .await
                 .unwrap()
                 .unwrap()
@@ -7478,13 +6908,7 @@ mod tests {
         publish_continuity_roster(&store, &keys, wire.clone(), &sig)
             .await
             .unwrap();
-        assert_eq!(
-            open_continuity_roster(&store, &keys, &tenant())
-                .await
-                .unwrap()
-                .unwrap(),
-            wire
-        );
+        assert_eq!(stored_roster(&store, &keys).await.unwrap().unwrap(), wire);
         let stored = store
             .get_continuity_roster("tenant-1")
             .await
@@ -7523,7 +6947,7 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(
-            open_continuity_roster(&store, &keys, &tenant()).await,
+            stored_roster(&store, &keys).await,
             Err(EvidencePersistenceError::CorruptLedger { .. })
         ));
         let (v2, v2_sig) = signed_roster_wire(
@@ -7569,7 +6993,7 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(
-            open_continuity_roster(&store, &keys, &tenant()).await,
+            stored_roster(&store, &keys).await,
             Err(EvidencePersistenceError::CorruptLedger { .. })
         ));
     }
@@ -7695,80 +7119,6 @@ mod tests {
             reopened.view().status(&event_ref("event-1")),
             Some(LifecycleStatus::Erased)
         );
-    }
-
-    /// W-B: durable inspection authorization enforces the STORED authority declaration. A
-    /// requestor cannot widen access by presenting a declaration of their own — the free
-    /// matrix function would accept a synthesized one, but the durable path never consults it.
-    #[tokio::test]
-    async fn inspection_is_authorized_against_the_stored_declaration_not_a_synthesized_one() {
-        let store = InMemoryStore::new();
-        let signing = signing_key(1);
-        let keys = registry(&[("actor-1", &signing)]);
-        let mut ledger = DurableEvidenceLedger::open(store.clone(), keys, tenant(), clock_at(NOW))
-            .await
-            .unwrap();
-        let bound = envelope_with(
-            "actor-1",
-            "idem-1",
-            VisibilityDefault::PurposeBoundRecipient,
-            PortabilityDefault::PortablePassportEvidence,
-        );
-        let (wire, sig) = signed_event_wire_in(bound.clone(), "event-1", "fact-1", &signing);
-        let mut submission = default_submission(wire, sig);
-        submission.authority = RecordAuthorityDeclaration {
-            purposes: BTreeSet::from([id("capability-evidence", RegisteredPurposeId::new)]),
-            conflicts: BTreeSet::from([id("other-purpose", RegisteredPurposeId::new)]),
-            independence_dependencies: BTreeSet::new(),
-        };
-        ledger.admit(submission).await.unwrap();
-
-        let consumer = |purpose: &str| InspectionRequestor::ApplicationConsumer {
-            application_id: app(),
-            purpose: id(purpose, RegisteredPurposeId::new),
-        };
-        assert!(
-            ledger
-                .authorize_inspection(&consumer("capability-evidence"), &event_ref("event-1"))
-                .await
-                .is_ok()
-        );
-        assert!(matches!(
-            ledger
-                .authorize_inspection(&consumer("other-purpose"), &event_ref("event-1"))
-                .await,
-            Err(EvidencePersistenceError::InspectionRefused)
-        ));
-        assert!(matches!(
-            ledger
-                .authorize_inspection(&consumer("unregistered"), &event_ref("event-1"))
-                .await,
-            Err(EvidencePersistenceError::InspectionRefused)
-        ));
-        // The bypass: a caller-synthesized declaration naming the unregistered purpose would
-        // satisfy the bare matrix — which is exactly why the matrix is crate-internal and the
-        // durable path reads the declaration from the store instead.
-        let synthesized = RecordAuthorityDeclaration {
-            purposes: BTreeSet::from([id("unregistered", RegisteredPurposeId::new)]),
-            conflicts: BTreeSet::new(),
-            independence_dependencies: BTreeSet::new(),
-        };
-        assert!(authorize_inspection(&consumer("unregistered"), &bound, &synthesized).is_ok());
-        assert!(matches!(
-            ledger
-                .authorize_inspection(&consumer("unregistered"), &event_ref("event-1"))
-                .await,
-            Err(EvidencePersistenceError::InspectionRefused)
-        ));
-        // An unknown record is unknown, not authorized.
-        assert!(matches!(
-            ledger
-                .authorize_inspection(&consumer("capability-evidence"), &event_ref("event-9"))
-                .await,
-            Err(EvidencePersistenceError::Contract(
-                EvidenceContractError::UnknownRecord
-            ))
-        ));
     }
 
     /// W-D: the declared content digest must bind the canonical content BEFORE the duplicate
@@ -7906,13 +7256,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(stored.revision, SnapshotRevision(1));
-        assert_eq!(
-            open_continuity_roster(&inner, &keys, &tenant())
-                .await
-                .unwrap()
-                .unwrap(),
-            v1
-        );
+        assert_eq!(stored_roster(&inner, &keys).await.unwrap().unwrap(), v1);
         // A publisher that read the current revision advances exactly once.
         publish_continuity_roster(&inner, &keys, v2, &v2_sig)
             .await
@@ -7928,16 +7272,13 @@ mod tests {
         );
     }
 
-    /// W-F: the journal must be gapless. An excised middle row refuses the rebuild and every
-    /// manifest derivation, rather than being read past.
+    /// W-F: the journal must be gapless. An excised middle row refuses the rebuild and the
+    /// derivation cut, rather than being read past.
     #[tokio::test]
     async fn rebuild_refuses_a_journal_with_an_excised_middle_row() {
         let store = InMemoryStore::new();
         let signing = signing_key(1);
-        let governor = signing_key(9);
-        let mut keys = registry(&[("actor-1", &signing)]);
-        keys.establish_continuity_governor(tenant(), verifying(&governor))
-            .unwrap();
+        let keys = registry(&[("actor-1", &signing)]);
         let mut ledger =
             DurableEvidenceLedger::open(store.clone(), keys.clone(), tenant(), clock_at(NOW))
                 .await
@@ -7972,124 +7313,9 @@ mod tests {
                 if reason.contains("not gapless")
         ));
         assert!(matches!(
-            ledger
-                .seal_state_manifest(|bytes| encode_hex(&governor.sign(bytes).to_bytes()))
-                .await,
-            Err(EvidencePersistenceError::CorruptLedger { .. })
-        ));
-        assert!(matches!(
-            ledger.derivation_records().await,
+            cut_of(&ledger).await,
             Err(EvidencePersistenceError::CorruptLedger { reason })
                 if reason.contains("not gapless")
-        ));
-    }
-
-    /// W-G: a state manifest is authenticated under the tenant's governor key before any
-    /// coordinate is compared. Unsigned, impostor-signed, and silently edited manifests are all
-    /// unauthenticated — never "stale", never "rolled back" — and a ledger with no governor
-    /// established cannot verify even a genuine one.
-    #[tokio::test]
-    async fn unsigned_or_forged_manifests_are_refused_before_coordinate_comparison() {
-        let store = InMemoryStore::new();
-        let signing = signing_key(1);
-        let governor = signing_key(9);
-        let impostor = signing_key(10);
-        let mut keys = registry(&[("actor-1", &signing)]);
-        keys.establish_continuity_governor(tenant(), verifying(&governor))
-            .unwrap();
-        let mut ledger =
-            DurableEvidenceLedger::open(store.clone(), keys.clone(), tenant(), clock_at(NOW))
-                .await
-                .unwrap();
-        let (wire, sig) = signed_event_wire("event-1", "actor-1", "idem-1", "fact-1", &signing);
-        ledger.admit(default_submission(wire, sig)).await.unwrap();
-        let manifest_bytes = ledger
-            .seal_state_manifest(|bytes| encode_hex(&governor.sign(bytes).to_bytes()))
-            .await
-            .unwrap();
-        ledger.verify_state_manifest(&manifest_bytes).await.unwrap();
-        let genuine: EvidenceStateManifest = serde_json::from_slice(&manifest_bytes).unwrap();
-
-        let mut unsigned = genuine.clone();
-        unsigned.signature_hex = String::new();
-        assert!(matches!(
-            ledger
-                .verify_state_manifest(&serde_json::to_vec(&unsigned).unwrap())
-                .await,
-            Err(EvidencePersistenceError::ManifestUnauthenticated)
-        ));
-
-        let mut forged = genuine.clone();
-        forged.signature_hex = encode_hex(&impostor.sign(&forged.seal_bytes().unwrap()).to_bytes());
-        assert!(matches!(
-            ledger
-                .verify_state_manifest(&serde_json::to_vec(&forged).unwrap())
-                .await,
-            Err(EvidencePersistenceError::ManifestUnauthenticated)
-        ));
-
-        // An edited coordinate under the genuine signature is unauthenticated, not stale.
-        let mut edited = genuine.clone();
-        edited.record_count += 1;
-        assert!(matches!(
-            ledger
-                .verify_state_manifest(&serde_json::to_vec(&edited).unwrap())
-                .await,
-            Err(EvidencePersistenceError::ManifestUnauthenticated)
-        ));
-
-        // No governor established: even the genuine manifest cannot be authenticated.
-        let ungoverned = DurableEvidenceLedger::open(
-            store.clone(),
-            registry(&[("actor-1", &signing)]),
-            tenant(),
-            clock_at(NOW),
-        )
-        .await
-        .unwrap();
-        assert!(matches!(
-            ungoverned.verify_state_manifest(&manifest_bytes).await,
-            Err(EvidencePersistenceError::ManifestUnauthenticated)
-        ));
-    }
-
-    /// K-S6: a manifest binds the tenant it was sealed for, checked before signature and
-    /// coordinates. Tenant A's manifest is foreign to tenant B's ledger whatever else it says.
-    #[tokio::test]
-    async fn a_manifest_sealed_for_another_tenant_is_foreign() {
-        let store = InMemoryStore::new();
-        let signing = signing_key(1);
-        let governor = signing_key(9);
-        let mut keys = registry(&[("actor-1", &signing)]);
-        keys.establish_continuity_governor(tenant(), verifying(&governor))
-            .unwrap();
-        let mut ledger = DurableEvidenceLedger::open(store.clone(), keys, tenant(), clock_at(NOW))
-            .await
-            .unwrap();
-        let (wire, sig) = signed_event_wire("event-1", "actor-1", "idem-1", "fact-1", &signing);
-        ledger.admit(default_submission(wire, sig)).await.unwrap();
-        let manifest = ledger
-            .seal_state_manifest(|bytes| encode_hex(&governor.sign(bytes).to_bytes()))
-            .await
-            .unwrap();
-        ledger.verify_state_manifest(&manifest).await.unwrap();
-
-        let other_tenant = must(TenantId::new("tenant-2"));
-        let mut other_keys = attested_keys();
-        other_keys
-            .establish_continuity_governor(other_tenant.clone(), verifying(&governor))
-            .unwrap();
-        let other = DurableEvidenceLedger::open(
-            InMemoryStore::new(),
-            other_keys,
-            other_tenant,
-            clock_at(NOW),
-        )
-        .await
-        .unwrap();
-        assert!(matches!(
-            other.verify_state_manifest(&manifest).await,
-            Err(EvidencePersistenceError::ForeignManifestRefused)
         ));
     }
 
@@ -8192,11 +7418,38 @@ mod tests {
         );
     }
 
-    fn app_consumer(purpose: &str) -> InspectionRequestor {
-        InspectionRequestor::ApplicationConsumer {
-            application_id: app(),
-            purpose: id(purpose, RegisteredPurposeId::new),
-        }
+    /// The derivation cut of the tenant `ledger` serves, opened as production opens it.
+    async fn cut_of<S: EvidenceV2Store>(
+        ledger: &DurableEvidenceLedger<S>,
+    ) -> Result<AuthenticatedDerivationCut, EvidencePersistenceError> {
+        open_authenticated_derivation_cut(&ledger.store, &ledger.keys, &ledger.tenant_id, |_| {
+            "test-signature".to_owned()
+        })
+        .await
+    }
+
+    async fn cut_holds<S: EvidenceV2Store>(
+        ledger: &DurableEvidenceLedger<S>,
+        record: &EvidenceRecordRef,
+    ) -> bool {
+        let cut = cut_of(ledger).await.unwrap();
+        cut.records
+            .iter()
+            .any(|row| row.record.record_ref() == *record)
+    }
+
+    async fn stored_roster<S: EvidenceV2Store>(
+        store: &S,
+        keys: &EvidenceKeyRegistry,
+    ) -> Result<Option<CanonicalContinuityRosterWire>, EvidencePersistenceError> {
+        let witnesses = read_journal_witnesses(store, &tenant()).await?;
+        open_continuity_roster_with_witness(
+            store,
+            keys,
+            &tenant(),
+            witnesses.latest_roster_sha256.as_deref(),
+        )
+        .await
     }
 
     /// Journal rows across every tenant these tests write under (`tenant-1` and `tenant-2`):
@@ -8610,9 +7863,7 @@ mod tests {
         ));
         assert!(ledger.is_poisoned());
         assert!(matches!(
-            ledger
-                .authorize_inspection(&app_consumer("capability-evidence"), &event_ref("event-1"))
-                .await,
+            ledger.retention_disposition(&event_ref("event-1")).await,
             Err(EvidencePersistenceError::LedgerPoisoned)
         ));
     }
@@ -8669,12 +7920,7 @@ mod tests {
             assert!(ledger.is_poisoned());
             assert_eq!(ledger.view().record_count(), 0);
             assert!(matches!(
-                ledger
-                    .authorize_inspection(
-                        &app_consumer("capability-evidence"),
-                        &event_ref("event-1")
-                    )
-                    .await,
+                ledger.retention_disposition(&event_ref("event-1")).await,
                 Err(EvidencePersistenceError::LedgerPoisoned)
             ));
 
@@ -8715,7 +7961,7 @@ mod tests {
     }
 
     /// PERSIST-04 (independent review): a second handle that rebuilt before another handle
-    /// committed an erasure (whose physical cleanup then failed) must still deny inspection and
+    /// committed an erasure (whose physical cleanup then failed) must still deny
     /// derivation access, because the erasure is durable even though this handle's cached view
     /// and the still-available payload both say otherwise.
     #[tokio::test]
@@ -8744,12 +7990,7 @@ mod tests {
             DurableEvidenceLedger::open(inner.clone(), keys.clone(), tenant(), clock_at(NOW))
                 .await
                 .unwrap();
-        assert!(
-            stale
-                .authorize_inspection(&app_consumer("capability-evidence"), &event_ref("event-1"))
-                .await
-                .is_ok()
-        );
+        assert!(cut_holds(&stale, &event_ref("event-1")).await);
 
         let (twire, tsig) = signed_transition_wire(
             "transition-erase",
@@ -8782,20 +8023,7 @@ mod tests {
             stale.view().status(&event_ref("event-1")),
             Some(LifecycleStatus::Active)
         );
-        assert!(matches!(
-            stale
-                .authorize_inspection(&app_consumer("capability-evidence"), &event_ref("event-1"))
-                .await,
-            Err(EvidencePersistenceError::InspectionRefused)
-        ));
-        assert!(
-            stale
-                .derivation_records()
-                .await
-                .unwrap()
-                .iter()
-                .all(|record| record.record.record_ref() != event_ref("event-1"))
-        );
+        assert!(!cut_holds(&stale, &event_ref("event-1")).await);
     }
 
     #[tokio::test]
@@ -8814,12 +8042,7 @@ mod tests {
         let (wire, sig) = signed_event_wire("event-1", "actor-1", "idem-1", "fact-1", &signing);
         let digest = wire.content_digest.clone();
         ledger.admit(default_submission(wire, sig)).await.unwrap();
-        assert!(
-            ledger
-                .authorize_inspection(&app_consumer("capability-evidence"), &event_ref("event-1"))
-                .await
-                .is_ok()
-        );
+        assert!(cut_holds(&ledger, &event_ref("event-1")).await);
         let (twire, tsig) = signed_transition_wire(
             "transition-erase",
             "actor-2",
@@ -8852,20 +8075,7 @@ mod tests {
                 .payload,
             EvidencePayload::Available { .. }
         ));
-        assert!(matches!(
-            ledger
-                .authorize_inspection(&app_consumer("capability-evidence"), &event_ref("event-1"))
-                .await,
-            Err(EvidencePersistenceError::InspectionRefused)
-        ));
-        assert!(
-            ledger
-                .derivation_records()
-                .await
-                .unwrap()
-                .iter()
-                .all(|record| record.record.record_ref() != event_ref("event-1"))
-        );
+        assert!(!cut_holds(&ledger, &event_ref("event-1")).await);
         assert!(matches!(
             inner
                 .get_evidence_record("tenant-1", "typed-interaction-event", "event-1")
@@ -8929,12 +8139,7 @@ mod tests {
                 .unwrap(),
             LifecycleStatus::Erased
         );
-        assert!(matches!(
-            healthy
-                .authorize_inspection(&app_consumer("capability-evidence"), &event_ref("event-1"))
-                .await,
-            Err(EvidencePersistenceError::InspectionRefused)
-        ));
+        assert!(!cut_holds(&healthy, &event_ref("event-1")).await);
     }
 
     #[tokio::test]
@@ -8946,7 +8151,6 @@ mod tests {
         let mut keys = registry(&[("actor-1", &signing), ("actor-2", &eraser)]);
         keys.establish_continuity_governor(tenant(), verifying(&governor))
             .unwrap();
-        let sign = |bytes: &[u8]| encode_hex(&governor.sign(bytes).to_bytes());
         let faulty = FaultInjectedStore {
             fail_erasure: true,
             ..FaultInjectedStore::new(inner.clone())
@@ -8957,8 +8161,7 @@ mod tests {
         let (wire, sig) = signed_event_wire("event-1", "actor-1", "idem-1", "fact-1", &signing);
         let digest = wire.content_digest.clone();
         ledger.admit(default_submission(wire, sig)).await.unwrap();
-        let pre = ledger.seal_state_manifest(&sign).await.unwrap();
-        ledger.verify_state_manifest(&pre).await.unwrap();
+        let pre = cut_of(&ledger).await.unwrap().manifest_digest;
         let (twire, tsig) = signed_transition_wire(
             "transition-erase",
             "actor-2",
@@ -8971,40 +8174,26 @@ mod tests {
         let _ = ledger
             .submit_transition(transition_submission(twire, tsig))
             .await;
-        let pending = ledger.seal_state_manifest(&sign).await.unwrap();
-        ledger.verify_state_manifest(&pending).await.unwrap();
+        let pending = cut_of(&ledger).await.unwrap().manifest_digest;
 
         let completed =
             DurableEvidenceLedger::open(inner.clone(), keys.clone(), tenant(), clock_at(NOW))
                 .await
                 .unwrap();
-        assert!(matches!(
-            completed.verify_state_manifest(&pending).await,
-            Err(EvidencePersistenceError::StaleSnapshotRefused)
-        ));
-        assert!(matches!(
-            completed.verify_state_manifest(&pre).await,
-            Err(EvidencePersistenceError::StaleSnapshotRefused)
-        ));
-        let post = completed.seal_state_manifest(&sign).await.unwrap();
-        completed.verify_state_manifest(&post).await.unwrap();
+        let post = cut_of(&completed).await.unwrap().manifest_digest;
+        assert_ne!(post, pending);
+        assert_ne!(post, pre);
 
         let tampered = FaultInjectedStore {
             tamper_listed_tombstone_sha256: true,
             ..FaultInjectedStore::new(inner.clone())
         };
-        let tampered_ledger =
-            DurableEvidenceLedger::open(inner.clone(), keys.clone(), tenant(), clock_at(NOW))
-                .await
-                .unwrap();
-        let sealed = tampered_ledger.seal_state_manifest(&sign).await.unwrap();
-        match DurableEvidenceLedger::open(tampered, keys.clone(), tenant(), clock_at(NOW)).await {
-            Ok(viewing) => {
-                assert!(matches!(
-                    viewing.verify_state_manifest(&sealed).await,
-                    Err(EvidencePersistenceError::StaleSnapshotRefused)
-                ));
-            }
+        match open_authenticated_derivation_cut(&tampered, &keys, &tenant(), |_| {
+            "test-signature".to_owned()
+        })
+        .await
+        {
+            Ok(cut) => assert_ne!(cut.manifest_digest, post),
             Err(EvidencePersistenceError::CorruptLedger { reason }) => {
                 assert!(
                     reason.contains("witness") || reason.contains("tombstone"),
@@ -9037,12 +8226,11 @@ mod tests {
                 ledger.admit(default_submission(wire, sig)).await.unwrap();
             }
         }
-        let left_bytes = left.seal_state_manifest(&sign).await.unwrap();
-        let right_bytes = right.seal_state_manifest(&sign).await.unwrap();
-        let left_manifest: EvidenceStateManifest = serde_json::from_slice(&left_bytes).unwrap();
-        let right_manifest: EvidenceStateManifest = serde_json::from_slice(&right_bytes).unwrap();
-        assert_eq!(left_manifest.state_digest, right_manifest.state_digest);
-        assert_eq!(left_manifest.record_count, right_manifest.record_count);
+        // The digest is independent of the order the records were admitted in.
+        assert_eq!(
+            cut_of(&left).await.unwrap().manifest_digest,
+            cut_of(&right).await.unwrap().manifest_digest
+        );
 
         let (roster, roster_sig) = signed_roster_wire(
             1,
@@ -9056,10 +8244,11 @@ mod tests {
         publish_continuity_roster(&inner, &keys, roster, &roster_sig)
             .await
             .unwrap();
-        completed
-            .verify_state_manifest(&post)
-            .await
-            .expect("unrelated journal traffic must not stale an exact evidence digest");
+        assert_eq!(
+            cut_of(&completed).await.unwrap().manifest_digest,
+            post,
+            "a roster is not evidence: publishing one must not change the digest"
+        );
     }
 
     /// Tenancy: identical local IDs under a different tenant are a disjoint partition, not a
@@ -9157,14 +8346,13 @@ mod tests {
 
     /// Tenancy: two partitions share one gapless journal. A tenant-2 ledger rebuilt over a store
     /// holding tenant-1 rows sees an empty partition (tenant-1 events are counted for sequence
-    /// but never witnessed), and a tenant-1 manifest sealed before the tenant-2 admission keeps
-    /// its own counts, digest, and high water — foreign events neither stale nor contaminate it.
+    /// but never witnessed), and a tenant-1 cut keeps its manifest digest across the
+    /// tenant-2 admission.
     #[tokio::test]
     async fn tenant_partitions_rebuild_independently_under_one_journal() {
         let store = InMemoryStore::new();
         let signing = signing_key(1);
         let other = signing_key(2);
-        let governor = signing_key(9);
         let mut keys = registry(&[("actor-1", &signing)]);
         keys.establish_signer(
             must(TenantId::new("tenant-2")),
@@ -9172,8 +8360,6 @@ mod tests {
             verifying(&other),
         )
         .unwrap();
-        keys.establish_continuity_governor(tenant(), verifying(&governor))
-            .unwrap();
 
         let mut ledger_a =
             DurableEvidenceLedger::open(store.clone(), keys.clone(), tenant(), clock_at(NOW))
@@ -9185,9 +8371,7 @@ mod tests {
             .await
             .unwrap();
 
-        // The manifest seals exactly this tenant's partition coordinates.
-        let sign = |bytes: &[u8]| encode_hex(&governor.sign(bytes).to_bytes());
-        let manifest_a = ledger_a.seal_state_manifest(&sign).await.unwrap();
+        let digest_a = cut_of(&ledger_a).await.unwrap().manifest_digest;
 
         // A tenant-2 ledger opened over the same store rebuilds to an empty partition: the
         // tenant-1 journal events are never witnessed.
@@ -9224,16 +8408,15 @@ mod tests {
             1
         );
 
-        // The earlier tenant-1 manifest still verifies: its coordinates and digest are scoped
-        // to tenant-1's partition, so the foreign event can neither stale nor contaminate it.
         let reopened_a = DurableEvidenceLedger::open(store.clone(), keys, tenant(), clock_at(NOW))
             .await
             .unwrap();
         assert_eq!(reopened_a.view().record_count(), 1);
-        reopened_a
-            .verify_state_manifest(&manifest_a)
-            .await
-            .expect("tenant-1 manifest stays exact across foreign journal events");
+        assert_eq!(
+            cut_of(&reopened_a).await.unwrap().manifest_digest,
+            digest_a,
+            "the digest is scoped to tenant-1's partition"
+        );
     }
 
     /// PERSIST-09 (independent review): the attestation key must be a service-held secret. A
@@ -9619,7 +8802,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn post_open_metadata_tamper_refuses_authorize_inspection() {
+    async fn post_open_authority_tamper_refuses_the_derivation_cut() {
         let store = InMemoryStore::new();
         let signing = signing_key(1);
         let keys = registry(&[("actor-1", &signing)]);
@@ -9641,9 +8824,7 @@ mod tests {
             .unwrap();
 
         assert!(matches!(
-            ledger
-                .authorize_inspection(&app_consumer("attacker-purpose"), &event_ref("event-1"))
-                .await,
+            cut_of(&ledger).await,
             Err(EvidencePersistenceError::CorruptLedger { .. })
         ));
     }
@@ -9676,7 +8857,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn post_open_transition_tamper_refuses_authorize_inspection() {
+    async fn post_open_transition_tamper_refuses_the_derivation_cut() {
         let inner = InMemoryStore::new();
         let signing = signing_key(1);
         let transition_signing = signing_key(2);
@@ -9708,15 +8889,13 @@ mod tests {
 
         tamper.store(true, Ordering::SeqCst);
         assert!(matches!(
-            ledger
-                .authorize_inspection(&app_consumer("capability-evidence"), &event_ref("event-1"))
-                .await,
+            cut_of(&ledger).await,
             Err(EvidencePersistenceError::CorruptLedger { .. })
         ));
     }
 
     #[tokio::test]
-    async fn post_open_metadata_tamper_refuses_derivation_records() {
+    async fn post_open_ingestion_time_tamper_refuses_the_derivation_cut() {
         let store = InMemoryStore::new();
         let signing = signing_key(1);
         let keys = registry(&[("actor-1", &signing)]);
@@ -9737,7 +8916,7 @@ mod tests {
             .unwrap();
 
         assert!(matches!(
-            ledger.derivation_records().await,
+            cut_of(&ledger).await,
             Err(EvidencePersistenceError::CorruptLedger { .. })
         ));
     }
@@ -9777,40 +8956,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn manifest_collection_retries_across_cooperative_writer_revision() {
-        let (reader, mut writer, interleave, signing) = interleaved_reader_fixture().await;
-        let read = tokio::spawn(async move {
-            reader
-                .seal_state_manifest(|_| "test-signature".to_owned())
-                .await
-        });
-        while interleave.stage.load(Ordering::SeqCst) == 0 {
-            tokio::task::yield_now().await;
-        }
-        let (wire, sig) = signed_event_wire("event-2", "actor-1", "idem-2", "fact-2", &signing);
-        writer.admit(default_submission(wire, sig)).await.unwrap();
-        interleave.stage.store(2, Ordering::SeqCst);
-        let bytes = read.await.unwrap().unwrap();
-        let manifest: EvidenceStateManifest = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(manifest.record_count, 2);
-        assert_eq!(manifest.tenant_evidence_revision, 2);
-        assert!(interleave.list_calls.load(Ordering::SeqCst) >= 2);
-    }
-
-    #[tokio::test]
     async fn derivation_retries_across_cooperative_writer_revision() {
         let (reader, mut writer, interleave, signing) = interleaved_reader_fixture().await;
-        let read = tokio::spawn(async move { reader.derivation_records().await });
+        let read = tokio::spawn(async move { cut_of(&reader).await });
         while interleave.stage.load(Ordering::SeqCst) == 0 {
             tokio::task::yield_now().await;
         }
         let (wire, sig) = signed_event_wire("event-2", "actor-1", "idem-2", "fact-2", &signing);
         writer.admit(default_submission(wire, sig)).await.unwrap();
         interleave.stage.store(2, Ordering::SeqCst);
-        let records = read.await.unwrap().unwrap();
-        assert_eq!(records.len(), 2);
+        let cut = read.await.unwrap().unwrap();
+        assert_eq!(cut.tenant_evidence_revision, 2);
+        assert_eq!(cut.records.len(), 2);
         assert!(
-            records
+            cut.records
                 .iter()
                 .any(|record| record.record.record_ref() == event_ref("event-2"))
         );
@@ -9818,7 +8977,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn open_authenticated_derivation_cut_matches_ledger_derivation_and_manifest() {
+    async fn open_authenticated_derivation_cut_reads_records_and_roster() {
         let store = InMemoryStore::new();
         let signing = signing_key(1);
         let governor = signing_key(9);
@@ -9849,19 +9008,9 @@ mod tests {
         })
         .await
         .unwrap();
-        let expected_records = ledger.derivation_records().await.unwrap();
-        assert_eq!(cut.records.len(), expected_records.len());
-        assert_eq!(
-            cut.records[0].record.record_ref(),
-            expected_records[0].record.record_ref()
-        );
+        assert_eq!(cut.records.len(), 1);
+        assert_eq!(cut.records[0].record.record_ref(), event_ref("event-1"));
         assert_eq!(cut.roster, Some(roster_wire));
-        let manifest_bytes = ledger
-            .seal_state_manifest(|bytes| encode_hex(&governor.sign(bytes).to_bytes()))
-            .await
-            .unwrap();
-        assert_eq!(cut.manifest_digest, sha256_hex(&manifest_bytes));
-        ledger.verify_state_manifest(&manifest_bytes).await.unwrap();
     }
 
     #[tokio::test]

@@ -21,8 +21,7 @@ use crate::{
     },
     evidence_persistence::{
         AuthenticatedDerivationCut, CanonicalContinuityRosterWire, DerivationLedgerRecord,
-        DurableEvidenceLedger, EvidencePersistenceError, PersistedRecord, ProvenanceChannel,
-        derivation_control_group_id,
+        EvidencePersistenceError, PersistedRecord, ProvenanceChannel, derivation_control_group_id,
     },
 };
 
@@ -389,37 +388,7 @@ pub enum ReliabilityDerivationError {
     Serialization(String),
 }
 
-/// Derive an in-memory snapshot from authenticated durable evidence and a current signed state
-/// manifest. The ledger is read only; no result is written back.
-pub async fn derive_reliability_snapshot<S: Store>(
-    ledger: &DurableEvidenceLedger<S>,
-    manifest_bytes: &[u8],
-    application: &ApplicationId,
-    parameters: PassportDerivationParameterSet,
-    input: ReliabilityDerivationInput,
-) -> Result<ReliabilitySnapshot, ReliabilityDerivationError> {
-    let parameters = PassportDerivationParameterSet::admit(parameters)?;
-    ledger.verify_state_manifest(manifest_bytes).await?;
-    let records = ledger.derivation_records().await?;
-    let roster = ledger
-        .derivation_continuity_roster()
-        .await?
-        .ok_or(ReliabilityDerivationError::MissingLineage)?;
-    let snapshot = derive_from_cut(
-        &records,
-        &roster,
-        digest_bytes(manifest_bytes),
-        application,
-        parameters,
-        input,
-    )?;
-    // Close the read window: a cooperative write after the first manifest check must make this
-    // run stale rather than letting records from two durable cuts share one lineage claim.
-    ledger.verify_state_manifest(manifest_bytes).await?;
-    Ok(snapshot)
-}
-
-/// Derive an in-memory snapshot directly from an already-authenticated derivation cut.
+/// Derive an in-memory snapshot from an already-authenticated derivation cut.
 pub(crate) fn derive_reliability_snapshot_from_cut(
     cut: &AuthenticatedDerivationCut,
     application: &ApplicationId,
@@ -439,37 +408,6 @@ pub(crate) fn derive_reliability_snapshot_from_cut(
         parameters,
         input,
     )
-}
-
-/// Verify byte-for-byte replay from the snapshot's declared inputs under current durable truth.
-/// `parameters` is the governed set for the workload; the snapshot's embedded set is
-/// authenticated against it before any durable read.
-pub async fn verify_snapshot<S: Store>(
-    ledger: &DurableEvidenceLedger<S>,
-    manifest_bytes: &[u8],
-    application: &ApplicationId,
-    snapshot: &ReliabilitySnapshot,
-    parameters: &PassportDerivationParameterSet,
-) -> Result<(), ReliabilityDerivationError> {
-    if !snapshot_shape_ok(snapshot, parameters) {
-        return Err(ReliabilityDerivationError::SnapshotReplayMismatch);
-    }
-    ledger.verify_state_manifest(manifest_bytes).await?;
-    let records = ledger.derivation_records().await?;
-    let roster = ledger
-        .derivation_continuity_roster()
-        .await?
-        .ok_or(ReliabilityDerivationError::MissingLineage)?;
-    verify_snapshot_from_cut(
-        &records,
-        &roster,
-        digest_bytes(manifest_bytes),
-        application,
-        snapshot,
-        parameters,
-    )?;
-    ledger.verify_state_manifest(manifest_bytes).await?;
-    Ok(())
 }
 
 /// Cheap, durable-independent shape check: schema, outer digest, and the embedded parameter
@@ -495,6 +433,8 @@ fn snapshot_shape_ok(
         .unwrap_or(false)
 }
 
+/// Verify byte-for-byte replay of the snapshot's declared inputs over one cut. `parameters` is
+/// the governed set for the workload; the snapshot's embedded set is checked against it first.
 pub(crate) fn verify_snapshot_from_cut(
     records: &[DerivationLedgerRecord],
     roster: &CanonicalContinuityRosterWire,

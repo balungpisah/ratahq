@@ -1236,13 +1236,6 @@ impl UnifiedEvidenceLedger {
         Ok(next)
     }
 
-    /// Distinct upstream dependencies among admitted records. Copied deliveries sharing one
-    /// upstream fact collapse to one dependency, so duplicate and copied delivery can never
-    /// multiply influence.
-    pub fn distinct_dependency_count(&self) -> usize {
-        self.dependencies.len()
-    }
-
     pub fn status(&self, record: &EvidenceRecordRef) -> Option<LifecycleStatus> {
         self.records.get(record).map(|state| state.status)
     }
@@ -2005,14 +1998,14 @@ mod tests {
             must(ledger.deliver_event(duplicate, NOW)),
             DeliveryOutcome::DuplicateDelivery
         );
-        assert_eq!(ledger.distinct_dependency_count(), 1);
+        assert_eq!(ledger.dependencies.len(), 1);
 
         let distinct = event_wire("event-2", "actor-2", "delivery-5", "fact-2");
         assert_eq!(
             must(ledger.deliver_event(distinct, NOW)),
             DeliveryOutcome::Accepted
         );
-        assert_eq!(ledger.distinct_dependency_count(), 2);
+        assert_eq!(ledger.dependencies.len(), 2);
     }
 
     #[test]
@@ -3058,7 +3051,7 @@ mod tests {
             ),
             NOW,
         ));
-        let dependencies_before = ledger.distinct_dependency_count();
+        let dependencies_before = ledger.dependencies.len();
 
         // A byte-identical redelivery of the consumed withdrawal is an idempotent no-op: it
         // reports the record's unchanged status and never re-runs the transition.
@@ -3067,7 +3060,7 @@ mod tests {
             LifecycleStatus::Active
         );
         assert_eq!(ledger.status(&event_ref), Some(LifecycleStatus::Active));
-        assert_eq!(ledger.distinct_dependency_count(), dependencies_before);
+        assert_eq!(ledger.dependencies.len(), dependencies_before);
     }
 
     #[test]
@@ -3093,7 +3086,7 @@ mod tests {
             must(ledger.deliver_event(wire.clone(), NOW)),
             DeliveryOutcome::DuplicateDelivery
         );
-        assert_eq!(ledger.distinct_dependency_count(), 1);
+        assert_eq!(ledger.dependencies.len(), 1);
 
         // Same tuple, different content: fail-closed conflict.
         let conflicting = event_wire("event-2", "actor-1", "delivery-1", "fact-2");
