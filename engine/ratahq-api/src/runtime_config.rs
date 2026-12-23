@@ -371,7 +371,7 @@ fn load(config_path: &Path, database_url: String) -> Result<LoadedRuntime, Runti
     validate_config(&config)?;
 
     let custody_bytes = read_verified(&config.custody_bundle, CUSTODY_MAX_BYTES, "custody bundle")?;
-    let custody = parse_json(&custody_bytes, "custody bundle")?;
+    let custody: CustodyBundle = parse_json(&custody_bytes, "custody bundle")?;
     let genesis_bytes = read_verified_genesis(&config.genesis_plan)?;
     let genesis_plan: GenesisRegistryPlan = parse_json(&genesis_bytes, "genesis plan")?;
     let bootstrap_bytes = read_verified(
@@ -379,12 +379,12 @@ fn load(config_path: &Path, database_url: String) -> Result<LoadedRuntime, Runti
         BOOTSTRAP_MAX_BYTES,
         "management bootstrap",
     )?;
-    let management: ManagementBootstrap = parse_json(&bootstrap_bytes, "management bootstrap")?;
-    let adjudication_bootstrap: Vec<InitialAdjudicationAuthority> = management
-        .adjudicators
-        .into_iter()
-        .map(InitialAdjudicationAuthority::from)
-        .collect();
+    let mut management: ManagementBootstrap = parse_json(&bootstrap_bytes, "management bootstrap")?;
+    let adjudication_bootstrap: Vec<InitialAdjudicationAuthority> =
+        std::mem::take(&mut management.adjudicators)
+            .into_iter()
+            .map(InitialAdjudicationAuthority::from)
+            .collect();
     if management.approved_packages.is_empty()
         || management.approved_packages.len() > MAX_APPROVED_ONBOARDING_PACKAGES
     {

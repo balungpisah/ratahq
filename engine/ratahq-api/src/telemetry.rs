@@ -13,7 +13,7 @@ use std::{
         LazyLock, Mutex,
         atomic::{AtomicI64, AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use axum::{
@@ -78,6 +78,12 @@ impl ProviderKeyRefreshOutcome {
             Self::Failed => "failed",
         }
     }
+}
+
+fn unix_seconds_f64() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0.0, |duration| duration.as_secs_f64())
 }
 
 #[derive(Default)]
