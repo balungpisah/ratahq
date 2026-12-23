@@ -669,7 +669,7 @@ impl PostgresStore {
         let head_bytes: Arc<[u8]> = commit.head.snapshot_bytes.as_slice().into();
         let head_digest = bytes_sha256(&head_bytes);
         let recorded_at = now_unix_seconds()?;
-        self.in_serializable_transaction_retrying_alone(Some(RETRY_LOCK), move |connection| {
+        self.in_serializable_transaction(RETRY_LOCK, move |connection| {
             let operator = operator.clone();
             let head_bytes = Arc::clone(&head_bytes);
             let head_digest = head_digest.clone();

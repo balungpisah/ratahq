@@ -125,7 +125,14 @@ impl From<StoreError> for AttemptError {
 
 impl PostgresStore {
     /// Run one attempt inside a `SERIALIZABLE` transaction, retrying the complete attempt on
-    /// a retryable SQLSTATE up to [`MAX_TRANSACTION_ATTEMPTS`] times.
+    /// a retryable SQLSTATE up to [`MAX_TRANSACTION_ATTEMPTS`] times. A retry first runs
+    /// `retry_lock`, a `LOCK TABLE` statement that excludes every other transaction of the same
+    /// kind.
+    ///
+    /// Concurrent attempts can abort each other on every round, so waiting alone does not
+    /// guarantee that one gets through. `LOCK TABLE` takes no snapshot: the retry's snapshot is
+    /// taken after the others have ended, and none of them can commit until it has. The lock ends
+    /// with the transaction, and waiting for it is bounded by the session `lock_timeout`.
     ///
     /// A driver failure is classified by where it happened. Before `COMMIT` is sent (pool
     /// acquisition, `BEGIN`, any statement in the attempt) the transaction cannot have
@@ -134,26 +141,7 @@ impl PostgresStore {
     /// failure while awaiting `COMMIT` stays the ambiguous [`StoreError::Backend`].
     pub(crate) async fn in_serializable_transaction<T, F>(
         &self,
-        attempt: F,
-    ) -> Result<T, StoreError>
-    where
-        F: FnMut(&mut PgConnection) -> AttemptFuture<'_, T> + Send,
-        T: Send,
-    {
-        self.in_serializable_transaction_retrying_alone(None, attempt)
-            .await
-    }
-
-    /// [`Self::in_serializable_transaction`], where a retry first runs `retry_lock`, a
-    /// `LOCK TABLE` statement that excludes every other transaction of the same kind.
-    ///
-    /// Concurrent attempts can abort each other on every round, so waiting alone does not
-    /// guarantee that one gets through. `LOCK TABLE` takes no snapshot: the retry's snapshot is
-    /// taken after the others have ended, and none of them can commit until it has. The lock ends
-    /// with the transaction, and waiting for it is bounded by the session `lock_timeout`.
-    pub(crate) async fn in_serializable_transaction_retrying_alone<T, F>(
-        &self,
-        retry_lock: Option<&'static str>,
+        retry_lock: &'static str,
         mut attempt: F,
     ) -> Result<T, StoreError>
     where
@@ -163,7 +151,7 @@ impl PostgresStore {
         let mut attempts: u32 = 0;
         loop {
             attempts += 1;
-            let lock = retry_lock.filter(|_| attempts > 1);
+            let lock = (attempts > 1).then_some(retry_lock);
             match self.try_once(lock, &mut attempt).await {
                 Ok(value) => return Ok(value),
                 // A refusal is a decided outcome of the domain contract (conflict, refused
