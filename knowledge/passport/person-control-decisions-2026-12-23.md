@@ -59,7 +59,7 @@ Products are told this before they join. A fact already sent as staying in its o
 **No reviewer is named yet.** Tests use a made-up one. The person's dispute action stays closed until the owner names a person.
 
 - **Replaces:** the contract rule that an appeal by another member lifts a dispute. It also narrows [dispute due process](../evidence/dispute-due-process.md) and the [claim lifecycle](../evidence/claim-lifecycle.md): interim treatment was proportional to the risk in each case, and now every disputed fact is set aside. Setting it aside is still not a finding of error.
-- **Not settled:** today a product can also correct or withdraw its own disputed record, and another member can revoke or erase one. None of these makes the disputed fact count again. The decision does not say whether they stay.
+- **Not settled:** today a product can also correct or withdraw its own disputed record, and another member can revoke or erase one. The decision does not say whether they stay.
 - **Today:** a disputed record stops counting at once and the opinion reports the number left out. There is no limit, no deadline, and no reviewer. A person can contest a typed claim from their page, but not an evidence record. This decision does not close the existing typed-claim action.
 
 ## 5. Leaving erases, and coming back needs consent
