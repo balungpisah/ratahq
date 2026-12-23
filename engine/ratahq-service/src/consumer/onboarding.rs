@@ -12,8 +12,8 @@ use super::{
 };
 use crate::{
     client_auth::{
-        ClientAuthError, LifecycleExpectation, RegisteredWorkloadClient, RetentionPolicy,
-        WorkloadGrant,
+        AuthorizedWorkload, ClientAuthError, LifecycleExpectation, RegisteredWorkloadClient,
+        RetentionPolicy, WorkloadGrant,
     },
     error::ServiceError,
     service::{RataHqService, ReadCore},
@@ -792,7 +792,10 @@ impl RataHqService {
                 .client_authority_mut()
                 .disable_registered_authority(&expectation)?,
             ClientLifecycleAction::RenewAccess => {
-                let (epochs, ends_at) = self.renew_client_access(&expectation, now)?;
+                // A bearer never names its own client here, so this is the command run on the
+                // server: `prepare_operator_renewal`.
+                let own = command.client_id == manager.client_id;
+                let (epochs, ends_at) = self.renew_client_access(&expectation, own, now)?;
                 access_ends_at_unix_seconds = Some(ends_at);
                 epochs
             }
@@ -817,6 +820,7 @@ impl RataHqService {
     fn renew_client_access(
         &mut self,
         expectation: &LifecycleExpectation,
+        own: bool,
         now: u64,
     ) -> Result<(ClientStanding, u64), ServiceError> {
         self.core
@@ -833,9 +837,9 @@ impl RataHqService {
             .core
             .access_term(registration, now)
             .ok_or_else(|| renewal_refused("this client has no access"))?;
-        if self.core.registry().is_genesis_application(&application) {
+        if !own && self.core.registry().is_genesis_application(&application) {
             return Err(renewal_refused(
-                "the operator's own access ends as its setup recorded",
+                "the operator's own access is renewed only on the server",
             ));
         }
         if term.ends_at <= now {
@@ -893,11 +897,69 @@ impl ReadCore {
         let ends_at = grant_end.min(credential_end);
         Some(AccessTerm {
             ends_at,
-            // The operator's own access cannot be renewed, so nobody is asked to.
+            // An adjudicator is renewed by its startup configuration, so nobody is asked to.
             renewal_due: registration.enabled
-                && !self.registry().is_genesis_application(&application)
+                && !self
+                    .client_authority()
+                    .is_adjudication_client(&registration.client_id)
                 && ends_at > now
                 && ends_at - now <= ACCESS_RENEWAL_NOTICE_SECONDS,
+        })
+    }
+
+    /// The renewal of the operator's own access. It takes no bearer: only a command run on the
+    /// server with the deployment's configuration and custody reaches it. The target is the one
+    /// client of the operator's application that may manage other clients.
+    pub(crate) fn prepare_operator_renewal(
+        &self,
+        now: u64,
+    ) -> Result<PreparedConsumerOperation<ClientLifecycleCommand>, ServiceError> {
+        let mut operators =
+            self.client_authority()
+                .registered_clients()
+                .filter_map(|registration| {
+                    let grant = self.client_authority().grant(&registration.client_id)?;
+                    let application =
+                        ApplicationId::new(registration.application_id.clone()).ok()?;
+                    (self.registry().is_genesis_application(&application)
+                        && grant.scopes.iter().any(|scope| scope == MANAGEMENT_SCOPE))
+                    .then_some((registration, grant))
+                });
+        let (Some((registration, grant)), None) = (operators.next(), operators.next()) else {
+            return Err(renewal_refused(
+                "this deployment has no single operator client; start the service once first",
+            ));
+        };
+        let command = ClientLifecycleCommand {
+            // One key for each end and second: a second run is refused by the renewal rule.
+            idempotency_key: format!("operator-access-renewal-{}-{now}", grant.expires_at),
+            client_id: registration.client_id.clone(),
+            expected_client_epoch: registration.client_epoch,
+            expected_key_epoch: registration.key_epoch,
+            expected_grant_epoch: grant.grant_epoch,
+            created_at_unix_seconds: now,
+            action: ClientLifecycleAction::RenewAccess,
+        };
+        check_command(&command.idempotency_key, &command)?;
+        let intent = ConsumerOperationIntent::new(
+            AuthorizedWorkload {
+                client_id: registration.client_id.clone(),
+                workload_id: registration.workload_id.clone(),
+                application_id: registration.application_id.clone(),
+                tenant_id: registration.tenant_id.clone(),
+                environment: registration.environment.clone(),
+                audience: grant.audience.clone(),
+                purpose: grant.purpose.clone(),
+                scope: MANAGEMENT_SCOPE.to_owned(),
+            },
+            ClientLifecycleResult::OPERATION_KIND,
+            &command.idempotency_key,
+            fingerprint(&command)?,
+        );
+        Ok(PreparedConsumerOperation {
+            command,
+            intent,
+            replay_fingerprint: None,
         })
     }
 

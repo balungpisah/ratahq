@@ -594,6 +594,26 @@ async fn renew(world: &World, key: &str) -> (StatusCode, HeaderMap, Value) {
     post(world, &operator, &path, &format!("renew-{key}"), body).await
 }
 
+/// The operator is warned about its own access, then renews it with the command on the server.
+async fn renew_operator(world: &World) -> Result<(), String> {
+    let at = world.clock.load(Ordering::SeqCst);
+    let operator = client_token(world, MANAGEMENT_CLIENT, "management-http-key", 11).await?;
+    let listed = get(world, &operator, "/api/v1/management/clients").await;
+    let own = listed.2["clients"]
+        .as_array()
+        .and_then(|rows| {
+            rows.iter()
+                .find(|row| row["client_id"] == MANAGEMENT_CLIENT)
+        })
+        .unwrap_or_else(|| panic!("{}", listed.2));
+    if own["renewal_due"] != true {
+        return Err("the operator is not warned".to_owned());
+    }
+    let mut service = world.service.lock().await;
+    let renewed = service.renew_operator_access(at).await;
+    renewed.map(|_| ()).map_err(|refused| refused.to_string())
+}
+
 /// A sign-in to RataHQ itself, through no product, by whoever is at the provider now.
 async fn ratahq_sign_in(world: &World) -> Seen {
     let body = json!({"application": "ratahq", "route": ROUTE});
@@ -832,25 +852,27 @@ async fn walk() -> BTreeMap<&'static str, Seen> {
     let kept = get(&world, &toko, "/api/v1/access").await;
     assert_eq!(kept.0, StatusCode::OK, "{}", kept.2);
     assert_eq!(access_warnings(&world).await, (false, false));
+    renew_operator(&world).await.unwrap();
     advance(&world, 56 * day);
     assert!(TOKO.token(&world).await.is_ok(), "the second year");
     // Access that nobody renewed still ends after its year.
     assert_eq!(ANTAR.token(&world).await.unwrap_err(), "401 invalid-client");
-    // The next renewal is due in the second year, when the operator's own year is over.
+    // It carries on year after year: the operator's own access is renewed on the server, so
+    // there is always an operator to approve TokoContoh's next year.
     advance(&world, 251 * day);
-    let toko = TOKO.token(&world).await.unwrap();
-    let due = get(&world, &toko, "/api/v1/access").await;
-    assert_eq!(due.2["result"]["renewal_due"], true, "{}", due.2);
-    let operator = client_token(&world, MANAGEMENT_CLIENT, "management-http-key", 11).await;
-    steps.insert(
-        "18",
-        match operator {
-            Ok(_) => Seen::Works,
-            Err(why) => Seen::Refused(format!(
-                "renewed once, then the operator is refused ({why})"
-            )),
-        },
-    );
+    let mut later_years = Seen::Works;
+    for year in 2..=5 {
+        assert_eq!(access_warnings(&world).await, (true, true), "year {year}");
+        if let Err(why) = renew_operator(&world).await {
+            later_years = Seen::Refused(format!("the operator's year {year}: {why}"));
+            break;
+        }
+        let (status, _, renewed) = renew(&world, &format!("year-{year}")).await;
+        assert_eq!(status, StatusCode::OK, "year {year}: {renewed}");
+        assert_eq!(access_warnings(&world).await, (false, false), "year {year}");
+        advance(&world, 310 * day);
+    }
+    steps.insert("18", later_years);
     steps
 }
 

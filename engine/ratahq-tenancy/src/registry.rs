@@ -739,8 +739,8 @@ impl ApplicationRegistry {
 
     // -- renewal -------------------------------------------------------------------------
 
-    /// Extend the active credential of one Active or Restricted application. The genesis
-    /// application keeps the exact expiry its approved plan recorded.
+    /// Extend the active credential of one Active or Restricted application. The recorded genesis
+    /// plan keeps the end it was approved with; only the live credential moves.
     pub fn renew_credential(
         &mut self,
         application: &ApplicationId,
@@ -749,11 +749,6 @@ impl ApplicationRegistry {
     ) -> Result<(), TenancyError> {
         self.command(|registry| {
             let refused = |detail: String| TenancyError::CredentialExpiryInvalid { detail };
-            if registry.is_genesis_application(application) {
-                return Err(refused(format!(
-                    "genesis application {application} keeps its planned credential expiry"
-                )));
-            }
             match registry.lifecycle_state(application) {
                 Some(ApplicationLifecycleState::Active | ApplicationLifecycleState::Restricted) => {
                     registry.credentials.extend_active(application, now, until)
@@ -1104,11 +1099,18 @@ impl RegistryView<'_> {
                 if !initial_epoch.is_some_and(|epoch| {
                     epoch.reference() == disposition.plan().initial_credential()
                         && epoch.environment() == planned_application.environment()
-                        && epoch.expires_at() == disposition.plan().credential_expires_at()
+                        // Renewals move the live end later; it never comes before the planned one.
+                        && match (
+                            epoch.expires_at(),
+                            disposition.plan().credential_expires_at(),
+                        ) {
+                            (Some(live), Some(planned)) => live >= planned,
+                            (live, planned) => live == planned,
+                        }
                 }) {
                     return Err(TenancyError::RestoreRevalidationFailed {
                         detail: format!(
-                            "genesis application {} does not retain its exact planned initial credential epoch",
+                            "genesis application {} does not retain its planned initial credential epoch",
                             planned_application.application()
                         ),
                     });

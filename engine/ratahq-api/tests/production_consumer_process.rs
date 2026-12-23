@@ -437,6 +437,63 @@ fn process_proves_result_retry_conflict_restart_and_recovery() {
     fixture.stop();
 }
 
+/// The operator's own access, renewed on the stopped server with the shipped command: the server
+/// starts again on the same files, serves the later end, and lists the renewal in its history.
+#[test]
+fn process_proves_the_operator_renews_its_own_access_on_the_server() {
+    let _guard = JOURNEY_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let mut fixture = Fixture::start("j9");
+    let own_access = |fixture: &Fixture, jti: &str| {
+        let manager = access_token(&fixture.manager_token(jti));
+        let path = "/api/v1/management/clients";
+        let listed = request(&fixture.address, "GET", path, Some(&manager), None).unwrap();
+        assert_eq!(listed.status, 200, "{:?}", listed.body);
+        let listed: Value = serde_json::from_slice(&listed.body).unwrap();
+        let row = listed["clients"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["client_id"] == fixture.names.management_client.as_str())
+            .unwrap();
+        let end = row["access_ends_at_unix_seconds"].as_u64().unwrap();
+        (end, row["renewal_due"].as_bool().unwrap(), manager)
+    };
+    let (first_end, due, _) = own_access(&fixture, "manager-j9-before");
+    assert_eq!((first_end, due), (fixture.now + 3_600, true));
+    fixture.stop();
+
+    let renewed = fixture.run_offline(&["operator-access", "renew"]);
+    assert!(renewed.status.success(), "{renewed:?}");
+    let receipt: Value = serde_json::from_slice(&renewed.stdout).unwrap();
+    assert_eq!(
+        receipt["client_id"],
+        fixture.names.management_client.as_str()
+    );
+    let end = receipt["access_ends_at_unix_seconds"].as_u64().unwrap();
+    assert!(end >= fixture.now + 365 * 24 * 60 * 60, "{receipt}");
+    // Renewed for a year, so it is not due again.
+    let again = fixture.run_offline(&["operator-access", "renew"]);
+    assert!(!again.status.success());
+    let detail = String::from_utf8_lossy(&again.stderr);
+    assert!(detail.contains("only in the 60 days before"), "{detail}");
+
+    fixture.spawn();
+    let (served_end, due, manager) = own_access(&fixture, "manager-j9-after");
+    assert_eq!((served_end, due), (end, false));
+    let path = "/api/v1/management/history?kind=client-renewed";
+    let page = request(&fixture.address, "GET", path, Some(&manager), None).unwrap();
+    assert_eq!(page.status, 200, "{:?}", page.body);
+    let page: Value = serde_json::from_slice(&page.body).unwrap();
+    assert!(
+        page.to_string()
+            .contains(receipt["operation_id"].as_str().unwrap()),
+        "{page}"
+    );
+    fixture.stop();
+}
+
 #[test]
 fn process_refuses_all_negative_cases_without_bypass() {
     let _guard = JOURNEY_LOCK

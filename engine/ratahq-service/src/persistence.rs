@@ -3408,6 +3408,19 @@ impl<S: Store> PersistedService<S> {
             .await
     }
 
+    /// Give the operator's own client one more year from now. Trusted seam for the
+    /// `ratahq-api operator-access renew` command: no route calls it. The rules are those of a
+    /// product's renewal: only in the last 60 days, never for ended or disabled access.
+    pub async fn renew_operator_access(
+        &mut self,
+        now: u64,
+    ) -> Result<OperationView<ClientLifecycleResult>, ServiceError> {
+        self.ensure_command_ready()?;
+        let prepared = self.service.core.prepare_operator_renewal(now)?;
+        self.commit_recovery(move |service| service.manage_client_lifecycle(prepared, now))
+            .await
+    }
+
     pub async fn submit_typed_claim(
         &mut self,
         presented_token: &str,
