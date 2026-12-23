@@ -309,7 +309,14 @@ describe('Canonical bytes and Rust vector parity', () => {
         const signedMove = canonicalEvidenceTransitionContent(moved);
         assert.ok(sent.at(-1).includes(`"content":${signedMove}`), sent.at(-1));
       }
+      // A host application may have defined this common workaround.
+      BigInt.prototype.toJSON = function toJSON() { return this.toString(); };
+      const content = { ...transition.transition.content, key_epoch: 2n ** 53n + 1n };
+      await client.submitEvidenceTransition({ content, provenance: transition.provenance });
+      const signedContent = canonicalEvidenceTransitionContent(content);
+      assert.ok(sent.at(-1).includes(`"content":${signedContent}`), sent.at(-1));
     } finally {
+      delete BigInt.prototype.toJSON;
       await server.close();
     }
   });

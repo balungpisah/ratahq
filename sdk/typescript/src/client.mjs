@@ -102,9 +102,13 @@ export function validateOrigin(input) {
   return canonical;
 }
 
-/** `JSON.stringify` replacer: a `bigint` is written as its exact JSON integer. */
-function exactInteger(_key, value) {
-  return typeof value === 'bigint' ? JSON.rawJSON(value.toString()) : value;
+/**
+ * `JSON.stringify` replacer: a `bigint` is written as its exact JSON integer. It reads the
+ * original value, not one a host's `BigInt.prototype.toJSON` already turned into a string.
+ */
+function exactInteger(key, value) {
+  const original = this[key];
+  return typeof original === 'bigint' ? JSON.rawJSON(original.toString()) : value;
 }
 
 /**
