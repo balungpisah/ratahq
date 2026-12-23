@@ -18,7 +18,10 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::*;
-use crate::consumer::{MAX_COMMAND_BODY_BYTES, MAX_IN_FLIGHT_REQUESTS};
+use crate::{
+    consumer::{MAX_COMMAND_BODY_BYTES, MAX_IN_FLIGHT_REQUESTS},
+    test_support::exported,
+};
 
 const CONSUMER_APPLICATION: &str = "application-http-consumer";
 const CONSUMER_CLIENT: &str = "client-http-consumer";
@@ -322,6 +325,55 @@ async fn record_and_transition_answer_their_exact_receipts() {
             "ingested_at_unix_seconds": NOW,
         }})
     );
+}
+
+#[tokio::test]
+async fn evidence_intake_is_counted_by_kind_and_outcome() {
+    let series = |kind: &str, outcome: &str| {
+        exported(&format!(
+            "ratahq_evidence_intake_total{{kind=\"{kind}\",outcome=\"{outcome}\"}}"
+        ))
+    };
+    let fixture = evidence_fixture().await;
+    let delivery = key("counted");
+    let record = assessment(&fixture, "counted", &delivery);
+    let before = ["accepted", "replayed", "refused"].map(|outcome| series("record", outcome));
+    for _ in 0..3 {
+        let (status, body) = post_record(&fixture, &record, &delivery).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    // Refused by the service, and refused before the handler runs.
+    let (status, _) = post_record(&fixture, &record, &key("other")).await;
+    assert!(status.is_client_error());
+    let (status, _, _) = send(
+        &fixture.app,
+        request("POST", RECORDS, "{", Some(&fixture.consumer)),
+    )
+    .await;
+    assert!(status.is_client_error());
+    assert!(series("record", "accepted") > before[0]);
+    assert!(series("record", "replayed") >= before[1] + 2);
+    assert!(series("record", "refused") >= before[2] + 2);
+
+    let before = ["accepted", "refused"].map(|outcome| series("transition", outcome));
+    let delivery = key("counted-withdraw");
+    let transition = withdrawal(
+        &fixture.members[0],
+        &json!({"kind": "assessment", "id": local("counted")}),
+        &assessment_digest(&record),
+        "counted-withdraw",
+        &delivery,
+    );
+    for (presented, accepted) in [(&key("other-withdraw"), false), (&delivery, true)] {
+        let (status, _, body) = send(
+            &fixture.app,
+            evidence_request(TRANSITIONS, &transition, &fixture.consumer, presented),
+        )
+        .await;
+        assert_eq!(status.is_success(), accepted, "{body}");
+    }
+    assert!(series("transition", "accepted") > before[0]);
+    assert!(series("transition", "refused") > before[1]);
 }
 
 #[tokio::test]

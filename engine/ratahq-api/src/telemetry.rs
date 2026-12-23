@@ -19,10 +19,13 @@ use std::{
 
 use axum::{
     body::{Body, to_bytes},
-    extract::{MatchedPath, Request},
+    extract::{MatchedPath, Request, State},
     http::{Method, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
+};
+use ratahq_telemetry::metrics::{
+    EVIDENCE_CUT_CACHE_HITS, EVIDENCE_CUT_CACHE_MISSES, STORE_SSI_RETRIES,
 };
 use serde_json::{Map, Value};
 
@@ -197,22 +200,13 @@ impl EvidenceIntakeOutcome {
     const ALL: [Self; 3] = [Self::Accepted, Self::Replayed, Self::Refused];
 }
 
-/// Closed cache outcome label for `ratahq_evidence_cut_cache_total`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum CacheOutcome {
-    Hit,
-    Miss,
-}
-
-impl CacheOutcome {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Hit => "hit",
-            Self::Miss => "miss",
+impl From<ratahq_service::DeliveryOutcome> for EvidenceIntakeOutcome {
+    fn from(outcome: ratahq_service::DeliveryOutcome) -> Self {
+        match outcome {
+            ratahq_service::DeliveryOutcome::Accepted => Self::Accepted,
+            ratahq_service::DeliveryOutcome::DuplicateDelivery => Self::Replayed,
         }
     }
-
-    const ALL: [Self; 2] = [Self::Hit, Self::Miss];
 }
 
 /// Closed trust opinion view label for `ratahq_trust_opinion_total`.
@@ -231,6 +225,15 @@ impl TrustOpinionView {
     }
 
     const ALL: [Self; 2] = [Self::Community, Self::Personal];
+}
+
+impl From<ratahq_service::TrustOpinionView> for TrustOpinionView {
+    fn from(view: ratahq_service::TrustOpinionView) -> Self {
+        match view {
+            ratahq_service::TrustOpinionView::Community => Self::Community,
+            ratahq_service::TrustOpinionView::Personal => Self::Personal,
+        }
+    }
 }
 
 /// Closed trust opinion outcome label for `ratahq_trust_opinion_total`.
@@ -269,9 +272,7 @@ pub struct Metrics {
     clock_steps_backward: AtomicU64,
     clock_steps_forward: AtomicU64,
     evidence_intake: [[AtomicU64; EvidenceIntakeOutcome::ALL.len()]; EvidenceIntakeKind::ALL.len()],
-    evidence_cut_cache: [AtomicU64; CacheOutcome::ALL.len()],
     trust_opinion: [[AtomicU64; TrustOpinionOutcome::ALL.len()]; TrustOpinionView::ALL.len()],
-    store_ssi_retries: AtomicU64,
     subject_rate_limited: AtomicU64,
     process_start_seconds: f64,
 }
@@ -285,9 +286,7 @@ impl Metrics {
             clock_steps_backward: AtomicU64::new(0),
             clock_steps_forward: AtomicU64::new(0),
             evidence_intake: Default::default(),
-            evidence_cut_cache: Default::default(),
             trust_opinion: Default::default(),
-            store_ssi_retries: AtomicU64::new(0),
             subject_rate_limited: AtomicU64::new(0),
             process_start_seconds: unix_seconds_f64(),
         }
@@ -329,16 +328,8 @@ impl Metrics {
         self.evidence_intake[kind as usize][outcome as usize].fetch_add(1, Ordering::Relaxed);
     }
 
-    pub fn record_evidence_cut_cache(&self, outcome: CacheOutcome) {
-        self.evidence_cut_cache[outcome as usize].fetch_add(1, Ordering::Relaxed);
-    }
-
     pub fn record_trust_opinion(&self, view: TrustOpinionView, outcome: TrustOpinionOutcome) {
         self.trust_opinion[view as usize][outcome as usize].fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub fn record_store_ssi_retry(&self) {
-        self.store_ssi_retries.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn record_subject_rate_limited(&self) {
@@ -470,12 +461,14 @@ impl Metrics {
             out,
             "# HELP ratahq_evidence_cut_cache_total Evidence cut cache lookups by outcome.\n# TYPE ratahq_evidence_cut_cache_total counter"
         );
-        for outcome in CacheOutcome::ALL {
-            let count = self.evidence_cut_cache[outcome as usize].load(Ordering::Relaxed);
+        for (outcome, count) in [
+            ("hit", &EVIDENCE_CUT_CACHE_HITS),
+            ("miss", &EVIDENCE_CUT_CACHE_MISSES),
+        ] {
             let _ = writeln!(
                 out,
-                "ratahq_evidence_cut_cache_total{{outcome=\"{}\"}} {count}",
-                outcome.label()
+                "ratahq_evidence_cut_cache_total{{outcome=\"{outcome}\"}} {}",
+                count.load(Ordering::Relaxed)
             );
         }
         let _ = writeln!(
@@ -497,7 +490,7 @@ impl Metrics {
         let _ = writeln!(
             out,
             "# HELP ratahq_store_ssi_retries_total PostgreSQL 40001 serialization retries.\n# TYPE ratahq_store_ssi_retries_total counter\nratahq_store_ssi_retries_total {}",
-            self.store_ssi_retries.load(Ordering::Relaxed)
+            STORE_SSI_RETRIES.load(Ordering::Relaxed)
         );
         let _ = writeln!(
             out,
@@ -586,6 +579,20 @@ pub async fn observe_request(request: Request, next: Next) -> Response {
             ),
         ],
     );
+    response
+}
+
+/// Counts evidence intake requests refused with a client error, including those refused before
+/// the handler runs. The handlers count accepted and replayed writes; a server error is neither.
+pub async fn count_evidence_refusal(
+    State(kind): State<EvidenceIntakeKind>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let response = next.run(request).await;
+    if response.status().is_client_error() {
+        metrics().record_evidence_intake(kind, EvidenceIntakeOutcome::Refused);
+    }
     response
 }
 
@@ -776,12 +783,8 @@ mod tests {
             EvidenceIntakeKind::Transition,
             EvidenceIntakeOutcome::Refused,
         );
-        registry.record_evidence_cut_cache(CacheOutcome::Hit);
-        registry.record_evidence_cut_cache(CacheOutcome::Miss);
-        registry.record_evidence_cut_cache(CacheOutcome::Miss);
         registry.record_trust_opinion(TrustOpinionView::Community, TrustOpinionOutcome::Abstained);
         registry.record_trust_opinion(TrustOpinionView::Personal, TrustOpinionOutcome::Computed);
-        registry.record_store_ssi_retry();
         registry.record_subject_rate_limited();
         registry.record_subject_rate_limited();
 
@@ -795,8 +798,9 @@ mod tests {
                 "ratahq_evidence_intake_total{kind=\"transition\",outcome=\"refused\"} 1"
             )
         );
-        assert!(rendered.contains("ratahq_evidence_cut_cache_total{outcome=\"hit\"} 1"));
-        assert!(rendered.contains("ratahq_evidence_cut_cache_total{outcome=\"miss\"} 2"));
+        // Process-wide counters: other tests in this binary may move them.
+        assert!(rendered.contains("ratahq_evidence_cut_cache_total{outcome=\"hit\"} "));
+        assert!(rendered.contains("ratahq_evidence_cut_cache_total{outcome=\"miss\"} "));
         assert!(
             rendered
                 .contains("ratahq_trust_opinion_total{view=\"community\",outcome=\"abstained\"} 1")
@@ -805,7 +809,7 @@ mod tests {
             rendered
                 .contains("ratahq_trust_opinion_total{view=\"personal\",outcome=\"computed\"} 1")
         );
-        assert!(rendered.contains("ratahq_store_ssi_retries_total 1"));
+        assert!(rendered.contains("ratahq_store_ssi_retries_total "));
         assert!(rendered.contains("ratahq_subject_rate_limited_total 2"));
     }
 }
