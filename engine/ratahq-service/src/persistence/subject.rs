@@ -1014,7 +1014,13 @@ impl<S: Store> PersistedService<S> {
         let (receipt, anchor, quarantine_until) = self
             .run(move |service| service.subject_begin_recovery_operation(prepared, &code, now))
             .await
-            .map_err(|_| subject_refused())?;
+            .map_err(|error| match error {
+                ServiceError::ConsumerRefused { .. } | ServiceError::Identity(_) => {
+                    subject_refused()
+                }
+                // The attempt may have been committed: never call the code wrong then.
+                other => other,
+            })?;
         let families = self.person_session_families(&anchor)?;
         self.revoke_person_sessions(&families, "recovery-begun", now)
             .await?;
