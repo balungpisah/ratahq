@@ -171,7 +171,7 @@ impl<S: Store + 'static> ConsumerAppState<S> {
             Ok(keys) => self.record_provider_keys(target, keys).await,
             Err(reason) => Err(reason),
         };
-        attempts.failed = result.is_err();
+        attempts.failed = matches!(result, Err(_) | Ok(ProviderKeyRefresh::OnlyDropped));
         let (outcome, level, detail) = match result {
             Ok(ProviderKeyRefresh::Changed { key_set_version }) => (
                 ProviderKeyRefreshOutcome::Changed,
@@ -183,6 +183,11 @@ impl<S: Store + 'static> ConsumerAppState<S> {
                     .record_provider_key_refresh(ProviderKeyRefreshOutcome::Unchanged);
                 return;
             }
+            Ok(ProviderKeyRefresh::OnlyDropped) => (
+                ProviderKeyRefreshOutcome::Failed,
+                Level::Warn,
+                ("reason", Value::from("only-dropped-keys")),
+            ),
             Err(reason) => (
                 ProviderKeyRefreshOutcome::Failed,
                 Level::Warn,

@@ -29,6 +29,18 @@ pub struct ProviderKeySource {
     pub keys_valid_until: u64,
 }
 
+/// A key an administrator dropped from a refreshed route. A refresh never takes it over again,
+/// under this id or another; only an administrator setting it again does.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DroppedProviderKey {
+    pub kid: String,
+    /// SHA-256 of the key itself, without its id.
+    pub digest: String,
+    /// Whether a refresh already skipped it, so that is recorded once and not at every refresh.
+    pub skipped: bool,
+}
+
 /// What one refresh did to a route.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ProviderKeyRefresh {
@@ -36,8 +48,17 @@ pub enum ProviderKeyRefresh {
     Changed { key_set_version: u64 },
     /// The same keys, confirmed for longer.
     Confirmed,
-    /// The same keys, confirmed recently: nothing was recorded.
+    /// The same keys, confirmed recently.
     Unchanged,
+    /// Every published key is one an administrator dropped: a failed refresh.
+    OnlyDropped,
+}
+
+impl ProviderKeyRefresh {
+    /// Whether the route's keys or their time limit moved.
+    pub(crate) fn changes_route(self) -> bool {
+        matches!(self, Self::Changed { .. } | Self::Confirmed)
+    }
 }
 
 #[derive(Deserialize)]

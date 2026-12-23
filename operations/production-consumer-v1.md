@@ -563,12 +563,15 @@ unchanged; extend them only with rules over exported series.
 The service refreshes the signing keys of every active provider route registered with a
 `jwks_uri`, from that address only: hourly, five minutes after a failure, and at a sign-in whose
 token names a key the route does not hold (at most once a minute per route). A changed set is
-journalled as a new key-set version. The last confirmation is journalled at most once a day.
+journalled as a new key-set version. A key the administrator dropped stays dropped: each refresh
+leaves it out, and the first time it does is journalled. To bring one back, set it through the
+route's keys operation. The last confirmation is journalled at most once a day.
 
 - `RataHQSignInProviderKeyRefreshFailing`: find the route in the `provider-key-refresh` events. The
   `reason` is `address-refused` (the address may not be contacted), `provider-unreachable`,
-  `answer-refused` (not a `200` answer of at most 64 KiB), `keys-unusable`, or `not-recorded` (the
-  service could not commit). Sign-in continues with the current keys until the
+  `answer-refused` (not a `200` answer of at most 64 KiB), `keys-unusable`, `only-dropped-keys` (the
+  provider publishes nothing but keys the administrator dropped, so its tokens are refused), or
+  `not-recorded` (the service could not commit). Sign-in continues with the current keys until the
   route's `keys_valid_until_unix_seconds`, six to seven days after the last successful refresh.
 - `RataHQSignInProviderKeysExpired`: that limit passed and sign-in through the route is refused.
   Restore the refresh, or let the tenant administrator set the provider's current keys through the
