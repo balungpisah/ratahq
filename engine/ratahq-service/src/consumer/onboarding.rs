@@ -876,13 +876,6 @@ impl RataHqService {
             .registration(&expectation.client_id)
             .ok_or(ClientAuthError::ContextMismatch)?;
         let application = ApplicationId::new(registration.application_id.clone())?;
-        if self.core.registry().lifecycle_state(&application)
-            == Some(ApplicationLifecycleState::Suspended)
-        {
-            return Err(renewal_refused(
-                "a suspended application must be reactivated before its access is renewed",
-            ));
-        }
         let term = self
             .core
             .access_term(registration, now)
@@ -935,15 +928,11 @@ impl ReadCore {
         now: u64,
     ) -> Option<AccessTerm> {
         let ends_at = self.access_ends_at(registration)?;
-        let application = ApplicationId::new(registration.application_id.clone()).ok()?;
-        let suspended = self.registry().lifecycle_state(&application)
-            == Some(ApplicationLifecycleState::Suspended);
         Some(AccessTerm {
             ends_at,
             // An adjudicator is renewed by its startup configuration, so nobody is asked to.
-            // A suspended application is reactivated first.
+            // A suspended application is warned about too: access that ends is never brought back.
             renewal_due: registration.enabled
-                && !suspended
                 && !self
                     .client_authority()
                     .is_adjudication_client(&registration.client_id)

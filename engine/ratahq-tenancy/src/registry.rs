@@ -579,8 +579,9 @@ impl ApplicationRegistry {
 
     // -- renewal -------------------------------------------------------------------------
 
-    /// Extend the credential of one active application. The recorded genesis
-    /// plan keeps the end it was approved with; only the live credential moves.
+    /// Extend the credential of one active or suspended application; a suspended one stays
+    /// suspended. The recorded genesis plan keeps the end it was approved with; only the live
+    /// credential moves.
     pub fn renew_credential(
         &mut self,
         application: &ApplicationId,
@@ -590,7 +591,7 @@ impl ApplicationRegistry {
         self.command(|registry| {
             let refused = |detail: String| TenancyError::CredentialExpiryInvalid { detail };
             match registry.lifecycle_state(application) {
-                Some(ApplicationLifecycleState::Active) => {
+                Some(ApplicationLifecycleState::Active | ApplicationLifecycleState::Suspended) => {
                     registry.credentials.extend(application, now, until)
                 }
                 Some(state) => Err(refused(format!("application {application} is {state:?}"))),

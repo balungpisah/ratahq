@@ -1,5 +1,5 @@
 5cb15585d157fb58aba92745be6f681d6e37cf67cba213f753b2f37b4623847b  api/production-consumer-v1/GETTING-STARTED.md
-1e19343275e676368d81ca48432ab39bdfda599bb2d13e981dd4622086aec82b  api/production-consumer-v1/README.md
+3f560f4e0912c8d1939e84cb098310b7b425c2ba552c872abc229024896729a3  api/production-consumer-v1/README.md
 b04e1808ba085fc51488da2a2e6cf14620d8f5bc1ea3652c62a083b40dca8fc5  api/production-consumer-v1/fixtures/boundary/client-lifecycle-request-disable.json
 78ad7f2f407536da8dcce4f66f66585a7221ff0ed8b341879b6176d011a4e268  api/production-consumer-v1/fixtures/boundary/evidence-record-request-four-contexts.json
 e3a56465501b696a04ffe620a8150caf3e47007e0b208a2ce814fe57f0368ffd  api/production-consumer-v1/fixtures/boundary/identity-proposal-decision-request-without-digest.json
@@ -186,7 +186,7 @@ f3ebd990c242d291760361f47ce2e4b21377cdf8755dce272212ecccb20b3968  api/production
 384e04dd46b029befaba5cdbd409a3d37a8f33ccd29294351f7cb7cba0f562e4  api/production-consumer-v1/fixtures/positive/trust-opinion-response-viewer-control-unknown.json
 5cd336df423623e339f67b159567dd23b629f651af2f4557986e9f47cc3c2e70  api/production-consumer-v1/fixtures/positive/trust-opinion-response-withheld.json
 4f81bbbfc6c207c7fe418614e3b701c2f6ae6437aedf3ba9dc1ad7a239ba63f1  api/production-consumer-v1/fixtures/positive/trust-opinion-response.json
-2013e6f8e08e3df467541e011d246d0da0d65fac036e9e20c2e06089d19b1c48  api/production-consumer-v1/openapi.json
+6d1ea387cdba0e29e1599574e401abf1d65842221989d4f3d1e42a739b442d98  api/production-consumer-v1/openapi.json
 089081ab6333b09f0e8c37fe5e547b1e28140107ab001cb6301825a1a154f2f6  api/production-consumer-v1/problem-types.json
 ec1992cc72af7389960ceb9ec6006d43fc1567d70ca73922df2260ba0ded9a0c  api/production-consumer-v1/schemas/access-response.schema.json
 99bd7efab0efc6ffe374f4bfb339c5b662b9484595c60e11d72252e78f8cc4b9  api/production-consumer-v1/schemas/application-lifecycle-operation-response.schema.json

@@ -17,7 +17,7 @@
 //! application.
 //!
 //! - **No registry.** Nothing here stores, indexes, looks up, or de-duplicates a record. That an
-//!   [`ApplicationRecord`] exists says nothing about whether its `ApplicationId` is unique, its
+//!   [`ApplicationRecord`] exists says nothing about whether its `ApplicationId` is unique or its
 //!   owning tenant exists. Uniqueness and the singleton-tenant rule are the registry's, not
 //!   this module's.
 //!

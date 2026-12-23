@@ -665,9 +665,13 @@ end it was approved with. Read `GET /api/v1/management/clients` regularly: each 
 carries `access_ends_at_unix_seconds`, and `renewal_due` turns true 60 days before it. To approve
 another year, send `{"action":"renew-access"}` through the lifecycle route described below, with the
 current epochs. The new end is one year after the approval. The client changes nothing. Access that
-has ended is not renewed; the refusal is `access-renewal-refused`. A suspended application gets the
-same refusal and its row does not turn `renewal_due`: its end does not move, so reactivate it before
-that day and then renew.
+has ended is not renewed; the refusal is `access-renewal-refused`.
+
+**Renew a suspended application before its access ends.** Suspension does not stop the term: its row
+turns `renewal_due` like any other, and `renew-access` works and leaves it suspended. Once the access
+has ended, the application can still be reactivated, but it gets no access again, by renewal or by a
+new credential, and its `application_id` stays taken. The product then needs a new registration
+under another `application_id`.
 
 The operator's own access follows the same rules: one year, `renewal_due` in its last 60 days, and
 no renewal once it has ended or is disabled. No request can renew it.
@@ -736,7 +740,8 @@ To stop one application at once and be able to undo it, suspend it through
 `POST /api/v1/management/applications/{application_id}/lifecycle` with `action` `suspend`, and
 later `reactivate`. Suspension refuses every token of the application, also those issued before,
 and every new token request. It keeps keys, epochs and expiry times, so after reactivation a token
-that has not expired works again. If a key has leaked, use client rotation or disablement instead:
+that has not expired works again. The access term keeps running: renew it before it ends (see
+"Access renewal"), because access that ended during a suspension does not come back. If a key has leaked, use client rotation or disablement instead:
 suspension does not replace a key. Both actions are in business history, and
 `GET /api/v1/management/clients` shows `application_state`.
 

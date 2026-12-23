@@ -679,6 +679,59 @@ fn a_suspended_application_stops_resolving_and_the_same_credential_resolves_afte
     }
 }
 
+/// A suspended application can be renewed before its access ends, and stays suspended. An
+/// application that was never active, or whose access has ended, cannot.
+#[test]
+fn a_suspended_application_is_renewed_before_its_access_ends_and_stays_suspended() {
+    let mut registry = registry_after_genesis();
+    registry
+        .register_tenant(tenant("tenant-one", TenantKind::Ordinary), ADMIN)
+        .unwrap();
+    registry
+        .register_application(RegisterApplication {
+            credential_expires_at: Some(UnixSeconds(5_000)),
+            ..registration("app-one", "tenant-one", "cred-one", "attempt-1")
+        })
+        .unwrap();
+    let renew = |registry: &mut ApplicationRegistry, now: u64, until: u64| {
+        registry.renew_credential(&app("app-one"), UnixSeconds(now), UnixSeconds(until))
+    };
+    assert!(matches!(
+        renew(&mut registry, 2_000, 9_000),
+        Err(TenancyError::CredentialExpiryInvalid { .. })
+    ));
+    activate(&mut registry, "app-one", 3_000);
+    transition_to(
+        &mut registry,
+        "app-one",
+        ApplicationLifecycleState::Suspended,
+        RecordedApprovals::none(),
+        3_010,
+    )
+    .unwrap();
+
+    renew(&mut registry, 4_000, 9_000).unwrap();
+    let mut registry = reload(&registry).unwrap();
+    assert_eq!(
+        registry.credential_expiry(&app("app-one")),
+        Some(UnixSeconds(9_000))
+    );
+    assert!(matches!(
+        registry
+            .resolve_application(
+                &cred("cred-one"),
+                Environment::Production,
+                UnixSeconds(6_000)
+            )
+            .unwrap(),
+        ResolutionOutcome::Suspended { .. }
+    ));
+    assert!(matches!(
+        renew(&mut registry, 9_001, 20_000),
+        Err(TenancyError::NoActiveCredential { .. })
+    ));
+}
+
 #[test]
 fn transitioning_an_unknown_application_refuses() {
     let mut registry = registry_after_genesis();
