@@ -158,7 +158,7 @@ fn malformed_requests_and_arguments_fail_with_their_own_exit_codes() {
             "unknown flag --exact",
         ),
         (
-            vec!["attribute", "--artifact", "-", "--explain"],
+            vec!["trust-health", "--input", "-", "--explain"],
             "unknown flag --explain",
         ),
         (

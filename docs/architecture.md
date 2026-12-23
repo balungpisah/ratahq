@@ -22,15 +22,15 @@ boundaries:
 - `ratahq-state` — copy-on-write `CowMap` / `CowSet` (O(1) clone, per-key change
   capture against a base copy) behind the identity register and the tenancy
   registry ([authority-rows design](plans/2026-11-10-authority-rows-design.md) §2)
-- `ratahq-engine` — the first-party engine: exact roster, admission, pipeline,
-  attribution and revocation; `trust` (evidence-flow trust — signals, area graph,
+- `ratahq-engine` — the first-party engine: `trust` (evidence-flow trust — signals, area graph,
   referral chain, community and personal views, opinions, explanations, generic
   over exact `Rational` and deterministic `Interval64`) and `beta` (certified
   regularized incomplete Beta and its quantile). Specification:
   [trust math v2](plans/2026-11-10-trust-math-v2.md); the concept is
   [evidence-flow trust](../knowledge/trust/evidence-flow-trust.md)
-- `ratahq-cli` — the engine's offline file adapter (manifests, rosters, scores,
-  and `trust --input <file> [--exact] [--explain]`); it stores and publishes nothing
+- `ratahq-cli` — the engine's offline file adapter (`trust --input <file>
+  [--exact] [--explain]`, `trust-health`, `trust-simulate`, `trust-shadow-diff`);
+  it stores and publishes nothing
 - `ratahq-tenancy` — owns `TenantId`, `ApplicationId`, and `PolicyVersion`, plus
   the tenant/application registry every other crate consumes
 - `ratahq-identity` — the key register; every authenticated fact flows through

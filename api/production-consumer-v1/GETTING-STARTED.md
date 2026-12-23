@@ -57,7 +57,7 @@ Reference in every supported language lives in the repo: the Rust client at
 `engine/ratahq-consumer-client/src/lib.rs`, the Elixir package at `sdk/elixir`,
 the TypeScript/Node.js package at `sdk/typescript`, and the Python package at
 `sdk/python` implement exactly this ceremony. (Note: `engine/ratahq-cli` is
-the engine's offline operator tool — manifests, rosters, scores — not the
+the engine's offline operator tool for trust computations, not the
 consumer client; `engine/ratahq-consumer-client` builds the `ratahq-consumer`
 binary.)
 

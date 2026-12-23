@@ -264,14 +264,7 @@ impl From<ratahq_engine::EngineError> for IdentityError {
     /// [`ratahq_engine::SubjectId`]. Its refusal is carried through unchanged rather than
     /// re-described, so one identifier vocabulary is in force across both crates.
     fn from(error: ratahq_engine::EngineError) -> Self {
-        match error {
-            ratahq_engine::EngineError::InvalidIdentifier { field, reason } => {
-                Self::InvalidIdentifier { field, reason }
-            }
-            other => Self::InvalidIdentifier {
-                field: "subject_id",
-                reason: other.to_string(),
-            },
-        }
+        let ratahq_engine::EngineError::InvalidIdentifier { field, reason } = error;
+        Self::InvalidIdentifier { field, reason }
     }
 }

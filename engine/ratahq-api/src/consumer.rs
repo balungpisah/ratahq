@@ -3444,12 +3444,12 @@ mod tests {
     #[test]
     fn consumer_refusal_codes_are_registered_or_collapse_fail_closed() {
         let exact = map_protected_error(ServiceError::ConsumerRefused {
-            code: "engine-empty-anchor-set",
+            code: "membership-not-admitted",
             detail: "specific safe detail".to_owned(),
         });
         assert_eq!(
             exact.status_and_code(),
-            (StatusCode::UNPROCESSABLE_ENTITY, "engine-empty-anchor-set")
+            (StatusCode::UNPROCESSABLE_ENTITY, "membership-not-admitted")
         );
         let unknown = map_protected_error(ServiceError::ConsumerRefused {
             code: "future-unreviewed-code",

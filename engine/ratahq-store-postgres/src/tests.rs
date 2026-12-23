@@ -4,22 +4,9 @@ use crate::contribution::contribution_range_cover;
 use crate::journal::journal_bounds;
 use crate::rows::{from_json, to_json};
 use crate::transaction::{is_commit_abort_sqlstate, is_retryable_sqlstate};
-use ratahq_engine::{FirstPartyControlRoster, OperatorPrincipal};
+use ratahq_engine::SubjectId;
 use ratahq_store::{MAX_JOURNAL_PAGE, StoreError};
 use serde_json::Value;
-
-use ratahq_engine::{ControllerId, SubjectId};
-
-fn roster() -> FirstPartyControlRoster {
-    FirstPartyControlRoster {
-        operator_principal: OperatorPrincipal::new("operator-principal").unwrap(),
-        entries: [(
-            SubjectId::new("alice").unwrap(),
-            ControllerId::new("carol").unwrap(),
-        )]
-        .into(),
-    }
-}
 
 #[test]
 fn radix_cover_is_exact_disjoint_bounded_and_accepts_full_u64() {
@@ -118,16 +105,15 @@ fn journal_bounds_clamps_limit_to_max_page() {
 
 #[test]
 fn json_round_trip_preserves_the_engine_value() {
-    let value = roster();
+    let value = SubjectId::new("alice").unwrap();
     let encoded = to_json(&value).unwrap();
-    let decoded: FirstPartyControlRoster = from_json(encoded, "roster").unwrap();
+    let decoded: SubjectId = from_json(encoded, "subject").unwrap();
     assert_eq!(decoded, value);
 }
 
 #[test]
 fn undeserializable_row_is_a_backend_failure_not_a_panic() {
     let error =
-        from_json::<FirstPartyControlRoster>(Value::String("not a roster".to_owned()), "roster")
-            .unwrap_err();
+        from_json::<SubjectId>(Value::String("not a subject".to_owned()), "subject").unwrap_err();
     assert!(matches!(error, StoreError::Backend { .. }));
 }

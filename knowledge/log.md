@@ -1,5 +1,9 @@
 # Knowledge update log
 
+## 2026-12-24
+
+* **First engine retired**: The [algorithm register](trust/first-party-engine-algorithm-register.md)'s five algorithms are deleted from the engine; a dated note marks the page superseded by [evidence-flow trust](trust/evidence-flow-trust.md).
+
 ## 2026-12-23
 
 * **Person control decisions**: The owner decided five questions ([person control decisions](passport/person-control-decisions-2026-12-23.md)): a passkey before linking, sharing, disputing, or leaving; all linked accounts on one page after a RataHQ sign-in; no product veto once the person agrees to share; a disputed fact set aside at once and decided by an independent reviewer; erasure on leaving, with consent needed to return. All are decided, not built. No reviewer is named and the law is not checked. Dated notes mark the affected policy cards.

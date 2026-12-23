@@ -318,10 +318,11 @@ mod tests {
             crate::custody::EVIDENCE_HKDF_SALT,
             crate::custody::EVIDENCE_ATTESTATION_INFO,
             crate::custody::EVIDENCE_GOVERNOR_SEED_INFO,
-            // ratahq-engine (the control-receipt domain)
-            ratahq_engine::admission::RECEIPT_SIGNING_DOMAIN.as_bytes(),
-            ratahq_engine::admission::RECEIPT_AUDIT_DIGEST_DOMAIN.as_bytes(),
-            ratahq_engine::roster::CONTROL_AUTHORITY_SIGNING_DOMAIN.as_bytes(),
+            // The retired control-receipt and control-authority domains: a live domain that
+            // reused one would accept signatures made for another purpose.
+            b"ratahq:control-receipt:v1",
+            b"ratahq:signed-control-receipt-audit:v1",
+            b"ratahq:operator-control-authority:v1",
             // ratahq-identity
             // The retired identity snapshot signing domain (R8 phase 6): signatures under it
             // remain in old stores, so no live domain may reuse it.

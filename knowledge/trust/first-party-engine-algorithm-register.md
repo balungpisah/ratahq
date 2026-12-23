@@ -18,6 +18,8 @@ evidence_level: reasoned
 
 > **2026-11-10.** The paragraph "The propagation rule (decided 2026-08-30): no propagation" under *Decided by the operator* is superseded by the [live trust risk acceptance](live-trust-risk-acceptance-2026-11-10.md), the new written risk-acceptance record that paragraph requires. Its "the engine ships no propagation rule" no longer holds: the engine's `trust` module computes [evidence-flow trust](evidence-flow-trust.md), served live under governed releases. The decided algorithms and accepted limitations above that paragraph are unchanged.
 
+> **2026-12-24. Superseded.** The five algorithms below (roster disposition, evidence admission, pipeline, attribution, revocation) have been deleted from the engine: no service route used them. [Evidence-flow trust](evidence-flow-trust.md) is the engine's trust computation, and the tenant's signed continuity roster decides common control. This page stays as the record of what was decided and why.
+
 ## Decision
 
 The research phase for a first-party ("Level A") engine is closed. The engine
