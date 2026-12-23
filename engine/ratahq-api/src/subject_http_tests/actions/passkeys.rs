@@ -200,7 +200,7 @@ async fn a_grant_from_the_account_needs_its_passkey_too() {
     // Another session, confirmed with the provider sign-in before there was a passkey.
     let first = person(&world).await;
     let other = signed_in_again(&world).await;
-    let other = step_up(&world, &other, "leave").await;
+    let other = step_up(&world, &other, "create-grant").await;
     let first = step_up(&world, &first, "add-passkey").await;
     let mut phone = SoftwarePasskey::new(SITE, 1);
     let (cookie, _) = added(&world, &first, "Phone", "add-phone", &mut phone).await;
@@ -223,7 +223,7 @@ async fn a_grant_from_the_account_needs_its_passkey_too() {
         StatusCode::UNAUTHORIZED,
         "subject-step-up-required",
     );
-    let cookie = confirmed(&world, &cookie, "leave", &mut phone).await;
+    let cookie = confirmed(&world, &cookie, "create-grant", &mut phone).await;
     let (status, _, body) = create(&cookie).await;
     assert_eq!(status, StatusCode::OK, "{body}");
 }
