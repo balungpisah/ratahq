@@ -34,8 +34,9 @@ use ratahq_engine::{
         advisor::{TrustParameterProposal, analyze_area_health, evaluate_parameter_proposal},
         number::Interval64,
         parameters::TrustParameterSet,
+        parameters::default_trust_parameter_set,
         request::{AreaRequest, Arithmetic, assess},
-        simulate::{default_trust_parameter_set, run_adversarial_suite},
+        simulate::run_adversarial_suite,
     },
 };
 use serde::{Serialize, de::DeserializeOwned};

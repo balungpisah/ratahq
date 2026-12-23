@@ -2006,11 +2006,11 @@ async fn trust_advisor_routes_enforce_auth_csrf_role_and_governance_gate() {
         rational::Rational,
         trust::{
             advisor::{PROPOSAL_SCHEMA_VERSION, TrustParameterProposal, TrustRequest},
+            parameters::{default_trust_parameter_set, parameter_digest},
             signal::{
                 Anchor, AreaEvidence, AreaId, BudgetKey, Dependency, EvidenceAtom, EvidenceClass,
                 Member, MemberControl, Polarity, SeedGroupId, ViewSeeds,
             },
-            simulate::{default_trust_parameter_set, parameter_digest},
         },
     };
 

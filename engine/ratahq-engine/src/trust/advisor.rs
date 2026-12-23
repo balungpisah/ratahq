@@ -24,7 +24,7 @@ use crate::{
         },
         request::AreaRequest,
         signal::{AreaId, Dependency, JudgementOutcome},
-        simulate::{SimulationReport, parameter_digest, run_adversarial_suite},
+        simulate::{SimulationReport, run_adversarial_suite},
     },
 };
 
@@ -543,11 +543,11 @@ mod tests {
     use crate::{
         domain::SubjectId,
         trust::{
+            parameters::default_trust_parameter_set,
             signal::{
                 Anchor, AreaEvidence, BudgetKey, EvidenceAtom, EvidenceClass, JudgementRecord,
                 Member, MemberControl, Polarity, SeedGroupId, ViewSeeds,
             },
-            simulate::default_trust_parameter_set,
         },
     };
 

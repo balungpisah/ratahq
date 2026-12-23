@@ -904,7 +904,7 @@ pub async fn trust_advisor_simulate(
     };
     let param_set = parsed
         .parameters
-        .unwrap_or_else(ratahq_engine::trust::simulate::default_trust_parameter_set);
+        .unwrap_or_else(ratahq_engine::trust::parameters::default_trust_parameter_set);
     let outcome = tokio::task::spawn_blocking(move || {
         let params = param_set.validate()?;
         ratahq_engine::trust::simulate::run_adversarial_suite(&params)

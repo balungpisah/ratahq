@@ -17,10 +17,7 @@ use crate::{
         graph::AreaGraph,
         number::{Interval64, Rounding, Scalar},
         opinion::{Abstention, Band, Decimal, TrustOpinion},
-        parameters::{
-            AreaMapping, BandThresholds, ClassBudgets, ClassTable, ResourceCeilings, TimeDecay,
-            TrustParameterSet, TrustParameters,
-        },
+        parameters::{AreaMapping, TrustParameters, parameter_digest},
         signal::{
             Anchor, AreaEvidence, AreaId, BudgetKey, Dependency, EvidenceAtom, EvidenceClass,
             JudgementOutcome, JudgementRecord, Member, MemberControl, Polarity, SeedGroupId,
@@ -31,7 +28,6 @@ use crate::{
 
 const SIM_NOW: u64 = 10_000;
 const SIM_AT: u64 = 9_900;
-const THIRTY_DAYS_SECONDS: u64 = 30 * 24 * 60 * 60;
 
 /// Outcome of one canonical adversarial or fairness scenario.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -51,71 +47,6 @@ pub struct SimulationReport {
     pub scenarios: Vec<ScenarioOutcome>,
     pub fairness_score_summary: String,
     pub all_bounds_held: bool,
-}
-
-/// Canonical `sha256:` digest of a validated [`TrustParameters`] JSON encoding.
-pub fn parameter_digest(params: &TrustParameters) -> Result<String, TrustError> {
-    let bytes = serde_json::to_vec(params.set()).map_err(|error| TrustError::ParameterSet {
-        reason: format!("failed to serialize trust parameter set for digest: {error}"),
-    })?;
-    Ok(ratahq_canonical::sha256_digest(&bytes))
-}
-
-/// Returns the built-in `ratahq-trust-defaults/1` parameter set for offline simulation and tooling.
-pub fn default_trust_parameter_set() -> TrustParameterSet {
-    let monthly = |numerator, denominator| TimeDecay::Retention {
-        retention: Rational::new(numerator, denominator),
-        bucket_seconds: THIRTY_DAYS_SECONDS,
-    };
-    TrustParameterSet {
-        restart: Rational::new(1, 4),
-        decay: Rational::one(),
-        depth: 3,
-        prior_weight: Rational::from_integer(2),
-        base_rate: Rational::new(1, 2),
-        judge_prior: Rational::new(1, 4),
-        judge_prior_weight: Rational::from_integer(2),
-        class_weights: ClassTable {
-            outcome_verified: Rational::one(),
-            activity_attested: Rational::new(3, 4),
-            vouch: Rational::new(1, 2),
-            hearsay: Rational::new(1, 8),
-            interaction: Rational::new(1, 20),
-        },
-        endorsement_weight: Rational::new(1, 2),
-        time_decay: ClassTable {
-            outcome_verified: monthly(17, 18),
-            activity_attested: monthly(17, 18),
-            vouch: monthly(17, 18),
-            hearsay: monthly(17, 18),
-            interaction: monthly(3, 4),
-        },
-        endorsement_decay: monthly(17, 18),
-        area_mapping: Vec::new(),
-        pair_cap: Rational::from_integer(5),
-        budgets: ClassBudgets {
-            independent: Rational::one(),
-            common_control: Rational::new(1, 2),
-            provisional: Rational::new(1, 4),
-        },
-        clip_cap: Rational::one(),
-        anchor_quorum: 1,
-        publication_floor: Rational::new(1, 4),
-        bands: BandThresholds {
-            weak: Rational::new(1, 2),
-            moderate: Rational::from_integer(3),
-            strong: Rational::from_integer(10),
-        },
-        lower_tail: Rational::new(1, 10),
-        decimal_places: 4,
-        quantile_series_terms: 4_096,
-        ceilings: ResourceCeilings {
-            members: 200_000,
-            atoms: 2_000_000,
-            edges: 2_000_000,
-            seed_groups: 64,
-        },
-    }
 }
 
 /// Runs all 6 canonical fairness and attack-resistance scenarios against `params`.

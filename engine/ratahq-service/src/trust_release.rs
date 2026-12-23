@@ -27,8 +27,8 @@ use ratahq_engine::{
     Rational,
     trust::{
         parameters::{
-            BandThresholds, ClassBudgets, ClassTable, ResourceCeilings, TimeDecay,
-            TrustParameterSet, TrustParameters,
+            TimeDecay, TrustParameterSet, TrustParameters, default_trust_parameter_set,
+            parameter_digest,
         },
         signal::{EvidenceClass, SeedGroupId},
     },
@@ -36,6 +36,8 @@ use ratahq_engine::{
 use ratahq_tenancy::domain::{ApplicationId, TenantId};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+pub use ratahq_engine::trust::parameters::TRUST_DEFAULTS_ID;
 
 use crate::{
     context_contracts::ContextId, evidence_contracts::MembershipHandle,
@@ -288,73 +290,8 @@ impl AdmittedTrustRelease {
     }
 }
 
-/// The version id of the built-in parameter set. A change of any value is a new version,
-/// never an edit of this one (design §4).
-pub const TRUST_DEFAULTS_ID: &str = "ratahq-trust-defaults/1";
 /// The one anchor group of the default community view: the platform handle alone.
 pub const PLATFORM_ANCHOR_GROUP: &str = "platform";
-const THIRTY_DAYS_SECONDS: u64 = 30 * 24 * 60 * 60;
-
-/// `ratahq-trust-defaults/1`: exactly the table of `docs/plans/2026-11-10-platform-trust-api.md`
-/// §4 (first values, untuned). The table does not fix `area_mapping` (empty: the served area is
-/// one context), `quantile_series_terms` (4,096, the value every trust test runs at) or the
-/// resource ceilings (200,000 members, 2,000,000 atoms, 2,000,000 edges, 64 seed groups: the
-/// largest scale measured in design §6).
-fn default_parameter_set() -> TrustParameterSet {
-    let monthly = |numerator, denominator| TimeDecay::Retention {
-        retention: Rational::new(numerator, denominator),
-        bucket_seconds: THIRTY_DAYS_SECONDS,
-    };
-    TrustParameterSet {
-        restart: Rational::new(1, 4),
-        decay: Rational::one(),
-        depth: 3,
-        prior_weight: Rational::from_integer(2),
-        base_rate: Rational::new(1, 2),
-        judge_prior: Rational::new(1, 4),
-        judge_prior_weight: Rational::from_integer(2),
-        class_weights: ClassTable {
-            outcome_verified: Rational::one(),
-            activity_attested: Rational::new(3, 4),
-            vouch: Rational::new(1, 2),
-            hearsay: Rational::new(1, 8),
-            interaction: Rational::new(1, 20),
-        },
-        endorsement_weight: Rational::new(1, 2),
-        time_decay: ClassTable {
-            outcome_verified: monthly(17, 18),
-            activity_attested: monthly(17, 18),
-            vouch: monthly(17, 18),
-            hearsay: monthly(17, 18),
-            interaction: monthly(3, 4),
-        },
-        endorsement_decay: monthly(17, 18),
-        area_mapping: Vec::new(),
-        pair_cap: Rational::from_integer(5),
-        budgets: ClassBudgets {
-            independent: Rational::one(),
-            common_control: Rational::new(1, 2),
-            provisional: Rational::new(1, 4),
-        },
-        clip_cap: Rational::one(),
-        anchor_quorum: 1,
-        publication_floor: Rational::new(1, 4),
-        bands: BandThresholds {
-            weak: Rational::new(1, 2),
-            moderate: Rational::from_integer(3),
-            strong: Rational::from_integer(10),
-        },
-        lower_tail: Rational::new(1, 10),
-        decimal_places: 4,
-        quantile_series_terms: 4_096,
-        ceilings: ResourceCeilings {
-            members: 200_000,
-            atoms: 2_000_000,
-            edges: 2_000_000,
-            seed_groups: 64,
-        },
-    }
-}
 
 /// The built-in parameter set, admitted by the same checks a release's set passes.
 #[derive(Debug)]
@@ -367,19 +304,18 @@ pub(crate) struct TrustDefaults {
 
 static TRUST_DEFAULTS: std::sync::LazyLock<Result<TrustDefaults, TrustReleaseError>> =
     std::sync::LazyLock::new(|| {
-        let set = default_parameter_set();
+        let set = default_trust_parameter_set();
         if !set.area_mapping.is_empty() || set.clip_cap < set.restart {
             return Err(bound("the built-in parameter set cannot serve both views"));
         }
-        let bytes = serde_json::to_vec(&set)
-            .map_err(|error| TrustReleaseError::Serialization(error.to_string()))?;
         let decay_bucket_seconds = smallest_decay_bucket(&set);
         let parameters = set
             .validate()
             .map_err(|error| TrustReleaseError::Parameters(error.to_string()))?;
         Ok(TrustDefaults {
+            parameter_digest: parameter_digest(&parameters)
+                .map_err(|error| TrustReleaseError::Serialization(error.to_string()))?,
             parameters,
-            parameter_digest: digest(&bytes),
             decay_bucket_seconds,
         })
     });
