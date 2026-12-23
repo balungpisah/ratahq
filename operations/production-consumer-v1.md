@@ -143,8 +143,14 @@ operations that must never enter HTTP. Each uses the same runtime configuration 
 files as `serve`, reads one bounded (≤ 1 MiB) JSON file that rejects unknown fields (except
 `operator-access renew`, which reads none), prints
 a JSON receipt to stdout, and exits nonzero with detail on stderr for any refusal. None is
-an ingestion API. Stop the serving process before a command that writes: if both write, the
-durable snapshot fence refuses the slower one, and a serving process refused that way stops.
+an ingestion API. Stop the serving process before a command that writes. The serving process,
+`seed` and every command that writes hold one PostgreSQL session lock per operator, so a second
+one refuses with "another ratahq-api process is running on this database; stop it first" and
+changes nothing. `evidence retention` only reads and runs at any time. A starting service waits
+up to 30 seconds for the process it replaces. If a running service loses the lock's session, for
+example in a database restart, it takes the lock again; if another process took it first, the
+service stops (`process-lock-taken`). The lock uses one more database connection and needs a
+direct session: do not put a transaction-mode connection pooler before the database.
 
 ```sh
 ratahq-api evidence admit --file bundle.json        # admit a signed evidence bundle
@@ -536,6 +542,7 @@ token, custody value or database URL, and the gate
   `startup-management-bootstrap-settled`, `listening` (with `startup_ms`),
   `database-health-changed`, `service-poisoned`, `mutation-task-failed`,
   `mutation-task-unsettled`, `mutation-deadline-expired`, `clock-stepped`, `backend-failure`,
+  `process-lock-changed` (with `held`),
   `database-close-timed-out` (with `timeout_ms`), `provider-key-refresh` (with `outcome`,
   `application`, `route`, and the `reason` of a failure or the new `key_set_version`),
   `provider-client-secret-missing` and `provider-client-secret-refused` (with `application`
@@ -663,7 +670,9 @@ end it was approved with. Read `GET /api/v1/management/clients` regularly: each 
 carries `access_ends_at_unix_seconds`, and `renewal_due` turns true 60 days before it. To approve
 another year, send `{"action":"renew-access"}` through the lifecycle route described below, with the
 current epochs. The new end is one year after the approval. The client changes nothing. Access that
-has ended is not renewed; the refusal is `access-renewal-refused`.
+has ended is not renewed; the refusal is `access-renewal-refused`. A suspended application gets the
+same refusal and its row does not turn `renewal_due`: its end does not move, so reactivate it before
+that day and then renew.
 
 The operator's own access follows the same rules: one year, `renewal_due` in its last 60 days, and
 no renewal once it has ended or is disabled. No request can renew it. Stop the serving process, run

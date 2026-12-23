@@ -41,7 +41,7 @@ use ratahq_service::{
     publish_continuity_roster,
 };
 use ratahq_store::EvidenceV2Store;
-use ratahq_store_postgres::PostgresStore;
+use ratahq_store_postgres::{PostgresStore, ProcessLock};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
 
@@ -222,17 +222,11 @@ async fn connect_checked_store(database_url: &str) -> Result<PostgresStore, Stri
 
 /// Start the durable service exactly the way `seed` does — readiness-audited store, restored
 /// `PersistedService`, durable genesis — and return the started service alongside its store
-/// clone so callers can reach the evidence tables without a second pool.
-async fn open_started_service(
-    runtime: LoadedRuntime,
-) -> Result<
-    (
-        ratahq_service::PersistedService<PostgresStore>,
-        PostgresStore,
-    ),
-    String,
-> {
+/// clone so callers can reach the evidence tables without a second pool. The process lock is
+/// held as long as the returned value lives.
+async fn open_started_service(runtime: LoadedRuntime) -> Result<StartedService, String> {
     let store = connect_checked_store(&runtime.database_url).await?;
+    let lock = command_lock(&runtime).await?;
     let mut service =
         ratahq_service::PersistedService::start(runtime.service_config, store.clone())
             .await
@@ -254,7 +248,28 @@ async fn open_started_service(
         )
         .await
         .map_err(|_| "durable genesis failed".to_owned())?;
-    Ok((service, store))
+    Ok(StartedService {
+        service,
+        store,
+        _lock: lock,
+    })
+}
+
+struct StartedService {
+    service: ratahq_service::PersistedService<PostgresStore>,
+    store: PostgresStore,
+    _lock: ProcessLock,
+}
+
+/// Refuse a command that writes while another process serves or writes the same records.
+async fn command_lock(runtime: &LoadedRuntime) -> Result<ProcessLock, String> {
+    crate::take_process_lock(
+        &runtime.database_url,
+        &runtime.service_config.operator,
+        crate::PROCESS_LOCK_COMMAND_WAIT,
+    )
+    .await
+    .map_err(str::to_owned)
 }
 
 /// Build the `EvidenceKeyRegistry` for one process invocation the same way
@@ -336,6 +351,7 @@ async fn evidence_admit(runtime: LoadedRuntime, path: &Path) -> Result<(), Strin
     if bundle.records.is_empty() || bundle.records.len() > MAX_BUNDLE_RECORDS {
         return Err("evidence bundle record count is out of bounds".to_owned());
     }
+    let _lock = command_lock(&runtime).await?;
     let (intake, tenant) = operator_evidence_intake(&runtime, &bundle.tenant_id, "bundle").await?;
     let mut rows = Vec::with_capacity(bundle.records.len());
     for (index, record) in bundle.records.into_iter().enumerate() {
@@ -441,6 +457,7 @@ async fn evidence_transition(runtime: LoadedRuntime, path: &Path) -> Result<(), 
     if bundle.transitions.is_empty() || bundle.transitions.len() > MAX_BUNDLE_TRANSITIONS {
         return Err("evidence transition count is out of bounds".to_owned());
     }
+    let _lock = command_lock(&runtime).await?;
     let (intake, tenant) =
         operator_evidence_intake(&runtime, &bundle.tenant_id, "transition").await?;
     if let Some(path) = &runtime.removals_file {
@@ -487,7 +504,8 @@ async fn removals_init(runtime: LoadedRuntime) -> Result<(), String> {
     if path.exists() {
         return Err("a removals list already exists at this path".to_owned());
     }
-    let (mut service, _) = open_started_service(runtime).await?;
+    let mut started = open_started_service(runtime).await?;
+    let service = &mut started.service;
     // Opening a database that never held anything already created it.
     if !path.exists() {
         service
@@ -709,7 +727,11 @@ async fn roster_publish(runtime: LoadedRuntime, path: &Path) -> Result<(), Strin
     let keys = evidence_key_registry(&custody, &catalog, false)?;
     let signing = SigningKey::from_bytes(&seed);
 
-    let (service, store) = open_started_service(runtime).await?;
+    let StartedService {
+        service,
+        store,
+        _lock,
+    } = open_started_service(runtime).await?;
     let mut entries = Vec::with_capacity(roster.entries.len());
     for entry in &roster.entries {
         entries.push(resolve_roster_entry(
@@ -848,7 +870,8 @@ async fn membership_transition(runtime: LoadedRuntime, path: &Path) -> Result<()
     if file.reason_class.is_empty() || file.reason_class.len() > MAX_REASON_CLASS_BYTES {
         return Err("transition reason class is out of bounds".to_owned());
     }
-    let mut service = open_started_service(runtime).await?.0;
+    let mut started = open_started_service(runtime).await?;
+    let service = &mut started.service;
     let membership_id = resolve_membership_id(service.service().identity(), &file)?;
     let resolved = membership_id.clone();
     let transition = file.transition;
@@ -868,7 +891,8 @@ async fn membership_transition(runtime: LoadedRuntime, path: &Path) -> Result<()
 
 /// Renew the operator's own access: one year from now, and only in its last 60 days.
 async fn operator_access_renew(runtime: LoadedRuntime) -> Result<(), String> {
-    let mut service = open_started_service(runtime).await?.0;
+    let mut started = open_started_service(runtime).await?;
+    let service = &mut started.service;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|_| "system clock is before the Unix epoch".to_owned())?
@@ -918,7 +942,8 @@ async fn membership_invite(runtime: LoadedRuntime, path: &Path) -> Result<(), St
         transition: ratahq_identity::MembershipTransition::Activate,
         reason_class: "invitation".to_owned(),
     };
-    let mut service = open_started_service(runtime).await?.0;
+    let mut started = open_started_service(runtime).await?;
+    let service = &mut started.service;
     let membership_id = resolve_membership_id(service.service().identity(), &addressing)?;
     let mut bytes = [0_u8; 32];
     getrandom::fill(&mut bytes).map_err(|_| "the operating-system CSPRNG is unavailable")?;
