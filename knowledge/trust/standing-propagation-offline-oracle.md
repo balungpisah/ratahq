@@ -16,6 +16,8 @@ evidence_level: reasoned
 
 # Standing propagation offline oracle
 
+> **Historical, 2026-12-24.** The code, fixtures, commands and evidence files this card names were removed from the repository together with the rejected candidate. They remain in git history up to commit `e7e885c`. No command below can be run from a current checkout.
+
 > **Superseded for production, 2026-11-10.** The production-target disposition this card states as current (direct evidence/no propagation) was replaced on 2026-11-10 by the owner's written [live trust risk acceptance](live-trust-risk-acceptance-2026-11-10.md): RataHQ serves live trust opinions computed by [evidence-flow trust](evidence-flow-trust.md), a different method under governed releases. The oracle's production doors stay closed; the live method does not run in the oracle, which serves as its independent cross-check.
 
 The isolated crate at `experiments/standing-propagation-oracle` is the first executable artifact for `ContextualTypedLipschiTrust-Exp-1`. It is an offline correctness oracle and structural falsification harness, not an application runtime or production library. It contains no HTTP server, worker runtime, database adapter, authoritative-state reader, deployment artifact, activation path, recipient output or person-facing integration.

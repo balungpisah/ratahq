@@ -4,7 +4,7 @@
 Static ownership check, deliberately narrow: production sources in the engine must compare
 secrets with `subtle::ConstantTimeEq` (never a hand-rolled byte loop) and must encode/decode
 URL-safe base64 with `base64::engine::general_purpose::URL_SAFE_NO_PAD` (never a private
-alphabet table). Tests are excluded; this is an ownership contract, not a timing claim.
+alphabet table). Integration tests and shared fixtures are excluded; this is an ownership contract, not a timing claim.
 """
 from __future__ import annotations
 
@@ -32,11 +32,6 @@ def production_sources() -> list[Path]:
     return sorted(files)
 
 
-def strip_tests(text: str) -> str:
-    marker = text.find("#[cfg(test)]")
-    return text if marker < 0 else text[:marker]
-
-
 WRAPPER = re.compile(r"fn\s+constant_time_eq\s*\(")
 
 
@@ -61,7 +56,7 @@ def wrapper_bodies(text: str):
 def main() -> int:
     offenders = []
     for path in production_sources():
-        text = strip_tests(path.read_text(encoding="utf-8"))
+        text = path.read_text(encoding="utf-8")
         # A `constant_time_eq` wrapper may exist only as a thin delegate to `ct_eq`.
         for line, body in wrapper_bodies(text):
             if "ct_eq(" not in body or "^" in body:

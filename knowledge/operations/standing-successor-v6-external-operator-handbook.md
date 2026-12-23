@@ -15,6 +15,8 @@ evidence_level: reasoned
 
 # Standing successor v6 external operator handbook
 
+> **Historical, 2026-12-24.** The code, fixtures, commands and evidence files this card names were removed from the repository together with the rejected candidate. They remain in git history up to commit `e7e885c`. No command below can be run from a current checkout.
+
 For successor reviewer eligibility, see the [AI technical review policy](standing-successor-ai-review-policy.md). That explicit v7 amendment allows a repository-owner-delegated AI review with disclosed assurance limits. This handbook describes the original v6 wire contracts; the amendment does not relabel AI evidence as an independent v6 signature.
 
 The standing successor v6 protocol splits one falsification campaign across four separately administered roles: an **approver**, a **campaign custodian**, an **executor**, and a set of **checkpoint witnesses**. This card is the implementation handbook for an organization asked to run one of those roles. Everything below is derived from the verification-only surfaces in `experiments/standing-propagation-oracle/src/successor_v6_custody.rs`, `successor_v6_execution.rs`, `successor_v6_trust_anchor.rs`, `successor_v6_audit.rs`, `successor_v6_publication.rs`, `successor_v6_run.rs`, the frozen pins in `replacement_preregistration_v6.rs` plus `fixtures/falsification-pilot-v6.preregistration.json`, and the open/closed evidence rows in `gates/standing-successor-v6/`.

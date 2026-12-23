@@ -18,7 +18,7 @@ evidence_level: simulated
 
 This card states the trust calculation RataHQ serves live since 2026-11-10 (method id `ratahq-evidence-flow-trust/1`). The precise specification is `docs/plans/2026-11-10-trust-math-v2.md`; where this card and that file differ, the file is authoritative and this card is wrong. The implementation is `engine/ratahq-engine/src/trust/` (signals, parameters, graph, chain, views, opinion, explanation, number systems) and `engine/ratahq-engine/src/beta.rs` (certified Beta quantile). The service maps ledger records to its inputs in `engine/ratahq-service/src/trust_evidence.rs`, admits governed releases in `engine/ratahq-service/src/trust_release.rs`, and serves `POST /api/v1/passport/trust-opinion` through `engine/ratahq-service/src/trust_opinion.rs`. The decision that made it live, and the risks accepted with it, are in the [live trust risk acceptance](live-trust-risk-acceptance-2026-11-10.md).
 
-It replaces, for production, the standing-mass candidate `ContextualTypedLipschiTrust-Exp-1` of the [method selection](standing-propagation-method-selection.md) and [computation contract](standing-propagation-computation-contract.md). That candidate stays an offline experiment in the quarantined oracle and is not what went live.
+It replaces, for production, the standing-mass candidate `ContextualTypedLipschiTrust-Exp-1` of the [method selection](standing-propagation-method-selection.md) and [computation contract](standing-propagation-computation-contract.md). That candidate was rejected, never went live, and its research code is no longer in the repository.
 
 ## Maturity, stated honestly
 
@@ -26,7 +26,7 @@ The bundle's `mechanism_maturity` axis ends below implementation ([status and re
 
 Evidence by claim:
 
-- **Arithmetic** (the published numbers are the specification's numbers): `simulated`, plus an independent review that reproduced every published number with a separate exact implementation and found none wrong. The worked vector of the specification's §9 is pinned (`the_worked_vector_is_reproduced_exactly_from_atoms`); the production number system encloses the exact one on generated inputs (`interval_results_enclose_exact_results_on_generated_areas`); the chain equals the experiment oracle's on equivalent manifests (`experiments/standing-propagation-oracle/tests/engine_trust_chain_cross_check.rs`).
+- **Arithmetic** (the published numbers are the specification's numbers): `simulated`, plus an independent review that reproduced every published number with a separate exact implementation and found none wrong. The worked vector of the specification's §9 is pinned (`the_worked_vector_is_reproduced_exactly_from_atoms`); the production number system encloses the exact one on generated inputs (`interval_results_enclose_exact_results_on_generated_areas`); the chain reproduces fixed vectors computed by a second, independently written implementation (`independent_vector_for_*` in `engine/ratahq-engine/src/trust/chain/tests.rs`).
 - **Attack bounds**: `simulated`. Each bound below is a test in `engine/ratahq-engine/src/trust/tests/attacks.rs` on synthetic worlds; the same review broke three bounds of the first design, and the corrected design passes them.
 - **Usefulness to people**: `reasoned` only. No field evidence exists that these opinions help a member decide well.
 
