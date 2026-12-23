@@ -465,7 +465,10 @@ async fn small_write_class_sheds_fast_and_absorbs_within_capacity() {
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(body["code"], "dependency-unavailable");
     }
-    assert!(drained.try_recv().is_err(), "more than two requests were shed");
+    assert!(
+        drained.try_recv().is_err(),
+        "more than two requests were shed"
+    );
     drop(guard);
     for caller in callers {
         caller.await.unwrap();

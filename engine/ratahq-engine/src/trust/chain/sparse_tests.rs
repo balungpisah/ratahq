@@ -2,7 +2,6 @@
 //! large graph.
 #![allow(clippy::unwrap_used)]
 
-
 use super::*;
 use crate::trust::number::Interval64;
 
