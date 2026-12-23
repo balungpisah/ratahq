@@ -48,11 +48,6 @@ pub const TRUST_RELEASE_SCHEMA: &str = "ratahq-trust-release/1";
 /// Anchors one release may name. The community view seeds one chain entry per anchor.
 pub const MAX_TRUST_RELEASE_ANCHORS: usize = 1_024;
 pub const MAX_TRUST_RELEASE_VERIFIERS: usize = 1_024;
-/// Maximum number of governed `area_mapping` entries a single trust release may declare.
-pub const MAX_TRUST_RELEASE_AREA_MAPPINGS: usize = 64;
-/// Maximum directed hop depth permitted in a release's `area_mapping` graph (bounded hop attenuation).
-pub const MAX_AREA_MAPPING_HOPS: usize = 2;
-
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TrustReleaseAnchor {
@@ -123,10 +118,9 @@ impl TrustReleaseContent {
     /// the release can serve both views. The operator signing command runs this before
     /// signing, so a signed release is always admissible.
     ///
-    /// Beyond the engine's own bounds: `clip_cap ≥ restart`, the personal view's seed bound
-    /// (one seed of share 1, `docs/plans/2026-11-10-trust-math-v2.md` §3), which also covers
-    /// every community share; and `area_mapping` is bounded in cardinality, acyclic, and
-    /// limited to at most [`MAX_AREA_MAPPING_HOPS`] directed hops.
+    /// Beyond the engine's own bounds: a release serves exactly one context, so it names no
+    /// `area_mapping`; and `clip_cap ≥ restart`, the personal view's seed bound (one seed of share 1,
+    /// `docs/plans/2026-11-10-trust-math-v2.md` §3).
     pub fn check(&self) -> Result<TrustParameters, TrustReleaseError> {
         if self.effective_at_unix_seconds >= self.expires_at_unix_seconds {
             return Err(bound("effective_at must precede expires_at"));
@@ -160,12 +154,11 @@ impl TrustReleaseContent {
                 return Err(bound("a verifier is named twice"));
             }
         }
-        if self.parameters.area_mapping.len() > MAX_TRUST_RELEASE_AREA_MAPPINGS {
-            return Err(bound(format!(
-                "area_mapping exceeds the limit of {MAX_TRUST_RELEASE_AREA_MAPPINGS} entries"
-            )));
+        if !self.parameters.area_mapping.is_empty() {
+            return Err(bound(
+                "a release serves one context and names no area_mapping",
+            ));
         }
-        check_area_mapping_hops(&self.parameters.area_mapping)?;
         if self.parameters.clip_cap < self.parameters.restart {
             return Err(bound(
                 "clip_cap must be at least restart so a personal view can be seeded",
@@ -176,44 +169,6 @@ impl TrustReleaseContent {
             .validate()
             .map_err(|error| TrustReleaseError::Parameters(error.to_string()))
     }
-}
-
-/// Verify that `area_mapping` is acyclic and has directed path length at most
-/// [`MAX_AREA_MAPPING_HOPS`] (bounded hop attenuation).
-fn check_area_mapping_hops(
-    mappings: &[ratahq_engine::trust::parameters::AreaMapping],
-) -> Result<(), TrustReleaseError> {
-    if mappings.is_empty() {
-        return Ok(());
-    }
-    let mut adj: std::collections::BTreeMap<&str, Vec<&str>> = std::collections::BTreeMap::new();
-    for mapping in mappings {
-        adj.entry(mapping.from.as_str())
-            .or_default()
-            .push(mapping.to.as_str());
-    }
-    for start in adj.keys().copied() {
-        let mut stack: Vec<(&str, usize, Vec<&str>)> = vec![(start, 0, vec![start])];
-        while let Some((node, depth, path)) = stack.pop() {
-            if let Some(neighbors) = adj.get(node) {
-                for &next in neighbors {
-                    if path.contains(&next) {
-                        return Err(bound("area_mapping must be acyclic"));
-                    }
-                    let next_depth = depth + 1;
-                    if next_depth > MAX_AREA_MAPPING_HOPS {
-                        return Err(bound(format!(
-                            "area_mapping exceeds the bounded hop limit of {MAX_AREA_MAPPING_HOPS}"
-                        )));
-                    }
-                    let mut next_path = path.clone();
-                    next_path.push(next);
-                    stack.push((next, next_depth, next_path));
-                }
-            }
-        }
-    }
-    Ok(())
 }
 
 /// `sha256:` digest of `bytes`, the digest-string rule of every governor artifact.
@@ -528,37 +483,7 @@ mod tests {
                 to: ratahq_engine::trust::signal::AreaId::new("this").unwrap(),
                 factor: Rational::new(1, 2),
             });
-        assert!(mapped.check().is_ok(), "bounded 1-hop area_mapping admits");
-
-        // Cyclic area_mapping is refused.
-        let mut cyclic = mapped.clone();
-        cyclic
-            .parameters
-            .area_mapping
-            .push(ratahq_engine::trust::parameters::AreaMapping {
-                from: ratahq_engine::trust::signal::AreaId::new("this").unwrap(),
-                to: ratahq_engine::trust::signal::AreaId::new("other").unwrap(),
-                factor: Rational::new(1, 2),
-            });
-        assert!(matches!(cyclic.check(), Err(TrustReleaseError::Bound(_))));
-
-        // Exceeding MAX_AREA_MAPPING_HOPS (3-hop chain) is refused.
-        let mut deep = mapped;
-        deep.parameters
-            .area_mapping
-            .push(ratahq_engine::trust::parameters::AreaMapping {
-                from: ratahq_engine::trust::signal::AreaId::new("this").unwrap(),
-                to: ratahq_engine::trust::signal::AreaId::new("third").unwrap(),
-                factor: Rational::new(1, 2),
-            });
-        deep.parameters
-            .area_mapping
-            .push(ratahq_engine::trust::parameters::AreaMapping {
-                from: ratahq_engine::trust::signal::AreaId::new("third").unwrap(),
-                to: ratahq_engine::trust::signal::AreaId::new("fourth").unwrap(),
-                factor: Rational::new(1, 2),
-            });
-        assert!(matches!(deep.check(), Err(TrustReleaseError::Bound(_))));
+        assert!(matches!(mapped.check(), Err(TrustReleaseError::Bound(_))));
 
         let mut inadmissible = content();
         inadmissible.parameters.depth = 0;

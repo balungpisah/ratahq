@@ -76,6 +76,7 @@ fn map_full(
             excluded_sources: &excluded,
             cutoff: CUTOFF,
         },
+        &[],
     )
     .unwrap()
 }
@@ -1112,6 +1113,7 @@ fn the_platform_as_verifier_counts_its_resolution_of_a_members_observation() {
                 excluded_sources: &BTreeSet::new(),
                 cutoff: CUTOFF,
             },
+            &[],
         )
         .unwrap()
     };

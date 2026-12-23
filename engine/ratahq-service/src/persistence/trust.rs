@@ -14,7 +14,7 @@ use crate::{
     service::ReadCore,
     trust_evidence::{
         AreaSelection, CrossAppSource, all_established, area_sources, declares_unknown_control,
-        effective_cross_app_parameters, map_area_with_cross_app,
+        effective_cross_app_parameters, map_area,
     },
     trust_opinion::{
         AreaKey, AreaScope, CachedArea, ParameterSource, TRUST_OPINION_METHOD_ID, TrustAbstention,
@@ -265,7 +265,7 @@ async fn answer<S: Store>(
                             local_subject: local_subject.clone(),
                         })
                         .collect();
-                    let mapped = map_area_with_cross_app(
+                    let mapped = map_area(
                         &cut.records,
                         cut.roster.as_ref(),
                         &AreaSelection {
@@ -277,7 +277,6 @@ async fn answer<S: Store>(
                             excluded_sources: &excluded,
                             cutoff: now,
                         },
-                        &governance.parameters().set().area_mapping,
                         &cross_sources,
                     )?;
                     let effective_parameters = effective_cross_app_parameters(

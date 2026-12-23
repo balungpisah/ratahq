@@ -1378,6 +1378,7 @@ fn empty_area() -> Arc<CachedArea> {
             excluded_sources: &BTreeSet::new(),
             cutoff: 0,
         },
+        &[],
     )
     .unwrap();
     Arc::new(build_area(mapped, &parameter_set().validate().unwrap(), 0).unwrap())
