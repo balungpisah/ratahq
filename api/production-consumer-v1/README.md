@@ -120,9 +120,9 @@ answer with none, more than eight, or a repeated `kid` changes nothing. A change
 at most once a day, so six to seven days after the last successful refresh). Setting the keys, even
 unchanged ones, starts a new limit. A key change by the provider ends no session. Keys the administrator sets on such a route last
 until the next successful refresh. A current key they leave out is dropped and stays dropped: no
-refresh takes over that key again, under its id or another, nor another key under its id, until the
-administrator sets it. `dropped_key_ids` lists them. A refresh that finds only dropped keys has
-failed. A route without `jwks_uri` changes only through its keys operation and has no
+refresh takes over that key again, under its id or another, until the administrator sets it. Another
+key under its id is refused too, until the administrator sets a key with that id. `dropped_key_ids`
+lists the ids of the dropped keys. A refresh that finds only refused keys has failed. A route without `jwks_uri` changes only through its keys operation and has no
 time limit.
 `token_endpoint_auth_method` is `none` (the default) or `client_secret_basic`, for a provider that
 issues RataHQ a client secret. The secret never travels in this contract: the operator holds it in
@@ -174,7 +174,9 @@ valid for 15 minutes. It is held in memory only, so every request, a repeated on
 new link and a restart ends it. The person accepts it while signed in to RataHQ itself with
 `POST /api/v1/subject/claims/accept` (`{claim_token}`, `x-csrf-token`, `Idempotency-Key`); a
 session from the platform's own provider is refused with `403 subject-session-class-insufficient`.
-The receipt reports `state: "claimed"` under the same membership handle. This release has no
+The receipt reports `state: "claimed"` under the same membership handle. A refused accept leaves the
+link usable; repeating an accepted one under its `Idempotency-Key` returns the receipt, for as long as
+the link is valid. This release has no
 supported way to register a RataHQ sign-in route, so a deployment cannot complete a claim yet.
 
 First-binding invitations (owner decision 1): `POST /api/v1/memberships/{handle}/invitations`

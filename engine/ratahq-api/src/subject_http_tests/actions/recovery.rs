@@ -215,6 +215,53 @@ async fn recovery_codes_need_a_step_up_and_are_shown_once() {
     assert!(!text.contains("subject-bob"));
 }
 
+/// New codes asked for again after the replay horizon are refused by the retained history, and
+/// that refusal keeps the session and its step-up.
+#[tokio::test]
+async fn codes_asked_for_again_after_their_replay_horizon_are_refused_and_keep_the_session() {
+    const REPLAY_HORIZON: u64 = 7 * 24 * 60 * 60;
+    let world = world().await;
+    let (_, bob_invitation) = world.invitations[0].clone();
+    let cookie = signed_in(&world, APP, &bob_invitation).await;
+    enrol(&world, &cookie, "codes-repeated").await;
+
+    advance(&world, REPLAY_HORIZON + 301);
+    let cookie = login(&world, APP).await.1.unwrap();
+    let cookie = step_up(&world, &cookie, "recovery-codes").await;
+    assert_problem(
+        &post_action(
+            &world,
+            "/api/v1/subject/recovery-codes",
+            &cookie,
+            "codes-repeated",
+            None,
+        )
+        .await,
+        StatusCode::CONFLICT,
+        "idempotency-conflict",
+    );
+    let (status, view) = session(&world, &cookie).await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(view["step_up_action"], "recovery-codes");
+}
+
+#[tokio::test]
+async fn a_recovery_attempt_the_store_did_not_take_is_not_called_a_wrong_code() {
+    let world = world().await;
+    let (_, bob_invitation) = world.invitations[0].clone();
+    let cookie = signed_in(&world, APP, &bob_invitation).await;
+    let (_, codes) = enrol(&world, &cookie, "codes-conflict").await;
+    // Another writer moves the stored state on, so this service's next write is refused.
+    let at = world.clock.load(Ordering::SeqCst);
+    let mut other = PersistedService::start(config(at), world.store.clone())
+        .await
+        .unwrap();
+    provision(&mut other, APP, "subject-dave", at).await;
+
+    let (status, _, answer) = attempt(&world, APP, &codes[0], [203, 0, 113, 9]).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
+}
+
 #[tokio::test]
 async fn a_code_begins_recovery_revokes_every_session_and_works_once() {
     let world = world().await;

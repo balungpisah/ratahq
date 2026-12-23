@@ -34,8 +34,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     domain::{
-        ApplicationId, ApplicationRole, BindingId, BindingKey, MembershipHandle, MembershipId,
-        ParticipationEpochId, PresentationAlias, ProofClass, TenantId,
+        ApplicationId, BindingId, BindingKey, MembershipHandle, MembershipId, ParticipationEpochId,
+        PresentationAlias, ProofClass, TenantId,
     },
     person::ParticipationEpochStatus,
 };
@@ -209,13 +209,22 @@ pub struct MembershipRecord {
     pub binding_epoch: u64,
     pub creation_route: CreationRoute,
     pub controller_confirmed: bool,
-    pub application_asserted_roles: BTreeSet<ApplicationRole>,
+    /// Set once, when a person claims a relation its application had declared.
+    pub claimed: Option<ClaimRecord>,
     pub presentation_aliases: BTreeSet<PresentationAlias>,
     pub predecessor: Option<MembershipId>,
     pub successor: Option<MembershipId>,
     /// Ordinal of this relation in the (subject, application) history. Every post-terminal
     /// rejoin or successor increments it, so no handle is ever derived twice.
     pub rejoin_ordinal: u64,
+}
+
+/// How and when a person claimed one membership.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClaimRecord {
+    pub claimed_at: u64,
+    pub ceremony_id: String,
 }
 
 impl MembershipRecord {

@@ -107,7 +107,8 @@ async fn provision_joined(
     provision(service, application, subject, at).await
 }
 
-async fn register_route(world: &World, application: &str) {
+/// `jwks_uri` is where the service may fetch the provider's keys itself, if anywhere.
+async fn register_route(world: &World, application: &str, jwks_uri: Option<String>) {
     let body = json!({
         "created_at_unix_seconds": world.clock.load(Ordering::SeqCst),
         "route": ROUTE,
@@ -116,6 +117,7 @@ async fn register_route(world: &World, application: &str) {
         "redirect_uri": CALLBACK,
         "authorization_endpoint": world.idp.authorization_endpoint(),
         "token_endpoint": world.idp.token_endpoint(),
+        "jwks_uri": jwks_uri,
         "namespace_scope_kind": "application",
         "namespace_version": "v1",
         "keys": [world.idp.pinned_key()],
@@ -207,8 +209,8 @@ async fn world_with_custody(
         invitations: vec![bob, carol],
         manager,
     };
-    register_route(&world, APP).await;
-    register_route(&world, MANAGEMENT_APPLICATION).await;
+    register_route(&world, APP, None).await;
+    register_route(&world, MANAGEMENT_APPLICATION, None).await;
     world
 }
 
