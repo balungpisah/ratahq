@@ -30,6 +30,7 @@ from ratahq_consumer import (
     decode_hex,
     decode_hex_fixed,
     encode_hex,
+    from_base64url,
     generate_idempotency_key,
     is_sha256_digest,
     length_prefixed,
@@ -42,6 +43,8 @@ from ratahq_consumer import (
     sign_evidence_transition,
     signing_message,
     to_base64url,
+    validate_consumer_identifier,
+    validate_idempotency_key,
     validate_origin,
     verify_client_assertion,
     verify_ed25519,
@@ -605,6 +608,32 @@ class TestRatahqClient(unittest.TestCase):
             self.assertEqual(ctx.exception.code, "registration-capacity-exhausted")
             self.assertEqual(ctx.exception.retry_after, 12)
             self.assertEqual(ctx.exception.request_id, "req-503")
+        finally:
+            server.close()
+
+    def test_a_trailing_newline_is_refused_everywhere(self) -> None:
+        key = "k" * 22
+        for call in (
+            lambda: validate_consumer_identifier("application-example\n"),
+            lambda: validate_idempotency_key(key + "\n"),
+            lambda: from_base64url("AAAA\n"),
+        ):
+            with self.assertRaises(CredentialError):
+                call()
+        with self.assertRaises(CanonicalError):
+            decode_hex("a\n")
+        sent: list[str] = []
+
+        def handler(method: str, path: str, headers: dict[str, str], body: Any) -> Any:
+            sent.append(path)
+            return (500, {}, {})
+
+        server = _MockServer(handler)
+        try:
+            client = RatahqClient(origin=server.origin, credential=_fixture_credential())
+            with self.assertRaises(ValidationError):
+                client.get_membership("a" * 32 + "\n")
+            self.assertEqual(sent, [])
         finally:
             server.close()
 

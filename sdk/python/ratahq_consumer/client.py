@@ -33,7 +33,7 @@ MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 DEFAULT_TIMEOUT_SECONDS = 30.0
 _MAX_PASSPORT_SOURCES = 8
 
-_MEMBERSHIP_HANDLE_RE = re.compile(r"^[0-9a-f]{32}$")
+_MEMBERSHIP_HANDLE_RE = re.compile(r"[0-9a-f]{32}")
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _WHITESPACE_OR_CONTROL_RE = re.compile(r"[\s\x00-\x1f\x7f]")
 
@@ -156,7 +156,7 @@ def validate_token_audience_for(origin: str, audience: str) -> str:
 
 
 def _validate_membership_handle(handle: str) -> None:
-    if not isinstance(handle, str) or not _MEMBERSHIP_HANDLE_RE.match(handle):
+    if not isinstance(handle, str) or not _MEMBERSHIP_HANDLE_RE.fullmatch(handle):
         raise ValidationError(
             "invalid membership handle: expected 32 lowercase hexadecimal characters"
         )
