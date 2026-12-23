@@ -111,7 +111,7 @@ if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
         "$(docker --version 2>/dev/null | head -n 1)"
 else
     report_warning \
-        'docker is unavailable — database-gated suites will SKIP, not fail (optional)' \
+        'docker is unavailable — database-gated suites will fail (optional for static checks)' \
         'https://docs.docker.com/get-docker/  (then start the daemon)'
 fi
 

@@ -46,5 +46,4 @@ else
     fi
 fi
 
-git diff --check
 printf '%s\n' 'ALL_PRODUCTION_DOCUMENTATION_GATES_OK'

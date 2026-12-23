@@ -131,7 +131,7 @@ jobs:
       - name: Python SDK tests
         run: |
           python3 -m venv .ci-sdk-py
-          .ci-sdk-py/bin/python -m pip install --disable-pip-version-check cryptography
+          .ci-sdk-py/bin/python -m pip install --disable-pip-version-check 'cryptography>=44,<50'
           PYTHONPATH=sdk/python .ci-sdk-py/bin/python -m unittest discover -s sdk/python/tests -v
 
   contextual-passport:
@@ -247,4 +247,11 @@ jobs:
           npm run typecheck
           npm test
           npm run build
-          git diff --exit-code ../engine/ratahq-shell/static ../engine/ratahq-api/static
+          # Unlike `git diff`, this also reports build output that was never committed.
+          drift=$(git status --porcelain -- ../engine/ratahq-shell/static ../engine/ratahq-api/static)
+          if [ -n "$drift" ]; then
+            echo "committed web assets differ from the build:" >&2
+            echo "$drift" >&2
+            git diff --stat -- ../engine
+            exit 1
+          fi

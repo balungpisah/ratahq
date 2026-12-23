@@ -37,6 +37,10 @@ python3 scripts/production-admission/test_ai_admission.py >"$TEST_ROOT/productio
 # The backup and removals-copy scripts' own regressions, against fake tools (Linux only, like them).
 python3 scripts/development/test_backup_postgres.py >"$TEST_ROOT/backup-tests.out" 2>&1
 python3 scripts/development/test_copy_removals.py >"$TEST_ROOT/removals-copy-tests.out" 2>&1
+bash scripts/development/test-backup-restore-contract.sh >"$TEST_ROOT/backup-contract.out"
+grep -Fxq 'BACKUP_CONTRACT_OK' "$TEST_ROOT/backup-contract.out"
+bash scripts/development/test-version-compatibility-contract.sh >"$TEST_ROOT/version-contract.out" 2>&1
+grep -Fxq 'VERSION_COMPATIBILITY_CONTRACT_TEST_OK' "$TEST_ROOT/version-contract.out"
 
 python3 scripts/check_final_review.py review-evidence.json >"$TEST_ROOT/review.out"
 grep -Fq 'FINAL REVIEW ARTIFACT: verified' "$TEST_ROOT/review.out"
@@ -90,6 +94,7 @@ fi
 python3 scripts/check_markdown_links.py >"$TEST_ROOT/links.out"
 grep -Fq 'MARKDOWN LINKS: all relative targets resolve' "$TEST_ROOT/links.out"
 
+bash scripts/check_diff_whitespace.sh >"$TEST_ROOT/diff.out"
+grep -Fq 'DIFF_WHITESPACE_OK' "$TEST_ROOT/diff.out"
 
-git diff --check
 printf '%s\n' 'ALL_CURRENT_GATES_OK'

@@ -11,6 +11,17 @@ GATES="$REPO_ROOT/gates/production-consumer-v1"
 "$REPO_ROOT/scripts/production-consumer/check-public-contract.sh" >/dev/null || \
     fail 'authoritative public contract check failed'
 
+# The generated schemas and fixtures must be what their generators write today.
+generated=$(mktemp -d "${TMPDIR:-/tmp}/ratahq-contract.XXXXXX")
+trap 'rm -rf -- "$generated"' EXIT
+cp -R "$REPO_ROOT/api/production-consumer-v1" "$generated/contract"
+for generator in evidence-schemas evidence-fixtures trust-opinion-contract; do
+    python3 "$SCRIPT_DIR/generate-$generator.py" "$generated/contract" >/dev/null || \
+        fail "contract generator failed: $generator"
+done
+diff -r "$REPO_ROOT/api/production-consumer-v1" "$generated/contract" >&2 || \
+    fail 'a generated contract file was edited by hand or is stale; run its generator'
+
 # The contribution and Passport shapes a consumer relies on: closed objects, exact command
 # headers and routes bound to their published schemas.
 python3 - "$REPO_ROOT/api/production-consumer-v1" <<'PY' || exit 1
