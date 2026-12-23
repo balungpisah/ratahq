@@ -8,15 +8,17 @@ changes one axis.
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import importlib.util
+import io
 import json
 import subprocess
 import sys
 import tempfile
 import unittest
 from copy import deepcopy
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -73,6 +75,36 @@ SPEC.loader.exec_module(CHECKER)
 def repo_packet() -> dict:
     # V1 stays a separately tested contract when the active template selects v2.
     return json.loads(LEGACY_PACKET.read_text(encoding="utf-8"))
+
+
+def repo_packet_expiry() -> datetime:
+    packet = json.loads(REPO_PACKET.read_text(encoding="utf-8"))
+    if packet["admission_status"] != "ADMITTED":
+        raise unittest.SkipTest("the stored packet is not admitted, so it has no admission to expire")
+    return min(
+        datetime.fromisoformat(control["evidence"]["expires_at"].replace("Z", "+00:00"))
+        for control in packet["controls"] if "evidence" in control
+    )
+
+
+def release_arguments() -> list[str]:
+    candidate = json.loads(REPO_PACKET.read_text(encoding="utf-8"))["candidate"]
+    return [
+        str(REPO_PACKET), "--require-admitted",
+        "--expected-source-commit", candidate["source_commit"],
+        "--expected-image-digest", candidate["image_digest"],
+        "--expected-environment", candidate["environment"],
+    ]
+
+
+def cli_at(clock: datetime, *args: str) -> tuple[str, str]:
+    """Run the CLI with every read of the real clock answered by `clock`."""
+    stdout, stderr = io.StringIO(), io.StringIO()
+    injected = CHECKER.utc_now
+    with patch.object(CHECKER, "utc_now", lambda now: clock if now is None else injected(now)):
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            CHECKER.run_cli(list(args))
+    return stdout.getvalue(), stderr.getvalue()
 
 
 def independent_artifact_bytes() -> bytes:
@@ -210,7 +242,38 @@ class AdmissionTests(unittest.TestCase):
     def test_repository_packet_validates(self) -> None:
         packet = json.loads(REPO_PACKET.read_text(encoding="utf-8"))
         self.assertIn(packet["admission_status"], {"NOT_ADMITTED", "ADMITTED"})
-        CHECKER.validate(packet, artifact_root=REPO_PACKET.parent)
+        CHECKER.validate(packet, now=CHECKER.packet_clock(packet), artifact_root=REPO_PACKET.parent)
+
+    def test_development_check_gives_the_same_answer_at_any_date(self) -> None:
+        expiry = repo_packet_expiry()
+        for clock, lapsed in (
+            (datetime(2000, 1, 1, tzinfo=timezone.utc), False),
+            (expiry - timedelta(seconds=1), False),
+            (expiry, True),
+            (datetime(2126, 1, 1, tzinfo=timezone.utc), True),
+        ):
+            with self.subTest(clock=clock):
+                stdout, stderr = cli_at(clock, "--self-test")
+                self.assertEqual(stdout, "PRODUCTION_ADMISSION_EVIDENCE_CHECKER_OK\n")
+                self.assertEqual("PRODUCTION_ADMISSION_LAPSED" in stderr, lapsed, stderr)
+
+    def test_release_check_refuses_the_stored_packet_once_it_expires(self) -> None:
+        expiry = repo_packet_expiry()
+        stdout, _ = cli_at(expiry - timedelta(seconds=1), *release_arguments())
+        self.assertIn("PRODUCTION_ADMISSION_STATUS: ADMITTED", stdout)
+        with self.assertRaisesRegex(SystemExit, "PRODUCTION_ADMISSION_EVIDENCE_REFUSED: .*expired evidence"):
+            cli_at(expiry, *release_arguments())
+
+    def test_release_check_uses_the_real_clock(self) -> None:
+        if datetime.now(timezone.utc) < repo_packet_expiry():
+            self.skipTest("the stored evidence has been renewed and is current")
+        result = subprocess.run(
+            [sys.executable, str(CHECKER_PATH), *release_arguments()],
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("expired evidence", result.stderr)
+        self.assertNotIn("PRODUCTION_ADMISSION_STATUS", result.stdout)
 
     def test_one_current_bound_verified_control_is_schema_valid_without_admission(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

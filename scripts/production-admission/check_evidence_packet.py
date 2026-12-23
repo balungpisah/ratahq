@@ -543,11 +543,42 @@ def load(path: Path) -> dict:
     return json_object(read_bounded(path, MAX_JSON_BYTES))
 
 
+def packet_clock(packet: dict) -> dt.datetime:
+    """When the packet says it was assembled.
+
+    Development checks judge the stored packet as of this instant, so they do not
+    change with the calendar. A release (--require-admitted) uses the real clock.
+    """
+    return timestamp(packet.get("updated_at"), "updated_at")
+
+
+def earliest_expiry(packet: dict) -> dt.datetime | None:
+    return min(
+        (timestamp(control["evidence"]["expires_at"], f"{control['id']}.expires_at")
+         for control in packet["controls"] if control["status"] == "verified"),
+        default=None,
+    )
+
+
+def report_lapse(packet: dict) -> None:
+    """Say on stderr, without failing, that the stored evidence has expired."""
+    expires = earliest_expiry(packet)
+    if expires is None or expires > utc_now(None):
+        return
+    annotation = "::warning title=Production admission lapsed::" if os.environ.get("GITHUB_ACTIONS") == "true" else ""
+    print(
+        f"{annotation}PRODUCTION_ADMISSION_LAPSED: stored evidence expired at {expires.isoformat()}; "
+        "--require-admitted refuses it until the owner renews it on the real host",
+        file=sys.stderr,
+    )
+
+
 def self_test() -> None:
     if not MANDATORY_RELEASE_IDS <= REQUIRED_IDS:
         raise SystemExit("self-test failed: frozen mandatory IDs are not in the inventory")
     packet = load(PACKET)
-    validate(packet, artifact_root=PACKET.parent)
+    as_of = packet_clock(packet)
+    validate(packet, now=as_of, artifact_root=PACKET.parent)
     bad_admission = copy.deepcopy(packet)
     bad_admission["admission_status"] = "ADMITTED"
     unmet = next(
@@ -556,7 +587,7 @@ def self_test() -> None:
     unmet["status"] = "pending"
     unmet.pop("evidence", None)
     try:
-        validate(bad_admission, artifact_root=PACKET.parent)
+        validate(bad_admission, now=as_of, artifact_root=PACKET.parent)
     except InvalidPacket:
         pass
     else:
@@ -568,7 +599,7 @@ def self_test() -> None:
     stripped["status"] = "verified"
     stripped.pop("evidence", None)
     try:
-        validate(bad_evidence, artifact_root=PACKET.parent)
+        validate(bad_evidence, now=as_of, artifact_root=PACKET.parent)
     except InvalidPacket:
         pass
     else:
@@ -576,7 +607,7 @@ def self_test() -> None:
     demoted = copy.deepcopy(packet)
     next(control for control in demoted["controls"] if control["id"] in MANDATORY_RELEASE_IDS)["release_required"] = False
     try:
-        validate(demoted, artifact_root=PACKET.parent)
+        validate(demoted, now=as_of, artifact_root=PACKET.parent)
     except InvalidPacket as error:
         if "required-control demotion" not in str(error):
             raise SystemExit(f"self-test failed: demotion not diagnosed: {error}")
@@ -618,6 +649,7 @@ def self_test() -> None:
         else:
             raise SystemExit("self-test failed: expired evidence was accepted")
     print("PRODUCTION_ADMISSION_EVIDENCE_CHECKER_OK")
+    report_lapse(packet)
 
 
 def run_cli(argv: list[str] | None = None) -> None:
@@ -626,7 +658,7 @@ def run_cli(argv: list[str] | None = None) -> None:
     )
     parser.add_argument("packet", nargs="?", type=Path)
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--self-test", action="store_true")
+    mode.add_argument("--self-test", action="store_true", help="Development gate: check the stored packet as of its own updated_at")
     parser.add_argument("--now", help="Injected UTC clock ending in Z")
     parser.add_argument("--artifact-root", type=Path)
     parser.add_argument("--receipt-pubkey", type=Path, help="Trusted Ed25519 public key PEM; required for v1")

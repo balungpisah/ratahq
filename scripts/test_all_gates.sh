@@ -30,6 +30,7 @@ python3 scripts/test_standing_successor_ai_review.py >"$TEST_ROOT/ai-review-test
 
 # Both production admission profiles and the active AI policy are exercised in CI.
 # Preparation success is not a release decision; deployment uses --require-admitted.
+# The self-test reports lapsed evidence on stderr, which stays visible here.
 python3 scripts/production-admission/check_documents.py --governance >"$TEST_ROOT/production-policy.out"
 python3 scripts/production-admission/check_evidence_packet.py --self-test >"$TEST_ROOT/production-evidence.out"
 python3 scripts/production-admission/test_check_evidence_packet.py >"$TEST_ROOT/production-v1-tests.out" 2>&1
