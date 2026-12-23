@@ -1,5 +1,5 @@
 //! Shared fixtures for the register's test modules: a harness with two registered
-//! applications and one provider adapter, role and subject capabilities, logins, and the
+//! applications, role and subject capabilities, logins, and the
 //! person-building flows every family of commands starts from.
 
 #![allow(clippy::unwrap_used)]
@@ -8,8 +8,8 @@ pub(super) use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) use super::*;
 pub(super) use crate::domain::{
-    AccountNamespace, ActorRef, ApplicationUserId, NamespaceScopeKind, ProviderAdapterConfig,
-    ProviderSubject,
+    AccountNamespace, ActorRef, ApplicationUserId, NamespaceScopeId, NamespaceScopeKind,
+    ProviderIssuer, ProviderSubject,
 };
 pub(super) use crate::event::IdentityActor;
 pub(super) use crate::provider_verify::test_tokens as tokens;
@@ -233,18 +233,6 @@ impl RegisterHarness {
                 )
                 .unwrap();
         }
-        register
-            .register_provider_adapter(
-                &registry(),
-                ProviderAdapterConfig {
-                    provider_kind: provider_kind(),
-                    canonical_issuer: provider_issuer(),
-                    namespace_scope_kind: NamespaceScopeKind::Application,
-                    namespace_version: NamespaceVersion::new("v1").unwrap(),
-                    sector: None,
-                },
-            )
-            .unwrap();
         Self {
             register,
             _bootstrap: bootstrap,
@@ -361,14 +349,6 @@ pub(super) fn assert_whole_state_eq(left: &IdentityRegister, right: &IdentityReg
     assert_eq!(left, right);
 }
 
-pub(super) fn provider_kind() -> ProviderKind {
-    ProviderKind::new("oidc").unwrap()
-}
-
-pub(super) fn provider_issuer() -> ProviderIssuer {
-    ProviderIssuer::new("issuer.example").unwrap()
-}
-
 pub(super) fn account_ref(app: &str, user: &str) -> ApplicationAccountRef {
     ApplicationAccountRef::new(
         application(app),
@@ -402,31 +382,23 @@ pub(super) fn account_login(
         .unwrap()
 }
 
-/// The OAuth login, minted by the register through the adapter an operator REGISTERED. The
-/// test can no more choose the namespace tag, sector, issuer, or version than a caller can:
-/// it names a provider and a subject, and the registered declaration decides the rest.
-pub(super) fn oauth_login(
-    register: &IdentityRegister,
-    app: &str,
-    provider_subject: &str,
-) -> AuthenticatedPrincipal {
-    register
-        .test_provider_assertion(
-            &provider_kind(),
-            &provider_issuer(),
-            &application(app),
-            ProviderSubject::new(provider_subject).unwrap(),
-        )
-        .unwrap()
+/// A provider login without a token, in the application-scoped namespace the test route
+/// declares.
+pub(super) fn oauth_login(app: &str, provider_subject: &str) -> AuthenticatedPrincipal {
+    let principal = crate::domain::ExternalPrincipalRef::from_route(
+        ProviderIssuer::new("issuer.example").unwrap(),
+        NamespaceScopeKind::Application,
+        NamespaceScopeId::new(app).unwrap(),
+        ProviderSubject::new(provider_subject).unwrap(),
+        NamespaceVersion::new("v1").unwrap(),
+    )
+    .unwrap();
+    AuthenticatedPrincipal::from_provider_assertion(principal, application(app))
 }
 
 /// The key that login reserves, for the resolution-side assertions.
-pub(super) fn oauth_key(
-    register: &IdentityRegister,
-    app: &str,
-    provider_subject: &str,
-) -> BindingKey {
-    oauth_login(register, app, provider_subject).key().clone()
+pub(super) fn oauth_key(app: &str, provider_subject: &str) -> BindingKey {
+    oauth_login(app, provider_subject).key().clone()
 }
 
 pub(super) fn register() -> RegisterHarness {
@@ -841,7 +813,7 @@ pub(super) fn generated_register() -> (RegisterHarness, ShownCodes) {
                 .unwrap();
         }
         if index % 5 == 0 {
-            let principal = oauth_login(&register, home, &format!("provider-{index}"));
+            let principal = oauth_login(home, &format!("provider-{index}"));
             register
                 .link_as(&subject(&who), &application(home), &principal)
                 .unwrap();

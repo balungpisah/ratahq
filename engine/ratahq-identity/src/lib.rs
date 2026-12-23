@@ -46,14 +46,10 @@
 //!   refused for any other person, membership, binding or moved epoch. The constitutional
 //!   bootstrap cannot grant the subject-controller role.
 //! - **Callers cannot choose an external namespace.** [`domain::ExternalPrincipalRef`] has no
-//!   public constructor; only [`domain::ProviderAdapter`] mints one, and an adapter itself has
-//!   no public constructor and no `Deserialize`. An adapter exists only because a tenant
-//!   administrator or the constitutional policy authority registered a
-//!   [`domain::ProviderAdapterConfig`] through
-//!   [`register::IdentityRegister::register_provider_adapter`]. The scope kind, sector,
-//!   issuer, and canonicalization version are that operator's declaration, never a per-login
-//!   input, and the tenant a `tenant`-scoped namespace uses is the register's own resolved
-//!   owning tenant.
+//!   public constructor: only an ID token verified against a tenant-registered
+//!   [`provider_route::ProviderRoute`] mints one. The scope kind, issuer and canonicalization
+//!   version are that route's declaration, never a per-login input, and the tenant a
+//!   `tenant`-scoped namespace uses is the register's own resolved owning tenant.
 //! - **Invalid lifecycle transitions do not exist.** [`membership::next_membership_state`]
 //!   and [`membership::next_binding_state`] are total functions over the card's tables; an
 //!   edge that is not in the table returns `None` and the command refuses. A binding
@@ -88,9 +84,7 @@
 //! per-record epoch against its ceiling; every pair reservation and key reservation in both
 //! directions; that every membership names a known person; that every membership handle is exactly the one the
 //! register's own deriver produces from that membership's key, that no two memberships share
-//! one, and that the issued-handle set is exactly the set of membership handles; and that every
-//! registered provider adapter is filed under its own identity and would still pass its
-//! registration validator; that every membership's stored tenant still matches the
+//! one, and that the issued-handle set is exactly the set of membership handles; that every membership's stored tenant still matches the
 //! consumed `ApplicationId -> TenantId` map, using the same validator live commands use; that
 //! the retained journal is within its bound and strictly increasing; that the split set is
 //! exactly the set of repairs the merge records name, each named once; and that a recorded
@@ -148,8 +142,8 @@
 //!   another application. Resolution reports that as `unbound` rather than disclosing the
 //!   other application, but the subsequent create then refuses with a conflict, so a
 //!   determined caller can distinguish "never seen" from "reserved elsewhere" behaviourally.
-//!   Closing that channel requires application-scoped provider namespaces, which the adapter
-//!   contract supports and this crate does not mandate;
+//!   Closing that channel requires application-scoped provider namespaces, which a provider
+//!   route supports and this crate does not mandate;
 //! - timing, error-shape, log, metric, support-tool, and export channels are outside a
 //!   library and are not evidenced here at all. The row's paired privacy tests against a real
 //!   deployment remain open.
@@ -212,8 +206,8 @@ pub use domain::{
     AccountNamespace, ActorRef, ApplicationAccountRef, ApplicationId, ApplicationRole,
     ApplicationUserId, AuthenticatedPrincipal, BindingId, BindingKey, ExternalPrincipalRef,
     HandleDerivationKey, MembershipHandle, MembershipId, NamespaceScopeKind, NamespaceVersion,
-    ParticipationEpochId, PresentationAlias, ProofClass, ProviderAdapter, ProviderAdapterConfig,
-    ProviderIssuer, ProviderKind, ProviderRouteId, ProviderSubject, ResolutionCaseId, TenantId,
+    ParticipationEpochId, PresentationAlias, ProofClass, ProviderIssuer, ProviderKind,
+    ProviderRouteId, ProviderSubject, ResolutionCaseId, TenantId,
 };
 pub use error::IdentityError;
 pub use event::{

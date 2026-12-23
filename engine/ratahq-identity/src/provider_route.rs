@@ -10,12 +10,10 @@
 //!
 //! The namespace is the route's own and is confined to the `application` or `tenant` scope.
 //! Provider-public and pairwise-sector namespaces span tenants, so a tenant administrator can
-//! never declare one: the global [`crate::domain::ProviderAdapter`] registry is keyed by
-//! (kind, issuer) across all tenants, and letting one tenant's declaration fix namespace
-//! semantics for every other tenant is the cross-tenant defect the plan names.
+//! never declare one.
 //!
-//! [`ProviderRouteConfig`] is caller-constructible and deserializable, like
-//! [`crate::domain::ProviderAdapterConfig`]: it is not in a mint position. It becomes a usable
+//! [`ProviderRouteConfig`] is caller-constructible and deserializable: it is not in a mint
+//! position. It becomes a usable
 //! route only through the register's tenant-checked registration.
 
 use std::collections::BTreeSet;

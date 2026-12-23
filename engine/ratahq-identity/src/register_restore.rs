@@ -17,7 +17,6 @@ struct RegisterSnapshot {
     #[serde(deserialize_with = "crate::domain::deserialize_handle_derivation_key")]
     handle_key: HandleDerivationKey,
     applications: BTreeMap<ApplicationId, TenantId>,
-    provider_adapters: BTreeMap<String, StoredProviderAdapter>,
     provider_routes: BTreeMap<String, StoredProviderRoute>,
     invitations: BTreeMap<String, InvitationRecord>,
     recovery_codes: BTreeMap<MembershipId, crate::recovery::RecoveryCodeSet>,
@@ -41,7 +40,6 @@ struct RegisterSnapshot {
 /// that must pass before an `IdentityRegister` may be constructed.
 struct RestoredRegisterView<'a> {
     applications: &'a BTreeMap<ApplicationId, TenantId>,
-    provider_adapters: &'a BTreeMap<String, ProviderAdapter>,
     provider_routes: &'a BTreeMap<String, ProviderRoute>,
     invitations: &'a BTreeMap<String, InvitationRecord>,
     recovery_codes: &'a BTreeMap<MembershipId, crate::recovery::RecoveryCodeSet>,
@@ -72,7 +70,6 @@ impl RestoredRegisterView<'_> {
         self.check_counter_ceilings()?;
         self.check_merge_repairs()?;
         self.check_binding_fences()?;
-        self.check_provider_adapters()?;
         self.check_provider_routes()?;
         self.check_invitations()?;
         self.check_recovery()?;
@@ -280,7 +277,7 @@ impl RestoredRegisterView<'_> {
     // `alice`'s person record under the key `mallory` would make every later lookup answer
     // with a record naming a different subject, membership, binding, or case than the one
     // asked for, so every keyed map is checked here, not only the ones whose keys are derived
-    // strings (`pair_reservations`, `key_reservations`, `provider_adapters`, checked below).
+    // strings (`pair_reservations`, `key_reservations`, checked below).
     fn check_keyed_map_identities(&self) -> Result<(), IdentityError> {
         for (subject, person) in self.persons {
             if &person.subject != subject {
@@ -416,36 +413,6 @@ impl RestoredRegisterView<'_> {
                         binding.binding_id
                     ));
                 }
-            }
-        }
-        Ok(())
-    }
-
-    // Every registered adapter must be filed under its own identity, so a snapshot cannot
-    // present an adapter under a key that names a different provider and have a login for
-    // that provider mint keys in this one's namespace.
-    fn check_provider_adapters(&self) -> Result<(), IdentityError> {
-        for (key, adapter) in self.provider_adapters {
-            if &adapter.own_registry_key() != key {
-                return Self::refuse_restore(format!(
-                    "provider adapter filed under {key} identifies itself as {}",
-                    adapter.own_registry_key()
-                ));
-            }
-            // Re-run the registration validator: a snapshot cannot install a declaration the
-            // authorized registration command would have refused.
-            if ProviderAdapter::from_config(ProviderAdapterConfig {
-                provider_kind: adapter.provider_kind().clone(),
-                canonical_issuer: adapter.canonical_issuer().clone(),
-                namespace_scope_kind: adapter.namespace_scope_kind(),
-                namespace_version: adapter.namespace_version().clone(),
-                sector: adapter.sector().cloned(),
-            })
-            .is_err()
-            {
-                return Self::refuse_restore(format!(
-                    "provider adapter {key} would be refused by its own registration validator"
-                ));
             }
         }
         Ok(())
@@ -617,7 +584,6 @@ pub(super) struct RegisterParts {
     pub(super) operator: OperatorPrincipal,
     pub(super) handle_key: HandleDerivationKey,
     pub(super) applications: BTreeMap<ApplicationId, TenantId>,
-    pub(super) provider_adapters: BTreeMap<String, ProviderAdapter>,
     pub(super) provider_routes: BTreeMap<String, ProviderRoute>,
     pub(super) invitations: BTreeMap<String, InvitationRecord>,
     pub(super) recovery_codes: BTreeMap<MembershipId, crate::recovery::RecoveryCodeSet>,
@@ -644,7 +610,6 @@ impl RegisterParts {
         // violates an invariant can never produce even a transiently invalid register.
         RestoredRegisterView {
             applications: &self.applications,
-            provider_adapters: &self.provider_adapters,
             provider_routes: &self.provider_routes,
             invitations: &self.invitations,
             recovery_codes: &self.recovery_codes,
@@ -676,7 +641,6 @@ impl RegisterParts {
             operator: self.operator,
             handle_key: self.handle_key,
             applications: base_map(depths::APPLICATIONS, self.applications),
-            provider_adapters: base_map(depths::PROVIDER_ADAPTERS, self.provider_adapters),
             provider_routes: base_map(depths::PROVIDER_ROUTES, self.provider_routes),
             invitations: base_map(depths::INVITATIONS, self.invitations),
             recovery_codes: base_map(depths::RECOVERY_CODES, self.recovery_codes),
@@ -721,11 +685,6 @@ impl IdentityRegister {
             operator: snapshot.operator,
             handle_key: snapshot.handle_key,
             applications: snapshot.applications,
-            provider_adapters: snapshot
-                .provider_adapters
-                .into_iter()
-                .map(|(key, adapter)| (key, adapter.into_adapter()))
-                .collect(),
             provider_routes,
             invitations: snapshot.invitations,
             recovery_codes: snapshot.recovery_codes,

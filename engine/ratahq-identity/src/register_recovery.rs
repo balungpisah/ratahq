@@ -715,7 +715,7 @@ mod tests {
     fn compromise_suspends_every_membership_and_quarantines_every_binding() {
         let mut register = register();
         let membership = settled_person(&mut register, "alice", APP_A, "user-1");
-        let oauth = oauth_login(&register, APP_A, "provider-sub-1");
+        let oauth = oauth_login(APP_A, "provider-sub-1");
         let binding = register
             .link_as(&subject("alice"), &application(APP_A), &oauth)
             .unwrap();
@@ -739,10 +739,7 @@ mod tests {
             .membership_view(&subject("alice"), &application(APP_A))
             .unwrap();
         assert_eq!(
-            register.resolve(
-                &oauth_key(&register, APP_A, "provider-sub-1"),
-                &application(APP_A)
-            ),
+            register.resolve(&oauth_key(APP_A, "provider-sub-1"), &application(APP_A)),
             Ok(ResolutionOutcome::Suspended { view })
         );
         // Every compromise transition declares a dependency fence.
