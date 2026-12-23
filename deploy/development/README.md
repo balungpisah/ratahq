@@ -29,16 +29,11 @@ the start and names the failing check.
 
 The `authority_integrity` custody secret is mandatory: without it the service does not start.
 Do not change or remove it while the database holds rows; the rows would no longer verify.
-A custody bundle with an unknown member is refused. The head in `service_snapshots` is at most 4,096
-bytes (migration 0010). Migration 0011 stamps each operation receipt with its commit's
-revision; a receipt stored before it refuses start-up (`operation-revision`) until the
-database is initialised again. Migration 0012 drops the unused `rosters`, `snapshots`,
-`manifests` and `artifacts` tables and the journal rows without a tenant; the `migrate`
-service applies it while the API is stopped.
+A custody bundle with an unknown member is refused.
 
-A database written before this change (a composite snapshot, or the dual-write rows of the
-previous build) does not start and names re-initialisation. Initialise the development
-database again; nothing is migrated. An integrity failure on a current database needs
+The schema is one baseline migration. A database made by an earlier build is refused by the
+`migrate` service and by the API; nothing is migrated (see "Stored-format cutovers start a fresh
+ledger" below). An integrity failure on a current database needs
 investigation and recovery from a consistent backup with its matching custody bundle.
 
 ## Business history and applicant status
@@ -49,13 +44,6 @@ shorter operation-replay retention. Set `RATAHQ_HISTORY_RETENTION_SECONDS` in th
 315,360,000 seconds. Invalid values refuse startup. Expired history is hidden immediately,
 with bounded physical cleanup on writes. The original downloaded applicant credential file
 proves access to pending, approved, refused or expired registration status; it is never uploaded.
-
-Upgrade through the embedded additive migrations 0002 and 0003 and the matching runtime grants.
-Migration 0003 preserves history pagination positions after retention removes all prior events.
-Recoverable older operations are marked with backfill provenance; pruned actions cannot be
-recreated. Keep a history-writing backend during a UI rollback. See the
-[browser remediation rollout](../../audit/2026-09-28/browser-remediation/ROLLOUT.md) for the
-backup, restore, rollout and rollback sequence.
 
 ## Edge policy
 
@@ -211,7 +199,8 @@ Required untracked inputs beside `compose.yaml` for a running stack:
   the `DEVELOPMENT_DOMAIN`, and `RATAHQ_SHELL_CREDENTIAL` (host path to the demo
   shell's workload credential, mode 0600);
 - `runtime/` containing `runtime.json`, `genesis-plan.json`, `custody.json`, and
-  `management-bootstrap.json` with matching digests.
+  `management-bootstrap.json` with matching digests, and the directory `removals/`, owned by
+  uid 65532.
 - workload credential files outside the deployment host. `ratahq-consumer key generate` creates a
   new mode-0600 credential and prints only its public registration projection.
 
@@ -260,7 +249,7 @@ the manager credential. Caddy routes `operator.<domain>` to it; the SSH tunnel s
 the fallback when the edge is closed:
 
 ```sh
-openssl rand -hex 32 > /secure/path/operator-token && chmod 600 /secure/path/operator-token
+(umask 077 && openssl rand -hex 32 > /secure/path/operator-token)
 RATAHQ_SHELL_OPERATOR_CREDENTIAL=/secure/path/manager.json \
 RATAHQ_SHELL_OPERATOR_TOKEN_FILE=/secure/path/operator-token \
   docker compose -f compose.yaml -f compose.operator.yaml up -d shell-operator
@@ -581,13 +570,11 @@ DEVELOPMENT_RESOLVE=shell.<domain>:443:127.0.0.1 \
 
 ### Stored-format cutovers start a fresh ledger
 
-When a release changes the sealed record format (2026-09-05: typed claims moved from
-`claim_type` to `signal_type` + `category`, and `finalized` became a required field; 2026-09-06:
-contribution rows and the idempotency ledger left the sealed snapshot for their own tables, the
-migration history was rebaselined to one schema file, and the sealed state format became v8), the
-new build **refuses** a ledger written by the previous build at startup. All component snapshots
-use padded standard base64 strings rather than JSON integer arrays. Subject participation epochs
-are derived from each subject's first admitted claim row, not stored in the seal.
+When a release changes the stored format or the baseline schema, the new build **refuses** a
+database made by the previous build: `ratahq-api migrate` and startup both compare the applied
+migrations with the ones in the binary. No backfill, in-place migration or compatibility decoder
+is provided. Retire the database as below.
+
 `contribution_records` carries `scope_key` and the post-row `chain_sha256`; Passport and dispute
 reads and contribution write preflights query these database rows rather than a committed
 in-memory contribution index. Startup compares the last row's sequence and chain head with the
@@ -610,40 +597,12 @@ or 1 MiB of stored claim bytes, whichever comes first, summed from stored length
 payload is read; revision, grant existence, counts and
 page share one statement snapshot. Confidentiality, consent/activity periods, current lifecycle
 eligibility, and byte-ordered exclusive claim-ID cursors are applied inside that selection.
-The temporal-table, function and index additions change the embedded migration checksum:
-this is another fresh-ledger cut even though the sealed JSON wire remains v8.
-Use `RATAHQ_VERSION_BASE=53285eb` to rehearse the first indexed v8 ledger against this schema.
-The 2026-09-24 change that resolves projection partitions by primary key edits the same schema
-file, so it is also a fresh-ledger cut.
-The 2026-09-26 move from PostgreSQL 17 to 18.6 changes no schema, but a PG 17 data directory does
-not start under 18, and the PG 18 image keeps PGDATA at `/var/lib/postgresql/18/docker` with the
-volume mounted at `/var/lib/postgresql`. It rolls as the same fresh-ledger cut.
-2026-10-22: the sealed composite moves from v8 to v9. The v9 seal carries three
-component snapshots — `identity`, `registry`, and `client_authority` — bound by one
-`state_binding` signature plus the durable `revision`. Custody uses independent
-identity, registry and state-binding signing seeds, plus `history_cursor_secret`
-for consumer history cursors and the configured evidence secrets. Retired pipeline
-configuration and custody fields are refused rather than accepted as aliases. This is another
-fresh-ledger cutover: a database, snapshot, runtime configuration, or custody bundle
-produced for v8 is refused, not migrated — move the old `runtime/` aside, regenerate
-bootstrap with `ratahq-api init`, and re-onboard every consumer package.
-No backfill, in-place migration or runtime
-compatibility decoder is provided.
 
-2026-10-22: the sealed composite moves from v9 to **v10**, a further fresh-ledger
-cutover. It now has four components — `identity`, `registry`, `client_authority`
-(v12), and `owner_grants` (v1) — with required identity-bound owner grants and
-their consent revisions owned only by the fourth component. The v7
-`state_binding` domain binds all four component digests plus the durable revision.
-A v9 database or snapshot cannot be upgraded in place: regenerate bootstrap with
-`ratahq-api init` and re-onboard consumers against a fresh ledger. Only client
-authority v12 and owner grants v1 restore; every other version is refused.
-No compatibility decoder or migration path is provided.
+A PostgreSQL major version change is the same cut: a data directory of one major version does not
+start under another. The PostgreSQL 18 image keeps PGDATA at `/var/lib/postgresql/18/docker`, with
+the volume mounted at `/var/lib/postgresql`.
 
-`scripts/development/rehearse-version-compatibility.sh`
-proves that both directions fail closed whenever the base revision (`RATAHQ_VERSION_BASE`, default
-`294c4724`) carries the synthetic fixture generator; a base without it refuses the rehearsal by
-name, and the roll is a ledger reset regardless:
+To roll, on the host:
 
 ```sh
 ssh <user>@<host> 'cd <checkout>/deploy/development \
@@ -662,11 +621,8 @@ onboard`; workloads keep their existing credentials and audience. Consumers then
 under the current wire; a request that still carries retired field names is refused as
 `malformed-request`.
 
-`runtime/` is reused unchanged only while the bootstrap digest did not move. The 2026-09-06
-release also changed `management-bootstrap.json` (the retention policy no longer carries
-`max_operations`; retained operations live in the `operations` table bounded by the retention
-cutoff), so a `runtime/` written by the previous `init` is refused as `configuration is invalid`.
-Before starting the new image, move the old `runtime/` aside, regenerate it with
+`runtime/` is reused unchanged only while its format did not move; a `runtime/` whose files this
+build no longer accepts is refused as `configuration is invalid`. In that case, before starting the new image, move the old `runtime/` aside, regenerate it with
 `ratahq-api init --directory runtime --public-origin https://<domain> --listen 0.0.0.0:8791` (run
 as the runtime uid, as `scripts/development/local-stack.sh` does), copy `edge-root.crt` back, and
 redistribute the new manager and demo credentials: the shell's `RATAHQ_SHELL_CREDENTIAL` and the operator's
@@ -734,7 +690,8 @@ second step refuses loudly in `backup.log` rather than pretending a copy left th
 
 `operations/production-consumer-v1.md` ("The removals list") says what it is and when a start is
 refused. On this stack its directory is `runtime/removals`, mounted at `/var/lib/ratahq/removals`.
-To turn it on for a host that already runs:
+`ratahq-api init` creates the directory and names the list, and the first start creates it. A host
+whose `runtime.json` does not name one is refused until it does:
 
 ```sh
 sudo install -d -m 0700 -o 65532 -g 65532 runtime/removals
@@ -744,14 +701,15 @@ docker compose run --rm ratahq removals init
 docker compose up -d ratahq
 ```
 
-A new host needs only the first two steps: the first start creates the list.
-
 `../../scripts/development/copy-removals.sh` encrypts the list to the recipient in
 `<copy-dir>/age-recipient.txt` and copies it to the store in `<copy-dir>/offsite.env`, in the same
 form as for the off-site copy above but with its own path, and better its own store. Run it from
 root's cron every few minutes: what is not copied yet is lost with the host. The file name starts
-with the number of lines, so the last name in order is the newest. It raises no page when it
-fails; check that new copies arrive after a departure.
+with the number of lines, so the last name in order is the newest. A new ledger starts a new list
+with fewer lines: give it a new copy directory and a new `OFFSITE_PATH`, and keep the old copies.
+A failed run raises the `RataHQRemovalsCopyFailed` page in Alertmanager and the next successful run
+resolves it. It cannot report a run that never started, so still check that new copies arrive after
+a departure.
 
 To restore, decrypt the newest copy with the identity kept off the host, put it in place with
 owner 65532 and mode 0600, and start the service. For the rehearsal pass it with

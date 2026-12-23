@@ -158,6 +158,7 @@ impl Fixture {
     pub(crate) fn start_with_startup_refusals(suffix: &'static str) -> Self {
         let mut fixture = Self::prepare(suffix);
         fixture.assert_invalid_issuer_refuses_without_state();
+        fixture.assert_a_missing_removals_list_refuses_without_state();
         fixture.assert_overprivileged_runtime_refuses_without_state();
         fixture.launch();
         fixture
@@ -183,6 +184,31 @@ impl Fixture {
             assert!(!stderr.contains(&self.database_url));
             self.assert_durable_state_absent();
         }
+        fs::write(&self.config, original).unwrap();
+    }
+
+    /// No removals list is a refusal, and the development opt-out cannot stand beside a list.
+    fn assert_a_missing_removals_list_refuses_without_state(&self) {
+        let original = fs::read(&self.config).unwrap();
+        self.edit_config(|config| {
+            config["development_without_removals_list"] = json!(true);
+        });
+        let both = self.run_candidate(&self.database_url);
+        self.edit_config(|config| {
+            let fields = config.as_object_mut().unwrap();
+            fields.remove("removals_file");
+            fields.remove("development_without_removals_list");
+        });
+        let neither = self.run_candidate(&self.database_url);
+        for (output, reason) in [
+            (both, "development_without_removals_list exclude each other"),
+            (neither, "removals_file is required"),
+        ] {
+            assert!(!output.status.success(), "{reason}");
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert!(stderr.contains(reason), "{stderr}");
+        }
+        self.assert_durable_state_absent();
         fs::write(&self.config, original).unwrap();
     }
 
@@ -335,12 +361,11 @@ impl Fixture {
         panic!("ratahq-api did not become ready");
     }
 
-    /// Configure the removals list beside the fixture's other files and return its path.
-    pub(crate) fn enable_removals(&self) -> PathBuf {
+    /// Name the removals list beside the fixture's other files, also after they were copied from
+    /// another fixture, and return its path.
+    pub(crate) fn own_removals(&self) -> PathBuf {
         let path = self.root.join("removals.jsonl");
-        let mut config: Value = serde_json::from_slice(&fs::read(&self.config).unwrap()).unwrap();
-        config["removals_file"] = json!(path);
-        fs::write(&self.config, serde_json::to_vec(&config).unwrap()).unwrap();
+        self.edit_config(|config| config["removals_file"] = json!(path));
         path
     }
 
@@ -1431,6 +1456,7 @@ pub(crate) fn write_fixture_files(root: &Path, address: &str, names: &Names, now
             "path": bootstrap_path,
             "sha256": sha256(&bootstrap_bytes)
         },
+        "removals_file": root.join("removals.jsonl"),
         "max_request_bytes": 1_048_576,
         "shutdown_grace_seconds": 10,
     });

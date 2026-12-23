@@ -682,6 +682,15 @@ impl RataHqService {
         Ok(after.as_token().to_owned())
     }
 
+    /// Never give out the id of a listed departure again; see
+    /// [`ratahq_identity::IdentityRegister::retire_membership_id`].
+    pub(crate) fn retire_membership_id(
+        &mut self,
+        departed: &ratahq_identity::domain::MembershipId,
+    ) -> Result<(), ServiceError> {
+        Ok(self.touch_identity().retire_membership_id(departed)?)
+    }
+
     /// Apply a departure again that this service, restored from an older backup, no longer has.
     /// Only the removals list calls this: it holds what the person already did. Grants are
     /// reclaimed exactly as when the person closes the departure.
@@ -1505,13 +1514,9 @@ mod tests {
         // Even the configured key cannot authenticate the head under another domain.
         let mut wire: serde_json::Value =
             serde_json::from_slice(&stored.snapshot.snapshot_bytes).unwrap();
-        let old_domain = crate::state_binding::state_binding_message(
-            [b"identity", b"registry", b"client", b"grants"],
-            EARLIER,
-        );
         wire["signature_hex"] = serde_json::json!(hex::encode(
             SigningKey::from_bytes(&[5u8; 32])
-                .sign(&old_domain)
+                .sign(b"another domain")
                 .to_bytes()
         ));
         let resigned = ratahq_store::StoredServiceSnapshot {

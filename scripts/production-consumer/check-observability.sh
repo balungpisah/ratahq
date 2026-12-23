@@ -65,7 +65,7 @@ if missing:
     raise SystemExit(f"PRODUCTION_CONSUMER_OBSERVABILITY_REFUSED: alert rules reference unexported metrics: {missing}")
 if len(re.findall(r"^\s+- alert: ", alerts, re.M)) < 10:
     raise SystemExit("PRODUCTION_CONSUMER_OBSERVABILITY_REFUSED: fewer than ten alert rules")
-for required in ("accepting", "database", "service", "clock", "ratahq_clock_steps_total", "idempotency-conflict", "invalid-client", "payload-too-large", "dependency-unavailable"):
+for required in ("accepting", "database", "service", "clock", "ratahq_process_start_time_seconds", "idempotency-conflict", "invalid-client", "payload-too-large", "dependency-unavailable"):
     if required not in alerts:
         raise SystemExit(f"PRODUCTION_CONSUMER_OBSERVABILITY_REFUSED: alert rules do not cover {required}")
 PY

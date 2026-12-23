@@ -255,7 +255,15 @@ pub struct Metrics {
 impl Metrics {
     fn new() -> Self {
         Self {
-            tables: Mutex::new(RequestTables::default()),
+            tables: Mutex::new(RequestTables {
+                problems: ratahq_contract::problem::CONSUMER_PROBLEM_CODES
+                    .iter()
+                    .map(|(code, _)| *code)
+                    .chain(["unregistered"])
+                    .map(|code| (code.to_owned(), 0))
+                    .collect(),
+                ..RequestTables::default()
+            }),
             readiness: Default::default(),
             clock_drift_millis: AtomicI64::new(0),
             clock_steps_backward: AtomicU64::new(0),
@@ -374,7 +382,7 @@ impl Metrics {
         }
         let _ = writeln!(
             out,
-            "# HELP ratahq_clock_drift_seconds Last observed wall-clock drift relative to the monotonic clock since start.\n# TYPE ratahq_clock_drift_seconds gauge\nratahq_clock_drift_seconds {}",
+            "# HELP ratahq_clock_drift_seconds Wall-clock movement relative to the monotonic clock over the last half-second sample.\n# TYPE ratahq_clock_drift_seconds gauge\nratahq_clock_drift_seconds {}",
             self.clock_drift_millis.load(Ordering::Acquire) as f64 / 1000.0
         );
         let _ = writeln!(
@@ -723,6 +731,18 @@ mod tests {
         assert!(rendered.contains("ratahq_http_problems_total{code=\"invalid-client\"} 1"));
         assert!(rendered.contains("ratahq_http_problems_total{code=\"unregistered\"} 2"));
         assert!(!rendered.contains("caller-chosen-junk"));
+    }
+
+    /// `increase()` sees no change in a series that first appears at 1, so an alert on the first
+    /// refusal of a kind needs every series from the start.
+    #[test]
+    fn every_problem_code_is_exported_at_zero_from_the_start() {
+        let rendered = Metrics::new().render();
+        for (code, _) in ratahq_contract::problem::CONSUMER_PROBLEM_CODES {
+            let series = format!("ratahq_http_problems_total{{code=\"{code}\"}} 0");
+            assert!(rendered.contains(&series), "{code}");
+        }
+        assert!(rendered.contains("ratahq_http_problems_total{code=\"unregistered\"} 0"));
     }
 
     #[test]

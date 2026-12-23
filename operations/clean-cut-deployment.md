@@ -40,7 +40,7 @@ Durable state lives in two places and they are matched:
 
 1. PostgreSQL, in the `postgres-data` volume — the ledger.
 2. `deploy/development/runtime/` — `custody.json` (signing material), `genesis-plan.json`,
-   `management-bootstrap.json`, `runtime.json`.
+   `management-bootstrap.json`, `runtime.json`, and the removals list in `removals/`.
 
 Wiping one and keeping the other is the one way to make this go wrong. A fresh ledger under an
 old custody key, or an old ledger under a fresh key, produces signature and genesis failures
@@ -89,9 +89,11 @@ sudo mv ../../ratahq-init-tmp/runtime ./runtime && sudo rmdir ../../ratahq-init-
 #         custody_bundle.path       = /run/secrets/ratahq/custody.json
 #         genesis_plan.path         = /run/config/ratahq/genesis-plan.json
 #         management_bootstrap.path = /run/secrets/ratahq/management-bootstrap.json
+#         removals_file             = /var/lib/ratahq/removals/removals.jsonl
 #         listen_address            = 0.0.0.0:8791
 # 7. Ownership: the service user is 65532 and reads the two secrets; the operator owns
-#    the rest. The directory must stay traversable so `compose cp` can publish the cert.
+#    the rest; `removals/` keeps the owner (65532) and mode (0700) that init gave it.
+#    The directory must stay traversable so `compose cp` can publish the cert.
 sudo chown "$(id -u):$(id -g)" runtime && sudo chmod 0755 runtime
 sudo chown 65532:65532 runtime/custody.json runtime/management-bootstrap.json
 sudo chmod 0400          runtime/custody.json runtime/management-bootstrap.json

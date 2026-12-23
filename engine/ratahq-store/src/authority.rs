@@ -32,17 +32,8 @@ pub const MAX_ENTITY_SCHEMA_VERSION: u16 = i16::MAX as u16;
 pub const AUTHORITY_ROW_MAC_BYTES: usize = 32;
 /// Largest signed head a commit may write. The format-11 head is fixed-shape JSON: nine keys,
 /// an operator principal of at most 128 bytes, five integers and 256 hex characters, under
-/// 700 bytes in the worst case. The bound is the head's own and does not depend on the legacy
-/// composite budget.
+/// 700 bytes in the worst case.
 pub const MAX_AUTHORITY_HEAD_BYTES: usize = 4096;
-/// The first bytes of every format-10 sealed composite an earlier build wrote to the head
-/// column. That codec (deleted in R8 phase 6) serialized one fixed wire struct with
-/// `serde_json::to_vec`: compact JSON in declaration order, `format_version` first and the
-/// identity component's `snapshot` first inside it, in every build that wrote format 10. A
-/// real composite is far larger than [`MAX_AUTHORITY_HEAD_BYTES`], so a read recognises it
-/// from these bytes alone, without transferring the value.
-pub const LEGACY_COMPOSITE_PREFIX: &[u8] = br#"{"format_version":10,"identity":{"snapshot":"#;
-
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct EntityKey {
     pub collection: String,
@@ -220,14 +211,9 @@ fn check_entity_coordinates(collection: &str, entity_key: &str) -> Result<(), St
     check_text(entity_key, MAX_ENTITY_KEY_BYTES, "authority entity key")
 }
 
-/// The revision migration 0011 stamps on every operation receipt stored before it: the largest
-/// PostgreSQL `BIGINT`. It is reserved for that meaning and is above every revision a commit can
-/// assign ([`MAX_AUTHORITY_REVISION`]), so start-up refuses such a receipt whatever the head.
-pub const UNVERSIONED_OPERATION_REVISION: u64 = i64::MAX as u64;
-
-/// The highest revision a commit may assign: one below [`UNVERSIONED_OPERATION_REVISION`], so a
-/// head never ties the reserved stamp. A commit past it is refused as exhausted numbering.
-pub const MAX_AUTHORITY_REVISION: u64 = UNVERSIONED_OPERATION_REVISION - 1;
+/// The highest revision a commit may assign: the largest PostgreSQL `BIGINT`. A commit past it
+/// is refused as exhausted numbering.
+pub const MAX_AUTHORITY_REVISION: u64 = i64::MAX as u64;
 
 fn check_positive_revision(revision: SnapshotRevision, label: &str) -> Result<(), StoreError> {
     if revision.0 == 0 || revision.0 > MAX_AUTHORITY_REVISION {
@@ -300,21 +286,14 @@ pub fn check_authority_head(head: &SealedServiceSnapshot) -> Result<(), StoreErr
     Ok(())
 }
 
-/// The refusal both adapters return for a stored head over [`MAX_AUTHORITY_HEAD_BYTES`],
-/// judged from its stored length and at most its first [`LEGACY_COMPOSITE_PREFIX`]`.len()`
-/// bytes: never the value itself. An earlier build's format-10 composite is
-/// [`StoreError::LegacyCompositeHead`], so start-up can name re-initialisation; any other
-/// oversized value is [`StoreError::RecordRefused`].
-pub fn refuse_oversized_stored_head(stored_bytes: u64, prefix: &[u8]) -> StoreError {
-    if prefix.starts_with(LEGACY_COMPOSITE_PREFIX) {
-        StoreError::LegacyCompositeHead { stored_bytes }
-    } else {
-        StoreError::RecordRefused {
-            reason: format!(
-                "stored authority head exceeds {MAX_AUTHORITY_HEAD_BYTES} bytes ({stored_bytes} \
-                 bytes stored)"
-            ),
-        }
+/// The refusal both adapters return for a stored head over [`MAX_AUTHORITY_HEAD_BYTES`], judged
+/// from its stored length alone: never the value itself.
+pub fn refuse_oversized_stored_head(stored_bytes: u64) -> StoreError {
+    StoreError::RecordRefused {
+        reason: format!(
+            "stored authority head exceeds {MAX_AUTHORITY_HEAD_BYTES} bytes ({stored_bytes} \
+             bytes stored)"
+        ),
     }
 }
 
@@ -366,9 +345,15 @@ pub fn check_authority_commit(commit: &AuthorityCommit<'_>) -> Result<(), StoreE
     }
     if let Some(operation) = &commit.operation {
         check_operation(operation.operation)?;
+        if operation.operation.receipt_mac.is_none() {
+            return refused("an operation receipt must carry its integrity MAC");
+        }
         check_contribution_batch(operation.records)?;
         for event in &operation.history.events {
             check_business_history_event(event)?;
+            if event.history_mac.is_none() {
+                return refused("a business history event must carry its integrity MAC");
+            }
         }
         if let Some(archive) = &operation.history.registration_archive {
             check_registration_archive(archive)?;
@@ -441,20 +426,13 @@ pub fn authority_write_miss(kind: &str, expected: usize, affected: u64) -> Store
 mod tests {
     use super::*;
 
-    /// The ceiling is one below the reserved pre-0011 receipt stamp: the last admissible commit
-    /// reaches it, the next is exhausted numbering, and no commit assigns the stamp itself.
     #[test]
-    fn no_commit_assigns_the_reserved_receipt_revision() {
-        assert_eq!(UNVERSIONED_OPERATION_REVISION, i64::MAX as u64);
+    fn a_commit_reaches_the_revision_ceiling_and_no_further() {
         assert_eq!(
             next_authority_revision(Some(SnapshotRevision(MAX_AUTHORITY_REVISION - 1))),
             Ok(SnapshotRevision(MAX_AUTHORITY_REVISION))
         );
-        for at in [
-            MAX_AUTHORITY_REVISION,
-            UNVERSIONED_OPERATION_REVISION,
-            u64::MAX,
-        ] {
+        for at in [MAX_AUTHORITY_REVISION, u64::MAX] {
             assert!(matches!(
                 next_authority_revision(Some(SnapshotRevision(at))),
                 Err(StoreError::Backend { ref reason }) if reason.contains("exhausted")
@@ -462,8 +440,7 @@ mod tests {
         }
         assert!(check_positive_revision(SnapshotRevision(MAX_AUTHORITY_REVISION), "row").is_ok());
         assert!(
-            check_positive_revision(SnapshotRevision(UNVERSIONED_OPERATION_REVISION), "row")
-                .is_err()
+            check_positive_revision(SnapshotRevision(MAX_AUTHORITY_REVISION + 1), "row").is_err()
         );
     }
 

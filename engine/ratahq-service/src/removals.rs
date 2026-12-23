@@ -230,8 +230,13 @@ impl RemovalsList {
         })
     }
 
-    /// Whether an append failed. The database then holds a removal this list lacks, so the
-    /// process must stop; its next start appends it or refuses to open.
+    /// The database holds, or may hold, a removal that was not appended.
+    pub(crate) fn mark_failed(&self) {
+        self.failed.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether a removal could not be listed. The database then holds a removal this list lacks,
+    /// so the process must stop; its next start appends it or refuses to open.
     pub(crate) fn failed(&self) -> bool {
         self.failed.load(Ordering::SeqCst)
     }
