@@ -2,6 +2,7 @@ import React, { useRef, useState } from "react";
 import { SurfaceNav } from "../../components/SurfaceNav";
 import { AgentStatusPill } from "../../lib/agent-bridge";
 import { apiFetch, formatProblemSummary } from "../../lib/api";
+import { named, type PrepareRequest } from "../../lib/confirmed-request";
 import {
   base64urlDecode,
   base64urlEncode,
@@ -112,7 +113,7 @@ export function JoinApp() {
   const frozen =
     snapshot !== null || phase === "submitting" || phase === "uncertain" || phase === "filed";
 
-  const validateDraft = () => {
+  const checkDraft = () => {
     const app = applicationId.trim();
     const kid = keyId.trim();
     const ct = contact.trim();
@@ -132,9 +133,14 @@ export function JoinApp() {
     if (!subs) {
       errs.subjects = "Enter 1–8 unique canonical subject identifiers (comma or space separated).";
     }
+    const valid = Object.keys(errs).length > 0 || !subs ? null : { app, kid, ct, subs };
+    return { errs, valid };
+  };
+
+  const validateDraft = () => {
+    const { errs, valid } = checkDraft();
     setFieldErrors(errs);
-    if (Object.keys(errs).length > 0 || !subs) return null;
-    return { app, kid, ct, subs };
+    return valid;
   };
 
   // The credential file names both identifiers, so a changed one needs a new key.
@@ -197,12 +203,13 @@ export function JoinApp() {
     }
   };
 
-  const handleSubmitRegistration = async () => {
-    if (!generated || !downloaded || phase === "submitting" || phase === "filed") return;
+  const filingRequest: PrepareRequest = () => {
     let payload = snapshot;
     if (!payload) {
-      const valid = validateDraft();
-      if (!valid) return;
+      const { valid } = checkDraft();
+      if (!generated || !valid) {
+        return { problem: "Correct the marked fields first.", show: () => void validateDraft() };
+      }
       payload = Object.freeze({
         idempotency_key: filingKey || newIdempotencyKey(),
         application_id: generated.applicationId,
@@ -211,10 +218,20 @@ export function JoinApp() {
         contact: valid.ct,
         subjects: [...valid.subs],
       });
-      setFilingKey(payload.idempotency_key);
-      setSnapshot(payload);
     }
+    const filing = payload;
+    return {
+      summary: `Files the registration request of application ${named(filing.application_id)} for operator review`,
+      path: "/join/requests",
+      body: filing,
+      send: () => submitRegistration(filing),
+    };
+  };
 
+  const submitRegistration = async (payload: FilingSnapshot) => {
+    setFieldErrors({});
+    setFilingKey(payload.idempotency_key);
+    setSnapshot(payload);
     setPhase("submitting");
     setFilingNotice({ tone: "info", text: "Submitting immutable registration request…" });
 
@@ -537,8 +554,7 @@ export function JoinApp() {
                   <Button
                     variant="primary"
                     disabled={phase === "submitting" || phase === "filed"}
-                    data-agent-confirm="Files this workload registration request for operator review"
-                    onPress={() => void handleSubmitRegistration()}
+                    request={filingRequest}
                   >
                     {phase === "uncertain"
                       ? "Retry filing with same request"

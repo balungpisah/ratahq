@@ -208,14 +208,15 @@ control or an open uncertainty case earns a read-only `rights-recovery` session 
 ordinary one (never at compromised control). A sign-in by the account a leave fenced, while
 that membership is still `leaving`, earns only a `departure` session (so a lost leave response
 can still be closed); an ended membership earns none.
-Leave, close-departure, link, unlink, and recovery-codes enrolment need a **step-up** for exactly that action:
-`POST /subject/step-up` (`{route, action}`, `action` one of `leave | link | unlink | recovery-codes | cancel-passkey-removal`, with
-`x-csrf-token`) starts a sign-in with `prompt=login&max_age=0` bound to the live session; the
+Leave, close-departure, link, unlink, recovery-codes enrolment and creating a presentation
+grant (`POST /subject/grants`) need a **step-up** for exactly that action:
+`POST /subject/step-up` (`{route, action}`, `action` one of `leave | link | unlink |
+recovery-codes | create-grant | cancel-passkey-removal`, with `x-csrf-token`) starts a sign-in with `prompt=login&max_age=0` bound to the live session; the
 callback requires `auth_time` present and no earlier than that start, answers
 `303 /me?stepup=<action>|failed` and rotates the session cookie. A step-up is **single use**
 and expires after 300 s (`GET /subject/session` shows `step_up_action` and
 `step_up_expires_at_unix_seconds`): the action it authorises consumes it — leave hands over a
-departure session without it, and link and unlink rotate the session (new cookie) without it —
+departure session without it, and link, unlink and creating a grant rotate the session (new cookie) without it —
 so a second action needs a new step-up.
 Without one the action is `401 subject-step-up-required`; the wrong session class is
 `403 subject-session-class-insufficient`. Close-departure is covered by a `leave` step-up; a

@@ -24,9 +24,8 @@ In scope for reports:
 - the release pipeline's signing and verification logic,
 - the shell BFF's operator gate and session handling.
 
-Out of scope: the `experiments/` tree (research oracles, not shipped), the
-`gates/` ledgers (historical records), and deployment topology of any specific
-operator's host.
+Out of scope: the `gates/` ledgers (historical records) and the deployment
+topology of any specific operator's host.
 
 ## Design notes
 

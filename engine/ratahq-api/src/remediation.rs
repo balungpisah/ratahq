@@ -49,6 +49,8 @@ async fn dispatch_after_queued_clock_advance(
     let held = Arc::clone(state.shared_service());
     let guard = held.lock().await;
     let task = tokio::spawn(async move { app.oneshot(request).await });
+    // Lets the handler queue behind the held lock. On a slow machine it may queue only after the
+    // clock moves: that run checks less, but the expected answer is the same, so it cannot fail.
     tokio::time::sleep(Duration::from_millis(200)).await;
     clock.store(next_now, Ordering::SeqCst);
     drop(guard);

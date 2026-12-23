@@ -2,11 +2,13 @@
 // answer. Pressing the button again after a lost answer then repeats the same write instead of
 // making a second one.
 
-import { useRef } from "react";
+import { useState } from "react";
 import { newIdempotencyKey } from "../crypto/signing";
 import type { ApiResponse } from "./api";
 
 export interface PendingWrite {
+  action: string;
+  input: string;
   key: string;
   createdAtUnixSeconds: number;
 }
@@ -21,35 +23,41 @@ function isDefinite(res: ApiResponse<unknown>): boolean {
 }
 
 export interface PendingWrites {
-  /** The same write for the same action and input; a new one when the input has changed. */
-  begin(action: string, input: unknown): PendingWrite;
+  /**
+   * The unanswered write for the same action and input, or a new one. It changes nothing, because
+   * a page also prepares requests only to describe them.
+   */
+  prepare(action: string, input: unknown): PendingWrite;
+  /** Remember the write from the moment it is sent. */
+  sent(write: PendingWrite): void;
   /** Forget the write once it was decided, so the next press is a new one. */
-  settle(action: string, res: ApiResponse<unknown>): void;
+  settle(write: PendingWrite, res: ApiResponse<unknown>): void;
 }
 
 export function createPendingWrites(): PendingWrites {
-  const pending = new Map<string, PendingWrite & { input: string }>();
+  const pending = new Map<string, PendingWrite>();
   return {
-    begin(action, input) {
+    prepare(action, input) {
       const text = JSON.stringify(input);
       const known = pending.get(action);
       if (known?.input === text) return known;
-      const write = {
+      return {
+        action,
         input: text,
         key: newIdempotencyKey(),
         createdAtUnixSeconds: Math.floor(Date.now() / 1000),
       };
-      pending.set(action, write);
-      return write;
     },
-    settle(action, res) {
-      if (isDefinite(res)) pending.delete(action);
+    sent(write) {
+      pending.set(write.action, write);
+    },
+    settle(write, res) {
+      if (isDefinite(res)) pending.delete(write.action);
     },
   };
 }
 
 export function usePendingWrites(): PendingWrites {
-  const writes = useRef<PendingWrites | null>(null);
-  writes.current ??= createPendingWrites();
-  return writes.current;
+  const [writes] = useState(createPendingWrites);
+  return writes;
 }

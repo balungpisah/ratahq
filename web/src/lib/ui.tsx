@@ -2,7 +2,14 @@
 // Isolates all @ui-sdk imports in one module so every interactive control
 // automatically registers with createAgent() and WebMCP.
 
-import React from "react";
+import React, { useLayoutEffect, useState } from "react";
+import {
+  createRequestControl,
+  markOf,
+  pressRequestControl,
+  registerRequestControl,
+  type PrepareRequest,
+} from "./confirmed-request";
 import { Button as SdkButton } from "@ui-sdk/react/button";
 import {
   Field as SdkField,
@@ -83,7 +90,11 @@ export interface ButtonProps extends React.ComponentProps<typeof SdkButton> {
   variant?: ButtonVariant;
   size?: ButtonSize;
   onPress?: () => unknown;
-  "data-agent-confirm"?: string;
+  /**
+   * Builds the request this button sends, in place of `onPress`. An agent's press then needs a
+   * person, who is shown that request.
+   */
+  request?: PrepareRequest;
 }
 
 export function Button({
@@ -92,8 +103,19 @@ export function Button({
   className,
   onPress,
   onClick,
+  request,
   ...rest
 }: ButtonProps) {
+  const [control] = useState(createRequestControl);
+  const mark = request && markOf(request());
+  useLayoutEffect(() => {
+    control.mark = mark ?? "";
+    control.prepare = request ?? null;
+  });
+  useLayoutEffect(() => registerRequestControl(control), [control]);
+  const press: ButtonProps["onClick"] = request
+    ? (_event, { source }) => pressRequestControl(control, source === "agent")
+    : onPress && (() => onPress());
   const classes = [
     "btn",
     variant === "primary" ? "btn-primary" : "",
@@ -108,7 +130,8 @@ export function Button({
   return (
     <SdkButton
       className={classes}
-      onClick={onClick ?? (onPress ? () => onPress() : undefined)}
+      onClick={onClick ?? press}
+      data-agent-confirm={mark}
       {...rest}
     />
   );

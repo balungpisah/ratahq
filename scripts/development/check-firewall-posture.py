@@ -67,7 +67,7 @@ import sys
 
 WILDCARD_SOURCES = {"0.0.0.0/0", "::/0"}
 # The only inbound port the deployment contract declares. The application edge is reached
-# over the private network (10.42.1.20), which a public firewall does not filter at all.
+# over the private network, which a public firewall does not filter at all.
 ALLOWED_PORTS = {"22"}
 
 CHAIN = "RATAHQ-EDGE"

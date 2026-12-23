@@ -16,6 +16,8 @@ evidence_level: reasoned
 
 # Standing successor v6 independent custody and seed-release design
 
+> **Historical, 2026-12-24.** The code, fixtures, commands and evidence files this card names were removed from the repository together with the rejected candidate. They remain in git history up to commit `e7e885c`. No command below can be run from a current checkout.
+
 ## Boundary
 
 This card records an **isolated read-only architecture audit** of exact target

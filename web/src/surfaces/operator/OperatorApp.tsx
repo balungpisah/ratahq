@@ -2,6 +2,13 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { SurfaceNav } from "../../components/SurfaceNav";
 import { AgentStatusPill } from "../../lib/agent-bridge";
 import { type ApiResponse, apiFetch, formatProblemSummary } from "../../lib/api";
+import {
+  named,
+  pathSegment,
+  type PreparedRequest,
+  type PrepareRequest,
+  type UnpreparedRequest,
+} from "../../lib/confirmed-request";
 import { usePendingWrites } from "../../lib/pending-write";
 import {
   Badge,
@@ -317,21 +324,6 @@ export function OperatorApp() {
   const opPost = async <T = unknown>(path: string, body: unknown): Promise<T | null> =>
     opAnswer(await postOperator<T>(path, body));
 
-  /**
-   * A write whose answer was lost is repeated under the same key when it is pressed again. A
-   * `dated` one also repeats its creation time, which the service counts as part of the request.
-   */
-  const opWrite = async (path: string, input: Record<string, unknown>, dated = false) => {
-    const write = writes.begin(path, input);
-    const res = await postOperator<unknown>(path, {
-      ...input,
-      idempotency_key: write.key,
-      ...(dated ? { created_at_unix_seconds: write.createdAtUnixSeconds } : {}),
-    });
-    writes.settle(path, res);
-    return opAnswer(res);
-  };
-
   const refreshOverview = async () => {
     const [st, rd, al, ac] = await Promise.all([
       opGet<Record<string, unknown>>("/operator/status"),
@@ -356,39 +348,82 @@ export function OperatorApp() {
     if (ops) setOperations(ops.operations ?? []);
   };
 
-  const handleDecideRegistration = async (requestId: string, decision: "approve" | "refuse") => {
-    const res = await opWrite(`/operator/registration-requests/${encodeURIComponent(requestId)}/${decision}`, {
-      reason: decisionReason.trim() || undefined,
-    });
-    if (res) {
-      setAuthNotice({ tone: "ok", text: `Registration ${requestId} ${decision}d.` });
-      await refreshOnboarding();
-    }
+  const cannotSend = (problem: string): UnpreparedRequest => ({
+    problem,
+    show: () => setErrorMsg(problem),
+  });
+
+  /**
+   * One write. When its answer is lost, the same input is prepared again under the same key, and a
+   * `dated` one with the same creation time, which the service counts as part of the request.
+   */
+  const operatorRequest = (
+    summary: string,
+    path: string,
+    input: Record<string, unknown>,
+    onDone: (res: unknown) => unknown,
+    dated = false,
+  ): PreparedRequest => {
+    const write = writes.prepare(path, input);
+    const body = {
+      ...input,
+      idempotency_key: write.key,
+      ...(dated ? { created_at_unix_seconds: write.createdAtUnixSeconds } : {}),
+    };
+    return {
+      summary,
+      path,
+      body,
+      send: async () => {
+        writes.sent(write);
+        const res = await postOperator<unknown>(path, body);
+        writes.settle(write, res);
+        const data = await opAnswer(res);
+        if (data) await onDone(data);
+      },
+    };
   };
 
-  const handleOnboardApp = async () => {
-    if (!onboardAppId.trim()) return;
-    const res = await opWrite("/operator/applications", {
-      application_id: onboardAppId.trim(),
-    });
-    if (res) {
-      setOnboardAppId("");
-      setAuthNotice({ tone: "ok", text: "Application onboarding submitted." });
-      await refreshOnboarding();
-    }
+  const registrationRequest =
+    (requestId: string, decision: "approve" | "refuse"): PrepareRequest =>
+    () =>
+      operatorRequest(
+        `${decision === "approve" ? "Approves" : "Refuses"} workload registration request ${requestId}`,
+        `/operator/registration-requests/${encodeURIComponent(requestId)}/${decision}`,
+        { reason: decisionReason.trim() || undefined },
+        () => {
+          setAuthNotice({ tone: "ok", text: `Registration ${requestId} ${decision}d.` });
+          return refreshOnboarding();
+        },
+      );
+
+  const onboardRequest: PrepareRequest = () => {
+    const applicationId = onboardAppId.trim();
+    if (!applicationId) return cannotSend("Enter an application ID.");
+    return operatorRequest(
+      `Provisions the new application ${named(applicationId)} in RataHQ`,
+      "/operator/applications",
+      { application_id: applicationId },
+      () => {
+        setOnboardAppId("");
+        setAuthNotice({ tone: "ok", text: "Application onboarding submitted." });
+        return refreshOnboarding();
+      },
+    );
   };
 
   // The server refuses a change unless it names the client's current epochs.
   const lifecycleClient = clients.find((row) => row.client_id === lifecycleClientId.trim());
 
-  const changeClient = async (
+  const clientRequest = (
+    summary: string,
     client: Record<string, unknown>,
     action: string,
     key: Record<string, string> = {},
-  ) => {
-    const clientId = String(client.client_id);
-    const res = await opWrite(
-      `/operator/clients/${encodeURIComponent(clientId)}/lifecycle`,
+  ) =>
+    operatorRequest(
+      summary,
+      `/operator/clients/${encodeURIComponent(String(client.client_id))}/lifecycle`,
       {
         action,
         expected_client_epoch: client.client_epoch,
@@ -396,17 +431,17 @@ export function OperatorApp() {
         expected_grant_epoch: client.grant_epoch,
         ...key,
       },
+      () => {
+        setAuthNotice({ tone: "ok", text: `Client lifecycle action (${action}) submitted.` });
+        return refreshOnboarding();
+      },
       true,
     );
-    if (res) {
-      setAuthNotice({ tone: "ok", text: `Client lifecycle action (${action}) submitted.` });
-      await refreshOnboarding();
-    }
-  };
 
-  const handleClientLifecycle = async () => {
-    if (!lifecycleClient) return;
-    await changeClient(
+  const clientLifecycleRequest: PrepareRequest = () => {
+    if (!lifecycleClient) return cannotSend("Enter a client ID from the refreshed list.");
+    return clientRequest(
+      `Applies client lifecycle action ${lifecycleAction} on ${lifecycleClientId.trim()}`,
       lifecycleClient,
       lifecycleAction,
       lifecycleAction === "rotate-key"
@@ -415,7 +450,16 @@ export function OperatorApp() {
     );
   };
 
-  const proposalPath = `/operator/identity/${proposalKind}-proposals/${encodeURIComponent(proposalId.trim())}`;
+  const completeRecoveryRequest: PrepareRequest = () =>
+    operatorRequest(
+      `Completes identity recovery for person ${named(personSubject.trim())} after quarantine`,
+      `/operator/identity/persons/${pathSegment(personSubject.trim())}/recovery/complete`,
+      { reason_class: reasonClass.trim() },
+      setIdentityOutput,
+      true,
+    );
+
+  const proposalPath = `/operator/identity/${proposalKind}-proposals/${pathSegment(proposalId.trim())}`;
 
   const namedProposal = useRef(proposalPath);
   namedProposal.current = proposalPath;
@@ -435,16 +479,24 @@ export function OperatorApp() {
     setExpectedDigest(res.payload_digest ?? "");
   };
 
-  const handleDecideProposal = async (decision: "approve" | "refuse") => {
-    const digest = expectedDigest.trim();
-    if (decision === "approve" && !PAYLOAD_DIGEST.test(digest)) return;
-    const res = await opWrite(
-      `${proposalPath}/${decision}`,
-      { reason_class: reasonClass.trim(), expected_payload_digest: digest || undefined },
-      true,
-    );
-    if (res) setIdentityOutput(res);
-  };
+  const proposalRequest =
+    (decision: "approve" | "refuse"): PrepareRequest =>
+    () => {
+      const digest = expectedDigest.trim();
+      if (decision === "approve" && !PAYLOAD_DIGEST.test(digest)) {
+        return cannotSend("Read the proposal first: approving needs its payload digest.");
+      }
+      return operatorRequest(
+        `${decision === "approve" ? "Approves" : "Refuses"} ${proposalKind} proposal ${named(proposalId.trim())}`,
+        `${proposalPath}/${decision}`,
+        {
+          reason_class: reasonClass.trim(),
+          expected_payload_digest: digest || undefined,
+        },
+        setIdentityOutput,
+        true,
+      );
+    };
 
   const handleCheckOperation = async (op: OperationRecord) => {
     const path = operationCheckPath(op);
@@ -653,8 +705,7 @@ export function OperatorApp() {
                           <Button
                             size="sm"
                             variant="primary"
-                            data-agent-confirm={`Approves workload registration request ${rid}`}
-                            onPress={() => void handleDecideRegistration(rid, "approve")}
+                            request={registrationRequest(rid, "approve")}
                           >
                             Approve {rid.slice(0, 8)}
                           </Button>
@@ -662,8 +713,7 @@ export function OperatorApp() {
                             size="sm"
                             variant="danger"
                             disabled={!decisionReason.trim()}
-                            data-agent-confirm={`Refuses workload registration request ${rid}`}
-                            onPress={() => void handleDecideRegistration(rid, "refuse")}
+                            request={registrationRequest(rid, "refuse")}
                           >
                             Refuse {rid.slice(0, 8)}
                           </Button>
@@ -686,8 +736,7 @@ export function OperatorApp() {
                   <Button
                     size="sm"
                     variant="primary"
-                    data-agent-confirm="Provisions a new application in RataHQ"
-                    onPress={() => void handleOnboardApp()}
+                    request={onboardRequest}
                   >
                     Onboard application
                   </Button>
@@ -730,8 +779,7 @@ export function OperatorApp() {
                       (lifecycleAction === "rotate-key" &&
                         !(lifecycleKeyId.trim() && lifecycleVerifyingKey.trim()))
                     }
-                    data-agent-confirm={`Applies client lifecycle action ${lifecycleAction} on ${lifecycleClientId || "selected client"}`}
-                    onPress={() => void handleClientLifecycle()}
+                    request={clientLifecycleRequest}
                   >
                     Apply client lifecycle action
                   </Button>
@@ -758,8 +806,13 @@ export function OperatorApp() {
                             size="sm"
                             variant="primary"
                             disabled={busy}
-                            data-agent-confirm={`Renews the access of ${clientId} for one more year`}
-                            onPress={() => void changeClient(client, "renew-access")}
+                            request={() =>
+                              clientRequest(
+                                `Renews the access of ${clientId} for one more year`,
+                                client,
+                                "renew-access",
+                              )
+                            }
                           >
                             Renew access of {clientId}
                           </Button>
@@ -940,15 +993,7 @@ export function OperatorApp() {
                       size="sm"
                       variant="danger"
                       disabled={busy || !personSubject.trim() || !reasonClass.trim()}
-                      data-agent-confirm="Completes identity recovery for this person after quarantine"
-                      onPress={async () => {
-                        const res = await opWrite(
-                          `/operator/identity/persons/${encodeURIComponent(personSubject.trim())}/recovery/complete`,
-                          { reason_class: reasonClass.trim() },
-                          true,
-                        );
-                        if (res) setIdentityOutput(res);
-                      }}
+                      request={completeRecoveryRequest}
                     >
                       Complete recovery
                     </Button>
@@ -1005,8 +1050,7 @@ export function OperatorApp() {
                         !reasonClass.trim() ||
                         !PAYLOAD_DIGEST.test(expectedDigest.trim())
                       }
-                      data-agent-confirm={`Approves ${proposalKind} proposal ${proposalId}`}
-                      onPress={() => void handleDecideProposal("approve")}
+                      request={proposalRequest("approve")}
                     >
                       Approve proposal
                     </Button>
@@ -1014,8 +1058,7 @@ export function OperatorApp() {
                       size="sm"
                       variant="danger"
                       disabled={busy || !proposalId.trim() || !reasonClass.trim()}
-                      data-agent-confirm={`Refuses ${proposalKind} proposal ${proposalId}`}
-                      onPress={() => void handleDecideProposal("refuse")}
+                      request={proposalRequest("refuse")}
                     >
                       Refuse proposal
                     </Button>

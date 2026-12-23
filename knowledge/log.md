@@ -1,5 +1,9 @@
 # Knowledge update log
 
+## 2026-12-24
+
+* **Research code removed**: The offline standing-propagation oracle, its fixtures and its checkers left the repository; the candidate `ContextualTypedLipschiTrust-Exp-1` stays rejected. The cards that describe it remain as knowledge and carry a dated historical note. Four of its comparison cases stay as fixed vectors in the engine's referral-chain tests.
+
 ## 2026-12-23
 
 * **Person control decisions**: The owner decided five questions ([person control decisions](passport/person-control-decisions-2026-12-23.md)): a passkey before linking, sharing, disputing, or leaving; all linked accounts on one page after a RataHQ sign-in; no product veto once the person agrees to share; a disputed fact set aside at once and decided by an independent reviewer; erasure on leaving, with consent needed to return. All are decided, not built. No reviewer is named and the law is not checked. Dated notes mark the affected policy cards.
