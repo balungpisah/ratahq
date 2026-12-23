@@ -199,19 +199,6 @@ impl<S: EvidenceV2Store> EvidenceIntake<S> {
         let _ = self.removals.set(removals);
     }
 
-    /// Open the removals list at `path` and list every erasure this intake stores in it. The
-    /// served process does this through [`crate::PersistedService::settle_removals`].
-    pub fn open_removals(
-        &self,
-        path: &std::path::Path,
-        operator: &ratahq_engine::OperatorPrincipal,
-        custody: &crate::custody::ServiceCustody,
-    ) -> Result<(), ServiceError> {
-        let (list, _) = RemovalsList::open(path, operator, custody)?;
-        self.list_removals(Arc::new(list));
-        Ok(())
-    }
-
     /// Number of tenant ledger handles currently retained in memory.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn cached_tenant_count(&self) -> usize {

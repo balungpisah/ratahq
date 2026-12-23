@@ -1573,6 +1573,14 @@ struct PersistedTransitionEntry {
     attestation_mac: String,
 }
 
+/// How a transition enters the view: by the rules for a new one, or for one admitted before.
+type ApplyTransition = fn(
+    &mut UnifiedEvidenceLedger,
+    EvidenceLifecycleTransitionWire,
+    u64,
+    SubmissionAuthority,
+) -> Result<LifecycleStatus, EvidenceContractError>;
+
 /// What applying a listed erasure again found.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ReappliedErasure {
@@ -2744,12 +2752,13 @@ impl<S: EvidenceV2Store> DurableEvidenceLedger<S> {
             submission.provenance,
             AdmittedUnder::of(signer),
             now,
+            UnifiedEvidenceLedger::apply_transition_under,
         )
         .await
         .map(|status| (status, DeliveryOutcome::Accepted, Some(now)))
     }
 
-    /// Apply one authenticated transition at `now` and store it.
+    /// Apply one authenticated transition at `now` with `apply` and store it.
     async fn store_transition(
         &mut self,
         wire: EvidenceLifecycleTransitionWire,
@@ -2757,6 +2766,7 @@ impl<S: EvidenceV2Store> DurableEvidenceLedger<S> {
         provenance: EvidenceProvenance,
         admitted_under: AdmittedUnder,
         now: u64,
+        apply: ApplyTransition,
     ) -> Result<LifecycleStatus, EvidencePersistenceError> {
         let state = self.view.record_state(&wire.content.target).ok_or(
             EvidencePersistenceError::Contract(EvidenceContractError::UnknownRecord),
@@ -2765,7 +2775,7 @@ impl<S: EvidenceV2Store> DurableEvidenceLedger<S> {
         let application_id = state.application_id.clone();
         let expected_lifecycle_revision = state.lifecycle_revision;
         let mut probe = self.view.clone();
-        let next = probe.apply_transition_under(wire.clone(), now, admitted_under.authority())?;
+        let next = apply(&mut probe, wire.clone(), now, admitted_under.authority())?;
         let resulting_lifecycle_revision = probe
             .lifecycle_revision(&wire.content.target)
             .ok_or(EvidencePersistenceError::LedgerViewDiverged)?;
@@ -3067,6 +3077,7 @@ impl<S: EvidenceV2Store> DurableEvidenceLedger<S> {
             entry.provenance.clone(),
             entry.admitted_under.clone(),
             entry.ingested_at_unix_seconds,
+            UnifiedEvidenceLedger::apply_admitted_transition,
         )
         .await?;
         Ok(ReappliedErasure::Applied)
@@ -4215,7 +4226,7 @@ fn replay_loaded_rows_sync(
                     "two stored transitions share one delivery identity".to_owned(),
                 ));
             }
-            match view.apply_transition_under(
+            match view.apply_admitted_transition(
                 entry.wire.clone(),
                 entry.ingested_at_unix_seconds,
                 entry.admitted_under.authority(),

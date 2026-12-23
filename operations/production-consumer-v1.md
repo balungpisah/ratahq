@@ -152,6 +152,11 @@ example in a database restart, it takes the lock again; if another process took 
 service stops (`process-lock-taken`). The lock uses one more database connection and needs a
 direct session: do not put a transaction-mode connection pooler before the database.
 
+`seed` and every command that writes first apply what the database lacks from the removals list,
+as a start of the service does, and refuse where a start would refuse (see "The removals list").
+After a restore, put the newest list in place before the first command, not only before the first
+start.
+
 ```sh
 ratahq-api evidence admit --file bundle.json        # admit a signed evidence bundle
 ratahq-api evidence transition --file x.json        # signed lifecycle/erasure transitions
@@ -810,7 +815,8 @@ A backup is older than what happened after it. Without more, a restore brings ba
 left after the backup was taken, and the content of a record that was erased after it. The
 removals list prevents this. It is one file, kept apart from the database backups, with every
 departure and every erasure. At each start, before the service answers anybody, it applies what
-the database lacks. Without a list the service does not start.
+the database lacks. `seed` and the offline commands that write do the same before they write.
+Without a list the service does not start.
 
 Set `removals_file` in `runtime.json` to an absolute path in a directory that the process may
 write and that is not part of the database or its backups. Then:
@@ -825,9 +831,10 @@ write and that is not part of the database or its backups. Then:
 | The database holds a listed membership id for another person | The start is refused, and the message gives the line. The database went on with an older copy of the list, or without one. Use the list this database ran with, or restore the backup again and start it with the newest list. |
 | `removals_file` is not set | The start is refused. Only a development setup without real people may set `"development_without_removals_list": true` instead; every start then logs the warning `startup-removals-disabled-for-development`, and a restore can undo a removal. |
 
-To restore: put the **newest** copy of the list in place, then start the restored database. Lines
-that are missing at the end of an old copy cannot be noticed, so an old copy silently forgets the
-last removals. Copy the list off the host often, apart from the backups. Encrypt the copies: the
+To restore: put the **newest** copy of the list in place, then start the restored database or run
+an offline command on it. A listed erasure also erases a record that was corrected or revoked in
+that database. Lines that are missing at the end of an old copy cannot be noticed, so an old copy
+silently forgets the last removals. Copy the list off the host often, apart from the backups. Encrypt the copies: the
 file has no names or account references, but an erasure entry holds the signed transition with the
 reason its author wrote.
 

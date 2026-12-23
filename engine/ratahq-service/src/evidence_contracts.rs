@@ -1078,6 +1078,34 @@ impl UnifiedEvidenceLedger {
         now: u64,
         authority: SubmissionAuthority,
     ) -> Result<LifecycleStatus, EvidenceContractError> {
+        self.apply(wire, now, authority, &[])
+    }
+
+    /// Apply a transition that was admitted before: one the store holds, or an erasure from the
+    /// removals list. Such an erasure wins over whatever became of the record in a database that
+    /// did not know it, so it also ends a corrected or revoked record. Every other rule holds.
+    pub(crate) fn apply_admitted_transition(
+        &mut self,
+        wire: EvidenceLifecycleTransitionWire,
+        now: u64,
+        authority: SubmissionAuthority,
+    ) -> Result<LifecycleStatus, EvidenceContractError> {
+        self.apply(
+            wire,
+            now,
+            authority,
+            &[LifecycleStatus::Corrected, LifecycleStatus::Revoked],
+        )
+    }
+
+    /// `also_erasable` are the statuses an erasure may end besides those of its rule.
+    fn apply(
+        &mut self,
+        wire: EvidenceLifecycleTransitionWire,
+        now: u64,
+        authority: SubmissionAuthority,
+        also_erasable: &[LifecycleStatus],
+    ) -> Result<LifecycleStatus, EvidenceContractError> {
         require_schema(
             &wire.schema_version,
             EVIDENCE_LIFECYCLE_TRANSITION_SCHEMA,
@@ -1170,7 +1198,9 @@ impl UnifiedEvidenceLedger {
                 }
                 TransitionActorRule::AnyActor => {}
             }
-            if !allowed.contains(&state.status) {
+            let erasable =
+                content.kind == TransitionKind::Erasure && also_erasable.contains(&state.status);
+            if !allowed.contains(&state.status) && !erasable {
                 return Err(EvidenceContractError::TransitionForbidden);
             }
             // Withdrawal and re-entry cannot be cycled to multiply influence: the governed

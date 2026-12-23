@@ -1494,6 +1494,86 @@ async fn a_listed_erasure_is_applied_again_to_an_older_copy() {
     std::fs::remove_dir_all(&directory).unwrap();
 }
 
+/// A listed erasure wins over what became of the record in a copy that did not know it: a
+/// correction and a revocation end a record, but they leave its content.
+#[tokio::test]
+async fn a_listed_erasure_wins_over_a_correction_or_revocation_in_an_older_copy() {
+    for kind in [TransitionKind::Correction, TransitionKind::Revocation] {
+        let mut fixture = fixture().await;
+        let directory = scratch_directory();
+        let list = directory.join("removals.jsonl");
+        fixture.service.create_removals(&list).unwrap();
+        fixture.service.settle_removals(&list).await.unwrap();
+        let (one, two) = (fixture.members[0].clone(), fixture.members[1].clone());
+        let mut receipts = Vec::new();
+        for id in ["erased", "successor"] {
+            let request = assessment_request(id, &one, &two, &key(id));
+            receipts.push(submit(&fixture, &fixture.consumer, request).await.unwrap());
+        }
+        let older = fixture.store.detached_copy_for_test();
+        let change = |kind, id: &str, actor: &str| {
+            transition_in(
+                CONSUMER_APPLICATION,
+                kind,
+                id,
+                actor,
+                receipts[0].record.clone(),
+                &receipts[0].content_digest,
+                &key(id),
+                CONSUMER_SEED,
+            )
+        };
+        let erasure = change(TransitionKind::Erasure, "erase", &fixture.members[2]);
+        transition(&fixture, erasure).await.unwrap();
+
+        // The older copy goes on without the list.
+        let start = || PersistedService::start(evidence_config(true), older.clone());
+        fixture.service = start().await.unwrap();
+        fixture.service.set_evidence_clock(Arc::new(|| NOW + 5));
+        let mut ended = change(kind, "end", &one);
+        if kind == TransitionKind::Correction {
+            ended.transition.content.successor = Some(SuccessorRef {
+                record: receipts[1].record.clone(),
+                content_digest: receipts[1].content_digest.clone(),
+            });
+        } else {
+            ended = change(kind, "end", &fixture.members[3]);
+        }
+        let (signature_sha256, content_digest, signature_hex) =
+            sign(&ended.transition.content, CONSUMER_SEED);
+        ended.transition.signature_sha256 = signature_sha256;
+        ended.transition.content_digest = content_digest;
+        ended.signature_hex = signature_hex;
+        transition(&fixture, ended).await.unwrap();
+        // The author of an erasure still cannot erase a record that has ended.
+        let late = change(TransitionKind::Erasure, "late", &fixture.members[2]);
+        transition(&fixture, late).await.unwrap_err();
+
+        for applied in [1, 0] {
+            let settled = start().await.unwrap().settle_removals(&list).await.unwrap();
+            assert_eq!(
+                (settled.listed, settled.erasures_applied),
+                (1, applied),
+                "{kind:?}"
+            );
+            let row = older
+                .get_evidence_record(
+                    TENANT,
+                    "assessment",
+                    &format!("{CONSUMER_APPLICATION}:erased"),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(!matches!(
+                row.payload,
+                ratahq_store::EvidencePayload::Available { .. }
+            ));
+        }
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+}
+
 #[tokio::test]
 async fn header_key_must_equal_the_wire_key() {
     let fixture = fixture().await;
