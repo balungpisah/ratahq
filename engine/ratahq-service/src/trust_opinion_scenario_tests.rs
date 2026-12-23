@@ -1810,7 +1810,7 @@ async fn scenario_cross_application_portable_evidence_and_unclaimed_refusal() {
     let foreign_target = world
         .service
         .commit(|owner| {
-            owner.provision_identity_membership(crate::IdentityMembershipProvisioning {
+            owner.provision_joined_membership(crate::IdentityMembershipProvisioning {
                 application: SECOND_APPLICATION.to_owned(),
                 tenant: TENANT.to_owned(),
                 subject: "scenario-portable-person".to_owned(),
@@ -1921,7 +1921,30 @@ async fn scenario_cross_application_portable_evidence_and_unclaimed_refusal() {
     );
     assert!(local_only.favourable.is_none());
 
-    // 2. Authorized cross-app source: discounted portable evidence enters community opinion.
+    // 2. Until sharing is published, the same authorized source is refused.
+    let unpublished = world
+        .service
+        .read_authority()
+        .prepare_trust_opinion(
+            &world.consumer,
+            make_req(&local_target, grant_id, vec![SECOND_APPLICATION.to_owned()]),
+            NOW,
+        )
+        .map(|_| ())
+        .unwrap_err();
+    assert!(
+        matches!(
+            unpublished,
+            ServiceError::ConsumerRefused {
+                code: "owner-presentation-refused",
+                ..
+            }
+        ),
+        "{unpublished:?}"
+    );
+    world.service.publish_sharing_for_test();
+
+    // 3. Authorized cross-app source: discounted portable evidence enters community opinion.
     let cross_app = {
         let fetched = world
             .service
@@ -1956,7 +1979,7 @@ async fn scenario_cross_application_portable_evidence_and_unclaimed_refusal() {
         "explanation must attribute cross-app evidence to isolated bridge member: {cross_app:?}"
     );
 
-    // 3. Unclaimed workload-enrolled cross-app source is refused with `owner-presentation-refused`.
+    // 4. Unclaimed workload-enrolled cross-app source is refused with `owner-presentation-refused`.
     let unclaimed_handle = world
         .service
         .enrol_member(
@@ -2002,7 +2025,7 @@ async fn scenario_cross_application_portable_evidence_and_unclaimed_refusal() {
     let local_for_unclaimed = world
         .service
         .commit(|owner| {
-            owner.provision_identity_membership(crate::IdentityMembershipProvisioning {
+            owner.provision_joined_membership(crate::IdentityMembershipProvisioning {
                 application: CONSUMER_APPLICATION.to_owned(),
                 tenant: TENANT.to_owned(),
                 subject: unclaimed_subject_id,
@@ -2089,7 +2112,7 @@ async fn scenario_cross_application_borrowed_trust_yields_to_local_direct_experi
     let foreign_target = world
         .service
         .commit(|owner| {
-            owner.provision_identity_membership(crate::IdentityMembershipProvisioning {
+            owner.provision_joined_membership(crate::IdentityMembershipProvisioning {
                 application: SECOND_APPLICATION.to_owned(),
                 tenant: TENANT.to_owned(),
                 subject: "scenario-transition-person".to_owned(),
@@ -2107,6 +2130,7 @@ async fn scenario_cross_application_borrowed_trust_yields_to_local_direct_experi
         .insert("foreign-target", foreign_target.clone());
     world.platforms.insert("foreign-target", SECOND);
 
+    world.service.publish_sharing_for_test();
     let grant_id = "grant-direct-exp-transition-1";
     for (tok, handle, suffix) in [
         (&world.consumer, &local_target, "local"),

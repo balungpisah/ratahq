@@ -252,7 +252,7 @@ impl Fixture {
             (
                 self.names.second_consumer_application.clone(),
                 self.names.second_tenant.clone(),
-                "alice",
+                "bob",
             ),
         ];
         let seed = json!({
@@ -292,7 +292,8 @@ impl Fixture {
         }
     }
 
-    /// The membership handle this fixture's seed granted `alice` in `application`.
+    /// The membership handle this fixture's seed granted in `application`: `alice` in the first
+    /// one and `bob` in the second.
     pub(crate) fn member_handle(&self, application: &str) -> &str {
         self.handles
             .get(application)
@@ -303,7 +304,7 @@ impl Fixture {
         self.member_handle(&self.names.consumer_application)
     }
 
-    pub(crate) fn alice_second(&self) -> &str {
+    pub(crate) fn bob(&self) -> &str {
         self.member_handle(&self.names.second_consumer_application)
     }
 
@@ -393,6 +394,17 @@ impl Fixture {
             String::from_utf8_lossy(&output.stderr)
         );
         serde_json::from_slice(&output.stdout).unwrap()
+    }
+
+    /// Run one trusted offline command that reads no input file.
+    pub(crate) fn run_offline(&self, words: &[&str]) -> std::process::Output {
+        Command::new(env!("CARGO_BIN_EXE_ratahq-api"))
+            .args(words)
+            .env("RATAHQ_CONFIG_PATH", &self.config)
+            .env("RATAHQ_DATABASE_URL", &self.database_url)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
     }
 
     pub(crate) fn stop_database_while_serving(&mut self) {
@@ -1185,7 +1197,7 @@ fn plan(names: &Names, now: u64) -> GenesisRegistryPlan {
         tenant,
         application,
         credential,
-        None,
+        Some(UnixSeconds(now + 3_600)),
         UnixSeconds(now + 3_600),
     )
     .unwrap()

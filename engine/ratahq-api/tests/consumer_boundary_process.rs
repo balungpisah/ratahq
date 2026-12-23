@@ -511,13 +511,7 @@ fn boundary_auth_tenants_and_gets() {
         "auth-first-operation",
         3,
     );
-    let second_operation = submit(
-        &fixture,
-        &second,
-        fixture.alice_second(),
-        "auth-second-operation",
-        3,
-    );
+    let second_operation = submit(&fixture, &second, fixture.bob(), "auth-second-operation", 3);
     let first_shared_key = submit(
         &fixture,
         &consumer,
@@ -528,7 +522,7 @@ fn boundary_auth_tenants_and_gets() {
     let second_shared_key = submit(
         &fixture,
         &second,
-        fixture.alice_second(),
+        fixture.bob(),
         "different-client-shared-key",
         3,
     );

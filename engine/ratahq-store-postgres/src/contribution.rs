@@ -6,10 +6,11 @@ use ratahq_engine::OperatorPrincipal;
 use ratahq_store::{
     ContributionChainHead, ContributionLedgerStore, ContributionProjectionCounts,
     ContributionProjectionFields, ContributionProjectionPage, ContributionProjectionQuery,
-    ContributionProjectionState, ContributionRecordKind, MAX_CONTRIBUTION_PROJECTION_PAGE_BYTES,
-    StoreError, StoredContributionRecord, check_contribution_projection_query,
-    check_contribution_record_chain, check_contribution_record_key,
-    check_contribution_scope_claims_read, check_stored_contribution_record,
+    ContributionProjectionState, ContributionRecordKind, ContributionScopePosition,
+    MAX_CONTRIBUTION_PROJECTION_PAGE_BYTES, StoreError, StoredContributionRecord,
+    check_contribution_projection_query, check_contribution_record_chain,
+    check_contribution_record_key, check_contribution_scope_claims_read,
+    check_stored_contribution_record,
 };
 use sqlx::Row;
 
@@ -290,15 +291,22 @@ impl ContributionLedgerStore for PostgresStore {
 
     /// The self-view read: the current claim of every record key in one scope, newest first
     /// (activity time, then latest sequence) from the `contribution_projection_current_scope_recency`
-    /// index, joined to its stored row by sequence and bounded to `limit + 1`.
+    /// index, joined to its stored row by sequence and bounded to `limit + 1`. A continuation
+    /// starts the same index scan at `after`.
     async fn contribution_scope_claims(
         &self,
         operator: &OperatorPrincipal,
         scope_key: &str,
+        after: Option<ContributionScopePosition>,
         limit: u16,
     ) -> Result<Vec<StoredContributionRecord>, StoreError> {
         check_contribution_scope_claims_read(scope_key, limit)?;
-        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        let continuation = if after.is_some() {
+            "AND (current.projection_activity_at, current.sequence) < ($4::text::numeric, $5)"
+        } else {
+            ""
+        };
+        let query = sqlx::query(sqlx::AssertSqlSafe(format!(
             r#"SELECT {CONTRIBUTION_COLUMNS_QUALIFIED}
             FROM contribution_projection_current AS current
             CROSS JOIN LATERAL (
@@ -306,16 +314,21 @@ impl ContributionLedgerStore for PostgresStore {
                 WHERE operator_principal = $1 AND sequence = current.sequence
                 LIMIT 1
             ) AS record
-            WHERE current.operator_principal = $1 AND current.scope_key = $2
+            WHERE current.operator_principal = $1 AND current.scope_key = $2 {continuation}
             ORDER BY current.projection_activity_at DESC, current.sequence DESC
             LIMIT $3"#
         )))
         .bind(operator.as_str())
         .bind(scope_key)
-        .bind(i64::from(limit) + 1)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(read_failed)?;
+        .bind(i64::from(limit) + 1);
+        let query = match after {
+            Some(after) => query
+                .bind(after.activity_at.to_string())
+                // No stored sequence exceeds i64, so a larger one is after every row.
+                .bind(i64::try_from(after.sequence).unwrap_or(i64::MAX)),
+            None => query,
+        };
+        let rows = query.fetch_all(&self.pool).await.map_err(read_failed)?;
         rows.iter().map(contribution_row).collect()
     }
 

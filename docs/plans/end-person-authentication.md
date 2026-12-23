@@ -374,3 +374,6 @@ membership without the subject's own consent. This is an owner-approved exceptio
 for new participation, memberships, aliases, and private material"). It holds only until
 invitation-based consent (decision 1) lands in P2/P3; then provisioning's join and activate
 of an existing person must require the subject's redeemed invitation or capability.
+
+**Ended 2026-12-24.** Provisioning no longer joins an existing person to a further application. Only
+test fixtures can, behind a feature that a release build refuses.

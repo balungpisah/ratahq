@@ -92,9 +92,12 @@ The bounded JSON document accepts `memberships` and an optional `continuity_rost
 
 `seed` checks runtime database privileges, establishes or restores the configured service,
 and prints a receipt containing the application, subject, tenant, membership and handle for
-each declaration. It does not install workload authority; normal `serve` startup installs
-the configured management bootstrap. Repeating a membership declaration returns the same
-handle.
+each declaration. A subject who is already a person but has no membership in the declared
+application is refused with `identity-provisioning-refused`, and nothing from the file is stored:
+`seed` creates people and repeats earlier declarations, and never adds an existing person to a
+further application or brings back someone who left. Repeating a membership declaration returns
+the same handle. `seed` does not install workload authority; normal `serve` startup installs the
+configured management bootstrap.
 
 First-binding invitations go to the application, never to the operator (owner decision 1):
 the application's workload calls `POST /api/v1/memberships/{handle}/invitations` and delivers the
@@ -122,18 +125,18 @@ for an existing database. Configure governed evidence catalogs with the provisio
 handles before serving derivation requests; absent catalogs refuse rather than echo policy
 configuration. Reliability computation is separate from the served trust opinions.
 
-Identity linkage alone never expands a projection. Cross-application source selection also
-requires a current standalone presentation grant registered by each source application for
-its active membership handle, with matching grant, purpose, recipient, and period.
+Identity linkage alone never expands a projection. A request that selects another
+application's records is refused until sharing is published.
 
 ## Trusted offline commands
 
 Beyond `seed`, the `ratahq-api` binary carries offline subcommands for custody-gated
 operations that must never enter HTTP. Each uses the same runtime configuration and custody
-files as `serve`, reads one bounded (≤ 1 MiB) JSON file that rejects unknown fields, prints
+files as `serve`, reads one bounded (≤ 1 MiB) JSON file that rejects unknown fields (except
+`operator-access renew`, which reads none), prints
 a JSON receipt to stdout, and exits nonzero with detail on stderr for any refusal. None is
-an ingestion API, and none runs while the serving process is live on the same database —
-the durable snapshot fence refuses concurrent commits.
+an ingestion API. Stop the serving process before a command that writes: if both write, the
+durable snapshot fence refuses the slower one, and a serving process refused that way stops.
 
 ```sh
 ratahq-api evidence admit --file bundle.json        # admit a signed evidence bundle
@@ -142,6 +145,7 @@ ratahq-api evidence retention --file query.json     # one record's retention dis
 ratahq-api grouping sign --file content.json        # governor-sign a grouping content
 ratahq-api roster publish --file roster.json        # publish a continuity roster
 ratahq-api membership transition --file x.json      # apply one membership transition
+ratahq-api operator-access renew                    # renew the operator's own access
 ```
 
 `evidence admit` takes `{"tenant_id", "records": [...]}` where each record carries
@@ -229,8 +233,9 @@ python3 scripts/derivation_smoke.py \
 Both binaries must already be built (`cargo build --locked -p ratahq-api -p
 ratahq-consumer-client`); without `--binary` the script attempts that build
 itself. `--migration-url` defaults to `--database-url` when omitted, and
-`--foreign-sources` selects 1–8 additional source applications to exercise
-cross-application consent. Use an **empty disposable PostgreSQL database**,
+`--foreign-sources` selects 1–8 additional applications. Each holds its own account, because
+`seed` never puts one person in two applications, and the smoke checks that none of their
+records can be read through the first application. Use an **empty disposable PostgreSQL database**,
 never a deployed database. The smoke migrates and seeds it, verifies
 unconfigured and empty-ledger refusals, computes room influence, and checks
 forged declarations, foreign tenants, unauthorized signers, and
@@ -586,6 +591,41 @@ rollback from a broken connection.
 Unexpected completion or failure of the HTTP serving task is itself a fatal process condition
 and exits nonzero; it is not converted into a healthy idle process. A supervisor may relaunch
 only through the same complete startup reconciliation.
+
+## Access renewal
+
+**Rolling back after a renewal:** a release without renewal cannot read the `client-renewed` history
+event. History pages that contain the event fail there until it passes retention.
+
+A self-registered client's access lasts at most one year; a package approved at startup keeps the
+end it was approved with. Read `GET /api/v1/management/clients` regularly: each row
+carries `access_ends_at_unix_seconds`, and `renewal_due` turns true 60 days before it. To approve
+another year, send `{"action":"renew-access"}` through the lifecycle route described below, with the
+current epochs. The new end is one year after the approval. The client changes nothing. Access that
+has ended is not renewed; the refusal is `access-renewal-refused`.
+
+The operator's own access follows the same rules: one year, `renewal_due` in its last 60 days, and
+no renewal once it has ended or is disabled. No request can renew it.
+
+**Do not roll back past an operator renewal:** a release without this command does not start on a
+database where the operator was renewed.
+
+Stop the serving process, run this on the server with the same configuration and custody files as
+`serve`, and start again:
+
+```sh
+ratahq-api operator-access renew
+```
+
+It takes no input file. It prints the new end, one year from now, and writes a `client-renewed`
+history event for the operator's own client. The setup files do not change: they keep the first end,
+and the stored later end counts. An earlier `expires_at` for the management grant is ignored and does
+not shorten access. If the output is lost, start the service and read the operator's row in the client
+list, or its history: a second run is refused because the new end is a year away. **Do this in time: after the end, neither the operator nor
+any other client can be renewed.** Where [admission governance](production-admission/operations.md)
+applies, a second person must approve it, because nobody approves their own access. An identity
+adjudicator is renewed separately, in
+[its startup configuration](clean-cut-deployment.md).
 
 ## Rotation and revocation
 
