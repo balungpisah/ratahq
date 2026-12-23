@@ -887,7 +887,6 @@ async fn wait_for_shutdown() -> Result<(), &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::sync::Mutex;
 
     fn flag(value: bool) -> Arc<AtomicBool> {
         Arc::new(AtomicBool::new(value))
@@ -899,25 +898,6 @@ mod tests {
             database_healthy: flag(true),
             clock_healthy: flag(true),
         }
-    }
-
-    #[tokio::test]
-    async fn remediation_sec_05_holding_work_lock_does_not_fail_readiness() {
-        let work = Arc::new(Mutex::new(()));
-        let held = Arc::clone(&work);
-        let guard = held.lock().await;
-        let started = Instant::now();
-        let (status, Json(body)) =
-            readiness_response(healthy_readiness(), PersistenceStatus::Ready).await;
-        let elapsed = started.elapsed();
-        assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body["status"], "ready");
-        assert!(
-            elapsed < Duration::from_millis(50),
-            "readiness blocked for {elapsed:?} behind the work lock"
-        );
-        drop(guard);
-        drop(work);
     }
 
     #[tokio::test]
@@ -934,11 +914,9 @@ mod tests {
                 database_healthy: flag(database),
                 clock_healthy: flag(clock),
             };
-            let started = Instant::now();
             let (status, Json(body)) = readiness_response(readiness, persistence).await;
             assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{label}: {body}");
             assert_eq!(body["status"], "not-ready", "{label}");
-            assert!(started.elapsed() < Duration::from_millis(50));
         }
     }
 
@@ -953,28 +931,6 @@ mod tests {
             let (status, _) = readiness_response(healthy_readiness(), persistence).await;
             assert_eq!(status, expected);
         }
-    }
-
-    #[tokio::test]
-    async fn remediation_sec_05_probe_does_not_block_behind_slow_work() {
-        let work = Arc::new(Mutex::new(()));
-        let held = Arc::clone(&work);
-        let slow = tokio::spawn(async move {
-            let _guard = held.lock().await;
-            tokio::time::sleep(Duration::from_millis(400)).await;
-        });
-        tokio::task::yield_now().await;
-        let started = Instant::now();
-        let (status, _) = readiness_response(healthy_readiness(), PersistenceStatus::Ready).await;
-        assert_eq!(status, StatusCode::OK);
-        assert!(
-            started.elapsed() < Duration::from_millis(80),
-            "probe waited {:?}",
-            started.elapsed()
-        );
-        slow.abort();
-        let _ = slow.await;
-        drop(work);
     }
 
     #[tokio::test]

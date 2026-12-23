@@ -455,16 +455,17 @@ async fn small_write_class_sheds_fast_and_absorbs_within_capacity() {
         }));
     }
     drop(completed);
-    // Sheds return in milliseconds; admitted requests cannot complete while the
-    // lock is held (30 s wait), so a 5 s drain separates the two deterministically.
-    tokio::time::sleep(Duration::from_secs(5)).await;
-    let mut shed = 0;
-    while let Ok((status, body)) = drained.try_recv() {
+    // Admitted requests cannot complete while the lock is held, so the first two answers are the
+    // sheds. The bound only keeps a broken build from hanging; it stays under the lock wait.
+    for _ in 0..2 {
+        let (status, body) = tokio::time::timeout(Duration::from_secs(20), drained.recv())
+            .await
+            .expect("a request over the permit limit was not shed")
+            .unwrap();
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(body["code"], "dependency-unavailable");
-        shed += 1;
     }
-    assert_eq!(shed, 2);
+    assert!(drained.try_recv().is_err(), "more than two requests were shed");
     drop(guard);
     for caller in callers {
         caller.await.unwrap();
