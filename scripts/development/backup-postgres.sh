@@ -50,6 +50,10 @@ report_outcome() {
     # An alert that has already ended resolves the one a failed run raised.
     if [[ $1 -eq 0 ]]; then signal_backup_alert now; else signal_backup_alert '+7 days'; fi
 }
+# A signal must end the run with its own status: bash otherwise enters the EXIT trap with status 0.
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 trap 'status=$?; trap - EXIT; report_outcome "$status"; exit "$status"' EXIT
 
 for tool in docker age jq sha256sum flock; do
@@ -91,10 +95,16 @@ compose ps --status running --format '{{.Service}}' | grep -qx postgres || refus
 # Everything the manifest needs from outside the database is read before the dump, so a missing
 # input refuses the run instead of leaving a ciphertext without its manifest. The image is the one
 # the ratahq container runs, which RATAHQ_IMAGE may have set to something other than the local tag.
-app_container=$(compose ps --all --quiet ratahq)
-if [[ -n $app_container ]]; then
-    image_digest=$(docker inspect --format '{{.Image}}' "$app_container") || refuse "cannot inspect the ratahq container"
-else
+# `ps --all` also lists containers left by `docker compose run`; only the service's own one counts.
+image_digest=
+app_containers=$(compose ps --all --quiet ratahq)
+if [[ -n $app_containers ]]; then
+    # shellcheck disable=SC2086 # one container id per word
+    image_digest=$(docker inspect --format \
+        '{{if eq (index .Config.Labels "com.docker.compose.oneoff") "False"}}{{.Image}}{{end}}' \
+        $app_containers | sed '/^$/d') || refuse "cannot inspect the ratahq container"
+fi
+if [[ -z $image_digest ]]; then
     image_reference=$(compose config --format json | jq -er '.services.ratahq.image') || refuse "compose resolves no ratahq image"
     image_digest=$(docker image inspect "$image_reference" --format '{{.Id}}') || refuse "ratahq image $image_reference is not present"
 fi

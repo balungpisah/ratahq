@@ -14,9 +14,9 @@ LOCAL_TAG = "sha256:" + "b" * 64
 
 FAKE_DOCKER = r"""#!/bin/bash
 case "$*" in
-    'inspect --format {{.Image}} app') echo "$FAKE_RUNNING" ;;
+    'inspect --format '*) for id in "${@:4}"; do [[ $id == app ]] && echo "$FAKE_RUNNING" || echo; done ;;
     'image inspect '*) [[ -n $FAKE_LOCAL_TAG ]] && echo "$FAKE_LOCAL_TAG" ;;
-    *'ps --all --quiet ratahq') echo "$FAKE_APP" ;;
+    *'ps --all --quiet ratahq') printf '%b\n' "$FAKE_APP" ;;
     *'ps --status running'*) echo postgres ;;
     *'config --format json') echo '{"services":{"ratahq":{"image":"ratahq:development"}}}' ;;
     *amtool*) printf '%s\n' "$*" >>"$FAKE_ALERTS" ;;
@@ -26,7 +26,7 @@ case "$*" in
     *'SELECT count'*) echo 3 ;;
     *'show server_version') echo 18.6 ;;
     *'pg_dump --version') echo 'pg_dump (PostgreSQL) 18.6' ;;
-    *' pg_dump '*) [[ -z $FAKE_DUMP_FAILS ]] && echo dump-bytes ;;
+    *' pg_dump '*) [[ -n $FAKE_DUMP_SIGNAL ]] && kill -s "$FAKE_DUMP_SIGNAL" "$(cat "$FAKE_PID")"; [[ -z $FAKE_DUMP_FAILS ]] && echo dump-bytes ;;
 esac
 """
 FAKE_AGE = """#!/bin/bash
@@ -53,13 +53,15 @@ class BackupTests(unittest.TestCase):
         self.alerts = self.root / "alerts"
 
     def backup(self, **fake):
+        pid = self.root / "pid"
         environment = {
             **os.environ, "PATH": f"{self.root / 'bin'}:{os.environ['PATH']}",
             "FAKE_ALERTS": str(self.alerts), "FAKE_APP": "app", "FAKE_RUNNING": RUNNING,
-            "FAKE_LOCAL_TAG": LOCAL_TAG, "FAKE_DUMP_FAILS": "", **fake,
+            "FAKE_LOCAL_TAG": LOCAL_TAG, "FAKE_DUMP_FAILS": "",
+            "FAKE_DUMP_SIGNAL": "", "FAKE_PID": str(pid), **fake,
         }
         return subprocess.run(
-            ["bash", str(SCRIPT), "--compose-dir", str(self.root / "compose"), "--backup-dir", str(self.root / "backups")],
+            ["bash", "-c", 'echo $$ >"$FAKE_PID"; exec bash "$@"', "bash", str(SCRIPT), "--compose-dir", str(self.root / "compose"), "--backup-dir", str(self.root / "backups")],
             env=environment, capture_output=True, text=True, timeout=60,
         )
 
@@ -85,6 +87,11 @@ class BackupTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.recorded_image(), LOCAL_TAG)
 
+    def test_containers_left_by_compose_run_are_ignored(self):
+        result = self.backup(FAKE_APP=r"oneoff\napp")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.recorded_image(), RUNNING)
+
     def test_unreadable_manifest_input_publishes_nothing(self):
         (self.root / "compose/runtime/genesis-plan.json").unlink()
         self.assertNotEqual(self.backup().returncode, 0)
@@ -99,6 +106,16 @@ class BackupTests(unittest.TestCase):
             self.assertIn("alertname=RataHQBackupFailed severity=page", sent)
         end = [sent.split("--end=")[1].split()[0] for sent in (raised, resolved)]
         self.assertGreater(end[0], end[1])
+
+    def test_interrupted_run_raises_the_page(self):
+        for name, status in (("HUP", 129), ("INT", 130), ("TERM", 143)):
+            with self.subTest(signal=name):
+                self.alerts.unlink(missing_ok=True)
+                self.assertEqual(self.backup(FAKE_DUMP_SIGNAL=name).returncode, status)
+                self.assertEqual(self.published(), [])
+                (sent,) = self.alerts.read_text().splitlines()
+                start, end = (sent.split(f"--{edge}=")[1].split()[0] for edge in ("start", "end"))
+                self.assertGreater(end, start)
 
     def test_refusal_before_the_dump_raises_the_page(self):
         (self.root / "backups/age-recipient.txt").unlink()
