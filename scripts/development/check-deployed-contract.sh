@@ -2,7 +2,7 @@
 # Read-only probe: does a live deployment actually serve the current public consumer
 # contract? check-edge-route-contract.py validates the committed Caddyfile offline, and
 # check-real-edge-journey.sh builds a disposable chain from this checkout. Neither can see a
-# deployed host, which is how sabrang-dev-01 ran an image older than
+# deployed host, which is how the development host ran an image older than
 # /api/v1/contribution/typed-claims without any gate noticing.
 #
 # Every probe is unauthenticated, so a served write route answers 401 and stores nothing.

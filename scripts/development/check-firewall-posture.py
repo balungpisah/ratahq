@@ -3,16 +3,16 @@
 
 Two layers are checked, because either alone has already failed once.
 
-Cloud firewall (`--firewall`, Hetzner `hcloud`). On 2026-09-07 the live `sabrang-development`
+Cloud firewall (`--firewall`, read with `hcloud`). On 2026-09-07 the live development
 firewall carried three rules opening tcp/80, tcp/443 and udp/443 to `0.0.0.0/0` and `::/0` while
 four documents said the edge answered only on the private network. RataHQ answered `/readyz` to a
 probe from an unrelated mobile network. Terraform state knew nothing about those rules. This mode
 reads the live firewall and fails closed when any inbound rule admits a wildcard source, or opens
 a port the deployment contract does not declare.
 
-Host firewall (`--host`, run as root on the deployment host). The Contabo host publishes Caddy on
-0.0.0.0:80/443 and [::]:80/443 with ufw inactive and INPUT accepting everything; only the
-provider's cloud firewall, which no repository file describes, kept the edge private.
+Host firewall (`--host`, run as root on the deployment host). The stack publishes Caddy on
+0.0.0.0:80/443 and [::]:80/443, and no repository file describes a provider's cloud firewall, so
+the host must enforce the edge policy itself.
 `apply-edge-firewall.sh` installs the RATAHQ-EDGE chain from an allowlist. This mode reads the
 live iptables/ip6tables rules and refuses unless that chain is hooked first in INPUT and
 DOCKER-USER (and DOCKER-USER first in FORWARD), and its rules are exactly the shapes the apply
@@ -44,10 +44,10 @@ Usage:
   python3 scripts/development/check-firewall-posture.py --firewall sabrang-development
   sudo python3 scripts/development/check-firewall-posture.py --host [--policy open|allowlist] \\
       [--allowlist /etc/ratahq/edge-allowlist] [--interface eth0]
-  python3 scripts/development/check-firewall-posture.py --expect-closed 154.26.135.242 \\
-      2407:3640:2268:1319::1
-  python3 scripts/development/check-firewall-posture.py --expect-open 154.26.135.242 \\
-      2407:3640:2268:1319::1
+  python3 scripts/development/check-firewall-posture.py --expect-closed <public-ipv4> \\
+      <public-ipv6>
+  python3 scripts/development/check-firewall-posture.py --expect-open <public-ipv4> \\
+      <public-ipv6>
 """
 
 from __future__ import annotations
@@ -526,7 +526,7 @@ def self_test() -> int:
                   "127.0.0.1", "::1", "169.254.1.0/24", "fe80::/64", "224.0.0.1", "ff02::1"):
         if not parse_allowlist(f"{entry}\n")[1]:
             failures.append(f"allowlist entry {entry} must be refused")
-    for entry in ("10.0.0.0/8", "2001:db8::/32", "198.51.100.7", "2407:3640:2268:1319::1"):
+    for entry in ("10.0.0.0/8", "2001:db8::/32", "198.51.100.7", "2001:db8:0:1::1"):
         if parse_allowlist(f"{entry}\n")[1]:
             failures.append(f"allowlist entry {entry} must be accepted")
 

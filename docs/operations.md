@@ -34,11 +34,11 @@
 
 ## Scheduled duties
 
-- Nightly encrypted backup (03:17 UTC) — manifests bind the running image
+- Nightly encrypted backup — manifests bind the running image
   digest; restore rehearsal procedure and the latest record are in the
   admission packet ([`artifacts/`](../operations/production-admission/artifacts/)).
-- The host source checkout at `/opt/sabrang/ratahq` is a file copy, not a
-  clone — rsync `Dockerfile` + `engine/` before rebuilding `shell-operator`.
+- The host source checkout is a file copy, not a clone — rsync `Dockerfile` + `engine/`
+  before rebuilding `shell-operator`.
 
 ## Verification entry points
 
