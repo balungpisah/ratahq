@@ -2,10 +2,9 @@
 # Independently reproducible gate for the readiness-ledger row
 # "Verification / layered test evidence".
 #
-# It proves three things and nothing more:
+# It proves two things and nothing more:
 #   1. the engine workspace suite passes from a clean invocation;
-#   2. a representative, fast subset of the experiments contract suites passes;
-#   3. every test-function name written in requirement-test-map.md still exists
+#   2. every test-function name written in requirement-test-map.md still exists
 #      in the source tree, so the map cannot silently rot away from the code.
 #      Names in the map's `## Retired test names` section must instead be
 #      absent, and every successor they name must exist, or be retired itself
@@ -18,7 +17,6 @@ set -eu
 
 repository_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 engine_manifest="$repository_root/engine/Cargo.toml"
-experiment_manifest="$repository_root/experiments/standing-propagation-oracle/Cargo.toml"
 map="$repository_root/readiness-evidence/verification-layered-test-evidence/requirement-test-map.md"
 
 cd "$repository_root"
@@ -51,26 +49,7 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 2. Representative subset of the experiments contract suites.
-#
-# Chosen because each completes in well under a second of test time and together
-# they touch every load-bearing family: the oracle recurrence contract, world
-# construction, the first-party control roster counterexample, receipt-based
-# control-evidence admission, and the end-to-end consumer pipeline.
-#
-# The other experiment suites are not evidenced by this gate; scripts/test_all_gates.sh
-# runs the whole crate.
-# ---------------------------------------------------------------------------
-echo "--- experiments contract suites (representative fast subset) ---"
-cargo test --locked --manifest-path "$experiment_manifest" \
-  --test oracle_contract \
-  --test experiment_world_contract \
-  --test first_party_control_roster_contract \
-  --test control_evidence_admission_contract \
-  --test consumer_pipeline_contract
-
-# ---------------------------------------------------------------------------
-# 3. Map integrity: every live test-function name the map names must still
+# 2. Map integrity: every live test-function name the map names must still
 #    exist, and every retired name must still be absent.
 #
 # Convention enforced by the map: a test function is written as a backticked
@@ -98,8 +77,7 @@ cargo test --locked --manifest-path "$experiment_manifest" \
 # artifact can never satisfy the check.
 # ---------------------------------------------------------------------------
 source_trees=""
-for source_tree in engine/*/src engine/*/tests \
-  experiments/standing-propagation-oracle/src experiments/standing-propagation-oracle/tests; do
+for source_tree in engine/*/src engine/*/tests; do
   if [ -d "$source_tree" ]; then
     source_trees="$source_trees $source_tree"
   fi

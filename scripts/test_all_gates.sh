@@ -22,13 +22,7 @@ grep -Fq 'GATE WIRING: noncircular' "$TEST_ROOT/wiring.out"
 python3 scripts/check_security_primitives.py >"$TEST_ROOT/security-primitives.out"
 grep -Fq 'SECURITY_PRIMITIVES_OK' "$TEST_ROOT/security-primitives.out"
 
-# Validate the successor AI-review rule and refusal cases, without treating test
-# evidence as an actual campaign approval or requiring a review before local development.
-python3 scripts/check_standing_successor_ai_review.py --policy-only >"$TEST_ROOT/ai-review-policy.out"
-grep -Fxq 'STANDING_SUCCESSOR_AI_REVIEW_POLICY_VALID' "$TEST_ROOT/ai-review-policy.out"
-python3 scripts/test_standing_successor_ai_review.py >"$TEST_ROOT/ai-review-tests.out" 2>&1
-
-# Both production admission profiles and the active AI policy are exercised in CI.
+# Both production admission profiles are exercised in CI.
 # Preparation success is not a release decision; deployment uses --require-admitted.
 # The self-test reports lapsed evidence on stderr, which stays visible here.
 python3 scripts/production-admission/check_documents.py --governance >"$TEST_ROOT/production-policy.out"
@@ -80,22 +74,8 @@ grep -Fq 'REBASE_CHECK_TESTS_OK' "$TEST_ROOT/rebase-tests.out"
 # Frozen review artifacts: byte/hash-pinned evidence under knowledge/references/.
 # A readability sweep (2026-09-07) broke two of these while their stand-alone
 # scripts were wired nowhere, so they run here where CI keeps them honest.
-python3 scripts/check_standing_successor_v3_review.py >"$TEST_ROOT/successor-v3.out"
-grep -Fq 'STANDING SUCCESSOR V3 REVIEW: verified rejection' "$TEST_ROOT/successor-v3.out"
-
 python3 scripts/check_integration_protocol_repair.py "$BUNDLE" --check review >"$TEST_ROOT/integration-review.out"
 grep -Fq 'REJECTED INTEGRATION REVIEWS: exact artifacts reconciled' "$TEST_ROOT/integration-review.out"
-
-python3 scripts/check_standing_propagation_decision.py "$BUNDLE" --check all >"$TEST_ROOT/propagation-decision.out"
-grep -Fq 'STANDING PROPAGATION DECISION: complete' "$TEST_ROOT/propagation-decision.out"
-
-python3 scripts/check_standing_successor_review.py standing-successor-review-evidence.json >"$TEST_ROOT/successor-review.out"
-grep -Fq 'STANDING SUCCESSOR REVIEW: verified rejection' "$TEST_ROOT/successor-review.out"
-
-# Research-oracle contract suite: the standing-* scripts are opt-in and wired nowhere, so
-# the crate's own tests run here where CI keeps them honest. The two-channel replay already
-# bit-rotted once when the sealed-v7 serialization changed underneath it.
-cargo test --release --locked --manifest-path experiments/standing-propagation-oracle/Cargo.toml
 
 # git grep exits 1 for "nothing found"; any other failure means the search did not run.
 if git grep -nIE --untracked 'TODO|TBD|FIXME|placeholder|coming soon|fill this' -- "$BUNDLE" ':(exclude,glob)**/references/**' >"$TEST_ROOT/placeholders.out"; then

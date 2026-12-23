@@ -53,7 +53,6 @@ directory is, so you can skip what you do not need.
 | [`operations/`](operations/) | Runbooks and operating contracts: deployment, CI isolation, custody, admission | You are operating a live instance |
 | [`audit/`](audit/README.md) | Dated independent audits, remediation ledgers and deployment records, indexed by status | You are checking what was reviewed and what remains open |
 | [`gates/`](gates/) | Dated readiness ledgers. Root files are machine-marked `historical: true`; subdirectory phase ledgers record evidence and may keep intentionally deferred release-boundary boxes open | You are tracing how a decision was reached |
-| [`experiments/`](experiments/) | Research oracles and falsification pilots. Not shipped | You are working on trust propagation research |
 | [`readiness-evidence/`](readiness-evidence/) | Recorded outputs backing readiness claims | You are verifying an evidence citation |
 
 Start with [`engine/`](engine/) and [`api/`](api/) for the software, [`knowledge/`](knowledge/)

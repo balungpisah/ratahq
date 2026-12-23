@@ -3,7 +3,7 @@
 #
 # This script CHECKS an environment and GUIDES the operator; it never installs,
 # upgrades, or mutates anything. Everything it needs is derived from files that
-# are versioned in this repository (the two `rust-toolchain.toml` pins and
+# are versioned in this repository (`engine/rust-toolchain.toml` and
 # `scripts/requirements.txt`), so a clean machine and a warm machine are held
 # to the same declared contract.
 #
@@ -18,11 +18,10 @@
 # Gate:     scripts/readiness/clean_environment_setup.sh
 set -eu
 
-BOOTSTRAP_VERSION=2
+BOOTSTRAP_VERSION=3
 
 repository_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 engine_pin="$repository_root/engine/rust-toolchain.toml"
-oracle_pin="$repository_root/experiments/standing-propagation-oracle/rust-toolchain.toml"
 
 missing=0
 
@@ -47,29 +46,16 @@ printf 'RataHQ developer bootstrap check (version %s)\n' "$BOOTSTRAP_VERSION"
 printf 'repository: %s\n' "$repository_root"
 
 # ---------------------------------------------------------------- versioned pins
-for pin in "$engine_pin" "$oracle_pin"; do
-    if [ ! -f "$pin" ]; then
-        printf 'MISSING: pinned toolchain file %s\n' "$pin" >&2
-        printf '  install: restore the file from version control (git checkout -- %s)\n' "$pin" >&2
-        missing=$((missing + 1))
-    fi
-done
-if [ "$missing" -ne 0 ]; then
-    printf 'BOOTSTRAP_INCOMPLETE: %s required item(s) missing\n' "$missing" >&2
+if [ ! -f "$engine_pin" ]; then
+    printf 'MISSING: pinned toolchain file %s\n' "$engine_pin" >&2
+    printf '  install: restore the file from version control (git checkout -- %s)\n' "$engine_pin" >&2
     exit 1
 fi
 
 engine_channel=$(read_pinned_channel "$engine_pin")
-oracle_channel=$(read_pinned_channel "$oracle_pin")
 
 if [ -z "$engine_channel" ]; then
     printf 'MISSING: no channel declared in %s\n' "$engine_pin" >&2
-    exit 1
-fi
-if [ "$engine_channel" != "$oracle_channel" ]; then
-    printf 'MISMATCH: cargo roots pin different toolchains (engine=%s oracle=%s)\n' \
-        "$engine_channel" "$oracle_channel" >&2
-    printf '  repair: make both rust-toolchain.toml files declare the same channel\n' >&2
     exit 1
 fi
 printf 'pinned rust toolchain: %s\n' "$engine_channel"

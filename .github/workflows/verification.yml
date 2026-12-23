@@ -69,17 +69,8 @@ jobs:
         run: |
           env -u CARGO_ENCODED_RUSTFLAGS cargo test --release --locked -p ratahq-service --lib --no-run
           env -u CARGO_ENCODED_RUSTFLAGS cargo test --release --locked -p ratahq-telemetry --lib
-      # The experiments oracle is a separate Cargo workspace, so the engine
-      # step above never linted it; a result_large_err denial sat broken and
-      # unwired until the 2026-09-08 sweep. Keep it under the same static gate.
-      - name: Research oracle formatting, lint, and check
-        run: |
-          cargo fmt --manifest-path experiments/standing-propagation-oracle/Cargo.toml --all -- --check
-          cargo clippy --manifest-path experiments/standing-propagation-oracle/Cargo.toml --all-targets -- -D warnings
-          cargo check --manifest-path experiments/standing-propagation-oracle/Cargo.toml --all-targets
-      # No recurring supply-chain audit existed; both lockfiles scanned clean
-      # on 2026-09-08. cargo-audit installs from crates.io, the same source
-      # the build already trusts for every dependency.
+      # cargo-audit installs from crates.io, the same source the build already trusts for
+      # every dependency.
       - name: Rust dependency vulnerability audit
         run: |
           python3 scripts/security/check_crypto_bigint_exposure.py
@@ -87,19 +78,13 @@ jobs:
           cargo install --locked --version 0.22.2 cargo-audit
           cargo audit --version
           cargo audit -f engine/Cargo.lock
-          cargo audit -f experiments/standing-propagation-oracle/Cargo.lock
       # Intra-doc links rotted silently (15 warnings, none denied) until the
       # 2026-09-08 sweep fixed them. Deny them here so stale links fail loudly.
       - name: Rust documentation links
         run: |
           RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace
         working-directory: engine
-      - name: Research oracle documentation links
-        run: |
-          RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --manifest-path experiments/standing-propagation-oracle/Cargo.toml
-      # test_production_docs.sh runs test_all_gates.sh itself (and requires
-      # ALL_CURRENT_GATES_OK), so calling both ran every foundation gate —
-      # including the release-mode oracle suite — twice.
+      # test_production_docs.sh runs test_all_gates.sh itself and requires ALL_CURRENT_GATES_OK.
       - name: Knowledge and production documentation gates
         run: bash scripts/test_production_docs.sh
 

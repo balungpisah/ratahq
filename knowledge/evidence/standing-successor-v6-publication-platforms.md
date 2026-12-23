@@ -14,6 +14,8 @@ evidence_level: simulated
 
 # Standing successor v6 publication platform evidence
 
+> **Historical, 2026-12-24.** The code, fixtures, commands and evidence files this card names were removed from the repository together with the rejected candidate. They remain in git history up to commit `e7e885c`. No command below can be run from a current checkout.
+
 This evidence concerns only descriptor-relative local replica publication. It does not approve a
 campaign, grant seed access, demonstrate an external custodian, or establish a scientific result.
 

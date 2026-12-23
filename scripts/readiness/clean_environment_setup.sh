@@ -9,11 +9,10 @@
 #   1. scripts/requirements.txt is installed into this Python;
 #   2. the versioned bootstrap check passes on this machine (BOOTSTRAP_OK),
 #      including that every declared Python package is importable;
-#   3. both cargo roots carry a rust-toolchain.toml, they pin the SAME channel,
-#      and the toolchain cargo actually resolves to is that pinned channel;
-#   4. both Cargo.lock files are up to date — `cargo metadata --locked` fails
-#      when the lockfile does not already satisfy the manifests, so a stale or
-#      absent lock cannot pass;
+#   3. engine/ carries a rust-toolchain.toml and the toolchain cargo actually resolves to is
+#      the pinned channel;
+#   4. engine/Cargo.lock is up to date — `cargo metadata --locked` fails when the lockfile
+#      does not already satisfy the manifests, so a stale or absent lock cannot pass;
 #   5. no repository gate script imports a third-party module that
 #      scripts/requirements.txt does not declare.
 #
@@ -23,13 +22,12 @@
 # Evidence: readiness-evidence/clean-environment-developer-setup/evidence.json
 set -eu
 
-GATE_VERSION=2
+GATE_VERSION=3
 
 repository_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 cd "$repository_root"
 
 engine_pin="$repository_root/engine/rust-toolchain.toml"
-oracle_pin="$repository_root/experiments/standing-propagation-oracle/rust-toolchain.toml"
 
 refuse() {
     printf 'CLEAN_ENVIRONMENT_REFUSED: %s\n' "$1" >&2
@@ -70,27 +68,19 @@ fi
 printf 'ok  versioned bootstrap: BOOTSTRAP_OK\n'
 
 # ------------------------------------------------------- 3. pinned toolchain wins
-for pin in "$engine_pin" "$oracle_pin"; do
-    [ -f "$pin" ] || refuse "missing pinned toolchain file: ${pin#$repository_root/}"
-done
-
+[ -f "$engine_pin" ] || refuse "missing pinned toolchain file: engine/rust-toolchain.toml"
 engine_channel=$(read_pinned_channel "$engine_pin")
-oracle_channel=$(read_pinned_channel "$oracle_pin")
 [ -n "$engine_channel" ] || refuse "engine/rust-toolchain.toml declares no channel"
-[ "$engine_channel" = "$oracle_channel" ] ||
-    refuse "cargo roots pin different channels (engine=$engine_channel oracle=$oracle_channel)"
 
-for root in engine experiments/standing-propagation-oracle; do
-    active=$(cd "$repository_root/$root" && rustup show active-toolchain | cut -d' ' -f1)
-    case "$active" in
-    "$engine_channel" | "$engine_channel"-*) ;;
-    *) refuse "active toolchain in $root is '$active', pinned channel is '$engine_channel'" ;;
-    esac
-    resolved=$(cd "$repository_root/$root" && rustc --version | cut -d' ' -f2)
-    [ "$resolved" = "$engine_channel" ] ||
-        refuse "rustc in $root reports $resolved, pinned channel is $engine_channel"
-    printf 'ok  %s: active toolchain %s (rustc %s)\n' "$root" "$active" "$resolved"
-done
+active=$(cd "$repository_root/engine" && rustup show active-toolchain | cut -d' ' -f1)
+case "$active" in
+"$engine_channel" | "$engine_channel"-*) ;;
+*) refuse "active toolchain in engine is '$active', pinned channel is '$engine_channel'" ;;
+esac
+resolved=$(cd "$repository_root/engine" && rustc --version | cut -d' ' -f2)
+[ "$resolved" = "$engine_channel" ] ||
+    refuse "rustc in engine reports $resolved, pinned channel is $engine_channel"
+printf 'ok  engine: active toolchain %s (rustc %s)\n' "$active" "$resolved"
 
 # ----------------------------------------------------------- 4. lockfiles current
 # `cargo metadata --locked` exits nonzero when the lockfile would need to change
@@ -100,15 +90,13 @@ done
 # even with a perfectly current lockfile, which conflates "lock is stale" with
 # "this machine has not fetched these crates yet". The gate therefore permits
 # registry access here; `--locked` is what makes the check meaningful.
-for root in engine experiments/standing-propagation-oracle; do
-    [ -f "$repository_root/$root/Cargo.lock" ] || refuse "missing $root/Cargo.lock"
-    if ! cargo metadata --locked --format-version 1 \
-        --manifest-path "$repository_root/$root/Cargo.toml" >/dev/null 2>"$work_dir/lock.err"; then
-        cat "$work_dir/lock.err" >&2
-        refuse "$root/Cargo.lock is stale or incomplete (cargo metadata --locked failed)"
-    fi
-    printf 'ok  %s/Cargo.lock: satisfies manifests under --locked\n' "$root"
-done
+[ -f "$repository_root/engine/Cargo.lock" ] || refuse "missing engine/Cargo.lock"
+if ! cargo metadata --locked --format-version 1 \
+    --manifest-path "$repository_root/engine/Cargo.toml" >/dev/null 2>"$work_dir/lock.err"; then
+    cat "$work_dir/lock.err" >&2
+    refuse "engine/Cargo.lock is stale or incomplete (cargo metadata --locked failed)"
+fi
+printf 'ok  engine/Cargo.lock: satisfies manifests under --locked\n'
 
 # ---------------------- 5. python imports match the versioned declaration
 if ! python3 "$repository_root/scripts/check_python_dependencies.py" --imports \

@@ -38,20 +38,17 @@ def reverse_graph(lock):
             "edges": [[list(a), list(b)] for a, b in sorted(edges) if a in reached]}
 
 
-def check(policy, engine, oracle, reviewed):
+def check(policy, engine, reviewed):
     if ADVISORY not in policy.get("advisories", {}).get("ignore", []):
         return  # Without the exception, cargo-audit decides admissibility.
     if reverse_graph(engine) != reviewed:
         raise ValueError("crypto-bigint consumers, sources or versions changed; review or remove the exception")
-    if any(p["name"] == "crypto-bigint" for p in oracle["package"]):
-        raise ValueError("the oracle is outside the reviewed crypto-bigint exposure")
 
 
 def main():
     read = lambda path: tomllib.loads(path.read_text())
     try:
         check(read(ROOT / ".cargo/audit.toml"), read(ROOT / "engine/Cargo.lock"),
-              read(ROOT / "experiments/standing-propagation-oracle/Cargo.lock"),
               json.loads(RECORD.read_text()))
     except (ValueError, KeyError) as error:
         print(f"CRYPTO_BIGINT_EXPOSURE_REFUSED: {error}", file=sys.stderr)
