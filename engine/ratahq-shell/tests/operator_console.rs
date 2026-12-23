@@ -89,6 +89,8 @@ ratahq_clock_drift_seconds 0.003\n\
 # TYPE ratahq_clock_steps_total counter\n\
 ratahq_clock_steps_total{{direction=\"backward\"}} 0\n\
 ratahq_clock_steps_total{{direction=\"forward\"}} 0\n\
+# TYPE ratahq_access_remaining_seconds gauge\n\
+ratahq_access_remaining_seconds{{role=\"operator\"}} 31536000\n\
 # TYPE ratahq_http_requests_total counter\n\
 ratahq_http_requests_total{{route=\"/api/v1/token\",method=\"POST\",status=\"200\"}} 12\n\
 ratahq_http_requests_total{{route=\"/api/v1/contribution/typed-claims\",method=\"POST\",status=\"200\"}} 30\n\
@@ -789,6 +791,10 @@ async fn readiness_traffic_and_alerts_reflect_a_healthy_upstream() {
         "RataHQServicePoisoned",
         "RataHQClockStepped",
         "RataHQClockDrifting",
+        "RataHQAccessEnding",
+        "RataHQAccessEndingSoon",
+        "RataHQAccessEnded",
+        "RataHQOperatorAccessUnknown",
         "ShellEdgeNotReady",
         "RataHQServerErrors",
     ] {
