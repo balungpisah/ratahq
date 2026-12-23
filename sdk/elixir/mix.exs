@@ -25,8 +25,8 @@ defmodule RatahqConsumer.MixProject do
 
   defp deps do
     [
-      # 1.10.1 is EEF-CVE-2026-91043 / -92103 / -94194; the security floor is 1.10.2.
-      {:mint, "~> 1.10.2"},
+      # 1.10.2 is CVE-2026-134902 / -140329 / -143856 / -144881 / -144982; the security floor is 1.12.0.
+      {:mint, "~> 1.12.0"},
       {:ex_doc, ">= 0.0.0", only: :dev, runtime: false}
     ]
   end
