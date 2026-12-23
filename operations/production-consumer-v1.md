@@ -592,6 +592,9 @@ only through the same complete startup reconciliation.
 
 ## Access renewal
 
+**Rolling back after a renewal:** a release without renewal cannot read the `client-renewed` history
+event. History pages that contain the event fail there until it passes retention.
+
 A self-registered client's access lasts at most one year; a package approved at startup keeps the
 end it was approved with. Read `GET /api/v1/management/clients` regularly: each row
 carries `access_ends_at_unix_seconds`, and `renewal_due` turns true 60 days before it. To approve
