@@ -260,27 +260,15 @@ The authority is stored as rows: `authority_entities` (identity, tenancy, client
 owner-grant entities) and `authority_tokens`, plus one signed head of format 11 in
 `service_snapshots.snapshot_bytes`. Each commit writes its changed rows, the head and the
 operation in one serializable transaction under the revision fence. The head is at most
-4,096 bytes: the store refuses a larger head before writing, and migration
-`0010_authority_head_bound.sql` adds a `NOT VALID` CHECK with the same bound for every later
-insert or update (existing rows are not scanned). Migration
-`0011_operation_service_revision.sql` stamps each operation receipt with the revision of the
-commit that wrote it; a receipt stored before it takes the maximum `BIGINT`, a revision reserved
-for that meaning (commits stop one below it), so such a database refuses start-up
-(`operation-revision`) whatever its head and needs re-initialisation. Migration
-`0012_retire_engine_artifacts_and_global_journal.sql` drops the unused `rosters`, `snapshots`,
-`manifests` and `artifacts` tables, deletes journal rows without a tenant and makes the
-journal's tenant coordinates NOT NULL; run it with the service stopped (it scans `journal`
-under lock). `history-revision` and
+4,096 bytes: the store refuses a larger head before writing, and the column has a CHECK with the
+same bound. The schema is one baseline migration, `0001_schema.sql`. Each operation receipt is
+stamped with the revision of the commit that wrote it. `history-revision` and
 `operation-revision` refuse a rollback of the head and its rows that left newer history or
 receipts untouched (a partial restore, or tampering that does not rewrite those tables). They
-do not stop an attacker who can write `operations` or `business_history`. Migration
-`0013_integrity_macs_and_journal_pk.sql` added a MAC column to both tables. Every row written
-since then carries a MAC, checked when the row is read to answer a request or a replay: a missing
-or wrong one refuses (`receipt-mac`, `history-mac`). The migration does not fill in older rows, so
-on an upgraded database a row from before it also refuses when read; that alone is not a sign of
-tampering. A receipt's revision stamp is outside its MAC, so such an
-attacker can still lower a stamp. Commands no longer carry composite snapshot, payload or owner-grant byte budgets, and authority commits journal nothing: the `journal` table
-holds only the tenant evidence streams.
+do not stop an attacker who can write `operations` or `business_history`. Every row of both tables carries a MAC, checked when the row
+is read to answer a request or a replay: a wrong one refuses (`receipt-mac`, `history-mac`). A
+receipt's revision stamp is outside its MAC, so such an attacker can still lower a stamp.
+Authority commits journal nothing: the `journal` table holds only the tenant evidence streams.
 
 Startup verifies, in order, before it serves anything: the `authority_integrity` secret is
 configured; the start probe; the head (format, operator, signature, revision equal to the
@@ -315,14 +303,14 @@ retired-adjudicator-key ceiling and the owner-grant byte budgets are gone; a ret
 that still names either retired field is refused. The API admits at most 64 requests (32 reads and 32 writes), with a separate
 16-page Passport limit.
 
-The row cutover is a **clean cut**. A store written before it — a format-10 composite head,
-or the reserved head row of the earlier dual-write build — does not start; the refusal names
-re-initialisation, and no migration or compatibility decoder exists. Re-initialise: retire the
-old database (keep its final backup as the record), regenerate bootstrap with `ratahq-api
-init`, start against an empty database and re-onboard consumers. For an existing deployment
-that already runs on rows, remove `identity_snapshot` and `registry_snapshot` from the custody
-bundle, compute the new file's SHA-256, and set it as the custody bundle's digest in the
-runtime configuration before starting the new image; the remaining secrets must not change.
+The baseline schema is a **clean cut**. A database made by an earlier build does not start: its
+applied migrations differ from the binary's, so both `ratahq-api migrate` and startup refuse. The
+answer is re-initialisation, and no migration or compatibility decoder exists. Re-initialise:
+retire the old database (keep its final backup as the record), regenerate bootstrap with
+`ratahq-api init`, start against an empty database and re-onboard consumers.
+The custody secrets `identity_snapshot` and `registry_snapshot` are retired and refused by name.
+To reuse a custody bundle that still has them, remove both and repin the custody bundle digest in
+the runtime configuration; the remaining secrets must not change.
 Startup time and memory now grow with the number of rows; measure them before admitting growth.
 
 The sealed evidence-state manifest is `ratahq-evidence-state-manifest/3`: its

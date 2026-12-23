@@ -339,19 +339,6 @@ async fn serve(runtime: LoadedRuntime) -> Result<(), &'static str> {
     let mut service = PersistedService::start(runtime.service_config, store)
         .await
         .map_err(|error| {
-            // Print only the generated format-refusal grammar; all other restore details
-            // remain redacted, including arbitrary snapshot or startup error text.
-            if let ratahq_service::ServiceError::StartRefused { detail } = &error
-                && let Some(versions) = detail.strip_prefix("sealed service state format version ")
-                && let Some((actual, expected)) = versions.split_once(" is unsupported; expected ")
-                && let (Ok(actual), Ok(expected)) = (actual.parse::<u32>(), expected.parse::<u32>())
-            {
-                eprintln!(
-                    "ratahq-api sealed-state restore refused: sealed service state format \
-                     version {actual} is unsupported; expected {expected}; fresh-ledger \
-                     cutover: regenerate bootstrap and re-onboard consumers"
-                );
-            }
             // Only the static name of the failed check: the detail can name stored keys.
             if let ratahq_service::ServiceError::AuthorityRowsRefused { check, .. } = &error {
                 eprintln!(

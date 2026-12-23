@@ -480,7 +480,7 @@ pub async fn check_contribution_projection_store_conformance<S: Store>(
             semantic_fingerprint_sha256: bytes_sha256(&revision.0.to_be_bytes()),
             created_at_unix_seconds: 100,
             result_bytes: b"projection-result".to_vec(),
-            receipt_mac: None,
+            receipt_mac: Some([7; 32]),
         };
         match support::commit_operation(
             store,
@@ -1009,7 +1009,7 @@ pub async fn check_contribution_scope_claims_conformance<S: Store>(
             semantic_fingerprint_sha256: bytes_sha256(&revision.0.to_be_bytes()),
             created_at_unix_seconds: 100,
             result_bytes: b"scope-claims-result".to_vec(),
-            receipt_mac: None,
+            receipt_mac: Some([7; 32]),
         };
         match support::commit_operation(
             store,
@@ -1233,7 +1233,7 @@ pub async fn check_contribution_projection_byte_budget_conformance<S: Store>(
         semantic_fingerprint_sha256: bytes_sha256(b"projection-budget"),
         created_at_unix_seconds: 100,
         result_bytes: b"projection-result".to_vec(),
-        receipt_mac: None,
+        receipt_mac: Some([7; 32]),
     };
     match support::commit_operation(
         store,

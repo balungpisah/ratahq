@@ -18,10 +18,10 @@
 //! - Immutable-record conflicts are decided by reading the existing row and comparing, never
 //!   by `ON CONFLICT DO UPDATE`: an upsert would silently destroy the conflict the contract
 //!   requires be reported.
-//! - Journal coordinates are not PostgreSQL sequences: each tenant's gapless `tenant_sequence`
-//!   and the store-wide `"sequence"` order are assigned inside the writing transaction; see
-//!   [`migrations/0001_schema.sql`](../migrations) and `0005_tenant_journal_streams.sql`.
-//! - Sealed service bytes and opaque evidence payloads live in `bytea`, byte-transparent; their
+//! - The journal coordinate is not a PostgreSQL sequence: each tenant's gapless
+//!   `tenant_sequence` is assigned inside the writing transaction; see
+//!   [`migrations/0001_schema.sql`](../migrations).
+//! - Signed head bytes and opaque evidence payloads live in `bytea`, byte-transparent; their
 //!   detached `sha256` witnesses are re-derived on every read.
 //!
 //! # Projection parity tests

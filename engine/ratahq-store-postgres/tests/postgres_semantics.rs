@@ -1853,7 +1853,7 @@ fn operation() -> OperationRecord {
         semantic_fingerprint_sha256: digest('b'),
         created_at_unix_seconds: 100,
         result_bytes: b"exact-result-v1".to_vec(),
-        receipt_mac: None,
+        receipt_mac: Some([7; 32]),
     }
 }
 
@@ -1892,7 +1892,7 @@ fn history_event(
         coverage_revision: 0,
         service_revision: 0,
         event_position: 0,
-        history_mac: None,
+        history_mac: Some([7; 32]),
     }
 }
 
@@ -2623,7 +2623,7 @@ async fn history_cursor_exhaustion_refuses_without_partial_append() {
 }
 
 #[tokio::test]
-async fn concurrent_history_appends_recover_legacy_fence_without_reusing_positions() {
+async fn concurrent_history_appends_never_reuse_positions() {
     let harness = required_harness().await;
     let operator = OperatorPrincipal::new("history-reservation-concurrency").unwrap();
     let events: Vec<_> = (0..3)
@@ -2640,15 +2640,6 @@ async fn concurrent_history_appends_recover_legacy_fence_without_reusing_positio
     append_history(&harness.store, &operator, &events[..1], 0)
         .await
         .unwrap();
-    // Model a pre-fence operator; initialization must start after its retained history.
-    sqlx::query(AssertSqlSafe(format!(
-        "DELETE FROM \"{}\".business_history_high_water WHERE operator_principal = $1",
-        harness.schema
-    )))
-    .bind(operator.to_string())
-    .execute(&harness.admin)
-    .await
-    .unwrap();
     // Two concurrent history commits: the head fence serializes them, so a loser that read the
     // same head refuses with a revision conflict and retries at the new head. Whatever the
     // interleaving, no position is reused.
@@ -6875,121 +6866,49 @@ async fn a_write_that_cannot_begin_is_reported_not_committed() {
     harness.teardown().await;
 }
 
-#[tokio::test]
-async fn oversized_historical_service_snapshot_is_refused_before_transfer() {
-    let harness = required_harness().await;
-    let operator = OperatorPrincipal::new("capacity-read-operator").unwrap();
-    harness
-        .store
-        .publish_head(&operator, &service_snapshot(b"small"), None)
-        .await
-        .unwrap();
-    // Model a row written by an older deployment. Create its bytes server-side;
-    // the new adapter must return a capacity refusal, not transfer then hash them.
-    // Migration 0010's head bound is NOT VALID, so such a row survives it: lift the
-    // constraint, write the row, and add the constraint back exactly as 0010 does.
-    let mut older = harness.admin.begin().await.unwrap();
-    sqlx::query(AssertSqlSafe(format!(
-        "ALTER TABLE \"{}\".service_snapshots DROP CONSTRAINT service_snapshots_authority_head_bytes",
-        harness.schema
-    )))
-    .execute(&mut *older)
-    .await
-    .unwrap();
-    sqlx::query(AssertSqlSafe(format!(
-        "UPDATE \"{}\".service_snapshots SET snapshot_bytes = decode(repeat('aa', $1), 'hex') WHERE operator_principal = $2",
-        harness.schema
-    )))
-    .bind((ratahq_store::MAX_AUTHORITY_HEAD_BYTES + 1) as i32)
-    .bind(operator.as_str())
-    .execute(&mut *older).await.unwrap();
-    sqlx::query(AssertSqlSafe(format!(
-        "ALTER TABLE \"{}\".service_snapshots ADD CONSTRAINT service_snapshots_authority_head_bytes \
-         CHECK (octet_length(snapshot_bytes) <= 4096) NOT VALID",
-        harness.schema
-    )))
-    .execute(&mut *older)
-    .await
-    .unwrap();
-    older.commit().await.unwrap();
-    let refused = harness.store.get_service_snapshot(&operator).await;
-    assert!(matches!(refused, Err(StoreError::RecordRefused { .. })));
-    // A value that is not an earlier build's composite gets the size refusal, naming the bound
-    // and the stored length the server measured.
-    let Err(StoreError::RecordRefused { reason }) = refused else {
-        unreachable!()
-    };
-    assert!(
-        reason.contains(&format!(
-            "exceeds {} bytes ({} bytes stored)",
-            ratahq_store::MAX_AUTHORITY_HEAD_BYTES,
-            ratahq_store::MAX_AUTHORITY_HEAD_BYTES + 1
-        )),
-        "{reason}"
-    );
-    harness.teardown().await;
-}
-
-/// Replace `operator`'s stored head bytes in place as an earlier build's row: lift migration
-/// 0010's NOT VALID head bound, write, and add it back exactly as 0010 does. The digest
-/// witness is rewritten to match, as the earlier build wrote it; the revision is kept.
-async fn overwrite_head_bytes_as_older_build(
+/// Replace `operator`'s stored head bytes in place, past the column's own bound: the seam for a
+/// head no commit can write. The digest witness matches and the revision is kept.
+async fn overwrite_head_bytes(
     admin: &PgPool,
     schema: &str,
     operator: &OperatorPrincipal,
     bytes: Vec<u8>,
 ) -> Result<(), String> {
-    let mut older = admin.begin().await.map_err(|error| error.to_string())?;
-    let statements = [
-        format!(
-            "ALTER TABLE \"{schema}\".service_snapshots \
-             DROP CONSTRAINT service_snapshots_authority_head_bytes"
-        ),
-        format!(
-            "UPDATE \"{schema}\".service_snapshots SET snapshot_bytes = $1, \
-             snapshot_sha256 = $3 WHERE operator_principal = $2"
-        ),
-        format!(
-            "ALTER TABLE \"{schema}\".service_snapshots ADD CONSTRAINT \
-             service_snapshots_authority_head_bytes \
-             CHECK (octet_length(snapshot_bytes) <= 4096) NOT VALID"
-        ),
-    ];
-    let [drop, update, add] = statements;
-    sqlx::query(AssertSqlSafe(drop))
-        .execute(&mut *older)
-        .await
-        .map_err(|error| error.to_string())?;
+    sqlx::query(AssertSqlSafe(format!(
+        "ALTER TABLE \"{schema}\".service_snapshots \
+         DROP CONSTRAINT service_snapshots_snapshot_bytes_check"
+    )))
+    .execute(admin)
+    .await
+    .map_err(|error| error.to_string())?;
     let digest = bytes_sha256(&bytes);
-    let updated = sqlx::query(AssertSqlSafe(update))
-        .bind(bytes)
-        .bind(operator.as_str())
-        .bind(digest)
-        .execute(&mut *older)
-        .await
-        .map_err(|error| error.to_string())?;
+    let updated = sqlx::query(AssertSqlSafe(format!(
+        "UPDATE \"{schema}\".service_snapshots SET snapshot_bytes = $1, \
+         snapshot_sha256 = $3 WHERE operator_principal = $2"
+    )))
+    .bind(bytes)
+    .bind(operator.as_str())
+    .bind(digest)
+    .execute(admin)
+    .await
+    .map_err(|error| error.to_string())?;
     if updated.rows_affected() != 1 {
         return Err(format!("overwrote {} head rows", updated.rows_affected()));
     }
-    sqlx::query(AssertSqlSafe(add))
-        .execute(&mut *older)
-        .await
-        .map_err(|error| error.to_string())?;
-    older.commit().await.map_err(|error| error.to_string())
+    Ok(())
 }
 
-/// The shared conformance check: an oversized stored head is refused by kind (an earlier
-/// build's format-10 composite as `LegacyCompositeHead`, anything else `RecordRefused`) and a
-/// composite within the bound is returned verbatim, exactly as the in-memory reference does.
+/// The shared conformance check: an oversized stored head is refused as the in-memory reference
+/// refuses it.
 #[tokio::test]
-async fn oversized_stored_heads_are_refused_by_kind() {
+async fn oversized_stored_heads_are_refused() {
     let harness = required_harness().await;
     let (admin, schema) = (harness.admin.clone(), harness.schema.clone());
-    ratahq_store::conformance::check_oversized_stored_heads_are_refused_by_kind(
+    ratahq_store::conformance::check_oversized_stored_heads_are_refused(
         &harness.witnessed(),
         |operator, bytes| {
             let (admin, schema) = (admin.clone(), schema.clone());
-            async move { overwrite_head_bytes_as_older_build(&admin, &schema, &operator, bytes).await }
+            async move { overwrite_head_bytes(&admin, &schema, &operator, bytes).await }
         },
     )
     .await
@@ -7038,15 +6957,12 @@ async fn counting_relay(
     (port, received)
 }
 
-/// Test (a) of the R8 phase 6 review: a real-size format-10 composite (as an earlier build
-/// wrote it, far over the head bound) is refused as `LegacyCompositeHead`, the outcome start-up
-/// maps to `head-format` and re-initialisation, and an oversized non-composite still gets the
-/// size refusal. Neither read transfers the value: every byte the server sends during the read
-/// is counted through a relay and stays far below the stored size.
+/// The refusal of an oversized stored head does not transfer it: every byte the server sends
+/// during the read is counted through a relay and stays far below the stored size.
 #[tokio::test]
-async fn a_real_size_format_10_composite_is_refused_as_legacy_without_transfer() {
+async fn an_oversized_stored_head_is_refused_without_transfer() {
     let harness = required_harness().await;
-    let operator = OperatorPrincipal::new("legacy-composite-read").unwrap();
+    let operator = OperatorPrincipal::new("oversized-head-read").unwrap();
     harness
         .store
         .publish_head(&operator, &service_snapshot(b"small"), None)
@@ -7071,33 +6987,26 @@ async fn a_real_size_format_10_composite_is_refused_as_legacy_without_transfer()
             .is_some()
     );
 
-    let composite = support::legacy_format_10_composite(256 * 1024);
-    assert!(composite.len() > 1024 * 1024, "{}", composite.len());
-    let other = vec![0xaa; composite.len()];
-    let cases = [(composite.clone(), true), (other, false)];
-    for (bytes, legacy) in cases {
-        let stored_bytes = bytes.len() as u64;
-        overwrite_head_bytes_as_older_build(&harness.admin, &harness.schema, &operator, bytes)
-            .await
-            .unwrap();
-        let before = received.load(Ordering::SeqCst);
-        let read = relayed.get_service_snapshot(&operator).await;
-        let transferred = received.load(Ordering::SeqCst) - before;
-        if legacy {
-            assert_eq!(read, Err(StoreError::LegacyCompositeHead { stored_bytes }));
-            let message = read.unwrap_err().to_string();
-            assert!(message.contains("re-initialise"), "{message}");
-        } else {
-            assert!(
-                matches!(read, Err(StoreError::RecordRefused { .. })),
-                "{read:?}"
-            );
-        }
-        assert!(
-            transferred < 16 * 1024,
-            "the read of a {stored_bytes}-byte head transferred {transferred} bytes"
-        );
-    }
+    let stored_bytes = 1024 * 1024;
+    overwrite_head_bytes(
+        &harness.admin,
+        &harness.schema,
+        &operator,
+        vec![0xaa; stored_bytes],
+    )
+    .await
+    .unwrap();
+    let before = received.load(Ordering::SeqCst);
+    let read = relayed.get_service_snapshot(&operator).await;
+    let transferred = received.load(Ordering::SeqCst) - before;
+    assert!(
+        matches!(read, Err(StoreError::RecordRefused { .. })),
+        "{read:?}"
+    );
+    assert!(
+        transferred < 16 * 1024,
+        "the read of a {stored_bytes}-byte head transferred {transferred} bytes"
+    );
     relayed.close().await;
     harness.teardown().await;
 }
@@ -7105,8 +7014,7 @@ async fn a_real_size_format_10_composite_is_refused_as_legacy_without_transfer()
 /// The head row is bounded twice. Through the adapter the store's own bound
 /// (`ratahq_store::check_authority_head`) fires first: an oversized head is `RecordRefused`
 /// before any SQL runs and the stored head is untouched. A write that goes around the
-/// adapter meets migration 0010's CHECK (SQLSTATE 23514). The CHECK is `NOT VALID`, so the
-/// migration never scanned existing rows.
+/// adapter meets the column's CHECK (SQLSTATE 23514).
 #[tokio::test]
 async fn an_oversized_authority_head_is_refused_by_the_store_bound_and_the_database() {
     let harness = required_harness().await;
@@ -7157,7 +7065,7 @@ async fn an_oversized_authority_head_is_refused_by_the_store_bound_and_the_datab
         assert_eq!(database.code().as_deref(), Some("23514"), "{statement}");
         assert_eq!(
             database.constraint(),
-            Some("service_snapshots_authority_head_bytes"),
+            Some("service_snapshots_snapshot_bytes_check"),
             "{statement}"
         );
     }
@@ -7174,369 +7082,7 @@ async fn an_oversized_authority_head_is_refused_by_the_store_bound_and_the_datab
         harness.store.get_service_snapshot(&operator).await.unwrap(),
         stored
     );
-    let validated: bool = sqlx::query_scalar(
-        "SELECT convalidated FROM pg_constraint \
-         WHERE conname = 'service_snapshots_authority_head_bytes' \
-         AND conrelid = format('%I.service_snapshots', $1::text)::regclass",
-    )
-    .bind(schema)
-    .fetch_one(&harness.admin)
-    .await
-    .unwrap();
-    assert!(!validated, "migration 0010 must add the bound NOT VALID");
     harness.teardown().await;
-}
-
-/// Migration 0004 on a populated store: global evidence identities become tenant partitions
-/// and journal events gain their tenant.
-///
-/// A store written under the pre-0004 schema holds one tenant-1 record row whose available
-/// content was erased, one still-available tenant-1 record, the transition and delivery rows
-/// behind them, and a journal whose evidence events carry no `tenant_id`. Applying the
-/// production migrator must (a) rekey `evidence_records` / `evidence_transitions` on
-/// `(tenant_id, ...)` without touching row payloads, (b) backfill `tenant_id` into every
-/// evidence journal event — including the erasure event resolved through its transition —
-/// under the new journal CHECK, and (c) leave the same local identifiers free for another
-/// tenant. A store seeded by the raw 0001-0003 SQL is indistinguishable from the real one:
-/// `connect_runtime` re-verifies embedded checksums, so a mismatched legacy migrator fails
-/// here, not in production.
-#[tokio::test]
-async fn migration_0004_backfills_and_partitions_populated_legacy_evidence() {
-    let Ok(url) = env::var("RATAHQ_TEST_DATABASE_URL") else {
-        panic!("RATAHQ_TEST_DATABASE_URL is required for production-consumer PostgreSQL evidence");
-    };
-    let admin = PgPool::connect(&url).await.unwrap();
-    let schema = unique_schema_name();
-    sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA \"{schema}\"")))
-        .execute(&admin)
-        .await
-        .unwrap();
-    let options = PgConnectOptions::from_str(&url)
-        .unwrap()
-        .options([("search_path", schema.as_str())]);
-    let pool = PgPool::connect_with(options.clone()).await.unwrap();
-
-    // Apply exactly migrations 0001-0003 through sqlx's own machinery: the embedded files'
-    // bytes and their computed checksums are identical to the production `migrate!` source,
-    // so `migrate_with_options` later treats them as already applied and runs only 0004.
-    fn legacy_migration(
-        version: i64,
-        description: &'static str,
-        sql: &'static str,
-    ) -> sqlx::migrate::Migration {
-        sqlx::migrate::Migration::new(
-            version,
-            std::borrow::Cow::Borrowed(description),
-            sqlx::migrate::MigrationType::Simple,
-            sqlx::SqlStr::from_static(sql),
-            false,
-        )
-    }
-    let legacy = sqlx::migrate::Migrator {
-        migrations: std::borrow::Cow::Owned(vec![
-            legacy_migration(1, "schema", include_str!("../migrations/0001_schema.sql")),
-            legacy_migration(
-                2,
-                "browser remediation",
-                include_str!("../migrations/0002_browser_remediation.sql"),
-            ),
-            legacy_migration(
-                3,
-                "business history high water",
-                include_str!("../migrations/0003_business_history_high_water.sql"),
-            ),
-        ]),
-        ..sqlx::migrate::Migrator::DEFAULT
-    };
-    legacy.run(&pool).await.unwrap();
-
-    // Populate evidence exactly as the pre-0004 adapter wrote it: tenant columns exist on the
-    // state rows, but the record and transition identities are globally keyed and journal
-    // events have no `tenant_id` member.
-    let record_sha = bytes_sha256(b"legacy-wire");
-    let transition_sha = bytes_sha256(b"legacy-transition");
-    let tombstone_sha = bytes_sha256(b"legacy-tombstone");
-    sqlx::query(
-        "INSERT INTO evidence_records \
-         (record_kind, record_id, tenant_id, key_epoch, idempotency_key, record_sha256, \
-          record_bytes, tombstone_bytes, tombstone_sha256, lifecycle_revision) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, NULL, 0)",
-    )
-    .bind("typed-interaction-event")
-    .bind("event-live")
-    .bind("tenant-1")
-    .bind(1_i64)
-    .bind("idem-live")
-    .bind(&record_sha)
-    .bind(b"legacy-wire".as_slice())
-    .execute(&pool)
-    .await
-    .unwrap();
-    sqlx::query(
-        "INSERT INTO evidence_records \
-         (record_kind, record_id, tenant_id, key_epoch, idempotency_key, record_sha256, \
-          record_bytes, tombstone_bytes, tombstone_sha256, lifecycle_revision) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, NULL, 0)",
-    )
-    .bind("typed-interaction-event")
-    .bind("event-erased")
-    .bind("tenant-1")
-    .bind(1_i64)
-    .bind("idem-erased")
-    .bind(bytes_sha256(b"legacy-erased-wire"))
-    .bind(b"legacy-erased-wire".as_slice())
-    .execute(&pool)
-    .await
-    .unwrap();
-    sqlx::query(
-        "INSERT INTO evidence_transitions \
-         (transition_id, target_kind, target_id, tenant_id, key_epoch, idempotency_key, \
-          transition_sha256, transition_bytes) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
-    )
-    .bind("transition-erased")
-    .bind("typed-interaction-event")
-    .bind("event-erased")
-    .bind("tenant-1")
-    .bind(1_i64)
-    .bind("idem-transition")
-    .bind(&transition_sha)
-    .bind(b"legacy-transition".as_slice())
-    .execute(&pool)
-    .await
-    .unwrap();
-    // A completed erasure: content nulled to its tombstone and the lifecycle advanced.
-    sqlx::query(
-        "UPDATE evidence_records SET record_bytes = NULL, tombstone_bytes = $1, \
-         tombstone_sha256 = $2, lifecycle_revision = 1 \
-         WHERE record_kind = $3 AND record_id = $4",
-    )
-    .bind(b"legacy-tombstone".as_slice())
-    .bind(&tombstone_sha)
-    .bind("typed-interaction-event")
-    .bind("event-erased")
-    .execute(&pool)
-    .await
-    .unwrap();
-    for (tenant, key_epoch, key, bound) in [
-        ("tenant-1", 1_i64, "idem-live", record_sha.clone()),
-        (
-            "tenant-1",
-            1_i64,
-            "idem-erased",
-            bytes_sha256(b"legacy-erased-wire"),
-        ),
-        ("tenant-1", 1_i64, "idem-transition", transition_sha.clone()),
-    ] {
-        sqlx::query(
-            "INSERT INTO evidence_deliveries \
-             (tenant_id, key_epoch, idempotency_key, bound_sha256) VALUES ($1, $2, $3, $4)",
-        )
-        .bind(tenant)
-        .bind(key_epoch)
-        .bind(key)
-        .bind(bound)
-        .execute(&pool)
-        .await
-        .unwrap();
-    }
-    // Journal as the pre-0004 adapter serialized it: kebab-case kinds, no `tenant_id`.
-    for event in [
-        serde_json::json!({
-            "kind": "evidence-record-stored",
-            "record_kind": "typed-interaction-event",
-            "record_id": "event-live",
-            "record_sha256": record_sha,
-        }),
-        serde_json::json!({
-            "kind": "manifest-stored",
-            "mechanism_sha256": bytes_sha256(b"legacy-manifest"),
-        }),
-        serde_json::json!({
-            "kind": "evidence-record-stored",
-            "record_kind": "typed-interaction-event",
-            "record_id": "event-erased",
-            "record_sha256": bytes_sha256(b"legacy-erased-wire"),
-        }),
-        serde_json::json!({
-            "kind": "evidence-transition-stored",
-            "transition_id": "transition-erased",
-            "target_kind": "typed-interaction-event",
-            "target_id": "event-erased",
-            "transition_sha256": transition_sha,
-        }),
-        serde_json::json!({
-            "kind": "evidence-record-erased",
-            "record_kind": "typed-interaction-event",
-            "record_id": "event-erased",
-            "erasure_transition_id": "transition-erased",
-            "tombstone_sha256": tombstone_sha,
-        }),
-    ] {
-        sqlx::query(
-            "INSERT INTO journal (\"sequence\", recorded_at_unix_seconds, event) \
-             SELECT COALESCE(MAX(\"sequence\"), 0) + 1, $1, $2 FROM journal",
-        )
-        .bind(1700000000_i64)
-        .bind(event)
-        .execute(&pool)
-        .await
-        .unwrap();
-    }
-
-    // The real deployment path: apply the outstanding migration, then open under runtime
-    // verification, which refuses on any checksum mismatch against the embedded source.
-    pool.close().await;
-    PostgresStore::migrate_with_options(options.clone())
-        .await
-        .unwrap();
-    let store = PostgresStore::connect_runtime_with_options(options)
-        .await
-        .unwrap();
-
-    // Legacy rows kept their tenant and their bytes; reads resolve inside the partition.
-    let live = store
-        .get_evidence_record("tenant-1", "typed-interaction-event", "event-live")
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        live.payload,
-        EvidencePayload::Available {
-            record_bytes: b"legacy-wire".to_vec()
-        }
-    );
-    assert_eq!(live.record_sha256, bytes_sha256(b"legacy-wire"));
-    let erased = store
-        .get_evidence_record("tenant-1", "typed-interaction-event", "event-erased")
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        erased.payload,
-        EvidencePayload::Erased {
-            tombstone_bytes: b"legacy-tombstone".to_vec()
-        }
-    );
-    let transition = store
-        .get_evidence_transition("tenant-1", "transition-erased")
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        transition.transition_sha256,
-        bytes_sha256(b"legacy-transition")
-    );
-    assert_eq!(
-        store
-            .get_evidence_delivery(&evidence_delivery_key("idem-transition"))
-            .await
-            .unwrap(),
-        Some(bytes_sha256(b"legacy-transition")),
-        "delivery bindings survive the migration"
-    );
-
-    // The backfilled journal is legible end to end as tenant-1's stream: gapless and
-    // tenant-attributed. The non-evidence event had no tenant; migration 0012 deleted it with
-    // the rest of the retired store-global journal, so the global sequences keep its hole.
-    let journal = store.tenant_journal("tenant-1", 0, 100).await.unwrap();
-    assert_eq!(
-        journal
-            .iter()
-            .map(|record| (record.tenant_sequence, record.record.sequence))
-            .collect::<Vec<_>>(),
-        vec![(1, 1), (2, 3), (3, 4), (4, 5)]
-    );
-    assert_eq!(
-        store.tenant_journal_high_water("tenant-1").await.unwrap(),
-        4
-    );
-    let rows: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
-        "SELECT count(*) FROM \"{schema}\".journal"
-    )))
-    .fetch_one(&admin)
-    .await
-    .unwrap();
-    assert_eq!(
-        rows, 4,
-        "no tenant-less journal row survives migration 0012"
-    );
-    let journal: Vec<_> = journal.into_iter().map(|row| row.record).collect();
-    assert_eq!(
-        journal[0].event,
-        StoreEvent::EvidenceRecordStored {
-            tenant_id: "tenant-1".to_owned(),
-            record_kind: "typed-interaction-event".to_owned(),
-            record_id: "event-live".to_owned(),
-            record_sha256: bytes_sha256(b"legacy-wire"),
-        }
-    );
-    assert_eq!(
-        journal[2].event,
-        StoreEvent::EvidenceTransitionStored {
-            tenant_id: "tenant-1".to_owned(),
-            transition_id: "transition-erased".to_owned(),
-            target_kind: "typed-interaction-event".to_owned(),
-            target_id: "event-erased".to_owned(),
-            transition_sha256: bytes_sha256(b"legacy-transition"),
-        }
-    );
-    assert_eq!(
-        journal[3].event,
-        StoreEvent::EvidenceRecordErased {
-            tenant_id: "tenant-1".to_owned(),
-            record_kind: "typed-interaction-event".to_owned(),
-            record_id: "event-erased".to_owned(),
-            erasure_transition_id: "transition-erased".to_owned(),
-            tombstone_sha256: bytes_sha256(b"legacy-tombstone"),
-        },
-        "the erasure event resolves its tenant through the named transition"
-    );
-
-    // Partitioning is real, not relabeled: the same local identity under tenant-2 is a new
-    // row, and the legacy partition is untouched by it.
-    assert!(
-        store
-            .list_evidence_records("tenant-2")
-            .await
-            .unwrap()
-            .is_empty()
-    );
-    assert!(matches!(
-        store
-            .put_evidence_record(&evidence_envelope_in(
-                "tenant-2",
-                "event-live",
-                "idem-other",
-                b"other-wire"
-            ))
-            .await
-            .unwrap(),
-        EvidencePutOutcome::Stored { .. }
-    ));
-    assert_eq!(
-        store.list_evidence_records("tenant-1").await.unwrap().len(),
-        2
-    );
-    let still = store
-        .get_evidence_record("tenant-1", "typed-interaction-event", "event-live")
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        still.payload,
-        EvidencePayload::Available {
-            record_bytes: b"legacy-wire".to_vec()
-        },
-        "a tenant-2 row at the same local identity must not touch the legacy payload"
-    );
-
-    store.close().await;
-    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA \"{schema}\" CASCADE")))
-        .execute(&admin)
-        .await
-        .unwrap();
-    admin.close().await;
 }
 
 /// Subject sessions (end-person authentication P2) persist, touch, revoke one, revoke a family
@@ -7791,18 +7337,20 @@ async fn insert_history_without_head(
              (operator_principal, event_position, event_id, schema_version, scope_kind, \
               scope_client_id, scope_application_id, scope_tenant_id, actor_client_id, \
               event_kind, target_type, target_id, target_secondary_id, operation_id, \
-              recorded_at_unix_seconds, result_state, summary, service_revision, event) \
+              recorded_at_unix_seconds, result_state, summary, service_revision, event, \
+              history_mac) \
              SELECT $1, $2, $3->>'event_id', 1, 'workload', $4, $5, $3#>>'{{scope,tenant_id}}', \
               $3->>'actor_client_id', $3->>'kind', $3#>>'{{target,resource_type}}', \
               $3#>>'{{target,resource_id}}', $3#>>'{{target,secondary_id}}', \
               $3->>'operation_id', ($3->>'recorded_at_unix_seconds')::bigint, \
-              $3->>'result_state', $3->'summary', 0, $3"
+              $3->>'result_state', $3->'summary', 0, $3, $6"
         )))
         .bind(operator.as_str())
         .bind(position)
         .bind(json)
         .bind(client)
         .bind(application)
+        .bind(event.history_mac.map(|mac| mac.to_vec()))
         .execute(&mut *transaction)
         .await
         .map_err(|error| error.to_string())?;
@@ -7921,102 +7469,46 @@ async fn operation_receipts_store_their_commit_revision_and_the_probe_reads_the_
     harness.teardown().await;
 }
 
-/// Migration 0011 on a store that already holds a receipt: the old row takes the maximum
-/// revision, above any head, so start-up refuses it rather than trusting a receipt it cannot
-/// place; the column keeps no default, so an INSERT that omits the revision is refused; a
-/// non-positive revision is refused by the CHECK.
+/// The columns a receipt or a history event is judged by at start-up and on read are required by
+/// the schema itself: a row without its revision or its integrity MAC cannot be stored, and a
+/// non-positive receipt revision is refused.
 #[tokio::test]
-async fn migration_0011_stamps_old_receipts_above_every_head_and_keeps_no_default() {
-    let Ok(url) = env::var("RATAHQ_TEST_DATABASE_URL") else {
-        panic!("RATAHQ_TEST_DATABASE_URL is required for production-consumer PostgreSQL evidence");
-    };
-    let admin = PgPool::connect(&url).await.unwrap();
-    let schema = unique_schema_name();
-    sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA \"{schema}\"")))
-        .execute(&admin)
-        .await
-        .unwrap();
-    let options = harness_options(&schema);
-    let before = PgPool::connect_with(options.clone()).await.unwrap();
-    sqlx::migrate!("./migrations")
-        .run_to(10, &before)
-        .await
-        .unwrap();
-    let legacy_insert = format!(
-        "INSERT INTO \"{schema}\".operations (operator_principal, client_id, application_id, \
-         tenant_id, api_major, operation_kind, idempotency_key, operation_id, \
-         semantic_fingerprint_sha256, created_at_unix_seconds, result_bytes, result_sha256) \
-         VALUES ('operator-pre-0011', 'client', 'application', 'tenant', 'v1', 'kind', $1, $1, \
-         $2, 100, 'result', $3)"
+async fn receipts_and_history_require_their_revision_and_mac_in_the_schema() {
+    let harness = required_harness().await;
+    let operator = OperatorPrincipal::new("operator-required-columns").unwrap();
+    let event = history_event(
+        "event-required",
+        "tenant-required",
+        100,
+        "operation-required",
+        BusinessEventKind::ClaimSubmitted,
     );
-    sqlx::query(AssertSqlSafe(legacy_insert.clone()))
-        .bind("pre-0011-receipt")
-        .bind(digest('c'))
-        .bind(bytes_sha256(b"result"))
-        .execute(&before)
+    append_history(&harness.store, &operator, &[event], 0)
         .await
         .unwrap();
-    before.close().await;
-    PostgresStore::migrate_with_options(options.clone())
-        .await
-        .unwrap();
-    let stamped: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
-        "SELECT service_revision FROM \"{schema}\".operations WHERE operation_id = 'pre-0011-receipt'"
-    )))
-    .fetch_one(&admin)
-    .await
-    .unwrap();
-    assert_eq!(stamped, i64::MAX);
-    let store = PostgresStore::connect_with_options(options).await.unwrap();
-    let probed = store
-        .authority_start_probe(&OperatorPrincipal::new("operator-pre-0011").unwrap())
-        .await
-        .unwrap();
-    assert_eq!(
-        probed.operation_max_revision,
-        Some(SnapshotRevision(i64::MAX as u64))
-    );
-    let default: Option<String> = sqlx::query_scalar(
-        "SELECT column_default FROM information_schema.columns \
-         WHERE table_schema = $1 AND table_name = 'operations' AND column_name = 'service_revision'",
-    )
-    .bind(&schema)
-    .fetch_one(&admin)
-    .await
-    .unwrap();
-    assert_eq!(default, None, "the migration default is dropped");
-    let omitted = sqlx::query(AssertSqlSafe(legacy_insert))
-        .bind("post-0011-receipt")
-        .bind(digest('d'))
-        .bind(bytes_sha256(b"result"))
-        .execute(&admin)
+    for (assignment, code) in [
+        ("operations SET service_revision = NULL", "23502"),
+        ("operations SET service_revision = 0", "23514"),
+        ("operations SET receipt_mac = NULL", "23502"),
+        ("operations SET receipt_mac = 'short'", "23514"),
+        ("business_history SET history_mac = NULL", "23502"),
+        ("business_history SET history_mac = 'short'", "23514"),
+    ] {
+        let (table, set) = assignment.split_once(' ').unwrap();
+        let error = sqlx::query(AssertSqlSafe(format!(
+            "UPDATE \"{}\".{table} {set}",
+            harness.schema
+        )))
+        .execute(&harness.admin)
         .await
         .unwrap_err();
-    assert_eq!(
-        omitted
-            .as_database_error()
-            .and_then(|error| error.code())
-            .as_deref(),
-        Some("23502"),
-        "an INSERT without the revision violates NOT NULL: {omitted}"
-    );
-    let zero = sqlx::query(AssertSqlSafe(format!(
-        "UPDATE \"{schema}\".operations SET service_revision = 0 WHERE operation_id = 'pre-0011-receipt'"
-    )))
-    .execute(&admin)
-    .await
-    .unwrap_err();
-    assert_eq!(
-        zero.as_database_error()
-            .and_then(|error| error.constraint()),
-        Some("operations_service_revision_positive")
-    );
-    store.close().await;
-    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA \"{schema}\" CASCADE")))
-        .execute(&admin)
-        .await
-        .unwrap();
-    admin.close().await;
+        assert_eq!(
+            error.as_database_error().unwrap().code().as_deref(),
+            Some(code),
+            "{assignment}"
+        );
+    }
+    harness.teardown().await;
 }
 
 fn authority_commit<'a>(
@@ -8296,7 +7788,7 @@ async fn authority_snapshot_holds_one_revision_while_a_commit_lands_mid_read() {
     harness.teardown().await;
 }
 
-/// Migration 0009 refuses negative counters and expiries itself; a row written around those
+/// The schema refuses negative counters and expiries itself; a row written around those
 /// checks (here: with the checks dropped) fails every read closed instead of decoding.
 #[tokio::test]
 async fn authority_rows_refuse_negative_columns_in_sql_and_fail_closed_on_read() {

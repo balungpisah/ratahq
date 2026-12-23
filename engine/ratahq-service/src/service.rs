@@ -1537,13 +1537,9 @@ mod tests {
         // Even the configured key cannot authenticate the head under another domain.
         let mut wire: serde_json::Value =
             serde_json::from_slice(&stored.snapshot.snapshot_bytes).unwrap();
-        let old_domain = crate::state_binding::state_binding_message(
-            [b"identity", b"registry", b"client", b"grants"],
-            EARLIER,
-        );
         wire["signature_hex"] = serde_json::json!(hex::encode(
             SigningKey::from_bytes(&[5u8; 32])
-                .sign(&old_domain)
+                .sign(b"another domain")
                 .to_bytes()
         ));
         let resigned = ratahq_store::StoredServiceSnapshot {

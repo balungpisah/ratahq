@@ -22,38 +22,6 @@ use ratahq_store::{
 use sqlx::{PgConnection, Row};
 use std::collections::BTreeMap;
 
-/// Decode the 32 raw digest bytes from a `sha256:<64 hex>` witness for storing in `payload_sha256`.
-fn sha256_bytes_from_digest(digest: &str) -> Result<[u8; 32], StoreError> {
-    let hex = digest
-        .strip_prefix("sha256:")
-        .ok_or_else(|| StoreError::Backend {
-            reason: "evidence digest is missing sha256: prefix".to_owned(),
-        })?;
-    if hex.len() != 64 {
-        return Err(StoreError::Backend {
-            reason: format!("evidence digest hex length is {}, expected 64", hex.len()),
-        });
-    }
-    let mut out = [0_u8; 32];
-    let bytes = hex.as_bytes();
-    for (index, slot) in out.iter_mut().enumerate() {
-        let hi = hex_nibble(bytes[index * 2])?;
-        let lo = hex_nibble(bytes[index * 2 + 1])?;
-        *slot = (hi << 4) | lo;
-    }
-    Ok(out)
-}
-
-fn hex_nibble(byte: u8) -> Result<u8, StoreError> {
-    match byte {
-        b'0'..=b'9' => Ok(byte - b'0'),
-        b'a'..=b'f' => Ok(byte - b'a' + 10),
-        _ => Err(StoreError::Backend {
-            reason: "evidence digest contains non-hex byte".to_owned(),
-        }),
-    }
-}
-
 fn evidence_page_limit(limit: usize) -> Result<i64, StoreError> {
     check_evidence_page_limit(limit)?;
     i64::try_from(limit).map_err(|_| StoreError::RecordRefused {
@@ -268,14 +236,12 @@ impl EvidenceV2Store for PostgresStore {
     ) -> Result<EvidencePutOutcome, StoreError> {
         check_evidence_record_envelope(envelope)?;
         let digest = bytes_sha256(&envelope.record_bytes);
-        let payload_sha256 = sha256_bytes_from_digest(&digest)?.to_vec();
         let recorded_at = now_unix_seconds()?;
         let envelope = envelope.clone();
 
         self.evidence_writer_handle()
             .in_serializable_transaction(RETRY_LOCK, move |connection| {
-                let (digest, payload_sha256, envelope) =
-                    (digest.clone(), payload_sha256.clone(), envelope.clone());
+                let (digest, envelope) = (digest.clone(), envelope.clone());
                 Box::pin(async move {
                     let bound: Option<String> = sqlx::query_scalar(
                         "SELECT bound_sha256 FROM evidence_deliveries \
@@ -338,8 +304,8 @@ impl EvidenceV2Store for PostgresStore {
                         "INSERT INTO evidence_records \
                          (record_kind, record_id, tenant_id, key_epoch, idempotency_key, \
                           record_sha256, record_bytes, tombstone_bytes, tombstone_sha256, \
-                          lifecycle_revision, payload_sha256) \
-                         VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, NULL, 0, $8)",
+                          lifecycle_revision) \
+                         VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, NULL, 0)",
                     )
                     .bind(&envelope.record_kind)
                     .bind(&envelope.record_id)
@@ -348,7 +314,6 @@ impl EvidenceV2Store for PostgresStore {
                     .bind(&envelope.delivery.idempotency_key)
                     .bind(&digest)
                     .bind(&envelope.record_bytes)
-                    .bind(&payload_sha256)
                     .execute(&mut *connection)
                     .await?;
                     sqlx::query(
@@ -452,14 +417,12 @@ impl EvidenceV2Store for PostgresStore {
     ) -> Result<EvidencePutOutcome, StoreError> {
         check_evidence_transition_envelope(envelope)?;
         let digest = bytes_sha256(&envelope.transition_bytes);
-        let payload_sha256 = sha256_bytes_from_digest(&digest)?.to_vec();
         let recorded_at = now_unix_seconds()?;
         let envelope = envelope.clone();
 
         self.evidence_writer_handle()
             .in_serializable_transaction(RETRY_LOCK, move |connection| {
-                let (digest, payload_sha256, envelope) =
-                    (digest.clone(), payload_sha256.clone(), envelope.clone());
+                let (digest, envelope) = (digest.clone(), envelope.clone());
                 Box::pin(async move {
                     let bound: Option<String> = sqlx::query_scalar(
                         "SELECT bound_sha256 FROM evidence_deliveries \
@@ -547,8 +510,8 @@ impl EvidenceV2Store for PostgresStore {
                     sqlx::query(
                         "INSERT INTO evidence_transitions \
                          (transition_id, target_kind, target_id, tenant_id, key_epoch, \
-                          idempotency_key, transition_sha256, transition_bytes, payload_sha256) \
-                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+                          idempotency_key, transition_sha256, transition_bytes) \
+                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
                     )
                     .bind(&envelope.transition_id)
                     .bind(&envelope.target_kind)
@@ -558,7 +521,6 @@ impl EvidenceV2Store for PostgresStore {
                     .bind(&envelope.delivery.idempotency_key)
                     .bind(&digest)
                     .bind(&envelope.transition_bytes)
-                    .bind(&payload_sha256)
                     .execute(&mut *connection)
                     .await?;
                     sqlx::query(
@@ -656,17 +618,12 @@ impl EvidenceV2Store for PostgresStore {
     ) -> Result<(), StoreError> {
         check_evidence_erasure_request(request)?;
         let tombstone_sha256 = bytes_sha256(&request.tombstone_bytes);
-        let payload_sha256 = sha256_bytes_from_digest(&tombstone_sha256)?.to_vec();
         let recorded_at = now_unix_seconds()?;
         let request = request.clone();
 
         self.evidence_writer_handle()
             .in_serializable_transaction(RETRY_LOCK, move |connection| {
-                let (tombstone_sha256, payload_sha256, request) = (
-                    tombstone_sha256.clone(),
-                    payload_sha256.clone(),
-                    request.clone(),
-                );
+                let (tombstone_sha256, request) = (tombstone_sha256.clone(), request.clone());
                 Box::pin(async move {
                     // Erasure authority is grounded in the stored transition: it must exist
                     // and target exactly the record the erasure names.
@@ -751,8 +708,7 @@ impl EvidenceV2Store for PostgresStore {
                     // tombstone is caught on read, never returned.
                     sqlx::query(
                         "UPDATE evidence_records \
-                         SET record_bytes = NULL, tombstone_bytes = $4, tombstone_sha256 = $5, \
-                             payload_sha256 = $6 \
+                         SET record_bytes = NULL, tombstone_bytes = $4, tombstone_sha256 = $5 \
                          WHERE tenant_id = $1 AND record_kind = $2 AND record_id = $3",
                     )
                     .bind(&request.tenant_id)
@@ -760,7 +716,6 @@ impl EvidenceV2Store for PostgresStore {
                     .bind(&request.record_id)
                     .bind(&request.tombstone_bytes)
                     .bind(&tombstone_sha256)
-                    .bind(&payload_sha256)
                     .execute(&mut *connection)
                     .await?;
                     append_journal(
@@ -1143,7 +1098,7 @@ async fn evidence_records_page_on(
     limit: i64,
 ) -> Result<EvidenceRecordPage, StoreError> {
     let keyset = if after.is_some() {
-        "AND (record_kind COLLATE \"C\", record_id COLLATE \"C\") > ($3::text COLLATE \"C\", $4::text COLLATE \"C\")"
+        "AND (record_kind, record_id) > ($3::text, $4::text)"
     } else {
         "AND $3::text IS NULL AND $4::text IS NULL"
     };
@@ -1155,8 +1110,8 @@ async fn evidence_records_page_on(
                  record_sha256, record_bytes, tombstone_bytes, tombstone_sha256, \
                  lifecycle_revision \
              FROM evidence_records WHERE tenant_id = $1 {keyset} \
-             ORDER BY record_kind COLLATE \"C\", record_id COLLATE \"C\" LIMIT $2) AS page ON TRUE \
-         ORDER BY page.record_kind COLLATE \"C\", page.record_id COLLATE \"C\""
+             ORDER BY record_kind, record_id LIMIT $2) AS page ON TRUE \
+         ORDER BY page.record_kind, page.record_id"
     )))
     .bind(tenant_id)
     .bind(limit)
@@ -1195,9 +1150,9 @@ async fn evidence_transitions_page_on(
              SELECT transition_id, target_kind, target_id, tenant_id, key_epoch, \
                  idempotency_key, transition_sha256, transition_bytes \
              FROM evidence_transitions WHERE tenant_id = $1 \
-               AND ($3::text IS NULL OR transition_id COLLATE \"C\" > $3::text COLLATE \"C\") \
-             ORDER BY transition_id COLLATE \"C\" LIMIT $2) AS page ON TRUE \
-         ORDER BY page.transition_id COLLATE \"C\"",
+               AND ($3::text IS NULL OR transition_id > $3::text) \
+             ORDER BY transition_id LIMIT $2) AS page ON TRUE \
+         ORDER BY page.transition_id",
     )
     .bind(tenant_id)
     .bind(limit)
@@ -1236,7 +1191,7 @@ async fn evidence_deliveries_page_on(
         })
         .transpose()?;
     let keyset = if after.is_some() {
-        "AND (key_epoch, idempotency_key COLLATE \"C\") > ($3::bigint, $4::text COLLATE \"C\")"
+        "AND (key_epoch, idempotency_key) > ($3::bigint, $4::text)"
     } else {
         "AND $3::bigint IS NULL AND $4::text IS NULL"
     };
@@ -1246,8 +1201,8 @@ async fn evidence_deliveries_page_on(
          FROM (SELECT) AS one LEFT JOIN LATERAL ( \
              SELECT tenant_id, key_epoch, idempotency_key, bound_sha256 \
              FROM evidence_deliveries WHERE tenant_id = $1 {keyset} \
-             ORDER BY key_epoch, idempotency_key COLLATE \"C\" LIMIT $2) AS page ON TRUE \
-         ORDER BY page.key_epoch, page.idempotency_key COLLATE \"C\""
+             ORDER BY key_epoch, idempotency_key LIMIT $2) AS page ON TRUE \
+         ORDER BY page.key_epoch, page.idempotency_key"
     )))
     .bind(tenant_id)
     .bind(limit)

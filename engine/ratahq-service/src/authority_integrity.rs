@@ -47,17 +47,12 @@ pub(crate) const WITNESS_INDEX_DOMAIN: &str = "ratahq:authority:witness-index:v1
 pub(crate) const RECEIPT_MAC_DOMAIN: &str = "ratahq:authority:receipt-mac:v1";
 pub(crate) const HISTORY_MAC_DOMAIN: &str = "ratahq:authority:history-mac:v1";
 
-/// The head row's `format_version`. Format 10 is the legacy sealed composite.
+/// The head row's `format_version`.
 pub(crate) const AUTHORITY_HEAD_FORMAT_VERSION: u32 = 11;
-const LEGACY_COMPOSITE_FORMAT_VERSION: u32 = 10;
 /// The format as the tag and the signature cover it.
 const HEAD_FORMAT_FIELD: &[u8] = b"format:11";
 /// Every row this service writes is schema version 1 (JSON through the stored codecs).
 pub(crate) const ENTITY_SCHEMA_VERSION: u16 = 1;
-/// The reserved collection of the phase-4 head row. Phase 5 no longer writes it; a store that
-/// still holds it is a phase-4 store, which start-up refuses and names re-initialisation.
-pub(crate) const AUTHORITY_HEAD_COLLECTION: &str = "authority/head";
-
 type Mac = [u8; AUTHORITY_ROW_MAC_BYTES];
 
 /// HMAC-SHA-256 with the key's inner and outer pad blocks absorbed once.
@@ -740,19 +735,12 @@ pub(crate) enum IntegrityError {
     EntityCountExhausted,
     #[error("authority rows keyed with a process-local key are never written")]
     EphemeralKey,
-    #[error("the authority head row is invalid: {detail}")]
-    HeadRowInvalid { detail: String },
     #[error("the authority head does not decode: {detail}")]
     HeadMalformed { detail: String },
     #[error(
         "authority head format {found} is unsupported; expected {AUTHORITY_HEAD_FORMAT_VERSION}"
     )]
     HeadFormatUnsupported { found: u32 },
-    #[error(
-        "the stored head is a format-10 sealed composite; re-initialise the deployment to adopt \
-         authority rows"
-    )]
-    HeadIsLegacyComposite,
     #[error("the authority head names another operator")]
     HeadOperatorMismatch,
     #[error("the authority head signature does not verify")]
@@ -947,7 +935,6 @@ impl AuthorityHead {
         let format: Format = serde_json::from_slice(bytes).map_err(malformed)?;
         match format.format_version {
             AUTHORITY_HEAD_FORMAT_VERSION => {}
-            LEGACY_COMPOSITE_FORMAT_VERSION => return Err(IntegrityError::HeadIsLegacyComposite),
             found => return Err(IntegrityError::HeadFormatUnsupported { found }),
         }
         let wire: AuthorityHeadWire = serde_json::from_slice(bytes).map_err(malformed)?;
@@ -1445,10 +1432,7 @@ impl IntegrityError {
             Self::DeleteWithoutWitness { .. } | Self::WitnessDisagreesWithBase { .. } => "witness",
             Self::EntityCountExhausted => "entity-count",
             Self::EphemeralKey => "ephemeral-key",
-            Self::HeadRowInvalid { .. } => "head-row",
-            Self::HeadMalformed { .. }
-            | Self::HeadFormatUnsupported { .. }
-            | Self::HeadIsLegacyComposite => "head-format",
+            Self::HeadMalformed { .. } | Self::HeadFormatUnsupported { .. } => "head-format",
             Self::HeadOperatorMismatch => "head-operator",
             Self::HeadSignatureInvalid => "head-signature",
             Self::StaleHead { .. } => "head-revision",

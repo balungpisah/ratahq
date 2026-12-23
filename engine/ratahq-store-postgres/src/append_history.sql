@@ -3,10 +3,7 @@
 -- reservation and any nonconflicting rows inserted before or after it.
 WITH reserved AS (
     INSERT INTO business_history_high_water (operator_principal, event_position)
-    SELECT $1, position + $2 FROM (
-        SELECT COALESCE(MAX(event_position), 0) AS position
-        FROM business_history WHERE operator_principal = $1) AS initial
-    WHERE position <= $3
+    VALUES ($1, $2)
     ON CONFLICT (operator_principal) DO UPDATE
     SET event_position = business_history_high_water.event_position + $2
     WHERE business_history_high_water.event_position <= $3
