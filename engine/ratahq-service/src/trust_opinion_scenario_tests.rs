@@ -2292,3 +2292,150 @@ async fn scenario_cross_application_borrowed_trust_yields_to_local_direct_experi
         "local direct experience must dominate borrowed cross-app trust: platform={platform_8} vs bridge={bridge_8}"
     );
 }
+
+/// A source application's evidence follows the rule of the requesting application's own: the
+/// records of a member that application suspended do not count, those of its platform handle do,
+/// and a reactivated member counts again.
+#[tokio::test]
+async fn a_source_applications_suspended_member_does_not_count() {
+    let mut world = world_under(master_only(master(53)), &["local-ref"], &[]).await;
+    world.service.publish_sharing_for_test();
+    let mut provisioned = Vec::new();
+    for (application, subject) in [
+        (CONSUMER_APPLICATION, "shared-person"),
+        (SECOND_APPLICATION, "shared-person"),
+        (SECOND_APPLICATION, "foreign-author"),
+    ] {
+        let command = crate::IdentityMembershipProvisioning {
+            application: application.to_owned(),
+            tenant: TENANT.to_owned(),
+            subject: subject.to_owned(),
+            participation_epoch: format!("epoch-{application}-{subject}"),
+            account_user: format!("user-{application}-{subject}"),
+        };
+        provisioned.push(
+            world
+                .service
+                .commit(|owner| {
+                    if (application, subject) == (SECOND_APPLICATION, "shared-person") {
+                        owner.provision_joined_membership(command)
+                    } else {
+                        owner.provision_identity_membership(command)
+                    }
+                })
+                .await
+                .unwrap(),
+        );
+    }
+    let author = provisioned.pop().unwrap();
+    let foreign_platform =
+        platform_handle_of(&tenant(), &ApplicationId::new(SECOND_APPLICATION).unwrap());
+    for (role, handle, platform) in [
+        ("local-target", provisioned[0].handle.clone(), FIRST),
+        ("foreign-target", provisioned[1].handle.clone(), SECOND),
+        ("foreign-author", author.handle.clone(), SECOND),
+        (
+            "foreign-platform",
+            foreign_platform.as_str().to_owned(),
+            SECOND,
+        ),
+    ] {
+        world.handles.insert(role, handle);
+        world.platforms.insert(role, platform);
+    }
+    let grant_id = "grant-source-membership-1";
+    for (token, handle) in [
+        (&world.consumer, &provisioned[0].handle),
+        (&world.second, &provisioned[1].handle),
+    ] {
+        world
+            .service
+            .register_owner_presentation_grant(
+                token,
+                RegisterOwnerPresentationGrantCommand {
+                    idempotency_key: key(&format!("grant-{handle}")),
+                    created_at_unix_seconds: NOW,
+                    owner_presentation_grant_id: grant_id.to_owned(),
+                    subject: handle.clone(),
+                    purpose: ContributionPurpose::StandingEvidence,
+                    recipient: RECIPIENT.to_owned(),
+                    period: ContributionPeriod {
+                        starts_at_unix_seconds: GRANT_PERIOD.0,
+                        ends_at_unix_seconds: GRANT_PERIOD.1,
+                    },
+                    expected_consent_revision: 0,
+                },
+                NOW,
+            )
+            .await
+            .unwrap();
+    }
+    let ids: Vec<String> = (0..15).map(|index| format!("source-{index:02}")).collect();
+    let facts: Vec<Fact<'_>> = ids
+        .iter()
+        .enumerate()
+        .map(|(index, id)| {
+            let by = if index < 3 {
+                "foreign-author"
+            } else {
+                "foreign-platform"
+            };
+            observe(id, by, "foreign-target", AT + index as u64)
+        })
+        .collect();
+    feed(&mut world, &facts).await;
+
+    let transition = async |world: &mut World, transition| {
+        world
+            .service
+            .commit(|owner| {
+                owner.transition_identity_membership(
+                    &author.membership,
+                    transition,
+                    "source-membership-test",
+                )
+            })
+            .await
+            .unwrap();
+    };
+    let answer = async |world: &World| {
+        let authority = world.service.read_authority();
+        let request = TrustOpinionRequest {
+            subject: provisioned[0].handle.clone(),
+            context_id: ContextId::new(CONTEXT).unwrap(),
+            view: TrustOpinionView::Community,
+            viewer: None,
+            sources: vec![SECOND_APPLICATION.to_owned()],
+            owner_presentation_grant_id: grant_id.to_owned(),
+            purpose: ContributionPurpose::StandingEvidence,
+            recipient: RECIPIENT.to_owned(),
+            period: ContributionPeriod {
+                starts_at_unix_seconds: GRANT_PERIOD.0,
+                ends_at_unix_seconds: GRANT_PERIOD.1,
+            },
+            explain: true,
+        };
+        let fetched = authority
+            .prepare_trust_opinion(&world.consumer, request, NOW)
+            .unwrap()
+            .fetch()
+            .await;
+        authority.finalize_trust_opinion(fetched, NOW).unwrap()
+    };
+
+    let before = answer(&world).await;
+    assert_eq!(before.distinct_dependencies, Some(15), "{before:?}");
+    transition(&mut world, ratahq_identity::MembershipTransition::Suspend).await;
+    let suspended = answer(&world).await;
+    assert_eq!(
+        suspended.distinct_dependencies,
+        Some(12),
+        "only the platform's own records count while the author is suspended: {suspended:?}"
+    );
+    transition(
+        &mut world,
+        ratahq_identity::MembershipTransition::Reactivate,
+    )
+    .await;
+    assert_eq!(answer(&world).await, before, "the author counts again");
+}

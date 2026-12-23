@@ -1367,6 +1367,7 @@ fn key_for(head: u64, release: &str, bucket: Option<u64>) -> AreaKey {
         bucket,
         journal_head: head,
         excluded_sources: Vec::new(),
+        excluded_cross_app_sources: Vec::new(),
         cross_app_sources: Vec::new(),
     }
 }

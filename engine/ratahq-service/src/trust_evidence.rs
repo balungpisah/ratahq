@@ -2,8 +2,10 @@
 //! area (`docs/plans/2026-11-10-platform-trust-api.md` §3).
 //!
 //! Input: the tenant's authenticated derivation cut (erased records are already absent) and its
-//! governor-authenticated continuity roster. Only records whose envelope names the requesting
-//! application and whose contexts include the area's `context_id` are read.
+//! governor-authenticated continuity roster. The records read are the requesting application's own
+//! in the area's `context_id` or in a context the parameters map into it, and, for each source
+//! application the person's grant authorizes, its assessments and portable claims about that
+//! person in the same `context_id`, at a discount and through one bridge member.
 //!
 //! | Record (lifecycle Active) | Engine input |
 //! | --- | --- |
@@ -621,6 +623,9 @@ pub(crate) struct CrossAppSource {
     pub application: ApplicationId,
     pub source_subject: MembershipHandle,
     pub local_subject: MembershipHandle,
+    /// Actors that are not currently admitted members of `application`: a source application's
+    /// evidence counts under the rule of the requesting application's own.
+    pub excluded_sources: BTreeSet<MembershipHandle>,
 }
 
 const CROSS_APP_AREA_DOMAIN: &str = "ratahq-trust-cross-app-area/1";
@@ -930,7 +935,9 @@ pub(crate) fn map_area_with_cross_app(
             {
                 continue;
             }
-            if envelope.occurred_at > selection.cutoff {
+            if envelope.occurred_at > selection.cutoff
+                || source.excluded_sources.contains(&envelope.actor_handle)
+            {
                 continue;
             }
             let (polarity, class, dependency) = match &record.record {
