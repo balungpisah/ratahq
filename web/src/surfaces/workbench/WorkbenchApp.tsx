@@ -234,6 +234,7 @@ export function WorkbenchApp() {
   const [passportCursor, setPassportCursor] = useState("");
   const [passportLimit, setPassportLimit] = useState("20");
   const [passportData, setPassportData] = useState<Record<string, unknown> | null>(null);
+  const [passportError, setPassportError] = useState("");
 
   // Wire exchange inspector
   const [exchange, setExchange] = useState<ExchangeRecord | null>(null);
@@ -355,11 +356,15 @@ export function WorkbenchApp() {
       return;
     }
     const epochNum = Number.parseInt(epoch, 10);
+    if (!Number.isSafeInteger(epochNum) || epochNum < 1) {
+      setLifecycleNotice({ tone: "danger", text: "Expected participation epoch must be >= 1." });
+      return;
+    }
     const key = lifecycleIdemKey.trim() || newIdempotencyKey();
     setLifecycleIdemKey(key);
     const body = {
       event: parsedEvent,
-      expected_participation_epoch: Number.isSafeInteger(epochNum) ? epochNum : 1,
+      expected_participation_epoch: epochNum,
       idempotency_key: key,
     };
     setBusy(true);
@@ -425,10 +430,12 @@ export function WorkbenchApp() {
   };
 
   const handleQueryPassport = async (cursorOverride?: string) => {
+    // An answer belongs to the question it was given for, so it goes when the next one is asked.
+    setPassportData(null);
+    setPassportError("");
     const sub = subjectHandle.trim();
     if (!sub) {
-      setPassportData(null);
-      setBindingsNote("Supply a 32-hex membership handle before querying Passport projection.");
+      setPassportError("Supply a 32-hex membership handle before querying Passport projection.");
       return;
     }
     const qs = new URLSearchParams({
@@ -458,6 +465,8 @@ export function WorkbenchApp() {
     });
     if (res.ok && res.data) {
       setPassportData(res.data);
+    } else {
+      setPassportError(formatProblemSummary(res));
     }
   };
 
@@ -703,6 +712,7 @@ export function WorkbenchApp() {
                     </Button>
                   ) : null}
                 </div>
+                {passportError ? <Notice tone="danger">{passportError}</Notice> : null}
                 {passportData ? (
                   <div className="card-subtle stack-xs">
                     <div className="row-between">
