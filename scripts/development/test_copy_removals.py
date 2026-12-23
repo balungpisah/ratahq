@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import datetime
 from pathlib import Path
 
 SCRIPT = Path(__file__).with_name("copy-removals.sh")
@@ -17,6 +18,11 @@ FAKE_RSYNC = """#!/bin/bash
 [[ "$*" == *--dry-run* ]] && exit 0
 for file in "${@: -2:1}"removals-*.jsonl.age; do cp -n "$file" "$FAKE_STORE/"; done
 """
+# Records what is sent to Alertmanager.
+FAKE_DOCKER = """#!/bin/bash
+printf '%s\\n' "$*" >>"$FAKE_ALERTS"
+[[ -z $FAKE_ALERTMANAGER_DOWN ]]
+"""
 
 
 @unittest.skipUnless(sys.platform == "linux", "copy-removals.sh is a Linux host script")
@@ -27,7 +33,7 @@ class CopyTests(unittest.TestCase):
         self.root = Path(scratch.name)
         for directory in ("bin", "copies", "store"):
             (self.root / directory).mkdir()
-        for name, body in (("age", FAKE_AGE), ("rsync", FAKE_RSYNC), ("ssh", "#!/bin/bash\n")):
+        for name, body in (("age", FAKE_AGE), ("rsync", FAKE_RSYNC), ("docker", FAKE_DOCKER), ("ssh", "#!/bin/bash\n")):
             tool = self.root / "bin" / name
             tool.write_text(body)
             tool.chmod(0o755)
@@ -44,7 +50,8 @@ class CopyTests(unittest.TestCase):
     def copy(self, *arguments, **fake):
         environment = {
             **os.environ, "PATH": f"{self.root / 'bin'}:{os.environ['PATH']}",
-            "FAKE_STORE": str(self.root / "store"), "FAKE_AGE_FAILS": "", **fake,
+            "FAKE_STORE": str(self.root / "store"), "FAKE_AGE_FAILS": "",
+            "FAKE_ALERTS": str(self.root / "alerts"), "FAKE_ALERTMANAGER_DOWN": "", **fake,
         }
         return subprocess.run(
             ["bash", str(SCRIPT), "--list", str(self.list), "--copy-dir", str(self.root / "copies"), *arguments],
@@ -79,6 +86,29 @@ class CopyTests(unittest.TestCase):
         (self.root / "copies/offsite.env").unlink()
         self.assertNotEqual(self.copy().returncode, 0)
         self.assertEqual(self.copy("--local-only").returncode, 0)
+
+    def alerts(self):
+        """Each alert sent, as (name, seconds it stays active)."""
+        sent = []
+        for line in (self.root / "alerts").read_text().splitlines():
+            fields = dict(word.lstrip("-").split("=", 1) for word in line.split() if "=" in word)
+            start, end = (datetime.fromisoformat(fields[name]) for name in ("start", "end"))
+            self.assertEqual(fields["severity"], "page")
+            sent.append((fields["alertname"], (end - start).total_seconds()))
+        return sent
+
+    def test_a_failed_run_pages_and_the_next_good_run_resolves_it(self):
+        self.assertNotEqual(self.copy(FAKE_AGE_FAILS="1").returncode, 0)
+        self.assertEqual(self.copy().returncode, 0)
+        (failed, lasts), (resolved, ends) = self.alerts()
+        self.assertEqual((failed, resolved), ("RataHQRemovalsCopyFailed",) * 2)
+        self.assertGreater(lasts, 24 * 3600)
+        self.assertLessEqual(ends, 1)
+
+    def test_an_unreachable_alertmanager_is_reported_and_does_not_fail_the_copy(self):
+        result = self.copy(FAKE_ALERTMANAGER_DOWN="1")
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("REMOVALS_COPY_ALERT_UNDELIVERED", result.stderr)
 
     def test_a_missing_list_is_refused(self):
         self.list.unlink()
