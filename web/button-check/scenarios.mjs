@@ -362,6 +362,7 @@ async function me({ open, api }) {
     `GET ${subject}/record`,
     `GET ${subject}/grants`,
     `GET ${subject}/bindings`,
+    `GET ${subject}/passkeys`,
   ];
   const stepUp = [`POST ${subject}/step-up`];
 
@@ -433,6 +434,23 @@ async function me({ open, api }) {
     `POST ${subject}/memberships/current/close-departure`,
     session,
   ]);
+
+  // An account with passkeys: one of them confirms. The page uses the sign-in to keep one being removed.
+  const passkeys = `${subject}/passkeys`;
+  const confirmed = [`POST ${passkeys}/confirmation/start`, `POST ${passkeys}/confirmation`];
+  api.state.passkeys = api.contract.fixture("subject-passkeys-response").passkeys;
+  page = await signIn({ class: "ordinary" });
+  await page.tab("Memberships & Claim Link");
+  await page.press("Keep Laptop", stepUp);
+  await page.press("Add another passkey", [...confirmed, ...refresh]);
+  await page.fill("Name of the new passkey", "Tablet");
+  await page.press("Create passkey", [`POST ${passkeys}/start`, `POST ${passkeys}`, ...refresh]);
+  await page.press("Remove Phone", [...confirmed, ...refresh]);
+  await page.press("Remove Phone", [`POST ${passkeys}/*/removal`, ...refresh]);
+  page = await signIn(steppedUp("cancel-passkey-removal"));
+  await page.tab("Memberships & Claim Link");
+  await page.press("Keep Laptop", [`POST ${passkeys}/*/removal/cancel`, ...refresh]);
+  api.state.passkeys = [];
 
   page = await signIn({
     class: "ordinary",
