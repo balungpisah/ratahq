@@ -186,7 +186,6 @@ if [ "${RATAHQ_PROCESS_GATE_MODE:-journey}" = workspace ]; then
         export RATAHQ_PROCESS_POSTGRES_ENDPOINT="$expected_endpoint"
         export RATAHQ_PROCESS_POSTGRES_VOLUME="$VOLUME_NAME"
         export RATAHQ_TEST_DATABASE_URL="$migration_database_url"
-        export RATAHQ_REQUIRE_POSTGRES=1
         export RATAHQ_CONTRACT_OBSERVATIONS="$WORK_DIR/contract-observations"
         run_bounded 2400 cargo test --locked --workspace --all-targets --all-features -- --nocapture --test-threads=1
     ) 2>&1 | tee "$workspace_output"
@@ -211,13 +210,6 @@ if [ "${RATAHQ_PROCESS_GATE_MODE:-journey}" = workspace ]; then
         grep -Eq "^test ${required_test}( |\.\.\.)" "$workspace_output" || \
             fail "required workspace test did not execute: $required_test"
     done
-    # `set -e` is suspended inside a `( ... ) || ...` list, so the steps must be chained
-    # explicitly; otherwise a failing clippy run is masked by a passing fmt check.
-    (
-        cd "$ENGINE_ROOT" \
-            && run_bounded 1200 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings \
-            && cargo fmt --all -- --check
-    ) || fail 'strict workspace clippy or formatting failed'
     printf 'PRODUCTION_CONSUMER_WORKSPACE_OK\n'
     exit 0
 fi

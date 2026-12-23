@@ -153,8 +153,9 @@ jobs:
           rustup default "$channel"
           rustc --version
           cargo --version
-      - name: Contextual Passport Phase 5 aggregate
-        run: python3 scripts/check_contextual_passport_v2_phase5.py --all
+      # The only job that runs the whole engine workspace, with PostgreSQL.
+      - name: Whole workspace suite and required Contextual Passport tests
+        run: python3 scripts/check_contextual_passport.py --workspace
 
   production-consumer:
     runs-on: ubuntu-24.04

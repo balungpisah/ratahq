@@ -18,6 +18,10 @@ done
 python3 scripts/check_gate_wiring.py --wiring-only >"$TEST_ROOT/wiring.out"
 grep -Fq 'GATE WIRING: noncircular' "$TEST_ROOT/wiring.out"
 
+# The database privileges in the manifest, deployment template and process gate must agree.
+python3 scripts/check_contextual_passport.py --boundary >"$TEST_ROOT/boundary.out"
+grep -Fxq 'CONTEXTUAL_PASSPORT_BOUNDARY_OK' "$TEST_ROOT/boundary.out"
+
 # SEC-RISK-03: engine secrets use subtle::ConstantTimeEq and base64 uses URL_SAFE_NO_PAD.
 python3 scripts/check_security_primitives.py >"$TEST_ROOT/security-primitives.out"
 grep -Fq 'SECURITY_PRIMITIVES_OK' "$TEST_ROOT/security-primitives.out"

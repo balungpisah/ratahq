@@ -2,21 +2,16 @@
 # Independently reproducible gate for the readiness-ledger row
 # "Verification / layered test evidence".
 #
-# It proves two things and nothing more:
-#   1. the engine workspace suite passes from a clean invocation;
-#   2. every test-function name written in requirement-test-map.md still exists
-#      in the source tree, so the map cannot silently rot away from the code.
-#      Names in the map's `## Retired test names` section must instead be
-#      absent, and every successor they name must exist, or be retired itself
-#      and resolve through its own retirement entry.
+# It proves one thing: every test-function name written in requirement-test-map.md still exists in
+# the source tree, so the map cannot silently rot away from the code. Names in the map's
+# `## Retired test names` section must instead be absent, and every successor they name must exist,
+# or be retired itself and resolve through its own retirement entry.
 #
-# It does NOT re-run static analysis (cargo fmt / clippy / doc): scripts/verify.sh
-# owns those, and duplicating them here would let two gates disagree about the
-# same evidence.
+# It does not run the tests. `scripts/check_contextual_passport.py --workspace` runs the whole
+# engine workspace once against a disposable PostgreSQL; `scripts/verify.sh` owns static analysis.
 set -eu
 
 repository_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
-engine_manifest="$repository_root/engine/Cargo.toml"
 map="$repository_root/readiness-evidence/verification-layered-test-evidence/requirement-test-map.md"
 
 cd "$repository_root"
@@ -26,31 +21,9 @@ if [ ! -f "$map" ]; then
   exit 1
 fi
 
-echo "--- toolchain identity ---"
-rustc --version
-cargo --version
-
 # ---------------------------------------------------------------------------
-# 1. Engine workspace: the whole thing, every crate, every target.
-#
-# PostgreSQL tests fail closed when RATAHQ_TEST_DATABASE_URL is unset. When no
-# operator-supplied URL is present, the production-consumer workspace gate owns
-# a disposable Docker PostgreSQL instance and runs the whole workspace against
-# it. An explicit URL remains useful for an already isolated test database.
-# ---------------------------------------------------------------------------
-if [ -n "${RATAHQ_TEST_DATABASE_URL:-}" ]; then
-  echo "--- engine workspace suite (PostgreSQL parity ENABLED) ---"
-  postgres_note="postgres parity suite EXECUTED against RATAHQ_TEST_DATABASE_URL"
-  cargo test --locked --manifest-path "$engine_manifest"
-else
-  echo "--- engine workspace suite (disposable PostgreSQL parity ENABLED) ---"
-  "$repository_root/scripts/production-consumer/workspace-gate.sh"
-  postgres_note="postgres parity suite EXECUTED against disposable Docker PostgreSQL"
-fi
-
-# ---------------------------------------------------------------------------
-# 2. Map integrity: every live test-function name the map names must still
-#    exist, and every retired name must still be absent.
+# Map integrity: every live test-function name the map names must still
+# exist, and every retired name must still be absent.
 #
 # Convention enforced by the map: a test function is written as a backticked
 # all-lowercase snake_case token. Anything else the map backticks (file paths,
@@ -299,5 +272,4 @@ fi
 live_count=$(printf '%s\n' "$live_names" | grep -c . || true)
 retired_count=$(printf '%s\n' "$retired_names" | grep -c . || true)
 echo "map names $named_count test functions ($live_count live, $retired_count retired, remainder successors); every live and successor name exists, every retired name is absent"
-echo "$postgres_note"
 echo VERIFICATION_LAYERED_OK

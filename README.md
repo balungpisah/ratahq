@@ -148,12 +148,12 @@ The executable aggregate gates are:
 bash scripts/test_all_gates.sh
 bash scripts/test_production_docs.sh
 bash scripts/test_readiness_gates.sh
-python3 scripts/check_contextual_passport_v2_phase5.py --all
+python3 scripts/check_contextual_passport.py --workspace
 bash scripts/production-consumer/run-scoped-gates.sh all
 bash scripts/production-admission/check-all.sh
 ```
 
-The readiness and production-consumer aggregates create disposable PostgreSQL containers and fail if Docker is unavailable or a database test does not execute. Filtered release-ledger tests use `scripts/production-consumer/run-named-test.sh`, which refuses Cargo's otherwise-successful zero-test result. `test_production_docs.sh` (which runs `test_all_gates.sh`), `test_readiness_gates.sh`, `check_contextual_passport_v2_phase5.py --all` and `run-scoped-gates.sh all` also run in GitHub Actions ([`verification.yml`](.github/workflows/verification.yml)); `scripts/production-admission/check-all.sh` is the operator's local admission procedure and is not wired into CI.
+The workspace and production-consumer aggregates create disposable PostgreSQL containers and fail if Docker is unavailable or a database test does not execute. Filtered release-ledger tests use `scripts/production-consumer/run-named-test.sh`, which refuses Cargo's otherwise-successful zero-test result. `test_production_docs.sh` (which runs `test_all_gates.sh`), `test_readiness_gates.sh`, `check_contextual_passport.py --workspace` and `run-scoped-gates.sh all` also run in GitHub Actions ([`verification.yml`](.github/workflows/verification.yml)); `scripts/production-admission/check-all.sh` is the operator's local admission procedure and is not wired into CI.
 
 The current knowledge-gate runner is deliberately non-circular: it verifies immutable independent-review artifacts, substantive root-gate state, current leaf ledgers, mutation alarms, and structural checks separately. Automated checks establish inventory and declared anchors, not semantic consistency; immutable human review owns that judgment. Historical `gates/*.md` files are machine-marked and excluded from current readiness. Draft cards record real open questions, not implementation authorization.
 
