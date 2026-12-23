@@ -18,11 +18,15 @@ path = "src/main.rs"
 # operator-channel invitation commands (`seed` invitations, `membership invite`). Refused in
 # release graphs and in the Dockerfile by scripts/security/check_release_features.py.
 dev-identity = ["ratahq-identity/loopback-routes"]
+# TEST ONLY: every consumer-router response is checked against the published contract and a
+# mismatch panics. On in every test build of this crate; refused in release graphs.
+contract-conformance = ["dep:ratahq-contract-conformance"]
 
 [dependencies]
 ratahq-telemetry.workspace = true
 ratahq-engine.workspace = true
 ratahq-contract.workspace = true
+ratahq-contract-conformance = { workspace = true, optional = true }
 ratahq-identity.workspace = true
 ratahq-service = { path = "../ratahq-service" }
 ratahq-store.workspace = true
@@ -48,6 +52,8 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["net", "signal", "sync", "time"] }
 
 [dev-dependencies]
+# Turns the contract check on for unit, integration and spawned-process tests alike.
+ratahq-api = { path = ".", features = ["contract-conformance"] }
 # Test builds run the R8 phase 3 authority-row shadow oracle after every commit.
 ratahq-service = { path = "../ratahq-service", features = ["authority-shadow-oracle"] }
 num-rational.workspace = true

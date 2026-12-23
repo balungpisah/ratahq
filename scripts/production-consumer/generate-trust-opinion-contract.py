@@ -29,6 +29,11 @@ DECIMAL = {
     "description": "A value on the release's decimal grid (2..9 places), exactly as the engine publishes it. Favourable evidence, expected trust and the lower bound are rounded down; unfavourable evidence and uncertainty up — the direction that claims less trust.",
 }
 COUNT = {"type": "integer", "minimum": 0}
+# Written only when true, so a reader never sees `false`.
+IS_PLATFORM = {
+    "const": True,
+    "description": "Present only when true: this referee, or a member along this path, is the application's own platform handle and not a person.",
+}
 WITHHOLDING = [
     "no-evidence",
     "insufficient-evidence",
@@ -123,6 +128,7 @@ explanation = {
                 "required": ["member", "referee_weight", "weight", "evidence"],
                 "properties": {
                     "member": HANDLE,
+                    "is_platform": IS_PLATFORM,
                     "referee_weight": DECIMAL,
                     "weight": DECIMAL,
                     "evidence": {"type": "array", "items": class_evidence},
@@ -132,6 +138,7 @@ explanation = {
                         "required": ["members", "mass"],
                         "properties": {
                             "members": {"type": "array", "minItems": 1, "items": HANDLE},
+                            "is_platform": IS_PLATFORM,
                             "mass": DECIMAL,
                         },
                     },
@@ -381,12 +388,13 @@ default_published = {
             "referees": [
                 {
                     "member": PLATFORM,
+                    "is_platform": True,
                     "referee_weight": "1.0000",
                     "weight": "1.0000",
                     "evidence": [
                         {"class": "outcome-verified", "polarity": "favourable", "amount": "1.0000"}
                     ],
-                    "path": {"members": [PLATFORM], "mass": "0.2500"},
+                    "path": {"members": [PLATFORM], "is_platform": True, "mass": "0.2500"},
                 },
                 {
                     "member": REFEREE,
@@ -397,7 +405,7 @@ default_published = {
                         {"class": "vouch", "polarity": "favourable", "amount": "1.0000"},
                         {"class": "vouch", "polarity": "unfavourable", "amount": "0.5000"},
                     ],
-                    "path": {"members": [PLATFORM, REFEREE], "mass": "0.0156"},
+                    "path": {"members": [PLATFORM, REFEREE], "is_platform": True, "mass": "0.0156"},
                 },
             ],
             "omitted": 0,

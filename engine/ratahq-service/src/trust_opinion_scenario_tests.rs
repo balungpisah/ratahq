@@ -733,6 +733,15 @@ fn personal_seed(world: &World, viewer: &str) -> Value {
 /// Every published number, abstention, count and explanation entry equals the engine's.
 fn assert_matches(served: &TrustOpinionAnswer, engine: &Value, label: &str) {
     let served = serde_json::to_value(served).unwrap();
+    // Before anything is set aside for the comparison: the answer is what the contract publishes.
+    assert_eq!(
+        ratahq_contract_conformance::Contract::published().validate(
+            "trust-opinion-response.schema.json",
+            &json!({"result": &served}),
+        ),
+        Ok(()),
+        "{label}: published schema"
+    );
     let opinion = &engine["opinion"];
     assert_eq!(
         served["abstentions"], opinion["abstentions"],
@@ -754,6 +763,7 @@ fn assert_matches(served: &TrustOpinionAnswer, engine: &Value, label: &str) {
         let expected = values.get(field).cloned().unwrap_or(Value::Null);
         assert_eq!(served[field], expected, "{label}: {field}");
     }
+    // The engine knows no platform handle; `is_platform` is the service's own annotation.
     let mut served_explanation = served["explanation"].clone();
     if let Some(referees) = served_explanation
         .get_mut("referees")

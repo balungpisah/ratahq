@@ -1,0 +1,20 @@
+[package]
+name = "ratahq-contract-conformance"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+description = "TEST ONLY: checks real responses against the published public contract. Never shipped."
+
+[lib]
+name = "ratahq_contract_conformance"
+path = "src/lib.rs"
+
+[dependencies]
+ratahq-contract.workspace = true
+# No serde feature reaches the graph through this crate: a third-party schema validator would
+# turn on `serde_json/float_roundtrip` for every test build and test a parser we do not ship.
+regex = "1"
+serde_json.workspace = true
+
+[lints]
+workspace = true
