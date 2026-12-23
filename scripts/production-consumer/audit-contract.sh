@@ -34,6 +34,7 @@ if present != required_ledgers:
     )
 
 ledger = "\n".join((gates / name).read_text(encoding="utf-8") for name in sorted(present))
+# The ledgers are dated records of what each gate checked, so these terms keep their wording.
 milestone_terms = {
     "startup/durable genesis": ("startup", "genesis", "durable"),
     "management onboarding": ("management", "onboard"),
@@ -215,7 +216,7 @@ for name, items, retired in parsed:
 plan = (root / "PLAN.md").read_text(encoding="utf-8")
 runbook = (root / "operations/production-consumer-v1.md").read_text(encoding="utf-8")
 for required in (
-    "propagation-not-authorized", "hidden control", "collusion",
+    "/api/v1/passport/trust-opinion", "not a universal score", "hidden control", "collusion",
     "does not separately retain raw", "external release-integration dependencies",
 ):
     if required.lower() not in (plan + "\n" + runbook).lower():

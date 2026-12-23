@@ -22,6 +22,8 @@ non-harm passed. Coverage was 24/365 against a 28/371 floor; aggregate Brier har
 `255399/94514560` against zero; and worst-cell harm was `65/2048` against `1/40`. Replay refused and
 the concealed seed was destroyed. No technical advancement package exists. Production propagation
 remains `propagation-not-authorized`, and the consumer API emits no contextual-orientation channel.
+In this document, propagation means this experimental channel, not the live trust opinions, which use
+a different method.
 
 ## Inputs required before any external pilot discussion
 
