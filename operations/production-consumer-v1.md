@@ -831,6 +831,10 @@ review, before relying on the reset. If the restored copy already has a pending
 attempt, review that attempt and complete it only if eligible. Have the person
 sign in again and check the passkey list.
 
+**A backup taken after completion but before replacement restores the empty list.**
+The new passkey will no longer work. The next fresh RataHQ sign-in can confirm
+one replacement again. Ask the person to sign in and register a new passkey.
+
 ### The removals list
 
 A backup is older than what happened after it. Without more, a restore brings back a person who
