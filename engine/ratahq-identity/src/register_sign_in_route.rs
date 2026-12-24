@@ -11,7 +11,7 @@ use crate::subject::SubjectOrigin;
 impl IdentityRegister {
     /// Whether `application` is the RataHQ application: it has, or once had, a RataHQ-level
     /// route. A route is never deleted, so withdrawing one does not change the answer.
-    pub(super) fn is_ratahq_application(&self, application: &ApplicationId) -> bool {
+    pub fn is_ratahq_application(&self, application: &ApplicationId) -> bool {
         // Order-insensitive `any`.
         self.provider_routes
             .unordered_iter()

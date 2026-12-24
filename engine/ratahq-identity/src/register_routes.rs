@@ -166,9 +166,9 @@ impl IdentityRegister {
     }
 
     /// Take over the keys the provider published at the route's registered address. The
-    /// service performs it for the tenant administrator who registered that address. Keys
-    /// confirmed recently and unchanged leave the register as it was. Keys an administrator
-    /// dropped are left out, which is recorded once.
+    /// service acts for the operator on the RataHQ application and for the tenant
+    /// administrator on a product application. Recently confirmed, unchanged keys leave
+    /// the register as it was. Previously dropped keys are skipped and recorded once.
     pub fn refresh_provider_route_keys(
         &mut self,
         cap: &RoleCapability,
@@ -179,12 +179,9 @@ impl IdentityRegister {
         now: u64,
     ) -> Result<ProviderKeyRefresh, IdentityError> {
         self.preflighted(|register| {
-            require_capability(
-                cap,
-                &[IdentityActorRole::TenantAdministrator],
-                "refresh-provider-route-keys",
-            )?;
+            require_capability(cap, &ROUTE_AUTHORITIES, "refresh-provider-route-keys")?;
             let tenant = register.require_tenant_application(caller_tenant, application)?;
+            register.require_route_authority(cap, application, "refresh-provider-route-keys")?;
             register.require_sequence_headroom(2)?;
             let mut working = register.route_mut(application, route)?.clone();
             let (refresh, skipped) = working.refresh(keys, now)?;
@@ -461,6 +458,53 @@ mod tests {
             }
         );
     }
+    #[test]
+    fn refresh_requires_the_authority_for_the_routes_application() {
+        let mut register = register();
+        let config = |app| crate::ProviderRouteConfig {
+            key_source: Some(crate::ProviderKeySource {
+                jwks_uri: "https://idp.example/jwks".to_owned(),
+                keys_valid_until: tokens::NOW + crate::KEY_SET_MAX_AGE_SECONDS,
+            }),
+            ..tokens::route_config(app, "refresh")
+        };
+        register
+            .register_provider_route(&registry(), &tenant_one(), config(APP_A))
+            .unwrap();
+        register
+            .register_ratahq_core_provider_route(&policy(), &tenant_one(), config(APP_B))
+            .unwrap();
+        let route = ProviderRouteId::new("refresh").unwrap();
+        for (app, allowed, refused) in
+            [(APP_B, policy(), registry()), (APP_A, registry(), policy())]
+        {
+            let keys = || vec![tokens::ed_pinned("ed-2", 9)];
+            let before = register.register.clone();
+            assert!(matches!(
+                register.refresh_provider_route_keys(
+                    &refused,
+                    &tenant_one(),
+                    &application(app),
+                    &route,
+                    keys(),
+                    tokens::NOW,
+                ),
+                Err(IdentityError::AuthorityInsufficient { .. })
+            ));
+            assert_whole_state_eq(&before, &register);
+            register
+                .refresh_provider_route_keys(
+                    &allowed,
+                    &tenant_one(),
+                    &application(app),
+                    &route,
+                    keys(),
+                    tokens::NOW,
+                )
+                .unwrap();
+        }
+    }
+
     #[test]
     fn only_the_operator_changes_routes_in_the_ratahq_application() {
         let mut register = register();

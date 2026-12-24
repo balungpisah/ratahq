@@ -352,8 +352,8 @@ impl ReadCore {
     }
 }
 
-/// The actor recorded on a key refresh: the service itself, acting on the address the tenant
-/// administrator registered.
+/// The service refreshes keys only at the address the operator or tenant administrator
+/// registered for this application.
 const KEY_REFRESH_ACTOR: &str = "provider-key-refresh";
 
 /// One active route whose keys the service refreshes. The address comes from the registered
@@ -430,8 +430,13 @@ impl RataHqService {
     ) -> Result<ProviderKeyRefresh, ServiceError> {
         self.client_authority_mut().observe_service_time(now)?;
         let (application, route) = (parse_application(application)?, parse_route(route)?);
+        let role = if self.identity().is_ratahq_application(&application) {
+            IdentityActorRole::ConstitutionalPolicyAuthority
+        } else {
+            IdentityActorRole::TenantAdministrator
+        };
         let (capability, identity) = self.identity_service_role(
-            IdentityActorRole::TenantAdministrator,
+            role,
             ActorRef::new(KEY_REFRESH_ACTOR).map_err(ServiceError::Identity)?,
         )?;
         let tenant = identity
