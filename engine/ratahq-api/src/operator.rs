@@ -1210,7 +1210,7 @@ mod tests {
         };
         let available = async |store: &InMemoryStore| {
             let row = store
-                .get_evidence_record(TENANT, "event", "evt-01")
+                .get_evidence_record(TENANT, "typed-interaction-event", "evt-01")
                 .await
                 .unwrap()
                 .unwrap();

@@ -183,25 +183,18 @@ async fn a_claimed_membership_that_was_left_stays_gone_in_a_copy_from_before_the
         .unwrap();
     let member = enrol(&world, "member-to-claim", "enrol-claim").await;
     let handle = member["membership_handle"].as_str().unwrap().to_owned();
-    let mut invite = request(
-        "POST",
-        &format!("/api/v1/memberships/{handle}/invitations"),
-        Body::empty(),
-        Some(&world.consumer),
-    );
-    invite.headers_mut().insert(
-        "idempotency-key",
-        format!("{:_<28}", "invite-member").parse().unwrap(),
-    );
-    let (status, _, invited) = send(&world.app, invite).await;
-    assert_eq!(status, StatusCode::OK, "{invited}");
-    world.idp.set_subject("idp-sub-member");
-    let before = signed_in(
-        &world,
-        APP,
-        invited["result"]["invitation"].as_str().unwrap(),
+    let (status, invitation, invited) = issue_invitation(
+        &world.app,
+        &world.consumer,
+        &handle,
+        "member",
+        world.clock.load(Ordering::SeqCst),
     )
     .await;
+    assert_eq!(status, StatusCode::OK, "{invited}");
+    world.idp.set_subject("idp-sub-member");
+    let before = signed_in(&world, APP, &invitation.unwrap()).await;
+
     let (_, carol_invitation) = world.invitations[1].clone();
     world.idp.set_subject("idp-sub-carol");
     let carol = signed_in(&world, MANAGEMENT_APPLICATION, &carol_invitation).await;
