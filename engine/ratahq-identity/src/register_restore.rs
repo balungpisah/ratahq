@@ -297,6 +297,14 @@ impl RestoredRegisterView<'_> {
             }
         }
         for (membership_id, membership) in self.memberships {
+            let valid_origin = match membership.tombstoned_from {
+                Some(before) => membership.state == MembershipState::Tombstoned
+                    && next_membership_state(before, MembershipTransition::Tombstone) == Some(membership.state),
+                None => membership.state != MembershipState::Tombstoned,
+            };
+            if !valid_origin {
+                return Self::refuse_restore(format!("membership {membership_id} has an invalid tombstone origin"));
+            }
             if &membership.membership_id != membership_id {
                 return Self::refuse_restore(format!(
                     "membership filed under {membership_id} carries membership {}",

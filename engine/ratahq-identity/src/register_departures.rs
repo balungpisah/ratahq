@@ -18,8 +18,7 @@ impl DepartureStage {
         match membership.state {
             MembershipState::Leaving => Some(Self::Left),
             MembershipState::Terminated => Some(Self::Closed),
-            // A tombstone without a successor stands for a closed departure.
-            MembershipState::Tombstoned if membership.successor.is_none() => Some(Self::Closed),
+            MembershipState::Tombstoned if membership.tombstoned_from == Some(MembershipState::Terminated) => Some(Self::Closed),
             _ => None,
         }
     }
@@ -275,6 +274,20 @@ mod tests {
             harness.register.retire_membership_id(&id).unwrap();
         }
         assert!(harness.register == settled);
+    }
+
+    #[test]
+    fn tombstones_preserve_the_difference_between_merging_and_leaving() {
+        let (mut harness, alice, _, duplicate) = merge_fixture();
+        merge(&mut harness, BTreeSet::new());
+        harness.leave_as(&subject("alice"), &application(APP_A)).unwrap();
+        harness.close_departure_as(&alice).unwrap();
+        for membership in [&duplicate, &alice] {
+            harness.transition_membership(&adjudicator(), membership, MembershipTransition::Tombstone, "retention").unwrap();
+        }
+        let restored = rows_roundtrip(&harness);
+        let departures: Vec<_> = restored.departures().map(|(record, stage)| (&record.membership_id, stage)).collect();
+        assert_eq!(departures, [(&alice, DepartureStage::Closed)]);
     }
 
     #[test]
