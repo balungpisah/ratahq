@@ -55,7 +55,7 @@ fn adjudication_authority() -> InitialAdjudicationAuthority {
     }
 }
 
-async fn seeded(store: InMemoryStore) -> PersistedService<InMemoryStore> {
+async fn seeded<S: ratahq_store::Store>(store: S) -> PersistedService<S> {
     let mut service = PersistedService::start(config(), store).await.unwrap();
     service
         .genesis(
@@ -76,8 +76,8 @@ async fn seeded(store: InMemoryStore) -> PersistedService<InMemoryStore> {
     service
 }
 
-async fn token(
-    service: &mut PersistedService<InMemoryStore>,
+async fn token<S: ratahq_store::Store>(
+    service: &mut PersistedService<S>,
     client: &str,
     kid: &str,
     seed: u8,
@@ -100,7 +100,7 @@ async fn token(
         .access_token
 }
 
-async fn provision_alice(service: &mut PersistedService<InMemoryStore>) {
+async fn provision_alice<S: ratahq_store::Store>(service: &mut PersistedService<S>) {
     service
         .commit(|owner| {
             owner.provision_identity_membership(IdentityMembershipProvisioning {
@@ -1624,4 +1624,93 @@ async fn access_ends_follow_the_operator_and_the_adjudicators() {
         service.read_authority().access_ends().adjudicator,
         Some(NOW + 1)
     );
+}
+
+#[tokio::test]
+async fn a_control_change_survives_a_postgres_restart() {
+    use ratahq_engine::SubjectId;
+    use ratahq_identity::{
+        SubjectSessionClass, domain::ApplicationId, recovery::RecoveryCodeMaterial,
+    };
+    use ratahq_store_postgres::PostgresStore;
+    use sqlx::postgres::PgConnectOptions;
+    // postgres-gate.sh runs this by name with a database and refuses the skip below.
+    let Ok(url) = std::env::var("RATAHQ_TEST_DATABASE_URL") else {
+        assert!(
+            std::env::var_os("RATAHQ_REQUIRE_POSTGRES").is_none(),
+            "RATAHQ_REQUIRE_POSTGRES is set without RATAHQ_TEST_DATABASE_URL"
+        );
+        eprintln!("skipped: RATAHQ_TEST_DATABASE_URL unset");
+        return;
+    };
+    let admin = sqlx::PgPool::connect(&url).await.unwrap();
+    let schema = format!("recovery_{}", std::process::id());
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let options = url
+        .parse::<PgConnectOptions>()
+        .unwrap()
+        .options([("search_path", schema.as_str())]);
+    let store = PostgresStore::connect_with_options(options.clone())
+        .await
+        .unwrap();
+    let pool = sqlx::PgPool::connect_with(options).await.unwrap();
+    let mut service = seeded(store.clone()).await;
+    provision_alice(&mut service).await;
+    let codes =
+        RecoveryCodeMaterial::from_csprng_bytes((0..10).map(|i| [i; 32]).collect()).unwrap();
+    service
+        .commit(|owner| {
+            let cap = owner.identity().test_subject_capability(
+                &SubjectId::new("alice").unwrap(),
+                Some(&ApplicationId::new(CONSUMER_APPLICATION).unwrap()),
+                SubjectSessionClass::Ordinary,
+            )?;
+            owner.subject_enroll_recovery_codes(&cap, &codes, NOW)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    service
+        .begin_subject_recovery(CONSUMER_APPLICATION, &codes.expose_once()[0], None, NOW)
+        .await
+        .unwrap();
+    let present = || async {
+        sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM authority_entities WHERE operator_principal = $1 AND collection = 'identity/recovery-attempt' AND entity_key = 'alice')")
+            .bind(OPERATOR).fetch_one(&pool).await.unwrap()
+    };
+    assert!(present().await);
+    let bearer = token(
+        &mut service,
+        ADJUDICATOR_CLIENT,
+        ADJUDICATOR_KEY,
+        ADJUDICATOR_SEED,
+        "compromise-jti-1",
+        71,
+    )
+    .await;
+    service
+        .compromise_identity_person(&bearer, compromise_command("recovery", "takeover"), NOW)
+        .await
+        .unwrap();
+    drop(service);
+    assert!(!present().await);
+    let restarted = PersistedService::start(config(), store).await.unwrap();
+    assert_eq!(
+        restarted
+            .service()
+            .identity()
+            .person(&SubjectId::new("alice").unwrap())
+            .unwrap()
+            .control(),
+        ratahq_identity::ControlState::Compromised
+    );
+    drop(restarted);
+    pool.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&admin)
+        .await
+        .unwrap();
 }

@@ -1583,6 +1583,40 @@ mod tests {
         assert_eq!(register.row_set(), rows);
     }
 
+    #[test]
+    fn compromise_changes_reload_after_recovery_begins() {
+        keep_touches_on_this_thread();
+        let mut register = register();
+        login_settled_alice(&mut register);
+        let shown = alice_enrols(&mut register, 1);
+        settle(&mut register);
+        let mut base = register.register.clone();
+        let mut model = register.row_set();
+        let key = (super::RECOVERY_ATTEMPT, subject("alice").to_string());
+
+        register
+            .begin_recovery_with_code(&shown[0], RECOVERY_BEGUN_AT)
+            .unwrap();
+        apply(&mut model, advance(&mut register, &mut base));
+        assert!(model.contains_key(&key));
+        register
+            .record_compromise(&adjudicator(), &subject("alice"), "account-takeover")
+            .unwrap();
+        apply(&mut model, advance(&mut register, &mut base));
+        let rows = model
+            .iter()
+            .map(|((collection, key), (tenant, value))| RowChange {
+                collection,
+                key: key.clone(),
+                tenant: tenant.clone(),
+                value: Some(value.clone()),
+            })
+            .collect();
+        let restored = load(rows).unwrap();
+        assert!(!model.contains_key(&key));
+        assert_eq!(restored.row_set(), model);
+    }
+
     /// The row-set model: over a long random sequence of commands, applying each change set
     /// to the rows of the state it was taken against yields exactly the rows of the new state.
     #[test]

@@ -59,6 +59,7 @@ impl IdentityRegister {
         person.control = ControlState::Compromised;
         person.person_epoch = person_epoch;
         person.compromise_recorded_by = Some(cap.actor().actor_ref);
+        self.recovery_attempts.remove(subject);
         self.append(
             cap,
             IdentityEventKind::PersonControlChanged {
@@ -1280,6 +1281,31 @@ mod tests {
             register.membership(&membership).unwrap().state,
             MembershipState::Terminated
         );
+    }
+
+    #[test]
+    fn recovery_and_compromise_round_trip_in_either_order() {
+        for compromise_first in [false, true] {
+            let mut register = register();
+            login_settled_alice(&mut register);
+            let shown = alice_enrols(&mut register, 1);
+            let alice = subject("alice");
+            for compromise in [compromise_first, !compromise_first] {
+                if compromise {
+                    register
+                        .record_compromise(&adjudicator(), &alice, "account-takeover")
+                        .unwrap();
+                } else {
+                    register
+                        .begin_recovery_with_code(&shown[0], RECOVERY_BEGUN_AT)
+                        .unwrap();
+                }
+                register.register =
+                    IdentityRegister::restore(&serde_json::to_vec(&register.register).unwrap())
+                        .unwrap();
+                assert_eq!(register.recovery_attempts.contains_key(&alice), !compromise);
+            }
+        }
     }
 
     #[test]

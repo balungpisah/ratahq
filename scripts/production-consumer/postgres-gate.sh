@@ -154,4 +154,21 @@ set -e
 grep -Eq "test a_pending_identity_proposal_persists_in_postgres_across_restart( \.\.\.|\.\.\.) ok" \
     "$PROPOSAL_OUTPUT" || fail 'identity proposal PostgreSQL test did not execute successfully'
 
+# A person's control change recorded by the service leaves rows that the next start accepts.
+CONTROL_OUTPUT="$WORK_DIR/postgres-control-change.out"
+printf 'running control change PostgreSQL restart test\n'
+set +e
+(
+    cd "$ENGINE_ROOT"
+    export RATAHQ_TEST_DATABASE_URL="$database_url"
+    export RATAHQ_REQUIRE_POSTGRES=1
+    run_bounded 1200 cargo test --locked -p ratahq-service --lib \
+        a_control_change_survives_a_postgres_restart -- --nocapture
+) 2>&1 | tee "$CONTROL_OUTPUT"
+control_status=${PIPESTATUS[0]}
+set -e
+[ "$control_status" -eq 0 ] || fail "control change PostgreSQL test failed with status $control_status"
+grep -Eq 'test result: ok\. 1 passed; 0 failed; 0 ignored' "$CONTROL_OUTPUT" || \
+    fail 'control change PostgreSQL test did not execute successfully'
+
 printf '%s\n' 'PRODUCTION_CONSUMER_POSTGRES_OK'
