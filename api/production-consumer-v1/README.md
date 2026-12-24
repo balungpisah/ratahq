@@ -103,9 +103,8 @@ verify that two adjudicators are different *humans*; that is the operator's cust
 high-risk recovery freeze them): proposing is `422 identity-transition-refused`, and so is
 approving if the person became frozen after the proposal, which then stays pending. A merge also returns
 `422 identity-transition-refused` if the duplicate has passkeys. The merge and split
-authorizations cover bindings but cannot assign passkeys. A person who loses the device holding
-their last passkey has no way to remove that passkey. The duplicate account
-therefore remains ineligible for a merge. Refusals use `identity-subject-unknown` (404),
+authorizations cover bindings but cannot assign passkeys. Once recovery has ended
+the duplicate's passkeys, the empty set does not block a merge. Refusals use `identity-subject-unknown` (404),
 `identity-case-already-open` and `identity-case-absent` (409), `identity-transition-refused`
 (422) and `identity-authority-insufficient` (403). Malformed `{subject}` or `{case}` path ids are `400
 malformed-request`. Each write's business-history entry carries `reason_class` and
@@ -238,7 +237,7 @@ can still be closed); an ended membership earns none.
 Leave, close-departure, link, unlink, recovery-codes enrolment and creating a presentation
 grant (`POST /subject/grants`) need a **step-up** for exactly that action:
 `POST /subject/step-up` (`{route, action}`, `action` one of `leave | link | unlink |
-recovery-codes | create-grant | cancel-passkey-removal`, with `x-csrf-token`) starts a sign-in with `prompt=login&max_age=0` bound to the live session; the
+recovery-codes | create-grant | add-passkey | cancel-passkey-removal`, with `x-csrf-token`) starts a sign-in with `prompt=login&max_age=0` bound to the live session; the
 callback requires `auth_time` present and no earlier than that start, answers
 `303 /me?stepup=<action>|failed` and rotates the session cookie. A step-up is **single use**
 and expires after 300 s (`GET /subject/session` shows `step_up_action` and
@@ -309,17 +308,21 @@ removed. Sessions of a product's application keep the provider step-up. A sessio
 application that did not begin with a RataHQ sign-in can use neither, and signs in to RataHQ
 first.
 
-- `GET /subject/passkeys` lists them with the person's own names. At most ten.
+- `GET /subject/passkeys` lists up to ten keys with the person's own names.
+  `replacement_after_recovery` is true only when a completed recovery ended the
+  old passkeys and none has been added since. The list is then empty. A fresh RataHQ
+  sign-in confirms `add-passkey` once. Until that replacement, it also confirms
+  `leave`, `link`, `unlink`, `recovery-codes` and `create-grant`.
 - To confirm an action with a passkey:
   `POST /subject/passkeys/confirmation/start` (`{action}`) returns `{ceremony, options}`; give
   `options.publicKey` to `navigator.credentials.get()` and send the result to
   `POST /subject/passkeys/confirmation` (`{ceremony, credential}`). This is the step-up for that
   action: the session cookie is rotated, and the step-up is single use and expires after 300 s. A
   ceremony belongs to one session, is used once and ends after 300 s.
-- Adding one: an `add-passkey` step-up with a passkey the account already has, then
+- To add a key, confirm `add-passkey` with an existing key or the recovery step above, then
   `POST /subject/passkeys/start` and `navigator.credentials.create()`, then
-  `POST /subject/passkeys` (`{ceremony, name, credential}`, `Idempotency-Key`). The first passkey
-  is added when the account is created.
+  `POST /subject/passkeys` (`{ceremony, name, credential}`, `Idempotency-Key`). An account that never
+  had a passkey cannot use this step to add its first one.
 - Removing one: a `remove-passkey` step-up, then `POST /subject/passkeys/{passkey}/removal`
   (`Idempotency-Key`). The removal takes effect after 72 hours, and the passkey works until then.
   The last passkey cannot be removed. Any other sign-in method can cancel it before that, with a
@@ -351,7 +354,10 @@ completes and control returns to what it was. An identity adjudicator completes 
 `POST /management/identity/persons/{subject}/recovery/complete` (adjudication body,
 `Idempotency-Key`) only after the quarantine (`409 subject-recovery-quarantine-active`), only
 uncontested (`409 subject-recovery-contested`) and never as the adjudicator who recorded the
-compromise it answers (`409 identity-recovery-adjudicator-conflict`). Completion revives no
+compromise it answers (`409 identity-recovery-adjudicator-conflict`). Starting or contesting recovery leaves passkeys intact.
+Completion ends all the person's passkeys, including any pending removal, and
+records `PasskeysEnded` in identity history when there were keys to end. A code
+does not sign the person in to add a replacement. Completion revives no
 terminal membership, reactivates nothing and resolves no case: a person whose bindings a
 compromise quarantined links a new provider account (a new first-binding invitation) and signs
 in normally once an adjudicator reactivates the suspended membership. History records

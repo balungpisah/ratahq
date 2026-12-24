@@ -104,6 +104,7 @@ const when = (seconds: number) => new Date(seconds * 1000).toLocaleString();
 
 export interface PasskeysPanelProps {
   passkeys: SubjectPasskey[];
+  replaceAfterRecovery: boolean;
   confirmedFor: (action: string) => boolean;
   /** What each press sends now: the change itself, or first the confirmation it needs. */
   requests: {
@@ -114,7 +115,7 @@ export interface PasskeysPanelProps {
   };
 }
 
-export function PasskeysPanel({ passkeys, confirmedFor, requests }: PasskeysPanelProps) {
+export function PasskeysPanel({ passkeys, replaceAfterRecovery, confirmedFor, requests }: PasskeysPanelProps) {
   const [name, setName] = useState("");
   const pending = useRef(new Set<string>());
   const [busy, setBusy] = useState(new Set<string>());
@@ -142,11 +143,17 @@ export function PasskeysPanel({ passkeys, confirmedFor, requests }: PasskeysPane
   return (
     <section className="card stack-sm" aria-label="Passkeys">
       <h2 className="card-title">Passkeys</h2>
-      <p className="card-subtitle">
-        {passkeys.length === 0
-          ? "This account has no passkey. The first one is added when an account is created."
-          : "A passkey confirms it is you with your fingerprint, face or PIN. Keep at least two, on different devices."}
-      </p>
+      {replaceAfterRecovery ? (
+        <p className="card-subtitle" role="status">
+          Recovery is complete. Your old passkeys no longer work. Add a new passkey on this device.
+        </p>
+      ) : (
+        <p className="card-subtitle">
+          {passkeys.length === 0
+            ? "This account has no passkey. The first one is added when an account is created."
+            : "A passkey confirms it is you with your fingerprint, face or PIN. Keep at least two, on different devices."}
+        </p>
+      )}
       {passkeys.map((passkey) => (
         <div key={passkey.passkey} className="card-subtle row-between">
           <div className="stack-xs">
@@ -189,7 +196,7 @@ export function PasskeysPanel({ passkeys, confirmedFor, requests }: PasskeysPane
           ) : null}
         </div>
       ))}
-      {passkeys.length === 0 ? null : confirmedFor("add-passkey") ? (
+      {!replaceAfterRecovery && passkeys.length === 0 ? null : confirmedFor("add-passkey") ? (
         <div className="stack-xs">
           <Field>
             <FieldLabel>Name of the new passkey</FieldLabel>
@@ -209,7 +216,7 @@ export function PasskeysPanel({ passkeys, confirmedFor, requests }: PasskeysPane
       ) : (
         <div>
           <Button disabled={busy.has("add")} request={once("add", requests.addAnother)}>
-            Confirm to add another passkey
+            {replaceAfterRecovery ? "Sign in to add a new passkey" : "Confirm to add another passkey"}
           </Button>
         </div>
       )}
