@@ -277,7 +277,7 @@ impl IdentityRegister {
         }
         // Passkeys stay with the person they were added for. A merge can neither move them nor
         // end them without the person.
-        if self.passkeys.contains_key(&duplicate) {
+        if self.has_passkeys(&duplicate) {
             return Err(IdentityError::MergeCaseRefused {
                 case: case.to_string(),
                 detail: "cannot run while the duplicate person has passkeys".to_owned(),

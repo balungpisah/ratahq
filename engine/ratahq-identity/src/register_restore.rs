@@ -260,6 +260,7 @@ impl RestoredRegisterView<'_> {
             if !self.persons.contains_key(subject)
                 || !handle_ok
                 || !passkeys_ok
+                || set.next_ordinal < 2
                 || set.next_ordinal == u64::MAX
             {
                 return Self::refuse_restore("passkey state fails revalidation".to_owned());
