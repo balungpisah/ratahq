@@ -36,7 +36,10 @@ use std::{
 use ratahq_canonical::{encode_hex, signing_message};
 use ratahq_engine::{OperatorPrincipal, SubjectId};
 use ratahq_identity::domain::MembershipId;
-use ratahq_identity::{DepartureStage, IdentityRegister, MembershipRecord};
+use ratahq_identity::{
+    DepartureStage, IdentityRegister, MembershipRecord, MergeMembershipOutcome, MergeRecord,
+    MergedMembership,
+};
 use ratahq_tenancy::domain::TenantId;
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
@@ -147,6 +150,8 @@ impl Removal {
 
 /// Rebuilt at settlement from authenticated entries for outstanding repairs.
 /// Merge id, original relation, then the people who left that relation.
+/// An empty set marks an entry with no independent witness. An absent key
+/// means that no applicable departure reached the relation.
 pub(crate) type SplitDepartures = BTreeMap<String, BTreeMap<MembershipId, BTreeSet<SubjectId>>>;
 
 /// The open list. Appends are serialized here and, between processes, by a lock on the file.
@@ -361,27 +366,73 @@ impl RemovalsList {
         )))
     }
 
-    /// The earlier id identifies the relation, but only the direct entry identifies
-    /// the person who left it. A successor can be a predecessor for either person.
-    pub(crate) fn split_departure_owner(
+    pub(crate) fn record_split_departure(
+        &mut self,
+        merge: &MergeRecord,
+        entry: &MergedMembership,
+        applicable: &[&ListedMembership],
+    ) {
+        // The disputed rows identify the relation, never who
+        // left after the repair. Look for independent evidence
+        // anywhere along the applicable chain, including rows
+        // newer than the backup.
+        let witnesses = applicable.iter().copied().filter(|candidate| {
+            let id = candidate.membership_id.as_str();
+            id != entry.origin_membership.as_str()
+                && match &entry.outcome {
+                    MergeMembershipOutcome::SupersededWithSuccessor {
+                        successor_membership,
+                    } => id != successor_membership.as_str(),
+                    MergeMembershipOutcome::SupersededIntoExisting {
+                        continuing_membership,
+                    } => id != continuing_membership.as_str(),
+                    MergeMembershipOutcome::RemainedCurrent => false,
+                }
+        });
+        let owners = self.split_departure_owners(
+            witnesses,
+            entry.application.as_str(),
+            &merge.continuing,
+            &entry.origin_subject,
+        );
+        self.split_departures
+            .entry(merge.merge_id.clone())
+            .or_default()
+            .entry(entry.origin_membership.clone())
+            .and_modify(|known| {
+                // One unresolved departure requires adjudication,
+                // regardless of the order of subsequent entries.
+                if owners.is_empty() {
+                    known.clear();
+                } else if !known.is_empty() {
+                    known.extend(owners.iter().cloned());
+                }
+            })
+            .or_insert(owners);
+    }
+
+    /// Claims retain the declaring subject alongside the claimant. A later
+    /// merge can likewise leave evidence of both people in one departure.
+    fn split_departure_owners<'a>(
         &self,
-        direct: &ListedMembership,
+        witnesses: impl Iterator<Item = &'a ListedMembership>,
         application: &str,
         continuing: &SubjectId,
         original: &SubjectId,
-    ) -> Option<SubjectId> {
-        let matches = |subject| {
-            direct.person_checks.contains(&self.person_check(
-                &direct.membership_id,
-                application,
-                subject,
-            ))
-        };
-        match (matches(continuing), matches(original)) {
-            (true, false) => Some(continuing.clone()),
-            (false, true) => Some(original.clone()),
-            _ => None,
+    ) -> BTreeSet<SubjectId> {
+        let mut owners = BTreeSet::new();
+        for membership in witnesses {
+            for subject in [continuing, original] {
+                if membership.person_checks.contains(&self.person_check(
+                    &membership.membership_id,
+                    application,
+                    subject,
+                )) {
+                    owners.insert(subject.clone());
+                }
+            }
         }
+        owners
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
@@ -616,7 +667,7 @@ mod tests {
     }
 
     #[test]
-    fn split_departure_requires_exactly_one_matching_person() {
+    fn split_departure_collects_every_matching_person() {
         let directory = Directory::new();
         RemovalsList::create(&directory.list(), &operator(), &custody()).unwrap();
         let (list, _) = open(&directory.list()).unwrap();
@@ -626,17 +677,18 @@ mod tests {
             membership_id: "mem-000000000001".to_owned(),
             person_checks: vec![list.person_check("mem-000000000001", "other", &first)],
         };
-        let owner =
-            |entry: &ListedMembership| list.split_departure_owner(entry, "app", &first, &second);
-        assert_eq!(owner(&direct), None);
+        let owner = |entry: &ListedMembership| {
+            list.split_departure_owners(std::iter::once(entry), "app", &first, &second)
+        };
+        assert!(owner(&direct).is_empty());
         direct
             .person_checks
             .push(list.person_check(&direct.membership_id, "app", &first));
-        assert_eq!(owner(&direct), Some(first.clone()));
+        assert_eq!(owner(&direct), BTreeSet::from([first.clone()]));
         direct
             .person_checks
             .push(list.person_check(&direct.membership_id, "app", &second));
-        assert_eq!(owner(&direct), None);
+        assert_eq!(owner(&direct), BTreeSet::from([first, second]));
     }
 
     /// A list with three departures, and its lines.

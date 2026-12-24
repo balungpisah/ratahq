@@ -117,11 +117,17 @@ impl<S: Store + 'static> PersistedService<S> {
                     stage,
                 } => {
                     let mut present = false;
-                    let applicable = earlier
-                        .iter()
-                        .filter(|origin| origin.through.iter().all(|merge| !split.contains(merge)))
-                        .map(|origin| &origin.membership);
-                    for listed in std::iter::once(&membership).chain(applicable) {
+                    let applicable = std::iter::once(&membership)
+                        .chain(
+                            earlier
+                                .iter()
+                                .filter(|origin| {
+                                    origin.through.iter().all(|merge| !split.contains(merge))
+                                })
+                                .map(|origin| &origin.membership),
+                        )
+                        .collect::<Vec<_>>();
+                    for listed in &applicable {
                         let id = MembershipId::new(listed.membership_id.clone()).map_err(|_| {
                             ServiceError::RemovalsRefused {
                                 detail: format!("invalid membership on line {}", index + 2),
@@ -142,25 +148,7 @@ impl<S: Store + 'static> PersistedService<S> {
                                 });
                             }
                             for (merge, entry) in relations.get(&id).into_iter().flatten() {
-                                let Some(owner) = list.split_departure_owner(
-                                    &membership,
-                                    entry.application.as_str(),
-                                    &merge.continuing,
-                                    &entry.origin_subject,
-                                ) else {
-                                    return Err(ServiceError::RemovalsRefused {
-                                        detail: format!(
-                                            "line {} does not identify a unique person for the listed split",
-                                            index + 2
-                                        ),
-                                    });
-                                };
-                                list.split_departures
-                                    .entry(merge.merge_id.clone())
-                                    .or_default()
-                                    .entry(entry.origin_membership.clone())
-                                    .or_default()
-                                    .insert(owner);
+                                list.record_split_departure(merge, entry, &applicable);
                             }
                             present = true;
                             let furthest = departures.entry(id.clone()).or_insert(stage);

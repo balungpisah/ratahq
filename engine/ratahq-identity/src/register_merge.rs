@@ -511,7 +511,8 @@ impl IdentityRegister {
     /// Nothing favourable moves merely because it was present on the merged record: a
     /// restored person comes back uncontrolled and provisional where they have not left.
     /// For a listed repair, pass the verified departure owners by original membership
-    /// from startup settlement, including an empty map if nobody left.
+    /// from startup settlement. An empty map means nobody left. An empty set
+    /// for a particular relation requires an ambiguous assignment.
     pub fn split_merge_at(
         &mut self,
         cap: &RoleCapability,
@@ -613,6 +614,21 @@ impl IdentityRegister {
                     attempted_subject: named.to_string(),
                 });
             }
+            if matches!(assignment, SplitAssignment::AssignTo { .. }) {
+                if matches!(merged.outcome, MergeMembershipOutcome::RemainedCurrent) {
+                    return Err(IdentityError::MergeCaseRefused {
+                        case: merge_case.to_string(),
+                        detail: "a retained membership requires remains-with or ambiguous"
+                            .to_owned(),
+                    });
+                }
+                if departures
+                    .and_then(|records| records.get(&merged.origin_membership))
+                    .is_some_and(BTreeSet::is_empty)
+                {
+                    return Err(IdentityError::SplitDepartureUndecided);
+                }
+            }
             if matches!(assignment, SplitAssignment::RemainsWith { .. })
                 && !matches!(merged.outcome, MergeMembershipOutcome::RemainedCurrent)
             {
@@ -629,6 +645,29 @@ impl IdentityRegister {
                     membership: merged.origin_membership.to_string(),
                 }
             })?;
+            let replayed = if let MergeMembershipOutcome::SupersededWithSuccessor {
+                successor_membership,
+            } = &merged.outcome
+                && merge.rebound_access_ended
+                && let Some(record) = self.memberships.get(successor_membership)
+                && record.departure_replayed
+                && let Some(stage) = DepartureStage::of(record)
+            {
+                if stage == DepartureStage::Left {
+                    // Only the person can close a departure. Retire the mistaken
+                    // successor even if the relation must remain unassigned.
+                    self.apply_single_membership_transition(
+                        cap,
+                        successor_membership,
+                        MembershipTransition::Supersede,
+                        "split-replayed-departure",
+                        Some(&merge),
+                    )?;
+                }
+                true
+            } else {
+                false
+            };
             match (assignment, merged.outcome.clone()) {
                 (SplitAssignment::RemainsWith { .. }, MergeMembershipOutcome::RemainedCurrent) => {
                     self.advance_epochs(cap, &merged.origin_membership, "split-advanced-epochs")?;
@@ -641,33 +680,10 @@ impl IdentityRegister {
                         MergeMembershipOutcome::SupersededWithSuccessor {
                             successor_membership,
                         } => {
-                            // A departure after the original repair can replay onto its
-                            // predecessor. Retiring it is separate from deciding who left.
-                            if merge.rebound_access_ended
-                                && let Some(record) = self.memberships.get(&successor_membership)
-                                && record.departure_replayed
-                                && let Some(stage) = DepartureStage::of(record)
-                            {
-                                if owners.is_none() {
-                                    return Err(IdentityError::MergeCaseRefused {
-                                        case: merge_case.to_string(),
-                                        detail: "replayed departure lacks a verified owner"
-                                            .to_owned(),
-                                    });
-                                }
-                                if stage == DepartureStage::Left {
-                                    // Only the person can close a departure. Supersede the
-                                    // mistaken successor under split authority so it cannot
-                                    // reserve the continuing person's place indefinitely.
-                                    self.apply_single_membership_transition(
-                                        cap,
-                                        &successor_membership,
-                                        MembershipTransition::Supersede,
-                                        "split-replayed-departure",
-                                        Some(&merge),
-                                    )?;
-                                }
-                            } else {
+                            if replayed && owners.is_none() {
+                                return Err(IdentityError::SplitDepartureUndecided);
+                            }
+                            if !replayed {
                                 self.transition_membership(
                                     cap,
                                     &successor_membership,

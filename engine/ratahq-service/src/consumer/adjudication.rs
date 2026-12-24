@@ -259,6 +259,7 @@ pub fn identity_problem_code(error: &IdentityError) -> Option<&'static str> {
         | IdentityError::ControlNotCurrent { .. }
         | IdentityError::InvalidMembershipTransition { .. }
         | IdentityError::InvalidBindingTransition { .. }
+        | IdentityError::SplitDepartureUndecided
         | IdentityError::MergeCaseRefused { .. }
         | IdentityError::SplitAssignmentIncomplete { .. }
         | IdentityError::SplitAssignmentForeign { .. }
@@ -289,7 +290,11 @@ pub(crate) fn identity_refusal(error: IdentityError) -> ServiceError {
     match identity_problem_code(&error) {
         Some(code) => ServiceError::ConsumerRefused {
             code,
-            detail: identity_refusal_detail(code).to_owned(),
+            detail: if matches!(error, IdentityError::SplitDepartureUndecided) {
+                "the removals list cannot identify who left this relation. File a new split proposal with an ambiguous assignment for that relation".to_owned()
+            } else {
+                identity_refusal_detail(code).to_owned()
+            },
         },
         None => ServiceError::Identity(error),
     }

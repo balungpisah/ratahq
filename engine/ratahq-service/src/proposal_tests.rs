@@ -1763,6 +1763,249 @@ async fn repeated_split_after_a_direct_leave_requires_a_fresh_restore() {
     check_split_departures(SplitDepartures::Direct).await;
 }
 
+#[tokio::test]
+async fn repeated_split_follows_a_later_merge_into_another_person() {
+    check_split_departures(SplitDepartures::Third).await;
+}
+
+#[tokio::test]
+async fn repeated_split_follows_a_later_merge_into_the_continuing_person() {
+    check_split_departures(SplitDepartures::Continuing).await;
+}
+
+#[tokio::test]
+async fn repeated_split_cannot_reassign_a_departed_current_relation() {
+    check_split_departures(SplitDepartures::ReassignCurrent).await;
+}
+
+async fn merge_replacement(
+    service: &mut PersistedService<InMemoryStore>,
+    first: &str,
+    second: &str,
+    continuing: &str,
+) {
+    service
+        .open_identity_resolution_case(
+            first,
+            OpenResolutionCaseCommand {
+                idempotency_key: key("later-case"),
+                created_at_unix_seconds: NOW,
+                subject: "bob".to_owned(),
+                case: "case-8m2".to_owned(),
+                decision: DuplicateRiskDecision::SuspectedDuplicate,
+                reason_class: "duplicate-signal".to_owned(),
+                operator_principal: String::new(),
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    let mut command = propose_merge("later-merge");
+    command.case = "case-8m2".to_owned();
+    command.continuing = continuing.to_owned();
+    let id = service
+        .propose_identity_merge(first, command, NOW)
+        .await
+        .unwrap()
+        .result
+        .0
+        .proposal
+        .proposal_id;
+    service
+        .approve_identity_proposal(
+            second,
+            decide("later-approve", "merge", &id, ProposalDecision::Approve),
+            NOW,
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn repeated_split_follows_a_claim_then_a_rejoin_and_another_departure() {
+    check_split_departures(SplitDepartures::Claim).await;
+}
+
+async fn claim_then_rejoin(
+    service: &mut PersistedService<InMemoryStore>,
+    replacement: &ratahq_identity::MembershipId,
+    stage: ratahq_identity::DepartureStage,
+) {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as b64};
+    use ed25519_dalek::Signer as _;
+    use ratahq_identity::{
+        ApplicationId, LoginExpectation, MembershipTransition, NamespaceScopeKind,
+        NamespaceVersion, PinnedKey, ProviderRouteConfig, ProviderRouteId,
+    };
+    use serde_json::json;
+    let core = ApplicationId::new("application-management").unwrap();
+    let route = ProviderRouteId::new("core").unwrap();
+    let person = SubjectId::new("claimant").unwrap();
+    let key = signing_key(77);
+    let after_recovery = NOW + ratahq_identity::recovery::RECOVERY_QUARANTINE_SECONDS;
+    let nonce = "nonce-claim-0123456789abcdef";
+    let header = json!({"alg": "EdDSA", "kid": "key"});
+    let claims = json!({
+        "iss": "https://idp.example",
+        "aud": "claim-client",
+        "sub": "claimant",
+        "iat": after_recovery,
+        "exp": after_recovery + 300,
+        "auth_time": after_recovery,
+        "nonce": nonce,
+    });
+    let input = format!(
+        "{}.{}",
+        b64.encode(header.to_string()),
+        b64.encode(claims.to_string())
+    );
+    let token = format!(
+        "{input}.{}",
+        b64.encode(key.sign(input.as_bytes()).to_bytes())
+    );
+    service
+        .commit(|owner| {
+            let policy =
+                owner.operator_for_test(IdentityActorRole::ConstitutionalPolicyAuthority)?;
+            owner.touch_identity().register_ratahq_core_provider_route(
+                &policy,
+                &ratahq_identity::domain::TenantId::new("tenant-management")?,
+                ProviderRouteConfig {
+                    application: core.clone(),
+                    route: route.clone(),
+                    issuer: "https://idp.example".to_owned(),
+                    client_id: "claim-client".to_owned(),
+                    redirect_uri: "https://app.example/callback".to_owned(),
+                    authorization_endpoint: "https://idp.example/authorize".to_owned(),
+                    token_endpoint: "https://idp.example/token".to_owned(),
+                    namespace_scope_kind: NamespaceScopeKind::Application,
+                    namespace_version: NamespaceVersion::new("v1")?,
+                    keys: vec![PinnedKey::Okp {
+                        kid: "key".to_owned(),
+                        crv: "Ed25519".to_owned(),
+                        x: b64.encode(key.verifying_key().as_bytes()),
+                    }],
+                    key_source: None,
+                    token_endpoint_auth_method: Default::default(),
+                },
+            )?;
+
+            let verify = |owner: &RataHqService| {
+                owner.identity().verify_provider_login(
+                    &core,
+                    &route,
+                    &token,
+                    &LoginExpectation {
+                        nonce,
+                        now_unix_seconds: after_recovery,
+                        max_age_seconds: None,
+                    },
+                )
+            };
+            let verified = verify(owner)?;
+            let membership = owner
+                .touch_identity()
+                .create_or_bind_from_login(
+                    verified,
+                    after_recovery,
+                    ratahq_identity::CreationRoute::Oauth,
+                    ratahq_identity::CeremonyBranch::CreateProvisionalPerson {
+                        subject: person.clone(),
+                        participation_epoch: ratahq_identity::ParticipationEpochId::new(
+                            "epoch-claimant",
+                        )?,
+                    },
+                )?
+                .membership
+                .unwrap();
+            let adjudicator = owner.operator_for_test(IdentityActorRole::IdentityAdjudicator)?;
+            owner
+                .touch_identity()
+                .activate_participation_epoch(&policy, &person)?;
+            owner.touch_identity().canonicalize_person(
+                &adjudicator,
+                &person,
+                "duplicate-review-complete",
+            )?;
+            owner.transition_identity_membership(
+                membership.as_str(),
+                MembershipTransition::Activate,
+                "approved",
+            )?;
+            // A split leaves the original person uncontrolled. Exercise the
+            // recovery transitions with a test recovery capability before claiming.
+            let original = owner
+                .identity()
+                .membership(replacement)
+                .unwrap()
+                .subject
+                .clone();
+            let recorder = owner.bootstrap.grant(
+                IdentityActorRole::IdentityAdjudicator,
+                ratahq_identity::domain::ActorRef::new("reviewer")?,
+            )?;
+            owner
+                .touch_identity()
+                .record_compromise(&recorder, &original, "control-review")?;
+            let rights = owner.identity().test_subject_capability(
+                &original,
+                None,
+                ratahq_identity::SubjectSessionClass::RightsRecovery,
+            )?;
+            owner
+                .touch_identity()
+                .begin_recovery(&rights, &original, NOW)?;
+            owner
+                .touch_identity()
+                .complete_recovery(&adjudicator, &original, after_recovery)?;
+            owner.transition_identity_membership(
+                replacement.as_str(),
+                MembershipTransition::Reactivate,
+                "approved",
+            )?;
+            let cap = owner
+                .identity()
+                .login_session_capability(verify(owner)?, after_recovery)?;
+            owner.subject_claim_membership(&cap, replacement, "ceremony-001", after_recovery)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    service
+        .commit(|owner| {
+            owner.reapply_departure(replacement, ratahq_identity::DepartureStage::Closed)
+        })
+        .await
+        .unwrap();
+    let joined = service
+        .commit(|owner| {
+            owner.provision_joined_membership(IdentityMembershipProvisioning {
+                application: CONSUMER_APPLICATION.to_owned(),
+                tenant: "tenant-management".to_owned(),
+                subject: "claimant".to_owned(),
+                participation_epoch: "epoch-claimant".to_owned(),
+                account_user: "user-claimant".to_owned(),
+            })
+        })
+        .await
+        .unwrap();
+    let id = ratahq_identity::MembershipId::new(joined.membership).unwrap();
+    assert_eq!(
+        service
+            .service()
+            .identity()
+            .membership(&id)
+            .unwrap()
+            .predecessor
+            .as_ref(),
+        Some(replacement)
+    );
+    service
+        .commit(|owner| owner.reapply_departure(&id, stage))
+        .await
+        .unwrap();
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SplitDepartures {
     Original,
@@ -1770,6 +2013,10 @@ enum SplitDepartures {
     LaterJoin,
     SharedApplication,
     Direct,
+    Third,
+    Claim,
+    Continuing,
+    ReassignCurrent,
     Both,
 }
 
@@ -1782,6 +2029,11 @@ async fn check_split_departures(scenario: SplitDepartures) {
         second: &str,
         command: ProposeSplitCommand,
     ) -> Result<(), ServiceError> {
+        let approval = if command.case == "case-7s2" {
+            "approve-resolved"
+        } else {
+            "approve-repair"
+        };
         let proposal = service
             .propose_identity_split(second, command, NOW)
             .await
@@ -1793,7 +2045,7 @@ async fn check_split_departures(scenario: SplitDepartures) {
             .approve_identity_proposal(
                 first,
                 decide(
-                    "approve-repair",
+                    approval,
                     "split",
                     &proposal.proposal_id,
                     ProposalDecision::Approve,
@@ -1806,7 +2058,10 @@ async fn check_split_departures(scenario: SplitDepartures) {
 
     let existing = matches!(
         scenario,
-        SplitDepartures::Original | SplitDepartures::SharedApplication
+        SplitDepartures::Original
+            | SplitDepartures::SharedApplication
+            | SplitDepartures::Continuing
+            | SplitDepartures::ReassignCurrent
     );
     let cases = if scenario == SplitDepartures::Original {
         [(false, None), (true, None)]
@@ -1836,10 +2091,70 @@ async fn check_split_departures(scenario: SplitDepartures) {
             CONSUMER_APPLICATION
         };
         let alice = MembershipId::new(provision_in(&mut service, alice_in, "alice").await).unwrap();
-        let bob = MembershipId::new(provision(&mut service, "bob").await).unwrap();
-        open_bobs_case(&mut service, &first).await;
+        let mut merge_command = propose_merge("merge-then-split");
+        let bob = if scenario == SplitDepartures::Claim {
+            let subject = format!("enr-{}", ratahq_canonical::encode_hex(&[9; 16]));
+            merge_command.duplicate = subject.clone();
+            let id = service
+                .commit(|owner| {
+                    let app = ratahq_identity::ApplicationId::new(CONSUMER_APPLICATION)?;
+                    let tenant = ratahq_identity::domain::TenantId::new("tenant-management")?;
+                    let role = owner.operator_for_test(IdentityActorRole::TenantAdministrator)?;
+                    owner.touch_identity().register_application(
+                        &role,
+                        app.clone(),
+                        tenant.clone(),
+                    )?;
+                    let cap = owner.bootstrap.grant_enrolment(
+                        tenant,
+                        app,
+                        ratahq_identity::domain::ActorRef::new("client")?,
+                        ratahq_identity::EnrolmentOrigin::Workload,
+                    );
+                    Ok(owner
+                        .touch_identity()
+                        .enrol_application_account(
+                            &cap,
+                            ratahq_identity::domain::ApplicationUserId::new("user-bob")?,
+                            SubjectId::new(subject.clone()).unwrap(),
+                            ratahq_identity::ParticipationEpochId::new("epoch-bob")?,
+                        )?
+                        .membership
+                        .unwrap())
+                })
+                .await
+                .unwrap();
+            service
+                .open_identity_resolution_case(
+                    &first,
+                    OpenResolutionCaseCommand {
+                        idempotency_key: key("open-bob"),
+                        created_at_unix_seconds: NOW,
+                        subject,
+                        case: "case-7m1".to_owned(),
+                        decision: DuplicateRiskDecision::SuspectedDuplicate,
+                        reason_class: "duplicate-signal".to_owned(),
+                        operator_principal: String::new(),
+                    },
+                    NOW,
+                )
+                .await
+                .unwrap();
+            id
+        } else {
+            let id = MembershipId::new(provision(&mut service, "bob").await).unwrap();
+            open_bobs_case(&mut service, &first).await;
+            id
+        };
         let backup = store.detached_copy_for_test();
-        let proposal = file_merge(&mut service, &first, "merge-then-split").await;
+        let proposal = service
+            .propose_identity_merge(&first, merge_command, NOW)
+            .await
+            .unwrap()
+            .result
+            .0
+            .proposal
+            .proposal_id;
         let merge = service
             .approve_identity_proposal(
                 &second,
@@ -1904,9 +2219,37 @@ async fn check_split_departures(scenario: SplitDepartures) {
             assert_ne!(replacement, created);
             let bob_left = !matches!(
                 scenario,
-                SplitDepartures::LaterJoin | SplitDepartures::Direct
+                SplitDepartures::LaterJoin | SplitDepartures::ReassignCurrent
             );
-            if bob_left {
+            if matches!(
+                scenario,
+                SplitDepartures::Third
+                    | SplitDepartures::Continuing
+                    | SplitDepartures::ReassignCurrent
+            ) {
+                let person = if scenario == SplitDepartures::Third {
+                    provision(&mut service, "carol").await;
+                    "carol"
+                } else {
+                    "alice"
+                };
+                if scenario != SplitDepartures::ReassignCurrent {
+                    merge_replacement(&mut service, &first, &second, person).await;
+                }
+                let id = service
+                    .service()
+                    .identity()
+                    .pair_reserving_membership(&SubjectId::new(person).unwrap(), &app)
+                    .unwrap()
+                    .membership_id
+                    .clone();
+                service
+                    .commit(|owner| owner.reapply_departure(&id, stage))
+                    .await
+                    .unwrap();
+            } else if scenario == SplitDepartures::Claim {
+                claim_then_rejoin(&mut service, &replacement, stage).await;
+            } else if bob_left && scenario != SplitDepartures::Direct {
                 service
                     .commit(|owner| owner.reapply_departure(&replacement, stage))
                     .await
@@ -1994,13 +2337,45 @@ async fn check_split_departures(scenario: SplitDepartures) {
             );
             assert_eq!(
                 DepartureStage::of(restored.service().identity().membership(&created).unwrap()),
-                (!existing).then_some(stage)
+                (scenario != SplitDepartures::Claim
+                    && (!existing
+                        || matches!(
+                            scenario,
+                            SplitDepartures::Continuing | SplitDepartures::ReassignCurrent
+                        )))
+                .then_some(stage)
             );
             drop(restored);
             let mut restored = PersistedService::start(config(), between.clone())
                 .await
                 .unwrap();
             restored.settle_removals(&list).await.unwrap();
+            let mut repair_command = repair_command;
+            if matches!(
+                scenario,
+                SplitDepartures::Direct | SplitDepartures::ReassignCurrent
+            ) {
+                let mut refused = repair_command.clone();
+                if scenario == SplitDepartures::ReassignCurrent {
+                    refused.assignments.insert(
+                        alice.to_string(),
+                        SplitAssignment::AssignTo {
+                            subject: merge.continuing.clone(),
+                        },
+                    );
+                }
+                let error = repair(&mut restored, &first, &second, refused)
+                    .await
+                    .unwrap_err();
+                if scenario == SplitDepartures::Direct {
+                    assert!(error.to_string().contains("ambiguous"), "{error}");
+                    repair_command
+                        .assignments
+                        .insert(bob.to_string(), SplitAssignment::Ambiguous);
+                }
+                repair_command.idempotency_key = key("resolve-repair");
+                repair_command.case = "case-7s2".to_owned();
+            }
             repair(&mut restored, &first, &second, repair_command)
                 .await
                 .unwrap();
@@ -2030,9 +2405,16 @@ async fn check_split_departures(scenario: SplitDepartures) {
                     identity.person(&merge.continuing).unwrap().disposition(),
                     &continuing
                 );
+                let expected = if scenario == SplitDepartures::Direct {
+                    ratahq_identity::PersonDisposition::Superseded {
+                        continuing: merge.continuing.clone(),
+                    }
+                } else {
+                    ratahq_identity::PersonDisposition::Canonical
+                };
                 assert_eq!(
                     identity.person(&merge.duplicate).unwrap().disposition(),
-                    &ratahq_identity::PersonDisposition::Canonical
+                    &expected
                 );
                 let restored_bob = identity.pair_reserving_membership(&merge.duplicate, &app);
                 if bob_left {
@@ -2047,7 +2429,15 @@ async fn check_split_departures(scenario: SplitDepartures) {
                     );
                 }
                 let restored_alice = identity.pair_reserving_membership(&merge.continuing, &app);
-                if existing {
+                if matches!(
+                    scenario,
+                    SplitDepartures::Continuing | SplitDepartures::ReassignCurrent
+                ) {
+                    assert_eq!(
+                        DepartureStage::of(identity.membership(&alice).unwrap()),
+                        Some(stage)
+                    );
+                } else if existing {
                     assert_eq!(restored_alice.unwrap().membership_id, alice);
                     assert_eq!(
                         identity.membership(&alice).unwrap().state,
@@ -2058,6 +2448,7 @@ async fn check_split_departures(scenario: SplitDepartures) {
                     assert_eq!(
                         identity.membership(&created).unwrap().state,
                         match stage {
+                            _ if scenario == SplitDepartures::Claim => MembershipState::Superseded,
                             DepartureStage::Closed => MembershipState::Terminated,
                             DepartureStage::Left => MembershipState::Superseded,
                         }
@@ -2066,13 +2457,13 @@ async fn check_split_departures(scenario: SplitDepartures) {
                 assert_eq!(std::fs::read_to_string(&list).unwrap(), listed);
                 assert!(!merge.bindings.is_empty());
                 for binding in &merge.bindings {
-                    assert!(
-                        identity
-                            .binding(&binding.origin_binding)
-                            .unwrap()
-                            .state
-                            .is_terminal()
-                    );
+                    let state = &identity.binding(&binding.origin_binding).unwrap().state;
+                    if scenario == SplitDepartures::Direct {
+                        // An ambiguous assignment retains the reservation, with no login.
+                        assert_eq!(state, &ratahq_identity::BindingState::Quarantined);
+                    } else {
+                        assert!(state.is_terminal());
+                    }
                 }
             }
             std::fs::remove_dir_all(directory).unwrap();

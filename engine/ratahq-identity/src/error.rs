@@ -147,6 +147,10 @@ pub enum IdentityError {
     /// whole split refuses rather than leaving a relation attributed by accident.
     #[error("split assignment is incomplete: membership {membership} was not assigned")]
     SplitAssignmentIncomplete { membership: String },
+    /// The listed chain cannot establish who left after a previous split.
+    #[error("use an ambiguous assignment for the relation whose departure owner is unknown")]
+    SplitDepartureUndecided,
+
     /// A split named a membership the recorded merge never touched.
     #[error("split names membership {membership}, which merge case {case} did not move")]
     SplitAssignmentForeign { membership: String, case: String },
