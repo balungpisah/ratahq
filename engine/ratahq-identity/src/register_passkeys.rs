@@ -527,7 +527,16 @@ impl IdentityRegister {
         let mut seen = BTreeSet::from([subject.clone()]);
         let mut replacements = Vec::new();
         while let Some(owner) = pending.pop() {
-            for duplicate in self.indexes.duplicates_of(&owner) {
+            for case in self.indexes.merges_into(&owner) {
+                let Some(merge) = self.merges.get(case) else {
+                    continue;
+                };
+                // On restore the list ends rebound access before adjudicators
+                // repeat a split. The departure must already respect that split.
+                if merge.rebound_access_ended || merge.split_repaired_by.is_some() {
+                    continue;
+                }
+                let duplicate = &merge.duplicate;
                 if matches!(self.persons.get(duplicate).map(|p| &p.disposition),
                     Some(PersonDisposition::Superseded { continuing }) if continuing == &owner)
                     && seen.insert(duplicate.clone())
@@ -1124,6 +1133,38 @@ mod tests {
             .unwrap();
         leave(&mut separate);
         assert!(rows_roundtrip(&separate).passkeys.contains_key(&alice));
+
+        // A backup from before the split loads the listed split fence
+        // before replaying the continuing person's later departure.
+        let mut listed = rows_roundtrip(&register);
+        let membership = listed
+            .pair_reserving_membership(&bob, &application(APP_A))
+            .unwrap()
+            .membership_id
+            .clone();
+        listed
+            .end_listed_split_access(&policy(), &split.merge_case, NOW)
+            .unwrap();
+        let mut listed = rows_roundtrip(&listed);
+        assert!(
+            listed
+                .reapply_departure(
+                    test_bootstrap(),
+                    crate::domain::ActorRef::new("removals-list").unwrap(),
+                    &membership,
+                    DepartureStage::Left,
+                )
+                .unwrap()
+        );
+        let mut listed = rows_roundtrip(&listed);
+        assert_eq!(listed.passkeys.get(&alice), register.passkeys.get(&alice));
+        listed
+            .split_merge_at(&adjudicator(), split.clone(), NOW, Some(&BTreeMap::new()))
+            .unwrap();
+        assert_eq!(
+            rows_roundtrip(&listed).passkeys.get(&alice),
+            register.passkeys.get(&alice)
+        );
 
         let mut merged = rows_roundtrip(&register);
         leave(&mut merged);
