@@ -93,3 +93,11 @@ Products are told this before they join. A fact already sent as staying in its o
 
 - Until people can share between linked accounts, a read that draws on another product's facts is refused. This switches off the published `sources` selection for now.
 - The operator's own access is renewed with a command on the server, `ratahq-api operator-access renew`, never over HTTP. After a renewal an older release does not work with the same database. This does not approve running it on a live server.
+
+## Implementation note for section 1 (2026-12-24)
+
+RataHQ now supports passkeys. An ordinary session signed in to RataHQ can list them with
+`GET /api/v1/subject/passkeys`. Once the account has a passkey, it confirms linking, unlinking,
+sharing, generating recovery codes and leaving. A provider sign-in still confirms closing a
+departure or cancelling a passkey removal. Product sessions continue to use their provider.
+The [public contract](../../api/production-consumer-v1/README.md) describes the current flows.

@@ -1,11 +1,10 @@
 //! Authenticated ledger records → `ratahq_engine::trust` inputs for one application and one
 //! area (`docs/plans/2026-11-10-platform-trust-api.md` §3).
 //!
-//! Input: the tenant's authenticated derivation cut (erased records are already absent) and its
-//! governor-authenticated continuity roster. The records read are the requesting application's own
-//! in the area's `context_id` or in a context the parameters map into it, and, for each source
-//! application the person's grant authorizes, its assessments and portable claims about that
-//! person in the same `context_id`, at a discount and through one bridge member.
+//! The inputs are the tenant's authenticated derivation cut (which excludes erased records)
+//! and its governor-authenticated continuity roster. Only records in the requested `context_id`
+//! count. Each source application authorized by the person's grant contributes assessments
+//! and portable claims about that person at a discount through one bridge member.
 //!
 //! | Record (lifecycle Active) | Engine input |
 //! | --- | --- |
