@@ -378,3 +378,74 @@ pub fn exported(series: &str) -> u64 {
         .find_map(|line| line.strip_prefix(series)?.strip_prefix(' ')?.parse().ok())
         .unwrap()
 }
+
+/// Run `test` with one thread for blocking work, so that a test can keep all of it busy.
+pub(crate) fn with_one_blocking_thread(test: impl Future<Output = ()>) {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap()
+        .block_on(test);
+}
+
+/// Let the other tasks run until `reached`.
+pub(crate) async fn until(mut reached: impl FnMut() -> bool) {
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        while !reached() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the expected state was not reached");
+}
+
+/// With every turn of its kind taken, as many reads of one client wait as it may have. They hold
+/// no request place, so another client's `ordinary` read is answered; one more waiting read is
+/// shed; an abandoned one takes nothing with it. Returns the answer of the reads that waited.
+pub(crate) async fn waiting_reads_leave_room<S: ratahq_store::Store + Clone + 'static>(
+    app: &Router,
+    state: &crate::consumer::ConsumerAppState<S>,
+    turns: std::sync::Arc<tokio::sync::Semaphore>,
+    read: impl Fn() -> Request<Body>,
+    ordinary: Request<Body>,
+) -> Value {
+    let all_turns = turns.available_permits();
+    let places = [state.read_capacity_permits(), state.in_flight_permits()];
+    let free = || places.each_ref().map(|one| one.available_permits());
+    let all_places = free();
+    let held = std::sync::Arc::clone(&turns)
+        .try_acquire_many_owned(u32::try_from(all_turns).unwrap())
+        .unwrap();
+    let most = crate::consumer::MAX_WAITING_READS / 4;
+    let mut waiting: Vec<_> = (0..most)
+        .map(|_| {
+            let (app, read) = (app.clone(), read());
+            tokio::spawn(async move { send(&app, read).await })
+        })
+        .collect();
+    until(|| state.waiting_reads() == most && free() == all_places).await;
+    let (status, headers, body) = send(app, read()).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["code"], "dependency-unavailable");
+    assert!(headers.get(header::RETRY_AFTER).is_none());
+    let (status, _, body) = send(app, ordinary).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(waiting.iter().all(|one| !one.is_finished()));
+    for abandoned in waiting.drain(2..) {
+        abandoned.abort();
+        assert!(abandoned.await.unwrap_err().is_cancelled());
+    }
+    assert_eq!(state.waiting_reads(), 2);
+    drop(held);
+    let mut answers = Vec::new();
+    for one in waiting {
+        let (status, _, body) = one.await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{body}");
+        answers.push(body);
+    }
+    until(|| turns.available_permits() == all_turns && free() == all_places).await;
+    assert_eq!(state.waiting_reads(), 0);
+    assert_eq!(answers[0], answers[1]);
+    answers.swap_remove(0)
+}

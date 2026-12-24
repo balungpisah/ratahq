@@ -475,7 +475,10 @@ with the memory reserved for it: its `Content-Length`, or the route's body limit
 
 An access token is checked before its request's body is received, so an unknown or expired token is
 refused as 401 whatever the body holds. The four groups do not share places: when one is full, only
-its own further requests are refused, with 503 `dependency-unavailable` and `Retry-After`. These
+its own further requests are refused, with 503 `dependency-unavailable` and `Retry-After`. No single
+client can fill the clients' group, but four clients that each use their whole share can fill it
+together: then every client's requests with a body are refused until places are free, while requests
+without a body are still served. These
 limits bound what the process holds; a deployment reachable from the internet also needs a limit
 per client address in front of it. The supplied Caddyfile closes a body that is still arriving after
 30 seconds.
@@ -488,9 +491,48 @@ commit's publication or terminal supervision within the same request bound. At m
 partitioned into 32 GET/HEAD requests and 32 other requests. Exhausting either the global or class capacity returns 503
 `dependency-unavailable` without queueing. This reserves read capacity during write overload
 and write capacity during read overload; it is not per-tenant fairness. At most 16 reads and
-16 writes are on end-person routes, whose session is checked only in the database, and at most 8
-requests are reliability derivations or room projections. A further end-person request is refused with the same
-503; a further derivation waits up to 30 seconds before it takes a request place.
+16 writes are on end-person routes, whose session is checked only in the database. A further
+end-person request is refused with the same 503.
+
+Two kinds of read take turns, because their work is bounded more tightly than the request places:
+
+| Read | Turns, all clients | Turns, one client | Longest wait for a turn |
+|---|---|---|---|
+| Passport projection | 16 | 12 | 30 seconds, then 503 with `Retry-After` |
+| Trust opinion, reliability derivation, room projection (together) | 8 | 6 | the 120-second request bound, then 503 |
+
+A request is checked before it waits, so one that is not authorized or malformed is refused at once.
+While it waits it holds no request place, so waiting reads do not keep other requests out. When its
+turn comes it first waits for one of the 32 read places, then it is checked and prepared again, so a
+token or membership that ended meanwhile no longer counts. The limit in the table covers only the
+wait for the turn. The wait for a read place has no limit of its own, and the read holds its turn
+meanwhile; both waits count towards the request's 120 seconds, after which it is refused with 503.
+
+At most 128 reads wait at once, with 8 MiB of bodies, and at most 32 reads and 2 MiB of one client;
+a further one is refused as 503 at once. The limit counts body bytes. Decoded requests can be larger:
+1 MiB room projections made of one-character strings took 13 times their body when measured, and 20
+times is the calculated bound for such lists. Calculated with 20 times, reads fit into the 1 GiB that
+the development deployment gives the API:
+
+| Memory | Calculation | MiB |
+|---|---|---|
+| Waiting reads | 8 MiB x 20 | 160 |
+| Running trust reads, two copies of each request | 8 x 1 MiB x 20 x 2 | 320 |
+| Requests being checked, two copies, on two processor threads | 2 x 1 MiB x 20 x 2 | 80 |
+| Passport pages | 16 x 8 MiB | 128 |
+| Bodies being received | 64 MiB + 14 MiB | 78 |
+| Process without load, measured | | 33 |
+| Left for evidence and trust graphs | 1,024 - 799 | 225 |
+
+A trust graph build took about 1.5 GB for 2,000,000 evidence items, so about 750 bytes for one. The
+225 MiB therefore hold about 300,000 items, counted over the areas in the cache and the two builds
+that can run at once. Nothing in the service limits that number. A deployment with more evidence, or
+with more processor threads, needs more memory; two builds at the measured size need about 3 GB, for
+which the Kubernetes example gives 4 GiB. The table does not count the decoded bodies of writes or
+the opened evidence of a tenant, which were not measured.
+
+Two clients can hold all turns of a kind together, and four can take all waiting places together. The
+two trust computation slots are shared by the 8 trust turns.
 Probes (`/healthz`, `/readyz`, `/metrics`) bypass request admission but share the connection cap.
 
 A mutation remains request-owned while waiting for the single service lock. After acquiring

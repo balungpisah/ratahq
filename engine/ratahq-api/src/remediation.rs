@@ -20,7 +20,7 @@ use crate::{
     consumer::{ConsumerAppState, SERVICE_LOCK_WAIT, consumer_router},
     test_support::{
         MANAGEMENT_CLIENT, PUBLIC_ISSUER, VALID_PASSPORT_QUERY, assertion, command_request,
-        exchange_token, initialized_service_at, request, send,
+        exchange_token, initialized_service_at, request, send, until,
     },
 };
 
@@ -433,17 +433,6 @@ async fn forged_assertions_do_not_take_the_exchange_permits() {
     }
 }
 
-/// Let the other tasks run until `reached`.
-async fn until(mut reached: impl FnMut() -> bool) {
-    tokio::time::timeout(Duration::from_secs(15), async {
-        while !reached() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("the expected state was not reached");
-}
-
 /// Beyond the process-wide in-flight bound, a request is shed at once as a registered 503 rather
 /// than queued; the bound is released when requests finish.
 #[tokio::test]
@@ -754,49 +743,31 @@ async fn a_body_over_its_routes_limit_is_refused() {
     }
 }
 
-/// A derivation waits for its turn before it takes a read slot, so derivations that queue leave
-/// the read slots to other reads.
+/// Four clients that each take their whole share fill the clients' room together: a fifth is
+/// refused until one of them is done, while its requests without a body are still served.
 #[tokio::test]
-async fn waiting_derivations_do_not_hold_read_slots() {
+async fn four_clients_can_fill_the_clients_room_together() {
     let (app, state) = app_with_clock(clock(ORIGIN), SERVICE_LOCK_WAIT).await;
     let token = exchange_token(&app, ORIGIN).await;
-    let reads = state.read_capacity_permits();
-    let all = reads.available_permits();
-    let permits = state.derivation_permits();
-    let held = Arc::clone(&permits)
-        .try_acquire_many_owned(crate::consumer::MAX_CONCURRENT_DERIVATIONS as u32)
-        .unwrap();
-    let derivation = |path: &'static str| {
-        let app = app.clone();
-        let request = request("POST", path, "{}".to_owned(), Some(&token));
-        tokio::spawn(async move { send(&app, request).await })
-    };
-    let waiting: Vec<_> = (0..all / 2)
-        .flat_map(|_| {
-            [
-                derivation("/api/v1/passport/reliability-derivation"),
-                derivation("/api/v1/passport/room-moderation-projection"),
-            ]
-        })
+    let mut shares: Vec<_> = ["one", "two", "three", "four"]
+        .iter()
+        .map(|client| state.fill_client_share(client))
         .collect();
-    for _ in 0..100 {
-        tokio::task::yield_now().await;
-    }
-    assert!(waiting.iter().all(|one| !one.is_finished()));
-    assert_eq!(reads.available_permits(), all);
+    let places = shares.iter().map(Vec::len).sum::<usize>();
+    assert_eq!(places, crate::consumer::MAX_CLIENT_BODIES);
+    let write = || onboarding(&token, "beside-four-clients-key-01");
+    let (status, headers, body) = send(&app, write()).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(headers.contains_key(header::RETRY_AFTER));
+    problem_envelope(status, &headers, &body, "dependency-unavailable");
     let clients = "/api/v1/management/clients";
     let read = request("GET", clients, Body::empty(), Some(&token));
     let (status, _, body) = send(&app, read).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    drop(held);
-    for one in waiting {
-        let (status, _, body) = one.await.unwrap();
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    }
-    assert_eq!(
-        permits.available_permits(),
-        crate::consumer::MAX_CONCURRENT_DERIVATIONS
-    );
+    exchange_token(&app, ORIGIN).await;
+    shares.pop();
+    let (status, _, body) = send(&app, write()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
 }
 
 /// Requests on the end-person routes wait for the service lock with an unchecked session, so they

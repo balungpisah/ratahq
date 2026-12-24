@@ -23,6 +23,11 @@ pub const MAX_PUBLIC_BODIES: usize = 128;
 /// them. One client gets at most a quarter of either.
 pub const MAX_CLIENT_BODIES: usize = 256;
 pub const MAX_CLIENT_BYTES: usize = 64 * 1024 * 1024;
+/// Reads waiting for a turn at once, and the bytes of their bodies. One client gets at most a
+/// quarter of either. The decoded requests can take up to about 20 times these bytes; the runbook
+/// adds up what fits into 1 GiB.
+pub const MAX_WAITING_READS: usize = 128;
+pub const MAX_WAITING_BYTES: usize = 8 * 1024 * 1024;
 const CLIENT_SHARE: usize = 4;
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -81,6 +86,12 @@ impl Room {
         Self::new(limit, share)
     }
 
+    #[cfg(test)]
+    pub(super) fn bodies(&self) -> usize {
+        let held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        held.0.bodies
+    }
+
     /// A place for one body with `bytes` reserved for it, or `None` when the room or the sender's
     /// share of it is full.
     pub(super) fn enter(self: &Arc<Self>, sender: &str, bytes: usize) -> Option<Place> {
@@ -131,6 +142,8 @@ pub(super) struct Rooms {
     status: Arc<Room>,
     subject: Arc<Room>,
     pub(super) clients: Arc<Room>,
+    /// Admitted reads that wait for a turn, with the bodies they keep meanwhile.
+    pub(super) waiting: Arc<Room>,
     /// Refused bodies being read to their end so that the sender sees the refusal. They keep
     /// nothing in memory.
     pub(super) refused: Arc<Room>,
@@ -145,6 +158,10 @@ impl Default for Rooms {
             clients: Room::for_clients(Amount {
                 bodies: MAX_CLIENT_BODIES,
                 bytes: MAX_CLIENT_BYTES,
+            }),
+            waiting: Room::for_clients(Amount {
+                bodies: MAX_WAITING_READS,
+                bytes: MAX_WAITING_BYTES,
             }),
             refused: Room::public(0),
         }
@@ -173,12 +190,29 @@ pub(super) fn is_subject_route(path: &str) -> bool {
 }
 
 const _: () = assert!(MAX_CLIENT_BYTES / CLIENT_SHARE >= MAX_COMMAND_BODY_BYTES);
+const _: () = assert!(MAX_WAITING_BYTES / CLIENT_SHARE >= MAX_COMMAND_BODY_BYTES);
 
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    #[test]
+    fn waiting_bodies_of_all_clients_stay_within_their_bytes() {
+        let waiting = Rooms::default().waiting;
+        let largest = MAX_WAITING_BYTES / CLIENT_SHARE / MAX_COMMAND_BODY_BYTES;
+        let mut held = Vec::new();
+        for client in ["a", "b", "c", "d"] {
+            held.extend(
+                (0..largest).map(|_| waiting.enter(client, MAX_COMMAND_BODY_BYTES).unwrap()),
+            );
+            assert!(waiting.enter(client, 1).is_none(), "more than its share");
+        }
+        assert!(waiting.enter("e", 1).is_none(), "more than all together");
+        drop(held);
+        waiting.enter("e", MAX_COMMAND_BODY_BYTES).unwrap();
+    }
 
     #[test]
     fn a_client_gets_at_most_its_share_and_gives_it_back() {

@@ -34,7 +34,7 @@ use ratahq_store::Store;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 
 #[cfg(test)]
 mod documented_examples_tests;
@@ -145,11 +145,37 @@ type MutationFuture<'a, T> =
 /// Shared permits survive a lost response until the owning mutation settles.
 #[derive(Clone)]
 struct Admission {
-    _permits: Arc<(
-        tokio::sync::OwnedSemaphorePermit,
-        tokio::sync::OwnedSemaphorePermit,
-        Option<tokio::sync::OwnedSemaphorePermit>,
-    )>,
+    /// The request's place: one of all, one of its class. Absent while it waits for a turn.
+    place: Arc<std::sync::Mutex<Option<[OwnedSemaphorePermit; 2]>>>,
+    _limited: Option<Arc<OwnedSemaphorePermit>>,
+    body_bytes: usize,
+}
+
+impl Admission {
+    fn give_back(&self) {
+        drop(self.lock().take());
+    }
+
+    async fn take_again(
+        &self,
+        in_flight: &Arc<Semaphore>,
+        class: &Arc<Semaphore>,
+    ) -> Result<(), ApiError> {
+        // The class first: waiting for it takes nothing from the other class, and whoever holds
+        // it finds a place among all, which has room for both classes.
+        let class = Arc::clone(class).acquire_owned().await;
+        let class = class.map_err(|_| ApiError::DependencyUnavailable)?;
+        let admitted = Arc::clone(in_flight).acquire_owned().await;
+        let admitted = admitted.map_err(|_| ApiError::DependencyUnavailable)?;
+        *self.lock() = Some([admitted, class]);
+        Ok(())
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<[OwnedSemaphorePermit; 2]>> {
+        self.place
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -249,18 +275,19 @@ pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 /// deadline fails as 503 `dependency-unavailable`, like the request timeout: the request was too
 /// slow, not malformed, so the answer stays retryable.
 pub const BODY_READ_TIMEOUT: Duration = Duration::from_secs(15);
-/// Reliability derivations and room projections admitted at once. They share the two trust compute
-/// slots with trust opinions; one beyond this bound waits up to the service-lock wait before it
-/// takes a read slot, then fails as retryable 503 `dependency-unavailable`.
-pub const MAX_CONCURRENT_DERIVATIONS: usize = 8;
+/// Trust opinions, reliability derivations and room projections admitted to computation at once.
+/// They share the two trust compute slots. One beyond this bound waits without a request place,
+/// until the request timeout.
+pub const MAX_CONCURRENT_TRUST_READS: usize = 8;
 /// End-person requests admitted at once, for reads and for writes. Their session is checked only
 /// in the database, so requests without a valid one must not be able to take every read or write
 /// slot. With the status bound this leaves at least eight of either class to other requests.
 pub const MAX_CONCURRENT_SUBJECT_REQUESTS: usize = 16;
 /// Consumer requests admitted at once. Each may buffer up to `MAX_COMMAND_BODY_BYTES`, so this
-/// also bounds the bodies of admitted requests (64 MiB before decoding), leaving room for
-/// authority staging and bounded Passport pages in the 512 MiB deployment. Excess requests are shed immediately with
-/// 503 `dependency-unavailable` rather than queued. Probes are routed outside this bound.
+/// also bounds the bodies of admitted requests (64 MiB before decoding; decoded they can be
+/// larger). The runbook adds up the memory of waiting reads, running reads and trust graphs for
+/// the 1 GiB of the development deployment. Excess requests are shed immediately with 503
+/// `dependency-unavailable` rather than queued. Probes are routed outside this bound.
 pub const MAX_IN_FLIGHT_REQUESTS: usize = 64;
 pub const DEFAULT_HISTORY_LIMIT: u16 = ratahq_store::DEFAULT_BUSINESS_HISTORY_PAGE;
 
@@ -270,8 +297,11 @@ mod provider_keys;
 mod receiving;
 #[path = "subject.rs"]
 mod subject;
+#[path = "turns.rs"]
+mod turns;
 pub use receiving::{
     MAX_CLIENT_BODIES, MAX_CLIENT_BYTES, MAX_PUBLIC_BODIES, MAX_SUBJECT_BODY_BYTES,
+    MAX_WAITING_BYTES, MAX_WAITING_READS,
 };
 pub use subject::passkeys::Passkeys;
 pub use subject::{
@@ -297,8 +327,8 @@ pub struct ConsumerAppState<S: Store> {
     lock_wait: Duration,
     token_exchanges: Arc<Semaphore>,
     status_challenges: Arc<Semaphore>,
-    passport_reads: Arc<Semaphore>,
-    derivations: Arc<Semaphore>,
+    passport_reads: Arc<turns::Turns>,
+    trust_reads: Arc<turns::Turns>,
     /// Writes, then reads.
     subject_requests: [Arc<Semaphore>; 2],
     receiving: Arc<receiving::Rooms>,
@@ -378,8 +408,8 @@ impl<S: Store> ConsumerAppState<S> {
             lock_wait,
             token_exchanges: Arc::new(Semaphore::new(MAX_CONCURRENT_TOKEN_EXCHANGES)),
             status_challenges: Arc::new(Semaphore::new(MAX_CONCURRENT_STATUS_CHALLENGES)),
-            passport_reads: Arc::new(Semaphore::new(MAX_CONCURRENT_PASSPORT_READS)),
-            derivations: Arc::new(Semaphore::new(MAX_CONCURRENT_DERIVATIONS)),
+            passport_reads: turns::Turns::new(MAX_CONCURRENT_PASSPORT_READS),
+            trust_reads: turns::Turns::new(MAX_CONCURRENT_TRUST_READS),
             subject_requests: std::array::from_fn(|_| {
                 Arc::new(Semaphore::new(MAX_CONCURRENT_SUBJECT_REQUESTS))
             }),
@@ -461,12 +491,18 @@ impl<S: Store> ConsumerAppState<S> {
 
     #[cfg(test)]
     pub(crate) fn passport_read_permits(&self) -> Arc<Semaphore> {
-        Arc::clone(&self.passport_reads)
+        Arc::clone(&self.passport_reads.all)
     }
 
     #[cfg(test)]
     pub(crate) fn read_capacity_permits(&self) -> Arc<Semaphore> {
         Arc::clone(&self.read_capacity)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_lock_wait(mut self, lock_wait: Duration) -> Self {
+        self.lock_wait = lock_wait;
+        self
     }
 
     #[cfg(test)]
@@ -482,8 +518,26 @@ impl<S: Store> ConsumerAppState<S> {
     }
 
     #[cfg(test)]
-    pub(crate) fn derivation_permits(&self) -> Arc<Semaphore> {
-        Arc::clone(&self.derivations)
+    pub(crate) fn waiting_reads(&self) -> usize {
+        self.receiving.waiting.bodies()
+    }
+
+    /// Take the whole room share of a client that is not sending anything itself.
+    #[cfg(test)]
+    pub(crate) fn fill_client_share(&self, client: &str) -> Vec<impl Sized + use<S>> {
+        let bodies = MAX_CLIENT_BODIES / 4;
+        (0..bodies)
+            .filter_map(|_| {
+                self.receiving
+                    .clients
+                    .enter(client, MAX_CLIENT_BYTES / 4 / bodies)
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn trust_read_permits(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.trust_reads.all)
     }
 
     /// Test-only admission sizing for small-scale overload tests. Production
@@ -716,7 +770,7 @@ impl<S: Store> Clone for ConsumerAppState<S> {
             token_exchanges: Arc::clone(&self.token_exchanges),
             status_challenges: Arc::clone(&self.status_challenges),
             passport_reads: Arc::clone(&self.passport_reads),
-            derivations: Arc::clone(&self.derivations),
+            trust_reads: Arc::clone(&self.trust_reads),
             subject_requests: self.subject_requests.clone(),
             receiving: Arc::clone(&self.receiving),
             max_request_bytes: self.max_request_bytes,
@@ -1432,13 +1486,6 @@ fn history_response(
     }))
 }
 
-fn is_derivation(path: &str) -> bool {
-    matches!(
-        path,
-        "/api/v1/passport/reliability-derivation" | "/api/v1/passport/room-moderation-projection"
-    )
-}
-
 /// Process-wide admission: shed beyond `MAX_IN_FLIGHT_REQUESTS` and bound each request by
 /// `REQUEST_TIMEOUT`, both as 503 `dependency-unavailable`. A request is admitted only once its
 /// whole body has arrived.
@@ -1472,35 +1519,33 @@ async fn admit_request<S: Store>(
             .route_admissions
             .is_post_read(parts.extensions.get::<MatchedPath>()));
     let mut limited = None;
-    if receiving.is_some() && path.is_some_and(is_derivation) {
-        // Wait here, in the client's share of the receiving room, not on a read slot.
-        let wait = Arc::clone(&state.derivations).acquire_owned();
-        let Ok(Ok(permit)) = tokio::time::timeout(state.lock_wait, wait).await else {
-            return ApiError::DependencyRetryable.into_response();
-        };
-        limited = Some(permit);
-    } else if path.is_some_and(receiving::is_subject_route) {
+    if path.is_some_and(receiving::is_subject_route) {
         let requests = &state.subject_requests[usize::from(is_read)];
         let Ok(permit) = Arc::clone(requests).try_acquire_owned() else {
             return ApiError::DependencyRetryable.into_response();
         };
-        limited = Some(permit);
+        limited = Some(Arc::new(permit));
     }
-    let Ok(_admitted) = Arc::clone(&state.in_flight).try_acquire_owned() else {
-        return ApiError::DependencyUnavailable.into_response();
-    };
     let capacity = if is_read {
         &state.read_capacity
     } else {
         &state.write_capacity
     };
+    // The class first, as in `Admission::take_again`.
     let Ok(class) = Arc::clone(capacity).try_acquire_owned() else {
         return ApiError::DependencyUnavailable.into_response();
     };
-    drop(receiving);
-    let admission = Admission {
-        _permits: Arc::new((_admitted, class, limited)),
+    let Ok(admitted) = Arc::clone(&state.in_flight).try_acquire_owned() else {
+        return ApiError::DependencyUnavailable.into_response();
     };
+    let admission = Admission {
+        place: Arc::new(std::sync::Mutex::new(Some([admitted, class]))),
+        _limited: limited,
+        body_bytes: receiving.as_ref().map_or(0, |_| {
+            usize::try_from(body.size_hint().lower()).unwrap_or(usize::MAX)
+        }),
+    };
+    drop(receiving);
     // Kept here until the response as well: a handler that does not take it drops it early.
     parts.extensions.insert(admission.clone());
     tokio::time::timeout(
@@ -1523,7 +1568,12 @@ async fn receive_body<S: Store>(
         .extensions
         .get::<MatchedPath>()
         .map(MatchedPath::as_str);
-    let Some(path) = path.filter(|path| path.starts_with("/api/v1/") && !body.is_end_stream())
+    let read = matches!(
+        parts.method,
+        axum::http::Method::GET | axum::http::Method::HEAD
+    );
+    let Some(path) =
+        path.filter(|path| path.starts_with("/api/v1/") && !read && !body.is_end_stream())
     else {
         // Nothing to receive, or no handler that reads it.
         return Ok((body, None));
@@ -1859,31 +1909,26 @@ async fn submit_evidence_transition<S: Store + 'static>(
 
 async fn get_passport_projection<S: Store>(
     State(state): State<ConsumerAppState<S>>,
+    axum::Extension(admission): axum::Extension<Admission>,
     token: BearerToken,
     ApiPath(subject): ApiPath<String>,
     ApiQuery(query): ApiQuery<PassportProjectionQuery>,
 ) -> Result<Response, ApiError> {
     let mut profile = ratahq_telemetry::Timing::api("passport-handler");
-    let prepared = {
-        let (read, now) = state.read_for_authorized_now()?;
-        read.prepare_passport_read(token.expose_to_service(), query.into_request(subject), now)
-            .map_err(map_protected_error)?
-    };
-
-    profile.mark("prepare");
     // Only authorized reads take a page slot, and they hold it through serialization so the
     // `MAX_CONCURRENT_PASSPORT_READS` arithmetic covers every in-process copy of the page.
     // A clone follows blocking computation through cancellation of this handler.
-    let page_slot = Arc::new(
-        tokio::time::timeout(
-            state.lock_wait,
-            Arc::clone(&state.passport_reads).acquire_owned(),
+    // When every slot stays busy for the whole wait, the refusal says when to retry.
+    let (prepared, page_slot) = state
+        .in_turn(
+            &state.passport_reads,
+            Some(state.lock_wait),
+            &admission,
+            &token,
+            query.into_request(subject),
+            ReadAuthority::prepare_passport_read,
         )
-        .await
-        // Every slot stayed busy for the whole wait: a load signal, so tell the client when to retry.
-        .map_err(|_| ApiError::DependencyRetryable)?
-        .map_err(|_| ApiError::DependencyUnavailable)?,
-    );
+        .await?;
 
     profile.mark("page-slot");
     let fetched = prepared.fetch_with_guard(page_slot.clone());
@@ -2087,6 +2132,7 @@ pub struct ReliabilityDerivationApiRequest {
 
 async fn derive_passport_reliability<S: Store + Clone>(
     State(state): State<ConsumerAppState<S>>,
+    axum::Extension(admission): axum::Extension<Admission>,
     token: BearerToken,
     StrictJson(request): StrictJson<ReliabilityDerivationApiRequest>,
 ) -> Result<Json<ratahq_service::ReliabilitySnapshot>, ApiError> {
@@ -2095,11 +2141,16 @@ async fn derive_passport_reliability<S: Store + Clone>(
         declarations: request.declarations,
         mapping_hops: request.mapping_hops,
     };
-    let prepared = {
-        let (read, now) = state.read_for_authorized_now()?;
-        read.prepare_passport_reliability_derivation(token.expose_to_service(), serving, now)
-            .map_err(map_protected_error)?
-    };
+    let (prepared, _turn) = state
+        .in_turn(
+            &state.trust_reads,
+            None,
+            &admission,
+            &token,
+            serving,
+            ReadAuthority::prepare_passport_reliability_derivation,
+        )
+        .await?;
     let fetched = prepared.fetch().await;
     let (read, now) = state.read_for_authorized_now()?;
     read.finalize_passport_reliability_authorization(fetched, now)
@@ -2120,6 +2171,7 @@ pub struct RoomModerationProjectionApiRequest {
 
 async fn project_passport_room_moderation<S: Store + Clone>(
     State(state): State<ConsumerAppState<S>>,
+    axum::Extension(admission): axum::Extension<Admission>,
     token: BearerToken,
     StrictJson(request): StrictJson<RoomModerationProjectionApiRequest>,
 ) -> Result<Json<ratahq_service::RoomModerationProjection>, ApiError> {
@@ -2128,11 +2180,16 @@ async fn project_passport_room_moderation<S: Store + Clone>(
         grouping: request.grouping,
         input: request.input,
     };
-    let prepared = {
-        let (read, now) = state.read_for_authorized_now()?;
-        read.prepare_room_moderation_projection(token.expose_to_service(), serving, now)
-            .map_err(map_protected_error)?
-    };
+    let (prepared, _turn) = state
+        .in_turn(
+            &state.trust_reads,
+            None,
+            &admission,
+            &token,
+            serving,
+            ReadAuthority::prepare_room_moderation_projection,
+        )
+        .await?;
     let fetched = prepared.fetch().await;
     let (read, now) = state.read_for_authorized_now()?;
     read.finalize_room_moderation_authorization(fetched, now)
@@ -2150,11 +2207,12 @@ pub struct TrustOpinionResponse {
 
 async fn get_trust_opinion<S: Store + Clone>(
     State(state): State<ConsumerAppState<S>>,
+    axum::Extension(admission): axum::Extension<Admission>,
     token: BearerToken,
     StrictJson(request): StrictJson<ratahq_service::TrustOpinionRequest>,
 ) -> Result<Json<TrustOpinionResponse>, ApiError> {
     let view = request.view.into();
-    let result = evaluate_trust_opinion(&state, &token, request).await;
+    let result = evaluate_trust_opinion(&state, &admission, &token, request).await;
     let outcome = match &result {
         Ok(answer) if answer.abstentions.is_empty() => {
             Some(telemetry::TrustOpinionOutcome::Computed)
@@ -2173,14 +2231,20 @@ async fn get_trust_opinion<S: Store + Clone>(
 
 async fn evaluate_trust_opinion<S: Store + Clone>(
     state: &ConsumerAppState<S>,
+    admission: &Admission,
     token: &BearerToken,
     request: ratahq_service::TrustOpinionRequest,
 ) -> Result<ratahq_service::TrustOpinionAnswer, ApiError> {
-    let prepared = {
-        let (read, now) = state.read_for_authorized_now()?;
-        read.prepare_trust_opinion(token.expose_to_service(), request, now)
-            .map_err(map_protected_error)?
-    };
+    let (prepared, _turn) = state
+        .in_turn(
+            &state.trust_reads,
+            None,
+            admission,
+            token,
+            request,
+            ReadAuthority::prepare_trust_opinion,
+        )
+        .await?;
     let fetched = prepared.fetch().await;
     let (read, now) = state.read_for_authorized_now()?;
     read.finalize_trust_opinion(fetched, now)

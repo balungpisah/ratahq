@@ -301,7 +301,7 @@ boundaries:
   `AreaGraph<Interval64>` per (tenant, application, context, release digest, decay
   bucket, tenant journal head, latest record expiry reached, non-admitted sources) is built
   in its own task on the trust compute pool (two slots, separate from the passport pool and shared
-  with reliability derivations and room projections, of which the API admits eight at once; the tenant cut is opened
+  with reliability derivations and room projections, and the API gives the three together eight turns; the tenant cut is opened
   single-flight while holding a slot), single flight per key, in a cache of
   `trust_area_cache_entries` areas (default 8, at most 256); a newer bucket, head or
   expiry evicts older entries of its scope, and a full cache evicts the least recently used area
