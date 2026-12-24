@@ -2519,7 +2519,7 @@ impl<S: Store> PersistedService<S> {
     /// before the bounded row read, then every row, the set, the tokens and the contribution
     /// chain head (`load_authority`). Any refusal installs and publishes nothing: starting
     /// empty because durable state looked wrong would silently discard every registered
-    /// application and free every tombstoned identifier for reuse, which is the one outcome the
+    /// application and free every identifier for reuse, which is the one outcome the
     /// registry contract calls release-blocking.
     pub async fn start(config: ServiceConfig, store: S) -> Result<Self, ServiceError> {
         let operator = config.operator.clone();

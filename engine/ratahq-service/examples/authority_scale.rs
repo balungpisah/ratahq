@@ -109,7 +109,6 @@ fn genesis_plan() -> Result<GenesisRegistryPlan, Box<dyn Error>> {
         effective_policy_version: PolicyVersion(1),
         lifecycle_state: ApplicationLifecycleState::Proposed,
         credential_references: BTreeSet::from([credential.clone()]),
-        predecessor: None,
     })?;
     Ok(GenesisRegistryPlan::new(
         GenesisDeploymentId::new("deployment-scale-bench")?,

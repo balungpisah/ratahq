@@ -807,7 +807,7 @@ export function OperatorApp() {
                   <p className="field-description">
                     Access can be renewed for one more year in its last 60 days. The operator&apos;s
                     own access is renewed on the server. A suspended application keeps its keys and
-                    its end date, but cannot be renewed until it is reactivated.
+                    its end date: renew it before that date, because ended access does not come back.
                   </p>
                   {clients.map((client) => {
                     const clientId = String(client.client_id);

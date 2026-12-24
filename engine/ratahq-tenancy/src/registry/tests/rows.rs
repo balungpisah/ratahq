@@ -1,20 +1,6 @@
 use ratahq_state::RowChange;
 
 use super::*;
-use crate::credential::CredentialEpochRecordWire;
-
-fn rotation(application: &str, reference: &str, at: u64) -> MintRequest {
-    MintRequest {
-        application: app(application),
-        environment: Environment::Production,
-        reference: cred(reference),
-        created_at: UnixSeconds(at),
-        expires_at: None,
-        rotation_window: Some(
-            RotationWindow::declare(UnixSeconds(at), UnixSeconds(at + 5_000)).unwrap(),
-        ),
-    }
-}
 
 fn walk(
     registry: &mut ApplicationRegistry,
@@ -32,10 +18,9 @@ fn walk(
     }
 }
 
-/// A fixed registry exercising every stored collection: several tenants (two singletons, one of
-/// them spent by a tombstone), applications in every lifecycle state, rotated, compromised and
-/// revoked credential epochs, a reactivation epoch, tombstones, a successor, a staging
-/// application and a completed genesis.
+/// A fixed registry exercising every stored collection: several tenants (two of them singletons),
+/// applications in every lifecycle state, one of them reactivated, a staging application whose
+/// credential expires, and a completed genesis.
 fn generated_registry() -> ApplicationRegistry {
     use ApplicationLifecycleState as State;
     let mut registry = registry_after_genesis();
@@ -52,11 +37,8 @@ fn generated_registry() -> ApplicationRegistry {
         ("app-proposed", "tenant-alpha"),
         ("app-review", "tenant-alpha"),
         ("app-active", "tenant-alpha"),
-        ("app-restricted", "tenant-alpha"),
         ("app-suspended", "tenant-alpha"),
         ("app-reactivated", "tenant-beta"),
-        ("app-decommissioning", "tenant-beta"),
-        ("app-tombstoned", "tenant-alpha"),
         ("app-solo-a", "tenant-solo-a"),
         ("app-solo-b", "tenant-solo-b"),
     ] {
@@ -71,7 +53,7 @@ fn generated_registry() -> ApplicationRegistry {
     }
     registry
         .register_application(RegisterApplication {
-            record: record_with("app-staging", "tenant-gamma", Environment::Staging, None),
+            record: record_with("app-staging", "tenant-gamma", Environment::Staging),
             attempt: attempt("attempt-app-staging"),
             credential: cred("cred-app-staging"),
             credential_expires_at: Some(UnixSeconds(90_000)),
@@ -104,12 +86,6 @@ fn generated_registry() -> ApplicationRegistry {
     );
     walk(
         &mut registry,
-        "app-restricted",
-        &[State::InReview, State::Active, State::Restricted],
-        3_000,
-    );
-    walk(
-        &mut registry,
         "app-suspended",
         &[State::InReview, State::Active, State::Suspended],
         3_000,
@@ -117,29 +93,12 @@ fn generated_registry() -> ApplicationRegistry {
     walk(
         &mut registry,
         "app-reactivated",
-        &[State::InReview, State::Active, State::Suspended],
-        3_000,
-    );
-    registry
-        .transition(TransitionApplication {
-            application: app("app-reactivated"),
-            to: State::Restricted,
-            reason: TransitionReason::new("reviewed").unwrap(),
-            approvals: two_approvals(),
-            actor_role: ADMIN,
-            now: UnixSeconds(3_100),
-        })
-        .unwrap();
-    walk(
-        &mut registry,
-        "app-decommissioning",
-        &[State::InReview, State::Decommissioning],
-        3_000,
-    );
-    walk(
-        &mut registry,
-        "app-tombstoned",
-        &[State::Decommissioning, State::Tombstoned],
+        &[
+            State::InReview,
+            State::Active,
+            State::Suspended,
+            State::Active,
+        ],
         3_000,
     );
     walk(
@@ -148,54 +107,7 @@ fn generated_registry() -> ApplicationRegistry {
         &[State::InReview, State::Active],
         3_000,
     );
-    walk(
-        &mut registry,
-        "app-solo-b",
-        &[State::Decommissioning, State::Tombstoned],
-        3_000,
-    );
     walk(&mut registry, "app-staging", &[State::InReview], 3_000);
-
-    // Rotations: epoch 1 rotates out twice over, then the middle epoch is compromised.
-    registry
-        .credentials
-        .mint(rotation("app-active", "cred-app-active-2", 4_000))
-        .unwrap();
-    registry
-        .credentials
-        .mint(rotation("app-active", "cred-app-active-3", 4_100))
-        .unwrap();
-    registry
-        .credentials
-        .record_compromise(&app("app-active"), CredentialEpoch(2))
-        .unwrap();
-    registry
-        .credentials
-        .mint(rotation("app-restricted", "cred-app-restricted-2", 4_000))
-        .unwrap();
-    registry
-        .credentials
-        .revoke(&app("app-restricted"), CredentialEpoch(1))
-        .unwrap();
-
-    registry
-        .register_successor(
-            app("app-tombstoned"),
-            RegisterApplication {
-                record: record_with(
-                    "app-successor",
-                    "tenant-beta",
-                    Environment::Production,
-                    Some(app("app-tombstoned")),
-                ),
-                attempt: attempt("attempt-app-successor"),
-                credential: cred("cred-app-successor"),
-                credential_expires_at: None,
-                now: UnixSeconds(5_000),
-                actor_role: ADMIN,
-            },
-        )
-        .unwrap();
     registry
 }
 
@@ -285,8 +197,7 @@ fn rows_then_loader_equals_restore() {
             APPLICATION_ROWS,
             LIFECYCLE_ROWS,
             LIFECYCLE_TRANSITION_ROWS,
-            CREDENTIAL_EPOCH_ROWS,
-            TOMBSTONE_ROWS,
+            CREDENTIAL_ROWS,
             ATTEMPT_ROWS,
             SINGLETON_ROWS,
         ])
@@ -317,16 +228,12 @@ fn the_row_tenant_is_the_owning_tenant_where_there_is_exactly_one() {
     };
     let alpha = Some("tenant-alpha".to_owned());
     assert_eq!(tenant_of(APPLICATION_ROWS, "app-active"), alpha);
-    assert_eq!(tenant_of(LIFECYCLE_ROWS, "app-tombstoned"), alpha);
+    assert_eq!(tenant_of(LIFECYCLE_ROWS, "app-suspended"), alpha);
     assert_eq!(
-        tenant_of(LIFECYCLE_TRANSITION_ROWS, "app-tombstoned|0000000001"),
+        tenant_of(LIFECYCLE_TRANSITION_ROWS, "app-suspended|0000000001"),
         alpha
     );
-    assert_eq!(
-        tenant_of(CREDENTIAL_EPOCH_ROWS, "app-active|0000000003"),
-        alpha
-    );
-    assert_eq!(tenant_of(TOMBSTONE_ROWS, "app-tombstoned"), alpha);
+    assert_eq!(tenant_of(CREDENTIAL_ROWS, "app-active"), alpha);
     assert_eq!(
         tenant_of(SINGLETON_ROWS, "tenant-solo-b"),
         Some("tenant-solo-b".to_owned())
@@ -357,14 +264,11 @@ impl Rng {
     }
 }
 
-const STATES: [ApplicationLifecycleState; 7] = [
+const STATES: [ApplicationLifecycleState; 4] = [
     ApplicationLifecycleState::Proposed,
     ApplicationLifecycleState::InReview,
     ApplicationLifecycleState::Active,
-    ApplicationLifecycleState::Restricted,
     ApplicationLifecycleState::Suspended,
-    ApplicationLifecycleState::Decommissioning,
-    ApplicationLifecycleState::Tombstoned,
 ];
 
 /// A registry driven by random commands, with a row set maintained only from change sets.
@@ -425,14 +329,6 @@ impl RowModel {
         format!("app-{}", self.rng.below(24))
     }
 
-    fn live_applications(&self) -> Vec<ApplicationId> {
-        self.registry
-            .applications
-            .sorted_iter()
-            .map(|(id, _)| id.clone())
-            .collect()
-    }
-
     fn step(&mut self) {
         self.now += 1;
         let now = self.now;
@@ -457,40 +353,14 @@ impl RowModel {
                 (
                     "register-application",
                     self.registry
-                        .register_application(registration(
-                            &application,
-                            &owner,
-                            &credential,
-                            &attempt_name,
-                        ))
+                        .register_application(RegisterApplication {
+                            credential_expires_at: Some(UnixSeconds(now + 5_000)),
+                            ..registration(&application, &owner, &credential, &attempt_name)
+                        })
                         .map(|_| ()),
                 )
             }
-            3 => {
-                let predecessor = self.pick_application();
-                let successor = self.pick_application();
-                let owner = format!("tenant-{}", self.rng.below(12));
-                let request = RegisterApplication {
-                    record: record_with(
-                        &successor,
-                        &owner,
-                        Environment::Production,
-                        Some(app(&predecessor)),
-                    ),
-                    attempt: attempt(&format!("attempt-{}", self.rng.below(40))),
-                    credential: cred(&format!("cred-{}", self.rng.below(60))),
-                    credential_expires_at: None,
-                    now: UnixSeconds(now),
-                    actor_role: ADMIN,
-                };
-                (
-                    "register-successor",
-                    self.registry
-                        .register_successor(app(&predecessor), request)
-                        .map(|_| ()),
-                )
-            }
-            4..=7 => {
+            3..=7 => {
                 let application = self.pick_application();
                 let from = self.registry.lifecycle_state(&app(&application));
                 // Mostly a permitted edge from where the application is, so every edge is
@@ -526,73 +396,14 @@ impl RowModel {
                 }
                 ("transition", outcome)
             }
-            8 => {
-                let live = self.live_applications();
-                let application = live[self.rng.below(live.len())].clone();
-                if self
-                    .registry
-                    .credentials
-                    .active_epoch(&application)
-                    .is_some()
-                {
-                    let reference = format!("cred-{}", self.rng.below(60));
-                    (
-                        "rotate",
-                        self.registry
-                            .credentials
-                            .mint(MintRequest {
-                                application,
-                                environment: Environment::Production,
-                                reference: cred(&reference),
-                                created_at: UnixSeconds(now),
-                                expires_at: None,
-                                rotation_window: Some(
-                                    RotationWindow::declare(
-                                        UnixSeconds(now),
-                                        UnixSeconds(now + 1_000),
-                                    )
-                                    .unwrap(),
-                                ),
-                            })
-                            .map(|_| ()),
-                    )
-                } else {
-                    ("rotate", Err(TenancyError::RotationWindowNotDeclared))
-                }
-            }
             _ => {
-                let live = self.live_applications();
-                let application = live[self.rng.below(live.len())].clone();
-                let epoch = CredentialEpoch(1 + self.rng.below(4) as u32);
-                let suspended = self.registry.lifecycle_state(&application)
-                    == Some(ApplicationLifecycleState::Suspended);
-                let serving_last = self
-                    .registry
-                    .credentials
-                    .active_epoch(&application)
-                    .is_some_and(|active| active.epoch() == epoch)
-                    && self
-                        .registry
-                        .lifecycle_state(&application)
-                        .is_some_and(ApplicationLifecycleState::serves_ordinary_traffic);
-                // Revoking a serving application's only active epoch is a ledger operation the
-                // registry never performs; keep the state restorable.
-                if serving_last && !suspended {
-                    ("revoke", Err(TenancyError::RotationWindowNotDeclared))
-                } else if self.rng.below(2) == 0 {
-                    (
-                        "revoke",
-                        self.registry.credentials.revoke(&application, epoch),
-                    )
-                } else {
-                    (
-                        "compromise",
-                        self.registry
-                            .credentials
-                            .record_compromise(&application, epoch)
-                            .map(|_| ()),
-                    )
-                }
+                let application = app(&self.pick_application());
+                let until = UnixSeconds(now + 1 + self.rng.below(5_000) as u64);
+                (
+                    "renew",
+                    self.registry
+                        .renew_credential(&application, UnixSeconds(now), until),
+                )
             }
         };
         if outcome.is_ok() {
@@ -619,11 +430,8 @@ fn base_rows_plus_the_change_set_equal_the_new_rows_over_a_long_random_command_s
     for kind in [
         "register-tenant",
         "register-application",
-        "register-successor",
         "transition",
-        "rotate",
-        "revoke",
-        "compromise",
+        "renew",
     ] {
         assert!(
             succeeded.get(kind).copied().unwrap_or_default() > 0,
@@ -747,17 +555,17 @@ fn the_loader_refuses_a_missing_transition_ordinal() {
 #[test]
 fn the_loader_refuses_a_transition_beyond_the_lifecycle_count() {
     let mut rows = generated_rows();
-    let lifecycle = row_mut(&mut rows, LIFECYCLE_ROWS, "app-restricted");
+    let lifecycle = row_mut(&mut rows, LIFECYCLE_ROWS, "app-suspended");
     edit_value(lifecycle, |value| value["transition_count"] = 2.into());
     let detail = load_error(&rows);
     assert!(detail.contains("lies beyond"), "{detail}");
 }
 
 #[test]
-fn the_loader_refuses_an_epoch_row_for_an_unknown_application() {
+fn the_loader_refuses_a_credential_row_for_an_unknown_application() {
     let mut rows = generated_rows();
-    let mut ghost = row_mut(&mut rows, CREDENTIAL_EPOCH_ROWS, "app-proposed|0000000001").clone();
-    ghost.key = "app-ghost|0000000001".to_owned();
+    let mut ghost = row_mut(&mut rows, CREDENTIAL_ROWS, "app-proposed").clone();
+    ghost.key = "app-ghost".to_owned();
     ghost.tenant = None;
     edit_value(&mut ghost, |value| {
         value["application"] = "app-ghost".into();
@@ -769,22 +577,12 @@ fn the_loader_refuses_an_epoch_row_for_an_unknown_application() {
 }
 
 #[test]
-fn the_loader_refuses_two_active_epochs() {
-    let mut rows = generated_rows();
-    let epoch = row_mut(&mut rows, CREDENTIAL_EPOCH_ROWS, "app-active|0000000001");
-    edit_value(epoch, |value| {
-        value["state"] = "active".into();
-        value["rotation_window"] = serde_json::Value::Null;
-    });
-    let detail = load_error(&rows);
-    assert!(detail.contains("2 active credential epochs"), "{detail}");
-}
-
-#[test]
 fn the_loader_refuses_a_credential_reference_owned_twice() {
     let mut rows = generated_rows();
-    let epoch = row_mut(&mut rows, CREDENTIAL_EPOCH_ROWS, "app-proposed|0000000001");
-    edit_value(epoch, |value| value["reference"] = "cred-app-review".into());
+    let credential = row_mut(&mut rows, CREDENTIAL_ROWS, "app-proposed");
+    edit_value(credential, |value| {
+        value["reference"] = "cred-app-review".into()
+    });
     let detail = load_error(&rows);
     assert!(detail.contains("exactly one owner"), "{detail}");
 }
@@ -828,7 +626,9 @@ fn the_loader_refuses_malformed_row_sets() {
     {
         row.tenant = Some("tenant-beta".to_owned());
     }
-    row_mut(&mut wrong_owner, LIFECYCLE_ROWS, "app-active").tenant = Some("tenant-beta".to_owned());
+    for collection in [LIFECYCLE_ROWS, CREDENTIAL_ROWS] {
+        row_mut(&mut wrong_owner, collection, "app-active").tenant = Some("tenant-beta".to_owned());
+    }
     assert!(load_error(&wrong_owner).contains("belongs to"));
 
     let mut non_canonical = rows.clone();
@@ -879,29 +679,67 @@ fn the_loader_refuses_malformed_row_sets() {
     assert!(load_error(&replayed_out_of_order).contains("cannot replay"));
 }
 
-// -- no hidden bound -------------------------------------------------------------
+/// Rows of the removed states, fields and collections are refused, never read as something else.
+#[test]
+fn the_loader_refuses_removed_states_fields_and_collections() {
+    let rows = generated_rows();
+    let refused = |collection: &str, key: &str, edit: &dyn Fn(&mut serde_json::Value)| {
+        let mut rows = rows.clone();
+        edit_value(row_mut(&mut rows, collection, key), edit);
+        load_error(&rows)
+    };
 
-fn epoch_record(
-    application: &str,
-    epoch: u32,
-    state: CredentialEpochState,
-    created_at: u64,
-) -> crate::credential::CredentialEpochRecord {
-    crate::credential::CredentialEpochRecord::try_from(CredentialEpochRecordWire {
-        application: app(application),
-        environment: Environment::Production,
-        epoch: CredentialEpoch(epoch),
-        reference: cred(&format!("cred-{application}-{epoch}")),
-        state,
-        created_at: UnixSeconds(created_at),
-        expires_at: None,
-        rotation_window: None,
-    })
-    .unwrap()
+    for state in ["restricted", "decommissioning", "tombstoned"] {
+        for detail in [
+            refused(APPLICATION_ROWS, "app-active", &|value| {
+                value["lifecycle_state"] = state.into();
+            }),
+            refused(LIFECYCLE_ROWS, "app-active", &|value| {
+                value["current"] = state.into();
+            }),
+            refused(
+                LIFECYCLE_TRANSITION_ROWS,
+                "app-active|0000000001",
+                &|value| {
+                    value["to"] = state.into();
+                },
+            ),
+        ] {
+            assert!(
+                detail.contains("does not decode") && detail.contains(state),
+                "{detail}"
+            );
+        }
+    }
+    for (collection, key, field, value) in [
+        (APPLICATION_ROWS, "app-active", "predecessor", "app-review"),
+        (CREDENTIAL_ROWS, "app-active", "state", "revoked"),
+        (CREDENTIAL_ROWS, "app-active", "rotation_window", "any"),
+        (SINGLETON_ROWS, "tenant-solo-a", "ever_owned", "app-solo-a"),
+    ] {
+        let detail = refused(collection, key, &|row| row[field] = value.into());
+        assert!(
+            detail.contains("unknown field") && detail.contains(field),
+            "{detail}"
+        );
+    }
+    for collection in ["tenancy/tombstone", "tenancy/credential-epoch"] {
+        let mut rows = rows.clone();
+        rows.push(RowChange {
+            collection,
+            key: "app-active".to_owned(),
+            tenant: Some("tenant-alpha".to_owned()),
+            value: Some(b"{}".to_vec()),
+        });
+        let detail = load_error(&rows);
+        assert!(detail.contains("does not belong"), "{detail}");
+    }
 }
 
+// -- no hidden bound -------------------------------------------------------------
+
 /// The removed ceilings (10,000 tenants; 4,096 application identifiers, attempts and ledger
-/// applications; 256 epochs per application; 1,024 transitions per history) sized the legacy
+/// applications; 1,024 transitions per history) sized the legacy
 /// sealed blob. A registry past every one of them, built by writing its collections directly,
 /// exports and loads through rows.
 #[test]
@@ -923,34 +761,25 @@ fn the_row_loader_has_no_hidden_bound() {
         registry
             .histories
             .insert(app(&name), LifecycleHistory::new(app(&name)));
-        registry.credentials.insert_beyond_the_bounds(epoch_record(
-            &name,
-            1,
-            CredentialEpochState::Active,
-            2_000,
-        ));
+        registry
+            .credentials
+            .bind(
+                ApplicationCredentialWire {
+                    application: app(&name),
+                    environment: Environment::Production,
+                    reference: cred(&format!("cred-{name}")),
+                    created_at: UnixSeconds(2_000),
+                    expires_at: None,
+                }
+                .try_into()
+                .unwrap(),
+            )
+            .unwrap();
         registry.attempts.insert(
             attempt(&format!("bulk-attempt-{index}")),
             "digest".to_owned(),
         );
     }
-
-    // One application rotated past the per-application epoch bound.
-    let rotated = "bulk-app-0";
-    for epoch in 1..=256_u32 {
-        registry.credentials.insert_beyond_the_bounds(epoch_record(
-            rotated,
-            epoch,
-            CredentialEpochState::Revoked,
-            2_000,
-        ));
-    }
-    registry.credentials.insert_beyond_the_bounds(epoch_record(
-        rotated,
-        257,
-        CredentialEpochState::Active,
-        2_000,
-    ));
 
     // One application whose history runs past the transition bound.
     let busy = "bulk-app-1";
@@ -960,7 +789,7 @@ fn the_row_loader_has_no_hidden_bound() {
     while history.transitions().len() <= 1_024 {
         let to = match from {
             State::Proposed => State::InReview,
-            State::Active => State::Restricted,
+            State::Active => State::Suspended,
             _ => State::Active,
         };
         history
@@ -987,8 +816,7 @@ fn the_row_loader_has_no_hidden_bound() {
     assert!(registry.tenant_count() > 10_000);
     assert!(registry.application_count() > 4_096);
     assert!(registry.attempts.len() > 4_096);
-    assert!(registry.credentials.application_count() > 4_096);
-    assert!(registry.credentials.epochs(&app(rotated)).count() > 256);
+    assert!(registry.credentials.sorted_iter().count() > 4_096);
     assert!(
         registry
             .histories

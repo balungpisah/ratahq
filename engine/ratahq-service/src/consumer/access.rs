@@ -126,23 +126,22 @@ impl ReadCore {
             .registry()
             .resolve_application(&credential, environment, UnixSeconds(now))?
         {
-            ResolutionOutcome::Resolved(context) | ResolutionOutcome::Restricted(context)
+            ResolutionOutcome::Resolved(context)
                 if context.application().as_str() == registration.application_id
                     && context.owning_tenant().as_str() == registration.tenant_id =>
             {
                 Ok(())
             }
-            ResolutionOutcome::Resolved(_) | ResolutionOutcome::Restricted(_) => consumer_refusal(
+            ResolutionOutcome::Resolved(_) => consumer_refusal(
                 "application-context-mismatch",
                 "registry ownership differs from workload authority",
             ),
-            ResolutionOutcome::NotYetServing { .. }
-            | ResolutionOutcome::Suspended { .. }
-            | ResolutionOutcome::Retiring { .. }
-            | ResolutionOutcome::Tombstoned { .. } => consumer_refusal(
-                "application-not-active",
-                "registered application is not serving",
-            ),
+            ResolutionOutcome::NotYetServing { .. } | ResolutionOutcome::Suspended { .. } => {
+                consumer_refusal(
+                    "application-not-active",
+                    "registered application is not serving",
+                )
+            }
         }
     }
 }

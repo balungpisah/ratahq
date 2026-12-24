@@ -321,8 +321,7 @@ fn known_collection(collection: &str) -> Option<&'static str> {
         tenancy::APPLICATION_ROWS,
         tenancy::LIFECYCLE_ROWS,
         tenancy::LIFECYCLE_TRANSITION_ROWS,
-        tenancy::CREDENTIAL_EPOCH_ROWS,
-        tenancy::TOMBSTONE_ROWS,
+        tenancy::CREDENTIAL_ROWS,
         tenancy::ATTEMPT_ROWS,
         tenancy::SINGLETON_ROWS,
     ];

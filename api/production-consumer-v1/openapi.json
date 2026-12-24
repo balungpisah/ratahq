@@ -5771,7 +5771,7 @@
         }
       },
       "ApplicationLifecycleOperation": {
-        "description": "Application state after a suspension or reactivation",
+        "description": "Application state after a suspension or reactivation. The access term keeps running while the application is suspended: renew it with the `renew-access` client lifecycle action before it ends, because access that has ended is not renewed, also not after reactivation.",
         "content": {
           "application/json": {
             "schema": {

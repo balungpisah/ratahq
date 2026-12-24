@@ -211,7 +211,7 @@ async fn real_identity_and_tenancy_capture_prove_base_presence_in_both_direction
     registry_live
         .transition(TransitionApplication {
             application: ApplicationId::new(CONSUMER_APPLICATION).unwrap(),
-            to: ApplicationLifecycleState::Decommissioning,
+            to: ApplicationLifecycleState::Suspended,
             reason: TransitionReason::new("capture-presence").unwrap(),
             approvals: RecordedApprovals::none(),
             actor_role: RegistryRole::TenantApplicationAdministrator,

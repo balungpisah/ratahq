@@ -86,7 +86,6 @@ fn application_wire(application: &str, tenant: &str, credential: &str) -> Applic
         effective_policy_version: PolicyVersion(1),
         lifecycle_state: ApplicationLifecycleState::Proposed,
         credential_references: BTreeSet::from([CredentialReference::new(credential).unwrap()]),
-        predecessor: None,
     }
 }
 
@@ -646,6 +645,21 @@ async fn management_lifecycle_rotates_and_revokes_durably() {
                 claim_command("revoked-token", "claim-revoked-token", &subject),
                 NOW
             )
+            .await,
+        Err(ServiceError::ClientAuth(_))
+    ));
+    let disabled_assertion = jwt(CONSUMER_CLIENT, "consumer-key-v2", 13, "key-after-disable");
+    assert!(matches!(
+        service
+            .commit(|service| service.exchange_client_assertion(
+                ClientAssertionRequest {
+                    client_id: CONSUMER_CLIENT,
+                    client_assertion_type: CLIENT_ASSERTION_TYPE,
+                    client_assertion: &disabled_assertion,
+                },
+                TokenEntropy::from_csprng([75; 32]).unwrap(),
+                NOW,
+            ))
             .await,
         Err(ServiceError::ClientAuth(_))
     ));
@@ -4429,7 +4443,8 @@ async fn a_products_access_is_renewed_before_it_ends() {
     applicant_at(&mut service, "renew-applicant-after", 110, after).await;
 }
 
-/// Access that has ended or was disabled is not brought back by a renewal.
+/// Access that has ended or was disabled is not brought back by a renewal, nor by reactivating
+/// an application whose access ended while it was suspended.
 #[tokio::test]
 async fn ended_or_disabled_access_is_not_renewed() {
     const DAY: u64 = 24 * 60 * 60;
@@ -4503,6 +4518,18 @@ async fn ended_or_disabled_access_is_not_renewed() {
         )
         .await
         .unwrap();
+    service
+        .manage_application_lifecycle(
+            &manager,
+            application_command(
+                "renew-ended-suspend",
+                APPLICANT_APPLICATION,
+                ApplicationLifecycleAction::Suspend,
+            ),
+            NOW,
+        )
+        .await
+        .unwrap();
     let ended = NOW + 365 * DAY;
     let manager = token_at(
         &mut service,
@@ -4514,24 +4541,44 @@ async fn ended_or_disabled_access_is_not_renewed() {
         ended,
     )
     .await;
-    let mut renew = lifecycle_command("renew-ended", ClientLifecycleAction::RenewAccess);
-    renew.client_id = APPLICANT_CLIENT.to_owned();
-    renew.created_at_unix_seconds = ended;
-    assert!(matches!(
-        service
-            .manage_client_lifecycle(&manager, renew, ended)
-            .await,
-        Err(ServiceError::ConsumerRefused {
-            code: "access-renewal-refused",
-            ..
-        })
-    ));
+    let renew = |key: &str| {
+        let mut command = lifecycle_command(key, ClientLifecycleAction::RenewAccess);
+        command.client_id = APPLICANT_CLIENT.to_owned();
+        command.created_at_unix_seconds = ended;
+        command
+    };
+    assert_eq!(
+        refusal_code(
+            service
+                .manage_client_lifecycle(&manager, renew("renew-ended-suspended"), ended)
+                .await
+        ),
+        "access-renewal-refused"
+    );
+    let mut reactivate = application_command(
+        "renew-ended-reactivate",
+        APPLICANT_APPLICATION,
+        ApplicationLifecycleAction::Reactivate,
+    );
+    reactivate.created_at_unix_seconds = ended;
+    service
+        .manage_application_lifecycle(&manager, reactivate, ended)
+        .await
+        .unwrap();
+    assert_eq!(
+        refusal_code(
+            service
+                .manage_client_lifecycle(&manager, renew("renew-ended"), ended)
+                .await
+        ),
+        "access-renewal-refused"
+    );
 }
 
-/// A suspended application is not renewed, like disabled access, and nobody is asked to. Its end
-/// does not move, so once it is reactivated in time the same renewal succeeds.
+/// Access that ends is never brought back, so a suspended application keeps its renewal warning
+/// and can be renewed before the end. The renewal does not reactivate it.
 #[tokio::test]
-async fn a_suspended_applications_access_is_renewed_only_after_reactivation() {
+async fn a_suspended_applications_access_can_be_renewed_before_it_ends() {
     const DAY: u64 = 24 * 60 * 60;
     let (mut service, _) = onboarded_for(30 * DAY).await;
     let manager = token(
@@ -4568,24 +4615,49 @@ async fn a_suspended_applications_access_is_renewed_only_after_reactivation() {
         )
         .await
         .unwrap();
-    let mut renew = lifecycle_command("renew-suspended", ClientLifecycleAction::RenewAccess);
-    renew.created_at_unix_seconds = NOW;
-    assert!(matches!(
-        service
-            .manage_client_lifecycle(&manager, renew.clone(), NOW)
-            .await,
-        Err(ServiceError::ConsumerRefused {
-            code: "access-renewal-refused",
-            ..
-        })
-    ));
     let suspended = row(&service);
-    assert!(!suspended.renewal_due);
+    assert!(suspended.renewal_due);
     assert_eq!(
         suspended.access_ends_at_unix_seconds,
         before.access_ends_at_unix_seconds
     );
 
+    let mut renew = lifecycle_command("renew-suspended", ClientLifecycleAction::RenewAccess);
+    renew.created_at_unix_seconds = NOW;
+    let renewed = service
+        .manage_client_lifecycle(&manager, renew, NOW)
+        .await
+        .unwrap();
+    let ends_at = NOW + 365 * DAY;
+    assert_eq!(renewed.result.access_ends_at_unix_seconds, Some(ends_at));
+    let after = row(&service);
+    assert_eq!(after.access_ends_at_unix_seconds, Some(ends_at));
+    assert!(!after.renewal_due);
+    assert_eq!(
+        after.application_state,
+        ApplicationLifecycleState::Suspended
+    );
+    let assertion = jwt(
+        CONSUMER_CLIENT,
+        "consumer-key",
+        12,
+        "suspended-after-renewal",
+    );
+    assert!(
+        service
+            .commit(|service| service.exchange_client_assertion(
+                ClientAssertionRequest {
+                    client_id: CONSUMER_CLIENT,
+                    client_assertion_type: CLIENT_ASSERTION_TYPE,
+                    client_assertion: &assertion,
+                },
+                TokenEntropy::from_csprng([108; 32]).unwrap(),
+                NOW,
+            ))
+            .await
+            .is_err(),
+        "the renewed application is still suspended"
+    );
     service
         .manage_application_lifecycle(
             &manager,
@@ -4598,15 +4670,15 @@ async fn a_suspended_applications_access_is_renewed_only_after_reactivation() {
         )
         .await
         .unwrap();
-    assert!(row(&service).renewal_due);
-    let renewed = service
-        .manage_client_lifecycle(&manager, renew, NOW)
-        .await
-        .unwrap();
-    assert_eq!(
-        renewed.result.access_ends_at_unix_seconds,
-        Some(NOW + 365 * DAY)
-    );
+    token(
+        &mut service,
+        CONSUMER_CLIENT,
+        "consumer-key",
+        12,
+        "reactivated-after-renewal",
+        109,
+    )
+    .await;
 }
 
 /// The operator's own access is renewed on the server, year after year, under the rules of a

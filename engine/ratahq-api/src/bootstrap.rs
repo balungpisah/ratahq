@@ -591,7 +591,6 @@ fn application_wire(
         credential_references: BTreeSet::from([domain(CredentialReference::new(
             credential_reference,
         ))?]),
-        predecessor: None,
     })
 }
 

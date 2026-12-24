@@ -30,9 +30,10 @@ One application of the manager's tenant is suspended or reactivated at
 whenever issued, and `401 invalid-client` at the token exchange. Its keys, epochs and expiry times
 do not change, so after reactivation a token that has not expired works again. An action the current
 state does not allow gets `409 application-lifecycle-conflict`. An application that holds management
-or identity adjudication authority cannot be suspended. While it is suspended,
-`renew-access` for its client is refused with `access-renewal-refused` and `renewal_due` is false;
-the end of its access does not move, so reactivate it before that day and then renew.
+or identity adjudication authority cannot be suspended. Suspension does not stop the access term:
+`renewal_due` still turns true, and `renew-access` for its client works and leaves it suspended.
+Access that ends during the suspension is not renewed, also not after reactivation, and the
+`application_id` stays taken.
 This slice has no public events or webhooks, so it publishes no empty AsyncAPI contract.
 
 Management dispute reads require the application explicitly:
@@ -485,7 +486,7 @@ A platform supplies a record this way:
    unbound signature is `evidence-signature-refused`; a disabled client's token no longer
    authorizes at all. The key is checked once more when the write holds the tenant's ledger, so a
    key rotated or a client disabled while the write waited refuses it the same way and nothing is
-   written. Operator-configured trusted signers are used only by the offline operator tool,
+   written. An application suspended while the write waited gets `application-not-active`. Operator-configured trusted signers are used only by the offline operator tool,
    through the same intake.
 4. The envelope's signed `idempotency_key` (a transition's `idempotency_key`) is the delivery key,
    and the `Idempotency-Key` header must equal it byte for byte, otherwise `400

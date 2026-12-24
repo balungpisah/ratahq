@@ -493,7 +493,6 @@ impl RataHqService {
             credential_references: BTreeSet::from([CredentialReference::new(
                 credential_reference.clone(),
             )?]),
-            predecessor: None,
         };
         let registration = RegisteredWorkloadClient {
             client_id: client_id.clone(),

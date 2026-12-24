@@ -245,27 +245,25 @@ impl<S: EvidenceV2Store + 'static> EvidenceIntake<S> {
         submission: EvidenceRecordSubmission,
         signer: &EvidenceSigner,
     ) -> Result<EvidenceRecordReceipt, EvidencePersistenceError> {
-        self.admit_record_confirmed(tenant, submission, signer, || true)
+        self.admit_record_confirmed(tenant, submission, signer, || Ok(()))
             .await
     }
 
-    /// [`Self::admit_record`], refusing with [`EvidencePersistenceError::SignerRetired`] unless
-    /// `signer_current` still holds once the tenant's ledger is locked and open.
+    /// [`Self::admit_record`], refusing with the error of `confirm_signer`, which runs once the
+    /// tenant's ledger is locked and open.
     pub(crate) async fn admit_record_confirmed(
         &self,
         tenant: &TenantId,
         submission: EvidenceRecordSubmission,
         signer: &EvidenceSigner,
-        signer_current: impl FnOnce() -> bool,
+        confirm_signer: impl FnOnce() -> Result<(), EvidencePersistenceError>,
     ) -> Result<EvidenceRecordReceipt, EvidencePersistenceError> {
         let record = submission.record.record_ref();
         let content_digest = submission.record.content_digest().to_owned();
         let slot = self.slot(tenant);
         let mut held = slot.lock().await;
         let ledger = self.usable(&mut held, tenant).await?;
-        if !signer_current() {
-            return Err(EvidencePersistenceError::SignerRetired);
-        }
+        confirm_signer()?;
         let admitted = admit_persisted(ledger, submission, signer).await;
         if ledger.is_poisoned() {
             *held = HeldLedger::Closed;
@@ -285,7 +283,7 @@ impl<S: EvidenceV2Store + 'static> EvidenceIntake<S> {
         submission: TransitionSubmission,
         signer: &EvidenceSigner,
     ) -> Result<EvidenceTransitionReceipt, EvidencePersistenceError> {
-        self.submit_transition_confirmed(tenant, submission, signer, || true)
+        self.submit_transition_confirmed(tenant, submission, signer, || Ok(()))
             .await
     }
 
@@ -296,7 +294,7 @@ impl<S: EvidenceV2Store + 'static> EvidenceIntake<S> {
         tenant: &TenantId,
         submission: TransitionSubmission,
         signer: &EvidenceSigner,
-        signer_current: impl FnOnce() -> bool,
+        confirm_signer: impl FnOnce() -> Result<(), EvidencePersistenceError>,
     ) -> Result<EvidenceTransitionReceipt, EvidencePersistenceError> {
         let transition_id = submission.wire.content.transition_id.clone();
         let record = submission.wire.content.target.clone();
@@ -304,9 +302,7 @@ impl<S: EvidenceV2Store + 'static> EvidenceIntake<S> {
         let slot = self.slot(tenant);
         let mut held = slot.lock().await;
         let ledger = self.usable(&mut held, tenant).await?;
-        if !signer_current() {
-            return Err(EvidencePersistenceError::SignerRetired);
-        }
+        confirm_signer()?;
         let erasure = submission.wire.content.kind == TransitionKind::Erasure;
         let mut unlisted = self.removals.get().filter(|_| erasure).map(|removals| {
             let sent = Arc::clone(&ledger.store().transition_sent);
@@ -495,6 +491,7 @@ pub(crate) fn evidence_refusal(error: EvidencePersistenceError) -> ServiceError 
         | E::SignerScopeRefused
         | E::KeyEpochMismatch
         | E::SignerRetired => refused("evidence-signature-refused", error.to_string()),
+        E::ApplicationNotServing => refused("application-not-active", error.to_string()),
         E::WorkloadChannelRefused => refused("malformed-request", error.to_string()),
         E::PropagatedProvenanceRefused
         | E::UnknownAuthorityDependency

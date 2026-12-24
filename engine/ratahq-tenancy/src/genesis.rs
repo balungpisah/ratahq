@@ -234,11 +234,6 @@ impl GenesisRegistryPlan {
                 ),
             });
         }
-        if application.predecessor().is_some() {
-            return Err(TenancyError::GenesisPlanMalformed {
-                detail: "the epoch-one management application cannot have a predecessor".to_owned(),
-            });
-        }
         if application.credential_references().len() != 1
             || !application
                 .credential_references()
