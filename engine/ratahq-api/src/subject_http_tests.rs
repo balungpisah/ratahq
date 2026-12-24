@@ -138,6 +138,13 @@ async fn world_with_store(store: InMemoryStore) -> World {
 
 /// A world whose per-route start bucket is `(burst, per_second)` instead of the default.
 async fn world_configured(store: InMemoryStore, route_bucket: Option<(u32, f64)>) -> World {
+    let world = world_with_one_route(store, route_bucket).await;
+    register_route(&world, MANAGEMENT_APPLICATION).await;
+    world
+}
+
+/// The same world before the management application has a sign-in route of its own.
+async fn world_with_one_route(store: InMemoryStore, route_bucket: Option<(u32, f64)>) -> World {
     let at = now();
     let clock = Arc::new(AtomicU64::new(at));
     let mut service = initialized_service_with_store_at(at, store.clone()).await;
@@ -194,7 +201,6 @@ async fn world_configured(store: InMemoryStore, route_bucket: Option<(u32, f64)>
         manager,
     };
     register_route(&world, APP).await;
-    register_route(&world, MANAGEMENT_APPLICATION).await;
     world
 }
 

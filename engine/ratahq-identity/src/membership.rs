@@ -38,6 +38,7 @@ use crate::{
         ParticipationEpochId, PresentationAlias, ProofClass, TenantId,
     },
     person::ParticipationEpochStatus,
+    provider_route::SignInRoute,
 };
 
 /// The complete membership state set.
@@ -414,6 +415,11 @@ pub struct BindingRecord {
     pub successor: Option<BindingId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fenced_by: Option<BindingFence>,
+    /// The provider route that verified the login this binding was made from. Absent for an
+    /// application account, and for a binding stored before routes were recorded; it is never
+    /// filled in afterwards.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sign_in_route: Option<SignInRoute>,
 }
 
 /// Crate-private deserialization mirror of [`BindingRecord`] for store rehydration only. The
@@ -434,6 +440,8 @@ pub(crate) struct StoredBindingRecord {
     successor: Option<BindingId>,
     #[serde(default)]
     fenced_by: Option<BindingFence>,
+    #[serde(default)]
+    sign_in_route: Option<SignInRoute>,
 }
 
 impl StoredBindingRecord {
@@ -450,6 +458,7 @@ impl StoredBindingRecord {
             predecessor: self.predecessor,
             successor: self.successor,
             fenced_by: self.fenced_by,
+            sign_in_route: self.sign_in_route,
         }
     }
 }

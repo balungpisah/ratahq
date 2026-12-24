@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     capability::RoleCapability,
     domain::{ApplicationId, BindingId, MembershipId},
+    provider_route::SignInRoute,
 };
 
 /// How long a step-up stays usable after the provider authenticated the holder.
@@ -103,6 +104,10 @@ pub struct SubjectSessionAnchor {
     /// The session began from a recovery code (plan P4), not a provider login.
     #[serde(default)]
     pub recovery_code: bool,
+    /// The provider route the session's login was verified by. Covered by `tag`. Absent for a
+    /// recovery-code session and for a session stored before routes were recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_in_route: Option<SignInRoute>,
     pub tag: String,
 }
 
@@ -131,13 +136,15 @@ impl SubjectSessionAnchor {
             &step_up_at,
         ];
         let mut message = Vec::new();
-        // A recovery-code origin is covered too; provider-login anchors keep their v2 bytes.
-        let origin = ["recovery-code"];
-        let fields: Vec<&str> = if self.recovery_code {
-            fields.iter().copied().chain(origin).collect()
-        } else {
-            fields.to_vec()
-        };
+        // A recovery-code origin and a recorded route are covered too, each behind its own
+        // label; an anchor with neither keeps its v2 bytes.
+        let mut fields = fields.to_vec();
+        if self.recovery_code {
+            fields.push("recovery-code");
+        }
+        if let Some(used) = &self.sign_in_route {
+            fields.extend(["sign-in-route", used.route.as_str(), used.scope.as_token()]);
+        }
         for field in fields {
             message.extend_from_slice(&(field.len() as u64).to_be_bytes());
             message.extend_from_slice(field.as_bytes());
@@ -226,6 +233,9 @@ pub(crate) struct SubjectRelation {
     /// leave revoked, so a departure session can still name the account that left. `None`
     /// only for test-support capabilities of a relation with no active binding.
     pub(crate) binding: Option<BindingId>,
+    /// The provider route the session's login was verified by. `None` for a recovery-code
+    /// session and for a session stored before routes were recorded.
+    pub(crate) sign_in_route: Option<SignInRoute>,
     pub(crate) membership_epoch: u64,
 }
 
