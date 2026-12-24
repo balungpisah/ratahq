@@ -661,18 +661,7 @@ impl IdentityRegister {
             })?;
             match (assignment, merged.outcome.clone()) {
                 (SplitAssignment::RemainsWith { .. }, MergeMembershipOutcome::RemainedCurrent) => {
-                    // A relation that ended since the merge has nothing left to fence.
-                    if self
-                        .memberships
-                        .get(&merged.origin_membership)
-                        .is_none_or(|record| !record.state.is_terminal())
-                    {
-                        self.advance_epochs(
-                            cap,
-                            &merged.origin_membership,
-                            "split-advanced-epochs",
-                        )?;
-                    }
+                    self.advance_epochs(cap, &merged.origin_membership, "split-advanced-epochs")?;
                 }
                 (SplitAssignment::AssignTo { subject }, outcome) => {
                     self.restore_person_for_split(cap, subject, &case)?;
@@ -2070,6 +2059,7 @@ mod tests {
         for recorded in [true, false] {
             let mut h = register();
             let (own, other) = two_people(&mut h);
+            let earlier = invited(&mut h, &own, APP_A, 2, "sub-earlier");
             let split = merge_by_mistake(&mut h, &own, other, false);
             let redeemed = invited(&mut h, &own, APP_A, 1, "sub-invited");
             let linked = link(&mut h, "sub-invited", "sub-first");
@@ -2088,8 +2078,11 @@ mod tests {
                 session(&after, "sub-alice").class(),
                 SubjectSessionClass::Ordinary
             );
-            // Without a record nothing tells that alice linked this one herself.
-            assert_eq!(state(&after, &later) == BindingState::Active, recorded);
+            // Without a record nothing tells that alice linked the one herself and redeemed the
+            // other before the merge.
+            for binding in [&later, &earlier] {
+                assert_eq!(state(&after, binding) == BindingState::Active, recorded);
+            }
         }
         // Nobody came in, so an old merge that moved no sign-in ends nothing.
         let mut h = register();
