@@ -2,9 +2,11 @@
 //! Test builds hold every answer to the published contract; these tests make each of these
 //! operations answer.
 
+use ed25519_dalek::Signer as _;
 use ratahq_service::{RegisterProviderRouteCommand, client_auth::AuthorizedWorkload};
 
 use super::*;
+use crate::test_support::{base64url, signing_key};
 
 async fn enrol(world: &World, account: &str, key: &str) -> Value {
     let (status, _, body) = send(
@@ -33,6 +35,8 @@ async fn claim_link(world: &World, handle: &str, key: &str) -> (StatusCode, Head
     send(&world.app, link).await
 }
 
+const CORE_ROUTE: &str = "ratahq-core";
+
 /// Make the test provider a RataHQ sign-in route of `application`.
 async fn register_core_route(world: &World, application: &str) {
     let at = world.clock.load(Ordering::SeqCst);
@@ -50,7 +54,7 @@ async fn register_core_route(world: &World, application: &str) {
         "idempotency_key": "core-route-registration-key",
         "created_at_unix_seconds": at,
         "application": application,
-        "route": "ratahq-core",
+        "route": CORE_ROUTE,
         "issuer": world.idp.issuer(),
         "client_id": CLIENT,
         "redirect_uri": CALLBACK,
@@ -68,6 +72,51 @@ async fn register_core_route(world: &World, application: &str) {
         .commit(move |owner| owner.register_core_provider_route_for_test(&manager, &command))
         .await
         .unwrap();
+}
+
+/// A new person signs up through that route, then signs in over HTTP: their session.
+async fn signed_in_to_ratahq(world: &World, application: &str, idp_subject: &str) -> String {
+    let at = world.clock.load(Ordering::SeqCst);
+    world.idp.rotate_key(77, "test-idp-key-1");
+    register_core_route(world, application).await;
+    let nonce = "nonce-0123456789abcdef";
+    let part = |value: Value| base64url(value.to_string().as_bytes());
+    let input = format!(
+        "{}.{}",
+        part(json!({"alg": "EdDSA", "kid": "test-idp-key-1"})),
+        part(json!({
+            "iss": world.idp.issuer(), "aud": CLIENT, "sub": idp_subject,
+            "iat": at, "exp": at + 300, "auth_time": at, "nonce": nonce,
+        }))
+    );
+    let signature = signing_key(77).sign(input.as_bytes());
+    let id_token = format!("{input}.{}", base64url(&signature.to_bytes()));
+    let route = (application.to_owned(), CORE_ROUTE);
+    world
+        .service
+        .lock()
+        .await
+        .commit(move |owner| {
+            owner.sign_up_through_core_route_for_test(
+                (&route.0, route.1),
+                "subject-dana",
+                (&id_token, nonce),
+                at,
+            )
+        })
+        .await
+        .unwrap();
+    world.idp.set_subject(idp_subject);
+    let (url, binding) = begin(
+        world,
+        "/api/v1/subject/login",
+        json!({"application": application, "route": CORE_ROUTE}),
+    )
+    .await;
+    let path = callback_path(world, &url);
+    let (_, headers) = callback(world, &path, &[(LOGIN, &binding)]).await;
+    assert_eq!(location(&headers), "/me?signin=ok");
+    set_cookie_value(&headers, SESSION).unwrap()
 }
 
 #[tokio::test]
@@ -98,15 +147,14 @@ async fn an_operator_declared_membership_says_so_to_its_platform() {
 
 #[tokio::test]
 async fn a_claim_link_is_accepted_only_from_a_ratahq_sign_in_and_keeps_the_handle() {
-    let world = world().await;
+    let world = world_with_one_route(InMemoryStore::new(), None).await;
     let member = enrol(&world, "member-to-claim", "enrol-claim").await;
     assert_eq!(member["state"], "unclaimed");
     let handle = member["membership_handle"].as_str().unwrap().to_owned();
-    let (_, carol_invitation) = world.invitations[1].clone();
-    world.idp.set_subject("idp-sub-carol");
-    let carol = signed_in(&world, MANAGEMENT_APPLICATION, &carol_invitation).await;
+    let (_, bob_invitation) = world.invitations[0].clone();
+    let bob = signed_in(&world, APP, &bob_invitation).await;
 
-    let accept = async |key: &str| {
+    let accept = async |session: &str, key: &str| {
         let (status, _, issued) = claim_link(&world, &handle, key).await;
         assert_eq!(status, StatusCode::OK, "{issued}");
         assert_eq!(issued["result"]["membership_handle"], handle);
@@ -114,7 +162,7 @@ async fn a_claim_link_is_accepted_only_from_a_ratahq_sign_in_and_keeps_the_handl
         let answer = post_action(
             &world,
             "/api/v1/subject/claims/accept",
-            &carol,
+            session,
             key,
             Some(json!({"claim_token": token})),
         )
@@ -122,23 +170,27 @@ async fn a_claim_link_is_accepted_only_from_a_ratahq_sign_in_and_keeps_the_handl
         (issued["result"]["ceremony_id"].clone(), answer)
     };
     // The platform's own provider is not a RataHQ sign-in.
-    let (_, refused) = accept("claim-by-platform").await;
+    let (_, refused) = accept(&bob, "claim-by-platform").await;
     assert_problem(
         &refused,
         StatusCode::FORBIDDEN,
         "subject-session-class-insufficient",
     );
-    register_core_route(&world, MANAGEMENT_APPLICATION).await;
-    let (ceremony, (status, _, accepted)) = accept("claim-by-person").await;
+    let dana = signed_in_to_ratahq(&world, MANAGEMENT_APPLICATION, "idp-sub-dana").await;
+    // Nor once a RataHQ route uses the same provider.
+    let (_, refused) = accept(&bob, "claim-by-platform-later").await;
+    assert_problem(
+        &refused,
+        StatusCode::FORBIDDEN,
+        "subject-session-class-insufficient",
+    );
+    let (ceremony, (status, _, accepted)) = accept(&dana, "claim-by-person").await;
     assert_eq!(status, StatusCode::OK, "{accepted}");
     assert_eq!(accepted["result"]["membership_handle"], handle);
     assert_eq!(accepted["result"]["application"], APP);
     assert_eq!(accepted["result"]["state"], "claimed");
     assert_eq!(accepted["result"]["ceremony_id"], ceremony);
-    assert!(
-        !accepted.to_string().contains("subject-carol"),
-        "{accepted}"
-    );
+    assert!(!accepted.to_string().contains("subject-dana"), "{accepted}");
 
     let again = enrol(&world, "member-to-claim", "enrol-claimed").await;
     assert_eq!(

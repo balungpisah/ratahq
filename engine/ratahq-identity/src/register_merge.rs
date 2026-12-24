@@ -386,6 +386,7 @@ impl IdentityRegister {
                         cap,
                         &target,
                         record.key.clone(),
+                        record.sign_in_route.clone(),
                         record.proof_class,
                         BindingCause::MergeRebind,
                         BindingState::Active,

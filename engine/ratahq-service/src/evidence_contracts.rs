@@ -818,16 +818,39 @@ pub(crate) struct LedgerRecordState {
     /// The record envelope's application. It scopes the delivery identity of every
     /// transition that targets the record.
     pub(crate) application_id: ApplicationId,
+    /// The application whose workload submitted this record; `None` for an operator's record.
+    pub(crate) submitted_by: Option<ApplicationId>,
     pub(crate) actor_handle: MembershipHandle,
     pub(crate) expires_at: u64,
     /// Internal re-entry counter, never carried on the wire. Bounded by [`MAX_RE_ENTRIES`].
     pub(crate) re_entries: u64,
-    /// The handle that most recently moved this record to `Disputed`, if any. Used to keep an
-    /// appeal plural: the appealing handle may not be the disputing handle.
+    /// The handle that filed this record's open dispute. A withdrawal leaves the dispute open; a
+    /// stored appeal ended it.
     pub(crate) disputing_handle: Option<MembershipHandle>,
+    /// The record that corrected this one.
+    pub(crate) corrected_by: Option<EvidenceRecordRef>,
+    /// Who submitted each record that was disputed when it was corrected and that this record
+    /// replaces, directly or through others. Every record in [`Self::corrected_by`] order after
+    /// this one carries at least the same submitters. Whatever ends such a dispute must also
+    /// clear it from every record that follows.
+    pub(crate) replaces_disputed_of: BTreeSet<Option<ApplicationId>>,
     /// Per-record lifecycle revision. Starts at 0 on first admission and advances by one on
     /// every successful transition. It is not a tenant partition or a wire field.
     pub(crate) lifecycle_revision: u64,
+}
+
+impl LedgerRecordState {
+    /// Whether a dispute about an earlier record holds this one too. It holds only records of the
+    /// submitter whose record was disputed: a correction never takes another's record out.
+    fn held(&self) -> bool {
+        self.replaces_disputed_of.contains(&self.submitted_by)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Records visited by [`UnifiedEvidenceLedger::hold_successors`] on this thread.
+    static HOLD_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// One delivery identity: the scope an idempotency key is unique in.
@@ -1138,8 +1161,8 @@ impl UnifiedEvidenceLedger {
                 .get(&content.target)
                 .ok_or(EvidenceContractError::UnknownRecord)?;
             // Expiry ends the record's validity period, not the right to contest or repair it
-            // (`knowledge/evidence/claim-lifecycle.md`, "State interaction"). An appeal still
-            // answers a dispute. Only re-entry is refused: its author withdrew the record, and
+            // (`knowledge/evidence/claim-lifecycle.md`, "State interaction"). A stored appeal
+            // still answers a dispute. Only re-entry is refused: its author withdrew the record, and
             // may not bring it back once it has lapsed.
             if content.kind == TransitionKind::ReEntry && now >= state.expires_at {
                 return Err(EvidenceContractError::OutsideLifecycle {
@@ -1211,6 +1234,13 @@ impl UnifiedEvidenceLedger {
             .records
             .get_mut(&content.target)
             .ok_or(EvidenceContractError::UnknownRecord)?;
+        let mut disputed_of = BTreeSet::new();
+        if content.kind == TransitionKind::Correction {
+            disputed_of.clone_from(&state.replaces_disputed_of);
+            if state.status == LifecycleStatus::Disputed {
+                disputed_of.insert(state.submitted_by.clone());
+            }
+        }
         state.status = next;
         state.lifecycle_revision = state.lifecycle_revision.saturating_add(1);
         if content.kind == TransitionKind::ReEntry {
@@ -1219,7 +1249,85 @@ impl UnifiedEvidenceLedger {
         if content.kind == TransitionKind::Dispute {
             state.disputing_handle = Some(content.actor_handle.clone());
         }
+        if content.kind == TransitionKind::Appeal {
+            state.disputing_handle = None;
+        }
+        if let Some(successor) = &content.successor {
+            state.corrected_by = Some(successor.record.clone());
+            self.hold_successors(&successor.record, disputed_of);
+        }
         Ok(next)
+    }
+
+    /// Mark `first` and every record that already replaced it, in turn, as replacing a disputed
+    /// record of each submitter in `disputed_of`. The records after a marked one are marked
+    /// already, so each walk stops there: over the whole history a record is marked at most once
+    /// per submitter, whatever the number and order of the corrections.
+    fn hold_successors(
+        &mut self,
+        first: &EvidenceRecordRef,
+        disputed_of: BTreeSet<Option<ApplicationId>>,
+    ) {
+        for submitter in disputed_of {
+            let mut next = Some(first.clone());
+            while let Some(record) = next.take() {
+                #[cfg(test)]
+                HOLD_STEPS.set(HOLD_STEPS.get() + 1);
+                let marked =
+                    |state: &LedgerRecordState| state.replaces_disputed_of.contains(&submitter);
+                if self.records.get(&record).is_none_or(marked) {
+                    break;
+                }
+                if let Some(state) = self.records.get_mut(&record) {
+                    state.replaces_disputed_of.insert(submitter.clone());
+                    next = state.corrected_by.clone();
+                }
+            }
+        }
+    }
+
+    /// Whether `content` corrects a record that an open dispute holds to one that its submitter
+    /// did not submit, or that does not exist. The dispute could not hold that successor, so the
+    /// fact would count again, whoever signs the correction.
+    pub(crate) fn corrects_past_a_dispute(
+        &self,
+        content: &EvidenceLifecycleTransitionContent,
+    ) -> bool {
+        let (Some(target), Some(successor)) =
+            (self.records.get(&content.target), &content.successor)
+        else {
+            return false;
+        };
+        content.kind == TransitionKind::Correction
+            && (target.status == LifecycleStatus::Disputed || target.held())
+            && self
+                .records
+                .get(&successor.record)
+                .is_none_or(|state| state.submitted_by != target.submitted_by)
+    }
+
+    /// The status `record` has for a trust opinion. An Active record that replaces a disputed one
+    /// is Disputed there: it stays out, and counts as left out, until the dispute ends.
+    pub(crate) fn opinion_status(&self, record: &EvidenceRecordRef) -> Option<LifecycleStatus> {
+        self.records.get(record).map(|state| match state.status {
+            LifecycleStatus::Active if state.held() => LifecycleStatus::Disputed,
+            status => status,
+        })
+    }
+
+    /// Whether a new `kind` transition would let a disputed record count again. That belongs to
+    /// the person who filed the dispute or to the independent reviewer, and neither signs
+    /// transitions. Stored history, written under the earlier rule, still replays.
+    pub(crate) fn lifts_an_open_dispute(
+        &self,
+        target: &EvidenceRecordRef,
+        kind: TransitionKind,
+    ) -> bool {
+        matches!(kind, TransitionKind::Appeal | TransitionKind::ReEntry)
+            && self
+                .records
+                .get(target)
+                .is_some_and(|state| state.disputing_handle.is_some())
     }
 
     /// Distinct upstream dependencies among admitted records. Copied deliveries sharing one
@@ -1243,6 +1351,13 @@ impl UnifiedEvidenceLedger {
     // no admission rule is relaxed — a restore that does not match stored truth is refused by
     // the rebuild's cross-checks, never silently absorbed.
     // ------------------------------------------------------------------
+
+    /// Name the application whose workload submitted an admitted record.
+    pub(crate) fn set_submitter(&mut self, record: &EvidenceRecordRef, application: ApplicationId) {
+        if let Some(state) = self.records.get_mut(record) {
+            state.submitted_by = Some(application);
+        }
+    }
 
     /// Restore one record state exactly as supplied. Used only when rebuilding an erased
     /// record from its tombstone; the lifecycle transitions that follow are still replayed.
@@ -1353,10 +1468,13 @@ impl UnifiedEvidenceLedger {
                 content_digest: content_digest.to_owned(),
                 tenant_id: envelope.tenant_id.clone(),
                 application_id: envelope.application_id.clone(),
+                submitted_by: None,
                 actor_handle: envelope.actor_handle.clone(),
                 expires_at: envelope.expires_at,
                 re_entries: 0,
                 disputing_handle: None,
+                corrected_by: None,
+                replaces_disputed_of: BTreeSet::new(),
                 lifecycle_revision: 0,
             },
         );
@@ -3156,6 +3274,136 @@ mod tests {
             )),
             LifecycleStatus::Corrected
         );
+    }
+
+    /// Deliver event `name`, submitted by `application`'s workload or by the operator.
+    fn deliver_as(ledger: &mut UnifiedEvidenceLedger, name: &str, application: Option<&str>) {
+        let wire = event_wire(name, "actor-1", &format!("deliver-{name}"), "fact-1");
+        must(ledger.deliver_event(wire, NOW));
+        if let Some(application) = application {
+            let record = EvidenceRecordRef::Event(id(name, EventId::new));
+            ledger.set_submitter(&record, id(application, ApplicationId::new));
+        }
+    }
+
+    /// Dispute event `name`, or correct it with `successor`.
+    fn move_event(ledger: &mut UnifiedEvidenceLedger, name: &str, successor: Option<&str>) {
+        let digest = |name: &str| {
+            event_wire(name, "actor-1", &format!("deliver-{name}"), "fact-1").content_digest
+        };
+        let event = |name: &str| EvidenceRecordRef::Event(id(name, EventId::new));
+        let (step, kind) = match successor {
+            Some(_) => ("correct", TransitionKind::Correction),
+            None => ("dispute", TransitionKind::Dispute),
+        };
+        let successor = successor.map(|name| SuccessorRef {
+            record: event(name),
+            content_digest: digest(name),
+        });
+        let wire = transition_wire(
+            "actor-1",
+            &format!("{step}-{name}"),
+            event(name),
+            kind,
+            &digest(name),
+            successor,
+        );
+        must(ledger.apply_transition(wire, NOW));
+    }
+
+    fn opinion_of(ledger: &UnifiedEvidenceLedger, name: &str) -> Option<LifecycleStatus> {
+        ledger.opinion_status(&EvidenceRecordRef::Event(id(name, EventId::new)))
+    }
+
+    /// Many disputed records corrected into one long chain cost one visit per record and one per
+    /// correction, wherever in the chain each of them lands.
+    #[test]
+    fn corrections_into_a_long_chain_visit_each_record_once() {
+        const LENGTH: usize = 1_500;
+        let landings: [fn(usize) -> usize; 3] = [|_| 0, |index| LENGTH - 1 - index, |index| index];
+        for landing in landings {
+            let mut ledger = UnifiedEvidenceLedger::new();
+            for index in 0..LENGTH {
+                deliver_as(&mut ledger, &format!("chain-{index}"), None);
+                deliver_as(&mut ledger, &format!("disputed-{index}"), None);
+                move_event(&mut ledger, &format!("disputed-{index}"), None);
+            }
+            HOLD_STEPS.set(0);
+            for index in 1..LENGTH {
+                let successor = format!("chain-{index}");
+                move_event(
+                    &mut ledger,
+                    &format!("chain-{}", index - 1),
+                    Some(&successor),
+                );
+            }
+            assert_eq!(HOLD_STEPS.get(), 0, "nothing is disputed yet");
+            for index in 0..LENGTH {
+                let successor = format!("chain-{}", landing(index));
+                move_event(&mut ledger, &format!("disputed-{index}"), Some(&successor));
+            }
+            assert!(HOLD_STEPS.get() <= 2 * LENGTH, "{}", HOLD_STEPS.get());
+            let last = format!("chain-{}", LENGTH - 1);
+            assert_eq!(opinion_of(&ledger, &last), Some(LifecycleStatus::Disputed));
+        }
+    }
+
+    /// A dispute holds only its submitter's records, in every order of the corrections: another
+    /// application's record and the operator's keep counting, and passing through one of them
+    /// does not free the submitter's own record behind it.
+    #[test]
+    fn a_dispute_holds_only_records_of_its_submitter() {
+        for between in [Some("application-2"), None] {
+            for order in [
+                [0, 1, 2],
+                [0, 2, 1],
+                [1, 0, 2],
+                [1, 2, 0],
+                [2, 0, 1],
+                [2, 1, 0],
+            ] {
+                let mut ledger = UnifiedEvidenceLedger::new();
+                let own = Some("application-1");
+                for (name, application) in [
+                    ("first", own),
+                    ("second", own),
+                    ("between", between),
+                    ("last", own),
+                ] {
+                    deliver_as(&mut ledger, name, application);
+                }
+                move_event(&mut ledger, "first", None);
+                let chain = ["first", "second", "between", "last"];
+                for step in order {
+                    move_event(&mut ledger, chain[step], Some(chain[step + 1]));
+                    // Never held, whether or not it was corrected already.
+                    assert_ne!(
+                        opinion_of(&ledger, "between"),
+                        Some(LifecycleStatus::Disputed)
+                    );
+                }
+                assert_eq!(
+                    opinion_of(&ledger, "last"),
+                    Some(LifecycleStatus::Disputed),
+                    "{between:?} {order:?}"
+                );
+            }
+        }
+    }
+
+    /// Corrections that form a circle end the walk.
+    #[test]
+    fn a_circle_of_corrections_is_walked_once() {
+        let mut ledger = UnifiedEvidenceLedger::new();
+        for name in ["first", "second", "disputed"] {
+            deliver_as(&mut ledger, name, None);
+        }
+        move_event(&mut ledger, "disputed", None);
+        move_event(&mut ledger, "first", Some("second"));
+        move_event(&mut ledger, "second", Some("first"));
+        HOLD_STEPS.set(0);
+        move_event(&mut ledger, "disputed", Some("first"));
+        assert_eq!(HOLD_STEPS.get(), 3);
     }
 
     #[test]

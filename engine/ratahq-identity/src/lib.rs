@@ -227,7 +227,7 @@ pub use person::{
     ControlState, ParticipationEpochRecord, ParticipationEpochStatus, PersonDisposition,
     PersonRecord, ResolutionState, UncertaintyState,
 };
-pub use provider_route::{PinnedKey, ProviderRoute, ProviderRouteConfig};
+pub use provider_route::{PinnedKey, ProviderRoute, ProviderRouteConfig, SignInRoute};
 pub use provider_verify::{
     LoginExpectation, ProviderLoginRejection, VerifiedProviderLogin, verify_id_token,
 };

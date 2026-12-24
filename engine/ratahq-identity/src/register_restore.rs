@@ -72,6 +72,7 @@ impl RestoredRegisterView<'_> {
         self.check_binding_fences()?;
         self.check_provider_adapters()?;
         self.check_provider_routes()?;
+        self.check_sign_in_routes()?;
         self.check_invitations()?;
         self.check_recovery()?;
         self.check_pair_reservations()?;
@@ -238,6 +239,39 @@ impl RestoredRegisterView<'_> {
             if self.applications.get(route.application()) != Some(route.tenant()) {
                 return Self::refuse_restore(format!(
                     "provider route {key} names an application not owned by its tenant"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// A recorded sign-in route is on a provider-login binding only, and names a route of the
+    /// binding's own application with that scope and the binding's own issuer.
+    fn check_sign_in_routes(&self) -> Result<(), IdentityError> {
+        for binding in self.bindings.values() {
+            let Some(recorded) = &binding.sign_in_route else {
+                continue;
+            };
+            let matches = match &binding.key {
+                BindingKey::ExternalPrincipal(principal) => self
+                    .memberships
+                    .get(&binding.membership_id)
+                    .and_then(|membership| {
+                        self.provider_routes.get(&ProviderRoute::registry_key(
+                            &membership.application,
+                            &recorded.route,
+                        ))
+                    })
+                    .is_some_and(|route| {
+                        route.sign_in_route() == *recorded
+                            && route.canonical_issuer() == principal.canonical_issuer()
+                    }),
+                BindingKey::ApplicationAccount(_) => false,
+            };
+            if !matches {
+                return Self::refuse_restore(format!(
+                    "binding {} records a sign-in route it cannot have used",
+                    binding.binding_id
                 ));
             }
         }

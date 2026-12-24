@@ -64,7 +64,7 @@ use crate::{
         ControlState, ParticipationEpochRecord, ParticipationEpochStatus, PersonDisposition,
         PersonRecord, ResolutionState, StoredPersonRecord, UncertaintyState,
     },
-    provider_route::{ProviderRoute, StoredProviderRoute},
+    provider_route::{ProviderRoute, SignInRoute, StoredProviderRoute},
     provider_verify::{LoginExpectation, VerifiedProviderLogin, verify_id_token},
     subject::{SubjectCapability, SubjectRelation, SubjectSessionAnchor, SubjectSessionClass},
 };
@@ -94,6 +94,8 @@ mod recovery;
 mod restore;
 #[path = "register_routes.rs"]
 mod routes;
+#[path = "register_sign_in_route.rs"]
+mod sign_in_route;
 #[path = "register_subject.rs"]
 mod subject_commands;
 #[cfg(test)]
@@ -700,6 +702,7 @@ impl IdentityRegister {
             verified.principal,
             verified.application,
             verified.authenticated_at,
+            verified.sign_in_route,
         ))
     }
 
@@ -1075,6 +1078,7 @@ impl IdentityRegister {
             cap,
             &membership,
             request.authenticated.key().clone(),
+            request.authenticated.sign_in_route().cloned(),
             request.authenticated.proof_class(),
             binding_cause(request.route),
             if risk.is_some() {
@@ -1746,6 +1750,7 @@ impl IdentityRegister {
             &cap.role,
             &membership_id,
             authenticated.key().clone(),
+            authenticated.sign_in_route().cloned(),
             authenticated.proof_class(),
             BindingCause::Link,
             BindingState::Active,
@@ -1776,9 +1781,16 @@ impl IdentityRegister {
             })?;
         self.require_relation(cap, "link", &reserved, SubjectSessionClass::Ordinary)?;
         self.require_step_up(cap, crate::subject::StepUpAction::Link)?;
+        let links = self.sign_in_route_links(cap, authenticated.sign_in_route());
         let cap = &cap.role;
         require_capability(cap, &[IdentityActorRole::SubjectController], "link")?;
         authenticated.require_application(application)?;
+        if !links {
+            return Err(IdentityError::SubjectMismatch {
+                action: "link",
+                reason: "a RataHQ-level login links only from a RataHQ-level session",
+            });
+        }
         let person = self
             .persons
             .get(subject)
@@ -2199,11 +2211,13 @@ impl IdentityRegister {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn attach_binding(
         &mut self,
         cap: &RoleCapability,
         membership_id: &MembershipId,
         key: BindingKey,
+        sign_in_route: Option<SignInRoute>,
         proof_class: ProofClass,
         cause: BindingCause,
         state: BindingState,
@@ -2241,6 +2255,7 @@ impl IdentityRegister {
             successor: None,
             fenced_by: None,
             added_through: None,
+            sign_in_route,
         };
         self.indexes.record_binding(&record);
         self.bindings.insert(binding_id.clone(), record);

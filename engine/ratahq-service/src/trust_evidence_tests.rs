@@ -474,8 +474,10 @@ fn records_of_a_source_that_is_not_admitted_are_left_out_and_counted() {
         area_sources(
             &records,
             &ApplicationId::new(APP).unwrap(),
-            &ContextId::new(CONTEXT).unwrap()
-        ),
+            &ContextId::new(CONTEXT).unwrap(),
+            &[],
+        )
+        .unwrap(),
         vec![handle(1), handle(3)]
     );
 }

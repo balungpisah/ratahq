@@ -4415,7 +4415,7 @@
             "workloadBearer": []
           }
         ],
-        "description": "Apply one signed lifecycle transition (correction, withdrawal, dispute, appeal, revocation, erasure, re-entry) to a record this application stored. The ledger's transition-actor rule applies; the actor may be the application's own platform handle; a record that does not exist and a record of another application are refused alike with `evidence-record-not-found`. The `Idempotency-Key` header must equal the transition's signed `idempotency_key`.",
+        "description": "Apply one signed lifecycle transition (correction, withdrawal, dispute, appeal, revocation, erasure, re-entry) to a record this application stored. The ledger's transition-actor rule applies; a new appeal, and the re-entry of a record withdrawn while disputed, are refused with `evidence-transition-forbidden`; a record of this application that replaces a disputed one, directly or in turn, stays out of the trust opinion, the reliability derivation and the room projection until the dispute ends, and counts in the `disputed_excluded` of the trust opinion; correcting a disputed or so held record to a successor this application did not submit is refused with `evidence-record-not-found`; the actor may be the application's own platform handle; a record that does not exist and a record of another application are refused alike with `evidence-record-not-found`. The `Idempotency-Key` header must equal the transition's signed `idempotency_key`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"

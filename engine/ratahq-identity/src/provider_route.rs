@@ -176,6 +176,16 @@ impl ProviderScope {
     }
 }
 
+/// The exact route a sign-in method or a session was made through, within its membership's
+/// application, and that route's scope. Recorded when the token is verified, never inferred
+/// later: a record without one is not known to have used any route.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignInRoute {
+    pub route: ProviderRouteId,
+    pub scope: ProviderScope,
+}
+
 /// A registered, validated route. Fields are private, it has no public constructor and it
 /// does not derive `Deserialize`; rehydration goes through the crate-private
 /// `StoredProviderRoute` and revalidates every field.
@@ -309,6 +319,14 @@ impl ProviderRoute {
 
     pub fn is_ratahq_core(&self) -> bool {
         self.scope.is_ratahq_core()
+    }
+
+    /// What a login verified by this route records on the sign-in method and the session.
+    pub(crate) fn sign_in_route(&self) -> SignInRoute {
+        SignInRoute {
+            route: self.route.clone(),
+            scope: self.scope,
+        }
     }
 
     pub fn route(&self) -> &ProviderRouteId {

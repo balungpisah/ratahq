@@ -949,6 +949,65 @@ impl RataHqService {
         Ok((capability, tenant, self.touch_identity()))
     }
 
+    #[cfg(any(test, feature = "authority-shadow-oracle"))]
+    pub(crate) fn operator_for_test(
+        &self,
+        role: IdentityActorRole,
+    ) -> Result<ratahq_identity::capability::RoleCapability, ServiceError> {
+        let actor = ratahq_identity::domain::ActorRef::new("test-operator".to_owned())?;
+        Ok(self.bootstrap.grant(role, actor)?)
+    }
+
+    /// Test hook: sign a new person up through a RataHQ-core route. No supported operation
+    /// does this yet.
+    #[cfg(any(test, feature = "authority-shadow-oracle"))]
+    #[doc(hidden)]
+    pub fn sign_up_through_core_route_for_test(
+        &mut self,
+        (application, route): (&str, &str),
+        subject: &str,
+        (id_token, nonce): (&str, &str),
+        now: u64,
+    ) -> Result<(), ServiceError> {
+        use ratahq_identity::{
+            CeremonyBranch, CreationRoute, LoginExpectation, MembershipTransition,
+            domain::{ApplicationId, ParticipationEpochId, ProviderRouteId},
+        };
+        let policy = self.operator_for_test(IdentityActorRole::ConstitutionalPolicyAuthority)?;
+        let adjudicator = self.operator_for_test(IdentityActorRole::IdentityAdjudicator)?;
+        let provisioner = self.operator_for_test(IdentityActorRole::IdentityProvisioner)?;
+        let subject =
+            SubjectId::new(subject.to_owned()).map_err(ratahq_identity::IdentityError::from)?;
+        let identity = self.touch_identity();
+        let login = identity.verify_provider_login(
+            &ApplicationId::new(application.to_owned())?,
+            &ProviderRouteId::new(route.to_owned())?,
+            id_token,
+            &LoginExpectation {
+                nonce,
+                now_unix_seconds: now,
+                max_age_seconds: None,
+            },
+        )?;
+        let person = CeremonyBranch::CreateProvisionalPerson {
+            subject: subject.clone(),
+            participation_epoch: ParticipationEpochId::new(format!("epoch-{}", subject.as_str()))?,
+        };
+        let signed_up =
+            identity.create_or_bind_from_login(login, now, CreationRoute::Oauth, person)?;
+        identity.activate_participation_epoch(&policy, &subject)?;
+        identity.canonicalize_person(&adjudicator, &subject, "duplicate-review-complete")?;
+        if let Some(membership) = signed_up.membership {
+            identity.transition_membership(
+                &provisioner,
+                &membership,
+                MembershipTransition::Activate,
+                "epoch-activated",
+            )?;
+        }
+        Ok(())
+    }
+
     /// Stage one arbitrary service command and return live memory to the pre-command state.
     ///
     /// Each mutating seam captures the pre-command `Arc` of its component on first touch

@@ -107,7 +107,7 @@
         "disputed_excluded": {
           "type": "integer",
           "minimum": 0,
-          "description": "Disputed records about this answer's subject that were left out."
+          "description": "Disputed records about this answer's subject that were left out, including records that replace a disputed one, directly or in turn, while its dispute is open."
         },
         "lineage": {
           "type": "object",
