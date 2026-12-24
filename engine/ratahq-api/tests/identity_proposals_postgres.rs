@@ -599,6 +599,14 @@ async fn started<S: ratahq_store::Store + Clone + 'static>(
     store: S,
     at: u64,
 ) -> PersistedService<S> {
+    started_for_review(store, at, at).await
+}
+
+async fn started_for_review<S: ratahq_store::Store + Clone + 'static>(
+    store: S,
+    at: u64,
+    review_at: u64,
+) -> PersistedService<S> {
     let mut service = PersistedService::start(config(at), store).await.unwrap();
     service
         .genesis(
@@ -612,12 +620,12 @@ async fn started<S: ratahq_store::Store + Clone + 'static>(
         .commit(|owner| owner.install_initial_management_authority(initial_authority(at)))
         .await
         .unwrap();
-    let mut second = adjudication_authority(at);
+    let mut second = adjudication_authority(review_at);
     second.registration.client_id = SECOND_ADJUDICATOR.to_owned();
     second.grant.client_id = SECOND_ADJUDICATOR.to_owned();
     second.registration.key_id = SECOND_KEY.to_owned();
     second.registration.verifying_key = signing_key(SECOND_SEED).verifying_key().to_bytes();
-    let configured = vec![adjudication_authority(at), second];
+    let configured = vec![adjudication_authority(review_at), second];
     if service
         .service()
         .adjudication_reconcile_needed_for(&configured)
@@ -1218,4 +1226,188 @@ async fn a_sign_in_method_and_its_session_keep_their_route_in_postgres_across_re
     .await
     .unwrap();
     admin.close().await;
+}
+
+#[tokio::test]
+async fn concurrent_recovery_completions_leave_one_replacement_after_postgres_restart() {
+    use ratahq_identity::StepUpAction;
+    use ratahq_service::client_auth::AuthorizedWorkload;
+    use ratahq_test_idp::passkey::SoftwarePasskey;
+
+    let (store, admin, schema) = postgres_store().await;
+    let review = now();
+    let at = review - ratahq_identity::recovery::RECOVERY_QUARANTINE_SECONDS;
+    let mut service = started_for_review(store.clone(), at, review).await;
+    let manager = AuthorizedWorkload {
+        client_id: MANAGEMENT_CLIENT.to_owned(),
+        workload_id: "workload-http-management".to_owned(),
+        application_id: MANAGEMENT_APPLICATION.to_owned(),
+        tenant_id: TENANT.to_owned(),
+        environment: "production".to_owned(),
+        audience: "ratahq-consumer-api".to_owned(),
+        purpose: "management".to_owned(),
+        scope: "management-onboard".to_owned(),
+    };
+    let route = serde_json::from_value(json!({
+        "idempotency_key":"core-route-registration-key", "created_at_unix_seconds":at,
+        "application": MANAGEMENT_APPLICATION, "route":"primary",
+        "issuer":"https://idp.example", "client_id":"ratahq-subject-client",
+        "redirect_uri":"https://api.ratahq.test/api/v1/subject/login/callback",
+        "authorization_endpoint":"https://idp.example/authorize", "token_endpoint":"https://idp.example/token",
+        "namespace_scope_kind":"application","namespace_version":"v1",
+        "keys":[{"kty":"OKP","kid":"idp-key","crv":"Ed25519",
+            "x":base64url(signing_key(77).verifying_key().as_bytes())}]
+    })).unwrap();
+    let nonce = "nonce-0123456789abcdef";
+    let login = id_token("idp-recovery", nonce, at);
+    service
+        .commit(|owner| {
+            owner.register_core_provider_route_for_test(&manager, &route)?;
+            owner.sign_up_through_core_route_for_test(
+                (MANAGEMENT_APPLICATION, "primary"),
+                "subject-recovered",
+                (&login, nonce),
+                at,
+            )
+        })
+        .await
+        .unwrap();
+    let mut session = service
+        .complete_subject_login(MANAGEMENT_APPLICATION, "primary", &login, nonce, None, at)
+        .await
+        .unwrap();
+    let mut codes = None;
+    for action in [StepUpAction::RecoveryCodes, StepUpAction::AddPasskey] {
+        let start = service
+            .begin_subject_step_up(&session.handle, &session.csrf_token, action, at)
+            .await
+            .unwrap();
+        session = service
+            .complete_subject_step_up(
+                &start.session_verifier,
+                "primary",
+                &login,
+                nonce,
+                action,
+                at,
+                at,
+            )
+            .await
+            .unwrap();
+        if action == StepUpAction::RecoveryCodes {
+            let (_, shown, rotated) = service
+                .enroll_subject_recovery_codes(
+                    &session.handle,
+                    &session.csrf_token,
+                    "recovery-codes-operation-01",
+                    at,
+                )
+                .await
+                .unwrap();
+            session = rotated.unwrap();
+            codes = shown;
+        }
+    }
+    let origin = "https://me.example";
+    let site = ratahq_passkey::PasskeySite::new(origin).unwrap();
+    let start = service
+        .begin_passkey_addition(&site, &session.handle, &session.csrf_token, at)
+        .await
+        .unwrap();
+    let answer = SoftwarePasskey::new(origin, 1).create(&start.options);
+    service
+        .complete_passkey_addition(
+            &site,
+            &session.handle,
+            &session.csrf_token,
+            "passkey-add-operation-01",
+            Some((start.pending, start.session_verifier)),
+            &answer,
+            "Phone",
+            at,
+        )
+        .await
+        .unwrap();
+    let recovery = service
+        .begin_subject_recovery(MANAGEMENT_APPLICATION, &codes.unwrap()[0], None, at)
+        .await
+        .unwrap();
+    assert_eq!(recovery.quarantine_until, review);
+    assert!(
+        service
+            .read_authority()
+            .subject_passkeys(&recovery.session.handle, at)
+            .await
+            .is_err()
+    );
+    let app = consumer_router(
+        ConsumerAppState::from_shared(
+            std::sync::Arc::new(tokio::sync::Mutex::new(service)),
+            "https://api.ratahq.test",
+        )
+        .unwrap(),
+    );
+    let (first, second) = tokens(&app).await;
+    let complete = |token: &str, key: &str| {
+        command_request(
+            &format!("{PERSONS}/subject-recovered/recovery/complete"),
+            json!({
+                "idempotency_key":key,"created_at_unix_seconds":review,"reason_class":"recovery-review"
+            }),
+            token,
+        )
+    };
+    let (a, b) = tokio::join!(
+        send(&app, complete(&first, "first-completion")),
+        send(&app, complete(&second, "second-completion"))
+    );
+    let (success, refused) = if a.0 == StatusCode::OK {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    assert_eq!(success.0, StatusCode::OK, "{}", success.2);
+    assert_eq!(
+        refused.2["code"], "identity-transition-refused",
+        "{}",
+        refused.2
+    );
+    drop(app);
+    let mut restarted = PersistedService::start(config(at), store.clone())
+        .await
+        .unwrap();
+    let now = now();
+    let fresh = restarted
+        .complete_subject_login(
+            MANAGEMENT_APPLICATION,
+            "primary",
+            &id_token("idp-recovery", nonce, now),
+            nonce,
+            None,
+            now,
+        )
+        .await
+        .unwrap();
+    let view = restarted
+        .read_authority()
+        .subject_passkeys(&fresh.handle, now)
+        .await
+        .unwrap();
+    assert!(view.passkeys.is_empty());
+    assert!(view.replacement_after_recovery);
+    assert_eq!(
+        restarted
+            .service()
+            .identity()
+            .events()
+            .iter()
+            .filter(|event| matches!(
+                event.kind,
+                ratahq_identity::IdentityEventKind::PasskeysEnded
+            ))
+            .count(),
+        1
+    );
+    drop(restarted);
+    cleanup(store, admin, schema).await;
 }
