@@ -8,15 +8,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use ratahq_state::{CowMap, CowSet, Depth, RowChange};
+use ratahq_state::{CowMap, Depth, RowChange};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use super::{ApplicationRegistry, cow_map};
 use crate::{
-    credential::{CredentialEpochRecord, CredentialLedger, EpochHistory},
-    domain::{
-        ApplicationId, ApplicationLifecycleState, AttemptId, CredentialEpoch, TenantId, UnixSeconds,
-    },
+    credential::{ApplicationCredential, CredentialLedger},
+    domain::{ApplicationId, ApplicationLifecycleState, AttemptId, TenantId, UnixSeconds},
     error::TenancyError,
     genesis::GenesisRegistryState,
     lifecycle::{LifecycleHistory, LifecycleHistoryWire, LifecycleTransition},
@@ -31,12 +29,10 @@ pub const APPLICATION_ROWS: &str = "tenancy/application";
 pub const LIFECYCLE_ROWS: &str = "tenancy/lifecycle";
 /// One transition, keyed `application|{ordinal:010}`. Append-only.
 pub const LIFECYCLE_TRANSITION_ROWS: &str = "tenancy/lifecycle-transition";
-/// One credential epoch, keyed `application|{epoch:010}`.
-pub const CREDENTIAL_EPOCH_ROWS: &str = "tenancy/credential-epoch";
-/// A reserved identifier with the tenant it belonged to.
-pub const TOMBSTONE_ROWS: &str = "tenancy/tombstone";
+/// The one credential of an application, keyed by the application.
+pub const CREDENTIAL_ROWS: &str = "tenancy/credential";
 pub const ATTEMPT_ROWS: &str = "tenancy/attempt";
-/// A system-created singleton tenant's current and lifetime application.
+/// The one application of a system-created singleton tenant.
 pub const SINGLETON_ROWS: &str = "tenancy/singleton";
 
 const META_KEY: &str = "-";
@@ -59,19 +55,6 @@ struct LifecycleRowWire {
 }
 
 #[derive(PartialEq, Serialize)]
-struct TombstoneRow<'a> {
-    application: &'a ApplicationId,
-    tenant: &'a TenantId,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TombstoneRowWire {
-    application: ApplicationId,
-    tenant: TenantId,
-}
-
-#[derive(PartialEq, Serialize)]
 struct AttemptRow<'a> {
     attempt: &'a AttemptId,
     digest: &'a str,
@@ -87,16 +70,14 @@ struct AttemptRowWire {
 #[derive(PartialEq, Serialize)]
 struct SingletonRow<'a> {
     tenant: &'a TenantId,
-    owner: Option<&'a ApplicationId>,
-    ever_owned: &'a ApplicationId,
+    owner: &'a ApplicationId,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SingletonRowWire {
     tenant: TenantId,
-    owner: Option<ApplicationId>,
-    ever_owned: ApplicationId,
+    owner: ApplicationId,
 }
 
 /// A row's value, typed, so a change is found by comparing values and only changed rows are
@@ -109,8 +90,7 @@ enum RowValue<'a> {
     Application(&'a ApplicationRecord),
     Lifecycle(LifecycleRow<'a>),
     Transition(&'a LifecycleTransition),
-    Epoch(&'a CredentialEpochRecord),
-    Tombstone(TombstoneRow<'a>),
+    Credential(&'a ApplicationCredential),
     Attempt(AttemptRow<'a>),
     Singleton(SingletonRow<'a>),
 }
@@ -131,7 +111,7 @@ impl RowValue<'_> {
             (Self::Tenant(left), Self::Tenant(right)) => std::ptr::eq(*left, *right),
             (Self::Application(left), Self::Application(right)) => std::ptr::eq(*left, *right),
             (Self::Transition(left), Self::Transition(right)) => std::ptr::eq(*left, *right),
-            (Self::Epoch(left), Self::Epoch(right)) => std::ptr::eq(*left, *right),
+            (Self::Credential(left), Self::Credential(right)) => std::ptr::eq(*left, *right),
             _ => false,
         };
         shared || self == other
@@ -170,17 +150,12 @@ fn ordinal_key(application: &ApplicationId, ordinal: u64) -> String {
     format!("{application}|{ordinal:010}")
 }
 
-fn unrepresentable(detail: String) -> TenancyError {
-    TenancyError::RecordSerialization { reason: detail }
-}
-
 impl ApplicationRegistry {
-    /// The tenant an application belongs to, live or tombstoned.
+    /// The tenant an application belongs to.
     fn owner_of(&self, application: &ApplicationId) -> Option<&TenantId> {
         self.applications
             .get(application)
             .map(ApplicationRecord::owning_tenant)
-            .or_else(|| self.tombstoned_tenant.get(application))
     }
 
     fn meta_row(&self) -> Option<Row<'_>> {
@@ -242,36 +217,14 @@ impl ApplicationRegistry {
         })
     }
 
-    fn epoch_row(&self, application: &ApplicationId, epoch: CredentialEpoch) -> Option<Row<'_>> {
-        let record = self.credentials.epoch(application, epoch)?;
+    fn credential_row(&self, application: &ApplicationId) -> Option<Row<'_>> {
+        let credential = self.credentials.credential(application)?;
         Some(Row {
-            collection: CREDENTIAL_EPOCH_ROWS,
-            key: ordinal_key(application, u64::from(epoch.0)),
+            collection: CREDENTIAL_ROWS,
+            key: application.as_str().to_owned(),
             tenant: self.owner_of(application),
-            value: RowValue::Epoch(record),
+            value: RowValue::Credential(credential),
         })
-    }
-
-    fn tombstone_row<'a>(
-        &'a self,
-        application: &'a ApplicationId,
-    ) -> Result<Option<Row<'a>>, TenancyError> {
-        let reserved = self.tombstones.contains(application);
-        match (reserved, self.tombstoned_tenant.get(application)) {
-            (false, None) => Ok(None),
-            (true, Some(tenant)) => Ok(Some(Row {
-                collection: TOMBSTONE_ROWS,
-                key: application.as_str().to_owned(),
-                tenant: Some(tenant),
-                value: RowValue::Tombstone(TombstoneRow {
-                    application,
-                    tenant,
-                }),
-            })),
-            _ => Err(unrepresentable(format!(
-                "application {application} has a tombstone or a former tenant without the other"
-            ))),
-        }
     }
 
     fn attempt_row<'a>(&'a self, attempt: &'a AttemptId) -> Option<Row<'a>> {
@@ -284,24 +237,14 @@ impl ApplicationRegistry {
         })
     }
 
-    fn singleton_row<'a>(&'a self, tenant: &'a TenantId) -> Result<Option<Row<'a>>, TenancyError> {
-        let owner = self.singleton_owner.get(tenant);
-        match (owner, self.singleton_ever_owned.get(tenant)) {
-            (None, None) => Ok(None),
-            (owner, Some(ever_owned)) => Ok(Some(Row {
-                collection: SINGLETON_ROWS,
-                key: tenant.as_str().to_owned(),
-                tenant: Some(tenant),
-                value: RowValue::Singleton(SingletonRow {
-                    tenant,
-                    owner,
-                    ever_owned,
-                }),
-            })),
-            (Some(_), None) => Err(unrepresentable(format!(
-                "singleton tenant {tenant} has an owner but no lifetime record"
-            ))),
-        }
+    fn singleton_row<'a>(&'a self, tenant: &'a TenantId) -> Option<Row<'a>> {
+        let owner = self.singleton_owner.get(tenant)?;
+        Some(Row {
+            collection: SINGLETON_ROWS,
+            key: tenant.as_str().to_owned(),
+            tenant: Some(tenant),
+            value: RowValue::Singleton(SingletonRow { tenant, owner }),
+        })
     }
 
     /// Visit every row, collection by collection, each in its entity's key order.
@@ -336,20 +279,8 @@ impl ApplicationRegistry {
                 }
             }
         }
-        for (application, epochs) in self.credentials.epoch_histories().sorted_iter() {
-            for epoch in epochs.keys() {
-                if let Some(row) = self.epoch_row(application, *epoch) {
-                    visit(row)?;
-                }
-            }
-        }
-        let reserved: BTreeSet<&ApplicationId> = self
-            .tombstones
-            .unordered_iter()
-            .chain(self.tombstoned_tenant.unordered_iter().map(|(id, _)| id))
-            .collect();
-        for application in reserved {
-            if let Some(row) = self.tombstone_row(application)? {
+        for credential in self.credentials.sorted_iter() {
+            if let Some(row) = self.credential_row(credential.application()) {
                 visit(row)?;
             }
         }
@@ -358,14 +289,8 @@ impl ApplicationRegistry {
                 visit(row)?;
             }
         }
-        let singletons: BTreeSet<&TenantId> = self
-            .singleton_owner
-            .unordered_iter()
-            .chain(self.singleton_ever_owned.unordered_iter())
-            .map(|(tenant, _)| tenant)
-            .collect();
-        for tenant in singletons {
-            if let Some(row) = self.singleton_row(tenant)? {
+        for (tenant, _) in self.singleton_owner.sorted_iter() {
+            if let Some(row) = self.singleton_row(tenant) {
                 visit(row)?;
             }
         }
@@ -422,14 +347,9 @@ impl ApplicationRegistry {
         let tenants = self.tenants.take_dirty();
         let applications = self.applications.take_dirty();
         let histories = self.histories.take_dirty();
-        let epochs = self.credentials.take_touched_applications();
-        let mut reserved: BTreeSet<ApplicationId> =
-            self.tombstones.take_dirty().into_iter().collect();
-        reserved.extend(self.tombstoned_tenant.take_dirty());
+        let credentials = self.credentials.take_touched_applications();
         let attempts = self.attempts.take_dirty();
-        let mut singletons: BTreeSet<TenantId> =
-            self.singleton_owner.take_dirty().into_iter().collect();
-        singletons.extend(self.singleton_ever_owned.take_dirty());
+        let singletons = self.singleton_owner.take_dirty();
 
         let this = &*self;
         let mut compare = |before: Option<Row<'_>>, after: Option<Row<'_>>| {
@@ -452,12 +372,12 @@ impl ApplicationRegistry {
                 this.application_row(application),
             )?;
         }
-        // Lifecycle, transition and epoch rows carry the application's owner as their tenant,
+        // Lifecycle, transition and credential rows carry the application's owner as their tenant,
         // so they are compared wherever the owner may have changed too.
-        let owners = applications.iter().chain(&reserved);
         let history_keys: BTreeSet<&ApplicationId> =
-            histories.iter().chain(owners.clone()).collect();
-        let epoch_keys: BTreeSet<&ApplicationId> = epochs.iter().chain(owners).collect();
+            histories.iter().chain(&applications).collect();
+        let credential_keys: BTreeSet<&ApplicationId> =
+            credentials.iter().chain(&applications).collect();
         for application in &history_keys {
             compare(
                 base.lifecycle_row(application),
@@ -483,31 +403,17 @@ impl ApplicationRegistry {
                 )?;
             }
         }
-        for application in &epoch_keys {
-            let mut numbers: BTreeSet<CredentialEpoch> = BTreeSet::new();
-            for ledger in [&base.credentials, &this.credentials] {
-                if let Some(epochs) = ledger.epoch_histories().get(*application) {
-                    numbers.extend(epochs.keys().copied());
-                }
-            }
-            for epoch in numbers {
-                compare(
-                    base.epoch_row(application, epoch),
-                    this.epoch_row(application, epoch),
-                )?;
-            }
-        }
-        for application in &reserved {
+        for application in &credential_keys {
             compare(
-                base.tombstone_row(application)?,
-                this.tombstone_row(application)?,
+                base.credential_row(application),
+                this.credential_row(application),
             )?;
         }
         for attempt in &attempts {
             compare(base.attempt_row(attempt), this.attempt_row(attempt))?;
         }
         for tenant in &singletons {
-            compare(base.singleton_row(tenant)?, this.singleton_row(tenant)?)?;
+            compare(base.singleton_row(tenant), this.singleton_row(tenant))?;
         }
         Ok(())
     }
@@ -526,13 +432,10 @@ pub struct RegistryLoader {
     applications: CowMap<ApplicationId, ApplicationRecord>,
     lifecycles: BTreeMap<ApplicationId, LifecycleRowWire>,
     transitions: BTreeMap<ApplicationId, BTreeMap<u64, LifecycleTransition>>,
-    epochs: CowMap<ApplicationId, EpochHistory>,
-    tombstones: CowSet<ApplicationId>,
-    tombstoned_tenant: CowMap<ApplicationId, TenantId>,
+    credentials: CowMap<ApplicationId, ApplicationCredential>,
     attempts: CowMap<AttemptId, String>,
     singleton_owner: CowMap<TenantId, ApplicationId>,
-    singleton_ever_owned: CowMap<TenantId, ApplicationId>,
-    /// The tenant column of each application-scoped row (lifecycle, transition, epoch), checked
+    /// The tenant column of each application-scoped row (lifecycle, transition, credential), checked
     /// against the application's owner once every row is in.
     claimed_tenants: BTreeMap<ApplicationId, Option<String>>,
 }
@@ -608,12 +511,9 @@ impl RegistryLoader {
             applications: CowMap::with_depth(Depth::Two),
             lifecycles: BTreeMap::new(),
             transitions: BTreeMap::new(),
-            epochs: CowMap::with_depth(Depth::Two),
-            tombstones: CowSet::with_depth(Depth::Two),
-            tombstoned_tenant: CowMap::with_depth(Depth::Two),
+            credentials: CowMap::with_depth(Depth::Two),
             attempts: CowMap::with_depth(Depth::Two),
             singleton_owner: CowMap::with_depth(Depth::Two),
-            singleton_ever_owned: CowMap::with_depth(Depth::Two),
             claimed_tenants: BTreeMap::new(),
         }
     }
@@ -706,28 +606,14 @@ impl RegistryLoader {
                     return Err(duplicate(row));
                 }
             }
-            CREDENTIAL_EPOCH_ROWS => {
-                let (application, _) = split_ordinal_key(row)?;
-                let record: CredentialEpochRecord = decode(row, value)?;
-                require_key(
-                    row,
-                    &ordinal_key(record.application(), u64::from(record.epoch().0)),
-                )?;
+            CREDENTIAL_ROWS => {
+                let credential: ApplicationCredential = decode(row, value)?;
+                let application = credential.application().clone();
+                require_key(row, application.as_str())?;
                 self.claim_tenant(row, &application)?;
-                let epochs = self.epochs.get_or_insert_with(application, BTreeMap::new);
-                if epochs.insert(record.epoch(), record).is_some() {
+                if self.credentials.insert(application, credential).is_some() {
                     return Err(duplicate(row));
                 }
-            }
-            TOMBSTONE_ROWS => {
-                let tombstone: TombstoneRowWire = decode(row, value)?;
-                require_key(row, tombstone.application.as_str())?;
-                require_tenant(row, Some(tombstone.tenant.as_str()))?;
-                if !self.tombstones.insert(tombstone.application.clone()) {
-                    return Err(duplicate(row));
-                }
-                self.tombstoned_tenant
-                    .insert(tombstone.application, tombstone.tenant);
             }
             ATTEMPT_ROWS => {
                 let attempt: AttemptRowWire = decode(row, value)?;
@@ -746,14 +632,11 @@ impl RegistryLoader {
                 require_key(row, singleton.tenant.as_str())?;
                 require_tenant(row, Some(singleton.tenant.as_str()))?;
                 if self
-                    .singleton_ever_owned
-                    .insert(singleton.tenant.clone(), singleton.ever_owned)
+                    .singleton_owner
+                    .insert(singleton.tenant, singleton.owner)
                     .is_some()
                 {
                     return Err(duplicate(row));
-                }
-                if let Some(owner) = singleton.owner {
-                    self.singleton_owner.insert(singleton.tenant, owner);
                 }
             }
             other => {
@@ -772,12 +655,9 @@ impl RegistryLoader {
             applications,
             lifecycles,
             mut transitions,
-            epochs,
-            tombstones,
-            tombstoned_tenant,
+            credentials,
             attempts,
             singleton_owner,
-            singleton_ever_owned,
             claimed_tenants,
         } = self;
 
@@ -820,12 +700,9 @@ impl RegistryLoader {
             tenants,
             applications,
             histories: cow_map(histories),
-            credentials: CredentialLedger::from_epochs(epochs)?,
-            tombstones,
+            credentials: CredentialLedger::from_credentials(credentials)?,
             attempts,
             singleton_owner,
-            singleton_ever_owned,
-            tombstoned_tenant,
             genesis: genesis.unwrap_or_default(),
         })?;
 
@@ -926,7 +803,7 @@ impl ApplicationRegistry {
                 );
             }
             None => {
-                let size = self.tenants.len() + self.applications.len() + self.tombstones.len();
+                let size = self.tenants.len() + self.applications.len();
                 if size <= FULL_DIFF_EVERY_COMMAND_UP_TO || size.is_multiple_of(FULL_DIFF_STRIDE) {
                     let mut base_keys = BTreeSet::new();
                     before

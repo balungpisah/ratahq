@@ -49,7 +49,9 @@ SPEC = importlib.util.spec_from_file_location("stress_helper", ROOT / "scripts/d
 STRESS = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(STRESS)
 WRITE = "/api/v1/contribution/typed-claims"
-IMAGE = "postgres:18.6-alpine"
+# The image the deployment runs; Compose owns the pin.
+IMAGE, = set(re.findall(r"^ *image: (postgres:\S+@sha256:[0-9a-f]{64})$",
+                        (ROOT / "deploy/development/compose.yaml").read_text(encoding="utf-8"), re.MULTILINE))
 LABEL = "ratahq.benchmark-concurrency"
 ADMIN_PASSWORD = uuid.uuid4().hex
 RUNTIME_PASSWORD = uuid.uuid4().hex
@@ -860,7 +862,7 @@ def trial(binary, after, container, endpoint, directory, bootstrap, port, number
                                             for key, value in work_metrics(demo).items()}
             record["checks"] = verify(demo, bootstrap, seed_claims + writes, replay)
             # service_snapshots holds only the signed authority head (format 11); the rows hold
-            # the authority. The store and migration 0010's CHECK bound the head at 4,096 bytes;
+            # the authority. The store and the column's CHECK bound the head at 4,096 bytes;
             # this reads back the shape after load. Aggregates only, never head bytes.
             record["authority_head"] = json.loads(sql(container, db,
                 "SELECT json_build_object('rows', count(*),"

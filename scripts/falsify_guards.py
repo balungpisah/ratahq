@@ -61,6 +61,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 
 from _gate_common import repo_root
 
@@ -199,6 +200,30 @@ ALREADY_EXISTS_REFUSAL = Mutation(
     new="",
 )
 
+FORCE_OWNER_OVERWRITE = Mutation(
+    name="force-owner-overwrite",
+    path="ratahq-tenancy/src/registry.rs",
+    old=(
+        "        if let Some(existing) = self.applications.get(&application) {\n"
+        "            if existing.owning_tenant() != record.owning_tenant() {\n"
+        "                return Err(TenancyError::ApplicationTenantImmutable {\n"
+        "                    application,\n"
+        "                    owning_tenant: existing.owning_tenant().clone(),\n"
+        "                    attempted_tenant: record.owning_tenant().clone(),\n"
+        "                });\n"
+        "            }\n"
+        "            return Err(TenancyError::ApplicationAlreadyExists"
+        " { application });\n"
+        "        }"
+    ),
+    new=(
+        "        if self.applications.contains_key(&application) {\n"
+        "            self.applications.insert(application.clone(), record.clone());\n"
+        "            return Ok(application);\n"
+        "        }"
+    ),
+)
+
 # The durable genesis one-shot is held by several lines and NO single one of them: the local
 # approval comparison, the tenancy seam that never reopens once a disposition exists, the
 # empty-aggregate check, the early return that suppresses re-publication of a completed
@@ -257,40 +282,10 @@ GUARANTEES: list[Guarantee] = [
         target=("--lib",),
         probe="probe_a_move_attempt_leaves_the_application_with_its_original_tenant",
         guards=(IMMUTABLE_OWNER_BRANCH, ALREADY_EXISTS_REFUSAL),
-        # For an application that still holds a live credential, disabling both ownership
-        # guards does not lose immutability: the ledger refuses the re-registration's mint,
-        # because the reference is already bound. So this guarantee's oracle forces the
-        # overwrite directly.
-        #
-        # That is true only while a credential is live, and an earlier version of this comment
-        # claimed it generally. It is not general: `tenant-immutability-after-suspension`
-        # below covers the case where suspension has revoked the credential, and there the two
-        # guards are the only thing holding the line.
-        breaks=(
-            Mutation(
-                name="force-owner-overwrite",
-                path="ratahq-tenancy/src/registry.rs",
-                old=(
-                    "        if let Some(existing) = self.applications.get(&application) {\n"
-                    "            if existing.owning_tenant() != record.owning_tenant() {\n"
-                    "                return Err(TenancyError::ApplicationTenantImmutable {\n"
-                    "                    application,\n"
-                    "                    owning_tenant: existing.owning_tenant().clone(),\n"
-                    "                    attempted_tenant: record.owning_tenant().clone(),\n"
-                    "                });\n"
-                    "            }\n"
-                    "            return Err(TenancyError::ApplicationAlreadyExists"
-                    " { application });\n"
-                    "        }"
-                ),
-                new=(
-                    "        if self.applications.contains_key(&application) {\n"
-                    "            self.applications.insert(application.clone(), record.clone());\n"
-                    "            return Ok(application);\n"
-                    "        }"
-                ),
-            ),
-        ),
+        # Disabling both ownership guards does not lose immutability: the ledger refuses the
+        # re-registration, because the application already has its credential. So this
+        # guarantee's oracle forces the overwrite directly.
+        breaks=(FORCE_OWNER_OVERWRITE,),
     ),
     # The owning-tenant branch is BACKSTOPPED for immutability; what it alone carries is the
     # precise refusal. That claim is proved here, under its true, smaller name.
@@ -312,127 +307,29 @@ GUARANTEES: list[Guarantee] = [
             IMMUTABLE_OWNER_BRANCH,
             ALREADY_EXISTS_REFUSAL,
         ),
-        # No forced overwrite here: disabling the two guards is enough to lose the guarantee
-        # once the credential has been revoked, which is exactly what makes this entry worth
-        # having. Neither guard is individually load-bearing — the other still refuses — so
-        # both report BACKSTOPPED while the pair is required. The harness reports that
-        # combination explicitly rather than letting two BACKSTOPPED labels read as "neither
-        # matters".
-        breaks=(IMMUTABLE_OWNER_BRANCH, ALREADY_EXISTS_REFUSAL),
+        # The credential outlives the suspension, so the ledger holds the line here too.
+        breaks=(FORCE_OWNER_OVERWRITE,),
     ),
     Guarantee(
-        name="tombstone-reservation",
+        name="suspended-application-does-not-resolve",
         kind="state",
         crate="ratahq-tenancy",
         target=("--lib",),
-        probe="probe_a_reregistration_attempt_leaves_a_tombstoned_identifier_unassigned",
+        probe="a_suspended_application_stops_resolving_and_the_same_credential_resolves_after_reactivation",
         guards=(
             Mutation(
-                name="tombstone-reservation",
+                name="suspended-application-does-not-resolve",
                 path="ratahq-tenancy/src/registry.rs",
-                old=(
-                    "        if self.tombstones.contains(&application) {\n"
-                    "            return Err(TenancyError::IdentifierReserved { application });\n"
-                    "        }"
-                ),
-                new=(
-                    "        if false && self.tombstones.contains(&application) {\n"
-                    "            return Err(TenancyError::IdentifierReserved { application });\n"
-                    "        }"
-                ),
-            ),
-        ),
-    ),
-    Guarantee(
-        name="suspension-revokes-credential",
-        kind="state",
-        crate="ratahq-tenancy",
-        target=("--lib",),
-        probe="probe_a_presuspension_credential_never_serves_again",
-        guards=(
-            Mutation(
-                name="suspension-revokes-credential",
-                path="ratahq-tenancy/src/registry.rs",
-                old=(
-                    "        if to == ApplicationLifecycleState::Suspended\n"
-                    "            && let Some(active) = self.credentials.active_epoch(&application)"
-                ),
-                new=(
-                    "        if false\n"
-                    "            && let Some(active) = self.credentials.active_epoch(&application)"
-                ),
-            ),
-        ),
-    ),
-    Guarantee(
-        name="successor-same-tenant-after-tombstone",
-        kind="state",
-        crate="ratahq-tenancy",
-        target=("--lib",),
-        probe="probe_a_tombstoned_predecessor_gets_no_same_tenant_successor",
-        guards=(
-            Mutation(
-                name="successor-same-tenant-after-tombstone",
-                path="ratahq-tenancy/src/registry.rs",
-                old="            .or_else(|| self.tombstoned_tenant.get(&predecessor).cloned());",
-                new="            .or(None);",
-            ),
-        ),
-    ),
-    Guarantee(
-        name="provenance-only-via-succession",
-        kind="state",
-        crate="ratahq-tenancy",
-        target=("--lib",),
-        probe="probe_ordinary_registration_installs_no_record_with_a_provenance_link",
-        guards=(
-            Mutation(
-                name="provenance-only-via-succession",
-                path="ratahq-tenancy/src/registry.rs",
-                old="        if !allow_predecessor && record.predecessor().is_some() {",
-                new="        if false && record.predecessor().is_some() {",
-            ),
-        ),
-    ),
-    Guarantee(
-        name="lifecycle-gates-before-mint",
-        kind="state",
-        crate="ratahq-tenancy",
-        target=("--lib",),
-        probe="probe_a_refused_reactivation_binds_no_credential_reference",
-        guards=(
-            Mutation(
-                name="lifecycle-gates-before-mint",
-                path="ratahq-tenancy/src/registry.rs",
-                old="            .check(&candidate)?;",
-                new="            .check(&candidate)\n            .map_or((), |()| ());",
-            ),
-        ),
-    ),
-    Guarantee(
-        name="singleton-owner-cleared-on-tombstone",
-        kind="state",
-        crate="ratahq-tenancy",
-        target=("--lib",),
-        # Already a pure state probe: it asserts that commit-rows-then-load succeeds.
-        probe="tombstoning_a_singleton_tenants_application_leaves_a_restorable_snapshot",
-        guards=(
-            Mutation(
-                name="singleton-owner-cleared-on-tombstone",
-                path="ratahq-tenancy/src/registry.rs",
-                old=(
-                    "            self.singleton_owner\n"
-                    "                .retain(|_, owned| owned != &application);"
-                ),
-                new="",
+                old="            ApplicationLifecycleState::Suspended => ResolutionOutcome::Suspended { application },",
+                new="            ApplicationLifecycleState::Suspended => ResolutionOutcome::Resolved(context),",
             ),
         ),
     ),
     # "Exactly one application" enforced on three boundaries, each with its own guard, attacked
     # in ONE probe. Upper bound, over the tenant's lifetime: after the singleton's application
-    # is tombstoned, a second registration under the same tenant must install nothing, and the
-    # registry must still resolve exactly the original application (as tombstoned). Restart
-    # bound, the same upper bound across the persistence boundary: the lifetime record must
+    # is suspended, a second registration under the same tenant must install nothing, and the
+    # registry must still resolve exactly the original application (as suspended). Restart
+    # bound, the same upper bound across the persistence boundary: the ownership must
     # survive commit rows and load, and a second registration against the LOADED registry must
     # still install nothing. Lower bound, at the persistence boundary: while a singleton tenant
     # still awaits its application, no rows may be committed. The probe's upper- and
@@ -448,32 +345,27 @@ GUARANTEES: list[Guarantee] = [
         target=("--lib",),
         probe="probe_singleton_tenants_get_exactly_one_application_over_their_lifetime",
         guards=(
-            # The lifetime record: registration refuses a second application for a singleton
-            # tenant that ever held one, which is what closes the tombstone-reregister hole.
+            # Registration refuses a second application for a singleton tenant that holds one.
             Mutation(
-                name="singleton-lifetime-upper-bound",
+                name="singleton-upper-bound",
                 path="ratahq-tenancy/src/registry.rs",
                 old=(
-                    "            && let Some(held) ="
-                    " self.singleton_ever_owned.get(tenant.tenant())"
+                    "            && let Some(existing) ="
+                    " self.singleton_owner.get(tenant.tenant())"
                 ),
                 new=(
                     "            && false\n"
-                    "            && let Some(held) ="
-                    " self.singleton_ever_owned.get(tenant.tenant())"
+                    "            && let Some(existing) ="
+                    " self.singleton_owner.get(tenant.tenant())"
                 ),
             ),
-            # The persistence guard: the commit rows must WRITE the lifetime record of a
-            # singleton whose application is gone, or a restart loses it — the loaded registry
-            # would then accept a second application, and rows holding such a singleton tenant
-            # would not load at all. `singleton_row` builds the row for both the full export
-            # (`rows`) and the change capture; dropping the owner-less row there loses the
-            # record, and the probe's restart half refuses it.
+            # The persistence guard: the commit rows must WRITE the ownership, or the rows of a
+            # singleton tenant with its application do not load.
             Mutation(
-                name="singleton-lifetime-record-in-rows",
+                name="singleton-owner-in-rows",
                 path="ratahq-tenancy/src/registry_rows.rs",
-                old="            (None, None) => Ok(None),",
-                new="            (None, _) => Ok(None),",
+                old="        let owner = self.singleton_owner.get(tenant)?;",
+                new="        let owner = self.singleton_owner.get(tenant).filter(|_| false)?;",
             ),
             # The commit gate (`check_committable`, run by `rows` and `take_changes_with_base`):
             # no rows while a singleton tenant still awaits its application.
@@ -559,38 +451,17 @@ GUARANTEES: list[Guarantee] = [
         ),
     ),
     Guarantee(
-        name="restore-former-tenant-value",
+        name="restore-application-credential",
         kind="state",
         crate="ratahq-tenancy",
         target=("--lib",),
-        probe="probe_a_snapshot_with_a_forged_former_tenant_never_becomes_a_registry",
+        probe="probe_a_snapshot_with_an_application_without_a_credential_never_becomes_a_registry",
         guards=(
             Mutation(
-                name="restore-former-tenant-value",
+                name="restore-application-credential",
                 path="ratahq-tenancy/src/registry.rs",
-                old="                Some(tenant) if !self.tenants.contains_key(tenant) => {",
-                new="                Some(tenant) if false && !self.tenants.contains_key(tenant) => {",
-            ),
-        ),
-    ),
-    Guarantee(
-        name="restore-active-credential",
-        kind="state",
-        crate="ratahq-tenancy",
-        target=("--lib",),
-        probe="probe_a_snapshot_with_a_serving_app_and_no_active_credential_never_becomes_a_registry",
-        guards=(
-            Mutation(
-                name="restore-active-credential",
-                path="ratahq-tenancy/src/registry.rs",
-                old=(
-                    "            if record.lifecycle_state().serves_ordinary_traffic()\n"
-                    "                && self.credentials.active_epoch(id).is_none()"
-                ),
-                new=(
-                    "            if false\n"
-                    "                && self.credentials.active_epoch(id).is_none()"
-                ),
+                old="            if self.credentials.credential(id).is_none() {",
+                new="            if false && self.credentials.credential(id).is_none() {",
             ),
         ),
     ),
@@ -1108,6 +979,7 @@ def main() -> int:
         print(f"unknown guarantee(s): {', '.join(sorted(unknown))}", file=sys.stderr)
         return 2
 
+    started = time.monotonic()
     workspace: pathlib.Path | None = None
     # Digest the live tree BEFORE copying so the copy step itself is inside the guarantee.
     live_digest = _tree_digest(LIVE_ENGINE)
@@ -1155,6 +1027,8 @@ def main() -> int:
         if workspace is not None:
             shutil.rmtree(workspace, ignore_errors=True)
 
+    # Include isolation, compilation and cleanup when budgeting a CI job.
+    print(f"Elapsed: {time.monotonic() - started:.1f}s for {len(verdicts)}/{len(selected)} guarantees")
     if halted:
         print(f"\nRUN HALTED — HARNESS INTEGRITY LOST: {halted}", file=sys.stderr)
         print(

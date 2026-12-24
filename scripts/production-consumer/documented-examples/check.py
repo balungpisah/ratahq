@@ -246,9 +246,12 @@ class Contract:
             raise Refused(f"{where} body: {problem}")
 
     def answer(self, template: str, operation: dict) -> dict:
-        """A documented success. A trust opinion abstains, the case an example must handle."""
+        """A documented success. A trust opinion abstains and access is due for renewal, the cases an
+        example must handle."""
         if template == "/passport/trust-opinion":
             return fixture("trust-opinion-response-no-platform-attestation")
+        if template == "/access":
+            return fixture("access-response-due")
         content = self.resolve(operation["responses"]["200"])["content"]["application/json"]
         if example := first_example(content):
             return example

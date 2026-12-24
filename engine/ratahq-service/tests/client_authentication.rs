@@ -88,7 +88,6 @@ fn current(registration: &RegisteredWorkloadClient) -> CurrentAuthority<'_> {
         mandate_epoch: 3,
         grant_epoch: 5,
         policy_root_epoch: 13,
-        grant_enabled: true,
     }
 }
 
@@ -259,22 +258,9 @@ async fn assertion_replay_and_stale_authority_refuse_across_restart() {
         .authenticate(request(&jwt), &registered, NOW)
         .unwrap_or_else(|error| panic!("valid fixture must authenticate: {error:?}"));
     assert_eq!(authenticated.client_id(), "client-production");
-    assert_eq!(authenticated.assertion_jti(), "one-use-across-restart");
     assert_eq!(
         authority.authenticate(request(&jwt), &registered, NOW),
         Err(ClientAuthError::AssertionReplay)
-    );
-
-    // The component codec is not the restart path; an unconfigured standalone authentication
-    // cache it produces is not a restorable service authority either.
-    let serialized = serde_json::to_vec(&authority.snapshot())
-        .unwrap_or_else(|error| panic!("state must serialize: {error}"));
-    let restored_state = serde_json::from_slice(&serialized)
-        .unwrap_or_else(|error| panic!("state must deserialize: {error}"));
-    assert_eq!(
-        ClientAuthAuthority::restore_with_chain_head(restored_state, None),
-        Err(ClientAuthError::InvalidOperation),
-        "an unconfigured standalone authentication cache is not a restorable service authority"
     );
 
     let mut rotated = registered.clone();
@@ -381,7 +367,6 @@ fn opaque_workload_tokens_are_bounded_and_separately_authorized() {
         mandate_epoch: 4,
         grant_epoch: 5,
         policy_root_epoch: 13,
-        grant_enabled: true,
     };
     assert_eq!(
         authority.authorize_operation(
@@ -407,13 +392,6 @@ fn opaque_workload_tokens_are_bounded_and_separately_authorized() {
         Err(ClientAuthError::InsufficientScope)
     );
 
-    let restored_state = serde_json::from_str(&persisted)
-        .unwrap_or_else(|error| panic!("state must deserialize: {error}"));
-    assert_eq!(
-        ClientAuthAuthority::restore_with_chain_head(restored_state, None),
-        Err(ClientAuthError::InvalidOperation),
-        "only a fully installed service authority is restartable"
-    );
     // A token is invalidated only through the epochs it recorded: a rotated key (or a disabled
     // client) advances them, and no per-token revocation exists.
     let rotated = RegisteredWorkloadClient {

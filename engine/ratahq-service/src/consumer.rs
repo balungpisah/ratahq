@@ -21,10 +21,9 @@ mod provider_routes;
 mod registration;
 mod subject_actions;
 mod subject_invitations;
+mod subject_passkeys;
 mod trust;
 
-#[cfg(test)]
-pub(crate) use adjudication::case_embeds_subject as adjudication_case_embeds_subject;
 pub use adjudication::{
     CanonicalizePersonCommand, CloseResolutionCaseCommand, CompleteRecoveryCommand,
     CompromisePersonCommand, IdentityAdjudicationOutcome, IdentityPersonState,
@@ -67,14 +66,13 @@ pub use memberships::{
     SubjectClaimAcceptedResult,
 };
 pub use onboarding::{
-    AccessAnswer, AccessEnds, ApplicationActivationDecision, ApplicationRosterView,
-    ApprovedConsumerPackage, ClientInventoryRow, ClientInventoryView, ClientLifecycleAction,
-    ClientLifecycleCommand, ClientLifecycleResult, InitialAdjudicationAuthority,
-    InitialManagementAuthority, ManagementOnboardingCommand, OnboardingResult,
+    AccessAnswer, AccessEnds, ApplicationActivationDecision, ApplicationLifecycleAction,
+    ApplicationLifecycleCommand, ApplicationLifecycleResult, ApprovedConsumerPackage,
+    ClientInventoryRow, ClientInventoryView, ClientLifecycleAction, ClientLifecycleCommand,
+    ClientLifecycleResult, InitialAdjudicationAuthority, InitialManagementAuthority,
+    ManagementOnboardingCommand, OnboardingResult,
 };
-pub(crate) use onboarding::{
-    OnboardingPackageSummary, application_authority_is_valid, validate_onboarding_package,
-};
+pub(crate) use onboarding::{OnboardingPackageSummary, validate_onboarding_package};
 pub use operation::{ConsumerOperationResult, OperationView};
 pub(crate) use operation::{PreparedConsumerOperation, decode_operation_view};
 pub(crate) use projection::{
@@ -95,9 +93,9 @@ pub use proposals::{
 };
 pub(crate) use provider_routes::route_refusal;
 pub use provider_routes::{
-    ProviderRouteKeysRotatedResult, ProviderRouteOutcome, ProviderRouteRegisteredResult,
-    ProviderRouteView, ProviderRouteWithdrawnResult, RegisterProviderRouteCommand,
-    RotateProviderRouteKeysCommand, WithdrawProviderRouteCommand,
+    ProviderKeyRefreshTarget, ProviderRouteKeysRotatedResult, ProviderRouteOutcome,
+    ProviderRouteRegisteredResult, ProviderRouteView, ProviderRouteWithdrawnResult,
+    RegisterProviderRouteCommand, RotateProviderRouteKeysCommand, WithdrawProviderRouteCommand,
 };
 pub use registration::{
     RegistrationDecision, RegistrationDecisionCommand, RegistrationDecisionResult,
@@ -118,10 +116,16 @@ pub(crate) use subject_actions::{
 pub use subject_invitations::{
     InvitationIssuedResult, InvitationRedeemedResult, IssueInvitationCommand,
     RedeemInvitationCommand, SUBJECT_ACTOR_CLIENT_ID, SubjectLoginRoute,
+    TokenEndpointAuthentication,
 };
 pub(crate) use subject_invitations::{
     parse_route_coordinates as subject_invitations_coordinates, subject_refused,
 };
+pub use subject_passkeys::{
+    SubjectPasskeyAddedResult, SubjectPasskeyRemovalCancelledResult,
+    SubjectPasskeyRemovalRequestedResult, SubjectPasskeyView, SubjectPasskeysView,
+};
+pub(crate) use subject_passkeys::{parse_passkey_ref, passkey_refused};
 pub(crate) use trust::{ReleaseCheck, TrustOpinionPlan, TrustServing};
 
 pub const MANAGEMENT_SCOPE: &str = "management-onboard";

@@ -2,42 +2,53 @@ import React from "react";
 
 export type SurfaceName = "Home" | "Workbench" | "Join" | "Console" | "Operator" | "Me";
 
-const SHELL_NAV_ITEMS: ReadonlyArray<{ name: Exclude<SurfaceName, "Me">; href: string }> = [
+/** Each of these is the only page its process serves, so it links to no other. */
+const LONE_SURFACES: Partial<Record<SurfaceName, { href: string; label: string; nav: string }>> = {
+  Me: { href: "/me", label: "Personal Ledger (/me)", nav: "Personal ledger navigation" },
+  Operator: { href: "/operator", label: "Operator", nav: "Operator console navigation" },
+};
+
+const SHELL_NAV_ITEMS: ReadonlyArray<{ name: SurfaceName; href: string }> = [
   { name: "Home", href: "/" },
   { name: "Workbench", href: "/workbench" },
   { name: "Join", href: "/join" },
   { name: "Console", href: "/consumer" },
-  { name: "Operator", href: "/operator" },
 ];
 
 export interface SurfaceNavProps {
   current: SurfaceName;
+  /** Link to the workbench: only where `useWorkbenchServed` found it. */
+  workbench?: boolean;
   rightSlot?: React.ReactNode;
 }
 
 /**
  * Shared accessible navigation bar.
  * Renders `<span aria-current="page">` for the active surface and `<a href>` for siblings.
- * On `/me` (origin-isolated on `ratahq-api`), renders only the personal ledger identity.
+ * `/me` (on `ratahq-api`) and `/operator` (a shell without the public pages) name only themselves.
  */
-export function SurfaceNav({ current, rightSlot }: SurfaceNavProps) {
+export function SurfaceNav({ current, workbench = false, rightSlot }: SurfaceNavProps) {
+  const lone = LONE_SURFACES[current];
+  const items = SHELL_NAV_ITEMS.filter(
+    (item) => item.name !== "Workbench" || workbench || current === "Workbench",
+  );
   return (
     <header className="topbar">
       <div className="topbar-inner">
         <div className="row">
-          <a className="brand" href={current === "Me" ? "/me" : "/"}>
+          <a className="brand" href={lone?.href ?? "/"}>
             <span className="brand-mark" aria-hidden="true">
               R
             </span>
             <span>RataHQ</span>
           </a>
-          {current === "Me" ? (
-            <nav className="surface-nav" aria-label="Personal ledger navigation">
-              <span aria-current="page">Personal Ledger (/me)</span>
+          {lone ? (
+            <nav className="surface-nav" aria-label={lone.nav}>
+              <span aria-current="page">{lone.label}</span>
             </nav>
           ) : (
             <nav className="surface-nav" aria-label="Primary surfaces">
-              {SHELL_NAV_ITEMS.map((item) =>
+              {items.map((item) =>
                 item.name === current ? (
                   <span key={item.name} aria-current="page">
                     {item.name}

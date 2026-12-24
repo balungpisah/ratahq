@@ -18,7 +18,7 @@
 - [Integration Workbench](/workbench): Private demo sandbox for testing `bootstrap-summary.json` bindings, typed claims, lifecycle events, disputes, and Passport projections.
 - [Workload Registration](/join): Self-service browser Ed25519 key generation (`0600` credential download), registration filing, and zero-seed challenge-response status checks.
 - [Approved Consumer Console](/consumer): Real workload console using in-memory `0600` credentials for claims, lifecycle, canonical evidence signing, contextual trust opinions, memberships, and business history.
-- [Operator Console](/operator): Authority operations, client lifecycle, identity adjudication, and the live LLM Parameter Advisor & 6-scenario Adversarial Simulation Lab.
+- Operator Console (`/operator`, a separate private deployment that serves none of the pages above): Authority operations, client lifecycle, identity decisions, and the live LLM Parameter Advisor & 6-scenario Adversarial Simulation Lab.
 - End-Subject Portal (`/me` on dedicated `SUBJECT_HOST`): Origin-isolated personal record, bindings, presentation grants, contestation, and recovery codes.
 
 ## Official SDKs & CLIs

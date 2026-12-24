@@ -12,7 +12,7 @@ Evidence admission, lifecycle/erasure, roster publication and grouping signing u
 the custody-backed offline operator commands with the server stopped. The journey
 never reads a governor signing seed. Fixture evidence authors have their own keys
 explicitly established in the governed catalog; workload authentication is not
-human consent. Production propagation remains unauthorized.
+human consent. It does not request a trust opinion.
 
 Requires built API/consumer binaries, psql, an empty disposable PostgreSQL database,
 and Python cryptography. Runtime and migration roles may be separate.
@@ -811,7 +811,6 @@ def main() -> int:
         cli("get-dispute-state", extra=["--claim-id", primary_claim])
         cli("get-management-dispute-state", "manager",
             extra=["--application-id", APPLICATION, "--claim-id", primary_claim])
-        cli("get-application-roster", "manager", extra=["--application-id", APPLICATION])
         history = cli("get-history")
         cli("get-history-detail", extra=["--event-id", history["events"][0]["event_id"]])
 
@@ -984,6 +983,12 @@ def main() -> int:
         }, token)
         expect("foreign tenant grouping", status, body, 422, "request-refused")
         note("ADMITTED_DERIVATION_JOURNEY_OK")
+        query = {"tenant_id": TENANT, "record": {"kind": "outcome", "id": "outcome-smoke-1"}}
+        query_file = scratch / "locked-retention.json"
+        query_file.write_text(json.dumps(query))
+        locked = run_api(binary, env, ["evidence", "retention", "--file", str(query_file)])
+        if locked.returncode == 0 or "another ratahq-api process" not in locked.stderr:
+            fail("retention did not respect the serving process lock")
         stop_service(service)
 
         transition_content = {
@@ -1011,9 +1016,7 @@ def main() -> int:
                          "signature_sha256": signature_sha256},
             }],
         })
-        disposition = operator_command(binary, env, scratch, ["evidence", "retention"], {
-            "tenant_id": TENANT, "record": {"kind": "outcome", "id": "outcome-smoke-1"},
-        })
+        disposition = operator_command(binary, env, scratch, ["evidence", "retention"], query)
         if disposition["disposition"]["state"] != "erased":
             fail(f"erasure did not persist its disposition: {disposition}")
         service = start_service(binary, env, base, scratch)

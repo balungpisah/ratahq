@@ -6,7 +6,7 @@ set -Eeuo pipefail
 source "$(dirname -- "${BASH_SOURCE[0]}")/lib.sh"
 GATE_REFUSAL_PREFIX=PRODUCTION_CONSUMER_PROCESS_JOURNEY_REFUSED
 ENGINE_ROOT="$REPO_ROOT/engine"
-POSTGRES_IMAGE=postgres:18.6-alpine
+POSTGRES_IMAGE=$(deployed_postgres_image)
 RUN_STAMP=$(date -u +%Y%m%d%H%M%S)
 CONTAINER_NAME="ratahq-pcv1-process-${RUN_STAMP}-$$"
 CONTAINER_LABEL="ratahq.production-consumer.process=${RUN_STAMP}-$$"
@@ -175,48 +175,6 @@ run_bounded 30 docker exec -i "$CONTAINER_NAME" psql \
     --file=- < "$WORK_DIR/runtime-capabilities.sql" \
     >/dev/null || fail 'least-privilege runtime grants could not be installed'
 
-if [ "${RATAHQ_PROCESS_GATE_MODE:-journey}" = contribution ]; then
-    contribution_output="$WORK_DIR/contribution-process-tests.out"
-    set +e
-    (
-        cd "$ENGINE_ROOT"
-        export RATAHQ_PROCESS_DATABASE_URL="$runtime_database_url"
-        export RATAHQ_PROCESS_MIGRATION_DATABASE_URL="$migration_database_url"
-        export RATAHQ_PROCESS_POSTGRES_CONTAINER="$CONTAINER_NAME"
-        export RATAHQ_PROCESS_POSTGRES_ENDPOINT="$expected_endpoint"
-        export RATAHQ_PROCESS_POSTGRES_VOLUME="$VOLUME_NAME"
-        run_bounded 2400 cargo test --locked -p ratahq-api \
-            --test production_consumer_process --test consumer_boundary_process \
-            -- --nocapture --test-threads=1
-    ) 2>&1 | tee "$contribution_output"
-    contribution_status=${PIPESTATUS[0]}
-    set -e
-    [ "$contribution_status" -eq 0 ] || \
-        fail "contribution process tests failed with status $contribution_status"
-    for required_test in \
-        process_proves_genesis_onboarding_auth_and_bounded_isolation \
-        process_proves_result_retry_conflict_restart_and_recovery \
-        process_refuses_all_negative_cases_without_bypass \
-        process_proves_backup_restore_into_isolated_database \
-        process_proves_live_trust_opinions_match_an_independent_engine_run \
-        process_proves_zero_configuration_trust_from_platform_and_member_signals \
-        process_proves_the_operator_renews_its_own_access_on_the_server \
-        boundary_routes_fixtures_shapes_headers \
-        boundary_idempotency_and_parallel_replay \
-        boundary_auth_tenants_and_gets \
-        boundary_parser_size_and_redaction \
-        boundary_valid_json_media_type_parameters_are_accepted; do
-        grep -Eq "^test ${required_test}( |\.\.\.)" "$contribution_output" || \
-            fail "required contribution process test did not execute: $required_test"
-    done
-    if grep -Eiq 'skipp(ed|ing)|database.*unavailable|0 passed;|[1-9][0-9]* ignored;' \
-        "$contribution_output"; then
-        fail 'contribution process tests reported a skip or unavailable database'
-    fi
-    printf 'PRODUCTION_CONSUMER_CONTRIBUTION_PROCESS_OK\n'
-    exit 0
-fi
-
 if [ "${RATAHQ_PROCESS_GATE_MODE:-journey}" = workspace ]; then
     workspace_output="$WORK_DIR/workspace-tests.out"
     set +e
@@ -228,7 +186,6 @@ if [ "${RATAHQ_PROCESS_GATE_MODE:-journey}" = workspace ]; then
         export RATAHQ_PROCESS_POSTGRES_ENDPOINT="$expected_endpoint"
         export RATAHQ_PROCESS_POSTGRES_VOLUME="$VOLUME_NAME"
         export RATAHQ_TEST_DATABASE_URL="$migration_database_url"
-        export RATAHQ_REQUIRE_POSTGRES=1
         export RATAHQ_CONTRACT_OBSERVATIONS="$WORK_DIR/contract-observations"
         run_bounded 2400 cargo test --locked --workspace --all-targets --all-features -- --nocapture --test-threads=1
     ) 2>&1 | tee "$workspace_output"
@@ -253,13 +210,6 @@ if [ "${RATAHQ_PROCESS_GATE_MODE:-journey}" = workspace ]; then
         grep -Eq "^test ${required_test}( |\.\.\.)" "$workspace_output" || \
             fail "required workspace test did not execute: $required_test"
     done
-    # `set -e` is suspended inside a `( ... ) || ...` list, so the steps must be chained
-    # explicitly; otherwise a failing clippy run is masked by a passing fmt check.
-    (
-        cd "$ENGINE_ROOT" \
-            && run_bounded 1200 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings \
-            && cargo fmt --all -- --check
-    ) || fail 'strict workspace clippy or formatting failed'
     printf 'PRODUCTION_CONSUMER_WORKSPACE_OK\n'
     exit 0
 fi

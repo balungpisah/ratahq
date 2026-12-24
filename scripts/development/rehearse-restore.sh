@@ -11,10 +11,14 @@
 # the row counts, and destroys everything it created. The plaintext dump lives only in a private
 # temporary directory that is shredded on exit.
 #
+# A runtime.json with `removals_file` needs `--removals`: the newest decrypted copy of the removals
+# list. The rehearsal works on its own copy of it, and applies every departure and erasure that the
+# backup is too old to know.
+#
 # Usage:
 #   scripts/development/rehearse-restore.sh --backup X.dump.age --manifest X.manifest.json \
 #       --identity <backup-identity> --runtime-dir deploy/development/runtime \
-#       [--image ratahq:development] [--postgres-image postgres:18.6-bookworm] [--record out.json]
+#       [--removals removals.jsonl] [--image ratahq:development] [--postgres-image postgres:18.6-bookworm] [--record out.json]
 set -Eeuo pipefail
 umask 077
 
@@ -23,13 +27,14 @@ image=ratahq:development
 postgres_image=postgres:18.6-bookworm
 least_privilege=$script_dir/../../deploy/sql/least-privilege.sql.example
 record=
-backup= manifest= identity= runtime_dir=
+backup= manifest= identity= runtime_dir= removals=
 while [[ $# -gt 0 ]]; do
     case $1 in
         --backup) backup=$2; shift 2 ;;
         --manifest) manifest=$2; shift 2 ;;
         --identity) identity=$2; shift 2 ;;
         --runtime-dir) runtime_dir=$2; shift 2 ;;
+        --removals) removals=$2; shift 2 ;;
         --image) image=$2; shift 2 ;;
         --postgres-image) postgres_image=$2; shift 2 ;;
         --least-privilege) least_privilege=$2; shift 2 ;;
@@ -56,6 +61,12 @@ done
 for file in runtime.json genesis-plan.json custody.json management-bootstrap.json; do
     [[ -f $runtime_dir/$file ]] || refuse "runtime directory lacks $file"
 done
+removals_file=$(jq -r '.removals_file // empty' "$runtime_dir/runtime.json")
+if [[ -n $removals_file ]]; then
+    [[ -s $removals ]] || refuse "runtime.json names a removals list; --removals must name its newest copy"
+elif [[ -n $removals ]]; then
+    refuse "runtime.json names no removals_file, so --removals would not be used"
+fi
 [[ -f $least_privilege ]] || refuse "least-privilege SQL not found at $least_privilege"
 docker image inspect "$image" >/dev/null 2>&1 || refuse "image $image is not present locally"
 runtime_dir=$(cd "$runtime_dir" && pwd)
@@ -149,11 +160,13 @@ docker network create --internal "$net" >/dev/null
 docker run --detach --name "$pg" --network "$net" \
     --env POSTGRES_DB=ratahq --env POSTGRES_USER=ratahq_migration --env POSTGRES_PASSWORD="$migration_password" \
     "$postgres_image" >/dev/null
+# The image starts a socket-only server during init and then shuts it down.
+# Wait for the final server to listen on TCP before restoring.
 for _ in $(seq 1 60); do
-    if pg_exec pg_isready -U ratahq_migration -d ratahq >/dev/null 2>&1; then break; fi
+    if pg_exec pg_isready -h 127.0.0.1 -U ratahq_migration -d ratahq >/dev/null 2>&1; then break; fi
     sleep 1
 done
-pg_exec pg_isready -U ratahq_migration -d ratahq >/dev/null 2>&1 || fail_step isolated-database "postgres did not become ready"
+pg_exec pg_isready -h 127.0.0.1 -U ratahq_migration -d ratahq >/dev/null 2>&1 || fail_step isolated-database "postgres did not become ready"
 psql_target "create role ratahq_runtime login nosuperuser nocreatedb nocreaterole noinherit noreplication nobypassrls password '$runtime_password'" >/dev/null
 step isolated-database "created on private network $net"
 
@@ -169,7 +182,7 @@ restored_counts=$(row_counts)
 step row-counts "every table equals the manifest"
 
 verify_schema_integrity() {
-    local table relkind journal_total part_total col_count bad_macs
+    local table relkind journal_total part_total
     for table in authority_entities authority_tokens operations business_history journal; do
         relkind=$(psql_target "select c.relkind from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname = 'public' and c.relname = '$table'")
         [[ $relkind == r || $relkind == p ]] || fail_step schema-integrity "missing required table public.$table"
@@ -192,16 +205,20 @@ verify_schema_integrity() {
         [[ $journal_total -eq $part_total ]] || fail_step schema-integrity "partitioned journal count $journal_total != partition sum $part_total"
     fi
 
-    # Verify integrity MAC columns on operations (receipt_mac) and business_history (history_mac).
-    col_count=$(psql_target "select count(*) from information_schema.columns where table_schema = 'public' and ((table_name = 'operations' and column_name = 'receipt_mac') or (table_name = 'business_history' and column_name = 'history_mac'))")
-    [[ $col_count == 2 ]] || fail_step schema-integrity "expected receipt_mac and history_mac columns, found $col_count"
-    bad_macs=$(psql_target "select (select count(*) from public.operations where receipt_mac is not null and octet_length(receipt_mac) <> 32) + (select count(*) from public.business_history where history_mac is not null and octet_length(history_mac) <> 32)")
-    [[ $bad_macs == 0 ]] || fail_step schema-integrity "found $bad_macs rows with invalid receipt_mac/history_mac length"
 }
 
 verify_schema_integrity
-step schema-integrity "authority_entities, authority_tokens, receipt_mac/history_mac and journal verified"
+step schema-integrity "authority_entities, authority_tokens, operations, business_history and journal verified"
 
+# The process runs under its own uid and appends to the list, so it gets a copy it may write.
+removals_volume=()
+if [[ -n $removals_file ]]; then
+    mkdir -m 0777 "$tmp/removals"
+    cp -- "$removals" "$tmp/removals/$(basename "$removals_file")"
+    chmod 0666 "$tmp/removals/$(basename "$removals_file")"
+    chmod 0711 "$tmp"
+    removals_volume=(--volume "$tmp/removals:$(dirname "$removals_file")")
+fi
 start_app() {
     docker run --detach --name "$app" --network "$net" --read-only \
         --tmpfs /tmp:rw,nosuid,nodev,size=16m \
@@ -211,6 +228,7 @@ start_app() {
         --volume "$runtime_dir/genesis-plan.json:/run/config/ratahq/genesis-plan.json:ro" \
         --volume "$runtime_dir/custody.json:/run/secrets/ratahq/custody.json:ro" \
         --volume "$runtime_dir/management-bootstrap.json:/run/secrets/ratahq/management-bootstrap.json:ro" \
+        ${removals_volume[@]+"${removals_volume[@]}"} \
         "$image" >/dev/null
 }
 wait_ready() {
@@ -230,6 +248,14 @@ start_app
 wait_ready || fail_step readiness "process did not admit readiness against the restored database"
 ready_epoch=$(epoch)
 step readiness "ready $(( ready_epoch - started_epoch ))s after rehearsal start"
+
+if [[ -n $removals_file ]]; then
+    settled=$(docker logs "$app" 2>&1 | grep -F '"event":"startup-removals-settled"' | tail -n 1) \
+        || fail_step removals "the process did not report the removals list"
+    step removals "$(jq -c '{listed, departures_applied, erasures_applied, not_present, other_content, appended, splits_pending}' <<<"$settled")"
+    # Applying removals writes to the database; the restart below must then change nothing more.
+    expected_counts=$(row_counts)
+fi
 
 metrics=$(app_curl http://127.0.0.1:8791/metrics)
 for component in accepting database service clock; do

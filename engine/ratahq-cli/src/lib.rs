@@ -1,23 +1,17 @@
 //! The offline operator tool for the RataHQ first-party engine.
 //!
 //! This crate is a file adapter and nothing else. It reads JSON files (or stdin), calls the
-//! decided algorithms of [`ratahq_engine`], and writes their serde forms back out. Artifact
-//! bookkeeping remains intact under an `attribution` or `scores` field; the adapter adds an
-//! explicit manifest-binding disposition and the artifact's quarantine facts. Engine refusals
-//! are passed through verbatim rather than rephrased.
+//! trust computation of [`ratahq_engine`], and writes the results' serde forms back out. Engine
+//! refusals are passed through verbatim rather than rephrased.
 //!
 //! What this tool is not:
 //!
-//! - it grants no authority. Nothing here designates an anchor, admits evidence, or
-//!   authorizes execution; a manifest it prints still carries
-//!   `execution_authorization: withheld`, exactly as the engine emits it;
-//! - it executes no mechanism manifest. An `ExecutionArtifact` is an input to be read, never
-//!   an output. `trust` evaluates the evidence-flow computation of
+//! - it grants no authority. `trust` evaluates the evidence-flow computation of
 //!   `docs/plans/2026-11-10-trust-math-v2.md` over one self-contained request document and
 //!   prints the result; it publishes nothing and stores nothing;
 //! - it is not the storage or service layer. Persistence lives in `ratahq-store` /
 //!   `ratahq-store-postgres` and the network surface in `ratahq-api`; this tool touches
-//!   neither, so local manifest custody or authenticity is not established by this CLI.
+//!   neither.
 //!
 //! Everything is fail-closed, including argument handling: an unknown command, an unknown
 //! flag, a flag given twice, a flag missing its value, or two inputs both asking to read
@@ -35,17 +29,15 @@ use std::{
 };
 
 use ratahq_engine::{
-    AnchorRelativeScores, AttributionSet, ControlDispositionSet, EngineError, ExecutionArtifact,
-    FirstPartyControlRoster, MechanismManifest, ObservationSnapshot, Rational, SubjectId,
-    TrustError, anchor_relative_scores, attribute, revoke_anchor,
+    Rational, TrustError,
     trust::{
         advisor::{TrustParameterProposal, analyze_area_health, evaluate_parameter_proposal},
         number::Interval64,
         parameters::TrustParameterSet,
+        parameters::default_trust_parameter_set,
         request::{AreaRequest, Arithmetic, assess},
-        simulate::{default_trust_parameter_set, run_adversarial_suite},
+        simulate::run_adversarial_suite,
     },
-    verify_residue_free,
 };
 use serde::{Serialize, de::DeserializeOwned};
 
@@ -70,13 +62,6 @@ It grants no authority: it reads JSON files and prints what the engine computes 
 them. Storage and the service surface are separate crates.
 
 usage:
-  ratahq-cli roster-dispositions --roster <file> --subjects <comma-list>
-  ratahq-cli manifest --snapshot <file> --roster <file>
-  ratahq-cli attribute --artifact <file> [--manifest <file>]
-  ratahq-cli scores --artifact <file> [--manifest <file>]
-  ratahq-cli revoke --snapshot <file> --subject <id>
-  ratahq-cli residue --artifact <file> --group <anchor-group>
-  ratahq-cli verify-manifest --manifest <file>
   ratahq-cli trust --input <file> [--exact] [--explain]
   ratahq-cli trust-health --input <file>
   ratahq-cli trust-simulate [--params <file>]
@@ -84,15 +69,6 @@ usage:
   ratahq-cli help
 
 commands:
-  roster-dispositions  derive control dispositions for exactly the named subjects
-  manifest             build the mechanism manifest for a snapshot under a roster
-  attribute            decompose terminals; optionally verify against a supplied manifest
-  scores               report scores; optionally verify against a supplied manifest
-  revoke               withdraw one anchor designation, printing the revoked snapshot
-  residue              audit an executed artifact for traces of a revoked anchor group;
-                       a group naming no subject the artifact knows is refused
-  verify-manifest      recompute a manifest's digest, compare it to the declared one,
-                       and check its content against the engine's construction rules
   trust                assess the request's targets in one area from one view: opinions
                        (published decimals or typed abstentions), with --explain the top
                        10 referees per target; --exact computes in exact rationals instead
@@ -108,11 +84,6 @@ commands:
                        or base_parameter_digest mismatch (exit 1)
 
 Any <file> may be \"-\" to read that input from stdin; at most one input may do so.
-Artifact outputs always include `manifest_binding.status`: `unverified` without
-`--manifest`, or `verified` only after engine binding verification against the supplied
-manifest. The standalone CLI does not authenticate manifest custody or provenance.
-Artifact outputs also retain `publication_state` and `production_authorized`; accepted
-artifacts remain quarantined internal experiments and cannot claim production authority.
 Output is pretty-printed JSON.
 
 exit codes:
@@ -132,12 +103,6 @@ enum Failure {
     Refused(String),
     /// An input could not be read or parsed.
     Fault(String),
-}
-
-impl From<EngineError> for Failure {
-    fn from(error: EngineError) -> Self {
-        Self::Refused(error.to_string())
-    }
 }
 
 impl From<TrustError> for Failure {
@@ -197,13 +162,6 @@ fn dispatch<R: Read>(args: &[String], stdin: &mut R) -> Result<String, Failure> 
     let mut inputs = Inputs::new(stdin);
     match command {
         Command::Help => Ok(USAGE.to_owned()),
-        Command::RosterDispositions => roster_dispositions(&flags, &mut inputs),
-        Command::Manifest => manifest(&flags, &mut inputs),
-        Command::Attribute => attribute_command(&flags, &mut inputs),
-        Command::Scores => scores(&flags, &mut inputs),
-        Command::Revoke => revoke(&flags, &mut inputs),
-        Command::Residue => residue(&flags, &mut inputs),
-        Command::VerifyManifest => verify_manifest(&flags, &mut inputs),
         Command::Trust => trust(&flags, &switches, &mut inputs),
         Command::TrustHealth => trust_health(&flags, &mut inputs),
         Command::TrustSimulate => trust_simulate(&flags, &mut inputs),
@@ -212,82 +170,7 @@ fn dispatch<R: Read>(args: &[String], stdin: &mut R) -> Result<String, Failure> 
 }
 
 // --------------------------------------------------------------------------
-// Commands. Each reads its inputs, invokes the applicable engine boundaries, and prints.
-// Artifact commands may invoke binding verification before intact bookkeeping derivation.
-
-fn roster_dispositions<R: Read>(
-    flags: &Flags,
-    inputs: &mut Inputs<'_, R>,
-) -> Result<String, Failure> {
-    let roster_path = require(flags, "roster")?;
-    let subjects = subject_list(require(flags, "subjects")?)?;
-    let roster: FirstPartyControlRoster = inputs.read_json(roster_path)?;
-    let set: ControlDispositionSet = roster.dispositions(&subjects)?;
-    emit(&set)
-}
-
-fn manifest<R: Read>(flags: &Flags, inputs: &mut Inputs<'_, R>) -> Result<String, Failure> {
-    let snapshot_path = require(flags, "snapshot")?;
-    let roster_path = require(flags, "roster")?;
-    let snapshot: ObservationSnapshot = inputs.read_json(snapshot_path)?;
-    let roster: FirstPartyControlRoster = inputs.read_json(roster_path)?;
-    let manifest: MechanismManifest = snapshot.to_mechanism_manifest(&roster)?;
-    emit(&manifest)
-}
-
-fn attribute_command<R: Read>(
-    flags: &Flags,
-    inputs: &mut Inputs<'_, R>,
-) -> Result<String, Failure> {
-    let artifact: ExecutionArtifact = inputs.read_json(require(flags, "artifact")?)?;
-    let manifest_binding =
-        manifest_binding(&artifact, flags.get("manifest").map(String::as_str), inputs)?;
-    let attribution: AttributionSet = attribute(&artifact)?;
-    emit(&AttributionOutput {
-        manifest_binding,
-        publication_state: &artifact.publication_state,
-        production_authorized: artifact.production_authorized,
-        attribution,
-    })
-}
-
-fn scores<R: Read>(flags: &Flags, inputs: &mut Inputs<'_, R>) -> Result<String, Failure> {
-    let artifact: ExecutionArtifact = inputs.read_json(require(flags, "artifact")?)?;
-    let manifest_binding =
-        manifest_binding(&artifact, flags.get("manifest").map(String::as_str), inputs)?;
-    let scores: AnchorRelativeScores = anchor_relative_scores(&artifact)?;
-    emit(&ScoresOutput {
-        manifest_binding,
-        publication_state: &artifact.publication_state,
-        production_authorized: artifact.production_authorized,
-        scores,
-    })
-}
-
-fn revoke<R: Read>(flags: &Flags, inputs: &mut Inputs<'_, R>) -> Result<String, Failure> {
-    let snapshot_path = require(flags, "snapshot")?;
-    let subject = SubjectId::new(require(flags, "subject")?)?;
-    let snapshot: ObservationSnapshot = inputs.read_json(snapshot_path)?;
-    let revoked = revoke_anchor(&snapshot, &subject)?;
-    emit(&revoked)
-}
-
-fn residue<R: Read>(flags: &Flags, inputs: &mut Inputs<'_, R>) -> Result<String, Failure> {
-    let artifact_path = require(flags, "artifact")?;
-    let group = require(flags, "group")?.to_owned();
-    let artifact: ExecutionArtifact = inputs.read_json(artifact_path)?;
-    verify_residue_free(&artifact, &group)?;
-    emit(&ResidueReport { residue_free: true })
-}
-
-fn verify_manifest<R: Read>(flags: &Flags, inputs: &mut Inputs<'_, R>) -> Result<String, Failure> {
-    let manifest: MechanismManifest = inputs.read_json(require(flags, "manifest")?)?;
-    manifest.verify_digest()?;
-    manifest.validate_content()?;
-    emit(&DigestReport {
-        mechanism_sha256: manifest.mechanism_sha256,
-    })
-}
+// Commands. Each reads its inputs, calls the engine, and prints.
 
 fn trust<R: Read>(
     flags: &Flags,
@@ -334,69 +217,6 @@ fn trust_shadow_diff<R: Read>(
     emit(&report)
 }
 
-fn manifest_binding<'artifact, R: Read>(
-    artifact: &'artifact ExecutionArtifact,
-    manifest_path: Option<&str>,
-    inputs: &mut Inputs<'_, R>,
-) -> Result<ManifestBindingDisposition<'artifact>, Failure> {
-    let (status, basis) = match manifest_path {
-        Some(path) => {
-            let manifest: MechanismManifest = inputs.read_json(path)?;
-            artifact.verify_binding(&manifest)?;
-            ("verified", "supplied-manifest")
-        }
-        None => ("unverified", "standalone-structural-validation-only"),
-    };
-    Ok(ManifestBindingDisposition {
-        status,
-        basis,
-        manifest_sha256: &artifact.manifest_sha256,
-        manifest_authentication: "not-established-by-standalone-cli",
-    })
-}
-
-/// Machine-readable scope of the binding claim made by an artifact command.
-#[derive(Serialize)]
-struct ManifestBindingDisposition<'a> {
-    status: &'static str,
-    basis: &'static str,
-    manifest_sha256: &'a str,
-    manifest_authentication: &'static str,
-}
-
-/// Attribution plus the validation scope and quarantine facts of its source artifact.
-#[derive(Serialize)]
-struct AttributionOutput<'a> {
-    manifest_binding: ManifestBindingDisposition<'a>,
-    publication_state: &'a str,
-    production_authorized: bool,
-    attribution: AttributionSet,
-}
-
-/// Scores plus the validation scope and quarantine facts of their source artifact.
-#[derive(Serialize)]
-struct ScoresOutput<'a> {
-    manifest_binding: ManifestBindingDisposition<'a>,
-    publication_state: &'a str,
-    production_authorized: bool,
-    scores: AnchorRelativeScores,
-}
-
-/// The `residue` verdict. A refusal is the engine's residue or unknown-group error, never a
-/// `false` here: the only honest positive answer is that no trace of a group the artifact
-/// knows survives.
-#[derive(Serialize)]
-struct ResidueReport {
-    residue_free: bool,
-}
-
-/// The `verify-manifest` verdict: the digest that was recomputed and matched, for content
-/// that passed validation.
-#[derive(Serialize)]
-struct DigestReport {
-    mechanism_sha256: String,
-}
-
 // --------------------------------------------------------------------------
 // Input handling.
 // --------------------------------------------------------------------------
@@ -440,15 +260,6 @@ impl<'a, R: Read> Inputs<'a, R> {
         let label = if path == "-" { "stdin" } else { path };
         serde_json::from_str(&text).map_err(|error| Failure::Fault(format!("{label}: {error}")))
     }
-}
-
-/// Split a `--subjects` comma list into canonical subject identifiers. Nothing is trimmed
-/// or skipped: an empty or non-canonical element is the engine's own identifier refusal.
-fn subject_list(value: &str) -> Result<Vec<SubjectId>, Failure> {
-    value
-        .split(',')
-        .map(|element| SubjectId::new(element).map_err(Failure::from))
-        .collect()
 }
 
 fn emit<T: Serialize>(value: &T) -> Result<String, Failure> {
@@ -556,28 +367,28 @@ mod tests {
     #[test]
     fn flags_accept_both_spellings_of_a_value() {
         let parsed = parse_flags(
-            &args(&["--roster", "r.json", "--subjects=a,b"]),
-            &["roster", "subjects"],
+            &args(&["--input", "r.json", "--proposal=p.json"]),
+            &["input", "proposal"],
         )
         .unwrap();
-        assert_eq!(parsed.get("roster").map(String::as_str), Some("r.json"));
-        assert_eq!(parsed.get("subjects").map(String::as_str), Some("a,b"));
+        assert_eq!(parsed.get("input").map(String::as_str), Some("r.json"));
+        assert_eq!(parsed.get("proposal").map(String::as_str), Some("p.json"));
     }
 
     #[test]
     fn flag_parsing_is_fail_closed() {
-        let allowed = ["roster"];
+        let allowed = ["input"];
         for (line, expected) in [
             (vec!["r.json"], "unexpected argument r.json"),
             (vec!["--ghost", "x"], "unknown flag --ghost"),
-            (vec!["--roster"], "flag --roster requires a value"),
+            (vec!["--input"], "flag --input requires a value"),
             (
-                vec!["--roster", "--roster"],
-                "flag --roster requires a value, found --roster",
+                vec!["--input", "--input"],
+                "flag --input requires a value, found --input",
             ),
             (
-                vec!["--roster", "a", "--roster", "b"],
-                "flag --roster given more than once",
+                vec!["--input", "a", "--input", "b"],
+                "flag --input given more than once",
             ),
         ] {
             assert_eq!(
@@ -592,39 +403,8 @@ mod tests {
     fn a_missing_required_flag_is_a_usage_error() {
         let empty = BTreeMap::new();
         assert_eq!(
-            require(&empty, "roster").unwrap_err(),
-            Failure::Usage("missing required flag --roster".to_owned())
-        );
-    }
-
-    #[test]
-    fn subject_lists_split_without_trimming_and_refuse_non_canonical_elements() {
-        let parsed = subject_list("alice,bob").unwrap();
-        assert_eq!(
-            parsed.iter().map(SubjectId::as_str).collect::<Vec<_>>(),
-            ["alice", "bob"]
-        );
-        assert_eq!(
-            subject_list("alice, bob").unwrap_err(),
-            Failure::Refused(
-                EngineError::InvalidIdentifier {
-                    field: "subject_id",
-                    reason: "contains a non-canonical character".to_owned(),
-                }
-                .to_string()
-            )
-        );
-        assert!(subject_list("").is_err());
-    }
-
-    #[test]
-    fn an_engine_error_becomes_its_own_display_verbatim() {
-        let error = EngineError::SubjectNotDesignatedAnchor {
-            subject: "person-09".to_owned(),
-        };
-        assert_eq!(
-            Failure::from(error.clone()),
-            Failure::Refused(error.to_string())
+            require(&empty, "input").unwrap_err(),
+            Failure::Usage("missing required flag --input".to_owned())
         );
     }
 

@@ -25,8 +25,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     domain::{
-        ActorRef, ApplicationId, BindingId, MembershipId, NamespaceScopeId, NamespaceScopeKind,
-        NamespaceVersion, ProofClass, ProviderIssuer, ProviderKind, ResolutionCaseId, TenantId,
+        ActorRef, ApplicationId, BindingId, MembershipId, NamespaceScopeKind, NamespaceVersion,
+        ProofClass, ProviderIssuer, ResolutionCaseId, TenantId,
     },
     membership::{BindingTransition, MembershipTransition},
 };
@@ -120,7 +120,8 @@ pub struct DependencyFence {
 }
 
 impl DependencyFence {
-    /// Nothing dependent needs fencing. Used only by transitions that create fresh state.
+    /// Nothing dependent needs fencing: a transition that creates fresh state, a provider's
+    /// own routine key change, or a confirmation of unchanged keys, which end no session.
     pub const NONE: Self = Self {
         revoke_sessions: false,
         revoke_oauth_artifacts: false,
@@ -156,23 +157,6 @@ impl DependencyFence {
 pub enum IdentityEventKind {
     /// The registry's `ApplicationId -> TenantId` fact was consumed.
     ApplicationRegistered,
-    /// A versioned provider adapter declaration was registered. It records the adapter's
-    /// configuration only — never a provider subject or any provider attribute.
-    ProviderAdapterRegistered {
-        provider_kind: ProviderKind,
-        canonical_issuer: ProviderIssuer,
-        namespace_scope_kind: NamespaceScopeKind,
-        namespace_version: NamespaceVersion,
-        sector: Option<NamespaceScopeId>,
-    },
-    /// A registered adapter's canonicalization version advanced, so keys minted before and
-    /// after are different keys.
-    ProviderNamespaceVersionAdvanced {
-        provider_kind: ProviderKind,
-        canonical_issuer: ProviderIssuer,
-        before: NamespaceVersion,
-        after: NamespaceVersion,
-    },
     /// A tenant administrator registered one application's provider route: issuer, client,
     /// redirect and pinned verification keys. Records the derived issuer key and key ids only.
     ProviderRouteRegistered {
@@ -187,6 +171,21 @@ pub enum IdentityEventKind {
     ProviderRouteKeysRotated {
         route: String,
         key_set_version: u64,
+        key_ids: Vec<String>,
+    },
+    /// The service took over the keys the provider published at the route's registered
+    /// address: a new version when they changed, a later time limit when they did not.
+    ProviderRouteKeysRefreshed {
+        route: String,
+        key_set_version: u64,
+        key_ids: Vec<String>,
+        keys_changed: bool,
+        keys_valid_until: u64,
+    },
+    /// A refresh found keys an administrator dropped among the published ones and left them
+    /// out. Recorded once per dropped key.
+    ProviderRouteDroppedKeysSkipped {
+        route: String,
         key_ids: Vec<String>,
     },
     /// A single-use first-binding invitation was issued for the membership. Records the
@@ -210,6 +209,30 @@ pub enum IdentityEventKind {
     },
     /// The person contested the pending recovery through a still-working provider sign-in.
     RecoveryContested,
+    /// A person added a passkey to their RataHQ account. Passkey events carry its number only,
+    /// never its name, key or credential id.
+    PasskeyAdded {
+        passkey: u64,
+    },
+    /// A passkey confirmed one action.
+    PasskeyUsed {
+        passkey: u64,
+        action: String,
+    },
+    /// A use was refused because the device's use counter went back.
+    PasskeyCounterWentBack {
+        passkey: u64,
+    },
+    /// A removal was requested; the passkey works until `effective_at`.
+    PasskeyRemovalRequested {
+        passkey: u64,
+        effective_at: u64,
+    },
+    PasskeyRemovalCancelled {
+        passkey: u64,
+    },
+    /// The account no longer has any passkeys.
+    PasskeysEnded,
     /// A route was withdrawn. Terminal: no login verifies against it again.
     ProviderRouteWithdrawn {
         route: String,
@@ -280,6 +303,9 @@ pub enum IdentityEventKind {
         proposer_reason_class: String,
     },
     PersonsMerged {
+        case: ResolutionCaseId,
+    },
+    ListedSplitAccessEnded {
         case: ResolutionCaseId,
     },
     ErroneousMergeSplit {

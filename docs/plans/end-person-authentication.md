@@ -41,7 +41,8 @@ The identity register gates subject actions by role, and the role isn't tied to 
   (`ratahq-shell/src/oidc.rs:1-17`, `session.rs:9-12`). The service states that it "does not
   verify a human identity-provider ceremony" (`ratahq-service/src/lib.rs:50-52`).
 - The edge forwards only an explicit list of `/api/v1` routes (`deploy/development/Caddyfile`),
-  so every new public route must be added there and to `check-edge-route-contract.py`.
+  so every new public route must be added there. `check-edge-route-contract.py --static` refuses
+  a served route that is missing there.
 
 ## Evaluation of the deleted `ratahq-authn`
 

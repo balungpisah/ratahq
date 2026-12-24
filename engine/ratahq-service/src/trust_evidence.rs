@@ -1,11 +1,10 @@
 //! Authenticated ledger records → `ratahq_engine::trust` inputs for one application and one
 //! area (`docs/plans/2026-11-10-platform-trust-api.md` §3).
 //!
-//! Input: the tenant's authenticated derivation cut (erased records are already absent) and its
-//! governor-authenticated continuity roster. The records read are the requesting application's own
-//! in the area's `context_id` or in a context the parameters map into it, and, for each source
-//! application the person's grant authorizes, its assessments and portable claims about that
-//! person in the same `context_id`, at a discount and through one bridge member.
+//! The inputs are the tenant's authenticated derivation cut (which excludes erased records)
+//! and its governor-authenticated continuity roster. Only records in the requested `context_id`
+//! count. Each source application authorized by the person's grant contributes assessments
+//! and portable claims about that person at a discount through one bridge member.
 //!
 //! | Record (lifecycle Active) | Engine input |
 //! | --- | --- |
@@ -25,10 +24,21 @@
 //! actor is not currently an admitted member of the application is left out (counted: source not
 //! admitted), so a departed member never carries weight and is never named in an explanation.
 //!
+//! # Expiry
+//!
+//! A record counts while `serving time < expires_at`
+//! ([`crate::evidence_contracts::has_expired`], the rule of admission and of the transitions).
+//! An expired record is left out before anything else is read: it is no evidence, no referral
+//! edge, no verification and no borrowed evidence, and it is not counted as disputed. An expired
+//! resolution or outcome therefore stops verifying its assessment, which falls back to what the
+//! unexpired records say. Expiry is judged at the serving time itself, never at the end of the
+//! decay bucket.
+//!
 //! # Who verifies
 //!
 //! Verification is governance, like anchoring. A resolution *counts* for an observation
-//! assessment only when all of these hold at the graph's evaluation time:
+//! assessment only when it has not expired and all of these hold at the graph's evaluation
+//! time:
 //!
 //! - it is Active, occurred before the evaluation time and was ingested by it, and names the
 //!   assessment;
@@ -43,8 +53,7 @@
 //!
 //! `inconclusive` resolutions are ignored. This is the trust mapping's own rule; the
 //! reliability derivation keeps its terminal-resolution rule
-//! (`crate::reliability_derivation::terminal_resolutions`). Envelope expiry is not read, as in
-//! the reliability derivation.
+//! (`crate::reliability_derivation::terminal_resolutions`).
 //!
 //! # The platform handle
 //!
@@ -128,10 +137,10 @@ use ratahq_engine::{
 use ratahq_tenancy::domain::ApplicationId;
 
 use crate::{
-    context_contracts::{ContextId, MappingSet, VocabularyConceptId, VocabularyRelationKind},
+    context_contracts::ContextId,
     evidence_contracts::{
         AssessmentContent, AssessmentDirection, AssessmentId, AssessmentMeaning, EvidenceRecordRef,
-        LifecycleStatus, MembershipHandle, ResolutionBearing, ResolutionWire,
+        LifecycleStatus, MembershipHandle, ResolutionBearing, ResolutionWire, has_expired,
     },
     evidence_persistence::{
         CanonicalContinuityRosterWire, ContinuityDisposition, DerivationLedgerRecord,
@@ -383,6 +392,8 @@ pub(crate) struct AreaSelection<'a> {
     pub excluded_sources: &'a BTreeSet<MembershipHandle>,
     /// The graph's evaluation time.
     pub cutoff: u64,
+    /// The moment the opinion is served for: records that have expired at it are left out.
+    pub serving_time: u64,
 }
 
 /// The verification rule of the module docs over one application's records.
@@ -494,127 +505,24 @@ impl<'a> Verifier<'a> {
     }
 }
 
-/// The positive factors of the contexts `area_mapping` maps into `area`.
-fn incoming_factors(area: &AreaId, area_mapping: &[AreaMapping]) -> BTreeMap<AreaId, Rational> {
-    area_mapping
-        .iter()
-        .filter(|mapping| mapping.to == *area && !mapping.factor.is_zero())
-        .map(|mapping| (mapping.from.clone(), mapping.factor.clone()))
-        .collect()
-}
-
-/// The distinct actors of the Active input records of `application` that enter `context`,
-/// directly or through `area_mapping`: the members whose current admission decides which records
-/// a graph may read.
+/// The distinct actors of the Active input records of `application` in `context`: the members
+/// whose current admission decides which records a graph may read.
 pub(crate) fn area_sources(
     records: &[DerivationLedgerRecord],
     application: &ApplicationId,
     context: &ContextId,
-    area_mapping: &[AreaMapping],
-) -> Result<Vec<MembershipHandle>, MappingDefect> {
-    let area = engine_area_id(context)?;
-    let incoming_factors = incoming_factors(&area, area_mapping);
-    let mut sources: BTreeSet<&MembershipHandle> = BTreeSet::new();
-    for record in records {
-        if record.status == LifecycleStatus::Active
-            && record.record.envelope().application_id == *application
-            && input_subject(&record.record).is_some()
-            && resolve_record_area(&record.record, context, &area, &incoming_factors)?.is_some()
-        {
-            sources.insert(&record.record.envelope().actor_handle);
-        }
-    }
-    Ok(sources.into_iter().cloned().collect())
-}
-
-/// Derive engine [`AreaMapping`] entries from a governed [`MappingSet`] with bounded hop
-/// attenuation. Only mappings active at `now` that authorize [`MappingUse::ReliabilityTransfer`]
-/// are admitted; `ExactEquivalent` passes at factor 1, `Narrower` attenuates by `hop_attenuation`,
-/// `Broader`/`PartialOverlap`/`Related` attenuate by `hop_attenuation^2`, and
-/// `Prerequisite`/`Incompatible` are excluded.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn area_mapping_from_mapping_set(
-    mapping_set: &MappingSet,
-    concept_to_context: &BTreeMap<VocabularyConceptId, ContextId>,
-    now: u64,
-    hop_attenuation: &Rational,
-) -> Result<Vec<AreaMapping>, MappingDefect> {
-    if !hop_attenuation.checked_unit_interval() || hop_attenuation.is_zero() {
-        return Ok(Vec::new());
-    }
-    let two_hop = hop_attenuation * hop_attenuation;
-    let mut best: BTreeMap<(AreaId, AreaId), Rational> = BTreeMap::new();
-    for mapping in mapping_set.wire().mappings.values() {
-        if now < mapping.effective_at || now >= mapping.expires_at {
-            continue;
-        }
-        if mapping.allowed_uses.is_empty() {
-            continue;
-        }
-        let Some(from_ctx) = concept_to_context.get(&mapping.source_concept_id) else {
-            continue;
-        };
-        let Some(to_ctx) = concept_to_context.get(&mapping.target_concept_id) else {
-            continue;
-        };
-        if from_ctx == to_ctx {
-            continue;
-        }
-        let factor = match mapping.relation {
-            VocabularyRelationKind::ExactEquivalent => Rational::one(),
-            VocabularyRelationKind::Narrower => hop_attenuation.clone(),
-            VocabularyRelationKind::Broader
-            | VocabularyRelationKind::PartialOverlap
-            | VocabularyRelationKind::Related => two_hop.clone(),
-            VocabularyRelationKind::Prerequisite | VocabularyRelationKind::Incompatible => {
-                continue;
-            }
-        };
-        if factor.is_zero() {
-            continue;
-        }
-        let from_area = engine_area_id(from_ctx)?;
-        let to_area = engine_area_id(to_ctx)?;
-        best.entry((from_area, to_area))
-            .and_modify(|existing| {
-                if factor > *existing {
-                    *existing = factor.clone();
-                }
-            })
-            .or_insert(factor);
-    }
-    Ok(best
-        .into_iter()
-        .map(|((from, to), factor)| AreaMapping { from, to, factor })
-        .collect())
-}
-
-/// Resolve the engine [`AreaId`] under which `record` enters the target `area`: direct match on
-/// `selection_context` wins immediately; otherwise the mapped source context with the strongest
-/// positive factor in `incoming_factors` is chosen.
-fn resolve_record_area(
-    record: &PersistedRecord,
-    selection_context: &ContextId,
-    target_area: &AreaId,
-    incoming_factors: &BTreeMap<AreaId, Rational>,
-) -> Result<Option<AreaId>, MappingDefect> {
-    if in_context(record, selection_context) {
-        return Ok(Some(target_area.clone()));
-    }
-    if incoming_factors.is_empty() {
-        return Ok(None);
-    }
-    let mut best: Option<(AreaId, &Rational)> = None;
-    for reference in &record.envelope().contexts {
-        let candidate = engine_area_id(&reference.context_id)?;
-        if let Some(factor) = incoming_factors.get(&candidate)
-            && !factor.is_zero()
-            && best.as_ref().is_none_or(|(_, prev)| factor > *prev)
-        {
-            best = Some((candidate, factor));
-        }
-    }
-    Ok(best.map(|(area, _)| area))
+) -> Vec<MembershipHandle> {
+    let sources: BTreeSet<&MembershipHandle> = records
+        .iter()
+        .filter(|record| {
+            record.status == LifecycleStatus::Active
+                && record.record.envelope().application_id == *application
+                && input_subject(&record.record).is_some()
+                && in_context(&record.record, context)
+        })
+        .map(|record| &record.record.envelope().actor_handle)
+        .collect();
+    sources.into_iter().cloned().collect()
 }
 
 /// Cross-application portable evidence source authorized for the target subject.
@@ -731,43 +639,23 @@ fn cross_app_bridge_member(
     })
 }
 
-/// Maps the cut under `selection` (module docs) with no cross-area mappings or cross-app sources.
-#[cfg_attr(not(test), allow(dead_code))]
+/// Maps the cut under `selection` (module docs), also admitting discounted portable evidence
+/// (`PortableClaim` and `Assessment`) from authorized `cross_app_sources` under isolated
+/// provisional budgets, never consulting the continuity roster for foreign actors (`M1`).
 pub(crate) fn map_area(
     records: &[DerivationLedgerRecord],
     roster: Option<&CanonicalContinuityRosterWire>,
     selection: &AreaSelection<'_>,
-) -> Result<MappedArea, MappingDefect> {
-    map_area_with_cross_app(records, roster, selection, &[], &[])
-}
-
-/// Maps the cut under `selection` (module docs), also admitting records from contexts that map
-/// into `selection.context` via `area_mapping` so the engine applies bounded hop attenuation.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn map_area_with_mappings(
-    records: &[DerivationLedgerRecord],
-    roster: Option<&CanonicalContinuityRosterWire>,
-    selection: &AreaSelection<'_>,
-    area_mapping: &[AreaMapping],
-) -> Result<MappedArea, MappingDefect> {
-    map_area_with_cross_app(records, roster, selection, area_mapping, &[])
-}
-
-/// Maps the cut under `selection`, also admitting cross-area mapped records and discounted
-/// portable evidence (`PortableClaim` and `Assessment`) from authorized `cross_app_sources`
-/// under isolated provisional budgets (never consulting the continuity roster for foreign
-/// actors, preserving `M1`).
-pub(crate) fn map_area_with_cross_app(
-    records: &[DerivationLedgerRecord],
-    roster: Option<&CanonicalContinuityRosterWire>,
-    selection: &AreaSelection<'_>,
-    area_mapping: &[AreaMapping],
     cross_app_sources: &[CrossAppSource],
 ) -> Result<MappedArea, MappingDefect> {
     let area = engine_area_id(selection.context)?;
-    let incoming_factors = incoming_factors(&area, area_mapping);
+    let records: Vec<&DerivationLedgerRecord> = records
+        .iter()
+        .filter(|record| !has_expired(record.record.envelope().expires_at, selection.serving_time))
+        .collect();
     let own: Vec<&DerivationLedgerRecord> = records
         .iter()
+        .copied()
         .filter(|record| record.record.envelope().application_id == *selection.application)
         .collect();
     let groups = established_groups(roster);
@@ -780,12 +668,9 @@ pub(crate) fn map_area_with_cross_app(
     let mut judgements = Vec::new();
     let mut exclusions = MappedExclusions::default();
     for record in &own {
-        let Some(record_area) =
-            resolve_record_area(&record.record, selection.context, &area, &incoming_factors)?
-        else {
+        if !in_context(&record.record, selection.context) {
             continue;
-        };
-        let is_direct_area = record_area == area;
+        }
         let subject = input_subject(&record.record);
         if record.status != LifecycleStatus::Active {
             if let Some(subject) = subject
@@ -815,7 +700,7 @@ pub(crate) fn map_area_with_cross_app(
             Ok(EvidenceAtom {
                 source: members.insert(source)?,
                 target: members.insert(target)?,
-                area: record_area.clone(),
+                area: area.clone(),
                 polarity,
                 class,
                 dependency,
@@ -833,7 +718,7 @@ pub(crate) fn map_area_with_cross_app(
                         endorsements.push(JudgementEndorsement {
                             source: members.insert(source)?,
                             referee: members.insert(&content.subject_handle)?,
-                            area: record_area.clone(),
+                            area: area.clone(),
                             dependency,
                             observed_at,
                         });
@@ -852,26 +737,21 @@ pub(crate) fn map_area_with_cross_app(
                                 EvidenceClass::ActivityAttested
                             }
                             Verification::Corroborated => {
-                                // Judgement records count only for their own area (§3, §4.5).
-                                if is_direct_area {
-                                    judgements.push(JudgementRecord {
-                                        assessor: members.insert(source)?,
-                                        area: area.clone(),
-                                        outcome: JudgementOutcome::Corroborated,
-                                        dependency: dependency.clone(),
-                                    });
-                                }
+                                judgements.push(JudgementRecord {
+                                    assessor: members.insert(source)?,
+                                    area: area.clone(),
+                                    outcome: JudgementOutcome::Corroborated,
+                                    dependency: dependency.clone(),
+                                });
                                 EvidenceClass::OutcomeVerified
                             }
                             Verification::Contradicted => {
-                                if is_direct_area {
-                                    judgements.push(JudgementRecord {
-                                        assessor: members.insert(source)?,
-                                        area: area.clone(),
-                                        outcome: JudgementOutcome::Contradicted,
-                                        dependency,
-                                    });
-                                }
+                                judgements.push(JudgementRecord {
+                                    assessor: members.insert(source)?,
+                                    area: area.clone(),
+                                    outcome: JudgementOutcome::Contradicted,
+                                    dependency,
+                                });
                                 exclusions.contradicted += 1;
                                 continue;
                             }
@@ -925,7 +805,7 @@ pub(crate) fn map_area_with_cross_app(
         let cross_area = cross_app_engine_area_id(&source.application, selection.context)?;
         let bridge = cross_app_bridge_handle(&source.application)?;
         let mut earliest_observed_at: Option<u64> = None;
-        for record in records {
+        for record in &records {
             if record.status != LifecycleStatus::Active {
                 continue;
             }
@@ -1209,10 +1089,9 @@ mod ontology_and_hearsay_tests {
     }
 
     #[test]
-    fn maps_hearsay_endorsements_and_cross_area_mapped_records() {
+    fn maps_hearsay_and_endorsements_of_the_served_context_only() {
         let app = ApplicationId::new("app-1").unwrap();
         let target_ctx = ContextId::new("ctx-target").unwrap();
-        let source_ctx = ContextId::new("ctx-source").unwrap();
         let platform = MembershipHandle::new("f".repeat(32)).unwrap();
         let excluded = BTreeSet::new();
 
@@ -1234,7 +1113,7 @@ mod ontology_and_hearsay_tests {
                 AssessmentDirection::Favorable,
             ),
             make_assessment(
-                "a-mapped",
+                "a-elsewhere",
                 &"3".repeat(32),
                 &"2".repeat(32),
                 "ctx-source",
@@ -1242,12 +1121,7 @@ mod ontology_and_hearsay_tests {
                 AssessmentDirection::Favorable,
             ),
         ];
-        let mappings = vec![AreaMapping {
-            from: engine_area_id(&source_ctx).unwrap(),
-            to: engine_area_id(&target_ctx).unwrap(),
-            factor: Rational::new(1, 2),
-        }];
-        let mapped = map_area_with_mappings(
+        let mapped = map_area(
             &records,
             None,
             &AreaSelection {
@@ -1258,129 +1132,14 @@ mod ontology_and_hearsay_tests {
                 verifiers: BTreeSet::from([&platform]),
                 excluded_sources: &excluded,
                 cutoff: 1_000,
+                serving_time: 1_000,
             },
-            &mappings,
+            &[],
         )
         .unwrap();
         assert_eq!(mapped.platform, platform);
         assert_eq!(mapped.evidence.endorsements.len(), 1);
-        assert_eq!(mapped.evidence.atoms.len(), 2);
-        assert!(
-            mapped
-                .evidence
-                .atoms
-                .iter()
-                .any(|a| a.class == EvidenceClass::Hearsay)
-        );
-        let source_area = engine_area_id(&source_ctx).unwrap();
-        assert!(
-            mapped
-                .evidence
-                .atoms
-                .iter()
-                .any(|a| a.area == source_area && a.class == EvidenceClass::Vouch)
-        );
-
-        // The sources to admit are exactly those the mapping reads, by the same mappings.
-        let sources =
-            |mappings: &[AreaMapping]| area_sources(&records, &app, &target_ctx, mappings).unwrap();
-        let actor = |digit: &str| MembershipHandle::new(digit.repeat(32)).unwrap();
-        assert_eq!(sources(&[]), vec![actor("1")]);
-        assert_eq!(sources(&mappings), vec![actor("1"), actor("3")]);
-        let elsewhere = vec![AreaMapping {
-            from: source_area,
-            to: engine_area_id(&ContextId::new("ctx-other").unwrap()).unwrap(),
-            factor: Rational::one(),
-        }];
-        assert_eq!(sources(&elsewhere), vec![actor("1")]);
-    }
-
-    #[test]
-    fn area_mapping_from_mapping_set_applies_bounded_hop_attenuation() {
-        use crate::context_contracts::{
-            GovernedMapping, MAPPING_SET_SCHEMA, MappingId, MappingSetId, MappingSetWire,
-            MappingUse, StewardId, VOCABULARY_PACK_SCHEMA, VocabularyConcept, VocabularyPack,
-            VocabularyPackKind, VocabularyPackWire,
-        };
-        let pack = |pack_id: &str, concept: &str| {
-            let mut concepts = BTreeMap::new();
-            let cid = VocabularyConceptId::new(concept).unwrap();
-            concepts.insert(
-                cid.clone(),
-                VocabularyConcept {
-                    concept_id: cid,
-                    preferred_label: concept.to_owned(),
-                    source_uri: None,
-                },
-            );
-            VocabularyPack::admit(
-                VocabularyPackWire {
-                    schema_version: VOCABULARY_PACK_SCHEMA.to_owned(),
-                    pack_id: VocabularyPackId::new(pack_id).unwrap(),
-                    version: 1,
-                    kind: VocabularyPackKind::Esco,
-                    upstream_version: Some("1.0".to_owned()),
-                    source_sha256: format!("sha256:{}", "b".repeat(64)),
-                    steward_id: StewardId::new("steward-1").unwrap(),
-                    concepts,
-                    relations: BTreeSet::new(),
-                    effective_at: 10,
-                    expires_at: 10_000,
-                },
-                100,
-            )
-            .unwrap()
-        };
-        let src_pack = pack("src-pack", "c.src");
-        let dst_pack = pack("dst-pack", "c.dst");
-        let mut mappings = BTreeMap::new();
-        mappings.insert(
-            MappingId::new("m-1").unwrap(),
-            GovernedMapping {
-                mapping_id: MappingId::new("m-1").unwrap(),
-                source_concept_id: VocabularyConceptId::new("c.src").unwrap(),
-                target_concept_id: VocabularyConceptId::new("c.dst").unwrap(),
-                relation: VocabularyRelationKind::Narrower,
-                allowed_uses: BTreeSet::from([MappingUse::Discovery]),
-                allowed_purposes: BTreeSet::from([RegisteredPurposeId::new("purpose-1").unwrap()]),
-                evidence_sha256: format!("sha256:{}", "a".repeat(64)),
-                proposer_id: StewardId::new("steward-1").unwrap(),
-                approver_id: StewardId::new("steward-2").unwrap(),
-                effective_at: 10,
-                expires_at: 10_000,
-            },
-        );
-        let set = MappingSet::admit(
-            MappingSetWire {
-                schema_version: MAPPING_SET_SCHEMA.to_owned(),
-                mapping_set_id: MappingSetId::new("ms-1").unwrap(),
-                version: 1,
-                source_pack_id: VocabularyPackId::new("src-pack").unwrap(),
-                source_pack_version: 1,
-                target_pack_id: VocabularyPackId::new("dst-pack").unwrap(),
-                target_pack_version: 1,
-                mappings,
-                effective_at: 10,
-                expires_at: 10_000,
-            },
-            &src_pack,
-            &dst_pack,
-            100,
-        )
-        .unwrap();
-        let mut concept_to_context = BTreeMap::new();
-        concept_to_context.insert(
-            VocabularyConceptId::new("c.src").unwrap(),
-            ContextId::new("ctx-src").unwrap(),
-        );
-        concept_to_context.insert(
-            VocabularyConceptId::new("c.dst").unwrap(),
-            ContextId::new("ctx-dst").unwrap(),
-        );
-        let derived =
-            area_mapping_from_mapping_set(&set, &concept_to_context, 100, &Rational::new(1, 2))
-                .unwrap();
-        assert_eq!(derived.len(), 1);
-        assert_eq!(derived[0].factor, Rational::new(1, 2));
+        assert_eq!(mapped.evidence.atoms.len(), 1);
+        assert_eq!(mapped.evidence.atoms[0].class, EvidenceClass::Hearsay);
     }
 }

@@ -4,20 +4,15 @@
 //! application from this state to that one, at this time, on this evidence — and
 //! [`LifecycleHistory`] keeps the answers in order.
 //!
-//! The contract's transition table is reproduced here as executable code: `proposed -> review`,
-//! `review -> active`, `active <-> restricted`, `active/restricted -> suspended`,
-//! `suspended -> active/restricted`, any non-terminal `-> decommissioning`, and
-//! `decommissioning -> tombstoned`. Nothing else is a transition. Two of those edges are gated:
-//! `review -> active` needs recorded independent approvals, and reactivation from `suspended`
-//! needs approvals *and* a caller-signalled new credential epoch, because the contract says
-//! reactivation is never automatic after time elapses or payment resumes.
+//! The transitions of the contract that RataHQ performs are here as executable code:
+//! `proposed -> review`, `review -> active` and `active <-> suspended`. Nothing else is a
+//! transition; the contract's restriction, decommissioning and tombstone are not implemented. One
+//! edge is gated: `review -> active` needs recorded independent approvals.
 //!
 //! # What this module does NOT establish
 //!
 //! - **It does not perform any of the required behavior.** The contract attaches real work to
-//!   every row of its table: validating operator control before review, revoking credentials and
-//!   deliveries within a declared bound on suspension, exporting authorized records and settling
-//!   in-flight operations on decommission, deleting configuration and secrets on tombstone. This
+//!   every row of its table, such as validating operator control before review. This
 //!   module checks that a transition is *permitted*. It does not check, and cannot check, that
 //!   any of that work happened. A caller that runs `check_transition` and then does nothing has
 //!   satisfied this module completely and the contract not at all.
@@ -27,13 +22,6 @@
 //!   references point at two genuinely independent humans, whether either approver was competent
 //!   or unconflicted, or whether the approval was granted for *this* transition. Two references
 //!   minted by one person defeat the count and this module will not notice.
-//!
-//! - **The credential epoch signal is a named claim, not a ledger.** [`CredentialEpochSignal`]
-//!   records whether a new epoch was minted and, when it was, which epoch number the caller
-//!   named. This module owns no credentials and cannot check that the named epoch exists or that
-//!   the previous one was revoked. A caller that names an epoch without minting it still
-//!   reactivates as far as this machine is concerned. Only the registry, which holds both the
-//!   history and the ledger, can make the name true.
 //!
 //! - **The role is presented, not authenticated.** [`LifecycleTransition::actor_role`] is a
 //!   field on a struct the caller builds. Competence is checked against the presented role; that
@@ -59,21 +47,14 @@
 //! approvals — and the recorded `current` and `last_effective_at` must be the ones the replay
 //! arrives at rather than whatever the bytes claimed. A history has no length bound: authority
 //! rows carry one transition per row.
-//!
-//! What that does NOT establish is the same thing the live path cannot establish: a named
-//! [`CredentialEpochSignal::NewEpochMinted`] in a snapshot is still only a claim. Replay proves
-//! a reactivation *recorded* a specific epoch number; it cannot prove that epoch exists or that
-//! the previous one was revoked, because this module still holds no ledger. Only a restore that
-//! holds both — the registry's — can check that claim against the epoch it names, and that is
-//! where it is checked.
 
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
 use crate::domain::{
-    ApplicationId, ApplicationLifecycleState, ApprovalReference, CredentialEpoch, RegistryRole,
-    TransitionReason, UnixSeconds,
+    ApplicationId, ApplicationLifecycleState, ApprovalReference, RegistryRole, TransitionReason,
+    UnixSeconds,
 };
 use crate::error::TenancyError;
 
@@ -84,82 +65,6 @@ use ApplicationLifecycleState as State;
 /// Two, because one approver approving twice is one approver, and the contract asks for
 /// *independent* approvals.
 pub const INDEPENDENT_APPROVALS_REQUIRED: usize = 2;
-
-/// Whether the caller minted a new credential epoch for this transition.
-///
-/// Deliberately not a `bool`: `true` at a call site says nothing, and the whole point of this
-/// field is that reactivation is a decision somebody made rather than a default that fell out.
-/// [`Self::NewEpochMinted`] names the epoch so a restore that also holds the credential ledger
-/// can check the claim against that epoch rather than against "some active epoch exists".
-/// Not `Deserialize` by derivation — accepting this off a wire would let a serialized document
-/// authorize a reactivation.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(rename_all = "kebab-case", try_from = "CredentialEpochSignalWire")]
-pub enum CredentialEpochSignal {
-    /// No new epoch was minted for this transition.
-    NoNewEpoch,
-    /// A new credential epoch was minted, and the previous one is no longer current.
-    ///
-    /// The number is the minted epoch, not a later one. Epoch `0` is not a mint the ledger
-    /// can produce; restore refuses it.
-    NewEpochMinted(CredentialEpoch),
-}
-
-impl CredentialEpochSignal {
-    pub fn as_token(self) -> &'static str {
-        match self {
-            Self::NoNewEpoch => "no-new-epoch",
-            Self::NewEpochMinted(_) => "new-epoch-minted",
-        }
-    }
-
-    pub fn is_new_epoch(self) -> bool {
-        matches!(self, Self::NewEpochMinted(_))
-    }
-
-    pub fn minted_epoch(self) -> Option<CredentialEpoch> {
-        match self {
-            Self::NoNewEpoch => None,
-            Self::NewEpochMinted(epoch) => Some(epoch),
-        }
-    }
-}
-
-/// The wire form of a [`CredentialEpochSignal`].
-///
-/// It exists so that no path into the signal is a derived `Deserialize`. The unit token
-/// `"new-epoch-minted"` is the previous incomplete schema and is refused: a minted signal must
-/// name the epoch. The claim that the named epoch actually exists is checked where the evidence
-/// is, on [`crate::registry::RegistryLoader::finish`] and
-/// [`crate::registry::ApplicationRegistry::check_committable`].
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum CredentialEpochSignalWire {
-    NoNewEpoch,
-    NewEpochMinted(CredentialEpoch),
-}
-
-impl TryFrom<CredentialEpochSignalWire> for CredentialEpochSignal {
-    type Error = TenancyError;
-
-    fn try_from(wire: CredentialEpochSignalWire) -> Result<Self, Self::Error> {
-        match wire {
-            CredentialEpochSignalWire::NoNewEpoch => Ok(Self::NoNewEpoch),
-            CredentialEpochSignalWire::NewEpochMinted(epoch) if epoch.0 == 0 => {
-                Err(TenancyError::RestoreRevalidationFailed {
-                    detail: "a minted credential epoch signal must name a nonzero epoch".to_owned(),
-                })
-            }
-            CredentialEpochSignalWire::NewEpochMinted(epoch) => Ok(Self::NewEpochMinted(epoch)),
-        }
-    }
-}
-
-impl std::fmt::Display for CredentialEpochSignal {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(self.as_token())
-    }
-}
 
 /// The approvals recorded against one transition, in the order they were presented.
 ///
@@ -244,7 +149,6 @@ pub struct LifecycleTransition {
     pub reason: TransitionReason,
     pub actor_role: RegistryRole,
     pub approvals: RecordedApprovals,
-    pub credential_epoch: CredentialEpochSignal,
     pub effective_at: UnixSeconds,
 }
 
@@ -258,7 +162,6 @@ pub struct LifecycleTransitionWire {
     pub reason: TransitionReason,
     pub actor_role: RegistryRole,
     pub approvals: RecordedApprovals,
-    pub credential_epoch: CredentialEpochSignal,
     pub effective_at: UnixSeconds,
 }
 
@@ -273,7 +176,6 @@ impl TryFrom<LifecycleTransitionWire> for LifecycleTransition {
             reason: wire.reason,
             actor_role: wire.actor_role,
             approvals: wire.approvals,
-            credential_epoch: wire.credential_epoch,
             effective_at: wire.effective_at,
         };
         check_transition(&transition)?;
@@ -296,49 +198,20 @@ pub fn transition_name(from: State, to: State) -> Option<&'static str> {
     let name = match (from, to) {
         (State::Proposed, State::InReview) => "the proposed -> review transition",
         (State::InReview, State::Active) => "the review -> active transition",
-        (State::Active, State::Restricted) => "the active -> restricted transition",
-        (State::Restricted, State::Active) => "the restricted -> active transition",
         (State::Active, State::Suspended) => "the active -> suspended transition",
-        (State::Restricted, State::Suspended) => "the restricted -> suspended transition",
         (State::Suspended, State::Active) => "the suspended -> active transition",
-        (State::Suspended, State::Restricted) => "the suspended -> restricted transition",
-        (State::Proposed, State::Decommissioning) => "the proposed -> decommissioning transition",
-        (State::InReview, State::Decommissioning) => "the review -> decommissioning transition",
-        (State::Active, State::Decommissioning) => "the active -> decommissioning transition",
-        (State::Restricted, State::Decommissioning) => {
-            "the restricted -> decommissioning transition"
-        }
-        (State::Suspended, State::Decommissioning) => "the suspended -> decommissioning transition",
-        (State::Decommissioning, State::Tombstoned) => {
-            "the decommissioning -> tombstoned transition"
-        }
         _ => return None,
     };
     Some(name)
 }
 
-/// Whether this edge is a reactivation out of suspension: the one edge that must mint a new
-/// credential epoch.
-pub(crate) fn is_reactivation(from: State, to: State) -> bool {
-    from == State::Suspended && matches!(to, State::Active | State::Restricted)
-}
-
 /// Whether this edge needs recorded independent approvals.
 fn requires_approvals(from: State, to: State) -> bool {
-    (from == State::InReview && to == State::Active) || is_reactivation(from, to)
+    from == State::InReview && to == State::Active
 }
 
 /// Check one proposed transition against the contract's table and gates.
-///
-/// Refusal order is deliberate: a tombstone is answered before anything else is examined,
-/// because after a tombstone there is nothing left to examine.
 pub fn check_transition(transition: &LifecycleTransition) -> Result<(), TenancyError> {
-    if transition.from.is_terminal() {
-        return Err(TenancyError::TerminalStateImmutable {
-            application: transition.application.clone(),
-        });
-    }
-
     let Some(action) = transition_name(transition.from, transition.to) else {
         return Err(TenancyError::TransitionNotPermitted {
             from: transition.from,
@@ -363,21 +236,6 @@ pub fn check_transition(transition: &LifecycleTransition) -> Result<(), TenancyE
                 presented: distinct,
             });
         }
-    }
-
-    if is_reactivation(transition.from, transition.to)
-        && !transition.credential_epoch.is_new_epoch()
-    {
-        return Err(TenancyError::ReactivationRequiresNewCredentialEpoch {
-            application: transition.application.clone(),
-        });
-    }
-
-    if transition.credential_epoch.minted_epoch() == Some(CredentialEpoch(0)) {
-        return Err(TenancyError::RecordMalformed {
-            field: "credential_epoch",
-            reason: "a minted credential epoch signal must name a nonzero epoch".to_owned(),
-        });
     }
 
     Ok(())
@@ -493,17 +351,6 @@ impl LifecycleHistory {
         &self.transitions
     }
 
-    /// Admit one transition, or refuse and leave the history untouched.
-    /// Every gate [`Self::record`] applies, with nothing mutated.
-    ///
-    /// Split out so a caller that must mutate something else first — minting a credential
-    /// epoch, say — can prove the transition will be accepted *before* it does. Recording is
-    /// then the only fallible step left, and a refusal cannot leave the other mutation behind.
-    /// `record` still re-applies every one of these: this is a pre-check, not a substitute.
-    pub fn check(&self, transition: &LifecycleTransition) -> Result<(), TenancyError> {
-        self.check_continuation(transition)
-    }
-
     fn check_continuation(&self, transition: &LifecycleTransition) -> Result<(), TenancyError> {
         if transition.application != self.application {
             return Err(TenancyError::LifecycleTransitionApplicationMismatch {
@@ -534,6 +381,7 @@ impl LifecycleHistory {
         Ok(())
     }
 
+    /// Admit one transition, or refuse and leave the history untouched.
     pub fn record(&mut self, transition: LifecycleTransition) -> Result<(), TenancyError> {
         self.check_continuation(&transition)?;
         self.current = transition.to;
@@ -554,31 +402,18 @@ mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
 
-    const EVERY_STATE: [State; 7] = [
+    const EVERY_STATE: [State; 4] = [
         State::Proposed,
         State::InReview,
         State::Active,
-        State::Restricted,
         State::Suspended,
-        State::Decommissioning,
-        State::Tombstoned,
     ];
 
-    const EVERY_PERMITTED_EDGE: [(State, State); 14] = [
+    const EVERY_PERMITTED_EDGE: [(State, State); 4] = [
         (State::Proposed, State::InReview),
         (State::InReview, State::Active),
-        (State::Active, State::Restricted),
-        (State::Restricted, State::Active),
         (State::Active, State::Suspended),
-        (State::Restricted, State::Suspended),
         (State::Suspended, State::Active),
-        (State::Suspended, State::Restricted),
-        (State::Proposed, State::Decommissioning),
-        (State::InReview, State::Decommissioning),
-        (State::Active, State::Decommissioning),
-        (State::Restricted, State::Decommissioning),
-        (State::Suspended, State::Decommissioning),
-        (State::Decommissioning, State::Tombstoned),
     ];
 
     fn application() -> ApplicationId {
@@ -602,11 +437,6 @@ mod tests {
             reason: TransitionReason::new("reviewed-decision").unwrap(),
             actor_role: RegistryRole::TenantApplicationAdministrator,
             approvals: two_distinct_approvals(),
-            credential_epoch: if is_reactivation(from, to) {
-                CredentialEpochSignal::NewEpochMinted(CredentialEpoch(2))
-            } else {
-                CredentialEpochSignal::NoNewEpoch
-            },
             effective_at: UnixSeconds(at),
         }
     }
@@ -626,7 +456,7 @@ mod tests {
     fn every_state_pair_outside_the_contract_table_is_refused_as_not_permitted() {
         for from in EVERY_STATE {
             for to in EVERY_STATE {
-                if from.is_terminal() || EVERY_PERMITTED_EDGE.contains(&(from, to)) {
+                if EVERY_PERMITTED_EDGE.contains(&(from, to)) {
                     continue;
                 }
                 assert_eq!(
@@ -635,33 +465,6 @@ mod tests {
                     "{from} -> {to}"
                 );
             }
-        }
-    }
-
-    #[test]
-    fn a_tombstoned_application_can_never_transition_again_whatever_the_target() {
-        for to in EVERY_STATE {
-            assert_eq!(
-                check_transition(&well_formed(State::Tombstoned, to, 10)),
-                Err(TenancyError::TerminalStateImmutable {
-                    application: application()
-                }),
-                "tombstoned -> {to}"
-            );
-        }
-    }
-
-    #[test]
-    fn decommissioning_is_reachable_from_every_non_terminal_state() {
-        for from in EVERY_STATE {
-            if from.is_terminal() || from == State::Decommissioning {
-                continue;
-            }
-            assert_eq!(
-                check_transition(&well_formed(from, State::Decommissioning, 10)),
-                Ok(()),
-                "{from} -> decommissioning"
-            );
         }
     }
 
@@ -716,47 +519,6 @@ mod tests {
     }
 
     #[test]
-    fn reactivation_from_suspension_refuses_without_a_new_credential_epoch() {
-        for to in [State::Active, State::Restricted] {
-            let mut transition = well_formed(State::Suspended, to, 10);
-            transition.credential_epoch = CredentialEpochSignal::NoNewEpoch;
-            assert_eq!(
-                check_transition(&transition),
-                Err(TenancyError::ReactivationRequiresNewCredentialEpoch {
-                    application: application()
-                }),
-                "suspended -> {to}"
-            );
-        }
-    }
-
-    #[test]
-    fn reactivation_from_suspension_refuses_without_approvals_even_with_a_new_epoch() {
-        for to in [State::Active, State::Restricted] {
-            let mut transition = well_formed(State::Suspended, to, 10);
-            transition.approvals = RecordedApprovals::none();
-            assert_eq!(
-                check_transition(&transition),
-                Err(TenancyError::TransitionRequiresApprovals {
-                    from: State::Suspended,
-                    to,
-                    required: INDEPENDENT_APPROVALS_REQUIRED,
-                    presented: 0,
-                }),
-                "suspended -> {to}"
-            );
-        }
-    }
-
-    #[test]
-    fn reactivation_from_suspension_succeeds_with_approvals_and_a_new_credential_epoch() {
-        for to in [State::Active, State::Restricted] {
-            let transition = well_formed(State::Suspended, to, 10);
-            assert_eq!(check_transition(&transition), Ok(()), "suspended -> {to}");
-        }
-    }
-
-    #[test]
     fn no_role_other_than_the_tenant_application_administrator_may_drive_a_transition() {
         for role in [
             RegistryRole::CommunityAuthority,
@@ -800,19 +562,14 @@ mod tests {
     }
 
     #[test]
-    fn a_history_walks_the_full_contract_path_from_proposed_to_tombstoned() {
+    fn a_history_walks_every_contract_edge_from_proposed() {
         let mut history = LifecycleHistory::new(application());
         let path = [
             (State::Proposed, State::InReview),
             (State::InReview, State::Active),
-            (State::Active, State::Restricted),
-            (State::Restricted, State::Active),
             (State::Active, State::Suspended),
-            (State::Suspended, State::Restricted),
-            (State::Restricted, State::Suspended),
             (State::Suspended, State::Active),
-            (State::Active, State::Decommissioning),
-            (State::Decommissioning, State::Tombstoned),
+            (State::Active, State::Suspended),
         ];
         for (index, (from, to)) in path.into_iter().enumerate() {
             let at = 100 + index as u64;
@@ -824,7 +581,7 @@ mod tests {
             assert_eq!(history.current_state(), to);
         }
         assert_eq!(history.transitions().len(), path.len());
-        assert_eq!(history.last_effective_at(), Some(UnixSeconds(109)));
+        assert_eq!(history.last_effective_at(), Some(UnixSeconds(104)));
     }
 
     #[test]
@@ -891,33 +648,6 @@ mod tests {
     }
 
     #[test]
-    fn a_tombstoned_history_refuses_every_further_transition() {
-        let mut history = LifecycleHistory::new(application());
-        for (index, (from, to)) in [
-            (State::Proposed, State::Decommissioning),
-            (State::Decommissioning, State::Tombstoned),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            assert_eq!(
-                history.record(well_formed(from, to, 10 + index as u64)),
-                Ok(())
-            );
-        }
-        assert_eq!(history.current_state(), State::Tombstoned);
-        for to in EVERY_STATE {
-            assert_eq!(
-                history.record(well_formed(State::Tombstoned, to, 1_000)),
-                Err(TenancyError::TerminalStateImmutable {
-                    application: application()
-                }),
-                "tombstoned -> {to}"
-            );
-        }
-    }
-
-    #[test]
     fn approvals_beyond_the_bound_are_refused_rather_than_recorded() {
         let within: Vec<ApprovalReference> = (0..RecordedApprovals::MAX)
             .map(|index| approval(&format!("approval-{index}")))
@@ -932,44 +662,6 @@ mod tests {
                 what: "approvals on one lifecycle transition",
                 limit: RecordedApprovals::MAX,
             })
-        );
-    }
-
-    #[test]
-    fn the_credential_epoch_signal_is_an_explicit_choice_and_renders_as_its_token() {
-        assert!(CredentialEpochSignal::NewEpochMinted(CredentialEpoch(2)).is_new_epoch());
-        assert!(!CredentialEpochSignal::NoNewEpoch.is_new_epoch());
-        assert_eq!(
-            CredentialEpochSignal::NewEpochMinted(CredentialEpoch(2)).minted_epoch(),
-            Some(CredentialEpoch(2))
-        );
-        assert_eq!(
-            CredentialEpochSignal::NewEpochMinted(CredentialEpoch(2)).to_string(),
-            "new-epoch-minted"
-        );
-        assert_eq!(
-            CredentialEpochSignal::NoNewEpoch.to_string(),
-            "no-new-epoch"
-        );
-        assert!(serde_json::from_str::<CredentialEpochSignal>(r#""new-epoch-minted""#).is_err());
-        assert_eq!(
-            serde_json::from_str::<CredentialEpochSignal>(r#"{"new-epoch-minted":2}"#).unwrap(),
-            CredentialEpochSignal::NewEpochMinted(CredentialEpoch(2))
-        );
-        assert!(
-            serde_json::from_str::<CredentialEpochSignal>(r#"{"new-epoch-minted":0}"#).is_err()
-        );
-        let mut zero = well_formed(State::Suspended, State::Active, 10);
-        zero.credential_epoch = CredentialEpochSignal::NewEpochMinted(CredentialEpoch(0));
-        assert!(
-            matches!(
-                check_transition(&zero),
-                Err(TenancyError::RecordMalformed {
-                    field: "credential_epoch",
-                    ..
-                })
-            ),
-            "in-memory epoch 0 must refuse so a recorded history cannot serialize what restore rejects"
         );
     }
 
@@ -1004,13 +696,6 @@ mod tests {
         foreign.application = ApplicationId::new("app-foreign").unwrap();
 
         assert_eq!(
-            history.check(&foreign),
-            Err(TenancyError::LifecycleTransitionApplicationMismatch {
-                history: application(),
-                presented: foreign.application.clone(),
-            })
-        );
-        assert_eq!(
             history.record(foreign),
             Err(TenancyError::LifecycleTransitionApplicationMismatch {
                 history: application(),
@@ -1035,14 +720,9 @@ mod tests {
         let path = [
             (State::Proposed, State::InReview),
             (State::InReview, State::Active),
-            (State::Active, State::Restricted),
-            (State::Restricted, State::Active),
             (State::Active, State::Suspended),
-            (State::Suspended, State::Restricted),
-            (State::Restricted, State::Suspended),
             (State::Suspended, State::Active),
-            (State::Active, State::Decommissioning),
-            (State::Decommissioning, State::Tombstoned),
+            (State::Active, State::Suspended),
         ];
         for (index, (from, to)) in path.into_iter().enumerate() {
             let at = 100 + index as u64;
@@ -1053,7 +733,7 @@ mod tests {
             );
             assert_history_round_trips(&history);
         }
-        assert_eq!(history.current_state(), State::Tombstoned);
+        assert_eq!(history.current_state(), State::Suspended);
         assert_eq!(history.transitions().len(), path.len());
     }
 }

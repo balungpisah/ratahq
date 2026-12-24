@@ -22,7 +22,6 @@ use ratahq_service::{
     CanonicalContinuityRosterWire, ContinuityDisposition, ContinuityEntry, ControlGroupId,
     IdentityMembershipProvisioning, MembershipHandle,
 };
-use ratahq_store_postgres::PostgresStore;
 use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -32,9 +31,6 @@ use crate::runtime_config::LoadedRuntime;
 /// Largest accepted seed document.
 const SEED_MAX_BYTES: u64 = 1024 * 1024;
 
-/// Bound on the same bounded runtime-readiness/least-privilege audit `serve` runs; seeding
-/// never bypasses it.
-const SEED_AUDIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 const SUMMARY_FILE: &str = "bootstrap-summary.json";
 
 #[derive(Debug, Eq, PartialEq)]
@@ -136,32 +132,16 @@ pub(crate) async fn seed(
     };
     let config_path = runtime.config_path.clone();
     let evidence_custody = runtime.service_config.custody.evidence.clone();
-    let store = PostgresStore::connect_runtime(&runtime.database_url)
+    let started = crate::operator::open_started_service(runtime)
         .await
-        .map_err(|_| "runtime database connection or migration verification failed")?;
-    // Same one-time audit serve performs before any restore or publication: runtime
-    // connectivity, migration state, and least-privilege shape over the serving pool.
-    tokio::time::timeout(SEED_AUDIT_TIMEOUT, store.check_runtime_readiness())
-        .await
-        .map_err(|_| "runtime database readiness verification timed out")?
-        .map_err(|_| "runtime database readiness verification failed")?;
-    let mut service =
-        ratahq_service::PersistedService::start(runtime.service_config, store.clone())
-            .await
-            .map_err(|_| "durable service restore failed")?;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|_| "system clock is before the Unix epoch")?
-        .as_secs();
-    service
-        .genesis(
-            runtime.genesis_plan,
-            runtime.genesis_attempt,
-            ratahq_tenancy::domain::UnixSeconds(now),
-        )
-        .await
-        .map_err(|_| "durable genesis failed")?;
+        .map_err(|detail| {
+            eprintln!("ratahq-api seed refused: {detail}");
+            "the service could not be opened"
+        })?;
 
+    // Keep the command lock in scope until seeding finishes.
+    let mut service = started.service;
+    let store = started.store;
     let provisioned = provision_memberships(&mut service, &seed.memberships)
         .await
         .map_err(|error| match error {
@@ -177,9 +157,13 @@ pub(crate) async fn seed(
     // Only a `dev-identity` development build lets `seed` print them, once, for local work;
     // they are never written to the bootstrap summary file.
     #[cfg(feature = "dev-identity")]
-    let invitations = issue_invitations(&mut service, &provisioned, now)
-        .await
-        .map_err(|_| "membership invitation issue failed")?;
+    let invitations = issue_invitations(
+        &mut service,
+        &provisioned,
+        ratahq_service::system_evidence_clock()(),
+    )
+    .await
+    .map_err(|_| "membership invitation issue failed")?;
     #[cfg(not(feature = "dev-identity"))]
     let invitations: Vec<Value> = Vec::new();
     let roster_report = match &seed.continuity_roster {
@@ -226,7 +210,7 @@ pub(crate) async fn seed(
                 &store,
                 &keys,
                 wire,
-                &crate::hex::encode(&signature),
+                &ratahq_canonical::encode_hex(&signature),
             )
             .await
             .map_err(|_| "continuity roster publication refused")?;
@@ -437,7 +421,7 @@ pub(crate) fn update_bootstrap_summary_file(
     write_bootstrap_summary_file(path, &summary)
 }
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
@@ -516,7 +500,7 @@ mod tests {
         assert_eq!(found.unwrap()["handle"].as_str(), Some("aaaa"));
     }
 
-    fn test_service_config() -> ratahq_service::ServiceConfig {
+    pub(crate) fn test_service_config() -> ratahq_service::ServiceConfig {
         use ratahq_engine::OperatorPrincipal;
         use ratahq_identity::HandleDerivationKey;
         use ratahq_service::{
@@ -540,12 +524,13 @@ mod tests {
                 state_binding: [15; 32],
                 evidence: ratahq_service::EvidenceCustodyMaterial::default(),
                 authority_integrity: Some([0xa1; 32]),
+                provider_client_secrets: Vec::new(),
             },
             contextual_evidence: ratahq_service::ContextualEvidenceCatalog::default(),
         }
     }
 
-    fn test_genesis_plan() -> ratahq_tenancy::GenesisRegistryPlan {
+    pub(crate) fn test_genesis_plan() -> ratahq_tenancy::GenesisRegistryPlan {
         use ratahq_tenancy::{
             GenesisDeploymentId, GenesisIdentity, GenesisRegistryPlan,
             domain::{
@@ -604,7 +589,6 @@ mod tests {
             effective_policy_version: PolicyVersion(1),
             lifecycle_state: ApplicationLifecycleState::Proposed,
             credential_references: BTreeSet::from([credential.clone()]),
-            predecessor: None,
         })
         .unwrap();
         GenesisRegistryPlan::new(

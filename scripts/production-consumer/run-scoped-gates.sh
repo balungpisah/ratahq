@@ -49,7 +49,7 @@ fi
 selected=()
 for requested in "$@"; do
     if [ "$requested" = all ]; then
-        selected=(postgres contract public-contract surface config packaging runbook readiness reviews diff-hygiene process contract-audit observability documented-examples account-page)
+        selected=(contract-audit postgres contract public-contract surface config packaging runbook readiness reviews diff-hygiene process observability documented-examples account-page)
         break
     fi
     script_for_gate "$requested" >/dev/null || {

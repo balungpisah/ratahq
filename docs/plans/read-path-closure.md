@@ -51,7 +51,7 @@ All included findings are resolved and verified in the working tree:
 
 The live smoke covered read/write/mix at 8 and 32 workers and slow-body at 32. All admission totals, identical replay, divergent replay 409 and restart checks passed; all snapshot-preflight refusal counts were zero. Slow-body opened 520 sockets, held 32, refused 488 with 503, served all 64 offered reads, and returned readiness 200.
 
-Raw smoke evidence: `/Users/laptopdp/.omp/step13a-recovery-20261022/closure.iznall/candidate-smoke.json`.
+The raw smoke output was kept outside the repository.
 Exercised release SHA256: `c0b254937f45920138c12539cb0629cd5635d2351bb6e4ab5e996ff62cbc29cc`.
 
 ## Independent review and repairs

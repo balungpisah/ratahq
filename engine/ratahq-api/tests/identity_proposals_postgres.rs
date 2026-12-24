@@ -9,7 +9,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, dead_code)]
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -21,11 +21,7 @@ use axum::{
 };
 use ed25519_dalek::{Signer, SigningKey};
 use ratahq_api::consumer::{ConsumerAppState, consumer_router};
-use ratahq_engine::{
-    AdmissionPolicySet, AuthorityGroup, AuthorityGroupId, AuthorityPolicy, ControllerId,
-    EvidenceEpochId, FirstPartyControlRoster, IssuerId, OperatorPrincipal, PolicyScopeId,
-    SubjectId,
-};
+use ratahq_engine::OperatorPrincipal;
 use ratahq_identity::HandleDerivationKey;
 use ratahq_service::{
     ADJUDICATION_SCOPE, ApplicationActivationDecision, ApprovedConsumerPackage,
@@ -105,7 +101,6 @@ fn application_wire(application: &str, tenant: &str, credential: &str) -> Applic
         effective_policy_version: PolicyVersion(1),
         lifecycle_state: ApplicationLifecycleState::Proposed,
         credential_references: BTreeSet::from([CredentialReference::new(credential).unwrap()]),
-        predecessor: None,
     }
 }
 
@@ -161,60 +156,10 @@ fn config(at: u64) -> ServiceConfig {
             state_binding: [105; 32],
             evidence: ratahq_service::EvidenceCustodyMaterial::default(),
             authority_integrity: Some([0xa1; 32]),
+            provider_client_secrets: Vec::new(),
         },
         contextual_evidence: ratahq_service::ContextualEvidenceCatalog::default(),
     }
-}
-
-fn roster() -> FirstPartyControlRoster {
-    FirstPartyControlRoster {
-        operator_principal: OperatorPrincipal::new(OPERATOR).unwrap(),
-        entries: BTreeMap::from([
-            (
-                SubjectId::new("alice").unwrap(),
-                ControllerId::new("alice-owner").unwrap(),
-            ),
-            (
-                SubjectId::new("bob").unwrap(),
-                ControllerId::new("bob-owner").unwrap(),
-            ),
-        ]),
-    }
-}
-
-fn admission_policies() -> AdmissionPolicySet {
-    let issuer_key = signing_key(31).verifying_key();
-    let issuer = IssuerId::new("issuer-http-control").unwrap();
-    let group = AuthorityGroupId::new("authority-http-one").unwrap();
-    let policies = ["alice", "bob"]
-        .into_iter()
-        .map(|subject| {
-            let subject = SubjectId::new(subject).unwrap();
-            let policy = AuthorityPolicy::new(
-                OperatorPrincipal::new(OPERATOR).unwrap(),
-                subject.clone(),
-                EvidenceEpochId::new("evidence-http-v1").unwrap(),
-                PolicyScopeId::new("policy-http-v1").unwrap(),
-                BTreeMap::from([(
-                    group.clone(),
-                    AuthorityGroup {
-                        members: BTreeMap::from([(
-                            issuer.clone(),
-                            issuer_key
-                                .as_bytes()
-                                .iter()
-                                .map(|byte| format!("{byte:02x}"))
-                                .collect(),
-                        )]),
-                    },
-                )]),
-                1,
-            )
-            .unwrap();
-            (subject, policy)
-        })
-        .collect();
-    AdmissionPolicySet::new(policies).unwrap()
 }
 
 fn initial_authority(at: u64) -> InitialManagementAuthority {
@@ -282,8 +227,6 @@ fn initial_authority(at: u64) -> InitialManagementAuthority {
                 policy_root_epoch: 1,
                 expires_at: at + 3_600,
             },
-            roster: roster(),
-            admission_policies: admission_policies(),
             activation: ApplicationActivationDecision {
                 approvals: RecordedApprovals::new([
                     ApprovalReference::new("consumer-approval-http-one").unwrap(),
@@ -690,13 +633,26 @@ async fn started<S: ratahq_store::Store + Clone + 'static>(
 #[tokio::test]
 async fn a_pending_identity_proposal_persists_in_postgres_across_restart() {
     let (store, admin, schema) = postgres_store().await;
-    let at = now();
+    approved_merge(&store, now(), true).await;
+    cleanup(store, admin, schema).await;
+}
+
+async fn approved_merge(
+    store: &ratahq_store_postgres::PostgresStore,
+    at: u64,
+    shared: bool,
+) -> Value {
     let mut service = started(store.clone(), at).await;
     for subject in ["subject-adjudication-1", "subject-duplicate-1"] {
         service
             .commit(|owner| {
                 owner.provision_identity_membership(IdentityMembershipProvisioning {
-                    application: "application-http-consumer".to_owned(),
+                    application: if !shared && subject == "subject-adjudication-1" {
+                        MANAGEMENT_APPLICATION
+                    } else {
+                        "application-http-consumer"
+                    }
+                    .to_owned(),
                     tenant: TENANT.to_owned(),
                     subject: subject.to_owned(),
                     participation_epoch: format!("epoch-{subject}"),
@@ -706,13 +662,22 @@ async fn a_pending_identity_proposal_persists_in_postgres_across_restart() {
             .await
             .unwrap();
     }
+    approve_merge_between(store, at, service, "case-7m1").await
+}
+
+async fn approve_merge_between(
+    store: &ratahq_store_postgres::PostgresStore,
+    at: u64,
+    service: PersistedService<ratahq_store_postgres::PostgresStore>,
+    case: &str,
+) -> Value {
     let app = consumer_router(ConsumerAppState::new(service, "https://api.ratahq.test").unwrap());
     let first = token(&app, ADJUDICATOR_CLIENT, ADJUDICATOR_KEY, ADJUDICATOR_SEED).await;
     let (status, _, opened) = send(
         &app,
         command_request(
             &person("subject-duplicate-1", "/resolution-cases"),
-            open_body("pg-open", "case-7m1", "suspected-duplicate"),
+            open_body(&format!("pg-open-{case}"), case, "suspected-duplicate"),
             &first,
         ),
     )
@@ -723,9 +688,9 @@ async fn a_pending_identity_proposal_persists_in_postgres_across_restart() {
         command_request(
             &format!("{IDENTITY}/merge-proposals"),
             json!({
-                "idempotency_key": "pg-file",
+                "idempotency_key": format!("pg-file-{case}"),
                 "created_at_unix_seconds": now(),
-                "case": "case-7m1",
+                "case": case,
                 "continuing": "subject-adjudication-1",
                 "duplicate": "subject-duplicate-1",
                 "rebind": [],
@@ -764,7 +729,7 @@ async fn a_pending_identity_proposal_persists_in_postgres_across_restart() {
         &app,
         command_request(
             &format!("{IDENTITY}/merge-proposals/{id}/approve"),
-            adjudication_body("pg-approve", "second-review-concurs"),
+            adjudication_body(&format!("pg-approve-{case}"), "second-review-concurs"),
             &second,
         ),
     )
@@ -791,6 +756,10 @@ async fn a_pending_identity_proposal_persists_in_postgres_across_restart() {
     assert!(!history.to_string().contains("subject-duplicate-1"));
     drop(app);
 
+    approved["result"]["merge_record"].clone()
+}
+
+async fn cleanup(store: ratahq_store_postgres::PostgresStore, admin: sqlx::PgPool, schema: String) {
     store.close().await;
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "DROP SCHEMA \"{schema}\" CASCADE"
@@ -799,6 +768,285 @@ async fn a_pending_identity_proposal_persists_in_postgres_across_restart() {
     .await
     .unwrap();
     admin.close().await;
+}
+
+async fn split_after_settlement(
+    store: &ratahq_store_postgres::PostgresStore,
+    at: u64,
+    path: &std::path::Path,
+    assignments: &Value,
+    pending: u64,
+) {
+    let mut service = PersistedService::start(config(at), store.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        service.settle_removals(path).await.unwrap().splits_pending,
+        pending
+    );
+    let app = consumer_router(ConsumerAppState::new(service, "https://api.ratahq.test").unwrap());
+    let (status, approved) = submit_split(&app, assignments, "case-7s1").await;
+    assert_eq!(status, StatusCode::OK, "{approved}");
+}
+
+async fn submit_split(app: &Router, assignments: &Value, case: &str) -> (StatusCode, Value) {
+    let first = token(app, ADJUDICATOR_CLIENT, ADJUDICATOR_KEY, ADJUDICATOR_SEED).await;
+    let second = token(app, SECOND_ADJUDICATOR, SECOND_KEY, SECOND_SEED).await;
+    let (status, _, split) = send(
+        app,
+        command_request(
+            &format!("{IDENTITY}/split-proposals"),
+            json!({
+                "idempotency_key":format!("pg-split-{case}"),
+                "created_at_unix_seconds":now(),
+                "case":case,
+                "merge_case":"case-7m1",
+                "assignments":assignments,
+                "reason_class":"erroneous-merge"
+            }),
+            &second,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{split}");
+    let id = split["result"]["proposal"]["proposal_id"].as_str().unwrap();
+    let (status, _, approved) = send(
+        app,
+        command_request(
+            &format!("{IDENTITY}/split-proposals/{id}/approve"),
+            adjudication_body(&format!("pg-approve-{case}"), "second-review-concurs"),
+            &first,
+        ),
+    )
+    .await;
+    (status, approved)
+}
+
+async fn copy_merged_state(pool: &sqlx::PgPool, schema: &str, copy: &str) {
+    // With the writer dropped, copy the service, authority, and operation history
+    // into an independently migrated schema before the first split.
+    for table in [
+        "service_snapshots",
+        "authority_entities",
+        "authority_tokens",
+        "operations",
+        "business_history",
+        "business_history_high_water",
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO {copy}.{table} SELECT * FROM {schema}.{table}"
+        )))
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn direct_departure_during_a_listed_split_separates_without_reenrolment() {
+    let (store, admin, schema) = postgres_store().await;
+    let (backup, pool, copy) = postgres_store().await;
+    let at = now();
+    let merge = approved_merge(&store, at, false).await;
+    copy_merged_state(&pool, &schema, &copy).await;
+    let path = std::env::temp_dir().join(format!("{schema}.removals"));
+    let service = PersistedService::start(config(at), store.clone())
+        .await
+        .unwrap();
+    service.create_removals(&path).unwrap();
+    drop(service);
+    let origin = merge["memberships"][0]["origin_membership"]
+        .as_str()
+        .unwrap();
+    let named = json!({(origin):{"assignment":"assign-to","subject":"subject-duplicate-1"}});
+    split_after_settlement(&store, at, &path, &named, 0).await;
+
+    let mut pending = PersistedService::start(config(at), backup.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        pending.settle_removals(&path).await.unwrap().splits_pending,
+        1
+    );
+    let duplicate = ratahq_engine::SubjectId::new("subject-duplicate-1").unwrap();
+    let continuing = ratahq_engine::SubjectId::new("subject-adjudication-1").unwrap();
+    let application = ratahq_identity::ApplicationId::new("application-http-consumer").unwrap();
+    let cap = pending
+        .service()
+        .identity()
+        .test_subject_capability(
+            &continuing,
+            Some(&application),
+            ratahq_identity::SubjectSessionClass::Ordinary,
+        )
+        .unwrap();
+    pending
+        .commit(|owner| owner.subject_leave_application(cap))
+        .await
+        .unwrap();
+    // Approve in the same process, without running settlement again.
+    let app = consumer_router(ConsumerAppState::new(pending, "https://api.ratahq.test").unwrap());
+    let (status, problem) = submit_split(&app, &named, "case-7s1").await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{problem}");
+    assert_eq!(problem["code"], "identity-transition-refused");
+    let ambiguous = json!({(origin):{"assignment":"ambiguous"}});
+    let (status, approved) = submit_split(&app, &ambiguous, "case-7s2").await;
+    assert_eq!(status, StatusCode::OK, "{approved}");
+    drop(app);
+    for _ in 0..2 {
+        let mut restarted = PersistedService::start(config(at), backup.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            restarted
+                .settle_removals(&path)
+                .await
+                .unwrap()
+                .splits_pending,
+            0
+        );
+        let identity = restarted.service().identity();
+        for person in [&duplicate, &continuing] {
+            assert_eq!(
+                identity.person(person).unwrap().disposition(),
+                &ratahq_identity::PersonDisposition::Canonical
+            );
+            assert!(
+                identity
+                    .pair_reserving_membership(person, &application)
+                    .is_none()
+            );
+        }
+    }
+    assert!(
+        problem["detail"]
+            .as_str()
+            .unwrap()
+            .contains("unknown who left"),
+        "{problem}"
+    );
+    std::fs::remove_file(path).unwrap();
+    cleanup(store, admin, schema).await;
+    cleanup(backup, pool, copy).await;
+}
+
+#[tokio::test]
+async fn restored_shared_application_preserves_the_departed_replacement() {
+    check_departed_replacement(false).await;
+}
+
+#[tokio::test]
+async fn restored_shared_application_follows_a_later_merge() {
+    check_departed_replacement(true).await;
+}
+
+async fn check_departed_replacement(later_merge: bool) {
+    let (store, admin, schema) = postgres_store().await;
+    let (backup, pool, copy) = postgres_store().await;
+    let at = now();
+    let merge = approved_merge(&store, at, true).await;
+    let mut assignments = json!({});
+    for row in merge["memberships"].as_array().unwrap() {
+        let subject = &row["origin_subject"];
+        let assignment = if subject == "subject-adjudication-1" {
+            "remains-with"
+        } else {
+            "assign-to"
+        };
+        assignments[row["origin_membership"].as_str().unwrap()] =
+            json!({"subject":subject,"assignment":assignment});
+    }
+    copy_merged_state(&pool, &schema, &copy).await;
+    let path = std::env::temp_dir().join(format!("{schema}.removals"));
+    let service = PersistedService::start(config(at), store.clone())
+        .await
+        .unwrap();
+    service.create_removals(&path).unwrap();
+    drop(service);
+    split_after_settlement(&store, at, &path, &assignments, 0).await;
+    let mut service = PersistedService::start(config(at), store.clone())
+        .await
+        .unwrap();
+    service.settle_removals(&path).await.unwrap();
+    let duplicate = ratahq_engine::SubjectId::new("subject-duplicate-1").unwrap();
+    let continuing = ratahq_engine::SubjectId::new("subject-adjudication-1").unwrap();
+    let application = ratahq_identity::ApplicationId::new("application-http-consumer").unwrap();
+    let kept = service
+        .service()
+        .identity()
+        .pair_reserving_membership(&continuing, &application)
+        .unwrap()
+        .membership_id
+        .clone();
+    let departing = if later_merge {
+        approve_merge_between(&store, at, service, "case-8m2").await;
+        service = PersistedService::start(config(at), store.clone())
+            .await
+            .unwrap();
+        service.settle_removals(&path).await.unwrap();
+        &continuing
+    } else {
+        &duplicate
+    };
+    let cap = service
+        .service()
+        .identity()
+        .test_subject_capability(
+            departing,
+            Some(&application),
+            ratahq_identity::SubjectSessionClass::Ordinary,
+        )
+        .unwrap();
+    let leaving = service
+        .commit(|owner| owner.subject_leave_application(cap))
+        .await
+        .unwrap();
+    service
+        .commit(|owner| owner.subject_close_departure(&leaving))
+        .await
+        .unwrap();
+    service.settle_removals(&path).await.unwrap();
+    drop(service);
+
+    split_after_settlement(&backup, at, &path, &assignments, 1).await;
+    for _ in 0..2 {
+        let mut restarted = PersistedService::start(config(at), backup.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            restarted
+                .settle_removals(&path)
+                .await
+                .unwrap()
+                .splits_pending,
+            0
+        );
+        let identity = restarted.service().identity();
+        assert!(
+            identity
+                .pair_reserving_membership(&duplicate, &application)
+                .is_none()
+        );
+        if later_merge {
+            assert!(
+                identity
+                    .pair_reserving_membership(&continuing, &application)
+                    .is_none()
+            );
+        } else {
+            assert_eq!(
+                identity
+                    .pair_reserving_membership(&continuing, &application)
+                    .unwrap()
+                    .membership_id,
+                kept
+            );
+        }
+    }
+
+    std::fs::remove_file(path).unwrap();
+    cleanup(store, admin, schema).await;
+    cleanup(backup, pool, copy).await;
 }
 
 /// An ID token of `sub` from the test provider, signed with the key the route pins.
@@ -834,21 +1082,19 @@ async fn a_sign_in_method_and_its_session_keep_their_route_in_postgres_across_re
     let secret = ratahq_identity::InvitationSecret::from_csprng_bytes([7; 32]);
     let invitation = service
         .commit(move |owner| {
-            owner.provision_identity_membership_with_invitation(
-                IdentityMembershipProvisioning {
+            let provisioned =
+                owner.provision_identity_membership(IdentityMembershipProvisioning {
                     application: MANAGEMENT_APPLICATION.to_owned(),
                     tenant: TENANT.to_owned(),
                     subject: "subject-route-1".to_owned(),
                     participation_epoch: "epoch-subject-route-1".to_owned(),
                     account_user: "user-subject-route-1".to_owned(),
-                },
-                secret,
-                at,
-            )
+                })?;
+            owner.issue_identity_invitation(&provisioned.membership, &secret, at)?;
+            Ok(secret.expose_once())
         })
         .await
-        .unwrap()
-        .invitation;
+        .unwrap();
     let service = std::sync::Arc::new(tokio::sync::Mutex::new(service));
     let app = consumer_router(
         ConsumerAppState::from_shared(std::sync::Arc::clone(&service), "https://api.ratahq.test")
@@ -947,6 +1193,7 @@ async fn a_sign_in_method_and_its_session_keep_their_route_in_postgres_across_re
     // A restart from the same schema revalidates the session and signs the person in again.
     let mut restarted = started(store.clone(), at).await;
     restarted
+        .read_authority()
         .subject_session(&session, sign_in_at)
         .await
         .unwrap();

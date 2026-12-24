@@ -64,6 +64,7 @@ pub fn config() -> ServiceConfig {
             state_binding: [5u8; 32],
             evidence: service_api::EvidenceCustodyMaterial::default(),
             authority_integrity: Some([0xa1; 32]),
+            provider_client_secrets: Vec::new(),
         },
         contextual_evidence: service_api::ContextualEvidenceCatalog::default(),
     }
@@ -118,7 +119,6 @@ pub fn application_record() -> ApplicationRecord {
         effective_policy_version: PolicyVersion(1),
         lifecycle_state: ApplicationLifecycleState::Proposed,
         credential_references: Default::default(),
-        predecessor: None,
     })
     .unwrap()
 }
@@ -598,13 +598,6 @@ impl EvidenceV2Store for TestStore {
         self.inner.list_evidence_records(tenant_id).await
     }
 
-    async fn list_evidence_record_coordinates(
-        &self,
-        tenant_id: &str,
-    ) -> Result<Vec<ratahq_store::StoredEvidenceRecordCoordinate>, ratahq_store::StoreError> {
-        self.inner.list_evidence_record_coordinates(tenant_id).await
-    }
-
     async fn put_evidence_transition(
         &self,
         envelope: &ratahq_store::EvidenceTransitionEnvelope,
@@ -627,16 +620,6 @@ impl EvidenceV2Store for TestStore {
         tenant_id: &str,
     ) -> Result<Vec<ratahq_store::StoredEvidenceTransition>, ratahq_store::StoreError> {
         self.inner.list_evidence_transitions(tenant_id).await
-    }
-
-    async fn list_evidence_transition_coordinates(
-        &self,
-        tenant_id: &str,
-    ) -> Result<Vec<ratahq_store::StoredEvidenceTransitionCoordinate>, ratahq_store::StoreError>
-    {
-        self.inner
-            .list_evidence_transition_coordinates(tenant_id)
-            .await
     }
 
     async fn erase_evidence_record(

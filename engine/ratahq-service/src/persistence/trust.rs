@@ -18,12 +18,12 @@ use crate::{
     service::ReadCore,
     trust_evidence::{
         AreaSelection, CrossAppSource, all_established, area_sources, declares_unknown_control,
-        effective_cross_app_parameters, map_area_with_cross_app,
+        effective_cross_app_parameters, map_area,
     },
     trust_opinion::{
         AreaKey, AreaScope, CachedArea, ParameterSource, TRUST_OPINION_METHOD_ID, TrustAbstention,
-        TrustComputeError, TrustLineage, TrustOpinionAnswer, TrustOpinionRequest, ViewRequest,
-        build_area, evaluation_time, opinion,
+        TrustLineage, TrustOpinionAnswer, TrustOpinionRequest, ViewRequest, build_area,
+        evaluation_time, opinion,
     },
     trust_release::TRUST_DEFAULTS_ID,
 };
@@ -176,7 +176,9 @@ async fn answer<S: Store>(
             );
         }
     }
-    let (bucket, now) = evaluation_time(governance.decay_bucket_seconds(), plan.prepared_at);
+    // Sampled once, at preparation: one answer has one time.
+    let serving_time = plan.prepared_at;
+    let (bucket, now) = evaluation_time(governance.decay_bucket_seconds(), serving_time);
     let (parameter_source, parameter_set_id) = match governance.release() {
         Some(_) => (ParameterSource::Release, None),
         None => (ParameterSource::Default, Some(TRUST_DEFAULTS_ID)),
@@ -209,18 +211,9 @@ async fn answer<S: Store>(
             let cut = Arc::clone(&cut);
             let application = parts.application.clone();
             let context = parts.context.clone();
-            let governance = Arc::clone(&governance);
-            let sources = compute_trust(move || {
-                area_sources(
-                    &cut.records,
-                    &application,
-                    &context,
-                    &governance.parameters().set().area_mapping,
-                )
-            })
-            .await
-            .map_err(compute_refused)?
-            .map_err(TrustComputeError::from)?;
+            let sources = compute_trust(move || area_sources(&cut.records, &application, &context))
+                .await
+                .map_err(compute_refused)?;
             let sources = Arc::new(sources);
             parts
                 .areas
@@ -245,35 +238,33 @@ async fn answer<S: Store>(
         compute_trust(move || {
             let mut checked = vec![(application, sources)];
             for application in foreign {
-                let sources = area_sources(&cut.records, &application, &context, &[])?;
+                let sources = area_sources(&cut.records, &application, &context);
                 checked.push((application, Arc::new(sources)));
             }
-            Ok::<_, TrustComputeError>(
-                checked
-                    .into_iter()
-                    .map(|(application, sources)| {
-                        let platform = platform_handle_of(&tenant, &application);
-                        let excluded = sources
-                            .iter()
-                            .filter(|source| {
-                                **source != platform
-                                    && core
-                                        .admitted_membership(
-                                            tenant.as_str(),
-                                            application.as_str(),
-                                            source.as_str(),
-                                        )
-                                        .is_none()
-                            })
-                            .cloned()
-                            .collect();
-                        (application, excluded)
-                    })
-                    .collect(),
-            )
+            checked
+                .into_iter()
+                .map(|(application, sources)| {
+                    let platform = platform_handle_of(&tenant, &application);
+                    let excluded = sources
+                        .iter()
+                        .filter(|source| {
+                            **source != platform
+                                && core
+                                    .admitted_membership(
+                                        tenant.as_str(),
+                                        application.as_str(),
+                                        source.as_str(),
+                                    )
+                                    .is_none()
+                        })
+                        .cloned()
+                        .collect();
+                    (application, excluded)
+                })
+                .collect()
         })
         .await
-        .map_err(compute_refused)??
+        .map_err(compute_refused)?
     };
     let excluded_sources = excluded
         .remove(&parts.application)
@@ -289,6 +280,7 @@ async fn answer<S: Store>(
         },
         bucket,
         journal_head: head,
+        last_expiry: cut.last_expiry(serving_time),
         excluded_sources: excluded_sources.iter().cloned().collect(),
         excluded_cross_app_sources: excluded
             .iter()
@@ -326,7 +318,7 @@ async fn answer<S: Store>(
             let platform = parts.platform.clone();
             async move {
                 let built = compute_trust(move || {
-                    let mapped = map_area_with_cross_app(
+                    let mapped = map_area(
                         &cut.records,
                         cut.roster.as_ref(),
                         &AreaSelection {
@@ -337,8 +329,8 @@ async fn answer<S: Store>(
                             verifiers: governance.verifier_handles().into_iter().collect(),
                             excluded_sources: &excluded_sources,
                             cutoff: now,
+                            serving_time,
                         },
-                        &governance.parameters().set().area_mapping,
                         &cross_sources,
                     )?;
                     let effective_parameters = effective_cross_app_parameters(

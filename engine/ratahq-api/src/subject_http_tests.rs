@@ -15,17 +15,17 @@ use axum::{
     body::Body,
     http::{HeaderMap, Request, StatusCode, header},
 };
-use ratahq_service::{IdentityMembershipProvisioning, PersistedService};
+use ratahq_service::{IdentityMembershipProvisioning, PersistedService, custody::CustodyMaterial};
 use ratahq_store::InMemoryStore;
 use ratahq_test_idp::{Knobs, TestIdp};
 use serde_json::{Value, json};
 
 use crate::{
-    consumer::{ConsumerAppState, consumer_router},
+    consumer::{ConsumerAppState, Passkeys, consumer_router},
     peer::PeerAddress,
     test_support::{
         MANAGEMENT_APPLICATION, OPERATOR, PUBLIC_ISSUER, TENANT, assertion, command_request,
-        config, exchange_token, initialized_service_with_store_at, request, send,
+        config, exchange_token, initialized_service_with_config_at, request, send,
     },
 };
 
@@ -33,6 +33,8 @@ const APP: &str = "application-http-consumer";
 const ROUTE: &str = "primary";
 const CLIENT: &str = "ratahq-subject-client";
 const CALLBACK: &str = "https://api.ratahq.test/api/v1/subject/login/callback";
+/// The configured site of the person's page; passkeys belong to it.
+const SITE: &str = "https://me.ratahq.test";
 const SESSION: &str = "__Host-ratahq-subject";
 const LOGIN: &str = "__Host-ratahq-subject-login";
 
@@ -40,6 +42,7 @@ struct World {
     app: Router,
     consumer: String,
     service: Arc<tokio::sync::Mutex<PersistedService<InMemoryStore>>>,
+    state: ConsumerAppState<InMemoryStore>,
     idp: TestIdp,
     clock: Arc<AtomicU64>,
     store: InMemoryStore,
@@ -64,23 +67,21 @@ async fn provision(
     getrandom::fill(&mut bytes).unwrap();
     let secret = ratahq_identity::InvitationSecret::from_csprng_bytes(bytes);
     let (application, subject) = (application.to_owned(), subject.to_owned());
-    let provisioned = service
+    service
         .commit(move |owner| {
-            owner.provision_identity_membership_with_invitation(
-                IdentityMembershipProvisioning {
+            let provisioned =
+                owner.provision_identity_membership(IdentityMembershipProvisioning {
                     application,
                     tenant: TENANT.to_owned(),
                     subject: subject.clone(),
                     participation_epoch: format!("epoch-{subject}"),
                     account_user: format!("user-{subject}"),
-                },
-                secret,
-                at,
-            )
+                })?;
+            owner.issue_identity_invitation(&provisioned.membership, &secret, at)?;
+            Ok((provisioned.handle, secret.expose_once()))
         })
         .await
-        .unwrap();
-    (provisioned.handle, provisioned.invitation)
+        .unwrap()
 }
 
 /// [`provision`] for a person who already has a membership in another application.
@@ -106,7 +107,8 @@ async fn provision_joined(
     provision(service, application, subject, at).await
 }
 
-async fn register_route(world: &World, application: &str) {
+/// `jwks_uri` is where the service may fetch the provider's keys itself, if anywhere.
+async fn register_route(world: &World, application: &str, jwks_uri: Option<String>) {
     let body = json!({
         "created_at_unix_seconds": world.clock.load(Ordering::SeqCst),
         "route": ROUTE,
@@ -115,6 +117,7 @@ async fn register_route(world: &World, application: &str) {
         "redirect_uri": CALLBACK,
         "authorization_endpoint": world.idp.authorization_endpoint(),
         "token_endpoint": world.idp.token_endpoint(),
+        "jwks_uri": jwks_uri,
         "namespace_scope_kind": "application",
         "namespace_version": "v1",
         "keys": [world.idp.pinned_key()],
@@ -138,16 +141,39 @@ async fn world_with_store(store: InMemoryStore) -> World {
 
 /// A world whose per-route start bucket is `(burst, per_second)` instead of the default.
 async fn world_configured(store: InMemoryStore, route_bucket: Option<(u32, f64)>) -> World {
-    let world = world_with_one_route(store, route_bucket).await;
-    register_route(&world, MANAGEMENT_APPLICATION).await;
+    world_with_custody(store, route_bucket, |_, _| {}).await
+}
+
+/// A world whose custody material is adjusted once the provider is known.
+async fn world_with_custody(
+    store: InMemoryStore,
+    route_bucket: Option<(u32, f64)>,
+    adjust: impl FnOnce(&TestIdp, &mut CustodyMaterial),
+) -> World {
+    let world = world_with_one_route(store, route_bucket, adjust).await;
+    register_route(&world, MANAGEMENT_APPLICATION, None).await;
     world
 }
 
 /// The same world before the management application has a sign-in route of its own.
-async fn world_with_one_route(store: InMemoryStore, route_bucket: Option<(u32, f64)>) -> World {
+async fn world_with_one_route(
+    store: InMemoryStore,
+    route_bucket: Option<(u32, f64)>,
+    adjust: impl FnOnce(&TestIdp, &mut CustodyMaterial),
+) -> World {
     let at = now();
     let clock = Arc::new(AtomicU64::new(at));
-    let mut service = initialized_service_with_store_at(at, store.clone()).await;
+    let idp_clock = Arc::clone(&clock);
+    let idp = TestIdp::spawn(
+        CLIENT,
+        "idp-sub-bob",
+        Arc::new(move || idp_clock.load(Ordering::SeqCst)),
+    )
+    .await
+    .unwrap();
+    let mut service_config = config(at);
+    adjust(&idp, &mut service_config.custody);
+    let mut service = initialized_service_with_config_at(at, store.clone(), service_config).await;
     let bob_handle = service
         .commit(|owner| {
             owner.provision_identity_membership(IdentityMembershipProvisioning {
@@ -172,17 +198,10 @@ async fn world_with_one_route(store: InMemoryStore, route_bucket: Option<(u32, f
     let state = match route_bucket {
         Some((burst, per_second)) => state.with_subject_route_bucket(burst, per_second).unwrap(),
         None => state,
-    };
+    }
+    .with_passkeys(Some(Passkeys::new(SITE).unwrap()));
     let service = Arc::clone(state.shared_service());
-    let app = consumer_router(state);
-    let idp_clock = Arc::clone(&clock);
-    let idp = TestIdp::spawn(
-        CLIENT,
-        "idp-sub-bob",
-        Arc::new(move || idp_clock.load(Ordering::SeqCst)),
-    )
-    .await
-    .unwrap();
+    let app = consumer_router(state.clone());
     let manager = exchange_token(&app, at).await;
     let consumer = consumer_token(&app, &manager, at).await;
     let bob_invitation = issue_invitation(&app, &consumer, &bob_handle, "bob-first", at)
@@ -194,13 +213,14 @@ async fn world_with_one_route(store: InMemoryStore, route_bucket: Option<(u32, f
         app,
         consumer,
         service,
+        state,
         idp,
         clock,
         store,
         invitations: vec![bob, carol],
         manager,
     };
-    register_route(&world, APP).await;
+    register_route(&world, APP, None).await;
     world
 }
 
@@ -251,6 +271,11 @@ async fn issue_invitation(
     .await;
     let invitation = body["result"]["invitation"].as_str().map(str::to_owned);
     (status, invitation, body)
+}
+
+/// A world whose management application is still free to become the RataHQ application.
+async fn ratahq_world() -> World {
+    world_with_one_route(InMemoryStore::new(), None, |_, _| {}).await
 }
 
 async fn world() -> World {
@@ -360,7 +385,17 @@ async fn callback(world: &World, path: &str, cookies: &[(&str, &str)]) -> (Statu
 
 /// A complete login: returns the callback outcome location and the session cookie, if any.
 async fn login(world: &World, application: &str) -> (String, Option<String>) {
-    let (url, binding) = begin_login(world, application).await;
+    login_through(world, application, ROUTE).await
+}
+
+/// [`login`] through one named provider route.
+async fn login_through(world: &World, application: &str, route: &str) -> (String, Option<String>) {
+    let (url, binding) = begin(
+        world,
+        "/api/v1/subject/login",
+        json!({"application": application, "route": route}),
+    )
+    .await;
     let path = callback_path(world, &url);
     let (status, headers) = callback(world, &path, &[(LOGIN, &binding)]).await;
     assert_eq!(status, StatusCode::SEE_OTHER);
@@ -1106,3 +1141,5 @@ async fn rotating_ipv6_prefixes_cannot_drain_one_route_past_its_start_bucket() {
 }
 
 mod actions;
+mod client_secret;
+mod provider_keys;

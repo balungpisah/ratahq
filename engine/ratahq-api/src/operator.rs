@@ -13,13 +13,14 @@
 //! | --- | --- |
 //! | `ratahq-api evidence admit --file bundle.json` | Admit a signed Phase 2 evidence bundle through `EvidenceIntake::admit_record`, the path the public evidence routes use, under the configured trusted signers. |
 //! | `ratahq-api evidence transition --file transitions.json` | Submit signed lifecycle transitions (including erasure) through `EvidenceIntake::submit_transition`, the path the public evidence routes use. |
-//! | `ratahq-api evidence retention --file query.json` | Read one record's retention/erasure disposition. |
+//! | `ratahq-api evidence retention --file query.json` | Check retention under the command lock. Opening the ledger can finish a pending erasure. |
 //! | `ratahq-api grouping sign --file content.json` | Sign a `RoomInfluenceGroupingContent` under the tenant's custody governor seed and emit the POST-ready wire (the request body's `grouping` field). |
 //! | `ratahq-api trust-release sign --file content.json` | Check a `TrustReleaseContent` (the engine's parameter admission plus the release bounds), sign it under the tenant's custody governor seed and emit the wire for the runtime catalog's `contextual_evidence.trust_releases`. |
 //! | `ratahq-api roster publish --file roster.json` | Resolve a roster's entries through the live identity register (tenant-checked), sign under custody, publish durably. |
 //! | `ratahq-api membership invite --file invite.json` | DEVELOPMENT BUILDS ONLY (`dev-identity`): issue or replace one membership's first-binding invitation, printed once. Release builds refuse: applications issue invitations through `POST /api/v1/memberships/{handle}/invitations`. |
 //! | `ratahq-api operator-access renew` | Give the operator's own client one more year, in the last 60 days before its access ends. No route does this. Takes no input file. |
 //! | `ratahq-api membership transition --file transition.json` | Apply one operator membership lifecycle transition (never `leave` or `close-termination`, which are subject actions) through the sealed service commit path. |
+//! | `ratahq-api removals init` | Create the removals list at the configured `removals_file` from the departures and erasures the database holds. An existing list is never replaced. |
 
 use std::{
     collections::BTreeSet,
@@ -35,12 +36,16 @@ use ratahq_service::{
     DurableEvidenceLedger, EvidenceIntake, EvidenceKeyRegistry, EvidenceProvenance,
     EvidenceRecordRef, EvidenceRecordSubmission, EvidenceRetentionPolicy, EvidenceSigner,
     MAX_CONTINUITY_ENTRIES, MAX_GROUP_IDENTIFIER_BYTES, MAX_ROOM_PARTICIPANTS, MembershipHandle,
-    PersistedRecord, ProtectedContentReference, RecordAuthorityDeclaration, RoomInfluenceGrouping,
-    RoomInfluenceGroupingContent, TransitionSubmission, TrustRelease, TrustReleaseContent,
-    publish_continuity_roster,
+    PersistedRecord, PersistedService, ProtectedContentReference, RecordAuthorityDeclaration,
+    RoomInfluenceGrouping, RoomInfluenceGroupingContent, ServiceConfig, TransitionSubmission,
+    TrustRelease, TrustReleaseContent, publish_continuity_roster,
 };
-use ratahq_store::EvidenceV2Store;
-use ratahq_store_postgres::PostgresStore;
+use ratahq_store::{EvidenceV2Store, Store};
+use ratahq_store_postgres::{PostgresStore, ProcessLock};
+use ratahq_tenancy::{
+    GenesisRegistryPlan,
+    domain::{AttemptId, UnixSeconds},
+};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
 
@@ -56,13 +61,13 @@ pub(crate) const OPERATOR_INPUT_MAX_BYTES: u64 = 1_048_576;
 /// lifetime inside one ledger while still covering any realistic single delivery.
 const MAX_BUNDLE_RECORDS: usize = 1_024;
 const MAX_BUNDLE_TRANSITIONS: usize = 1_024;
-/// Readiness audit shares the seed audit deadline: connectivity, migrations, privilege shape.
+/// Bound on the readiness audit `serve` runs too: connectivity, migrations, privilege shape.
 const READINESS_AUDIT_TIMEOUT: Duration = Duration::from_secs(10);
 /// `reason_class` is recorded verbatim on the identity journal; bound it so one input cannot
 /// grow one journal entry without limit.
 const MAX_REASON_CLASS_BYTES: usize = 512;
 
-pub(crate) const OPERATOR_USAGE: &str = "trusted offline commands:\n  ratahq-api evidence admit --file <bundle.json>\n  ratahq-api evidence transition --file <transitions.json>\n  ratahq-api evidence retention --file <query.json>\n  ratahq-api grouping sign --file <content.json>\n  ratahq-api trust-release sign --file <content.json>\n  ratahq-api roster publish --file <roster.json>\n  ratahq-api membership transition --file <transition.json>\n  ratahq-api membership invite --file <invite.json>\n  ratahq-api operator-access renew";
+pub(crate) const OPERATOR_USAGE: &str = "trusted offline commands:\n  ratahq-api evidence admit --file <bundle.json>\n  ratahq-api evidence transition --file <transitions.json>\n  ratahq-api evidence retention --file <query.json>\n  ratahq-api grouping sign --file <content.json>\n  ratahq-api trust-release sign --file <content.json>\n  ratahq-api roster publish --file <roster.json>\n  ratahq-api membership transition --file <transition.json>\n  ratahq-api membership invite --file <invite.json>\n  ratahq-api removals init\n  ratahq-api operator-access renew";
 
 /// One parsed operator invocation. `main::parse_mode` recognizes the leading tokens and hands
 /// the whole argument vector here; only `parse` knows the subcommand grammar.
@@ -76,6 +81,7 @@ pub(crate) enum OperatorCommand {
     RosterPublish(PathBuf),
     MembershipTransition(PathBuf),
     MembershipInvite(PathBuf),
+    RemovalsInit,
     OperatorAccessRenew,
     Help,
 }
@@ -140,6 +146,11 @@ pub(crate) fn parse(arguments: &[String]) -> Result<OperatorCommand, &'static st
             _ if helpish(rest) => Ok(OperatorCommand::Help),
             _ => Err(OPERATOR_USAGE),
         },
+        [top, rest @ ..] if top == "removals" => match rest {
+            [sub] if sub == "init" => Ok(OperatorCommand::RemovalsInit),
+            _ if helpish(rest) => Ok(OperatorCommand::Help),
+            _ => Err(OPERATOR_USAGE),
+        },
         [top, rest @ ..] if top == "operator-access" => match rest {
             [sub] if sub == "renew" => Ok(OperatorCommand::OperatorAccessRenew),
             _ if helpish(rest) => Ok(OperatorCommand::Help),
@@ -162,6 +173,7 @@ pub(crate) async fn run(runtime: LoadedRuntime, command: OperatorCommand) -> Res
         OperatorCommand::MembershipTransition(path) => membership_transition(runtime, &path).await,
         OperatorCommand::OperatorAccessRenew => operator_access_renew(runtime).await,
         OperatorCommand::MembershipInvite(path) => membership_invite(runtime, &path).await,
+        OperatorCommand::RemovalsInit => removals_init(runtime).await,
         OperatorCommand::Help => Ok(()),
     }
 }
@@ -212,36 +224,91 @@ async fn connect_checked_store(database_url: &str) -> Result<PostgresStore, Stri
     Ok(store)
 }
 
-/// Start the durable service exactly the way `seed` does — readiness-audited store, restored
-/// `PersistedService`, durable genesis — and return the started service alongside its store
-/// clone so callers can reach the evidence tables without a second pool.
-async fn open_started_service(
-    runtime: LoadedRuntime,
-) -> Result<
-    (
-        ratahq_service::PersistedService<PostgresStore>,
-        PostgresStore,
-    ),
-    String,
-> {
+/// Start the durable service for one command and settle its removals list, exactly as `serve`
+/// does before it answers anybody. A restored database can lack departures and erasures; what a
+/// command wrote on top of it could stand in their way, so every command that writes opens the
+/// database here. The process lock is held as long as the returned value lives; the store clone
+/// reaches the evidence tables without a second pool.
+pub(crate) async fn open_started_service(runtime: LoadedRuntime) -> Result<StartedService, String> {
+    let removals = runtime.removals_file.clone();
+    let mut started = open_unsettled_service(runtime).await?;
+    settle(&mut started.service, removals.as_deref()).await?;
+    Ok(started)
+}
+
+/// [`open_started_service`] before its removals list is settled, for `removals init` alone.
+async fn open_unsettled_service(runtime: LoadedRuntime) -> Result<StartedService, String> {
     let store = connect_checked_store(&runtime.database_url).await?;
-    let mut service =
-        ratahq_service::PersistedService::start(runtime.service_config, store.clone())
-            .await
-            .map_err(|_| "durable service restore failed".to_owned())?;
+    let lock = command_lock(&runtime).await?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|_| "system clock is before the Unix epoch".to_owned())?
         .as_secs();
+    let service = start_service(
+        runtime.service_config,
+        (runtime.genesis_plan, runtime.genesis_attempt),
+        runtime.removals_file.as_deref(),
+        store.clone(),
+        now,
+    )
+    .await?;
+    Ok(StartedService {
+        service,
+        store,
+        _lock: lock,
+    })
+}
+
+async fn start_service<S: Store + 'static>(
+    config: ServiceConfig,
+    (plan, attempt): (GenesisRegistryPlan, AttemptId),
+    removals: Option<&Path>,
+    store: S,
+    now: u64,
+) -> Result<PersistedService<S>, String> {
+    let mut service = PersistedService::start(config, store)
+        .await
+        .map_err(|_| "durable service restore failed".to_owned())?;
+    if let Some(path) = removals {
+        service
+            .begin_removals(path)
+            .map_err(|error| error.to_string())?;
+    }
     service
-        .genesis(
-            runtime.genesis_plan,
-            runtime.genesis_attempt,
-            ratahq_tenancy::domain::UnixSeconds(now),
-        )
+        .genesis(plan, attempt, UnixSeconds(now))
         .await
         .map_err(|_| "durable genesis failed".to_owned())?;
-    Ok((service, store))
+    Ok(service)
+}
+
+async fn settle<S: Store + 'static>(
+    service: &mut PersistedService<S>,
+    removals: Option<&Path>,
+) -> Result<(), String> {
+    if let Some(path) = removals {
+        service
+            .settle_removals(path)
+            .await
+            .map_err(|error| crate::removals_refused(error).to_owned())?;
+    }
+    Ok(())
+}
+
+pub(crate) struct StartedService {
+    pub(crate) service: PersistedService<PostgresStore>,
+    pub(crate) store: PostgresStore,
+    _lock: ProcessLock,
+}
+
+/// Refuse a command that writes while another process serves or writes the same records.
+async fn command_lock(runtime: &LoadedRuntime) -> Result<ProcessLock, String> {
+    crate::take_process_lock(
+        &runtime.database_url,
+        &runtime.service_config.operator,
+        crate::PROCESS_LOCK_COMMAND_WAIT,
+    )
+    .await
+    .map_err(str::to_owned)
 }
 
 /// Build the `EvidenceKeyRegistry` for one process invocation the same way
@@ -323,7 +390,9 @@ async fn evidence_admit(runtime: LoadedRuntime, path: &Path) -> Result<(), Strin
     if bundle.records.is_empty() || bundle.records.len() > MAX_BUNDLE_RECORDS {
         return Err("evidence bundle record count is out of bounds".to_owned());
     }
-    let (intake, tenant) = operator_evidence_intake(&runtime, &bundle.tenant_id, "bundle").await?;
+    let started = open_started_service(runtime).await?;
+    let (intake, tenant) =
+        operator_evidence_intake(&started.service, &bundle.tenant_id, "bundle").await?;
     let mut rows = Vec::with_capacity(bundle.records.len());
     for (index, record) in bundle.records.into_iter().enumerate() {
         let (outcome, reference) = admit_bundle_record(&intake, &tenant, record)
@@ -371,34 +440,26 @@ async fn admit_bundle_record<S: EvidenceV2Store + 'static>(
     Ok((outcome, reference))
 }
 
-/// The served intake path for one operator invocation: the same [`EvidenceIntake`] the
-/// public evidence routes submit through, keyed by the custody and catalog this process loaded
-/// and stamping from the system clock. The tenant's ledger is opened before any submission so
-/// an unopenable ledger refuses with one message.
-async fn operator_evidence_intake(
-    runtime: &LoadedRuntime,
+/// The intake of the started service, the same one the public evidence routes submit through.
+/// The tenant's ledger is opened before any submission so an unopenable ledger refuses with one
+/// message.
+async fn operator_evidence_intake<S: Store + 'static>(
+    service: &PersistedService<S>,
     tenant_id: &str,
     input: &str,
 ) -> Result<
     (
-        EvidenceIntake<PostgresStore>,
+        std::sync::Arc<EvidenceIntake<S>>,
         ratahq_tenancy::domain::TenantId,
     ),
     String,
 > {
-    let keys = evidence_key_registry(
-        &runtime.service_config.custody.evidence,
-        &runtime.service_config.contextual_evidence,
-        true,
-    )?;
+    let intake = service.evidence_intake();
+    if !intake.is_configured() {
+        return Err("evidence custody has no attestation secret".to_owned());
+    }
     let tenant = ratahq_tenancy::domain::TenantId::new(tenant_id.to_owned())
         .map_err(|_| format!("evidence {input} tenant id is invalid"))?;
-    let store = connect_checked_store(&runtime.database_url).await?;
-    let intake = EvidenceIntake::new(
-        std::sync::Arc::new(store),
-        Some(keys),
-        ratahq_service::system_evidence_clock(),
-    );
     intake
         .prepare_tenant(&tenant)
         .await
@@ -428,8 +489,17 @@ async fn evidence_transition(runtime: LoadedRuntime, path: &Path) -> Result<(), 
     if bundle.transitions.is_empty() || bundle.transitions.len() > MAX_BUNDLE_TRANSITIONS {
         return Err("evidence transition count is out of bounds".to_owned());
     }
+    let started = open_started_service(runtime).await?;
+    print_receipt(submit_transitions(&started.service, bundle).await?)
+}
+
+/// Submit every transition of one bundle in order and return the receipt.
+async fn submit_transitions<S: Store + 'static>(
+    service: &PersistedService<S>,
+    bundle: TransitionBundleFile,
+) -> Result<Value, String> {
     let (intake, tenant) =
-        operator_evidence_intake(&runtime, &bundle.tenant_id, "transition").await?;
+        operator_evidence_intake(service, &bundle.tenant_id, "transition").await?;
     let mut rows = Vec::with_capacity(bundle.transitions.len());
     for (index, entry) in bundle.transitions.into_iter().enumerate() {
         let receipt = intake
@@ -450,10 +520,35 @@ async fn evidence_transition(runtime: LoadedRuntime, path: &Path) -> Result<(), 
             "status": receipt.lifecycle_status,
         }));
     }
-    print_receipt(serde_json::json!({
+    Ok(serde_json::json!({
         "tenant_id": bundle.tenant_id,
         "transitions": rows,
     }))
+}
+
+/// Create the removals list for a database that already has a history. Creating it says that no
+/// older list exists: removals that only a lost list knew stay unknown.
+async fn removals_init(runtime: LoadedRuntime) -> Result<(), String> {
+    let path = runtime
+        .removals_file
+        .clone()
+        .ok_or_else(|| "removals_file is not configured".to_owned())?;
+    if path.exists() {
+        return Err("a removals list already exists at this path".to_owned());
+    }
+    let mut started = open_unsettled_service(runtime).await?;
+    let service = &mut started.service;
+    // Opening a database that never held anything already created it.
+    if !path.exists() {
+        service
+            .create_removals(&path)
+            .map_err(|error| error.to_string())?;
+    }
+    let settled = service
+        .settle_removals(&path)
+        .await
+        .map_err(|error| error.to_string())?;
+    print_receipt(serde_json::json!({ "listed": settled.listed }))
 }
 
 /// One retention disposition query: a tenant partition plus the record reference to look up.
@@ -462,6 +557,22 @@ async fn evidence_transition(runtime: LoadedRuntime, path: &Path) -> Result<(), 
 struct RetentionQueryFile {
     tenant_id: String,
     record: EvidenceRecordRef,
+}
+
+/// Retention may finish an erasure, but it never initializes an operator.
+async fn restore_for_retention<S: Store + 'static>(
+    config: ServiceConfig,
+    store: S,
+    removals: Option<&Path>,
+) -> Result<PersistedService<S>, String> {
+    let mut service = PersistedService::start(config, store)
+        .await
+        .map_err(|_| "durable service restore failed".to_owned())?;
+    if service.revision().is_none() || service.service().registry().requires_genesis() {
+        return Err("retention requires an existing database with completed genesis".to_owned());
+    }
+    settle(&mut service, removals).await?;
+    Ok(service)
 }
 
 async fn evidence_retention(runtime: LoadedRuntime, path: &Path) -> Result<(), String> {
@@ -473,11 +584,18 @@ async fn evidence_retention(runtime: LoadedRuntime, path: &Path) -> Result<(), S
     )?;
     let tenant = ratahq_tenancy::domain::TenantId::new(query.tenant_id.clone())
         .map_err(|_| "retention query tenant id is invalid".to_owned())?;
+    // Opening the ledger can complete an interrupted erasure. Keep the command
+    // lock through the query and settle any completion before reporting success.
     let store = connect_checked_store(&runtime.database_url).await?;
+    let _lock = command_lock(&runtime).await?;
+    let removals = runtime.removals_file.as_deref();
+    let mut service =
+        restore_for_retention(runtime.service_config, store.clone(), removals).await?;
     let ledger =
         DurableEvidenceLedger::open(store, keys, tenant, ratahq_service::system_evidence_clock())
             .await
             .map_err(|_| "evidence ledger open refused".to_owned())?;
+    settle(&mut service, removals).await?;
     let disposition = ledger
         .retention_disposition(&query.record)
         .await
@@ -568,7 +686,7 @@ async fn grouping_sign(runtime: &LoadedRuntime, path: &Path) -> Result<(), Strin
         content,
         content_digest: sha256_prefixed(&content_bytes),
         signature_sha256: sha256_prefixed(&signature),
-        signature_hex: crate::hex::encode(&signature),
+        signature_hex: ratahq_canonical::encode_hex(&signature),
     };
     let value =
         serde_json::to_value(&grouping).map_err(|_| "grouping wire does not encode".to_owned())?;
@@ -603,7 +721,7 @@ fn trust_release_sign(runtime: &LoadedRuntime, path: &Path) -> Result<(), String
         content,
         content_digest: sha256_prefixed(&content_bytes),
         signature_sha256: sha256_prefixed(&signature),
-        signature_hex: crate::hex::encode(&signature),
+        signature_hex: ratahq_canonical::encode_hex(&signature),
     };
     let value = serde_json::to_value(&release)
         .map_err(|_| "trust release wire does not encode".to_owned())?;
@@ -664,7 +782,11 @@ async fn roster_publish(runtime: LoadedRuntime, path: &Path) -> Result<(), Strin
     let keys = evidence_key_registry(&custody, &catalog, false)?;
     let signing = SigningKey::from_bytes(&seed);
 
-    let (service, store) = open_started_service(runtime).await?;
+    let StartedService {
+        service,
+        store,
+        _lock,
+    } = open_started_service(runtime).await?;
     let mut entries = Vec::with_capacity(roster.entries.len());
     for entry in &roster.entries {
         entries.push(resolve_roster_entry(
@@ -687,9 +809,14 @@ async fn roster_publish(runtime: LoadedRuntime, path: &Path) -> Result<(), Strin
         content,
         signature_sha256: sha256_prefixed(&signature),
     };
-    publish_continuity_roster(&store, &keys, wire, &crate::hex::encode(&signature))
-        .await
-        .map_err(|_| "continuity roster publication refused".to_owned())?;
+    publish_continuity_roster(
+        &store,
+        &keys,
+        wire,
+        &ratahq_canonical::encode_hex(&signature),
+    )
+    .await
+    .map_err(|_| "continuity roster publication refused".to_owned())?;
     print_receipt(serde_json::json!({
         "tenant_id": roster.tenant_id,
         "roster_version": roster.roster_version,
@@ -798,7 +925,8 @@ async fn membership_transition(runtime: LoadedRuntime, path: &Path) -> Result<()
     if file.reason_class.is_empty() || file.reason_class.len() > MAX_REASON_CLASS_BYTES {
         return Err("transition reason class is out of bounds".to_owned());
     }
-    let mut service = open_started_service(runtime).await?.0;
+    let mut started = open_started_service(runtime).await?;
+    let service = &mut started.service;
     let membership_id = resolve_membership_id(service.service().identity(), &file)?;
     let resolved = membership_id.clone();
     let transition = file.transition;
@@ -818,7 +946,8 @@ async fn membership_transition(runtime: LoadedRuntime, path: &Path) -> Result<()
 
 /// Renew the operator's own access: one year from now, and only in its last 60 days.
 async fn operator_access_renew(runtime: LoadedRuntime) -> Result<(), String> {
-    let mut service = open_started_service(runtime).await?.0;
+    let mut started = open_started_service(runtime).await?;
+    let service = &mut started.service;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|_| "system clock is before the Unix epoch".to_owned())?
@@ -868,7 +997,8 @@ async fn membership_invite(runtime: LoadedRuntime, path: &Path) -> Result<(), St
         transition: ratahq_identity::MembershipTransition::Activate,
         reason_class: "invitation".to_owned(),
     };
-    let mut service = open_started_service(runtime).await?.0;
+    let mut started = open_started_service(runtime).await?;
+    let service = &mut started.service;
     let membership_id = resolve_membership_id(service.service().identity(), &addressing)?;
     let mut bytes = [0_u8; 32];
     getrandom::fill(&mut bytes).map_err(|_| "the operating-system CSPRNG is unavailable")?;
@@ -896,7 +1026,10 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
-    use ratahq_service::{TYPED_INTERACTION_EVENT_SCHEMA, TypedInteractionEventContent};
+    use ratahq_service::{
+        EVIDENCE_LIFECYCLE_TRANSITION_SCHEMA, EvidenceLifecycleTransitionContent,
+        TYPED_INTERACTION_EVENT_SCHEMA, TypedInteractionEventContent,
+    };
     use ratahq_store::InMemoryStore;
     use serde_json::json;
 
@@ -904,8 +1037,14 @@ mod tests {
     const APPLICATION: &str = "app-alpha";
     const HANDLE: &str = "00112233445566778899aabbccddeeff";
 
+    const SECOND_HANDLE: &str = "ffeeddccbbaa99887766554433221100";
+
     fn signer() -> SigningKey {
         SigningKey::from_bytes(&[7u8; 32])
+    }
+
+    fn second_signer() -> SigningKey {
+        SigningKey::from_bytes(&[8u8; 32])
     }
 
     fn registry(signing: &SigningKey) -> EvidenceKeyRegistry {
@@ -978,7 +1117,7 @@ mod tests {
         let bundle = json!({
             "tenant_id": TENANT,
             "records": [{
-                "signature_hex": crate::hex::encode(&signature),
+                "signature_hex": ratahq_canonical::encode_hex(&signature),
                 "provenance": {
                     "channel": "direct-observation",
                     "source_application_id": APPLICATION,
@@ -1020,6 +1159,132 @@ mod tests {
         assert_eq!(reference["id"], json!("evt-01"));
     }
 
+    /// One signed transition of the bundled event record, by the second trusted signer.
+    fn transition_bundle(kind: &str, content_digest: &str) -> TransitionBundleFile {
+        let content: EvidenceLifecycleTransitionContent = serde_json::from_value(json!({
+            "transition_id": format!("transition-{kind}"),
+            "actor_handle": SECOND_HANDLE,
+            "idempotency_key": format!("idem-{kind}"),
+            "key_epoch": 1,
+            "target": {"kind": "event", "id": "evt-01"},
+            "kind": kind,
+            "predecessor_digest": content_digest,
+            "occurred_at": 1_799_999_000,
+            "expires_at": 1_900_000_000,
+        }))
+        .unwrap();
+        let bytes = serde_json::to_vec(&content).unwrap();
+        let signature = second_signer().sign(&bytes).to_bytes();
+        serde_json::from_value(json!({
+            "tenant_id": TENANT,
+            "transitions": [{
+                "signature_hex": ratahq_canonical::encode_hex(&signature),
+                "provenance": {
+                    "channel": "direct-observation",
+                    "source_application_id": APPLICATION,
+                    "observation_opportunity_id": "opportunity-02"
+                },
+                "wire": {
+                    "schema_version": EVIDENCE_LIFECYCLE_TRANSITION_SCHEMA,
+                    "content": content,
+                    "signature_sha256": sha256_prefixed(&signature),
+                    "content_digest": sha256_prefixed(&bytes),
+                },
+            }],
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn retention_refuses_a_fresh_store_without_initializing_it() {
+        let store = InMemoryStore::new();
+        let config = crate::seed::tests::test_service_config;
+        let mut random = [0; 8];
+        getrandom::fill(&mut random).unwrap();
+        let list =
+            std::env::temp_dir().join(format!("ratahq-retention-{}", u64::from_le_bytes(random)));
+        let opened = restore_for_retention(config(), store.clone(), Some(&list)).await;
+        assert!(matches!(opened, Err(message) if message.contains("existing database")));
+        assert!(!list.exists());
+        let again = PersistedService::start(config(), store).await.unwrap();
+        assert!(again.revision().is_none());
+        assert!(again.service().registry().requires_genesis());
+    }
+
+    /// A record is erased, an older backup is restored, and before the first `serve` the operator
+    /// revokes that record. The command applies the missing erasure first, so the revocation
+    /// finds an erased record, and the service starts.
+    #[tokio::test]
+    async fn a_command_on_a_restored_database_applies_the_listed_erasure_first() {
+        let mut random = [0_u8; 8];
+        getrandom::fill(&mut random).unwrap();
+        let directory =
+            std::env::temp_dir().join(format!("ratahq-command-{}", u64::from_le_bytes(random)));
+        std::fs::create_dir(&directory).unwrap();
+        let list = directory.join("removals.jsonl");
+        let open = async |store: &InMemoryStore| {
+            let mut config = crate::seed::tests::test_service_config();
+            config.custody.evidence.attestation_secret = Some(core::array::from_fn(|index| {
+                (index as u8).wrapping_mul(31).wrapping_add(17)
+            }));
+            config.contextual_evidence.trusted_signers =
+                [(HANDLE, signer()), (SECOND_HANDLE, second_signer())]
+                    .map(|(handle, key)| ratahq_service::TrustedEvidenceSigner {
+                        tenant_id: tenant(),
+                        actor_handle: MembershipHandle::new(handle).unwrap(),
+                        verifying_key_hex: ratahq_canonical::encode_hex(
+                            &key.verifying_key().to_bytes(),
+                        ),
+                    })
+                    .to_vec();
+            let genesis = (
+                crate::seed::tests::test_genesis_plan(),
+                AttemptId::new("attempt-seed-1").unwrap(),
+            );
+            let mut service =
+                start_service(config, genesis, Some(&list), store.clone(), 1_700_000_100).await?;
+            service.set_evidence_clock(clock());
+            settle(&mut service, Some(&list)).await?;
+            Ok::<_, String>(service)
+        };
+        let available = async |store: &InMemoryStore| {
+            let row = store
+                .get_evidence_record(TENANT, "typed-interaction-event", "evt-01")
+                .await
+                .unwrap()
+                .unwrap();
+            matches!(row.payload, ratahq_store::EvidencePayload::Available { .. })
+        };
+
+        let store = InMemoryStore::new();
+        let service = open(&store).await.unwrap();
+        let (bundle, content_bytes) = bundle_json(&signer());
+        let digest = sha256_prefixed(&content_bytes);
+        let file: EvidenceBundleFile = serde_json::from_value(bundle).unwrap();
+        let (intake, tenant) = operator_evidence_intake(&service, TENANT, "bundle")
+            .await
+            .unwrap();
+        for record in file.records {
+            admit_bundle_record(&intake, &tenant, record).await.unwrap();
+        }
+        let older = store.detached_copy_for_test();
+        submit_transitions(&service, transition_bundle("erasure", &digest))
+            .await
+            .unwrap();
+        assert!(!available(&store).await);
+        assert!(available(&older).await);
+
+        let restored = open(&older).await.unwrap();
+        assert!(!available(&older).await);
+        assert!(
+            submit_transitions(&restored, transition_bundle("revocation", &digest))
+                .await
+                .is_err()
+        );
+        open(&older).await.unwrap();
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn admit_refuses_record_for_foreign_tenant() {
         let signing = signer();
@@ -1038,7 +1303,7 @@ mod tests {
             json!(sha256_prefixed(&content_bytes));
         bundle["records"][0]["record"]["wire"]["signature_sha256"] =
             json!(sha256_prefixed(&signature));
-        bundle["records"][0]["signature_hex"] = json!(crate::hex::encode(&signature));
+        bundle["records"][0]["signature_hex"] = json!(ratahq_canonical::encode_hex(&signature));
         let file: EvidenceBundleFile = serde_json::from_value(bundle).unwrap();
         let record = file.records.into_iter().next().unwrap();
         assert!(
@@ -1157,7 +1422,7 @@ mod tests {
     #[test]
     fn decode_verifying_key_accepts_64_lowercase_hex() {
         let signing = signer();
-        let hex = crate::hex::encode(&signing.verifying_key().to_bytes());
+        let hex = ratahq_canonical::encode_hex(&signing.verifying_key().to_bytes());
         let decoded = decode_verifying_key(&hex).unwrap();
         assert_eq!(decoded, signing.verifying_key().to_bytes());
     }

@@ -26,9 +26,11 @@ use std::{collections::BTreeSet, sync::Arc};
 use ratahq_engine::{
     Rational,
     trust::{
+        chain::{PreparedChain, Seed},
+        number::Interval64,
         parameters::{
-            BandThresholds, ClassBudgets, ClassTable, ResourceCeilings, TimeDecay,
-            TrustParameterSet, TrustParameters,
+            TimeDecay, TrustParameterSet, TrustParameters, default_trust_parameter_set,
+            parameter_digest,
         },
         signal::{EvidenceClass, SeedGroupId},
     },
@@ -36,6 +38,8 @@ use ratahq_engine::{
 use ratahq_tenancy::domain::{ApplicationId, TenantId};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+pub use ratahq_engine::trust::parameters::TRUST_DEFAULTS_ID;
 
 use crate::{
     context_contracts::ContextId, evidence_contracts::MembershipHandle,
@@ -46,11 +50,6 @@ pub const TRUST_RELEASE_SCHEMA: &str = "ratahq-trust-release/1";
 /// Anchors one release may name. The community view seeds one chain entry per anchor.
 pub const MAX_TRUST_RELEASE_ANCHORS: usize = 1_024;
 pub const MAX_TRUST_RELEASE_VERIFIERS: usize = 1_024;
-/// Maximum number of governed `area_mapping` entries a single trust release may declare.
-pub const MAX_TRUST_RELEASE_AREA_MAPPINGS: usize = 64;
-/// Maximum directed hop depth permitted in a release's `area_mapping` graph (bounded hop attenuation).
-pub const MAX_AREA_MAPPING_HOPS: usize = 2;
-
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TrustReleaseAnchor {
@@ -121,10 +120,10 @@ impl TrustReleaseContent {
     /// the release can serve both views. The operator signing command runs this before
     /// signing, so a signed release is always admissible.
     ///
-    /// Beyond the engine's own bounds: `clip_cap ≥ restart`, the personal view's seed bound
-    /// (one seed of share 1, `docs/plans/2026-11-10-trust-math-v2.md` §3), which also covers
-    /// every community share; and `area_mapping` is bounded in cardinality, acyclic, and
-    /// limited to at most [`MAX_AREA_MAPPING_HOPS`] directed hops.
+    /// Beyond the engine's own bounds: a release serves exactly one context, so it names no
+    /// `area_mapping`; `clip_cap ≥ restart`, the personal view's seed bound (one seed of share 1,
+    /// `docs/plans/2026-11-10-trust-math-v2.md` §3); and the community view's chain runs from
+    /// these anchors under this parameter set's own ceilings.
     pub fn check(&self) -> Result<TrustParameters, TrustReleaseError> {
         if self.effective_at_unix_seconds >= self.expires_at_unix_seconds {
             return Err(bound("effective_at must precede expires_at"));
@@ -158,60 +157,52 @@ impl TrustReleaseContent {
                 return Err(bound("a verifier is named twice"));
             }
         }
-        if self.parameters.area_mapping.len() > MAX_TRUST_RELEASE_AREA_MAPPINGS {
-            return Err(bound(format!(
-                "area_mapping exceeds the limit of {MAX_TRUST_RELEASE_AREA_MAPPINGS} entries"
-            )));
+        if !self.parameters.area_mapping.is_empty() {
+            return Err(bound(
+                "a release serves one context and names no area_mapping",
+            ));
         }
-        check_area_mapping_hops(&self.parameters.area_mapping)?;
         if self.parameters.clip_cap < self.parameters.restart {
             return Err(bound(
                 "clip_cap must be at least restart so a personal view can be seeded",
             ));
         }
-        self.parameters
+        let parameters = self
+            .parameters
             .clone()
             .validate()
-            .map_err(|error| TrustReleaseError::Parameters(error.to_string()))
+            .map_err(|error| TrustReleaseError::Parameters(error.to_string()))?;
+        self.check_community_seeds(&parameters)?;
+        Ok(parameters)
     }
-}
 
-/// Verify that `area_mapping` is acyclic and has directed path length at most
-/// [`MAX_AREA_MAPPING_HOPS`] (bounded hop attenuation).
-fn check_area_mapping_hops(
-    mappings: &[ratahq_engine::trust::parameters::AreaMapping],
-) -> Result<(), TrustReleaseError> {
-    if mappings.is_empty() {
-        return Ok(());
+    /// Runs the community view's chain over the anchors alone. Its seed arithmetic and ceilings
+    /// depend only on the release, so what refuses here would refuse every community opinion.
+    fn check_community_seeds(&self, parameters: &TrustParameters) -> Result<(), TrustReleaseError> {
+        let seeds: Vec<Seed<usize, SeedGroupId>> = self
+            .anchors
+            .iter()
+            .enumerate()
+            .map(|(member, anchor)| Seed {
+                member,
+                group: anchor.anchor_group.clone(),
+                raw_weight: anchor.raw_weight.clone(),
+            })
+            .collect();
+        PreparedChain::<Interval64>::new(
+            seeds.len(),
+            &[],
+            &parameters.chain_parameters(),
+            &parameters.chain_limits(),
+        )
+        .and_then(|chain| chain.run(&seeds))
+        .map(|_| ())
+        .map_err(|error| {
+            bound(format!(
+                "the anchors cannot seed the community view: {error}"
+            ))
+        })
     }
-    let mut adj: std::collections::BTreeMap<&str, Vec<&str>> = std::collections::BTreeMap::new();
-    for mapping in mappings {
-        adj.entry(mapping.from.as_str())
-            .or_default()
-            .push(mapping.to.as_str());
-    }
-    for start in adj.keys().copied() {
-        let mut stack: Vec<(&str, usize, Vec<&str>)> = vec![(start, 0, vec![start])];
-        while let Some((node, depth, path)) = stack.pop() {
-            if let Some(neighbors) = adj.get(node) {
-                for &next in neighbors {
-                    if path.contains(&next) {
-                        return Err(bound("area_mapping must be acyclic"));
-                    }
-                    let next_depth = depth + 1;
-                    if next_depth > MAX_AREA_MAPPING_HOPS {
-                        return Err(bound(format!(
-                            "area_mapping exceeds the bounded hop limit of {MAX_AREA_MAPPING_HOPS}"
-                        )));
-                    }
-                    let mut next_path = path.clone();
-                    next_path.push(next);
-                    stack.push((next, next_depth, next_path));
-                }
-            }
-        }
-    }
-    Ok(())
 }
 
 /// `sha256:` digest of `bytes`, the digest-string rule of every governor artifact.
@@ -288,73 +279,8 @@ impl AdmittedTrustRelease {
     }
 }
 
-/// The version id of the built-in parameter set. A change of any value is a new version,
-/// never an edit of this one (design §4).
-pub const TRUST_DEFAULTS_ID: &str = "ratahq-trust-defaults/1";
 /// The one anchor group of the default community view: the platform handle alone.
 pub const PLATFORM_ANCHOR_GROUP: &str = "platform";
-const THIRTY_DAYS_SECONDS: u64 = 30 * 24 * 60 * 60;
-
-/// `ratahq-trust-defaults/1`: exactly the table of `docs/plans/2026-11-10-platform-trust-api.md`
-/// §4 (first values, untuned). The table does not fix `area_mapping` (empty: the served area is
-/// one context), `quantile_series_terms` (4,096, the value every trust test runs at) or the
-/// resource ceilings (200,000 members, 2,000,000 atoms, 2,000,000 edges, 64 seed groups: the
-/// largest scale measured in design §6).
-fn default_parameter_set() -> TrustParameterSet {
-    let monthly = |numerator, denominator| TimeDecay::Retention {
-        retention: Rational::new(numerator, denominator),
-        bucket_seconds: THIRTY_DAYS_SECONDS,
-    };
-    TrustParameterSet {
-        restart: Rational::new(1, 4),
-        decay: Rational::one(),
-        depth: 3,
-        prior_weight: Rational::from_integer(2),
-        base_rate: Rational::new(1, 2),
-        judge_prior: Rational::new(1, 4),
-        judge_prior_weight: Rational::from_integer(2),
-        class_weights: ClassTable {
-            outcome_verified: Rational::one(),
-            activity_attested: Rational::new(3, 4),
-            vouch: Rational::new(1, 2),
-            hearsay: Rational::new(1, 8),
-            interaction: Rational::new(1, 20),
-        },
-        endorsement_weight: Rational::new(1, 2),
-        time_decay: ClassTable {
-            outcome_verified: monthly(17, 18),
-            activity_attested: monthly(17, 18),
-            vouch: monthly(17, 18),
-            hearsay: monthly(17, 18),
-            interaction: monthly(3, 4),
-        },
-        endorsement_decay: monthly(17, 18),
-        area_mapping: Vec::new(),
-        pair_cap: Rational::from_integer(5),
-        budgets: ClassBudgets {
-            independent: Rational::one(),
-            common_control: Rational::new(1, 2),
-            provisional: Rational::new(1, 4),
-        },
-        clip_cap: Rational::one(),
-        anchor_quorum: 1,
-        publication_floor: Rational::new(1, 4),
-        bands: BandThresholds {
-            weak: Rational::new(1, 2),
-            moderate: Rational::from_integer(3),
-            strong: Rational::from_integer(10),
-        },
-        lower_tail: Rational::new(1, 10),
-        decimal_places: 4,
-        quantile_series_terms: 4_096,
-        ceilings: ResourceCeilings {
-            members: 200_000,
-            atoms: 2_000_000,
-            edges: 2_000_000,
-            seed_groups: 64,
-        },
-    }
-}
 
 /// The built-in parameter set, admitted by the same checks a release's set passes.
 #[derive(Debug)]
@@ -367,19 +293,18 @@ pub(crate) struct TrustDefaults {
 
 static TRUST_DEFAULTS: std::sync::LazyLock<Result<TrustDefaults, TrustReleaseError>> =
     std::sync::LazyLock::new(|| {
-        let set = default_parameter_set();
+        let set = default_trust_parameter_set();
         if !set.area_mapping.is_empty() || set.clip_cap < set.restart {
             return Err(bound("the built-in parameter set cannot serve both views"));
         }
-        let bytes = serde_json::to_vec(&set)
-            .map_err(|error| TrustReleaseError::Serialization(error.to_string()))?;
         let decay_bucket_seconds = smallest_decay_bucket(&set);
         let parameters = set
             .validate()
             .map_err(|error| TrustReleaseError::Parameters(error.to_string()))?;
         Ok(TrustDefaults {
+            parameter_digest: parameter_digest(&parameters)
+                .map_err(|error| TrustReleaseError::Serialization(error.to_string()))?,
             parameters,
-            parameter_digest: digest(&bytes),
             decay_bucket_seconds,
         })
     });
@@ -592,43 +517,42 @@ mod tests {
                 to: ratahq_engine::trust::signal::AreaId::new("this").unwrap(),
                 factor: Rational::new(1, 2),
             });
-        assert!(mapped.check().is_ok(), "bounded 1-hop area_mapping admits");
-
-        // Cyclic area_mapping is refused.
-        let mut cyclic = mapped.clone();
-        cyclic
-            .parameters
-            .area_mapping
-            .push(ratahq_engine::trust::parameters::AreaMapping {
-                from: ratahq_engine::trust::signal::AreaId::new("this").unwrap(),
-                to: ratahq_engine::trust::signal::AreaId::new("other").unwrap(),
-                factor: Rational::new(1, 2),
-            });
-        assert!(matches!(cyclic.check(), Err(TrustReleaseError::Bound(_))));
-
-        // Exceeding MAX_AREA_MAPPING_HOPS (3-hop chain) is refused.
-        let mut deep = mapped;
-        deep.parameters
-            .area_mapping
-            .push(ratahq_engine::trust::parameters::AreaMapping {
-                from: ratahq_engine::trust::signal::AreaId::new("this").unwrap(),
-                to: ratahq_engine::trust::signal::AreaId::new("third").unwrap(),
-                factor: Rational::new(1, 2),
-            });
-        deep.parameters
-            .area_mapping
-            .push(ratahq_engine::trust::parameters::AreaMapping {
-                from: ratahq_engine::trust::signal::AreaId::new("third").unwrap(),
-                to: ratahq_engine::trust::signal::AreaId::new("fourth").unwrap(),
-                factor: Rational::new(1, 2),
-            });
-        assert!(matches!(deep.check(), Err(TrustReleaseError::Bound(_))));
+        assert!(matches!(mapped.check(), Err(TrustReleaseError::Bound(_))));
 
         let mut inadmissible = content();
         inadmissible.parameters.depth = 0;
         assert!(matches!(
             inadmissible.check(),
             Err(TrustReleaseError::Parameters(_))
+        ));
+    }
+
+    #[test]
+    fn a_release_whose_anchors_cannot_seed_the_community_view_is_refused() {
+        let with_anchors = |anchors: &[(&str, &str)], seed_groups| {
+            let mut release = content();
+            release.parameters.ceilings.seed_groups = seed_groups;
+            release.anchors = (0_u32..)
+                .zip(anchors)
+                .map(|(index, (group, weight))| TrustReleaseAnchor {
+                    membership_handle: MembershipHandle::new(format!("{index:032x}")).unwrap(),
+                    anchor_group: SeedGroupId::new(*group).unwrap(),
+                    raw_weight: weight.parse().unwrap(),
+                })
+                .collect();
+            release.check()
+        };
+        let three = [("one", "1"), ("two", "1"), ("three", "1")];
+        assert!(with_anchors(&three, 3).is_ok());
+        assert!(matches!(
+            with_anchors(&three, 2),
+            Err(TrustReleaseError::Bound(_))
+        ));
+        // The second group's share is so small that its inverse leaves the production range.
+        let tiny = format!("1/1{}", "0".repeat(30));
+        assert!(matches!(
+            with_anchors(&[("one", "1"), ("two", &tiny)], 2),
+            Err(TrustReleaseError::Bound(_))
         ));
     }
 

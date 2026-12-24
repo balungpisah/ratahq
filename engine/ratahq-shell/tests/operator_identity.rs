@@ -99,29 +99,22 @@ async fn person(
     .into_response()
 }
 
-async fn person_write(
+async fn complete_recovery(
     State(upstream): State<Upstream>,
-    Path((subject, action)): Path<(String, String)>,
+    Path(subject): Path<String>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     record(
         &upstream,
-        format!("POST person {subject} {action}"),
+        format!("POST recovery {subject}"),
         &headers,
         &body,
     );
     let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-    if parsed["case"] == "case-conflict" {
-        return problem(StatusCode::CONFLICT, "identity-case-already-open");
-    }
-    if parsed["case"] == "case-malformed" {
-        return problem(StatusCode::BAD_REQUEST, "malformed-request");
-    }
-    // `reason_class` naming a registered identity code makes the stub refuse with exactly that
-    // code and its registered status, as the API would.
+    // `reason_class` naming a registered code makes the stub refuse with exactly that code and
+    // its registered status, as the API would.
     if let Some(code) = parsed["reason_class"].as_str()
-        && code.starts_with("identity-")
         && let Some(status) = ratahq_contract::problem::canonical_status(code)
     {
         return problem(StatusCode::from_u16(status).unwrap(), code);
@@ -129,34 +122,7 @@ async fn person_write(
     if parsed["reason_class"] == "unknown-upstream-code" {
         return problem(StatusCode::IM_A_TEAPOT, "not-a-registered-code");
     }
-    Json(json!({"result": {"operation_id": OP_ID, "subject": subject, "resolution": "contested"}}))
-        .into_response()
-}
-
-async fn close(
-    State(upstream): State<Upstream>,
-    Path((subject, case)): Path<(String, String)>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    record(
-        &upstream,
-        format!("POST close {subject} {case}"),
-        &headers,
-        &body,
-    );
-    Json(json!({"result": {"operation_id": OP_ID, "resolution": "settled"}})).into_response()
-}
-
-async fn propose(
-    State(upstream): State<Upstream>,
-    Path(kind): Path<String>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    record(&upstream, format!("POST propose {kind}"), &headers, &body);
-    Json(json!({"result": {"operation_id": OP_ID, "proposal": {"proposal_id": PROPOSAL, "state": "pending"}}}))
-        .into_response()
+    Json(json!({"result": {"operation_id": OP_ID, "subject": subject}})).into_response()
 }
 
 async fn proposal(
@@ -204,14 +170,9 @@ async fn spawn_upstream(upstream: Upstream) -> String {
         .route("/api/v1/token", post(token))
         .route(&format!("{identity}/persons/{{subject}}"), get(person))
         .route(
-            &format!("{identity}/persons/{{subject}}/resolution-cases/{{case}}/close"),
-            post(close),
+            &format!("{identity}/persons/{{subject}}/recovery/complete"),
+            post(complete_recovery),
         )
-        .route(
-            &format!("{identity}/persons/{{subject}}/{{action}}"),
-            post(person_write),
-        )
-        .route(&format!("{identity}/{{kind}}"), post(propose))
         .route(&format!("{identity}/{{kind}}/{{id}}"), get(proposal))
         .route(
             &format!("{identity}/{{kind}}/{{id}}/{{decision}}"),
@@ -293,73 +254,36 @@ async fn call(
     (status, response.json().await.unwrap_or(Value::Null))
 }
 
+const RECOVERY: &str = "/operator/identity/persons/subject-one/recovery/complete";
+
+/// The page keeps one creation time for one write, so the shell forwards it unchanged.
+const CREATED_AT: u64 = 1_800_000_000;
+
+fn reason(reason_class: &str, key: &str) -> Value {
+    json!({
+        "created_at_unix_seconds": CREATED_AT,
+        "reason_class": reason_class,
+        "idempotency_key": key,
+    })
+}
+
 /// Every identity route with a well-formed body, for the gate and 404 checks.
 fn every_route() -> Vec<(reqwest::Method, String, Option<Value>)> {
-    let reason = json!({"reason_class": "review", "idempotency_key": KEY});
-    vec![
-        (reqwest::Method::GET, "/operator/identity".to_owned(), None),
-        (
-            reqwest::Method::GET,
-            "/operator/identity/persons/subject-one".to_owned(),
-            None,
-        ),
-        (
-            reqwest::Method::POST,
-            "/operator/identity/persons/subject-one/resolution-cases".to_owned(),
-            Some(
-                json!({"case": "case-7a", "decision": "contested", "reason_class": "review", "idempotency_key": KEY}),
-            ),
-        ),
-        (
-            reqwest::Method::POST,
-            "/operator/identity/persons/subject-one/resolution-cases/case-7a/close".to_owned(),
-            Some(reason.clone()),
-        ),
-        (
-            reqwest::Method::POST,
-            "/operator/identity/persons/subject-one/canonicalize".to_owned(),
-            Some(reason.clone()),
-        ),
-        (
-            reqwest::Method::POST,
-            "/operator/identity/persons/subject-one/compromise".to_owned(),
-            Some(reason.clone()),
-        ),
-        (
-            reqwest::Method::POST,
-            "/operator/identity/merge-proposals".to_owned(),
-            Some(
-                json!({"case": "case-7m1", "continuing": "subject-one", "duplicate": "subject-two", "rebind": [], "reason_class": "review", "idempotency_key": KEY}),
-            ),
-        ),
-        (
-            reqwest::Method::POST,
-            "/operator/identity/split-proposals".to_owned(),
-            Some(
-                json!({"case": "case-7s1", "merge_case": "case-7m1", "assignments": {"mem-1": {"assignment": "ambiguous"}}, "reason_class": "review", "idempotency_key": KEY}),
-            ),
-        ),
-        (
-            reqwest::Method::GET,
-            format!("/operator/identity/merge-proposals/{PROPOSAL}"),
-            None,
-        ),
-        (
-            reqwest::Method::GET,
-            format!("/operator/identity/split-proposals/{PROPOSAL}"),
-            None,
-        ),
-        (
-            reqwest::Method::POST,
-            format!("/operator/identity/merge-proposals/{PROPOSAL}/approve"),
-            Some(reason.clone()),
-        ),
-        (
-            reqwest::Method::POST,
-            format!("/operator/identity/split-proposals/{PROPOSAL}/refuse"),
-            Some(reason),
-        ),
-    ]
+    use reqwest::Method;
+    let read = |path: String| (Method::GET, path, None);
+    let write = |path: String| (Method::POST, path, Some(reason("review", KEY)));
+    let mut routes = vec![
+        read("/operator/identity".to_owned()),
+        read("/operator/identity/persons/subject-one".to_owned()),
+        write(RECOVERY.to_owned()),
+    ];
+    for kind in ["merge", "split"] {
+        let proposal = format!("/operator/identity/{kind}-proposals/{PROPOSAL}");
+        routes.push(read(proposal.clone()));
+        routes.push(write(format!("{proposal}/approve")));
+        routes.push(write(format!("{proposal}/refuse")));
+    }
+    routes
 }
 
 #[tokio::test]
@@ -413,11 +337,9 @@ async fn identity_routes_keep_the_operator_gates() {
         .to_owned();
     let write = |csrf: Option<&str>| {
         let mut request = client()
-            .post(format!(
-                "{shell}/operator/identity/persons/subject-one/compromise"
-            ))
+            .post(format!("{shell}{RECOVERY}"))
             .header("cookie", &cookie)
-            .json(&json!({"reason_class": "review", "idempotency_key": KEY}));
+            .json(&reason("review", KEY));
         if let Some(csrf) = csrf {
             request = request.header("x-csrf-token", csrf);
         }
@@ -468,24 +390,21 @@ async fn every_identity_route_forwards_under_the_adjudicator_credential() {
             // The browser's key becomes the header; it never travels in the body.
             assert_eq!(key.as_deref(), Some(KEY), "{label}");
             assert!(body.get("idempotency_key").is_none(), "{label}");
-            assert!(
-                body["created_at_unix_seconds"].as_u64().unwrap() > 0,
-                "{label}"
-            );
+            assert_eq!(body["created_at_unix_seconds"], CREATED_AT, "{label}");
             assert_eq!(body["reason_class"], "review", "{label}");
         }
     }
     assert!(
         calls
             .iter()
-            .any(|(label, ..)| label == "POST close subject-one case-7a")
+            .any(|(label, ..)| label == "POST recovery subject-one")
     );
     assert!(
         calls
             .iter()
             .any(|(label, ..)| label == &format!("POST decide merge-proposals {PROPOSAL} approve"))
     );
-    // The console journal names the case or proposal, never the canonical subject.
+    // The console journal names the proposal, never the canonical subject.
     let (status, operations) = call(
         &shell,
         reqwest::Method::GET,
@@ -496,15 +415,12 @@ async fn every_identity_route_forwards_under_the_adjudicator_credential() {
     .await;
     assert_eq!(status, 200);
     let journal = operations.to_string();
-    assert!(journal.contains("identity-person-compromise"), "{journal}");
     assert!(
-        journal.contains("case-7m1") && journal.contains(PROPOSAL),
+        journal.contains("identity-person-recovery-complete"),
         "{journal}"
     );
-    assert!(
-        !journal.contains("subject-one") && !journal.contains("subject-two"),
-        "{journal}"
-    );
+    assert!(journal.contains(PROPOSAL), "{journal}");
+    assert!(!journal.contains("subject-one"), "{journal}");
     let (_, activity) = call(
         &shell,
         reqwest::Method::GET,
@@ -519,36 +435,26 @@ async fn every_identity_route_forwards_under_the_adjudicator_credential() {
 #[tokio::test]
 async fn identity_writes_validate_bodies_and_map_upstream_errors() {
     let (shell, upstream) = identity_console().await;
-    let path = "/operator/identity/persons/subject-one/resolution-cases";
-    let open = |case: &str, reason: &str, key: &str| json!({"case": case, "decision": "contested", "reason_class": reason, "idempotency_key": key});
+    let post = |path: String, body: Value| {
+        let shell = shell.clone();
+        async move { call(&shell, reqwest::Method::POST, &path, Some(body), true).await }
+    };
+    let proposal = format!("/operator/identity/merge-proposals/{PROPOSAL}");
     // Shell-side refusals never reach upstream.
-    let (status, problem) = call(
-        &shell,
-        reqwest::Method::POST,
-        path,
-        Some(open("case-7a", "review", "short")),
-        true,
-    )
-    .await;
+    let (status, problem) = post(RECOVERY.to_owned(), reason("review", "short")).await;
     assert_eq!(
         (status, problem["code"].as_str()),
         (422, Some("idempotency-key-invalid"))
     );
-    let mut extra = open("case-7a", "review", KEY);
+    let mut extra = reason("review", KEY);
     extra["role"] = json!("identity-adjudicator");
-    let (status, problem) = call(&shell, reqwest::Method::POST, path, Some(extra), true).await;
+    let (status, problem) = post(RECOVERY.to_owned(), extra).await;
     assert_eq!(
         (status, problem["code"].as_str()),
         (400, Some("malformed-request"))
     );
-    let (status, problem) = call(
-        &shell,
-        reqwest::Method::POST,
-        &format!("/operator/identity/merge-proposals/{PROPOSAL}/complete"),
-        Some(json!({"reason_class": "review", "idempotency_key": KEY})),
-        true,
-    )
-    .await;
+    // Withdrawing is the proposer's own act, through the API; the console has no such route.
+    let (status, problem) = post(format!("{proposal}/withdraw"), reason("review", KEY)).await;
     assert_eq!((status, problem["code"].as_str()), (404, Some("not-found")));
     let (status, problem) = call(
         &shell,
@@ -576,41 +482,26 @@ async fn identity_writes_validate_bodies_and_map_upstream_errors() {
     );
     assert!(upstream.calls.lock().unwrap().is_empty());
 
-    // A registered upstream code passes through with its canonical status; an unregistered
-    // one fails closed to 502.
-    let (status, problem) = call(
-        &shell,
-        reqwest::Method::POST,
-        path,
-        Some(open("case-conflict", "review", KEY)),
-        true,
+    // A registered upstream code passes through with its canonical status; an unregistered one
+    // fails closed.
+    let (status, problem) = post(
+        RECOVERY.to_owned(),
+        reason("identity-case-already-open", KEY),
     )
     .await;
     assert_eq!(
         (status, problem["code"].as_str()),
         (409, Some("identity-case-already-open"))
     );
-    let (status, problem) = call(
-        &shell,
-        reqwest::Method::POST,
-        path,
-        Some(open("case-7b", "unknown-upstream-code", KEY)),
-        true,
-    )
-    .await;
+    let (status, problem) = post(RECOVERY.to_owned(), reason("unknown-upstream-code", KEY)).await;
     assert_eq!(
         (status, problem["code"].as_str()),
         (503, Some("dependency-unavailable"))
     );
     // A decision forwards the optional digest; a mismatch is the registered 409.
-    let (status, problem) = call(
-        &shell,
-        reqwest::Method::POST,
-        &format!("/operator/identity/merge-proposals/{PROPOSAL}/approve"),
-        Some(json!({"reason_class": "review", "idempotency_key": KEY, "expected_payload_digest": format!("sha256:{}", "0".repeat(64))})),
-        true,
-    )
-    .await;
+    let mut decision = reason("review", KEY);
+    decision["expected_payload_digest"] = json!(format!("sha256:{}", "0".repeat(64)));
+    let (status, problem) = post(format!("{proposal}/approve"), decision).await;
     assert_eq!(
         (status, problem["code"].as_str()),
         (409, Some("identity-proposal-digest-mismatch"))
@@ -684,127 +575,37 @@ fn the_adjudicator_credential_file_must_be_owner_only() {
     std::fs::remove_dir_all(directory).unwrap();
 }
 
-/// An operator-typed case id that embeds a named subject never reaches the journal or the
-/// activity feed, whatever the upstream outcome; nor does a malformed-request refusal's case,
-/// or a proposal path segment that is not a proposal id.
+/// A canonical person id never reaches the journal or the activity feed: not from a person write,
+/// not from a refused one, and not when typed where a proposal id belongs.
 #[tokio::test]
-async fn the_journal_never_records_a_case_id_that_embeds_a_named_subject() {
-    let (shell, upstream) = identity_console().await;
-    let open = |case: &str, key: &str| json!({"case": case, "decision": "contested", "reason_class": "review", "idempotency_key": key});
-    // Accepted upstream (the stub does not check opacity) and still not journaled.
-    let (status, _) = call(
-        &shell,
-        reqwest::Method::POST,
-        "/operator/identity/persons/subject-one/resolution-cases",
-        Some(open("case-SUBJECT-one-7", "identity-console-key-0000011")),
-        true,
-    )
-    .await;
-    assert_eq!(status, 200);
-    let (status, _) = call(
-        &shell,
-        reqwest::Method::POST,
-        "/operator/identity/persons/subject-one/resolution-cases/x.subject-one/close",
-        Some(json!({"reason_class": "review", "idempotency_key": "identity-console-key-0000012"})),
-        true,
-    )
-    .await;
-    assert_eq!(status, 200);
-    let (status, _) = call(
-        &shell,
-        reqwest::Method::POST,
-        "/operator/identity/merge-proposals",
-        Some(json!({"case": "merge-subject-two", "continuing": "subject-one", "duplicate": "subject-two", "rebind": [], "reason_class": "review", "idempotency_key": "identity-console-key-0000013"})),
-        true,
-    )
-    .await;
-    assert_eq!(status, 200);
-    let (status, _) = call(
-        &shell,
-        reqwest::Method::POST,
-        "/operator/identity/split-proposals",
-        Some(json!({"case": "split:subject-three", "merge_case": "case-7m1", "assignments": {"mem-1": {"assignment": "assign-to", "subject": "subject-three"}}, "reason_class": "review", "idempotency_key": "identity-console-key-0000014"})),
-        true,
-    )
-    .await;
-    assert_eq!(status, 200);
-    // A malformed-request refusal journals only the placeholder, even for an opaque case.
-    let (status, problem) = call(
-        &shell,
-        reqwest::Method::POST,
-        "/operator/identity/persons/subject-one/resolution-cases",
-        Some(open("case-malformed", "identity-console-key-0000015")),
-        true,
-    )
-    .await;
-    assert_eq!(
-        (status, problem["code"].as_str()),
-        (400, Some("malformed-request"))
-    );
-    // A proposal path segment that is not a proposal id is refused locally and not journaled.
-    let (status, problem) = call(
-        &shell,
-        reqwest::Method::POST,
-        "/operator/identity/merge-proposals/subject-one/approve",
-        Some(json!({"reason_class": "review", "idempotency_key": "identity-console-key-0000016"})),
-        true,
-    )
-    .await;
-    assert_eq!(
-        (status, problem["code"].as_str()),
-        (400, Some("malformed-request"))
-    );
-    // An opaque case is still journaled as itself.
-    let (status, _) = call(
-        &shell,
-        reqwest::Method::POST,
-        "/operator/identity/persons/subject-one/resolution-cases",
-        Some(open("case-7f3a", "identity-console-key-0000017")),
-        true,
-    )
-    .await;
-    assert_eq!(status, 200);
-
-    let (_, operations) = call(
-        &shell,
-        reqwest::Method::GET,
-        "/operator/operations",
-        None,
-        true,
-    )
-    .await;
-    let (_, activity) = call(
-        &shell,
-        reqwest::Method::GET,
-        "/operator/activity?limit=500",
-        None,
-        true,
-    )
-    .await;
-    for text in [operations.to_string(), activity.to_string()] {
-        for leaked in [
-            "subject-one",
-            "SUBJECT-one",
-            "subject-two",
-            "subject-three",
-            "case-malformed",
-        ] {
-            assert!(!text.contains(leaked), "{leaked} leaked: {text}");
-        }
+async fn the_journal_never_records_a_person_id() {
+    let (shell, _) = identity_console().await;
+    for (path, reason_class, expected) in [
+        (RECOVERY, "review", 200),
+        (RECOVERY, "malformed-request", 400),
+        (
+            "/operator/identity/merge-proposals/subject-one/approve",
+            "review",
+            400,
+        ),
+    ] {
+        let (status, body) = call(
+            &shell,
+            reqwest::Method::POST,
+            path,
+            Some(reason(reason_class, KEY)),
+            true,
+        )
+        .await;
+        assert_eq!(status, expected, "{path} {body}");
     }
-    let journal = operations.to_string();
-    assert!(journal.contains("identity-case"), "{journal}");
-    assert!(journal.contains("identity-proposal"), "{journal}");
-    assert!(journal.contains("case-7f3a"), "{journal}");
-    // Every case-carrying request still reached upstream unchanged (only the journal hides it).
-    assert!(
-        upstream
-            .calls
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(_, _, _, body)| body["case"] == "case-SUBJECT-one-7")
-    );
+    for path in ["/operator/operations", "/operator/activity?limit=500"] {
+        let (_, body) = call(&shell, reqwest::Method::GET, path, None, true).await;
+        let text = body.to_string();
+        assert!(!text.contains("subject-one"), "{text}");
+        assert!(text.contains("identity-person"), "{text}");
+        assert!(text.contains("identity-proposal"), "{text}");
+    }
 }
 
 /// Every registered `identity-*` problem code the API can return reaches the browser with its
@@ -825,11 +626,9 @@ async fn every_identity_problem_code_passes_through_with_its_registered_status()
     assert!(codes.len() >= 11, "{codes:?}");
     for (index, (code, status)) in codes.iter().enumerate() {
         let response = client()
-            .post(format!(
-                "{shell}/operator/identity/persons/subject-one/compromise"
-            ))
+            .post(format!("{shell}{RECOVERY}"))
             .header("authorization", format!("Bearer {TOKEN}"))
-            .json(&json!({"reason_class": code, "idempotency_key": format!("identity-pass-through-{index:06}")}))
+            .json(&reason(code, &format!("identity-pass-through-{index:06}")))
             .send()
             .await
             .unwrap();

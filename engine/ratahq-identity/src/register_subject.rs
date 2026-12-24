@@ -554,7 +554,7 @@ impl IdentityRegister {
 
     /// Re-derive the session's capability carrying its recorded step-up for `action`, which
     /// must be for exactly that action and no older than [`STEP_UP_MAX_AGE_SECONDS`] at
-    /// `now`. Otherwise `subject-step-up-required`.
+    /// `now`, and still count ([`Self::step_up_counts`]). Otherwise `subject-step-up-required`.
     pub fn stepped_up_capability_from_anchor(
         &self,
         anchor: &SubjectSessionAnchor,
@@ -564,10 +564,24 @@ impl IdentityRegister {
         let mut cap = self.capability_from_anchor(anchor)?;
         let step_up = anchor
             .step_up
-            .filter(|step_up| step_up_fresh(*step_up, action, now))
+            .filter(|step_up| step_up.action == action && self.step_up_counts(&cap, *step_up, now))
             .ok_or_else(|| step_up_required(action))?;
         cap.step_up = StepUpProof::Fresh(step_up);
         Ok(cap)
+    }
+
+    /// Whether the session's recorded step-up still confirms its action at `now`. One made with
+    /// a passkey ends with that passkey. Where a passkey confirms the account's actions, a
+    /// provider sign-in only cancels a passkey removal.
+    pub fn step_up_counts(&self, cap: &SubjectCapability, step_up: StepUp, now: u64) -> bool {
+        step_up_fresh(step_up, step_up.action, now)
+            && match step_up.passkey {
+                Some(ordinal) => self.live_passkey(&cap.subject, ordinal, now).is_ok(),
+                None => {
+                    step_up.action == StepUpAction::CancelPasskeyRemoval
+                        || !self.confirms_with_passkey(cap, now)
+                }
+            }
     }
 
     /// Complete a step-up for `action` with a fresh `purpose=step-up` login (plan §4).
@@ -605,6 +619,7 @@ impl IdentityRegister {
                 StepUp {
                     action,
                     authenticated_at,
+                    passkey: None,
                 },
                 action,
                 now,
@@ -657,6 +672,7 @@ impl IdentityRegister {
             step_up: StepUpProof::Fresh(StepUp {
                 action,
                 authenticated_at,
+                passkey: None,
             }),
             authenticated_at,
             ..cap
@@ -1112,6 +1128,7 @@ mod tests {
                 &application(APP_A),
                 &route,
                 vec![tokens::ed_pinned("ed-1", 7), tokens::ed_pinned("ed-2", 9)],
+                tokens::NOW,
             )
             .unwrap();
         assert_eq!(
@@ -1337,6 +1354,7 @@ mod tests {
                 &application(APP_A),
                 &route,
                 vec![tokens::ed_pinned("ed-1", 7), tokens::ed_pinned("ed-2", 9)],
+                tokens::NOW,
             )
             .unwrap();
         let changed = || IdentityError::ProviderLoginRefused {
@@ -1499,6 +1517,7 @@ mod tests {
         departure.step_up = StepUpProof::Fresh(StepUp {
             action: StepUpAction::Link,
             authenticated_at: tokens::NOW - 10,
+            passkey: None,
         });
         assert_eq!(
             register
@@ -1609,7 +1628,8 @@ mod tests {
             anchor.step_up,
             Some(StepUp {
                 action: StepUpAction::Leave,
-                authenticated_at: tokens::NOW - 10
+                authenticated_at: tokens::NOW - 10,
+                passkey: None,
             })
         );
         // A plain refresh carries none; a use checked fresh for its action carries it.
@@ -1638,6 +1658,7 @@ mod tests {
         forged.step_up = Some(StepUp {
             action: StepUpAction::Leave,
             authenticated_at: late,
+            passkey: None,
         });
         assert_eq!(
             register.capability_from_anchor(&forged).unwrap_err(),
@@ -1697,6 +1718,7 @@ mod tests {
         stepped.step_up = StepUpProof::Fresh(StepUp {
             action: StepUpAction::Link,
             authenticated_at: tokens::NOW - 10,
+            passkey: None,
         });
         wrong_class(
             register

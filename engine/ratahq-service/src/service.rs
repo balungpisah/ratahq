@@ -5,8 +5,6 @@
 
 use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
-
 use ratahq_engine::{OperatorPrincipal, SubjectId};
 use ratahq_tenancy::{
     GenesisPlanDigest, GenesisRegistryPlan, domain::AttemptId, registry::ApplicationRegistry,
@@ -148,16 +146,6 @@ pub struct IdentityMembershipProvisioning {
     pub participation_epoch: String,
     /// Application-local user the creation ceremony authenticates as.
     pub account_user: String,
-}
-
-/// A provisioned membership with its one-time invitation. `invitation` is shown once and
-/// is never stored or logged by the service.
-#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
-pub struct ProvisionedInvitation {
-    pub membership: String,
-    pub handle: String,
-    pub invitation: String,
-    pub invitation_expires_at: u64,
 }
 
 /// The provisioned membership as the outside world may name it: the membership id for
@@ -694,6 +682,59 @@ impl RataHqService {
         Ok(after.as_token().to_owned())
     }
 
+    /// Never give out the id of a listed departure again; see
+    /// [`ratahq_identity::IdentityRegister::retire_membership_id`].
+    pub(crate) fn retire_membership_id(
+        &mut self,
+        departed: &ratahq_identity::domain::MembershipId,
+    ) -> Result<(), ServiceError> {
+        Ok(self.touch_identity().retire_membership_id(departed)?)
+    }
+
+    pub(crate) fn end_listed_split_access(
+        &mut self,
+        case: &ratahq_identity::domain::ResolutionCaseId,
+        now: u64,
+    ) -> Result<(), ServiceError> {
+        let actor = ratahq_identity::domain::ActorRef::new("removals-list")?;
+        let cap = self
+            .bootstrap
+            .grant(IdentityActorRole::ConstitutionalPolicyAuthority, actor)?;
+        self.touch_identity()
+            .end_listed_split_access(&cap, case, now)?;
+        Ok(())
+    }
+
+    /// Apply a departure again that this service, restored from an older backup, no longer has.
+    /// Only the removals list calls this: it holds what the person already did. Grants are
+    /// reclaimed exactly as when the person closes the departure.
+    pub(crate) fn reapply_departure(
+        &mut self,
+        membership_id: &ratahq_identity::domain::MembershipId,
+        stage: ratahq_identity::DepartureStage,
+    ) -> Result<bool, ServiceError> {
+        let actor = ratahq_identity::domain::ActorRef::new("removals-list")?;
+        let consent_scope = self.membership_consent_scope(membership_id);
+        // `touch_identity`, written out so that the bootstrap stays borrowable beside it.
+        let backup = self
+            .staging_backup
+            .as_deref_mut()
+            .map(|backup| &mut backup.components.identity);
+        let applied =
+            Self::touch_component(&mut self.core.identity, &mut self.dirty.identity, backup)
+                .reapply_departure(&self.bootstrap, actor, membership_id, stage)?;
+        if let Some(after) = self
+            .core
+            .identity
+            .membership(membership_id)
+            .map(|membership| membership.state)
+            .filter(|_| applied)
+        {
+            self.reclaim_terminal_grants(after, consent_scope)?;
+        }
+        Ok(applied)
+    }
+
     /// The subject links the principal of a fresh verified login into its own membership.
     /// Only that subject's capability with a fresh `Link` step-up reaches the register.
     pub(crate) fn subject_link_binding(
@@ -716,6 +757,11 @@ impl RataHqService {
     ) -> Result<u64, ratahq_identity::IdentityError> {
         self.touch_identity()
             .enroll_recovery_codes(cap, material, now)
+    }
+
+    /// The identity register, for the person's own passkey commands.
+    pub(crate) fn passkey_register(&mut self) -> &mut ratahq_identity::IdentityRegister {
+        self.touch_identity()
     }
 
     /// The person begins recovery with a recovery code (no provider account needed).
@@ -829,26 +875,6 @@ impl RataHqService {
         Ok((capability, self.touch_identity()))
     }
 
-    /// Provision a membership exactly as [`Self::provision_identity_membership`] does, then
-    /// issue its single-use first-binding invitation (owner decision 1). The secret comes from
-    /// the caller's CSPRNG *outside* the commit, so staging stays deterministic, and is
-    /// returned once: only its verifier is stored.
-    pub fn provision_identity_membership_with_invitation(
-        &mut self,
-        provisioning: IdentityMembershipProvisioning,
-        secret: ratahq_identity::InvitationSecret,
-        now: u64,
-    ) -> Result<ProvisionedInvitation, ServiceError> {
-        let provisioned = self.provision_identity_membership(provisioning)?;
-        let expires_at = self.issue_identity_invitation(&provisioned.membership, &secret, now)?;
-        Ok(ProvisionedInvitation {
-            membership: provisioned.membership,
-            handle: provisioned.handle,
-            invitation: secret.expose_once(),
-            invitation_expires_at: expires_at,
-        })
-    }
-
     /// Issue (or replace) the first-binding invitation of one membership through the operator
     /// provisioning channel. Returns the expiry.
     pub fn issue_identity_invitation(
@@ -947,6 +973,22 @@ impl RataHqService {
                 .map_err(crate::consumer::route_refusal)?;
         }
         Ok((capability, tenant, self.touch_identity()))
+    }
+
+    /// Mint one identity role for an action the service performs itself, with no caller.
+    pub(crate) fn identity_service_role(
+        &mut self,
+        role: IdentityActorRole,
+        actor: ratahq_identity::domain::ActorRef,
+    ) -> Result<
+        (
+            ratahq_identity::capability::RoleCapability,
+            &mut IdentityRegister,
+        ),
+        ServiceError,
+    > {
+        let capability = self.bootstrap.grant(role, actor)?;
+        Ok((capability, self.touch_identity()))
     }
 
     #[cfg(any(test, feature = "authority-shadow-oracle"))]
@@ -1234,6 +1276,7 @@ mod tests {
                 state_binding,
                 evidence: crate::EvidenceCustodyMaterial::default(),
                 authority_integrity: Some([0xa1; 32]),
+                provider_client_secrets: Vec::new(),
             },
             contextual_evidence: crate::ContextualEvidenceCatalog::default(),
         }
@@ -1544,13 +1587,9 @@ mod tests {
         // Even the configured key cannot authenticate the head under another domain.
         let mut wire: serde_json::Value =
             serde_json::from_slice(&stored.snapshot.snapshot_bytes).unwrap();
-        let old_domain = crate::state_binding::state_binding_message(
-            [b"identity", b"registry", b"client", b"grants"],
-            EARLIER,
-        );
         wire["signature_hex"] = serde_json::json!(hex::encode(
             SigningKey::from_bytes(&[5u8; 32])
-                .sign(&old_domain)
+                .sign(b"another domain")
                 .to_bytes()
         ));
         let resigned = ratahq_store::StoredServiceSnapshot {

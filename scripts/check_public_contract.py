@@ -26,6 +26,10 @@ def iter_refs(value: Any) -> Iterator[str]:
 # Nested objects the first contract published without a field list. Closing one is a contract
 # decision of its own; a new one is refused.
 KNOWN_OPEN_OBJECTS = {
+    # What the browser takes and returns for a passkey: WebAuthn defines the fields.
+    "subject-passkey-start-response.schema.json#/properties/options",
+    "subject-passkey-confirmation-request.schema.json#/properties/credential",
+    "subject-passkey-add-request.schema.json#/properties/credential",
     # A claim's value is the platform's own typed content.
     "passport-projection-response.schema.json#/$defs/typedContributionClaim/properties/value",
     "typed-claim-request.schema.json#/properties/value",
@@ -179,6 +183,8 @@ def main(root: pathlib.Path) -> None:
         "token-response": "token-response.schema.json",
         "management-onboarding-request": "management-onboarding-request.schema.json",
         "client-lifecycle-request": "client-lifecycle-request.schema.json",
+        "application-lifecycle-request": "application-lifecycle-request.schema.json",
+        "application-lifecycle-operation-response": "application-lifecycle-operation-response.schema.json",
         "onboarding-operation-response": "onboarding-operation-response.schema.json",
         "lifecycle-operation-response": "lifecycle-operation-response.schema.json",
         "problem": "problem.schema.json",
@@ -220,6 +226,13 @@ def main(root: pathlib.Path) -> None:
         "subject-recovery-codes-response": "subject-recovery-codes-response.schema.json",
         "subject-recovery-attempt-request": "subject-recovery-attempt-request.schema.json",
         "subject-recovery-attempt-response": "subject-recovery-attempt-response.schema.json",
+        "subject-passkeys-response": "subject-passkeys-response.schema.json",
+        "subject-passkey-start-response": "subject-passkey-start-response.schema.json",
+        "subject-passkey-confirmation-start-request": "subject-passkey-confirmation-start-request.schema.json",
+        "subject-passkey-confirmation-request": "subject-passkey-confirmation-request.schema.json",
+        "subject-passkey-confirmation-response": "subject-passkey-confirmation-response.schema.json",
+        "subject-passkey-add-request": "subject-passkey-add-request.schema.json",
+        "subject-passkey-operation-response": "subject-passkey-operation-response.schema.json",
         "evidence-record-request": "evidence-record-request.schema.json",
         "evidence-record-response": "evidence-record-response.schema.json",
         "evidence-transition-request": "evidence-transition-request.schema.json",
@@ -319,6 +332,12 @@ def main(root: pathlib.Path) -> None:
         "/subject/memberships/current/close-departure",
         "/subject/recovery-codes",
         "/subject/recovery/contest",
+        "/subject/passkeys",
+        "/subject/passkeys/start",
+        "/subject/passkeys/confirmation/start",
+        "/subject/passkeys/confirmation",
+        "/subject/passkeys/{passkey}/removal",
+        "/subject/passkeys/{passkey}/removal/cancel",
         "/subject/claims/accept",
         "/subject/claims/{claim_id}/contest",
         "/subject/grants",

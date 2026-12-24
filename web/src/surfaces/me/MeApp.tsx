@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { AgentStatusPill } from "../../lib/agent-bridge";
 import { apiFetch, formatProblemSummary } from "../../lib/api";
 import {
+  MADE_WHEN_SENT,
   named,
   pathSegment,
   type PreparedRequest,
@@ -23,6 +24,16 @@ import {
   TabsPanel,
   TabsTab,
 } from "../../lib/ui";
+import {
+  type CeremonyEnd,
+  type DeviceEnd,
+  type SubjectPasskey,
+  PasskeysPanel,
+  type PasskeysPanelProps,
+  addPasskey,
+  confirmWithPasskey,
+  validName,
+} from "./passkeys";
 
 interface SubjectSession {
   application: string;
@@ -43,7 +54,6 @@ interface SubjectClaim {
   claim_id: string;
   signal_type: string;
   state: string;
-  recorded_state?: string;
   finalized?: boolean;
   confidential?: boolean;
   contest_path: string;
@@ -76,6 +86,12 @@ interface SubjectBinding {
   unlink_consequence: string;
 }
 
+const DEVICE_OUTCOMES: Record<DeviceEnd, string> = {
+  "not-used": "The passkey was not used. Nothing was changed.",
+  "already-there": "This device already has a passkey of this account. Use another device.",
+  unsupported: "This browser cannot use passkeys. Nothing was changed.",
+};
+
 const URL_OUTCOMES: Record<string, Record<string, string>> = {
   signin: {
     ok: "Signed in.",
@@ -87,6 +103,9 @@ const URL_OUTCOMES: Record<string, Record<string, string>> = {
     link: "Confirmed. Now sign in with the account you want to link.",
     unlink: "Confirmed. You can now remove a sign-in method (for five minutes).",
     "recovery-codes": "Confirmed. You can now create recovery codes (for five minutes).",
+    "add-passkey": "Confirmed. Name the new passkey and create it (for five minutes).",
+    "remove-passkey": "Confirmed. You can now remove a passkey (for five minutes).",
+    "cancel-passkey-removal": "Confirmed. You can now keep the passkey (for five minutes).",
     "create-grant": "Confirmed. You can now create one presentation grant (for five minutes).",
     failed: "Confirmation could not be completed. Nothing was changed.",
   },
@@ -123,6 +142,26 @@ function readStored(key: string, fallback: string): string {
   }
 }
 
+/** Where the record goes on after these memberships, if any of them has older claims. */
+function cursorAfter(loaded: SubjectMembershipRecord[]): string | null {
+  return (
+    loaded.find((m) => m.projection?.truncated && m.projection.next_cursor)?.projection
+      ?.next_cursor ?? null
+  );
+}
+
+/** Add a page of older claims to the memberships they belong to. */
+function withOlderClaims(
+  loaded: SubjectMembershipRecord[],
+  older: SubjectMembershipRecord[],
+): SubjectMembershipRecord[] {
+  return loaded.map((m) => {
+    const page = older.find((o) => o.membership_handle === m.membership_handle)?.projection;
+    if (!page) return m;
+    return { ...m, projection: { ...page, claims: [...(m.projection?.claims ?? []), ...page.claims] } };
+  });
+}
+
 export function MeApp() {
   const [outcome, setOutcome] = useState<string>(() => readInitialOutcome());
   const [outcomeTone, setOutcomeTone] = useState<"info" | "ok" | "warn" | "danger">("info");
@@ -136,12 +175,19 @@ export function MeApp() {
   const [recoveryCodeInput, setRecoveryCodeInput] = useState("");
 
   const [session, setSession] = useState<SubjectSession | null>(null);
+  const [sessionUnread, setSessionUnread] = useState(false);
   const [memberships, setMemberships] = useState<SubjectMembershipRecord[]>([]);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [grants, setGrants] = useState<SubjectGrant[]>([]);
   const [consentRevision, setConsentRevision] = useState(0);
   const [bindings, setBindings] = useState<SubjectBinding[]>([]);
+  // Only a session signed in to RataHQ itself has passkeys; for any other this stays null.
+  const [passkeys, setPasskeys] = useState<SubjectPasskey[] | null>(null);
+  const [passkeysUnread, setPasskeysUnread] = useState(false);
   const [generatedCodes, setGeneratedCodes] = useState<string[]>([]);
+
+  // Where the account to link signs in; often not the route of this session.
+  const [linkRouteId, setLinkRouteId] = useState(routeId);
 
   // Claim link form
   const [claimToken, setClaimToken] = useState("");
@@ -185,28 +231,36 @@ export function MeApp() {
 
   const refresh = useCallback(async () => {
     const res = await apiFetch<SubjectSession>("/api/v1/subject/session");
-    if (!res.ok || !res.data) {
-      setSession(null);
-      setMemberships([]);
-      setGrants([]);
-      setBindings([]);
-      setNextCursor(null);
-      return;
-    }
-    const s = res.data;
+    const s = res.ok ? res.data : null;
+    // Only a refusal says that nobody is signed in; any other failure leaves that open.
+    const unread = !s && res.status !== 401;
+    setSessionUnread(unread);
+    if (unread) return;
+    const ordinary = s?.class === "ordinary";
+    const readsRecord = ordinary || s?.class === "rights-recovery";
+    // The session appears together with its passkeys: they decide how it confirms an action.
+    const passkeyRes = ordinary
+      ? await apiFetch<{ passkeys: SubjectPasskey[] }>("/api/v1/subject/passkeys")
+      : null;
     setSession(s);
-    const ordinary = s.class === "ordinary";
-    if (ordinary || s.class === "rights-recovery") {
+    setPasskeys(passkeyRes?.data?.passkeys ?? null);
+    // A refusal means the session has none; any other failure leaves that open.
+    setPasskeysUnread(!!passkeyRes && (passkeyRes.networkError || passkeyRes.status >= 500));
+    if (!readsRecord) {
+      setMemberships([]);
+      setNextCursor(null);
+      setGrants([]);
+    }
+    if (!ordinary) setBindings([]);
+    if (readsRecord) {
       const [recRes, grantRes] = await Promise.all([
         apiFetch<{ memberships: SubjectMembershipRecord[] }>("/api/v1/subject/record"),
         apiFetch<{ grants?: SubjectGrant[]; consent_revision?: number }>("/api/v1/subject/grants"),
       ]);
       if (recRes.ok && recRes.data) {
-        setMemberships(recRes.data.memberships ?? []);
-        const lastNext =
-          recRes.data.memberships?.find((m) => m.projection?.truncated && m.projection?.next_cursor)
-            ?.projection?.next_cursor ?? null;
-        setNextCursor(lastNext);
+        const loaded = recRes.data.memberships ?? [];
+        setMemberships(loaded);
+        setNextCursor(cursorAfter(loaded));
       }
       if (grantRes.ok && grantRes.data) {
         setGrants(grantRes.data.grants ?? []);
@@ -238,12 +292,51 @@ export function MeApp() {
     if (!res.ok || !res.data?.authorization_url) {
       if (res.problem?.code === "subject-step-up-required") {
         say("Please confirm it is you first (step-up required).", "warn");
+      } else if (res.problem?.code === "passkey-refused" && !passkeys) {
+        say("Your account has a passkey. Sign in to RataHQ to confirm this.", "warn");
       } else {
         say(formatProblemSummary(res), "danger");
       }
       return;
     }
     window.location.assign(res.data.authorization_url);
+  };
+
+  const confirmBySignIn = (action: string) =>
+    beginRedirectFlow("/api/v1/subject/step-up", { route: routeId.trim(), action }, true);
+
+  /** Whether the ceremony succeeded; says so when it did not. The session is read again. */
+  const finishCeremony = async (end: CeremonyEnd): Promise<boolean> => {
+    await refresh();
+    if (end.ended !== "answered") {
+      say(DEVICE_OUTCOMES[end.ended], "warn");
+      return false;
+    }
+    if (!end.response.ok) say(formatProblemSummary(end.response), "danger");
+    return end.response.ok;
+  };
+
+  /** Confirm it is the person: with a passkey once the account has one, else by signing in. */
+  const confirm = async (action: string) => {
+    if (!session) return;
+    if (passkeysUnread) {
+      say("Your passkeys could not be read. Reload the page and try again.", "warn");
+      return;
+    }
+    if (!passkeys?.length) {
+      await confirmBySignIn(action);
+      return;
+    }
+    if (await finishCeremony(await confirmWithPasskey(action, session.csrf_token))) {
+      say(URL_OUTCOMES.stepup[action], "ok");
+    }
+  };
+
+  const handleAddPasskey = async (name: string): Promise<boolean> => {
+    if (!session) return false;
+    const added = await finishCeremony(await addPasskey(name, session.csrf_token));
+    if (added) say(`Passkey ${name} was added.`, "ok");
+    return added;
   };
 
   const act = async <T = Record<string, unknown>>(
@@ -281,11 +374,9 @@ export function MeApp() {
       `/api/v1/subject/record?after_claim_id=${encodeURIComponent(nextCursor)}`,
     );
     if (res.ok && res.data) {
-      setMemberships((prev) => [...prev, ...(res.data?.memberships ?? [])]);
-      const lastNext =
-        res.data.memberships?.find((m) => m.projection?.truncated && m.projection?.next_cursor)
-          ?.projection?.next_cursor ?? null;
-      setNextCursor(lastNext);
+      const older = res.data.memberships ?? [];
+      setMemberships((prev) => withOlderClaims(prev, older));
+      setNextCursor(cursorAfter(older));
     }
   };
 
@@ -309,8 +400,8 @@ export function MeApp() {
     },
   });
 
-  /** A protected action first sends the person to sign in again, and does nothing else. */
-  const stepUpRequest = (action: string, before: string): PreparedRequest => {
+  /** Confirms with the sign-in provider, and does nothing else. */
+  const signInRequest = (action: string, before: string): PreparedRequest => {
     const path = "/api/v1/subject/step-up";
     const body = { route: routeId.trim(), action };
     return {
@@ -319,6 +410,58 @@ export function MeApp() {
       body,
       send: () => beginRedirectFlow(path, body, true),
     };
+  };
+
+  /** A protected action is confirmed first, the way [`confirm`] does it, and does nothing else. */
+  const stepUpRequest = (action: string, before: string): PreparedRequest | UnpreparedRequest => {
+    if (passkeysUnread) {
+      return cannotSend("Your passkeys could not be read. Reload the page and try again.");
+    }
+    if (passkeys?.length) {
+      return {
+        summary: `Asks for your passkey first; it does not yet ${before}`,
+        path: "/api/v1/subject/passkeys/confirmation/start",
+        body: { action },
+        send: () => confirm(action),
+      };
+    }
+    return signInRequest(action, before);
+  };
+
+  // Two passkeys may have one name, so the question also says the id.
+  const thePasskey = ({ passkey, name }: SubjectPasskey) => `passkey ${passkey}, ${named(name)}`;
+  const passkeyRequests: PasskeysPanelProps["requests"] = {
+    addAnother: () => stepUpRequest("add-passkey", "add a passkey"),
+    create: (name, onAdded) => () =>
+      validName(name)
+        ? {
+            summary: `Makes passkey ${named(name)} on this device and adds it to this account`,
+            path: "/api/v1/subject/passkeys",
+            body: { ceremony: MADE_WHEN_SENT, name, credential: MADE_WHEN_SENT },
+            send: async () => {
+              if (await handleAddPasskey(name)) onAdded();
+            },
+          }
+        : cannotSend("Enter a name for the new passkey, at most 64 characters."),
+    remove: (passkey) => () =>
+      steppedUpFor("remove-passkey")
+        ? subjectRequest(
+            `Removes ${thePasskey(passkey)}, in 72 hours; until then you can keep it`,
+            `/api/v1/subject/passkeys/${passkey.passkey}/removal`,
+            undefined,
+            () => say("The passkey will be removed in 72 hours. Until then you can keep it.", "ok"),
+          )
+        : stepUpRequest("remove-passkey", `remove ${thePasskey(passkey)}`),
+    // A passkey cannot save another one: this is confirmed by signing in.
+    keep: (passkey) => () =>
+      steppedUpFor("cancel-passkey-removal")
+        ? subjectRequest(
+            `Cancels the removal of ${thePasskey(passkey)}`,
+            `/api/v1/subject/passkeys/${passkey.passkey}/removal/cancel`,
+            undefined,
+            () => say("The passkey stays.", "ok"),
+          )
+        : signInRequest("cancel-passkey-removal", `cancel the removal of ${thePasskey(passkey)}`),
   };
 
   const acceptClaimRequest: PrepareRequest = () => {
@@ -495,6 +638,12 @@ export function MeApp() {
 
         {outcome ? <Notice tone={outcomeTone}>{outcome}</Notice> : null}
 
+        {sessionUnread ? (
+          <Notice tone="warn">
+            Your session could not be read. Reload the page and try again.
+          </Notice>
+        ) : null}
+
         {session ? (
           <section className="card stack-sm" aria-label="Active session">
             <div className="row-between">
@@ -545,7 +694,7 @@ export function MeApp() {
               </Notice>
             ) : null}
           </section>
-        ) : (
+        ) : sessionUnread ? null : (
           <section className="card stack-md" aria-label="Sign in">
             <h2 className="card-title">Sign In With Your Application Provider</h2>
             <p className="card-subtitle">
@@ -695,9 +844,6 @@ export function MeApp() {
                           <div className="row-between">
                             <strong>{claim.signal_type}</strong>
                             <div className="row">
-                              <Badge tone="neutral">
-                                State at commit: {claim.recorded_state || "recorded"}
-                              </Badge>
                               <Badge
                                 tone={
                                   claim.state.toLowerCase() === "disputed"
@@ -757,8 +903,8 @@ export function MeApp() {
             <section className="card stack-sm">
               <h2 className="card-title">Accept a Platform Claim Link</h2>
               <p className="card-subtitle">
-                Paste the single-use two-sided claim token issued by an application to link that
-                membership to your RataHQ identity.
+                Paste the claim token an application gave you to link that membership to your RataHQ
+                identity. It works until it expires or the membership is claimed.
               </p>
               <Field>
                 <FieldLabel>Claim link token</FieldLabel>
@@ -783,37 +929,37 @@ export function MeApp() {
             <section className="card stack-sm">
               <div className="row-between">
                 <h2 className="card-title">Connected Sign-In Methods</h2>
-                <div className="row">
-                  <Button
-                    size="sm"
-                    disabled={!session}
-                    onPress={() =>
-                      void beginRedirectFlow(
-                        "/api/v1/subject/step-up",
-                        { route: routeId.trim(), action: "link" },
-                        true,
-                      )
-                    }
-                  >
-                    Link another account
-                  </Button>
-                  {steppedUpFor("link") ? (
+                <Button size="sm" disabled={!session} onPress={() => void confirm("link")}>
+                  Link another account
+                </Button>
+              </div>
+              {steppedUpFor("link") ? (
+                <div className="card-subtle stack-sm">
+                  <Field>
+                    <FieldLabel>Provider route of the account to link</FieldLabel>
+                    <Input
+                      value={linkRouteId}
+                      onValueChange={setLinkRouteId}
+                      placeholder="primary"
+                    />
+                  </Field>
+                  <div>
                     <Button
                       size="sm"
                       variant="primary"
                       onPress={() =>
                         void beginRedirectFlow(
                           "/api/v1/subject/bindings/link",
-                          { route: routeId.trim() },
+                          { route: linkRouteId.trim() },
                           true,
                         )
                       }
                     >
                       Continue account link
                     </Button>
-                  ) : null}
+                  </div>
                 </div>
-              </div>
+              ) : null}
               {bindings.length === 0 ? (
                 <p className="card-subtitle">No sign-in methods loaded.</p>
               ) : (
@@ -836,6 +982,19 @@ export function MeApp() {
                 </div>
               )}
             </section>
+
+            {passkeysUnread ? (
+              <p className="card-subtitle">
+                Your passkeys could not be read. Reload the page and try again.
+              </p>
+            ) : null}
+            {passkeys ? (
+              <PasskeysPanel
+                passkeys={passkeys}
+                confirmedFor={steppedUpFor}
+                requests={passkeyRequests}
+              />
+            ) : null}
           </TabsPanel>
 
           <TabsPanel value="grants" className="stack-md">

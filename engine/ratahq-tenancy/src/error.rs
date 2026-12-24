@@ -8,8 +8,8 @@
 //! credential, so it is safe to print in a refusal. No variant carries credential bytes.
 
 use crate::domain::{
-    ApplicationId, ApplicationLifecycleState, AttemptId, CredentialEpoch, Environment, QuotaClass,
-    RegistryRole, TenantId, UnixSeconds,
+    ApplicationId, ApplicationLifecycleState, AttemptId, Environment, QuotaClass, RegistryRole,
+    TenantId, UnixSeconds,
 };
 
 /// Why the registry refused.
@@ -41,10 +41,10 @@ pub enum TenancyError {
     ApplicationAlreadyExists { application: ApplicationId },
 
     /// The release-blocking invariant. An application belongs to exactly one owning tenant for
-    /// the full lifetime of its identifier, including suspension, decommission and tombstone.
+    /// the full lifetime of its identifier, including suspension.
     #[error(
         "application {application} is owned by tenant {owning_tenant} and cannot be moved to \
-         {attempted_tenant}; a reviewed tenant change registers a successor application"
+         {attempted_tenant}"
     )]
     ApplicationTenantImmutable {
         application: ApplicationId,
@@ -52,29 +52,12 @@ pub enum TenancyError {
         attempted_tenant: TenantId,
     },
 
-    /// A tombstoned identifier is never reassigned.
-    #[error("application identifier {application} is permanently reserved by a tombstone")]
-    IdentifierReserved { application: ApplicationId },
-
     #[error(
         "tenant {tenant} is a system-created singleton and already owns application {existing}"
     )]
     SingletonTenantAlreadyOwnsAnApplication {
         tenant: TenantId,
         existing: ApplicationId,
-    },
-
-    /// The lifetime upper bound. A system-created singleton's one application is spent forever:
-    /// tombstoning clears the current-ownership entry — it must, the record is gone — but the
-    /// registry remembers the tenancy happened, and a second application under the same tenant
-    /// refuses for the tenant's whole lifetime, not only while the first application lives.
-    #[error(
-        "tenant {tenant} is a system-created singleton and already held its one application \
-         ({held}); a second is refused for the tenant's lifetime"
-    )]
-    SingletonTenantAlreadyHeldItsApplication {
-        tenant: TenantId,
-        held: ApplicationId,
     },
 
     // -- idempotency ---------------------------------------------------------------------
@@ -126,27 +109,6 @@ pub enum TenancyError {
         attempted: Environment,
     },
 
-    // -- succession ----------------------------------------------------------------------
-    #[error(
-        "successor registration requires predecessor {predecessor} to be decommissioning or \
-         tombstoned, not {state:?}"
-    )]
-    SuccessorRequiresRetiredPredecessor {
-        predecessor: ApplicationId,
-        state: ApplicationLifecycleState,
-    },
-
-    /// A successor never inherits credentials, grants, memberships, handles, subscriptions or
-    /// idempotency coordinates. Reuse of any of them is release-blocking.
-    #[error("successor of {predecessor} reuses predecessor {what}, which never carries over")]
-    SuccessorMustNotReusePredecessorMaterial {
-        predecessor: ApplicationId,
-        what: &'static str,
-    },
-
-    #[error("application {application} has no predecessor to succeed")]
-    PredecessorNotFound { application: ApplicationId },
-
     // -- lifecycle -----------------------------------------------------------------------
     #[error("no transition from {from:?} to {to:?} exists")]
     TransitionNotPermitted {
@@ -164,13 +126,6 @@ pub enum TenancyError {
         presented: usize,
     },
 
-    /// Reactivation is never automatic after time elapses or payment resumes.
-    #[error("reactivating {application} requires a new credential epoch")]
-    ReactivationRequiresNewCredentialEpoch { application: ApplicationId },
-
-    #[error("application {application} is tombstoned and can never transition again")]
-    TerminalStateImmutable { application: ApplicationId },
-
     #[error("effective time {presented} is not after the previous transition at {previous}")]
     EffectiveTimeNotMonotonic {
         previous: UnixSeconds,
@@ -186,25 +141,6 @@ pub enum TenancyError {
     },
 
     // -- credentials ---------------------------------------------------------------------
-    #[error("application {application} has no credential epoch {epoch}")]
-    CredentialEpochNotFound {
-        application: ApplicationId,
-        epoch: CredentialEpoch,
-    },
-
-    #[error("credential epoch {epoch} of {application} is {state:?}, not active")]
-    CredentialEpochNotActive {
-        application: ApplicationId,
-        epoch: CredentialEpoch,
-        state: crate::domain::CredentialEpochState,
-    },
-
-    #[error("credential epoch {epoch} of {application} is already revoked")]
-    CredentialAlreadyRevoked {
-        application: ApplicationId,
-        epoch: CredentialEpoch,
-    },
-
     /// Shared credentials across applications or environments are prohibited outright.
     #[error(
         "credential reference {reference} is already bound to application {bound_to}; \
@@ -215,28 +151,13 @@ pub enum TenancyError {
         bound_to: ApplicationId,
     },
 
-    #[error(
-        "credential reference {reference} is already bound in {bound_in}; credentials are never \
-         shared across environments"
-    )]
-    CredentialSharedAcrossEnvironments {
-        reference: String,
-        bound_in: Environment,
-    },
-
     /// An expiry that precedes its own creation yields a credential that is never accepted.
     /// That is a configuration mistake, and a silently useless credential is worse than a
     /// refusal: it fails at first use, far from its cause.
     #[error("credential expiry is unusable: {detail}")]
     CredentialExpiryInvalid { detail: String },
 
-    #[error("an overlapping rotation window must be declared explicitly")]
-    RotationWindowNotDeclared,
-
-    #[error("the declared rotation window is unusable: {detail}")]
-    RotationWindowInvalid { detail: String },
-
-    #[error("application {application} has no active credential epoch")]
+    #[error("application {application} has no active credential")]
     NoActiveCredential { application: ApplicationId },
 
     /// The presented reference is bound to no application at all.
@@ -248,14 +169,7 @@ pub enum TenancyError {
     #[error("credential reference {reference} is bound to no application")]
     CredentialReferenceUnknown { reference: String },
 
-    #[error("credential epoch numbering for {application} is exhausted")]
-    CredentialEpochExhausted { application: ApplicationId },
-
-    // -- policy, quota and capability ----------------------------------------------------
-    /// Unresolved or contradictory policy makes the action unavailable, never permitted.
-    #[error("no effective policy version resolves for {application}")]
-    PolicyVersionUnresolved { application: ApplicationId },
-
+    // -- quota ----------------------------------------------------------------------------
     #[error("quota profile does not declare the {missing:?} class")]
     QuotaProfileIncomplete { missing: QuotaClass },
 
@@ -265,9 +179,6 @@ pub enum TenancyError {
         action: &'static str,
         presented: RegistryRole,
     },
-
-    #[error("the role {role:?} may never reach subject or evidence data through the registry")]
-    RoleMayNotReachSubjectData { role: RegistryRole },
 
     // -- bounds --------------------------------------------------------------------------
     #[error("the registry already holds its maximum of {limit} {what}")]

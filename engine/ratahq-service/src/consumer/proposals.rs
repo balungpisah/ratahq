@@ -1,9 +1,9 @@
 //! Phase C of `docs/plans/identity-adjudication-api.md`: dual-control merge and split.
 //!
-//! One adjudicator files a proposal with a frozen payload (nothing in the register changes);
-//! a second, distinct, currently enabled adjudicator approves it, which applies exactly that
-//! payload through `merge_persons` / `split_merge` in the same command that journals the dual
-//! control. The proposer may withdraw it; any other adjudicator may refuse it. Proposals expire
+//! One adjudicator files a proposal with a frozen payload. A second, distinct, currently
+//! enabled adjudicator approves it. The same command records both decisions and applies the
+//! payload through `merge_persons_with_id` or `split_merge_at`. The proposer may withdraw it.
+//! Any other adjudicator may refuse it. Proposals expire
 //! after [`crate::client_auth::IDENTITY_PROPOSAL_TTL_SECONDS`].
 //!
 //! Authority rules: `knowledge/governance/decision-rights.md` and
@@ -12,6 +12,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use ratahq_contract::case_embeds_subject;
 use ratahq_engine::{OperatorPrincipal, SubjectId};
 use ratahq_identity::{
     DualControlApproval, IdentityError, MergeAuthorization, MergeRecord, SplitAssignment,
@@ -23,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use super::{
     ADJUDICATION_SCOPE, AffectedHistoryScope, ConsumerOperationResult, OperationHistoryDescriptor,
     OperationView, PreparedConsumerOperation,
-    adjudication::{case_embeds_subject, identity_refusal, valid_reason_class},
+    adjudication::{identity_refusal, valid_reason_class},
     history::AdjudicationSummary,
     operation::{
         ConsumerOperationIntent, check_command, consumer_refusal, fingerprint, store_view,
@@ -688,6 +689,7 @@ impl RataHqService {
         intent: &ConsumerOperationIntent,
         command: &DecideProposalCommand,
         now: u64,
+        departures: Option<&crate::removals::SplitDepartures>,
     ) -> Result<(IdentityProposalResult, IdentityProposalOutcome), ServiceError> {
         self.client_authority_mut().observe_service_time(now)?;
         let proposal = self
@@ -785,15 +787,26 @@ impl RataHqService {
                     .map_err(identity_refusal)?;
                 match proposal.payload.clone() {
                     IdentityProposalPayload::Merge(merge) => {
+                        let mut random_id = [0; 32];
+                        getrandom::fill(&mut random_id).map_err(|error| {
+                            ServiceError::PersistenceFailed {
+                                detail: format!(
+                                    "operating-system randomness unavailable for merge: {error}"
+                                ),
+                            }
+                        })?;
                         merge_record = Some(
                             identity
-                                .merge_persons(&capability, merge)
+                                .merge_persons_with_id(&capability, merge, random_id)
                                 .map_err(identity_refusal)?,
                         );
                     }
                     IdentityProposalPayload::Split(split) => {
+                        let owners = identity
+                            .merge_record(&split.merge_case)
+                            .and_then(|merge| departures?.get(&merge.merge_id));
                         identity
-                            .split_merge(&capability, split)
+                            .split_merge_at(&capability, split, now, owners)
                             .map_err(identity_refusal)?;
                     }
                 }
@@ -854,11 +867,12 @@ impl RataHqService {
         &mut self,
         prepared: PreparedConsumerOperation<DecideProposalCommand>,
         now: u64,
+        departures: Option<&crate::removals::SplitDepartures>,
     ) -> Result<OperationView<IdentityProposalApprovedResult>, ServiceError> {
         let PreparedConsumerOperation {
             command, intent, ..
         } = prepared;
-        let (result, _) = self.decide_identity_proposal(&intent, &command, now)?;
+        let (result, _) = self.decide_identity_proposal(&intent, &command, now, departures)?;
         store_view(
             self,
             intent,
@@ -876,7 +890,7 @@ impl RataHqService {
         let PreparedConsumerOperation {
             command, intent, ..
         } = prepared;
-        let (result, _) = self.decide_identity_proposal(&intent, &command, now)?;
+        let (result, _) = self.decide_identity_proposal(&intent, &command, now, None)?;
         store_view(
             self,
             intent,
@@ -894,7 +908,7 @@ impl RataHqService {
         let PreparedConsumerOperation {
             command, intent, ..
         } = prepared;
-        let (result, _) = self.decide_identity_proposal(&intent, &command, now)?;
+        let (result, _) = self.decide_identity_proposal(&intent, &command, now, None)?;
         store_view(
             self,
             intent,

@@ -1,0 +1,1 @@
+{"$schema":"https://json-schema.org/draft/2020-12/schema","$id":"urn:ratahq:production-consumer-v1:application-lifecycle-request","type":"object","additionalProperties":false,"required":["created_at_unix_seconds","action"],"properties":{"created_at_unix_seconds":{"$ref":"urn:ratahq:production-consumer-v1:common#/$defs/unixSeconds"},"action":{"enum":["suspend","reactivate"]}}}

@@ -5,6 +5,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SPEC = importlib.util.spec_from_file_location(
     "check_release_features", Path(__file__).with_name("check_release_features.py"))
@@ -17,6 +18,7 @@ class OffendingTests(unittest.TestCase):
         for node in ('ratahq-api feature "dev-identity"', 'ratahq-identity feature "loopback-routes"',
                      'ratahq-api feature "contract-conformance"',
                      'ratahq-service feature "operator-join"',
+                     'ratahq-identity feature "first-passkey-by-sign-in"',
                      'ratahq-service feature "unpublished-sharing"'):
             self.assertEqual(MODULE.offending(f"ratahq-api v0.1.0\n{node}\n"), [node])
 
@@ -29,13 +31,17 @@ class OffendingTests(unittest.TestCase):
         self.assertEqual(MODULE.offending(tree), ["ratahq-contract-conformance"])
 
     def test_the_dockerfile_must_build_exactly_the_shipped_binaries(self):
-        good = "RUN cargo build --release --bin ratahq-api --bin ratahq-shell --bin ratahq-consumer"
+        packages = "-p ratahq-api -p ratahq-shell -p ratahq-consumer-client"
+        good = f"RUN cargo build --release {packages} --bin ratahq-api --bin ratahq-shell --bin ratahq-consumer"
         self.assertEqual(MODULE.dockerfile_offending(good), [])
         for bad in (
             good + " --bin ratahq-test-idp",
             "RUN cargo build --release --workspace --bin ratahq-api --bin ratahq-shell --bin ratahq-consumer",
             good + "\nRUN cargo build --bin other",
             good + " --features ratahq-api/dev-identity",
+            # Without `-p`, cargo unifies the features of every workspace member.
+            good.replace(packages, ""),
+            good.replace(packages, packages + " -p ratahq-identity"),
         ):
             self.assertNotEqual(MODULE.dockerfile_offending(bad), [], bad)
 
@@ -92,6 +98,18 @@ class ReleaseGraphControls(unittest.TestCase):
 
     def test_negative_control_a_release_crate_depending_on_the_test_idp_exits_non_zero(self):
         self.assertEqual(self.run_guard("", shell_uses_test_idp=True), 1)
+
+    def test_the_graph_is_read_as_one_build_and_may_fetch(self):
+        calls = []
+        run = subprocess.run
+        with mock.patch.object(MODULE.subprocess, "run",
+                               side_effect=lambda *a, **k: calls.append(a[0]) or run(*a, **k)):
+            self.assertEqual(self.run_guard(""), 0)
+        trees = [call for call in calls if call[:2] == ["cargo", "tree"]]
+        self.assertEqual(len(trees), 1)
+        self.assertEqual([trees[0][i + 1] for i, part in enumerate(trees[0]) if part == "-p"],
+                         ["ratahq-api", "ratahq-shell"])
+        self.assertNotIn("--offline", trees[0])
 
     def test_positive_control_the_same_graph_without_it_passes(self):
         self.assertEqual(self.run_guard(""), 0)

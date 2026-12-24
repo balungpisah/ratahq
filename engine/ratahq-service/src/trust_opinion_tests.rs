@@ -982,56 +982,138 @@ async fn served_expiring() -> (Fixture, Arc<AtomicU64>) {
     (fixture, clock)
 }
 
-/// Expiry alone moves no trust result: the worked vector reads the same before and after it.
+/// Every record counts until its `expires_at` and none from it on, in both views; an opinion
+/// whose evidence has all expired abstains and carries no number. The first read past the
+/// expiry is not served from the graph or the opinion cached before it.
 #[tokio::test]
-async fn expiry_alone_changes_no_opinion() {
-    let (fixture, clock) = served_expiring().await;
-    let live = read_at(&fixture, community(&fixture), NOW).await.unwrap();
-    assert_worked_vector(&live, &fixture);
-    clock.store(AFTER_EXPIRY, Ordering::SeqCst);
-    let expired = read_at(&fixture, community(&fixture), AFTER_EXPIRY)
+async fn evidence_counts_until_exactly_its_expiry_and_a_cached_opinion_does_not_outlive_it() {
+    let (fixture, _) = served_expiring().await;
+    let builds = || fixture.service.read_authority().trust_area_builds();
+    let personal = || {
+        request(
+            &fixture,
+            TrustOpinionView::Personal,
+            Some(&fixture.members.anchor),
+        )
+    };
+    for now in [NOW, EXPIRES - 1] {
+        let live = read_at(&fixture, community(&fixture), now).await.unwrap();
+        assert_worked_vector(&live, &fixture);
+        let live = read_at(&fixture, personal(), now).await.unwrap();
+        assert!(live.favourable.is_some());
+    }
+    assert_eq!(builds(), 1, "no expiry was crossed");
+    for now in [EXPIRES, EXPIRES + 1] {
+        for view in [community(&fixture), personal()] {
+            let expired = read_at(&fixture, view, now).await.unwrap();
+            assert_eq!(expired.abstentions, vec![TrustAbstention::NoEvidence]);
+            assert_eq!(expired.favourable, None);
+            assert_eq!(expired.unfavourable, None);
+            assert_eq!(expired.expected, None);
+            assert_eq!(expired.lower_bound, None);
+        }
+    }
+    assert_eq!(builds(), 2, "one graph past the expiry");
+    // A read of an earlier moment gets that moment's answer again.
+    let live = read_at(&fixture, community(&fixture), EXPIRES - 1)
         .await
         .unwrap();
-    assert_worked_vector(&expired, &fixture);
+    assert_worked_vector(&live, &fixture);
 }
 
-/// The subject may still contest a record after it expired, through the platform's own route,
-/// and that dispute has exactly the effect of the same dispute filed before.
+/// Expiry is judged at the serving time, not at the end of the decay bucket it falls in: inside
+/// one bucket the opinion changes exactly at the expiry.
 #[tokio::test]
-async fn a_dispute_after_expiry_counts_like_one_before_it() {
-    let mut answers = Vec::new();
+async fn an_expiry_inside_a_decay_bucket_counts_from_that_moment() {
+    let mut fixture = provisioned().await;
+    for record in worked_vector(&fixture.members) {
+        submit(&fixture, expiring_at(record, EXPIRES)).await;
+    }
+    register_grant(&mut fixture, GRANT_PERIOD).await;
+    let mut parameters = parameter_set();
+    parameters.time_decay.vouch = TimeDecay::Retention {
+        retention: Rational::new(1, 2),
+        bucket_seconds: 1_000_000,
+    };
+    let release = release_with(&fixture, WINDOW, parameters);
+    let fixture = restart(fixture, vec![release]).await;
+    let before = read_at(&fixture, community(&fixture), EXPIRES - 1)
+        .await
+        .unwrap();
+    let at = read_at(&fixture, community(&fixture), EXPIRES)
+        .await
+        .unwrap();
+    assert_eq!(
+        before.lineage.evaluated_at_unix_seconds, at.lineage.evaluated_at_unix_seconds,
+        "one bucket"
+    );
+    assert!(before.favourable.is_some());
+    assert_eq!(at.abstentions, vec![TrustAbstention::NoEvidence]);
+}
+
+/// The subject may still contest a record after it expired. The dispute, filed before or after,
+/// changes nothing about an expired record: it counts neither as evidence nor as disputed.
+#[tokio::test]
+async fn a_dispute_of_an_expired_record_changes_no_opinion() {
     for disputed_at in [NOW, AFTER_EXPIRY] {
-        let (fixture, clock) = served_expiring().await;
-        clock.store(disputed_at, Ordering::SeqCst);
-        let target = fixture.members.target.clone();
+        let mut fixture = provisioned().await;
         let vouch = expiring_at(
             assessment(
                 "r-t-1",
                 &fixture.members.referee,
-                &target,
+                &fixture.members.target,
                 AssessmentMeaning::InferredCapability,
                 AssessmentDirection::Favorable,
                 NOW - 500,
             ),
             EXPIRES,
         );
+        let expiring_digest = record_digest(&vouch);
+        for record in worked_vector(&fixture.members) {
+            let candidate = expiring_at(record.clone(), EXPIRES);
+            let is_vouch = record_digest(&candidate) == expiring_digest;
+            submit(&fixture, if is_vouch { candidate } else { record }).await;
+        }
+        register_grant(&mut fixture, GRANT_PERIOD).await;
+        let release = release(&fixture, WINDOW);
+        let mut fixture = restart(fixture, vec![release]).await;
+        let clock = Arc::new(AtomicU64::new(NOW));
+        let ledger_clock = Arc::clone(&clock);
+        fixture
+            .service
+            .set_evidence_clock(Arc::new(move || ledger_clock.load(Ordering::SeqCst)));
+        let undisputed = read_at(&fixture, community(&fixture), AFTER_EXPIRY)
+            .await
+            .unwrap();
+        assert_eq!(undisputed.disputed_excluded, Some(0));
+        assert_eq!(undisputed.distinct_dependencies, Some(3));
+
+        clock.store(disputed_at, Ordering::SeqCst);
         dispute(
             &fixture,
             "r-t-1",
-            &target,
+            &fixture.members.target,
             EvidenceRecordRef::Assessment(AssessmentId::new(local("r-t-1")).unwrap()),
             &vouch,
         )
         .await;
-        let answer = read_at(&fixture, community(&fixture), AFTER_EXPIRY)
+        let live = read_at(&fixture, community(&fixture), EXPIRES - 1)
             .await
             .unwrap();
-        assert_eq!(answer.disputed_excluded, Some(1));
-        assert_eq!(answer.distinct_dependencies, Some(3));
-        answers.push((answer.favourable, answer.unfavourable, answer.evidence));
+        assert_eq!(live.disputed_excluded, Some(1), "it has not expired yet");
+        let expired = read_at(&fixture, community(&fixture), AFTER_EXPIRY)
+            .await
+            .unwrap();
+        assert_eq!(expired.disputed_excluded, Some(0));
+        assert_eq!(
+            (expired.favourable, expired.unfavourable, expired.evidence),
+            (
+                undisputed.favourable,
+                undisputed.unfavourable,
+                undisputed.evidence
+            )
+        );
     }
-    assert!(answers[0].0.is_some());
-    assert_eq!(answers[0], answers[1]);
 }
 
 #[tokio::test]
@@ -1366,6 +1448,7 @@ fn key_for(head: u64, release: &str, bucket: Option<u64>) -> AreaKey {
         },
         bucket,
         journal_head: head,
+        last_expiry: None,
         excluded_sources: Vec::new(),
         excluded_cross_app_sources: Vec::new(),
         cross_app_sources: Vec::new(),
@@ -1387,7 +1470,9 @@ fn empty_area() -> Arc<CachedArea> {
             verifiers: BTreeSet::new(),
             excluded_sources: &BTreeSet::new(),
             cutoff: 0,
+            serving_time: 0,
         },
+        &[],
     )
     .unwrap();
     Arc::new(build_area(mapped, &parameter_set().validate().unwrap(), 0).unwrap())
@@ -1415,6 +1500,11 @@ async fn every_key_component_selects_its_own_graph() {
     assert_eq!(cache.builds(), 3, "a bucket change rebuilds");
     take(&cache, key_for(2, "release-a", None)).await;
     assert_eq!(cache.builds(), 4, "a journal head change rebuilds");
+    let mut crossed = key_for(2, "release-a", None);
+    crossed.last_expiry = Some(NOW);
+    take(&cache, crossed).await;
+    assert_eq!(cache.builds(), 5, "a crossed expiry rebuilds");
+    assert!(!cache.cached_keys().contains(&key_for(2, "release-a", None)));
     assert!(
         !cache.cached_keys().contains(&key_for(1, "release-a", None)),
         "the newer head evicted the older one of its scope"
@@ -1858,60 +1948,11 @@ async fn a_source_that_leaves_between_two_reads_stops_counting() {
     );
 }
 
-/// A source is checked in every context the release maps into the served one. The answer without
-/// a suspended source is the answer from before that source reported: every other number, count
-/// and explanation is the same, and reactivation restores the exact earlier answer.
+/// The answer without a suspended source is the answer from before that source reported: every
+/// other number, count and explanation is the same, and reactivation restores the exact earlier
+/// answer.
 #[tokio::test]
-async fn a_suspended_source_in_a_mapped_context_stops_counting_and_nothing_else_changes() {
-    const MAPPED: &str = "context-mapped";
-    let mapped_record = |id: &str, actor: &str, subject: &str| {
-        let mut content = match assessment(
-            id,
-            actor,
-            subject,
-            AssessmentMeaning::InferredCapability,
-            AssessmentDirection::Favorable,
-            NOW - 100,
-        )
-        .record
-        {
-            SubmittedEvidenceRecord::Assessment { wire } => wire.content,
-            other => panic!("expected an assessment, got {other:?}"),
-        };
-        content.envelope.contexts = BTreeSet::from([EvidenceContextRef {
-            context_id: ContextId::new(MAPPED).unwrap(),
-            vocabulary_pack_id: VocabularyPackId::new("vocabulary-1").unwrap(),
-            vocabulary_pack_version: 1,
-        }]);
-        let (signature_sha256, content_digest, signature_hex) = sign(&content);
-        submission(
-            SubmittedEvidenceRecord::Assessment {
-                wire: AssessmentWire {
-                    schema_version: ASSESSMENT_SCHEMA.to_owned(),
-                    content,
-                    signature_sha256,
-                    content_digest,
-                },
-            },
-            signature_hex,
-        )
-    };
-    let fixture = served().await;
-    let mut parameters = parameter_set();
-    parameters
-        .area_mapping
-        .push(ratahq_engine::trust::parameters::AreaMapping {
-            from: crate::trust_evidence::engine_area_id(&ContextId::new(MAPPED).unwrap()).unwrap(),
-            to: crate::trust_evidence::engine_area_id(&ContextId::new(CONTEXT).unwrap()).unwrap(),
-            factor: Rational::new(1, 2),
-        });
-    let release = release_with(&fixture, WINDOW, parameters);
-    let mut fixture = restart(fixture, vec![release]).await;
-    let (referee, other, target) = (
-        fixture.members.referee.clone(),
-        fixture.members.other.clone(),
-        fixture.members.target.clone(),
-    );
+async fn a_suspended_source_stops_counting_and_nothing_else_changes() {
     // The two views; the journal head is the only field that may differ between equal answers.
     async fn both(fixture: &Fixture) -> [TrustOpinionAnswer; 2] {
         let anchor = fixture.members.anchor.clone();
@@ -1930,17 +1971,24 @@ async fn a_suspended_source_in_a_mapped_context_stops_counting_and_nothing_else_
         answers
     }
 
-    submit(&fixture, mapped_record("m-r-t", &referee, &target)).await;
+    let mut fixture = served().await;
     let without = both(&fixture).await;
-    submit(&fixture, mapped_record("m-x-t", &other, &target)).await;
+    let report = assessment(
+        "m-x-t",
+        &fixture.members.other,
+        &fixture.members.target,
+        AssessmentMeaning::InferredCapability,
+        AssessmentDirection::Favorable,
+        NOW - 100,
+    );
+    submit(&fixture, report).await;
     let with = both(&fixture).await;
     for (with, without) in with.iter().zip(&without) {
-        assert_ne!(
-            with.favourable, without.favourable,
-            "the mapped report counts"
+        assert_ne!(with.favourable, without.favourable, "the report counts");
+        assert_eq!(
+            with.contributing_referees,
+            without.contributing_referees.map(|count| count + 1)
         );
-        assert_eq!(with.contributing_referees, Some(2));
-        assert_eq!(without.contributing_referees, Some(1));
     }
 
     suspend(&mut fixture, "other").await;
@@ -2416,6 +2464,38 @@ async fn no_platform_attestation_holds_exactly_while_the_platform_row_is_empty()
             );
         }
     }
+}
+
+/// The platform's word is evidence like any other: once its only attestation has expired, the
+/// community view has no platform attestation again.
+#[tokio::test]
+async fn an_expired_platform_attestation_leaves_no_platform_attestation() {
+    let fixture = unconfigured().await;
+    let attestation = assessment(
+        "p-r-order",
+        &platform(),
+        &fixture.members.referee,
+        AssessmentMeaning::Observation,
+        AssessmentDirection::Favorable,
+        NOW - 30,
+    );
+    submit(&fixture, expiring_at(attestation, EXPIRES)).await;
+    let attested = read_at(&fixture, community(&fixture), EXPIRES - 1)
+        .await
+        .unwrap();
+    assert!(
+        !attested
+            .abstentions
+            .contains(&TrustAbstention::NoPlatformAttestation),
+        "{attested:?}"
+    );
+    let expired = read_at(&fixture, community(&fixture), EXPIRES)
+        .await
+        .unwrap();
+    assert_eq!(
+        expired.abstentions,
+        vec![TrustAbstention::NoPlatformAttestation]
+    );
 }
 
 #[tokio::test]

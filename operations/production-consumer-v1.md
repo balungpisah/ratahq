@@ -30,17 +30,16 @@ digest. `genesis_plan` also carries the canonical, bounded `AttemptId` string. T
 `history_cursor_secret` that MACs consumer history cursors, the mandatory
 `authority_integrity` secret that keys the authority-row MACs and the head tag (without it
 startup refuses as `integrity-secret`; changing it makes stored rows unverifiable), and the
-separate handle-derivation key defined by the owning service. The composite-snapshot keys
-`identity_snapshot` and `registry_snapshot` are retired: a bundle that still names either is
-refused by name ("custody bundle names the retired identity_snapshot secret; remove it and
-repin the custody bundle digest"), never by value. `ratahq-api init` writes seven distinct
+separate handle-derivation key defined by the owning service. A bundle with
+any other member is refused, and the refusal never shows a value. `ratahq-api init` writes seven distinct
 secrets: those four, the evidence attestation secret, one tenant continuity-governor seed and
 the evidence master secret. Configured contextual evidence also requires its attestation secret and
-tenant governor signing seeds. The management bootstrap file contains the initial
+tenant governor signing seeds. The optional `provider_client_secrets` list holds the client secrets
+that sign-in providers issued (see "Provider client secrets"). The management bootstrap file contains the initial
 management-client authority and between one and 256 exact approved consumer onboarding packages. Each
-package seals its tenant/application templates, client registration and grant, roster and
-admission policy, activation references, and credential timing; the HTTP caller selects only
-the approved application identifier. Contribution records are namespaced by
+package seals its tenant/application templates, client registration and grant, activation
+references, and credential timing; the HTTP caller selects only the approved application
+identifier. Contribution records are namespaced by
 (tenant, application), so each pair admits exactly one registered client — a later
 registration on an occupied pair is refused as `client_registration_conflict`. The retention policy has positive idempotency age/future-skew bounds, a replay horizon covering their
 sum, and positive per-client bounds; a policy that still names the retired
@@ -105,11 +104,20 @@ once-shown secret to the person, who redeems it at `https://$SUBJECT_HOST/me` wi
 Release builds of `seed` print no invitations and `ratahq-api membership invite` refuses; both
 work only in a `dev-identity` development build (`cargo build -p ratahq-api --features
 dev-identity`), for local work with the dev-only `ratahq-test-idp`. The API process makes the code
-exchange itself: it needs direct HTTPS egress to each route's public token endpoint (no proxy is
+exchange and the key refresh itself: it needs direct HTTPS egress to each route's public token
+endpoint and, when the route has one, its `jwks_uri`, which may be on another host (no proxy is
 used, so the address check sees the real destination). The subject-session key is HKDF-derived
 from `history_cursor_secret`; rotating that secret signs every person out and invalidates history
 cursors. Set `RATAHQ_API_TRUSTED_PROXY` to the edge (for example `caddy`) so per-client sign-in
 limits key on the real client address.
+
+Set `RATAHQ_API_SUBJECT_ORIGIN` to the https address of the person's page (compose derives
+`https://$SUBJECT_HOST`). Passkeys belong to that host name, so keep it stable: passkeys made for one
+host do not work on another. Without the setting no passkey can be added or used. The service logs
+`passkey-counter-went-back` with the application when a passkey's use counter goes backwards; that
+use was refused, and the refusal is recorded. A production build adds no first passkey yet. Once
+passkeys are stored, an image from before this feature refuses to start on that data; go back only to
+an image that has it.
 
 An optional continuity roster declares `tenant_id`, an advancing `roster_version`, and
 `entries` containing `application`, `subject`, `control_group_id`, and `disposition`.
@@ -135,8 +143,23 @@ operations that must never enter HTTP. Each uses the same runtime configuration 
 files as `serve`, reads one bounded (≤ 1 MiB) JSON file that rejects unknown fields (except
 `operator-access renew`, which reads none), prints
 a JSON receipt to stdout, and exits nonzero with detail on stderr for any refusal. None is
-an ingestion API. Stop the serving process before a command that writes: if both write, the
-durable snapshot fence refuses the slower one, and a serving process refused that way stops.
+an ingestion API. Stop the serving process before a command that writes. The serving process,
+`seed` and every command that writes hold one PostgreSQL session lock per operator, so a second
+one refuses with "another ratahq-api process is running on this database; stop it first" and
+changes nothing. Stop the service for `evidence retention` too. Opening the ledger can finish
+a pending erasure, so this command also holds the lock and settles the removals list.
+It requires completed genesis and refuses an empty database without creating a list or
+initializing the database.
+A starting service waits
+up to 30 seconds for the process it replaces. If a running service loses the lock's session, for
+example in a database restart, it takes the lock again; if another process took it first, the
+service stops (`process-lock-taken`). The lock uses one more database connection and needs a
+direct session: do not put a transaction-mode connection pooler before the database.
+
+`seed` and every command that writes first apply what the database lacks from the removals list,
+as a start of the service does, and refuse where a start would refuse (see "The removals list").
+After a restore, put the newest list in place before the first command, not only before the first
+start.
 
 ```sh
 ratahq-api evidence admit --file bundle.json        # admit a signed evidence bundle
@@ -145,6 +168,7 @@ ratahq-api evidence retention --file query.json     # one record's retention dis
 ratahq-api grouping sign --file content.json        # governor-sign a grouping content
 ratahq-api roster publish --file roster.json        # publish a continuity roster
 ratahq-api membership transition --file x.json      # apply one membership transition
+ratahq-api removals init                            # create the removals list, once
 ratahq-api operator-access renew                    # renew the operator's own access
 ```
 
@@ -249,27 +273,15 @@ The authority is stored as rows: `authority_entities` (identity, tenancy, client
 owner-grant entities) and `authority_tokens`, plus one signed head of format 11 in
 `service_snapshots.snapshot_bytes`. Each commit writes its changed rows, the head and the
 operation in one serializable transaction under the revision fence. The head is at most
-4,096 bytes: the store refuses a larger head before writing, and migration
-`0010_authority_head_bound.sql` adds a `NOT VALID` CHECK with the same bound for every later
-insert or update (existing rows are not scanned). Migration
-`0011_operation_service_revision.sql` stamps each operation receipt with the revision of the
-commit that wrote it; a receipt stored before it takes the maximum `BIGINT`, a revision reserved
-for that meaning (commits stop one below it), so such a database refuses start-up
-(`operation-revision`) whatever its head and needs re-initialisation. Migration
-`0012_retire_engine_artifacts_and_global_journal.sql` drops the unused `rosters`, `snapshots`,
-`manifests` and `artifacts` tables, deletes journal rows without a tenant and makes the
-journal's tenant coordinates NOT NULL; run it with the service stopped (it scans `journal`
-under lock). `history-revision` and
+4,096 bytes: the store refuses a larger head before writing, and the column has a CHECK with the
+same bound. The schema is one baseline migration, `0001_schema.sql`. Each operation receipt is
+stamped with the revision of the commit that wrote it. `history-revision` and
 `operation-revision` refuse a rollback of the head and its rows that left newer history or
 receipts untouched (a partial restore, or tampering that does not rewrite those tables). They
-do not stop an attacker who can write `operations` or `business_history`. Migration
-`0013_integrity_macs_and_journal_pk.sql` added a MAC column to both tables. Every row written
-since then carries a MAC, checked when the row is read to answer a request or a replay: a missing
-or wrong one refuses (`receipt-mac`, `history-mac`). The migration does not fill in older rows, so
-on an upgraded database a row from before it also refuses when read; that alone is not a sign of
-tampering. A receipt's revision stamp is outside its MAC, so such an
-attacker can still lower a stamp. Commands no longer carry composite snapshot, payload or owner-grant byte budgets, and authority commits journal nothing: the `journal` table
-holds only the tenant evidence streams.
+do not stop an attacker who can write `operations` or `business_history`. Every row of both tables carries a MAC, checked when the row
+is read to answer a request or a replay: a wrong one refuses (`receipt-mac`, `history-mac`). A
+receipt's revision stamp is outside its MAC, so such an attacker can still lower a stamp.
+Authority commits journal nothing: the `journal` table holds only the tenant evidence streams.
 
 Startup verifies, in order, before it serves anything: the `authority_integrity` secret is
 configured; the start probe; the head (format, operator, signature, revision equal to the
@@ -304,14 +316,11 @@ retired-adjudicator-key ceiling and the owner-grant byte budgets are gone; a ret
 that still names either retired field is refused. The API admits at most 64 requests (32 reads and 32 writes), with a separate
 16-page Passport limit.
 
-The row cutover is a **clean cut**. A store written before it — a format-10 composite head,
-or the reserved head row of the earlier dual-write build — does not start; the refusal names
-re-initialisation, and no migration or compatibility decoder exists. Re-initialise: retire the
-old database (keep its final backup as the record), regenerate bootstrap with `ratahq-api
-init`, start against an empty database and re-onboard consumers. For an existing deployment
-that already runs on rows, remove `identity_snapshot` and `registry_snapshot` from the custody
-bundle, compute the new file's SHA-256, and set it as the custody bundle's digest in the
-runtime configuration before starting the new image; the remaining secrets must not change.
+The baseline schema is a **clean cut**. A database made by an earlier build does not start: its
+applied migrations differ from the binary's, so both `ratahq-api migrate` and startup refuse. The
+answer is re-initialisation, and no migration or compatibility decoder exists. Re-initialise:
+retire the old database (keep its final backup as the record), regenerate bootstrap with
+`ratahq-api init`, start against an empty database and re-onboard consumers.
 Startup time and memory now grow with the number of rows; measure them before admitting growth.
 
 The sealed evidence-state manifest is `ratahq-evidence-state-manifest/3`: its
@@ -444,12 +453,11 @@ The listener owns at most 1,024 connection tasks, including sockets still sendin
 Excess sockets are closed before spawning work; this transport refusal has no HTTP response.
 Completed tasks are reaped, connection-task panics stop serving, and forced shutdown aborts
 owned connections rather than detaching them. The listener closes a connection that does not
-deliver a complete request head within 10 seconds. HTTP keep-alive is off: every response carries `Connection: close` and each connection
-serves one request. hyper's header-read timer also bounds the idle wait on a kept-alive
-connection and has no separate idle timeout, so with keep-alive on, a proxy that pools backend
-connections longer than 10 seconds (Caddy's default is about 2 minutes) could send a
-non-replayable POST on a connection the process is closing and return 502. The tradeoff is one
-TCP connect per request on the proxy-to-backend hop. Each `/api/v1` request is bounded to 120 seconds end to end (longer than the
+deliver a complete request head within 10 seconds. HTTP keep-alive is enabled.
+The same timer closes idle connections between requests. Set the proxy's upstream idle
+timeout below 10 seconds so it retires pooled connections before the service closes them.
+Reusing a closing connection for a non-replayable POST can cause a 502 response.
+Each `/api/v1` request is bounded to 120 seconds end to end (longer than the
 slowest healthy write: 15-second body arrival plus a 30-second service-lock wait plus a 60-second
 owned commit). Reads do not wait on the writer mutex; Passport may wait up to 30 seconds for a
 bounded page slot and, when its snapshot came from the local in-flight commit, for that
@@ -484,7 +492,8 @@ Before applying the supplied Kubernetes objects, the operator must create `ratah
 with key `production-consumer-v1.json`, `ratahq-genesis-plan` with key
 `genesis-plan.json`, `ratahq-custody` with keys `custody-bundle.json` and
 `management-bootstrap.json`, and `ratahq-database` with distinct `migration-url` and
-`runtime-url` keys. These are governed prerequisites, not repository defaults. Apply and
+`runtime-url` keys. The manifest claims a volume `ratahq-removals` for the removals list; copy the
+list off that volume often (see "The removals list"). These are governed prerequisites, not repository defaults. Apply and
 observe the `ratahq-migrate` Job to successful completion before creating the Deployment.
 
 ## Genesis and first startup
@@ -526,11 +535,16 @@ token, custody value or database URL, and the gate
 
 - **Structured logs** on standard error, one JSON object per line with `ts`, `level`, `event`
   and a closed field set. Lifecycle events: `startup-begin`, `startup-database-verified`,
-  `startup-service-restored`, `startup-genesis-settled`,
+  `startup-service-restored`, `startup-genesis-settled`, `startup-removals-settled`,
+  `startup-removals-disabled-for-development`,
   `startup-management-bootstrap-settled`, `listening` (with `startup_ms`),
   `database-health-changed`, `service-poisoned`, `mutation-task-failed`,
   `mutation-task-unsettled`, `mutation-deadline-expired`, `clock-stepped`, `backend-failure`,
-  `database-close-timed-out` (with `timeout_ms`),
+  `process-lock-changed` (with `held`),
+  `database-close-timed-out` (with `timeout_ms`), `provider-key-refresh` (with `outcome`,
+  `application`, `route`, and the `reason` of a failure or the new `key_set_version`),
+  `provider-client-secret-missing` and `provider-client-secret-refused` (with `application`
+  and `route`),
   `shutdown-begin` (with `reason`), `shutdown-complete` (with `shutdown_ms` and `outcome`), and
   `process-refused`. Every consumer request logs one `http-request` event carrying
   `request_id`, `method`, the matched `route` template, `status`, the typed problem `code` when
@@ -544,7 +558,9 @@ token, custody value or database URL, and the gate
   [When access is about to end](#when-access-is-about-to-end)),
   `ratahq_http_requests_total{route,method,status}`, `ratahq_http_problems_total{code}` over the
   closed consumer problem vocabulary, the `ratahq_http_request_duration_seconds` histogram
-  by route, and `ratahq_work_duration_seconds{phase="service_lock_wait|mutation"}`.
+  by route, `ratahq_work_duration_seconds{phase="service_lock_wait|mutation"}`,
+  `ratahq_provider_key_refresh_total{outcome="changed|unchanged|failed"}` and
+  `ratahq_provider_key_routes{state="failing|expired"}`.
   Work duration distinguishes lock contention from execution, including timeout observations;
   it does not separate synchronous staging from database time. Buckets extend through 60 seconds.
   Unregistered codes collapse into one `unregistered` label so a caller cannot grow cardinality.
@@ -552,11 +568,63 @@ token, custody value or database URL, and the gate
   improvements alone are not evidence of increased throughput.
 
 `deploy/observability/alerts.yaml` holds the alert rules bound to those series: target down,
-readiness withdrawn, database unhealthy, service poisoned, clock stepped or drifting,
+readiness withdrawn, database unhealthy, a restart, a restart loop,
 authentication/authorization/stale-authority refusal surges, idempotency conflicts, capacity
-exhaustion, oversized requests, dependency failures, 5xx responses, p99 latency, and access that
-is about to end. Load them
+exhaustion, oversized requests, dependency failures, 5xx responses, p99 latency, access that is about
+to end, and sign-in provider keys that cannot be refreshed or ran out. Load them
 unchanged; extend them only with rules over exported series.
+
+### Sign-in provider keys
+
+The service refreshes the signing keys of every active provider route registered with a
+`jwks_uri`, from that address only: hourly, five minutes after a failure, and at a sign-in whose
+token names a key the route does not hold (at most once a minute per route). A changed set is
+journalled as a new key-set version. A key the administrator dropped stays dropped: each refresh
+leaves it out, and the first time it does is journalled. Its id is refused with it until the
+administrator sets a key with that id. After setting keys, check `dropped_key_ids` in the answer: a
+key left out by mistake is listed there, and setting it again brings it back. The last confirmation is journalled at most once a day.
+
+- `RataHQSignInProviderKeyRefreshFailing`: find the route in the `provider-key-refresh` events. The
+  `reason` is `address-refused` (the address may not be contacted), `provider-unreachable`,
+  `answer-refused` (not a `200` answer of at most 64 KiB), `keys-unusable`, `only-dropped-keys` (the
+  provider publishes nothing but keys the administrator dropped, or other keys under their ids, so
+  its tokens are refused; set the provider's current keys), or
+  `not-recorded` (the service could not commit). Sign-in continues with the current keys until the
+  route's `keys_valid_until_unix_seconds`, six to seven days after the last successful refresh.
+- `RataHQSignInProviderKeysExpired`: that limit passed and sign-in through the route is refused.
+  Restore the refresh, or let the tenant administrator set the provider's current keys through the
+  route's keys operation, which starts a new limit even when the keys are the same. If the provider moved its key-set address,
+  register a new route; the address of an existing route cannot change.
+
+### Provider client secrets
+
+A provider route registered with `"token_endpoint_auth_method": "client_secret_basic"` signs people
+in only when the custody bundle holds its client secret:
+
+```json
+"provider_client_secrets": [
+  {
+    "application": "<application id>",
+    "route": "<route id>",
+    "client_id": "<the route's client_id>",
+    "token_endpoint": "<the route's token_endpoint>",
+    "client_secret": "<issued by the provider>"
+  }
+]
+```
+
+All four coordinates must equal the registered route; the secret is sent to that token endpoint
+only. Each route has at most one entry. After a change, compute the bundle's new SHA-256, set it in
+the runtime configuration and restart. To replace a secret, add the new one at the provider first,
+then change the entry, restart, and remove the old one at the provider. A sign-in on a route
+whose secret is absent logs `provider-client-secret-missing` with the `application` and `route`.
+When the provider refuses the secret, for example because it expired, each sign-in fails and logs
+`provider-client-secret-refused`.
+
+An earlier image reads neither the `provider_client_secrets` list nor a stored route that was
+registered with `client_secret_basic`. If no such route was ever registered, remove the list and set
+the bundle's new SHA-256 before going back. Once one was registered, even if it is withdrawn, an
+earlier image cannot load the database; follow "Rollback" below.
 
 ### Time health
 
@@ -606,6 +674,12 @@ carries `access_ends_at_unix_seconds`, and `renewal_due` turns true 60 days befo
 another year, send `{"action":"renew-access"}` through the lifecycle route described below, with the
 current epochs. The new end is one year after the approval. The client changes nothing. Access that
 has ended is not renewed; the refusal is `access-renewal-refused`.
+
+**Renew a suspended application before its access ends.** Suspension does not stop the term: its row
+turns `renewal_due` like any other, and `renew-access` works and leaves it suspended. Once the access
+has ended, the application can still be reactivated, but it gets no access again, by renewal or by a
+new credential, and its `application_id` stays taken. The product then needs a new registration
+under another `application_id`.
 
 The operator's own access follows the same rules: one year, `renewal_due` in its last 60 days, and
 no renewal once it has ended or is disabled. No request can renew it.
@@ -670,11 +744,22 @@ tokens remain bound to their stored epochs and refuse after rotation or disablem
 old private key can no longer authenticate. Do not extend a token to bridge rotation or use
 direct database intervention.
 
-Management-bootstrap and custody rotation require a reviewed ceremony and an
-implementation-supported authority transition. AI review may approve the ceremony under
-the production admission policy; actual operational custody is still required. If no repository-supported transition is
-available, stop the release; do not replace mounted signing material underneath a running
-process and do not edit authority rows.
+To stop one application at once and be able to undo it, suspend it through
+`POST /api/v1/management/applications/{application_id}/lifecycle` with `action` `suspend`, and
+later `reactivate`. Suspension refuses every token of the application, also those issued before,
+and every new token request. It keeps keys, epochs and expiry times, so after reactivation a token
+that has not expired works again. The access term keeps running: renew it before it ends (see
+"Access renewal"), because access that ended during a suspension does not come back. If a key has leaked, use client rotation or disablement instead:
+suspension does not replace a key. Both actions are in business history, and
+`GET /api/v1/management/clients` shows `application_state`.
+
+**The secrets that authenticate stored data cannot be rotated.** The stored rows, the authority
+head, the evidence and the removals list are verified with the secrets they were written under, and
+the service keeps no older ones. Only `history_cursor_secret` (every person signs in again, history
+cursors end) and the provider client secrets can be replaced. If any other custody secret leaks,
+start a new ledger with new custody (`operations/clean-cut-deployment.md`); what the old ledger
+holds does not move over. Management-bootstrap changes require a reviewed ceremony. Do not replace
+mounted signing material underneath a running process and do not edit authority rows.
 
 For urgent containment while management authority or the lifecycle endpoint itself is
 unavailable, withdraw ingress and let bounded tokens expire; record this as containment, not a
@@ -694,9 +779,10 @@ after each supported authority transition.
   convenient revision, or deserialize unverified state into authority.
 - For PostgreSQL commit ambiguity, retry only through the supported idempotent operation
   boundary and read the durable operation record. Do not assume an error means no effect.
-- For suspected key exposure, withdraw ingress, revoke at the external provider where
-  available, preserve forensic copies under policy, and require freshly reviewed and approved
-  custody before recovery.
+- For suspected exposure of a workload key, rotate or disable the client. For suspected exposure of
+  a custody secret, withdraw ingress, preserve forensic copies under policy, and start a new ledger
+  with freshly generated custody: the old one can no longer prove its own rows (see "Rotation and
+  revocation", which also names the two exceptions).
 
 ## Backup, restore and restart rehearsal
 
@@ -730,6 +816,81 @@ restored authority. The instance must verify migrations and authority rows befor
 Run deterministic read/retry/conflict/isolation checks, stop it gracefully, restart it, and
 repeat the reads. Any digest, signature, revision, provenance, replay, or authority mismatch
 keeps the restore quarantined.
+
+### The removals list
+
+A backup is older than what happened after it. Without more, a restore brings back a person who
+left after the backup was taken, and the content of a record that was erased after it. The
+removals list prevents this. It is one file, kept apart from the database backups, with every
+departure and every erasure. At each start, before the service answers anybody, it applies what
+the database lacks. `seed` and the offline commands that write do the same before they write.
+Without a list the service does not start.
+
+The file format is `ratahq-removals-list/4`. Older files are refused. Keep the matching
+database and list together when rolling back. Never replace an existing list with an
+empty one. Each earlier membership in a departure records the merges that connect it
+to the membership left. Each tag identifies one application of a merge. Approving
+the same case again after a restore creates a fresh tag and keeps the old cancellation.
+A split adds an authenticated entry cancelling that connection.
+The service checks all repairs before replaying any departure, including repairs
+committed to the database just before an interrupted append. It then appends any
+missing repairs. An independent departure by the other person still applies.
+
+If a backup contains the merge but lacks its listed split, startup revokes rebound
+sign-ins and their passkeys and journals the action. It leaves the assignments to
+the adjudicators. A warning on `startup-removals-settled` reports `splits_pending`.
+On `RataHQListedSplitPending`, have two adjudicators repeat each outstanding split
+using the original evidence. Restart after approval to refresh the startup gauge
+`ratahq_startup_splits_pending` and confirm that it is zero.
+
+The list can name the merged membership that was left without identifying
+which of the two people left it. If approval of a named assignment is refused
+for that reason, a statement from the people cannot change the refusal; tell
+them what follows and record what they say with the evidence of the case.
+Withdraw or refuse the pending proposal and file a new split under a new case
+with `ambiguous` for that relation. A second adjudicator can approve it without
+another restore, including when a departure occurred while the split was pending
+or was replayed by an earlier build.
+
+In this case approval separates the two people and closes the disputed relation.
+Neither receives a membership from it. The decision is final: this merge cannot
+be split again. Anyone who wants to participate must join again. An account that a
+platform declared cannot do that yet: the platform cannot enroll the account again
+until the consent step for returning people is built. Use `remains-with` for a retained membership that stays with the
+continuing person.
+
+Set `removals_file` in `runtime.json` to an absolute path in a directory that the process may
+write and that is not part of the database or its backups. Then:
+
+| Situation | What happens |
+| --- | --- |
+| First start with an empty database | The list is created. |
+| Start with an existing database, and the file is missing | The start is refused. Put back the newest copy. Only if there never was a list, run `ratahq-api removals init`: it creates one from the departures and erasures the database holds. |
+| Normal start | Both sides are compared. The log event `startup-removals-settled` gives the counts: `listed`, `splits_pending`, `departures_applied`, `erasures_applied`, `not_present`, `other_content`, `appended`. |
+| A person leaves or closes the departure, a merge is split, or a record is erased | The entry is on disk before the request is answered. If it cannot be written, the request fails and the process stops. The database already holds the removal, and the next start adds it to the list or is refused. |
+| A changed, missing, reordered or foreign line | The start is refused. |
+| The database holds a listed membership id for another person | The start is refused, and the message gives the line. The database went on with an older copy of the list, or without one. Use the list this database ran with, or restore the backup again and start it with the newest list. |
+| `removals_file` is not set | The start is refused. Only a development setup without real people may set `"development_without_removals_list": true` instead; every start then logs the warning `startup-removals-disabled-for-development`, and a restore can undo a removal. |
+
+To restore: put the **newest** copy of the list in place, then start the restored database or run
+an offline command on it. A listed erasure also erases a record that was corrected or revoked in
+that database. Lines that are missing at the end of an old copy cannot be noticed, so an old copy
+silently forgets the last removals. Copy the list off the host often, apart from the backups. Encrypt the copies: the
+file has no names or account references, but an erasure entry holds the signed transition with the
+reason its author wrote.
+
+What the list does not do:
+
+- It covers departures and erasures, nothing else.
+- A removal of a membership or record that the restored database does not hold is counted as
+  `not_present`; there is nothing to apply. A departure is looked up under every id and subject the
+  membership had, so a backup from before a claim or a merge is covered.
+- An erasure names one content. If the database holds the record id with other content, that is
+  another record: it stays, and the erasure is counted as `other_content`.
+- It does not delete old backups. See `operations/rollback-and-deletion-limits.md`.
+
+The list is signed with a key from `authority_integrity` custody, so it needs the same custody
+bundle as the database it belongs to.
 
 The local process gate proves a graceful PostgreSQL container stop/start on one explicitly
 named and labelled persistent volume. It verifies both the Docker-published loopback endpoint
@@ -808,10 +969,11 @@ unchecked or pending evidence remains open even when adjacent tests pass.
 
 ### Image provenance
 
-`.github/workflows/release-image.yml` builds the locked release image, pushes it to
-`ghcr.io/<owner>/ratahq` by digest, attaches a BuildKit SPDX SBOM and SLSA provenance
-attestation, signs the digest with Sigstore keyless signing, independently verifies that
-signature, scans the pushed image for fixed CRITICAL/HIGH vulnerabilities, and uploads
+`.github/workflows/release-image.yml` refuses a commit whose Verification run did not pass on
+`main`. It builds the locked release image, pushes it to `ghcr.io/<owner>/ratahq` by digest only
+with a BuildKit SPDX SBOM and SLSA provenance attestation, and scans it for fixed CRITICAL/HIGH
+vulnerabilities. Only an image that passes is signed with Sigstore keyless signing, verified
+independently, and then tagged; a refused image stays an untagged, unsigned digest. It uploads
 `image-digest-record.json` with the digest, tags, source commit, workflow run, attestation and
 signature status. Deployments pin `ghcr.io/<owner>/ratahq@sha256:...` from that record and
 never a tag; `deploy/kubernetes/ratahq.yaml` ships with a placeholder that must be replaced.

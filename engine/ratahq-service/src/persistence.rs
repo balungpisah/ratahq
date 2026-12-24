@@ -101,8 +101,8 @@
 //!   observation are unavailable, the instance still poisons and only restart settles truth;
 //!   "poisoned" therefore does not by itself prove either committed or absent.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use ratahq_store::{
     AtomicServiceOperationOutcome, AuthorityCommit, AuthoritySnapshotLimits, AuthoritySnapshotRead,
@@ -117,6 +117,7 @@ use ratahq_tenancy::{
 
 pub mod evidence;
 pub mod registration_status;
+mod removals;
 pub mod subject;
 pub mod trust;
 
@@ -163,8 +164,9 @@ fn business_history_query(
 
 use crate::{
     consumer::{
-        BusinessHistoryPageView, BusinessHistoryRequest, ClientInventoryRow, ClientInventoryView,
-        ClientLifecycleCommand, ClientLifecycleResult, LifecycleEventResult, LifecycleEventRows,
+        ApplicationLifecycleCommand, ApplicationLifecycleResult, BusinessHistoryPageView,
+        BusinessHistoryRequest, ClientInventoryRow, ClientInventoryView, ClientLifecycleCommand,
+        ClientLifecycleResult, LifecycleEventResult, LifecycleEventRows,
         ManagementOnboardingCommand, OnboardingResult, OperationView, PreparedConsumerOperation,
         RegistrationDecisionCommand, RegistrationDecisionResult, RegistrationFilingCommand,
         RegistrationFilingResult, RegistrationRequestListView, RegistrationRequestView,
@@ -243,6 +245,9 @@ pub struct PersistedService<S: Store> {
     health: PersistenceHealth,
     reads: ReadAuthorityHandle<S>,
     evidence: Arc<crate::evidence_intake::EvidenceIntake<S>>,
+    /// Where departures and erasures are listed apart from the backups, once
+    /// [`Self::settle_removals`] ran.
+    removals: Option<Arc<crate::removals::RemovalsList>>,
 }
 
 /// Immutable authority from the last acknowledged, installed durable snapshot.
@@ -1221,6 +1226,10 @@ impl<S: Store> ReadAuthority<S> {
                     .client_authority()
                     .grant(&registration.client_id)?;
                 let access = self.core.access_term(registration, now)?;
+                let application =
+                    ratahq_tenancy::domain::ApplicationId::new(registration.application_id.clone())
+                        .ok()?;
+                let registry = self.core.registry();
                 Some(ClientInventoryRow {
                     access_ends_at_unix_seconds: access.ends_at,
                     renewal_due: access.renewal_due,
@@ -1242,22 +1251,15 @@ impl<S: Store> ReadAuthority<S> {
                     } else {
                         "configured".to_owned()
                     },
+                    application_state: registry.lifecycle_state(&application)?,
+                    application_lifecycle_version: registry
+                        .last_transition_at(&application)
+                        .map_or_else(|| "initial".to_owned(), |at| at.0.to_string()),
                 })
             })
             .collect::<Vec<_>>();
         clients.sort_by(|left, right| left.client_id.cmp(&right.client_id));
         Ok(ClientInventoryView { clients })
-    }
-
-    pub fn management_application_roster(
-        &self,
-        presented_token: &str,
-        application_id: &str,
-        now: u64,
-    ) -> Result<crate::consumer::ApplicationRosterView, ServiceError> {
-        self.ensure_not_poisoned()?;
-        self.core
-            .application_roster_view(presented_token, application_id, now)
     }
 
     /// Read-only grant inspection for the lifecycle endpoints: returns the stored terms
@@ -2188,15 +2190,30 @@ pub enum PersistenceStatus {
 
 /// Cloneable, read-only persistence health for lock-free readiness probes.
 #[derive(Clone, Debug)]
-pub struct PersistenceHealth(Arc<AtomicU8>);
+pub struct PersistenceHealth(
+    Arc<AtomicU8>,
+    /// The removals list. A removal it could not take in poisons the service for good, so the
+    /// process stops and its next start lists that removal or refuses to open.
+    Arc<OnceLock<Arc<crate::removals::RemovalsList>>>,
+);
 
 impl PersistenceHealth {
     fn new() -> Self {
-        Self(Arc::new(AtomicU8::new(PersistenceStatus::Ready as u8)))
+        Self(
+            Arc::new(AtomicU8::new(PersistenceStatus::Ready as u8)),
+            Arc::default(),
+        )
     }
 
-    /// Observe the entire lifecycle with one atomic load.
+    fn watch_removals(&self, list: Arc<crate::removals::RemovalsList>) {
+        let _ = self.1.set(list);
+    }
+
+    /// Observe the entire lifecycle.
     pub fn status(&self) -> PersistenceStatus {
+        if self.1.get().is_some_and(|list| list.failed()) {
+            return PersistenceStatus::Poisoned;
+        }
         match self.0.load(Ordering::SeqCst) {
             0 => PersistenceStatus::Ready,
             1 => PersistenceStatus::Committing,
@@ -2504,7 +2521,7 @@ impl<S: Store> PersistedService<S> {
     /// before the bounded row read, then every row, the set, the tokens and the contribution
     /// chain head (`load_authority`). Any refusal installs and publishes nothing: starting
     /// empty because durable state looked wrong would silently discard every registered
-    /// application and free every tombstoned identifier for reuse, which is the one outcome the
+    /// application and free every identifier for reuse, which is the one outcome the
     /// registry contract calls release-blocking.
     pub async fn start(config: ServiceConfig, store: S) -> Result<Self, ServiceError> {
         let operator = config.operator.clone();
@@ -2529,7 +2546,7 @@ impl<S: Store> PersistedService<S> {
         let stored = store
             .get_service_snapshot(&operator)
             .await
-            .map_err(head_unreadable)?;
+            .map_err(unreadable)?;
         let stored = match stored {
             Some(stored) => Some((stored, 1)),
             None => refuse_headless_durable_state(&store, &operator, probe)
@@ -2579,6 +2596,7 @@ impl<S: Store> PersistedService<S> {
             health,
             reads,
             evidence,
+            removals: None,
         };
         #[cfg(any(test, feature = "authority-shadow-oracle"))]
         started.assert_authority_shadow().await;
@@ -2595,8 +2613,8 @@ impl<S: Store> PersistedService<S> {
         self.reads.clone()
     }
 
-    #[cfg(test)]
-    pub(crate) fn evidence_intake(&self) -> Arc<crate::evidence_intake::EvidenceIntake<S>> {
+    /// The one path by which this service stores evidence, for the offline commands.
+    pub fn evidence_intake(&self) -> Arc<crate::evidence_intake::EvidenceIntake<S>> {
         Arc::clone(&self.evidence)
     }
 
@@ -2613,6 +2631,9 @@ impl<S: Store> PersistedService<S> {
             keys,
             clock,
         ));
+        if let Some(removals) = &self.removals {
+            self.evidence.list_removals(Arc::clone(removals));
+        }
         self.publish_read_authority();
     }
 
@@ -3016,11 +3037,6 @@ impl<S: Store> PersistedService<S> {
         }
     }
 
-    /// Run one command, then make its effect durable.
-    ///
-    /// A command that refuses changes nothing, so nothing is written and the service is not
-    /// poisoned: only a command that took effect can leave memory ahead of the store.
-    /// A fresh service must cross typed genesis before ordinary durable commands.
     /// Cheap read-only filter for a token exchange, run under the caller's lock before
     /// [`Self::commit`] stages the exchange. It refuses exactly where the staged exchange would
     /// (readiness, registration, serving state, assertion) without sealing state; success
@@ -3046,18 +3062,12 @@ impl<S: Store> PersistedService<S> {
             .await
     }
 
+    /// Run one command, then make its effect durable.
+    ///
+    /// A command that refuses changes nothing, so nothing is written and the service is not
+    /// poisoned: only a command that took effect can leave memory ahead of the store.
+    /// A fresh service must cross typed genesis before ordinary durable commands.
     pub async fn commit<Outcome>(
-        &mut self,
-        command: impl FnOnce(&mut RataHqService) -> Result<Outcome, ServiceError>,
-    ) -> Result<Outcome, ServiceError> {
-        self.ensure_command_ready()?;
-        self.run(command).await
-    }
-
-    /// Trusted in-process recovery/revocation. Since the composite budgets stopped applying
-    /// (R8 phase 5) there is no separate reserve: this is [`Self::commit`], and all authority
-    /// checks inside the command still apply.
-    pub async fn commit_recovery<Outcome>(
         &mut self,
         command: impl FnOnce(&mut RataHqService) -> Result<Outcome, ServiceError>,
     ) -> Result<Outcome, ServiceError> {
@@ -3129,11 +3139,10 @@ impl<S: Store> PersistedService<S> {
         now: u64,
     ) -> Result<OperationView<RegistrationDecisionResult>, ServiceError> {
         self.ensure_command_ready()?;
-        let prepared = self.service.core.prepare_registration_decision(
-            presented_token,
-            command.with_operator_principal(self.operator.to_string()),
-            now,
-        )?;
+        let prepared =
+            self.service
+                .core
+                .prepare_registration_decision(presented_token, command, now)?;
         if self
             .service
             .core
@@ -3259,6 +3268,27 @@ impl<S: Store> PersistedService<S> {
             .await
     }
 
+    /// Record the keys a provider published at a route's registered address. A refresh
+    /// that leaves the route as it is writes nothing.
+    pub async fn refresh_provider_route_keys(
+        &mut self,
+        application: &str,
+        route: &str,
+        keys: Vec<ratahq_identity::PinnedKey>,
+        now: u64,
+    ) -> Result<ratahq_identity::ProviderKeyRefresh, ServiceError> {
+        self.ensure_command_ready()?;
+        if let Some(refresh) =
+            self.service
+                .core
+                .provider_key_refresh_without_change(application, route, &keys, now)?
+        {
+            return Ok(refresh);
+        }
+        self.run(|service| service.refresh_provider_route_keys(application, route, keys, now))
+            .await
+    }
+
     /// Withdraw one provider route. Terminal.
     pub async fn withdraw_provider_route(
         &mut self,
@@ -3357,8 +3387,33 @@ impl<S: Store> PersistedService<S> {
             command.with_operator_principal(self.operator.to_string()),
             now,
         )?;
-        self.run_consumer_operation(prepared, now, RataHqService::approve_identity_proposal)
-            .await
+        let removals = self.removals.clone();
+        let view = self
+            .run_consumer_operation(prepared, now, move |service, prepared, now| {
+                service.approve_identity_proposal(
+                    prepared,
+                    now,
+                    removals.as_ref().map(|list| &list.split_departures),
+                )
+            })
+            .await?;
+        if let Some(list) = &self.removals
+            && let crate::client_auth::IdentityProposalPayload::Split(split) =
+                &view.result.0.proposal.payload
+        {
+            let merge = self
+                .service
+                .identity()
+                .merge_record(&split.merge_case)
+                .ok_or_else(|| ServiceError::RemovalsRefused {
+                    detail: "the approved split has no merge record".to_owned(),
+                })?;
+            list.append(crate::removals::Removal::Split {
+                merge: list.merge_tag(merge),
+            })
+            .await?;
+        }
+        Ok(view)
     }
 
     /// Withdraw one's own proposal.
@@ -3406,10 +3461,22 @@ impl<S: Store> PersistedService<S> {
             .service
             .core
             .prepare_client_lifecycle(presented_token, command, now)?;
-        if let Some(original) = self.existing_consumer_operation(&prepared, now).await? {
-            return Ok(original);
-        }
-        self.commit_recovery(move |service| service.manage_client_lifecycle(prepared, now))
+        self.run_consumer_operation(prepared, now, RataHqService::manage_client_lifecycle)
+            .await
+    }
+
+    pub async fn manage_application_lifecycle(
+        &mut self,
+        presented_token: &str,
+        command: ApplicationLifecycleCommand,
+        now: u64,
+    ) -> Result<OperationView<ApplicationLifecycleResult>, ServiceError> {
+        self.ensure_command_ready()?;
+        let prepared =
+            self.service
+                .core
+                .prepare_application_lifecycle(presented_token, command, now)?;
+        self.run_consumer_operation(prepared, now, RataHqService::manage_application_lifecycle)
             .await
     }
 
@@ -3422,7 +3489,7 @@ impl<S: Store> PersistedService<S> {
     ) -> Result<OperationView<ClientLifecycleResult>, ServiceError> {
         self.ensure_command_ready()?;
         let prepared = self.service.core.prepare_operator_renewal(now)?;
-        self.commit_recovery(move |service| service.manage_client_lifecycle(prepared, now))
+        self.run_consumer_operation(prepared, now, RataHqService::manage_client_lifecycle)
             .await
     }
 
@@ -3765,8 +3832,8 @@ impl<S: Store> PersistedService<S> {
             detail: "a complete service command cannot be staged without a durable revision"
                 .to_owned(),
         })?;
-        // The store assigns at most `MAX_AUTHORITY_REVISION`; the revision above it is the
-        // reserved stamp of pre-0011 receipts, so the service refuses the same step early.
+        // The store assigns at most `MAX_AUTHORITY_REVISION`; the service refuses the same step
+        // early.
         let candidate_revision = current_revision
             .0
             .checked_add(1)
@@ -4445,19 +4512,6 @@ fn unreadable(error: StoreError) -> ServiceError {
     }
 }
 
-/// A start-up head read refusal. An earlier build's format-10 composite is too large for the
-/// store to transfer, so the store recognises it ([`StoreError::LegacyCompositeHead`]); it is
-/// the same `head-format` refusal, naming re-initialisation, that a small composite meets in
-/// the head's own format check.
-fn head_unreadable(error: StoreError) -> ServiceError {
-    match error {
-        StoreError::LegacyCompositeHead { .. } => {
-            crate::authority_rows::legacy_composite_head_refusal()
-        }
-        other => unreadable(other),
-    }
-}
-
 /// The 64-hex verifier immediately before `verifier` in byte order, as the exclusive cursor of
 /// a page that starts at `verifier`; `None` for the all-zero verifier (start from the first).
 fn verifier_predecessor(verifier: &str) -> Option<String> {
@@ -4523,7 +4577,7 @@ async fn refuse_headless_durable_state(
     match store
         .get_service_snapshot(operator)
         .await
-        .map_err(head_unreadable)?
+        .map_err(unreadable)?
     {
         Some(appeared) => Ok(Some(appeared)),
         None => Err(refusal),
@@ -4597,12 +4651,9 @@ fn refuse_history_above_head(
 /// when its history rows were deleted too.
 ///
 /// This narrows the rollback class; it is not proof against an attacker who can write the
-/// `operations` table. Each receipt written since migration 0013 carries a MAC, checked when it
-/// is read, but `service_revision` is outside it, so such an attacker can still lower a stamp.
+/// `operations` table. Each receipt carries a MAC, checked when it is read, but `service_revision` is outside it, so such an attacker can still lower a stamp.
 ///
-/// [`ratahq_store::UNVERSIONED_OPERATION_REVISION`] is reserved for receipts stored before
-/// migration 0011; no commit reaches it ([`ratahq_store::MAX_AUTHORITY_REVISION`] is one below),
-/// so such a receipt refuses whatever the head, and names re-initialisation. Judged on the
+/// Judged on the
 /// early probe and on the deciding probe read after the last page (see
 /// [`PersistedService::start`]).
 fn refuse_operations_above_head(
@@ -4610,16 +4661,6 @@ fn refuse_operations_above_head(
     head: SnapshotRevision,
 ) -> Result<(), ServiceError> {
     match probe.operation_max_revision {
-        Some(highest) if highest.0 == ratahq_store::UNVERSIONED_OPERATION_REVISION => {
-            Err(rows_refused(
-                "operation-revision",
-                format!(
-                    "an operation receipt carries the reserved revision {highest} (a receipt \
-                     stored before migration 0011 carries the maximum revision: re-initialise \
-                     the store); the verified head's revision is {head}"
-                ),
-            ))
-        }
         Some(highest) if highest > head => Err(rows_refused(
             "operation-revision",
             format!(
@@ -4743,7 +4784,7 @@ async fn read_authority_rows<S: Store>(
 
 /// Design section 5, steps 2–6, from the stored head `first`:
 ///
-/// 2. the head parses (format 11 only; a format-10 composite names re-initialisation), names
+/// 2. the head parses (format 11 only), names
 ///    this operator, carries a valid signature and is at the store's revision — all before a
 ///    single row is read, so only an authenticated count bounds the read;
 /// 3. the rows of that head are read in two paged steps ([`read_authority_rows`]); a page at
@@ -4930,32 +4971,18 @@ mod receipt_revision_tests {
         }
     }
 
-    /// The reserved pre-0011 stamp refuses even under the highest head a commit can reach, and
-    /// names re-initialisation; a receipt at that highest head is ordinary and passes.
     #[test]
-    fn a_pre_0011_receipt_refuses_under_the_highest_admissible_head() {
-        let highest = SnapshotRevision(ratahq_store::MAX_AUTHORITY_REVISION);
-        let refused = refused_check(refuse_operations_above_head(
-            receipts_at(ratahq_store::UNVERSIONED_OPERATION_REVISION),
-            highest,
-        ));
+    fn a_receipt_above_the_verified_head_refuses() {
+        let highest = ratahq_store::MAX_AUTHORITY_REVISION;
         assert!(
-            matches!(&refused, Some(("operation-revision", detail)) if detail.contains("re-initialise")),
-            "{refused:?}"
-        );
-        assert!(
-            refuse_operations_above_head(
-                receipts_at(ratahq_store::MAX_AUTHORITY_REVISION),
-                highest
-            )
-            .is_ok()
+            refuse_operations_above_head(receipts_at(highest), SnapshotRevision(highest)).is_ok()
         );
         let above = refused_check(refuse_operations_above_head(
             receipts_at(8),
             SnapshotRevision(7),
         ));
         assert!(
-            matches!(&above, Some(("operation-revision", detail)) if !detail.contains("re-initialise")),
+            matches!(&above, Some(("operation-revision", _))),
             "{above:?}"
         );
     }
@@ -5323,13 +5350,6 @@ mod multi_page_token_movement_tests {
             self.inner.list_evidence_records(tenant_id).await
         }
 
-        async fn list_evidence_record_coordinates(
-            &self,
-            tenant_id: &str,
-        ) -> Result<Vec<ratahq_store::StoredEvidenceRecordCoordinate>, StoreError> {
-            self.inner.list_evidence_record_coordinates(tenant_id).await
-        }
-
         async fn put_evidence_transition(
             &self,
             envelope: &ratahq_store::EvidenceTransitionEnvelope,
@@ -5352,15 +5372,6 @@ mod multi_page_token_movement_tests {
             tenant_id: &str,
         ) -> Result<Vec<ratahq_store::StoredEvidenceTransition>, StoreError> {
             self.inner.list_evidence_transitions(tenant_id).await
-        }
-
-        async fn list_evidence_transition_coordinates(
-            &self,
-            tenant_id: &str,
-        ) -> Result<Vec<ratahq_store::StoredEvidenceTransitionCoordinate>, StoreError> {
-            self.inner
-                .list_evidence_transition_coordinates(tenant_id)
-                .await
         }
 
         async fn erase_evidence_record(
@@ -5967,14 +5978,6 @@ mod projection_flight_tests {
             self.inner.list_evidence_records(tenant_id).await
         }
 
-        async fn list_evidence_record_coordinates(
-            &self,
-            tenant_id: &str,
-        ) -> Result<Vec<ratahq_store::StoredEvidenceRecordCoordinate>, ratahq_store::StoreError>
-        {
-            self.inner.list_evidence_record_coordinates(tenant_id).await
-        }
-
         async fn put_evidence_transition(
             &self,
             envelope: &ratahq_store::EvidenceTransitionEnvelope,
@@ -5998,16 +6001,6 @@ mod projection_flight_tests {
             tenant_id: &str,
         ) -> Result<Vec<ratahq_store::StoredEvidenceTransition>, ratahq_store::StoreError> {
             self.inner.list_evidence_transitions(tenant_id).await
-        }
-
-        async fn list_evidence_transition_coordinates(
-            &self,
-            tenant_id: &str,
-        ) -> Result<Vec<ratahq_store::StoredEvidenceTransitionCoordinate>, ratahq_store::StoreError>
-        {
-            self.inner
-                .list_evidence_transition_coordinates(tenant_id)
-                .await
         }
 
         async fn erase_evidence_record(

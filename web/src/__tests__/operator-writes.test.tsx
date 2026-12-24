@@ -12,8 +12,11 @@ const CLIENT = {
   key_epoch: 7,
   grant_epoch: 5,
   enabled: true,
+  access_ends_at_unix_seconds: 1_800_000_000,
+  renewal_due: false,
 };
 
+let refusals: Array<{ target: string; status: number; body?: unknown }>;
 let writes: Array<{ path: string; body: Record<string, unknown> }>;
 
 const REPLIES: Record<string, unknown> = {
@@ -35,11 +38,18 @@ const REPLIES: Record<string, unknown> = {
 
 beforeEach(() => {
   writes = [];
+  refusals = [];
   // jsdom has no animations, which the tab panels wait for.
   Element.prototype.getAnimations = () => [];
   vi.stubGlobal("fetch", async (target: string, init?: RequestInit) => {
     if (init?.method === "POST") {
       writes.push({ path: target, body: JSON.parse(String(init.body)) });
+    }
+    // The first refusal for this path answers once.
+    const refused = refusals.findIndex((refusal) => refusal.target === target);
+    if (refused >= 0) {
+      const [{ status, body }] = refusals.splice(refused, 1);
+      return new Response(JSON.stringify(body ?? {}), { status });
     }
     return new Response(JSON.stringify(REPLIES[target] ?? {}), {
       status: 200,
@@ -133,7 +143,7 @@ describe("identity decisions", () => {
   it("needs a reason to refuse a proposal or complete a recovery, and sends it", async () => {
     await openTab("Identity & Recovery");
     type("Proposal ID", PROPOSAL);
-    type("Subject / membership handle", "subject-one");
+    type("Canonical person ID", "subject-one");
     expect(isDisabled("Refuse proposal")).toBe(true);
     expect(isDisabled("Complete recovery")).toBe(true);
     type("Reason class", "insufficient-evidence");
@@ -180,6 +190,105 @@ describe("client lifecycle", () => {
   });
 });
 
+describe("client access", () => {
+  const list = (renewal_due: boolean) => {
+    REPLIES["/operator/clients"] = { clients: [{ ...CLIENT, renewal_due }] };
+  };
+  afterEach(() => list(false));
+
+  it("shows when access ends and offers to renew it only when that is due", async () => {
+    await openTab("Onboarding & Clients");
+    press("Refresh registrations, clients & operations");
+    await screen.findByText(/access ends 2027-01-15/);
+    expect(screen.queryByRole("button", { name: "Renew access of client-one" })).toBeNull();
+
+    list(true);
+    await waitFor(() =>
+      expect(isDisabled("Refresh registrations, clients & operations")).toBe(false),
+    );
+    press("Refresh registrations, clients & operations");
+    await screen.findByRole("button", { name: "Renew access of client-one" });
+    await waitFor(() => expect(isDisabled("Renew access of client-one")).toBe(false));
+    press("Renew access of client-one");
+    await waitFor(() => expect(writes).toHaveLength(1));
+    expect(writes[0]).toMatchObject({
+      path: "/operator/clients/client-one/lifecycle",
+      body: {
+        action: "renew-access",
+        expected_client_epoch: 4,
+        expected_key_epoch: 7,
+        expected_grant_epoch: 5,
+      },
+    });
+    expect(writes[0].body).not.toHaveProperty("key_id");
+  });
+});
+
+describe("application lifecycle", () => {
+  const list = (application_state: string, application_lifecycle_version = "1") => {
+    REPLIES["/operator/clients"] = {
+      clients: [{ ...CLIENT, application_state, application_lifecycle_version }],
+    };
+  };
+  afterEach(() => {
+    REPLIES["/operator/clients"] = { clients: [CLIENT] };
+  });
+
+  it("retries only the observed lifecycle and checks the refreshed state", async () => {
+    const target = "/operator/applications/app-alpha/lifecycle";
+    refusals = [{ target, status: 503 }, { target, status: 503 }];
+    list("active");
+    await openTab("Onboarding & Clients");
+    const refresh = "Refresh registrations, clients & operations";
+    const suspend = "Suspend app-alpha";
+    press(refresh);
+    await screen.findByRole("button", { name: suspend });
+    for (const count of [1, 2]) {
+      await waitFor(() => expect(isDisabled(suspend)).toBe(false));
+      press(suspend);
+      await waitFor(() => expect(writes).toHaveLength(count));
+    }
+    expect(writes[1].body).toEqual(writes[0].body);
+
+    // Another operator suspended and reactivated it before the next refresh.
+    list("active", "3");
+    await waitFor(() => expect(isDisabled(refresh)).toBe(false));
+    press(refresh);
+    await waitFor(() => expect(isDisabled(suspend)).toBe(false));
+    press(suspend);
+    await waitFor(() => expect(writes).toHaveLength(3));
+    expect(writes[2].body.idempotency_key).not.toBe(writes[0].body.idempotency_key);
+    await screen.findByText(/Could not confirm that app-alpha is suspended/);
+    expect(screen.queryByText(/submitted/)).toBeNull();
+  });
+
+  it("suspends an active application and reactivates a suspended one", async () => {
+    list("active");
+    await openTab("Onboarding & Clients");
+    press("Refresh registrations, clients & operations");
+    await screen.findByRole("button", { name: "Suspend app-alpha" });
+    await waitFor(() => expect(isDisabled("Suspend app-alpha")).toBe(false));
+    expect(screen.queryByRole("button", { name: "Reactivate app-alpha" })).toBeNull();
+    expect(button("Suspend app-alpha").getAttribute("data-agent-confirm")).toContain("app-alpha");
+    list("suspended");
+    press("Suspend app-alpha");
+    await screen.findByText(/application suspended/);
+    await waitFor(() => expect(isDisabled("Reactivate app-alpha")).toBe(false));
+    press("Reactivate app-alpha");
+    await waitFor(() => expect(writes).toHaveLength(2));
+    expect(writes.map((write) => [write.path, write.body.action])).toEqual([
+      ["/operator/applications/app-alpha/lifecycle", "suspend"],
+      ["/operator/applications/app-alpha/lifecycle", "reactivate"],
+    ]);
+    expect(writes[0].body.idempotency_key).not.toBe(writes[1].body.idempotency_key);
+    expect(Object.keys(writes[0].body).sort()).toEqual([
+      "action",
+      "created_at_unix_seconds",
+      "idempotency_key",
+    ]);
+  });
+});
+
 describe("registration decisions", () => {
   it("cannot refuse without a reason", async () => {
     await openTab("Onboarding & Clients");
@@ -200,5 +309,54 @@ describe("recent operations", () => {
     press("Refresh registrations, clients & operations");
     const row = (await screen.findByRole("button", { name: "Check 01234567" })).closest("tr");
     expect(row?.textContent).toContain("client-one");
+  });
+});
+
+describe("lost answers", () => {
+  it("repeats an approval with the same key and creation time, and only then", async () => {
+    const path = `/operator/identity/merge-proposals/${PROPOSAL}/approve`;
+    refusals = [{ target: path, status: 503 }];
+    await openTab("Identity & Recovery");
+    type("Reason class", "same-human-evidence");
+    type("Proposal ID", PROPOSAL);
+    press("Read proposal");
+    for (let count = 1; count <= 3; count += 1) {
+      await waitFor(() => expect(isDisabled("Approve proposal")).toBe(false));
+      press("Approve proposal");
+      await waitFor(() => expect(writes).toHaveLength(count));
+      vi.setSystemTime(Date.now() + 5000);
+    }
+    vi.useRealTimers();
+    const [first, again, next] = writes.map(({ body }) => body);
+    expect(first.created_at_unix_seconds).toBeTypeOf("number");
+    expect(again).toEqual(first);
+    expect(next.idempotency_key).not.toBe(first.idempotency_key);
+  });
+});
+
+describe("operator session", () => {
+  const signedOut = (sso: boolean) => ({
+    target: "/operator/session",
+    status: 401,
+    body: { code: "invalid-token", sso_available: sso },
+  });
+
+  it("asks to sign in again when the session has ended", async () => {
+    render(<OperatorApp />);
+    await screen.findByText("Session active");
+    refusals = [
+      { target: "/operator/status", status: 401, body: { code: "invalid-token" } },
+      signedOut(false),
+    ];
+    press("Refresh system overview");
+    await screen.findByRole("button", { name: "Unlock operator session" });
+  });
+
+  it.each([true, false])("offers OIDC sign-in only where it is set up (%s)", async (sso) => {
+    refusals = [signedOut(sso)];
+    render(<OperatorApp />);
+    await screen.findByRole("button", { name: "Unlock operator session" });
+    if (sso) await screen.findByRole("link", { name: "Sign in with OIDC" });
+    else expect(screen.queryByRole("link", { name: "Sign in with OIDC" })).toBeNull();
   });
 });

@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
-"""Offline T02 contract: Caddyfile matchers vs current contribution/passport/demo/operator routes.
+"""Offline edge contract: the Caddyfile forwards exactly the routes that the API and shell serve.
 
-Static checks derive API routes from OpenAPI. Docker is required for a disposable
-proxy built from the committed Caddyfile handlers and exercised against mock
-upstreams, including percent-encoded subject and claim identifiers.
+    --static   compare the routes in the API and shell routers, the OpenAPI document and the
+               Caddyfile. It needs no compiler and no Docker, and runs on every change.
+    (default)  also build a disposable proxy from the committed Caddyfile handlers and send
+               every route through it to mock upstreams, including percent-encoded subject and
+               claim identifiers. This needs Docker.
 """
 
 from __future__ import annotations
 
+import argparse
 import http.client
 import json
 import re
@@ -19,178 +22,43 @@ import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from decimal import Decimal
 from pathlib import Path
 from urllib.parse import urlsplit
+
+from _served_routes import HTTP_METHODS, check_no_other_router, shell_routes
+from _served_routes import api_routes as served_api_routes
 
 ROOT = Path(__file__).resolve().parents[2]
 CADDYFILE = ROOT / "deploy" / "development" / "Caddyfile"
 OPENAPI = ROOT / "api" / "production-consumer-v1" / "openapi.json"
 
-# Source of truth: engine/ratahq-shell/src/app.rs build_router, with /demo nesting.
-# Operator routes are excluded from the demo site; they live on the operator site.
-SHELL_ROUTES = (
-    ("GET", "/"),
-    ("GET", "/workbench"),
-    ("GET", "/join"),
-    ("GET", "/llms.txt"),
-    ("GET", "/llms-full.txt"),
-    ("GET", "/static/ratahq.css"),
-    ("GET", "/static/runtime.js"),
-    ("GET", "/static/signing.js"),
-    ("GET", "/static/landing.js"),
-    ("GET", "/static/workbench.js"),
-    ("GET", "/static/join.js"),
-    ("GET", "/static/consumer.js"),
-    ("GET", "/static/noble-ed25519.js"),
-    ("GET", "/healthz"),
-    ("GET", "/readyz"),
-    ("POST", "/demo/contribution/typed-claims"),
-    ("POST", "/demo/contribution/lifecycle-events"),
-    ("GET", "/demo/contribution/claims/{claim_id}/dispute-state"),
-    ("GET", "/demo/passport/subjects/{subject}/projection"),
-    ("POST", "/join/requests"),
-    ("POST", "/join/status/challenge"),
-    ("POST", "/join/status"),
-    ("GET", "/consumer"),
-    ("GET", "/consumer/config"),
-    ("POST", "/consumer/verify"),
-    ("POST", "/consumer/typed-claims"),
-    ("POST", "/consumer/lifecycle-events"),
-    ("POST", "/consumer/projection"),
-    ("POST", "/consumer/dispute-state"),
-    ("POST", "/consumer/history"),
-    ("POST", "/consumer/history/detail"),
-    ("POST", "/consumer/memberships"),
-    ("POST", "/consumer/memberships/inspect"),
-    ("POST", "/consumer/evidence/platform-handle"),
-    ("POST", "/consumer/evidence/records"),
-    ("POST", "/consumer/evidence/transitions"),
-    ("POST", "/consumer/passport/grants"),
-    ("POST", "/consumer/passport/grants/inspect"),
-    ("POST", "/consumer/passport/grants/withdraw"),
-    ("POST", "/consumer/passport/grants/supersede"),
-    ("POST", "/consumer/passport/grants/narrow"),
-    ("POST", "/consumer/passport/trust-opinion"),
-)
-# Source of truth: the same build_router, operator side. The operator site forwards
-# only the console document, its static assets, probes, and /operator/* JSON.
-PUBLIC_ROUTES = (
-    ("GET", "/"),
-    ("GET", "/join"),
-    ("GET", "/consumer"),
-    ("GET", "/consumer/config"),
-    ("GET", "/llms.txt"),
-    ("GET", "/llms-full.txt"),
-    ("GET", "/static/ratahq.css"),
-    ("GET", "/static/runtime.js"),
-    ("GET", "/static/signing.js"),
-    ("GET", "/static/landing.js"),
-    ("GET", "/static/join.js"),
-    ("GET", "/static/consumer.js"),
-    ("GET", "/static/noble-ed25519.js"),
-    ("POST", "/join/requests"),
-    ("POST", "/join/status/challenge"),
-    ("POST", "/join/status"),
-    ("POST", "/consumer/verify"),
-    ("POST", "/consumer/typed-claims"),
-    ("POST", "/consumer/lifecycle-events"),
-    ("POST", "/consumer/projection"),
-    ("POST", "/consumer/dispute-state"),
-    ("POST", "/consumer/history"),
-    ("POST", "/consumer/history/detail"),
-    ("POST", "/consumer/memberships"),
-    ("POST", "/consumer/memberships/inspect"),
-    ("POST", "/consumer/evidence/platform-handle"),
-    ("POST", "/consumer/evidence/records"),
-    ("POST", "/consumer/evidence/transitions"),
-    ("POST", "/consumer/passport/grants"),
-    ("POST", "/consumer/passport/grants/inspect"),
-    ("POST", "/consumer/passport/grants/withdraw"),
-    ("POST", "/consumer/passport/grants/supersede"),
-    ("POST", "/consumer/passport/grants/narrow"),
-    ("POST", "/consumer/passport/trust-opinion"),
-)
 PUBLIC_DENY_MESSAGE = "Not available here."
-OPERATOR_ROUTES = (
-    ("GET", "/operator"),
-    ("GET", "/static/ratahq.css"),
-    ("GET", "/static/runtime.js"),
-    ("GET", "/static/signing.js"),
-    ("GET", "/static/operator.js"),
-    ("GET", "/healthz"),
-    ("GET", "/readyz"),
-    ("GET", "/operator/session"),
-    ("POST", "/operator/session"),
-    ("DELETE", "/operator/session"),
-    ("GET", "/operator/status"),
-    ("GET", "/operator/readiness"),
-    ("GET", "/operator/traffic"),
-    ("GET", "/operator/alerts"),
-    ("GET", "/operator/activity"),
-    ("GET", "/operator/operations"),
-    ("GET", "/operator/history"),
-    ("GET", "/operator/clients"),
-    ("GET", "/operator/operations/{operation_id}"),
-    ("GET", "/operator/history/{event_id}"),
-    ("POST", "/operator/applications"),
-    ("POST", "/operator/clients/{client_id}/lifecycle"),
-    ("GET", "/operator/client-lifecycle-operations/{operation_id}"),
-    ("GET", "/operator/applications/{application_id}/claims/{claim_id}/dispute-state"),
-    ("GET", "/operator/registration-requests"),
-    ("GET", "/operator/registration-requests/{request_id}"),
-    ("POST", "/operator/registration-requests/{request_id}/approve"),
-    ("POST", "/operator/registration-requests/{request_id}/refuse"),
-    ("POST", "/operator/trust-advisor/simulate"),
-    ("POST", "/operator/trust-advisor/health"),
-    ("POST", "/operator/trust-advisor/shadow-diff"),
-    ("GET", "/operator/oidc/login"),
-    ("GET", "/operator/oidc/callback"),
+# The shell's identity adjudication console (engine/ratahq-shell/src/identity.rs) is reachable
+# only through the tunnel: no site forwards it, not even the operator site. A new operator route
+# outside this prefix must get a rule on the operator site.
+OPERATOR_TUNNEL_ONLY_PREFIX = "/operator/identity"
+# The public tenant site serves the shell without the workbench, the demo and the probes.
+PUBLIC_EXCLUDED = re.compile(r"^/(?:workbench$|demo/|healthz$|readyz$)")
+
+# The route lists come from the routers themselves, so a new route is compared with the
+# Caddyfile without anybody adding it here.
+SHELL_ROUTES, SERVED_OPERATOR_ROUTES = shell_routes()
+PUBLIC_ROUTES = [route for route in SHELL_ROUTES if not PUBLIC_EXCLUDED.match(route[1])]
+OPERATOR_ROUTES = [
+    route for route in SERVED_OPERATOR_ROUTES if not route[1].startswith(OPERATOR_TUNNEL_ONLY_PREFIX)
+]
+# Concrete operator paths, denied on every other site.
+OPERATOR_DENY_PATHS = sorted(
+    {
+        re.sub(r"\{[^}]+\}", "contract-id", path)
+        for _, path in SERVED_OPERATOR_ROUTES
+        if path.startswith("/operator")
+    }
 )
-# Concrete operator paths denied on the API and demo sites.
-# The shell's identity adjudication console (engine/ratahq-shell/src/identity.rs). It is
-# tunnel-only: no edge forwards it, not even the operator site, so it is denied everywhere.
-OPERATOR_TUNNEL_ONLY_PATHS = (
-    "/operator/identity",
-    "/operator/identity/persons/contract-id",
-    "/operator/identity/persons/contract-id/resolution-cases",
-    "/operator/identity/persons/contract-id/resolution-cases/contract-id/close",
-    "/operator/identity/persons/contract-id/canonicalize",
-    "/operator/identity/persons/contract-id/compromise",
-    "/operator/identity/merge-proposals",
-    "/operator/identity/split-proposals",
-    "/operator/identity/merge-proposals/contract-id",
-    "/operator/identity/split-proposals/contract-id",
-    "/operator/identity/merge-proposals/contract-id/approve",
-    "/operator/identity/split-proposals/contract-id/withdraw",
-    "/operator/identity/merge-proposals/contract-id/refuse",
-)
-OPERATOR_DENY_PATHS = (
-    "/operator",
-    "/operator/session",
-    "/operator/status",
-    "/operator/readiness",
-    "/operator/traffic",
-    "/operator/alerts",
-    "/operator/activity",
-    "/operator/applications",
-    "/operator/operations/contract-id",
-    "/operator/history/contract-id",
-    "/operator/clients",
-    "/operator/clients/contract-id/lifecycle",
-    "/operator/client-lifecycle-operations/contract-id",
-    "/operator/applications/contract-app/claims/contract-id/dispute-state",
-    "/operator/registration-requests",
-    "/operator/registration-requests/contract-id",
-    "/operator/registration-requests/contract-id/approve",
-    "/operator/registration-requests/contract-id/refuse",
-    "/operator/trust-advisor/simulate",
-    "/operator/trust-advisor/health",
-    "/operator/trust-advisor/shadow-diff",
-    "/operator/oidc/login",
-    "/operator/oidc/callback",
-    *OPERATOR_TUNNEL_ONLY_PATHS,
-)
-HTTP_METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE")
+OPERATOR_TUNNEL_ONLY_PATHS = [
+    path for path in OPERATOR_DENY_PATHS if path.startswith(OPERATOR_TUNNEL_ONLY_PREFIX)
+]
 
 ENCODED_SUBJECT = "example:%2F%2Fmember%2Falex"
 DECODED_SUBJECT = "example://member/alex"
@@ -288,7 +156,8 @@ def parse_site_blocks(text: str) -> list[tuple[str, str]]:
     for addr, inner in blocks:
         if addr.startswith("("):
             continue
-        for name, body in snippets.items():
+        # Caddy imports previously defined snippets, including inside operator_site.
+        for name, body in reversed(snippets.items()):
             inner = re.sub(rf"(?m)^\s*import\s+{re.escape(name)}\s*$", lambda _m, b=body: b, inner)
         if re.search(r"(?m)^\s*import\s", inner):
             fail(f"Caddy site {addr!r} imports an unknown snippet")
@@ -365,6 +234,7 @@ def api_site_routes() -> list[tuple[str, str]]:
     return [route for route in api_routes() if not route[1].startswith(SUBJECT_API_PREFIX)]
 
 
+PROBES = (("GET", "/healthz"), ("GET", "/readyz"))
 KNOWN_UPSTREAMS = ("ratahq:8791", "shell:8890", "ratahq:8890")
 
 
@@ -402,8 +272,52 @@ def request_cases(routes: list[tuple[str, str]] | tuple) -> list[tuple[str, str,
     ]
 
 
+def keepalive_ns(value: str) -> int:
+    """Caddy duration components, each truncated to whole nanoseconds."""
+    units = {
+        "ns": 1, "us": 1000, "µs": 1000, "μs": 1000, "ms": 10**6,
+        "s": 10**9, "m": 60 * 10**9, "h": 3600 * 10**9, "d": 86400 * 10**9,
+    }
+    total = 0
+    rest = value.removeprefix("+")
+    while rest:
+        part = re.match(r"([0-9]+(?:\.[0-9]*)?|\.[0-9]+)(ns|us|µs|μs|ms|s|m|h|d)", rest)
+        if not part:
+            fail(f"invalid upstream keepalive {value!r}")
+        total += int(Decimal(part[1]) * units[part[2]])
+        rest = rest[part.end():]
+    return total
+
+
 def proxy_rules(inner: str, upstream: str) -> list[tuple[set[str], re.Pattern[str]]]:
     """Read this Caddyfile's explicit method/path matchers, not prose or script needles."""
+    # All sites use the shorter API deadline, including the shell proxies.
+    server = read(ROOT / "engine/ratahq-api/src/main.rs")
+    deadline = re.search(r"(?m)^const HEADER_READ_TIMEOUT: Duration = Duration::from_secs\((\d+)\);$", server)
+    if not deadline:
+        fail("cannot determine API header timeout")
+
+    def checked_proxy(match: re.Match[str]) -> str:
+        # Other HTTP options (including keepalive_interval) do not set the idle
+        # deadline. Leave their syntax to Caddy in the disposable traversal.
+        options = [line.split() for line in match[2].splitlines()]
+        idle = [words[1:] for words in options if words and words[0] == "keepalive"]
+        if len(idle) != 1 or len(idle[0]) != 1:
+            fail("each HTTP transport requires exactly one explicit keepalive value")
+        value = idle[0][0]
+        if value != "off" and not 0 < keepalive_ns(value) < int(deadline[1]) * 10**9:
+            fail(f"upstream keepalive must be off or positive and below {deadline[1]}s")
+        return f"reverse_proxy {match[1]}"
+
+    expected = len(re.findall(r"\breverse_proxy\b", inner))
+    inner, count = re.subn(
+        r"(?m)^[ \t]*reverse_proxy[ \t]+(\S+)[ \t]+\{\s*"
+        r"transport\s+http\s+\{([^{}]*)\}\s*\}[ \t]*$",
+        checked_proxy,
+        inner,
+    )
+    if count != expected:
+        fail("each reverse_proxy requires an explicit HTTP transport with keepalive")
     matchers = dict(re.findall(r"(?m)^\s*@(\w+)\s*\{([^{}]*)\}", inner))
     rules = []
     handles = re.findall(r"handle(?:\s+([^\s{]+))?\s*\{([^{}]*)\}", inner)
@@ -443,7 +357,19 @@ def proxy_rules(inner: str, upstream: str) -> list[tuple[set[str], re.Pattern[st
     return rules
 
 
+def check_openapi_matches_router() -> None:
+    documented = {*api_routes(), *api_routes(management=True)}
+    unversioned = {*SUBJECT_DOCUMENT_ROUTES, *PROBES, ("GET", "/metrics")}
+    served = set(served_api_routes())
+    for method, path in sorted(served - documented - unversioned):
+        fail(f"the API serves {method} {path}, which OpenAPI does not document")
+    for method, path in sorted((documented | unversioned) - served):
+        fail(f"no API router serves {method} {path}")
+
+
 def static_caddy_contract() -> None:
+    check_no_other_router()
+    check_openapi_matches_router()
     blocks = parse_site_blocks(read(CADDYFILE))
     operator_paths = {path for _, path in OPERATOR_ROUTES}
     public_paths = {path for _, path in PUBLIC_ROUTES}
@@ -538,7 +464,7 @@ def static_caddy_contract() -> None:
                     fail(f"{upstream} forwards forbidden {method} {path}")
 
         # Every configured rule must belong to the declared surface (API probes included).
-        allowed = [*routes, ("GET", "/healthz"), ("GET", "/readyz")] if site != "subject" else list(routes)
+        allowed = [*routes, *PROBES] if site != "subject" else list(routes)
         for methods, pattern in rules:
             if not any(method in methods and pattern.search(example_path(path, decoded=True)) for method, path in allowed):
                 fail(f"{upstream} has an undeclared forwarding rule: {pattern.pattern}")
@@ -884,6 +810,7 @@ def http_caddy_contract() -> None:
             ("POST", "/operator/status", b"{}"),
             ("DELETE", "/operator/operations/" + ("0" * 64), None),
             ("GET", "/operator/clients/x/lifecycle", None),
+            ("GET", "/operator/applications/x/lifecycle", None),
             ("POST", "/operator/applications/x/claims/y/dispute-state", b"{}"),
             ("GET", "/operator/disputes/x", None),
             ("POST", "/operator/registration-requests", b"{}"),
@@ -1037,13 +964,17 @@ def http_caddy_contract() -> None:
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--static", action="store_true", help="compare the files only; no Docker")
+    static_only = parser.parse_args().static
     try:
         static_caddy_contract()
-        http_caddy_contract()
+        if not static_only:
+            http_caddy_contract()
     except Refused as error:
         print(f"DEVELOPMENT_EDGE_ROUTE_CONTRACT_REFUSED: {error}", file=sys.stderr)
         return 1
-    print("DEVELOPMENT_EDGE_ROUTE_CONTRACT_OK")
+    print(f"DEVELOPMENT_EDGE_ROUTE_CONTRACT{'_STATIC' if static_only else ''}_OK")
     return 0
 
 

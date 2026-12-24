@@ -87,7 +87,14 @@ fn init_generates_loadable_pinned_private_state_and_never_overwrites_it() {
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
-    assert_eq!(names, FILES.into_iter().map(str::to_owned).collect());
+    assert_eq!(
+        names,
+        FILES
+            .into_iter()
+            .chain(["removals"])
+            .map(str::to_owned)
+            .collect()
+    );
 
     #[cfg(unix)]
     {
@@ -143,6 +150,13 @@ fn init_generates_loadable_pinned_private_state_and_never_overwrites_it() {
         );
         assert_eq!(runtime[field]["sha256"], Value::String(digest(&bytes)));
     }
+    // The first start creates the removals list, so init leaves an empty directory for it.
+    let removals = Path::new(runtime["removals_file"].as_str().unwrap());
+    assert_eq!(
+        removals,
+        physical_directory.join("removals").join("removals.jsonl")
+    );
+    assert_eq!(fs::read_dir(removals.parent().unwrap()).unwrap().count(), 0);
 
     let management = json(&directory.join("management-bootstrap.json"));
     let manager_json = json(&directory.join("manager-credential.json"));
@@ -280,6 +294,10 @@ fn container_paths_flag_pins_container_mounts_and_default_container_listen_addre
     assert_eq!(
         runtime["management_bootstrap"]["path"],
         "/run/secrets/ratahq/management-bootstrap.json"
+    );
+    assert_eq!(
+        runtime["removals_file"],
+        "/var/lib/ratahq/removals/removals.jsonl"
     );
     fs::remove_dir_all(directory).unwrap();
 }

@@ -37,6 +37,12 @@ pub enum StepUpAction {
     Unlink,
     /// Enrol (or replace) the membership's recovery codes (plan §6).
     RecoveryCodes,
+    /// Add a passkey to the RataHQ account.
+    AddPasskey,
+    /// Ask for a passkey to be removed.
+    RemovePasskey,
+    /// Cancel a removal that has not taken effect.
+    CancelPasskeyRemoval,
     /// Create one presentation grant on the session's membership.
     CreateGrant,
 }
@@ -48,6 +54,9 @@ impl StepUpAction {
             Self::Link => "link",
             Self::Unlink => "unlink",
             Self::RecoveryCodes => "recovery-codes",
+            Self::AddPasskey => "add-passkey",
+            Self::RemovePasskey => "remove-passkey",
+            Self::CancelPasskeyRemoval => "cancel-passkey-removal",
             Self::CreateGrant => "create-grant",
         }
     }
@@ -58,19 +67,26 @@ impl StepUpAction {
             "link" => Some(Self::Link),
             "unlink" => Some(Self::Unlink),
             "recovery-codes" => Some(Self::RecoveryCodes),
+            "add-passkey" => Some(Self::AddPasskey),
+            "remove-passkey" => Some(Self::RemovePasskey),
+            "cancel-passkey-removal" => Some(Self::CancelPasskeyRemoval),
             "create-grant" => Some(Self::CreateGrant),
             _ => None,
         }
     }
 }
 
-/// A completed step-up recorded in a session anchor: the action and the provider's
-/// `auth_time` for it.
+/// A completed step-up recorded in a session anchor: the action, and when and with what the
+/// person confirmed it.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct StepUp {
     pub action: StepUpAction,
+    /// The provider's `auth_time`, or when the passkey was used.
     pub authenticated_at: u64,
+    /// The number of the passkey used; absent for a provider sign-in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passkey: Option<u64>,
 }
 
 /// What a durable subject session stores to re-derive its capability at every use
@@ -136,14 +152,21 @@ impl SubjectSessionAnchor {
             &step_up_at,
         ];
         let mut message = Vec::new();
-        // A recovery-code origin and a recorded route are covered too, each behind its own
-        // label; an anchor with neither keeps its v2 bytes.
+        // A recovery-code origin, a recorded route and the passkey behind a step-up are covered
+        // too, each behind its own label; an anchor with none of them keeps its v2 bytes.
         let mut fields = fields.to_vec();
         if self.recovery_code {
             fields.push("recovery-code");
         }
         if let Some(used) = &self.sign_in_route {
             fields.extend(["sign-in-route", used.route.as_str(), used.scope.as_token()]);
+        }
+        let passkey = self
+            .step_up
+            .and_then(|step_up| step_up.passkey)
+            .map(|ordinal| ordinal.to_string());
+        if let Some(ordinal) = &passkey {
+            fields.extend(["passkey", ordinal]);
         }
         for field in fields {
             message.extend_from_slice(&(field.len() as u64).to_be_bytes());
@@ -214,6 +237,11 @@ impl StepUpProof {
             #[cfg(any(test, feature = "test-support"))]
             Self::TestSupport => true,
         }
+    }
+
+    /// The number of the passkey the step-up was made with.
+    pub(crate) fn passkey(self) -> Option<u64> {
+        self.recorded().and_then(|step_up| step_up.passkey)
     }
 
     pub(crate) fn recorded(self) -> Option<StepUp> {

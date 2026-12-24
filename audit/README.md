@@ -4,6 +4,12 @@ Dated evidence trees. Each stays frozen after its campaign closes — the bookin
 each tree is and what it does **not** mean for current work. For what is open today, read the
 newest record, not the oldest checklist.
 
+The scripts in these trees show how the evidence was made on that date. They are not maintained,
+and most need the code of that date. Five helpers of `2026-09-05/` are deleted.
+`verify_audit.py`, `probe_t06_workspace_gates.py` and `probe_workspace_waiver.py` could no longer
+run. `check_regression.py` and its test could still run engine tests, but not those of the research
+workspace, which is gone. Commit `e2f0662` on `main` still has them.
+
 | Tree | Campaign | Status |
 | --- | --- | --- |
 | [`2026-09-05/`](2026-09-05/) | Independent whole-codebase audit and its 72-ticket remediation handoff | Audit delivered; **remediation CLOSED 2026-09-08** — [`REMEDIATION-GATES.md`](2026-09-05/REMEDIATION-GATES.md) is a fully checked historical ledger |

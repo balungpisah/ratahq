@@ -211,31 +211,3 @@ impl PostgresStore {
         }
     }
 }
-
-/// Gapless high-water probe over an existing connection/transaction (used by
-/// `evidence_snapshot_cut` inside its `REPEATABLE READ READ ONLY` transaction).
-pub(crate) async fn tenant_journal_high_water_on(
-    connection: &mut PgConnection,
-    tenant_id: &str,
-) -> Result<u64, StoreError> {
-    let row: (i64, Option<i64>) = sqlx::query_as(
-        r#"SELECT COUNT(*), MAX(tenant_sequence) FROM journal WHERE tenant_id = $1"#,
-    )
-    .bind(tenant_id)
-    .fetch_one(connection)
-    .await
-    .map_err(read_failed)?;
-    let rows = u64::try_from(row.0).map_err(|_| StoreError::Backend {
-        reason: "stored tenant journal row count is not a count".to_owned(),
-    })?;
-    let high_water = row.1.map_or(Ok(0), |sequence| {
-        u64::try_from(sequence).map_err(|_| StoreError::Backend {
-            reason: "stored tenant journal high water is not a sequence".to_owned(),
-        })
-    })?;
-    if rows == high_water {
-        Ok(high_water)
-    } else {
-        Err(StoreError::JournalNotGapless { rows, high_water })
-    }
-}

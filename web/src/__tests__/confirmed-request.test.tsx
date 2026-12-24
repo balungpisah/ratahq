@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { AgentConfirmDialog, pageAgent } from "../lib/agent-bridge";
@@ -9,6 +10,12 @@ import { OperatorApp } from "../surfaces/operator/OperatorApp";
 
 const SEED = "A".repeat(43);
 const GRANT = "owner-grant-one";
+const example = (name: string) =>
+  JSON.parse(
+    readFileSync(`../api/production-consumer-v1/fixtures/positive/${name}.json`, "utf8"),
+  );
+const { content: recordContent } = example("evidence-record-request-event").record.wire;
+const { content: transitionContent } = example("evidence-transition-request").transition;
 const event = (kind: string, more: Record<string, string> = {}) =>
   JSON.stringify({ event: { kind, target_claim_id: "claim-7", ...more } });
 
@@ -17,7 +24,10 @@ let replies: Record<string, unknown>;
 
 beforeEach(() => {
   writes = [];
-  replies = { "/consumer/verify": { scope: [] } };
+  replies = {
+    "/consumer/config": { token_audience: "https://api.example/api/v1/token" },
+    "/consumer/verify": { scope: [] },
+  };
   // jsdom has no animations, which the tab panels and the dialog wait for.
   Element.prototype.getAnimations = () => [];
   vi.stubGlobal("nobleEd25519", { sign: async () => new Uint8Array(64) });
@@ -148,14 +158,14 @@ describe("consumer console", () => {
   it.each([
     ["Submit typed claim", null, "Typed claim JSON", { signal_type: "sig/v1", subject: "s-1" }],
     ["Submit lifecycle event", null, "Lifecycle event JSON", JSON.parse(event("Expiry"))],
-    ["Sign & submit evidence record", "Evidence Intake", "Evidence record draft JSON", { content: { a: 1 } }],
+    ["Sign & submit evidence record", "Evidence Intake", "Evidence record draft JSON", { content: recordContent }],
     [
       "Sign & submit evidence record",
       "Evidence Intake",
       "Evidence record draft JSON",
       { signature_hex: "00", record: { kind: "outcome", wire: {} } },
     ],
-    ["Sign & submit evidence transition", "Evidence Intake", "Evidence transition draft JSON", { content: { b: 2 } }],
+    ["Sign & submit evidence transition", "Evidence Intake", "Evidence transition draft JSON", { content: transitionContent }],
     ["Register grant", "Passport & Trust Opinion", "Grant registration body JSON", { recipient: "r-1" }],
     ["Enrol membership", "Memberships", "Account reference (account_ref)", "local-user-1"],
   ])("shows the person the request behind %s", async (name, tab, field, input) => {
@@ -193,12 +203,39 @@ describe("other surfaces", () => {
     await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
 
     openTab("Identity & Recovery");
-    type("Subject / membership handle", "person-one");
+    type("Canonical person ID", "person-one");
     type("Reason class", "verified");
     const recovery = await agentPresses("Complete recovery");
     expect(recovery.text).toContain("person-one");
     recovery.answer("Cancel");
     expect(writes).toHaveLength(1);
+  });
+
+  it("operator: names the client whose access is renewed, and sends what was shown", async () => {
+    replies["/operator/session"] = { csrf_token: "csrf" };
+    replies["/operator/clients"] = {
+      clients: ["client-one", "client-two"].map((client_id) => ({
+        client_id,
+        client_epoch: 4,
+        key_epoch: 7,
+        grant_epoch: 5,
+        access_ends_at_unix_seconds: 1_800_000_000,
+        renewal_due: true,
+      })),
+    };
+    render(<OperatorApp />);
+    await screen.findByText("Session active");
+    openTab("Onboarding & Clients");
+    fireEvent.click(
+      screen.getByRole("button", { name: "Refresh registrations, clients & operations" }),
+    );
+    await screen.findByRole("button", { name: "Renew access of client-two" });
+    const renewal = await agentPresses("Renew access of client-two");
+    expect(renewal.text).toContain("Renews the access of client-two for one more year");
+    expect(renewal.path).toBe("/operator/clients/client-two/lifecycle");
+    renewal.answer("Approve action");
+    await waitFor(() => expect(writes).toHaveLength(1));
+    expect(writes[0]).toEqual({ path: renewal.path, body: renewal.body });
   });
 
   it("me: says so when a protected action only starts a new sign-in", async () => {
@@ -229,6 +266,51 @@ describe("other surfaces", () => {
     expect(writes[0]).toEqual({ path: asked.path, body: asked.body });
   });
 
+  it.each([
+    [null, "Confirm to remove Phone", /passkey first; it does not yet remove passkey passkey-1, "Phone"/, "passkeys/confirmation/start"],
+    ["remove-passkey", "Remove Phone", /^Removes passkey passkey-1, "Phone", in 72 hours/, "passkeys/passkey-1/removal"],
+    [null, "Sign in to keep Tablet", /sign in again first; it does not yet cancel the removal of passkey passkey-3/, "step-up"],
+    ["cancel-passkey-removal", "Keep Tablet", /^Cancels the removal of passkey passkey-3/, "passkeys/passkey-3/removal/cancel"],
+    [null, "Confirm to add another passkey", /passkey first; it does not yet add a passkey/, "passkeys/confirmation/start"],
+    ["add-passkey", "Create passkey", /^Makes passkey "Watch" on this device/, "passkeys"],
+  ])("me: confirmed for %s, %s says what that press does", async (step_up_action, name, says, path) => {
+    replies["/api/v1/subject/session"] = {
+      class: "ordinary",
+      application: "app",
+      csrf_token: "csrf",
+      absolute_expires_at_unix_seconds: 2_000_000_000,
+      step_up_action,
+      step_up_expires_at_unix_seconds: 2_000_000_000,
+    };
+    const passkey = (id: string, called: string, more = {}) => ({
+      passkey: id,
+      name: called,
+      added_at_unix_seconds: 1_700_000_000,
+      manages_from_unix_seconds: 1_700_000_000,
+      synced: false,
+      ...more,
+    });
+    replies["/api/v1/subject/passkeys"] = {
+      passkeys: [
+        passkey("passkey-1", "Phone"),
+        passkey("passkey-2", "Laptop"),
+        passkey("passkey-3", "Tablet", { removal_effective_at_unix_seconds: 1_900_000_000 }),
+      ],
+    };
+    render(<MeApp />);
+    await screen.findByText("Signed in");
+    openTab("Memberships & Claim Link");
+    await screen.findByText("Phone");
+    if (name === "Create passkey") type("Name of the new passkey", "Watch");
+    const mark = screen.getByRole("button", { name }).getAttribute("data-agent-confirm");
+    expect(mark).toMatch(says);
+    const asked = await agentPresses(name);
+    expect(asked.text).toContain(mark);
+    expect(asked.path).toBe(`/api/v1/subject/${path}`);
+    asked.answer("Cancel");
+    expect(writes).toEqual([]);
+  });
+
   it("me and operator: stay up while an id cannot be encoded", async () => {
     replies["/operator/session"] = { csrf_token: "csrf" };
     render(<MeApp />);
@@ -239,7 +321,7 @@ describe("other surfaces", () => {
     render(<OperatorApp />);
     await screen.findByText("Session active");
     openTab("Identity & Recovery");
-    type("Subject / membership handle", "\ud800");
+    type("Canonical person ID", "\ud800");
     type("Proposal ID", "\ud800");
     expect(screen.getByLabelText("Proposal ID")).toBeTruthy();
   });
