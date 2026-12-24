@@ -25,18 +25,18 @@ NAMED_TEST_GATES = (
     "scripts/production-consumer/check-observability.sh",
     "scripts/production-consumer/check-documented-examples.sh",
 )
-NAME = re.compile(r"\b[a-z]\w*\b")
+NAME = re.compile(r"\b[a-z]\w*(?:::\w+)*\b")
 RUN_NAMED_TEST = re.compile(
     r'run-named-test\.sh"?\s+([\w-]+)\s+(?:(lib)|(bin|test)\s+([\w-]+))\s+([\w:]+)'
 )
 # A list of names: `for required_test in a b; do`, `tests=(a b)` or `required_tests="$x a b"`.
 NAME_LISTS = (
-    re.compile(r"\bfor required_test in ([\w\s]+?); do"),
-    re.compile(r"^\s*(?:required_)?tests\+?=\(([\w\s]+)\)$", re.MULTILINE),
-    re.compile(r'^\s*(?:required_)?tests="(?:\$\w+\s)?([\w\s]+)"$', re.MULTILINE),
-    re.compile(r'\bgrep -Eq "test (\w+)\('),
+    re.compile(r"\bfor required_test in ([\w:\s]+?); do"),
+    re.compile(r"^\s*(?:required_)?tests\+?=\(([\w:\s]+)\)$", re.MULTILINE),
+    re.compile(r'^\s*(?:required_)?tests="(?:\$\w+\s)?([\w:\s]+)"$', re.MULTILINE),
+    re.compile(r'\bgrep -Eq "test ([\w:]+)\('),
 )
-FILTERED_TEST = re.compile(r"\bcargo test [^\n]*--lib (\w+)")
+FILTERED_TEST = re.compile(r"\bcargo test [^\n]*--lib ([\w:]+)")
 REPOSITORY_PATH = re.compile(
     r"(?<![\w/.-])(?:scripts|engine|deploy|operations|docs|knowledge|api|web|sdk|gates|audit"
     r"|readiness-evidence|skills|\.github|\.cargo)/[\w./-]*\w\.\w+"
@@ -46,24 +46,29 @@ REPOSITORY_PATH = re.compile(
 def names_in_shell(text: str, tests: list[RustTest]) -> list[tuple[str, bool]]:
     """Every (test name, exists) that a shell gate requires."""
     text = re.sub(r"\\\n", " ", text)
-    known = {test.name.rsplit("::", 1)[-1] for test in tests}
+
+    def unique(matches: list[RustTest]) -> bool:
+        return len(matches) == 1 and not matches[0].ignored
+
+    # An unqualified list entry may name a test in any crate or target. Keep
+    # duplicates, even if they have identical paths in two test binaries.
     found = [
-        (name, name in known)
+        (name, unique([test for test in tests if f"::{test.name}".endswith(f"::{name}")]))
         for pattern in NAME_LISTS
         for body in pattern.findall(text)
         for name in NAME.findall(body)
     ]
     for package, lib, kind, target, name in RUN_NAMED_TEST.findall(text):
-        exists = any(
-            test.package == package
+        exists = unique([
+            test for test in tests
+            if test.package == package
             and test.kind == (lib or kind)
             and (lib or test.target == target)
             and test.name == name
-            for test in tests
-        )
+        ])
         found.append((f"{package} {lib or f'{kind} {target}'} {name}", exists))
     for part in FILTERED_TEST.findall(text):
-        found.append((part, any(part in test.name for test in tests)))
+        found.append((part, unique([test for test in tests if test.kind == "lib" and part in test.name])))
     return found
 
 
@@ -115,7 +120,7 @@ def main() -> int:
         if name.endswith((".sh", ".yml")):
             named = names_in_shell(text, tests)
             checked += len(named)
-            errors += [f"{name}: no test {test}" for test, exists in named if not exists]
+            errors += [f"{name}: missing, ambiguous or ignored test {test}" for test, exists in named if not exists]
             if name in NAMED_TEST_GATES and not named:
                 errors.append(f"{name}: names no test; this check can no longer read its list")
         if path.name.startswith("test_"):

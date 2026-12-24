@@ -59,6 +59,20 @@ class ShellNameTests(unittest.TestCase):
             self.assertEqual(self.missing(template.format("present")), [])
             self.assertEqual(self.missing(template.format("absent")), ["absent"])
 
+    def test_list_entries_identify_one_runnable_test(self):
+        tests = self.TESTS + [
+            RustTest("demo", "lib", "demo", "other::present", False),
+            RustTest("demo", "lib", "demo", "tests::skipped", True),
+        ]
+        self.assertEqual(
+            names_in_shell("tests=(present skipped other::present)", tests),
+            [("present", False), ("skipped", False), ("other::present", True)],
+        )
+        tests.append(RustTest("other", "lib", "other", "other::present", False))
+        self.assertEqual(names_in_shell("tests=(other::present)", tests), [("other::present", False)])
+        self.assertEqual(names_in_shell("run-named-test.sh demo lib other::present", tests),
+                         [("demo lib other::present", True)])
+
     def test_a_named_test_needs_its_exact_package_target_and_path(self):
         run = '"$DIR/run-named-test.sh" '
         self.assertEqual(self.missing(run + "demo lib \\\n    tests::present"), [])
