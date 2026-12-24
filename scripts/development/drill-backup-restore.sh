@@ -290,8 +290,15 @@ t03_output=$(tool $backup_cmd 2>&1) || { printf '%s\n' "$t03_output" >&2; refuse
 count_after=$(pg "select count(*) from public.drill_writes")
 t03_id=$(awk '/^DEVELOPMENT_BACKUP_OK/ {print $2}' <<<"$t03_output")
 [[ -n $t03_id ]] || refuse "T03 backup printed no backup id"
-t03_manifest=$backup_dir/$t03_id.manifest.json
-t03_cipher=$backup_dir/$t03_id.dump.age
+# Only the tools container can read the private backup files. The host rehearsal
+# needs both, so stream them into private copies owned by the drill user.
+t03_manifest=$scratch/$t03_id.manifest.json
+t03_cipher=$scratch/$t03_id.dump.age
+(
+    umask 077
+    tool cat "$backup_dir/$t03_id.manifest.json" >"$t03_manifest"
+    tool cat "$backup_dir/$t03_id.dump.age" >"$t03_cipher"
+)
 manifest_count=$(jq -r '.source.row_counts.drill_writes' "$t03_manifest")
 [[ $manifest_count =~ ^[0-9]+$ ]] || refuse "manifest lacks drill_writes count"
 (( count_before <= manifest_count && manifest_count < count_after )) \
