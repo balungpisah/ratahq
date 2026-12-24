@@ -330,7 +330,20 @@ impl RestoredRegisterView<'_> {
                 ));
             }
         }
+        let mut ids = BTreeSet::new();
         for (case, merge) in self.merges {
+            if merge.merge_id.len() != 64
+                || !merge
+                    .merge_id
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+                || merge.merge_id.bytes().all(|b| b == b'0')
+                || !ids.insert(&merge.merge_id)
+            {
+                return Self::refuse_restore(format!(
+                    "invalid or repeated merge identifier for {case}"
+                ));
+            }
             if &merge.case != case {
                 return Self::refuse_restore(format!(
                     "merge record filed under {case} carries case {}",

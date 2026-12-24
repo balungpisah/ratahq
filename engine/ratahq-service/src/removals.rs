@@ -45,7 +45,7 @@ use crate::{
     authority_integrity::RemovalsKey, error::ServiceError, evidence_persistence::StoredErasure,
 };
 
-pub const REMOVALS_LIST_SCHEMA: &str = "ratahq-removals-list/3";
+pub const REMOVALS_LIST_SCHEMA: &str = "ratahq-removals-list/4";
 const HEADER_DOMAIN: &str = "ratahq:removals-list:header:v1";
 const LINE_DOMAIN: &str = "ratahq:removals-list:line:v1";
 const PERSON_DOMAIN: &str = "ratahq:removals-list:person:v1";
@@ -309,12 +309,8 @@ impl RemovalsList {
 
     pub(crate) fn merge_tag(&self, merge: &ratahq_identity::MergeRecord) -> String {
         encode_hex(&self.key.tag(&signing_message(
-            "ratahq:removals-list:merge:v1",
-            [
-                merge.case.as_str().as_bytes(),
-                merge.continuing.as_str().as_bytes(),
-                merge.duplicate.as_str().as_bytes(),
-            ],
+            "ratahq:removals-list:merge:v2",
+            [merge.merge_id.as_bytes()],
         )))
     }
 

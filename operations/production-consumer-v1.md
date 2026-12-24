@@ -824,10 +824,12 @@ departure and every erasure. At each start, before the service answers anybody, 
 the database lacks. `seed` and the offline commands that write do the same before they write.
 Without a list the service does not start.
 
-The file format is `ratahq-removals-list/3`. Older files are refused. Keep the matching
+The file format is `ratahq-removals-list/4`. Older files are refused. Keep the matching
 database and list together when rolling back. Never replace an existing list with an
 empty one. Each earlier membership in a departure records the merges that connect it
-to the membership left. A split adds an authenticated entry cancelling that connection.
+to the membership left. Each tag identifies one application of a merge. Approving
+the same case again after a restore creates a fresh tag and keeps the old cancellation.
+A split adds an authenticated entry cancelling that connection.
 The service checks all repairs before replaying any departure, including repairs
 committed to the database just before an interrupted append. It then appends any
 missing repairs. An independent departure by the other person still applies.

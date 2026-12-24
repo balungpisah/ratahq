@@ -60,6 +60,8 @@ pub struct MergedBinding {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct MergeRecord {
+    /// Fresh for each application, even if a restored database reuses the case.
+    pub merge_id: String,
     pub case: ResolutionCaseId,
     pub continuing: SubjectId,
     pub duplicate: SubjectId,
@@ -133,7 +135,7 @@ pub struct DualControlApproval<'a> {
 impl IdentityRegister {
     /// Journal that a second, distinct adjudicator approved a frozen dual-control proposal.
     ///
-    /// The owning service calls this in the same command as the [`Self::merge_persons`] or
+    /// The owning service calls this in the same command as the [`Self::merge_persons_with_id`] or
     /// [`Self::split_merge`] it authorizes, so a refusal of either rolls both back. The
     /// approver is the capability's actor; this crate cannot authenticate either party, so
     /// the distinctness of proposer and approver is the owning service's obligation, and it is
@@ -181,16 +183,28 @@ impl IdentityRegister {
         })
     }
 
+    #[cfg(test)]
+    pub fn merge_persons(
+        &mut self,
+        cap: &RoleCapability,
+        authorization: MergeAuthorization,
+    ) -> Result<MergeRecord, IdentityError> {
+        let mut id = [0; 32];
+        id[..8].copy_from_slice(&self.next_sequence.to_be_bytes());
+        self.merge_persons_with_id(cap, authorization, id)
+    }
+
     /// Merge two canonical records adjudicated to be one actual human.
     ///
     /// A merge is a case disposition: the duplicate must have an open resolution case with
     /// exactly this identifier. Nothing is bulk copied — each membership and binding moves
     /// through an individually authorized, conflict-checked transition, and the complete
     /// before/after manifest is retained as a [`MergeRecord`] so the merge is repairable.
-    pub fn merge_persons(
+    pub fn merge_persons_with_id(
         &mut self,
         cap: &RoleCapability,
         authorization: MergeAuthorization,
+        random_id: [u8; 32],
     ) -> Result<MergeRecord, IdentityError> {
         self.preflighted(|register| {
             // All-or-nothing. The merge threads many individually authorized transitions together;
@@ -198,7 +212,7 @@ impl IdentityRegister {
             // conflict). Applying to a working clone and committing only on full success guarantees
             // that a refusal partway through mutates nothing, rather than leaving a membership
             // superseded and its pair reservation dropped with no MergeRecord to repair from.
-            register.transact(|working| working.apply_merge(cap, authorization))
+            register.transact(|working| working.apply_merge(cap, authorization, random_id))
         })
     }
 
@@ -206,6 +220,7 @@ impl IdentityRegister {
         &mut self,
         cap: &RoleCapability,
         authorization: MergeAuthorization,
+        random_id: [u8; 32],
     ) -> Result<MergeRecord, IdentityError> {
         require_capability(cap, &[IdentityActorRole::IdentityAdjudicator], "merge")?;
         let MergeAuthorization {
@@ -436,7 +451,20 @@ impl IdentityRegister {
                 person.resolution = ResolutionState::Settled;
             }
         }
+        let merge_id = hex::encode(random_id);
+        if random_id == [0; 32]
+            || self
+                .merges
+                .unordered_iter()
+                .any(|(_, merge)| merge.merge_id == merge_id)
+        {
+            return Err(IdentityError::MergeCaseRefused {
+                case: case.to_string(),
+                detail: "invalid or repeated merge identifier".to_owned(),
+            });
+        }
         let record = MergeRecord {
+            merge_id,
             case: case.clone(),
             continuing: continuing.clone(),
             duplicate: duplicate.clone(),
