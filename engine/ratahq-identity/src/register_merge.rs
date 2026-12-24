@@ -1187,8 +1187,30 @@ impl IdentityRegister {
                 DependencyFence::NONE,
             )?;
         }
-        self.invitations
-            .retain(|_, invitation| !access.invited.contains(&invitation.membership));
+        let withdrawn: Vec<(String, InvitationRecord)> = self
+            .invitations
+            .sorted_iter()
+            .filter(|(_, invitation)| access.invited.contains(&invitation.membership))
+            .map(|(verifier, invitation)| (verifier.clone(), invitation.clone()))
+            .collect();
+        for (verifier, invitation) in withdrawn {
+            self.invitations.remove(&verifier);
+            let membership = self.memberships.get(&invitation.membership);
+            let refs = EventRefs {
+                subject: membership.map(|membership| membership.subject.clone()),
+                application: Some(invitation.application),
+                tenant: membership.map(|membership| membership.tenant.clone()),
+                membership: Some(invitation.membership),
+                ..EventRefs::default()
+            };
+            self.append(
+                cap,
+                IdentityEventKind::InvitationWithdrawn,
+                refs,
+                "split-withdrew-invitation",
+                DependencyFence::NONE,
+            )?;
+        }
         Ok(())
     }
 
@@ -1918,6 +1940,14 @@ mod tests {
             session(&after, "sub-alice").class(),
             SubjectSessionClass::Ordinary
         );
+        // The withdrawal is journalled, once, for its membership.
+        let withdrawn: Vec<_> = after
+            .events()
+            .iter()
+            .filter(|event| event.kind == IdentityEventKind::InvitationWithdrawn)
+            .map(|event| event.membership.clone())
+            .collect();
+        assert_eq!(withdrawn, vec![Some(membership)]);
     }
 
     #[test]
