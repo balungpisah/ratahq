@@ -81,6 +81,7 @@ export interface GovernanceGate {
 
 /** The parts of an identity proposal this page acts on; it shows the whole answer. */
 interface IdentityProposal {
+  proposal_id?: string;
   payload_digest?: string;
   left_without_sign_in?: string[];
 }
@@ -452,12 +453,24 @@ export function OperatorApp() {
     setExpectedDigest(res.payload_digest ?? "");
   };
 
+  // Only what was read and is still shown can be approved, so nobody misses its warning.
+  const proposalShown =
+    proposalResult !== null &&
+    proposalResult.proposal_id === proposalId.trim() &&
+    proposalResult.payload_digest === expectedDigest.trim() &&
+    PAYLOAD_DIGEST.test(expectedDigest.trim());
+  const approvalHint = !proposalShown
+    ? "Not available yet: read the proposal first. After a change to its type, ID or digest, read it again."
+    : !reasonClass.trim()
+      ? "Not available yet: enter a reason class."
+      : "The proposal shown above can be approved.";
+
   const proposalRequest =
     (decision: "approve" | "refuse"): PrepareRequest =>
     () => {
       const digest = expectedDigest.trim();
-      if (decision === "approve" && !PAYLOAD_DIGEST.test(digest)) {
-        return cannotSend("Read the proposal first: approving needs its payload digest.");
+      if (decision === "approve" && !proposalShown) {
+        return cannotSend("Read the proposal first: only the proposal shown can be approved.");
       }
       const separated = proposalResult?.left_without_sign_in ?? [];
       const notice =
@@ -966,21 +979,27 @@ export function OperatorApp() {
                   ) : null}
                   <Field>
                     <FieldLabel>Expected payload digest</FieldLabel>
-                    <Input value={expectedDigest} onValueChange={setExpectedDigest} />
+                    <Input
+                      value={expectedDigest}
+                      onValueChange={(v) => {
+                        setProposalResult(null);
+                        setExpectedDigest(v);
+                      }}
+                    />
                     <FieldDescription>
-                      Required to approve. Filled in from the proposal you read.
+                      Filled in from the proposal you read. After a change, read the proposal again.
                     </FieldDescription>
                   </Field>
+                  <p id="approval-hint" className="card-subtitle" role="status">
+                    {approvalHint}
+                  </p>
                   <div className="row">
                     <Button
                       size="sm"
                       variant="primary"
-                      disabled={
-                        busy ||
-                        !proposalId.trim() ||
-                        !reasonClass.trim() ||
-                        !PAYLOAD_DIGEST.test(expectedDigest.trim())
-                      }
+                      focusableWhenDisabled
+                      aria-describedby="approval-hint"
+                      disabled={busy || !proposalShown || !reasonClass.trim()}
                       request={proposalRequest("approve")}
                     >
                       Approve proposal

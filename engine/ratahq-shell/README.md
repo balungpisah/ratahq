@@ -374,9 +374,10 @@ status, and anything else fails closed to `502 upstream-unavailable`. Each write
 the operations ring under the case or proposal id, or `identity-person` for canonicalize and
 compromise. The canonical person id is never journaled, and request logs carry route templates
 only. The console page shows person state to the logged-in operator, because it is an
-adjudicator tool. Compromise has its own confirmation dialog. Approve, withdraw and refuse send
-the `payload_digest` from the last proposal read as `expected_payload_digest` unless it is
-cleared.
+adjudicator tool. Compromise has its own confirmation dialog. Approve and refuse send the
+`payload_digest` from the last proposal read as `expected_payload_digest`. The page approves only
+the proposal it has read and still shows; after a change to its type, id or digest it must be read
+again.
 
 One console holds one adjudicator credential. Dual control (merge and split) therefore needs two
 operators, each on their own shell instance with their own adjudicator credential: one proposes,

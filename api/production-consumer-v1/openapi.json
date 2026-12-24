@@ -2000,7 +2000,7 @@
     "/management/identity/split-proposals/{proposal_id}/approve": {
       "post": {
         "operationId": "approveSplitProposal",
-        "description": "Identity adjudicator only. A second, distinct, enabled adjudicator applies the exact frozen payload. Self-approval, expiry, a closed proposal, a revoked proposer, a mismatched expected_payload_digest (409 identity-proposal-digest-mismatch), or a register refusal of a changed precondition is refused; a refused approval leaves the proposal pending.",
+        "description": "Identity adjudicator only. A second, distinct, enabled adjudicator applies the exact frozen payload. Self-approval, expiry, a closed proposal, a revoked proposer, a mismatched expected_payload_digest (409 identity-proposal-digest-mismatch), or a register refusal of a changed precondition is refused; a refused approval leaves the proposal pending. A client must show the people named in left_without_sign_in to the approver before it approves.",
         "security": [
           {
             "workloadBearer": []

@@ -4,6 +4,7 @@ import { OperatorApp } from "../surfaces/operator/OperatorApp";
 
 const DIGEST = `sha256:${"a".repeat(64)}`;
 const PROPOSAL = "b".repeat(64);
+const OTHER = "e".repeat(64);
 const CLIENT = {
   client_id: "client-one",
   application_id: "app-alpha",
@@ -28,6 +29,10 @@ const REPLIES: Record<string, unknown> = {
     ],
   },
   [`/operator/identity/merge-proposals/${PROPOSAL}`]: {
+    proposal_id: PROPOSAL,
+    payload_digest: DIGEST,
+  },
+  [`/operator/identity/merge-proposals/${OTHER}`]: {
     proposal_id: PROPOSAL,
     payload_digest: DIGEST,
   },
@@ -77,19 +82,29 @@ async function choose(label: string, option: string) {
 }
 
 describe("identity decisions", () => {
-  it("cannot approve a proposal without the digest of the evidence that was read", async () => {
+  const approvalHint = () =>
+    document.getElementById(button("Approve proposal").getAttribute("aria-describedby") ?? "")
+      ?.textContent;
+
+  it("approves a proposal only after it was read", async () => {
     await openTab("Identity & Recovery");
     type("Reason class", "same-human-evidence");
     type("Proposal ID", PROPOSAL);
-    expect(isDisabled("Approve proposal")).toBe(true);
-    press("Approve proposal");
-    type("Expected payload digest", "sha256:short");
-    expect(isDisabled("Approve proposal")).toBe(true);
-    press("Approve proposal");
+    // Neither without a digest nor with the right one from elsewhere.
+    for (const digest of ["", DIGEST]) {
+      type("Expected payload digest", digest);
+      expect(isDisabled("Approve proposal")).toBe(true);
+      expect(approvalHint()).toContain("read the proposal first");
+      press("Approve proposal");
+    }
+    // It can still be reached with the keyboard, which reads out why.
+    button("Approve proposal").focus();
+    expect(document.activeElement).toBe(button("Approve proposal"));
     expect(writes).toEqual([]);
 
     press("Read proposal");
     await waitFor(() => expect(isDisabled("Approve proposal")).toBe(false));
+    expect(approvalHint()).toContain("can be approved");
     expect(button("Approve proposal").getAttribute("data-agent-confirm")).toContain(PROPOSAL);
     press("Approve proposal");
     await waitFor(() => expect(writes).toHaveLength(1));
@@ -97,6 +112,33 @@ describe("identity decisions", () => {
       path: `/operator/identity/merge-proposals/${PROPOSAL}/approve`,
       body: { reason_class: "same-human-evidence", expected_payload_digest: DIGEST },
     });
+  });
+
+  it("needs the proposal read again after its digest changed", async () => {
+    await openTab("Identity & Recovery");
+    type("Reason class", "same-human-evidence");
+    type("Proposal ID", PROPOSAL);
+    press("Read proposal");
+    await waitFor(() => expect(isDisabled("Approve proposal")).toBe(false));
+    // Putting the same digest back is not reading it.
+    for (const digest of [`sha256:${"d".repeat(64)}`, DIGEST]) {
+      type("Expected payload digest", digest);
+      expect(isDisabled("Approve proposal")).toBe(true);
+      expect(approvalHint()).toContain("read it again");
+      press("Approve proposal");
+    }
+    expect(writes).toEqual([]);
+    press("Read proposal");
+    await waitFor(() => expect(isDisabled("Approve proposal")).toBe(false));
+  });
+
+  it("does not approve when the answer names another proposal", async () => {
+    await openTab("Identity & Recovery");
+    type("Reason class", "same-human-evidence");
+    type("Proposal ID", OTHER);
+    press("Read proposal");
+    await screen.findByText(new RegExp(PROPOSAL));
+    expect(isDisabled("Approve proposal")).toBe(true);
   });
 
   it("forgets the digest when another proposal is named", async () => {
