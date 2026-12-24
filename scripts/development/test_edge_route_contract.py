@@ -21,6 +21,21 @@ class ProxyTests(unittest.TestCase):
             with self.subTest(proxy=bad), self.assertRaises(EDGE["Refused"]):
                 EDGE["proxy_rules"](valid + bad, "ratahq:8791")
 
+    def test_keepalive_among_other_http_options(self):
+        def rules(value):
+            site = (
+                "handle /path {\n reverse_proxy ratahq:8791 {\n transport http {\n"
+                f" dial_timeout 3s\n keepalive {value}\n versions 1.1\n }}\n }}\n}}"
+            )
+            return EDGE["proxy_rules"](site, "ratahq:8791")
+
+        for value in ("off", "8s", "9.5s", "9999ms", "9s999ms", "1us"):
+            with self.subTest(value=value):
+                self.assertEqual(len(rules(value)), 1)
+        for value in ("", "0s", "-1s", "on", "10s", "10000ms", "9s1000ms", "8s\n keepalive 11s"):
+            with self.subTest(value=value), self.assertRaises(EDGE["Refused"]):
+                rules(value)
+
 
 class RouterTests(unittest.TestCase):
     def test_unknown_compositions_are_refused(self):

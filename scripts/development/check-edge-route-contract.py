@@ -22,6 +22,7 @@ import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from decimal import Decimal
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -271,6 +272,23 @@ def request_cases(routes: list[tuple[str, str]] | tuple) -> list[tuple[str, str,
     ]
 
 
+def keepalive_ns(value: str) -> int:
+    """Caddy duration components, each truncated to whole nanoseconds."""
+    units = {
+        "ns": 1, "us": 1000, "µs": 1000, "μs": 1000, "ms": 10**6,
+        "s": 10**9, "m": 60 * 10**9, "h": 3600 * 10**9, "d": 86400 * 10**9,
+    }
+    total = 0
+    rest = value.removeprefix("+")
+    while rest:
+        part = re.match(r"([0-9]+(?:\.[0-9]*)?|\.[0-9]+)(ns|us|µs|μs|ms|s|m|h|d)", rest)
+        if not part:
+            fail(f"invalid upstream keepalive {value!r}")
+        total += int(Decimal(part[1]) * units[part[2]])
+        rest = rest[part.end():]
+    return total
+
+
 def proxy_rules(inner: str, upstream: str) -> list[tuple[set[str], re.Pattern[str]]]:
     """Read this Caddyfile's explicit method/path matchers, not prose or script needles."""
     # All sites use the shorter API deadline, including the shell proxies.
@@ -280,18 +298,26 @@ def proxy_rules(inner: str, upstream: str) -> list[tuple[set[str], re.Pattern[st
         fail("cannot determine API header timeout")
 
     def checked_proxy(match: re.Match[str]) -> str:
-        if int(match[2]) >= int(deadline[1]):
-            fail(f"upstream keepalive must be below {deadline[1]}s")
+        # Other HTTP options (including keepalive_interval) do not set the idle
+        # deadline. Leave their syntax to Caddy in the disposable traversal.
+        options = [line.split() for line in match[2].splitlines()]
+        idle = [words[1:] for words in options if words and words[0] == "keepalive"]
+        if len(idle) != 1 or len(idle[0]) != 1:
+            fail("each HTTP transport requires exactly one explicit keepalive value")
+        value = idle[0][0]
+        if value != "off" and not 0 < keepalive_ns(value) < int(deadline[1]) * 10**9:
+            fail(f"upstream keepalive must be off or positive and below {deadline[1]}s")
         return f"reverse_proxy {match[1]}"
 
+    expected = len(re.findall(r"\breverse_proxy\b", inner))
     inner, count = re.subn(
         r"(?m)^[ \t]*reverse_proxy[ \t]+(\S+)[ \t]+\{\s*"
-        r"transport\s+http\s+\{\s*keepalive\s+([1-9][0-9]*)s\s*\}\s*\}[ \t]*$",
+        r"transport\s+http\s+\{([^{}]*)\}\s*\}[ \t]*$",
         checked_proxy,
         inner,
     )
-    if count != len(re.findall(r"\breverse_proxy\b", inner)):
-        fail("each reverse_proxy requires an explicit HTTP keepalive in seconds")
+    if count != expected:
+        fail("each reverse_proxy requires an explicit HTTP transport with keepalive")
     matchers = dict(re.findall(r"(?m)^\s*@(\w+)\s*\{([^{}]*)\}", inner))
     rules = []
     handles = re.findall(r"handle(?:\s+([^\s{]+))?\s*\{([^{}]*)\}", inner)
