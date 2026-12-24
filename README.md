@@ -27,6 +27,8 @@ Key distinctions:
   If you lose your passkey device, use a saved recovery code on `/me` to start recovery.
   A code opens a read-only session. An adjudicator can complete recovery after the
   72-hour waiting period if nobody objects. Completion ends all your old passkeys.
+  There is no time limit to add a replacement. Once you add it, the option
+  to confirm a new passkey by signing in ends.
   Sign in to RataHQ again, choose **Sign in to add a new passkey**, then name and
   create it on your device. Use that passkey to add another on a second device.
 

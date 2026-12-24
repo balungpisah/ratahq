@@ -117,6 +117,7 @@ The planned recovery rule is now implemented. Completing a code recovery ends
 all the person's old passkeys in the same decision. They still work according
 to their normal rules while the review is pending or if the person objects.
 A recovery code never confirms a new passkey. The person signs in to RataHQ
-again and confirms one replacement with a fresh sign-in. Further additions
+again and confirms one replacement with a fresh RataHQ sign-in. This permission
+has no time limit and ends when the first new passkey is added. Further additions
 require an existing passkey. An account that has never had a passkey gains
 no permission to add one through recovery.

@@ -85,8 +85,9 @@ impl PasskeyRecord {
     }
 }
 
-/// Every passkey of one person. The set outlives its passkeys: a person with a set has had a
-/// first passkey.
+/// Every passkey of one person. An empty set allows a fresh RataHQ sign-in
+/// to confirm one replacement after recovery. That permission has no time
+/// limit and ends when the first new passkey is added.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PasskeySet {

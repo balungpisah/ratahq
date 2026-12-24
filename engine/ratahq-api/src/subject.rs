@@ -1016,7 +1016,7 @@ pub(crate) async fn begin_step_up<S: Store + 'static>(
 ) -> Result<Response, ApiError> {
     let action = ratahq_identity::StepUpAction::from_token(&request.action).ok_or_else(|| {
         ApiError::MalformedRequest {
-            reason: "action must be leave, link, unlink, recovery-codes, create-grant or cancel-passkey-removal"
+            reason: "action must be leave, link, unlink, recovery-codes, create-grant, add-passkey or cancel-passkey-removal"
                 .to_owned(),
         }
     })?;
