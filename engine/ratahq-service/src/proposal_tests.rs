@@ -159,6 +159,10 @@ fn refusal_code(error: ServiceError) -> &'static str {
 async fn merge_ready<S: ratahq_store::Store>(service: &mut PersistedService<S>, first: &str) {
     provision(service, "alice").await;
     provision(service, "bob").await;
+    open_case(service, first).await;
+}
+
+async fn open_case<S: ratahq_store::Store>(service: &mut PersistedService<S>, first: &str) {
     service
         .open_identity_resolution_case(
             first,
@@ -1642,6 +1646,10 @@ async fn no_client_may_take_a_key_an_adjudicator_currently_holds() {
 }
 
 const LOGIN_ROUTE: &str = "primary";
+/// A second route of the same application, not RataHQ-level: an invitation takes no
+/// RataHQ-level login.
+const INVITED_ROUTE: &str = "product";
+const INVITED: &str = "sub-invited";
 const LOGIN_NONCE: &str = "nonce-0123456789abcdef";
 const LOGIN_SEED: u8 = 77;
 
@@ -1679,10 +1687,15 @@ fn id_token(sub: &str) -> String {
 }
 
 fn login(identity: &IdentityRegister, sub: &str) -> ratahq_identity::VerifiedProviderLogin {
+    let route = if sub == INVITED {
+        INVITED_ROUTE
+    } else {
+        LOGIN_ROUTE
+    };
     identity
         .verify_provider_login(
             &consumer_application(),
-            &ratahq_identity::domain::ProviderRouteId::new(LOGIN_ROUTE).unwrap(),
+            &ratahq_identity::domain::ProviderRouteId::new(route).unwrap(),
             &id_token(sub),
             &ratahq_identity::LoginExpectation {
                 nonce: LOGIN_NONCE,
@@ -1709,43 +1722,90 @@ fn stepped_up(
     Ok(identity.step_up(session, login(identity, sub), action, NOW - 60, NOW)?)
 }
 
-/// Register the RataHQ-level login route and give alice and bob one sign-in each through it,
-/// by invitation. Two memberships are declared in further applications, for them to claim.
-/// Returns bob's sign-in.
-async fn first_sign_ins<S: ratahq_store::Store>(
+fn login_route(route: &str) -> ratahq_identity::ProviderRouteConfig {
+    use ratahq_identity::domain::{NamespaceScopeKind, NamespaceVersion, ProviderRouteId};
+    ratahq_identity::ProviderRouteConfig {
+        route: ProviderRouteId::new(route).unwrap(),
+        application: consumer_application(),
+        issuer: "https://issuer.example".to_owned(),
+        client_id: "client-1".to_owned(),
+        redirect_uri: "https://app.example/me/callback".to_owned(),
+        authorization_endpoint: "https://issuer.example/authorize".to_owned(),
+        token_endpoint: "https://issuer.example/token".to_owned(),
+        namespace_scope_kind: NamespaceScopeKind::Application,
+        namespace_version: NamespaceVersion::new("v1").unwrap(),
+        keys: vec![ratahq_identity::PinnedKey::Okp {
+            kid: "login-key".to_owned(),
+            crv: "Ed25519".to_owned(),
+            x: base64url(signing_key(LOGIN_SEED).verifying_key().as_bytes()),
+        }],
+    }
+}
+
+/// `who` signs up through the RataHQ-level route. Returns the sign-in.
+fn sign_up(
+    owner: &mut RataHqService,
+    who: &str,
+    sub: &str,
+) -> Result<ratahq_identity::domain::BindingId, ServiceError> {
+    let grant = |role| owner.bootstrap.grant(role, test_actor());
+    let provisioner = grant(IdentityActorRole::IdentityProvisioner)?;
+    let policy = grant(IdentityActorRole::ConstitutionalPolicyAuthority)?;
+    let adjudicator = grant(IdentityActorRole::IdentityAdjudicator)?;
+    let subject = SubjectId::new(who).unwrap();
+    let login = login(owner.identity(), sub);
+    let identity = owner.touch_identity();
+    let signed_up = identity.create_or_bind_from_login(
+        login,
+        NOW,
+        ratahq_identity::CreationRoute::Oauth,
+        ratahq_identity::CeremonyBranch::CreateProvisionalPerson {
+            subject: subject.clone(),
+            participation_epoch: ratahq_identity::domain::ParticipationEpochId::new(format!(
+                "epoch-{who}"
+            ))
+            .unwrap(),
+        },
+    )?;
+    identity.activate_participation_epoch(&policy, &subject)?;
+    identity.canonicalize_person(&adjudicator, &subject, "duplicate-review-complete")?;
+    identity.transition_membership(
+        &provisioner,
+        &signed_up.membership.unwrap(),
+        ratahq_identity::MembershipTransition::Activate,
+        "provisioning-activated",
+    )?;
+    Ok(signed_up.binding.unwrap())
+}
+
+/// Alice and Bob as in [`merge_ready`], each signed up through a RataHQ-level route. Two
+/// memberships are declared in further applications, for them to claim. Returns bob's sign-in.
+async fn signed_up_ready<S: ratahq_store::Store>(
     service: &mut PersistedService<S>,
+    first: &str,
 ) -> ratahq_identity::domain::BindingId {
-    use ratahq_identity::domain::{NamespaceScopeKind, NamespaceVersion, TenantId};
-    service
+    let moved = service
         .commit(|owner| {
-            let tenant = TenantId::new("tenant-management").unwrap();
+            let tenant = ratahq_identity::domain::TenantId::new("tenant-management").unwrap();
             let operator = owner.bootstrap.grant(
                 IdentityActorRole::ConstitutionalPolicyAuthority,
                 test_actor(),
             )?;
-            owner.touch_identity().register_ratahq_core_provider_route(
-                &operator,
-                &tenant,
-                ratahq_identity::ProviderRouteConfig {
-                    route: ratahq_identity::domain::ProviderRouteId::new(LOGIN_ROUTE).unwrap(),
-                    application: consumer_application(),
-                    issuer: "https://issuer.example".to_owned(),
-                    client_id: "client-1".to_owned(),
-                    redirect_uri: "https://app.example/me/callback".to_owned(),
-                    authorization_endpoint: "https://issuer.example/authorize".to_owned(),
-                    token_endpoint: "https://issuer.example/token".to_owned(),
-                    namespace_scope_kind: NamespaceScopeKind::Application,
-                    namespace_version: NamespaceVersion::new("v1").unwrap(),
-                    keys: vec![ratahq_identity::PinnedKey::Okp {
-                        kid: "login-key".to_owned(),
-                        crv: "Ed25519".to_owned(),
-                        x: base64url(signing_key(LOGIN_SEED).verifying_key().as_bytes()),
-                    }],
-                },
-            )?;
             let administrator = owner
                 .bootstrap
                 .grant(IdentityActorRole::TenantAdministrator, test_actor())?;
+            let identity = owner.touch_identity();
+            identity.register_application(
+                &administrator,
+                consumer_application(),
+                tenant.clone(),
+            )?;
+            identity.register_ratahq_core_provider_route(
+                &operator,
+                &tenant,
+                login_route(LOGIN_ROUTE),
+            )?;
+            identity.register_provider_route(&operator, &tenant, login_route(INVITED_ROUTE))?;
             for (index, declared) in DECLARED.into_iter().enumerate() {
                 let application = ratahq_identity::domain::ApplicationId::new(declared).unwrap();
                 let enrolment = owner.bootstrap.grant_enrolment(
@@ -1766,11 +1826,13 @@ async fn first_sign_ins<S: ratahq_store::Store>(
                     .unwrap(),
                 )?;
             }
-            invite(owner, "alice", 1, "sub-alice")?;
-            invite(owner, "bob", 2, "sub-bob")
+            sign_up(owner, "alice", "sub-alice")?;
+            sign_up(owner, "bob", "sub-bob")
         })
         .await
-        .unwrap()
+        .unwrap();
+    open_case(service, first).await;
+    moved
 }
 
 const DECLARED: [&str; 2] = ["application-declared-one", "application-declared-two"];
@@ -1779,24 +1841,19 @@ fn test_actor() -> ratahq_identity::domain::ActorRef {
     ratahq_identity::domain::ActorRef::new("test-operator").unwrap()
 }
 
-/// Invite somebody to `who`'s membership, redeemed with `sub`'s login.
-fn invite(
-    owner: &mut RataHqService,
-    who: &str,
-    seed: u8,
-    sub: &str,
-) -> Result<ratahq_identity::domain::BindingId, ServiceError> {
+/// Invite somebody to alice's membership, who redeems it.
+fn invite(owner: &mut RataHqService) -> Result<ratahq_identity::domain::BindingId, ServiceError> {
     let provisioner = owner
         .bootstrap
         .grant(IdentityActorRole::IdentityProvisioner, test_actor())?;
     let membership = owner
         .identity()
-        .pair_reserving_membership(&SubjectId::new(who).unwrap(), &consumer_application())
+        .pair_reserving_membership(&SubjectId::new("alice").unwrap(), &consumer_application())
         .unwrap()
         .membership_id
         .clone();
-    let secret = ratahq_identity::InvitationSecret::from_csprng_bytes([seed; 32]);
-    let login = login(owner.identity(), sub);
+    let secret = ratahq_identity::InvitationSecret::from_csprng_bytes([1; 32]);
+    let login = login(owner.identity(), INVITED);
     let identity = owner.touch_identity();
     identity.issue_invitation(&provisioner, &membership, &secret, NOW)?;
     Ok(identity
@@ -1954,8 +2011,7 @@ async fn split_ends_moved_access<S: ratahq_store::Store + Clone>(store: S, recov
     let mut service = two_adjudicators(store.clone()).await;
     let first = token(&mut service, FIRST).await;
     let second = token(&mut service, SECOND).await;
-    merge_ready(&mut service, &first).await;
-    let moved = first_sign_ins(&mut service).await;
+    let moved = signed_up_ready(&mut service, &first).await;
     let record = merge_moving(&mut service, &first, &second, &moved).await;
     // The register's own bookkeeping never reaches the response.
     assert!(
@@ -1976,7 +2032,7 @@ async fn split_ends_moved_access<S: ratahq_store::Store + Clone>(store: S, recov
                 StepUpAction::RecoveryCodes,
             )?;
             owner.subject_enroll_recovery_codes(&cap, &codes, NOW)?;
-            let redeemed = invite(owner, "alice", 3, "sub-invited")?;
+            let redeemed = invite(owner)?;
             let claimed = claim(owner, "sub-bob-second", DECLARED[0], NOW)?;
             let membership = owner
                 .identity()
@@ -2033,7 +2089,7 @@ async fn split_ends_moved_access<S: ratahq_store::Store + Clone>(store: S, recov
             signed_in(identity, "sub-bob").is_ok(),
             signed_in(identity, "sub-bob-second").is_ok(),
             identity.binding(&added).unwrap().state == BindingState::Active,
-            signed_in(identity, "sub-invited").is_ok(),
+            signed_in(identity, INVITED).is_ok(),
             identity.binding(&redeemed).unwrap().state == BindingState::Active,
             identity.membership(&claimed).unwrap().state == MembershipState::Active,
             granted(service),
@@ -2100,8 +2156,7 @@ async fn a_split_dates_an_old_merge_by_its_approved_proposal() {
     let mut service = two_adjudicators(InMemoryStore::new()).await;
     let first = token(&mut service, FIRST).await;
     let second = token(&mut service, SECOND).await;
-    merge_ready(&mut service, &first).await;
-    let moved = first_sign_ins(&mut service).await;
+    let moved = signed_up_ready(&mut service, &first).await;
     // Alice's own, from before the merge.
     let codes = recovery_codes(0);
     let own = link_through(&mut service, "sub-alice", "sub-alice-second").await;
