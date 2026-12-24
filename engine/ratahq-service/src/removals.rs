@@ -15,9 +15,12 @@
 //! the whole file. Lines missing at the end cannot be told from a list that never had them;
 //! that is why the newest copy must be used.
 //!
-//! The file holds no names and no account references. A departure is a membership id and a keyed
-//! check over the person it belonged to. An erasure is the signed transition itself, which can
-//! carry the justification its author wrote.
+//! The file holds no names and no account references. A departure is the ids of the memberships
+//! that were one person's relation to one application, each with keyed checks over the subjects it
+//! had. A claim changes the subject of a membership and a merge gives it a successor with another
+//! id, so an older database can hold the relation under any of them. An erasure is the signed
+//! transition itself, which can carry the justification its author wrote; a record never changes
+//! its id or content, so that names it in any older database.
 
 use std::{
     collections::BTreeSet,
@@ -32,7 +35,7 @@ use std::{
 
 use ratahq_canonical::{encode_hex, signing_message};
 use ratahq_engine::OperatorPrincipal;
-use ratahq_identity::{DepartureStage, MembershipRecord};
+use ratahq_identity::{DepartureStage, IdentityRegister, MembershipRecord};
 use ratahq_tenancy::domain::TenantId;
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
@@ -42,7 +45,7 @@ use crate::{
     authority_integrity::RemovalsKey, error::ServiceError, evidence_persistence::StoredErasure,
 };
 
-pub const REMOVALS_LIST_SCHEMA: &str = "ratahq-removals-list/1";
+pub const REMOVALS_LIST_SCHEMA: &str = "ratahq-removals-list/2";
 const HEADER_DOMAIN: &str = "ratahq:removals-list:header:v1";
 const LINE_DOMAIN: &str = "ratahq:removals-list:line:v1";
 const PERSON_DOMAIN: &str = "ratahq:removals-list:person:v1";
@@ -84,10 +87,10 @@ struct Line {
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub(crate) enum Removal {
     Departure {
-        membership_id: String,
-        /// Ids are numbered, so after a restore another person can get the same one. This keyed
-        /// value names the person without revealing who it is.
-        person_check: String,
+        /// The membership that was left.
+        membership: ListedMembership,
+        /// The memberships that were the same relation before it.
+        earlier: Vec<ListedMembership>,
         stage: DepartureStage,
     },
     Erasure {
@@ -96,10 +99,21 @@ pub(crate) enum Removal {
     },
 }
 
+/// One membership of a departure.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ListedMembership {
+    pub(crate) membership_id: String,
+    /// One keyed value for each subject the membership had. Ids are numbered, so a database that
+    /// went on without this list can have given the id to another person; this tells them apart
+    /// without revealing who it is.
+    person_checks: Vec<String>,
+}
+
 /// What makes two entries the same removal.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 enum RemovalId {
-    Departure(String, String, DepartureStage),
+    Departure(String, DepartureStage),
     Erasure(TenantId, String),
 }
 
@@ -107,10 +121,8 @@ impl Removal {
     fn id(&self) -> RemovalId {
         match self {
             Self::Departure {
-                membership_id,
-                person_check,
-                stage,
-            } => RemovalId::Departure(membership_id.clone(), person_check.clone(), *stage),
+                membership, stage, ..
+            } => RemovalId::Departure(membership.membership_id.clone(), *stage),
             Self::Erasure {
                 tenant_id,
                 transition,
@@ -255,26 +267,51 @@ impl RemovalsList {
     /// The entry of one departure.
     pub(crate) fn departure(
         &self,
+        register: &IdentityRegister,
         membership: &MembershipRecord,
         stage: DepartureStage,
     ) -> Removal {
         Removal::Departure {
-            membership_id: membership.membership_id.as_str().to_owned(),
-            person_check: self.person_check(membership),
+            membership: self.listed(membership),
+            earlier: register
+                .earlier_memberships(&membership.membership_id)
+                .into_iter()
+                .map(|earlier| self.listed(earlier))
+                .collect(),
             stage,
         }
     }
 
-    /// The keyed value that ties a membership id to the person who held it.
-    pub(crate) fn person_check(&self, membership: &MembershipRecord) -> String {
-        encode_hex(&self.key.tag(&signing_message(
-            PERSON_DOMAIN,
-            [
-                membership.membership_id.as_str().as_bytes(),
-                membership.application.as_str().as_bytes(),
-                membership.subject.as_str().as_bytes(),
-            ],
-        )))
+    fn listed(&self, membership: &MembershipRecord) -> ListedMembership {
+        ListedMembership {
+            membership_id: membership.membership_id.as_str().to_owned(),
+            person_checks: self.person_checks(membership).collect(),
+        }
+    }
+
+    /// Whether `membership`, which has the id of `listed`, is that membership: they have a
+    /// subject in common.
+    pub(crate) fn is_listed(
+        &self,
+        listed: &ListedMembership,
+        membership: &MembershipRecord,
+    ) -> bool {
+        self.person_checks(membership)
+            .any(|check| listed.person_checks.contains(&check))
+    }
+
+    /// The keyed values that tie a membership id to each subject it had.
+    fn person_checks(&self, membership: &MembershipRecord) -> impl Iterator<Item = String> {
+        membership.subjects().map(|subject| {
+            encode_hex(&self.key.tag(&signing_message(
+                PERSON_DOMAIN,
+                [
+                    membership.membership_id.as_str().as_bytes(),
+                    membership.application.as_str().as_bytes(),
+                    subject.as_str().as_bytes(),
+                ],
+            )))
+        })
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
@@ -435,8 +472,11 @@ pub struct RemovalsSettled {
     /// Departures and erasures the database lacked and now has.
     pub departures_applied: u64,
     pub erasures_applied: u64,
-    /// Removals of a membership or record this database never had, or holds as somebody else's.
+    /// Removals of a membership or record this database does not hold.
     pub not_present: u64,
+    /// Erasures of a record whose id this database holds with other content. That is another
+    /// record: platforms choose record ids, and the erased content is not here.
+    pub other_content: u64,
     /// Removals the database had and the list lacked.
     pub appended: u64,
 }
@@ -489,8 +529,11 @@ mod tests {
 
     fn departure(number: u32) -> Removal {
         Removal::Departure {
-            membership_id: format!("mem-{number:012}"),
-            person_check: "00".repeat(32),
+            membership: ListedMembership {
+                membership_id: format!("mem-{number:012}"),
+                person_checks: vec!["00".repeat(32)],
+            },
+            earlier: Vec::new(),
             stage: DepartureStage::Left,
         }
     }

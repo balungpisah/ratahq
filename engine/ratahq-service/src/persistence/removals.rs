@@ -14,7 +14,7 @@ use super::PersistedService;
 use crate::{
     error::ServiceError,
     evidence_intake::evidence_refusal,
-    evidence_persistence::EvidencePersistenceError,
+    evidence_persistence::{EvidencePersistenceError, ReappliedErasure},
     removals::{Removal, RemovalsList, RemovalsSettled},
 };
 
@@ -66,29 +66,41 @@ impl<S: Store + 'static> PersistedService<S> {
         let mut erasures = Vec::new();
         // The highest departed id that an older copy of the register would give out again.
         let mut reissuable: Option<MembershipId> = None;
-        for removal in removals {
+        for (index, removal) in removals.into_iter().enumerate() {
             match removal {
                 Removal::Departure {
-                    membership_id,
-                    person_check,
+                    membership,
+                    earlier,
                     stage,
                 } => {
-                    let departed = MembershipId::new(membership_id).ok();
-                    let held = departed
-                        .as_ref()
-                        .and_then(|id| self.service.identity().membership(id))
-                        .filter(|membership| list.person_check(membership) == person_check);
-                    match held {
-                        Some(membership) => {
-                            let furthest = departures
-                                .entry(membership.membership_id.clone())
-                                .or_insert(stage);
+                    let mut present = false;
+                    for listed in std::iter::once(&membership).chain(&earlier) {
+                        let Ok(id) = MembershipId::new(listed.membership_id.clone()) else {
+                            continue;
+                        };
+                        if let Some(held) = self.service.identity().membership(&id) {
+                            // Nothing is written yet. Skipping the entry could let a person
+                            // back in who left; applying it could end somebody else's
+                            // membership.
+                            if !list.is_listed(listed, held) {
+                                return Err(ServiceError::RemovalsRefused {
+                                    detail: format!(
+                                        "line {} is the departure of a membership whose id this \
+                                         database holds for another person, so the list and the \
+                                         database do not belong together",
+                                        index + 2
+                                    ),
+                                });
+                            }
+                            present = true;
+                            let furthest = departures.entry(id.clone()).or_insert(stage);
                             *furthest = (*furthest).max(stage);
                         }
-                        None => settled.not_present += 1,
+                        if self.service.identity().would_reissue(&id) {
+                            reissuable = reissuable.max(Some(id));
+                        }
                     }
-                    reissuable = reissuable
-                        .max(departed.filter(|id| self.service.identity().would_reissue(id)));
+                    settled.not_present += u64::from(!present);
                 }
                 Removal::Erasure {
                     tenant_id,
@@ -120,18 +132,18 @@ impl<S: Store + 'static> PersistedService<S> {
                 .await
                 .map_err(settle_refusal)?
             {
-                Some(true) => settled.erasures_applied += 1,
-                Some(false) => {}
-                None => settled.not_present += 1,
+                ReappliedErasure::Applied => settled.erasures_applied += 1,
+                ReappliedErasure::AlreadyErased => {}
+                ReappliedErasure::NotPresent => settled.not_present += 1,
+                ReappliedErasure::OtherContent => settled.other_content += 1,
             }
         }
 
         let listed_before = list.len();
-        let departures: Vec<_> = self
-            .service
-            .identity()
+        let register = self.service.identity();
+        let departures: Vec<_> = register
             .departures()
-            .map(|(membership, stage)| list.departure(membership, stage))
+            .map(|(membership, stage)| list.departure(register, membership, stage))
             .collect();
         for departure in departures {
             list.append(departure).await?;
@@ -174,13 +186,10 @@ impl<S: Store> PersistedService<S> {
         let Some(list) = &self.removals else {
             return Ok(());
         };
-        let departure = self
-            .service
-            .identity()
-            .membership(membership)
-            .and_then(|membership| {
-                DepartureStage::of(membership).map(|stage| list.departure(membership, stage))
-            });
+        let register = self.service.identity();
+        let departure = register.membership(membership).and_then(|membership| {
+            DepartureStage::of(membership).map(|stage| list.departure(register, membership, stage))
+        });
         if let Some(departure) = departure {
             list.append(departure).await?;
         }

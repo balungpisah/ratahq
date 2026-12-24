@@ -1519,6 +1519,25 @@ struct PersistedTransitionEntry {
     attestation_mac: String,
 }
 
+/// How a transition enters the view: by the rules for a new one, or for one admitted before.
+type ApplyTransition = fn(
+    &mut UnifiedEvidenceLedger,
+    EvidenceLifecycleTransitionWire,
+    u64,
+    SubmissionAuthority,
+) -> Result<LifecycleStatus, EvidenceContractError>;
+
+/// What applying a listed erasure again found.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ReappliedErasure {
+    Applied,
+    AlreadyErased,
+    /// The store has no record with this id.
+    NotPresent,
+    /// The id belongs to a record with other content.
+    OtherContent,
+}
+
 /// A stored erasure as the removals list keeps it: the authenticated transition entry.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(transparent)]
@@ -2682,12 +2701,13 @@ impl<S: EvidenceV2Store> DurableEvidenceLedger<S> {
             submission.provenance,
             AdmittedUnder::of(signer),
             now,
+            UnifiedEvidenceLedger::apply_transition_under,
         )
         .await
         .map(|status| (status, DeliveryOutcome::Accepted, Some(now)))
     }
 
-    /// Apply one authenticated transition at `now` and store it.
+    /// Apply one authenticated transition at `now` with `apply` and store it.
     async fn store_transition(
         &mut self,
         wire: EvidenceLifecycleTransitionWire,
@@ -2695,6 +2715,7 @@ impl<S: EvidenceV2Store> DurableEvidenceLedger<S> {
         provenance: EvidenceProvenance,
         admitted_under: AdmittedUnder,
         now: u64,
+        apply: ApplyTransition,
     ) -> Result<LifecycleStatus, EvidencePersistenceError> {
         let state = self.view.record_state(&wire.content.target).ok_or(
             EvidencePersistenceError::Contract(EvidenceContractError::UnknownRecord),
@@ -2703,7 +2724,7 @@ impl<S: EvidenceV2Store> DurableEvidenceLedger<S> {
         let application_id = state.application_id.clone();
         let expected_lifecycle_revision = state.lifecycle_revision;
         let mut probe = self.view.clone();
-        let next = probe.apply_transition_under(wire.clone(), now, admitted_under.authority())?;
+        let next = apply(&mut probe, wire.clone(), now, admitted_under.authority())?;
         let resulting_lifecycle_revision = probe
             .lifecycle_revision(&wire.content.target)
             .ok_or(EvidencePersistenceError::LedgerViewDiverged)?;
@@ -2962,12 +2983,11 @@ impl<S: EvidenceV2Store> DurableEvidenceLedger<S> {
 
     /// Apply an erasure again that this ledger, restored from an older backup, no longer has.
     /// The entry must prove itself like a stored row: the service's own MAC and the signature of
-    /// its author. It is stored at its original time. `false` when the ledger does not hold the
-    /// record the erasure names.
+    /// its author. It is stored at its original time.
     pub(crate) async fn reapply_erasure(
         &mut self,
         erasure: &StoredErasure,
-    ) -> Result<bool, EvidencePersistenceError> {
+    ) -> Result<ReappliedErasure, EvidencePersistenceError> {
         self.resync_if_stale().await?;
         let entry = &erasure.0;
         let content = &entry.wire.content;
@@ -2994,11 +3014,11 @@ impl<S: EvidenceV2Store> DurableEvidenceLedger<S> {
             state.content_digest == content.predecessor_digest
                 && state.application_id == entry.application_id
         }) else {
-            return Ok(false);
+            return Ok(ReappliedErasure::OtherContent);
         };
         // Opening the ledger already finished an erasure that was only half done.
         if state.status == LifecycleStatus::Erased {
-            return Ok(true);
+            return Ok(ReappliedErasure::Applied);
         }
         self.store_transition(
             entry.wire.clone(),
@@ -3006,9 +3026,10 @@ impl<S: EvidenceV2Store> DurableEvidenceLedger<S> {
             entry.provenance.clone(),
             entry.admitted_under.clone(),
             entry.ingested_at_unix_seconds,
+            UnifiedEvidenceLedger::apply_admitted_transition,
         )
         .await?;
-        Ok(true)
+        Ok(ReappliedErasure::Applied)
     }
 
     async fn retry_physical_erasure(
@@ -3932,7 +3953,7 @@ fn replay_loaded_rows_sync(
                     "two stored transitions share one delivery identity".to_owned(),
                 ));
             }
-            match view.apply_transition_under(
+            match view.apply_admitted_transition(
                 entry.wire.clone(),
                 entry.ingested_at_unix_seconds,
                 entry.admitted_under.authority(),

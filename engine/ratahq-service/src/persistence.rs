@@ -2611,8 +2611,8 @@ impl<S: Store> PersistedService<S> {
         self.reads.clone()
     }
 
-    #[cfg(test)]
-    pub(crate) fn evidence_intake(&self) -> Arc<crate::evidence_intake::EvidenceIntake<S>> {
+    /// The one path by which this service stores evidence, for the offline commands.
+    pub fn evidence_intake(&self) -> Arc<crate::evidence_intake::EvidenceIntake<S>> {
         Arc::clone(&self.evidence)
     }
 

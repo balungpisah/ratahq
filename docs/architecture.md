@@ -201,8 +201,11 @@ boundaries:
   Dispute and operation single-row reads retain no store-revision fence; their fetched row
   may precede or follow an overlapping write, with current authority checked at release.
 - **Startup**: start-up is the only restore. With `removals_file` configured it also applies
-  every departure and erasure that an older restored database lacks
-  (`ratahq-service/src/removals.rs`). Without the `authority_integrity` secret it
+  every departure and erasure that an older restored database lacks, and so do `seed` and the
+  offline commands that write
+  (`ratahq-service/src/removals.rs`). A departure is recognised in a copy from before a
+  claim or a merge too; when the database holds a listed membership id for another person,
+  start-up refuses. Without the `authority_integrity` secret it
   refuses (`integrity-secret`) before reading the store. It reads the store's start probe, then
   the head (format 11, operator, signature, revision), then the entity and token rows in
   pages: every page must report the verified head's revision; a page at another revision

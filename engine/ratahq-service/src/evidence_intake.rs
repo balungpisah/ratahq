@@ -40,8 +40,8 @@ use crate::{
     evidence_persistence::{
         DurableEvidenceLedger, EvidenceClock, EvidenceKeyRegistry, EvidencePersistenceError,
         EvidenceProvenance, EvidenceSigner, EvidenceSubmission, PersistedRecord,
-        ProtectedContentReference, RecordAuthorityDeclaration, RetentionPolicy, StoredErasure,
-        TransitionSubmission, erasure_is_missing, unlisted_erasures,
+        ProtectedContentReference, ReappliedErasure, RecordAuthorityDeclaration, RetentionPolicy,
+        StoredErasure, TransitionSubmission, erasure_is_missing, unlisted_erasures,
     },
     removals::{Removal, RemovalsList},
 };
@@ -199,19 +199,6 @@ impl<S: EvidenceV2Store> EvidenceIntake<S> {
         let _ = self.removals.set(removals);
     }
 
-    /// Open the removals list at `path` and list every erasure this intake stores in it. The
-    /// served process does this through [`crate::PersistedService::settle_removals`].
-    pub fn open_removals(
-        &self,
-        path: &std::path::Path,
-        operator: &ratahq_engine::OperatorPrincipal,
-        custody: &crate::custody::ServiceCustody,
-    ) -> Result<(), ServiceError> {
-        let (list, _) = RemovalsList::open(path, operator, custody)?;
-        self.list_removals(Arc::new(list));
-        Ok(())
-    }
-
     /// Number of tenant ledger handles currently retained in memory.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn cached_tenant_count(&self) -> usize {
@@ -345,16 +332,15 @@ impl<S: EvidenceV2Store + 'static> EvidenceIntake<S> {
         })
     }
 
-    /// Apply a listed erasure again if this store still holds the record's content. `None` when
-    /// the store does not hold that record.
+    /// Apply a listed erasure again if this store still holds the record's content.
     pub(crate) async fn reapply_erasure(
         &self,
         tenant: &TenantId,
         erasure: &StoredErasure,
-    ) -> Result<Option<bool>, EvidencePersistenceError> {
+    ) -> Result<ReappliedErasure, EvidencePersistenceError> {
         match erasure_is_missing(self.store.as_ref(), tenant, erasure).await? {
-            None => return Ok(None),
-            Some(false) => return Ok(Some(false)),
+            None => return Ok(ReappliedErasure::NotPresent),
+            Some(false) => return Ok(ReappliedErasure::AlreadyErased),
             Some(true) => {}
         }
         let slot = self.slot(tenant);
@@ -364,7 +350,7 @@ impl<S: EvidenceV2Store + 'static> EvidenceIntake<S> {
         if ledger.is_poisoned() {
             *held = HeldLedger::Closed;
         }
-        Ok(applied?.then_some(true))
+        applied
     }
 
     /// The tenant's stored erasures that `listed` does not know.
