@@ -6,7 +6,22 @@ REPO=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
 BUNDLE="$REPO/knowledge"
 GATE_CHECK="$REPO/scripts/check_gate_status.py"
 TEST_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/ratahq-all-gates.XXXXXX")
-trap 'rm -rf -- "$TEST_ROOT"' EXIT HUP INT TERM
+# Each step writes to a file here. A gate that stops shows the file of the step that stopped it.
+finish() {
+    status=$?
+    trap - EXIT
+    if [ "$status" -ne 0 ]; then
+        last=$(ls -t -- "$TEST_ROOT" | head -n 1)
+        printf '%s stopped with exit %s; last step output: %s\n' "$0" "$status" "${last:-none}" >&2
+        [ -z "$last" ] || tail -n 60 -- "$TEST_ROOT/$last" >&2
+    fi
+    rm -rf -- "$TEST_ROOT"
+    exit "$status"
+}
+trap finish EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 cd "$REPO"
 
