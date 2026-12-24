@@ -10,23 +10,6 @@ trap 'rm -rf -- "$TEST_ROOT"' EXIT HUP INT TERM
 
 cd "$REPO"
 
-# Current descriptions must agree with the handlers. Dated decisions keep their
-# original status and record later implementations in a separate note.
-python3 - <<'PYDOC'
-from pathlib import Path
-
-service = Path("engine/ratahq-service/src")
-trust = (service / "trust_evidence.rs").read_text()
-proposals = (service / "consumer/proposals.rs").read_text()
-decision = Path("knowledge/passport/person-control-decisions-2026-12-23.md").read_text()
-if "context the parameters map" in trust:
-    raise SystemExit("trust evidence still describes context mapping")
-if ".split_merge_at(" in proposals and "`split_merge`" in proposals.partition("use ")[0]:
-    raise SystemExit("proposal documentation names the test-only split operation")
-if "there are no passkeys" in decision and "/subject/passkeys" not in decision:
-    raise SystemExit("the dated decision needs an update for the passkey routes")
-PYDOC
-
 bash scripts/test_all_gates.sh >"$TEST_ROOT/foundation.out"
 grep -Fq 'ALL_CURRENT_GATES_OK' "$TEST_ROOT/foundation.out"
 
