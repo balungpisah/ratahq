@@ -39,8 +39,7 @@ use ratahq_store::{
     EvidenceRecordEnvelope, EvidenceTransitionEnvelope, EvidenceV2Store, HistoryScope,
     HistoryTarget, OperationKey, OperationRecord, RegistrationArchiveRecord,
     SealedContinuityRoster, SealedServiceSnapshot, ServiceStateStore, SnapshotRevision, StoreError,
-    StoreEvent, StoredContinuityRoster, StoredEvidenceRecordCoordinate,
-    StoredEvidenceTransitionCoordinate, bytes_sha256,
+    StoreEvent, StoredContinuityRoster, bytes_sha256,
     conformance::support::{self, OperationWrite},
 };
 use ratahq_store_postgres::PostgresStore;
@@ -605,13 +604,6 @@ impl EvidenceV2Store for Witnessed {
         self.store.list_evidence_records(tenant_id).await
     }
 
-    async fn list_evidence_record_coordinates(
-        &self,
-        tenant_id: &str,
-    ) -> Result<Vec<ratahq_store::StoredEvidenceRecordCoordinate>, ratahq_store::StoreError> {
-        self.store.list_evidence_record_coordinates(tenant_id).await
-    }
-
     async fn put_evidence_transition(
         &self,
         envelope: &ratahq_store::EvidenceTransitionEnvelope,
@@ -634,16 +626,6 @@ impl EvidenceV2Store for Witnessed {
         tenant_id: &str,
     ) -> Result<Vec<ratahq_store::StoredEvidenceTransition>, ratahq_store::StoreError> {
         self.store.list_evidence_transitions(tenant_id).await
-    }
-
-    async fn list_evidence_transition_coordinates(
-        &self,
-        tenant_id: &str,
-    ) -> Result<Vec<ratahq_store::StoredEvidenceTransitionCoordinate>, ratahq_store::StoreError>
-    {
-        self.store
-            .list_evidence_transition_coordinates(tenant_id)
-            .await
     }
 
     async fn erase_evidence_record(
@@ -5931,7 +5913,7 @@ async fn remediation_persist_03_transition_cas_is_atomic_against_postgres() {
 }
 
 #[tokio::test]
-async fn evidence_coordinate_listings_match_full_listings_and_fail_closed_against_postgres() {
+async fn evidence_listings_isolate_tenants_and_fail_closed_against_postgres() {
     let harness = required_harness().await;
     let store = &harness.store;
 
@@ -5965,43 +5947,29 @@ async fn evidence_coordinate_listings_match_full_listings_and_fail_closed_agains
         .await
         .unwrap();
 
-    // Payload-free coordinates are exactly the full listing without the bytes, for
-    // available and erased records alike.
     let records = store.list_evidence_records("tenant-1").await.unwrap();
-    let record_coordinates = store
-        .list_evidence_record_coordinates("tenant-1")
-        .await
-        .unwrap();
-    assert_eq!(record_coordinates.len(), 2);
-    assert!(record_coordinates[0].erased && !record_coordinates[1].erased);
-    assert_eq!(
-        record_coordinates,
-        records
-            .iter()
-            .map(StoredEvidenceRecordCoordinate::from)
-            .collect::<Vec<_>>()
-    );
-    let transitions = store.list_evidence_transitions("tenant-1").await.unwrap();
+    assert_eq!(records.len(), 2);
+    assert!(matches!(records[0].payload, EvidencePayload::Erased { .. }));
+    assert!(matches!(
+        records[1].payload,
+        EvidencePayload::Available { .. }
+    ));
     assert_eq!(
         store
-            .list_evidence_transition_coordinates("tenant-1")
+            .list_evidence_transitions("tenant-1")
             .await
-            .unwrap(),
-        transitions
-            .iter()
-            .map(StoredEvidenceTransitionCoordinate::from)
-            .collect::<Vec<_>>()
+            .unwrap()
+            .len(),
+        1
     );
     assert!(
         store
-            .list_evidence_record_coordinates("tenant-2")
+            .list_evidence_records("tenant-2")
             .await
             .unwrap()
             .is_empty()
     );
 
-    // Corrupting available content, tombstone, or transition bytes behind the witness is
-    // refused by the coordinate listings exactly like the full listings.
     for statement in [
         "UPDATE \"{}\".evidence_records SET record_bytes = 'tampered-wire' \
          WHERE record_id = 'event-2'",
@@ -6015,15 +5983,11 @@ async fn evidence_coordinate_listings_match_full_listings_and_fail_closed_agains
             .await
             .unwrap();
         let healthy = statement.contains("'wire-2'");
-        assert_eq!(
-            store.list_evidence_records("tenant-1").await.is_ok(),
-            healthy
-        );
-        let coordinates = store.list_evidence_record_coordinates("tenant-1").await;
+        let listed = store.list_evidence_records("tenant-1").await;
         if healthy {
-            assert_eq!(coordinates.unwrap(), record_coordinates);
+            assert_eq!(listed.unwrap(), records);
         } else {
-            assert!(matches!(coordinates, Err(StoreError::Backend { .. })));
+            assert!(matches!(listed, Err(StoreError::Backend { .. })));
         }
     }
     sqlx::query(AssertSqlSafe(format!(
@@ -6035,10 +5999,6 @@ async fn evidence_coordinate_listings_match_full_listings_and_fail_closed_agains
     .unwrap();
     assert!(matches!(
         store.list_evidence_transitions("tenant-1").await,
-        Err(StoreError::Backend { .. })
-    ));
-    assert!(matches!(
-        store.list_evidence_transition_coordinates("tenant-1").await,
         Err(StoreError::Backend { .. })
     ));
 

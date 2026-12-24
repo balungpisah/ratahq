@@ -8,8 +8,7 @@ use crate::{
     EvidencePutOutcome, EvidenceRecordEnvelope, EvidenceRecordKey, EvidenceRecordPage,
     EvidenceTransitionEnvelope, EvidenceTransitionPage, EvidenceV2Store,
     MAX_EVIDENCE_LIFECYCLE_REVISION, MAX_JOURNAL_PAGE, SealedContinuityRoster, SnapshotRevision,
-    StoreError, StoreEvent, StoredContinuityRoster, StoredEvidenceRecord,
-    StoredEvidenceRecordCoordinate, StoredEvidenceTransition, StoredEvidenceTransitionCoordinate,
+    StoreError, StoreEvent, StoredContinuityRoster, StoredEvidenceRecord, StoredEvidenceTransition,
     TenantJournalRecord, bytes_sha256, check_continuity_roster, check_evidence_delivery_key,
     check_evidence_erasure_request, check_evidence_page_limit, check_evidence_record_envelope,
     check_evidence_record_key, check_evidence_transition_envelope, check_sha256, check_store_key,
@@ -177,21 +176,6 @@ impl EvidenceV2Store for InMemoryStore {
         })?
     }
 
-    async fn list_evidence_record_coordinates(
-        &self,
-        tenant_id: &str,
-    ) -> Result<Vec<StoredEvidenceRecordCoordinate>, StoreError> {
-        crate::check_key(tenant_id, "evidence tenant id")?;
-        self.with_state(|state| {
-            tenant_records(state, tenant_id)
-                .map(|stored| {
-                    verify_evidence_record_digests(stored)?;
-                    Ok(StoredEvidenceRecordCoordinate::from(stored))
-                })
-                .collect()
-        })?
-    }
-
     async fn put_evidence_transition(
         &self,
         envelope: &EvidenceTransitionEnvelope,
@@ -334,21 +318,6 @@ impl EvidenceV2Store for InMemoryStore {
                 .map(|stored| {
                     verify_evidence_transition_digests(stored)?;
                     Ok(stored.clone())
-                })
-                .collect()
-        })?
-    }
-
-    async fn list_evidence_transition_coordinates(
-        &self,
-        tenant_id: &str,
-    ) -> Result<Vec<StoredEvidenceTransitionCoordinate>, StoreError> {
-        crate::check_key(tenant_id, "evidence tenant id")?;
-        self.with_state(|state| {
-            tenant_transitions(state, tenant_id)
-                .map(|stored| {
-                    verify_evidence_transition_digests(stored)?;
-                    Ok(StoredEvidenceTransitionCoordinate::from(stored))
                 })
                 .collect()
         })?
@@ -1137,28 +1106,17 @@ mod tests {
             .await
             .unwrap();
 
-        // Payload-free coordinates are exactly the full listing without the bytes.
-        let records = store.list_evidence_records("tenant-1").await.unwrap();
         assert_eq!(
-            store
-                .list_evidence_record_coordinates("tenant-1")
-                .await
-                .unwrap(),
-            records
-                .iter()
-                .map(StoredEvidenceRecordCoordinate::from)
-                .collect::<Vec<_>>()
+            store.list_evidence_records("tenant-1").await.unwrap().len(),
+            1
         );
-        let transitions = store.list_evidence_transitions("tenant-1").await.unwrap();
         assert_eq!(
             store
-                .list_evidence_transition_coordinates("tenant-1")
+                .list_evidence_transitions("tenant-1")
                 .await
-                .unwrap(),
-            transitions
-                .iter()
-                .map(StoredEvidenceTransitionCoordinate::from)
-                .collect::<Vec<_>>()
+                .unwrap()
+                .len(),
+            1
         );
 
         // Corrupt the record's bytes behind the store's back, leaving its witness intact.
@@ -1199,14 +1157,6 @@ mod tests {
         ));
         assert!(matches!(
             store.list_evidence_transitions("tenant-1").await,
-            Err(StoreError::Backend { .. })
-        ));
-        assert!(matches!(
-            store.list_evidence_record_coordinates("tenant-1").await,
-            Err(StoreError::Backend { .. })
-        ));
-        assert!(matches!(
-            store.list_evidence_transition_coordinates("tenant-1").await,
             Err(StoreError::Backend { .. })
         ));
     }

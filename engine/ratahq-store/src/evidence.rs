@@ -71,8 +71,6 @@ impl EvidenceWitnessMismatch {
 
 /// Judge one stored record from the digests recomputed over whatever payload it holds:
 /// `content_sha256` when it holds content, `tombstone_bytes_sha256` when it holds a tombstone.
-/// Callers that hold the bytes hash them once; PostgreSQL coordinate listings pass digests the
-/// database recomputed without moving the bytes.
 pub fn evidence_record_witness_mismatch(
     record_sha256: &str,
     content_sha256: Option<&str>,
@@ -285,8 +283,6 @@ pub struct StoredEvidenceTransition {
 
 /// The payload-free coordinates of one stored v2 evidence record: identity, delivery
 /// binding, content witness, payload form, tombstone witness, and lifecycle revision.
-/// Listing coordinates verifies payload digests exactly like the full listing, but does
-/// not return the payload bytes, so state-manifest work never moves record content.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StoredEvidenceRecordCoordinate {
     pub tenant_id: String,
@@ -423,15 +419,6 @@ pub trait EvidenceV2Store: Send + Sync {
         tenant_id: &str,
     ) -> impl Future<Output = Result<Vec<StoredEvidenceRecord>, StoreError>> + Send;
 
-    /// List the payload-free coordinates of every stored v2 evidence record in
-    /// `tenant_id`'s partition, ordered by `(record_kind, record_id)`. Reads fail closed
-    /// exactly like [`Self::list_evidence_records`]: every payload digest is re-derived
-    /// inside the store, but no payload bytes are returned.
-    fn list_evidence_record_coordinates(
-        &self,
-        tenant_id: &str,
-    ) -> impl Future<Output = Result<Vec<StoredEvidenceRecordCoordinate>, StoreError>> + Send;
-
     /// Store one v2 evidence lifecycle transition immutably under its `(tenant_id,
     /// transition_id)` identity, binding its delivery identity. The tenant partition is
     /// `envelope.delivery.tenant_id`. Exact duplicate delivery replays are no-ops even
@@ -457,14 +444,6 @@ pub trait EvidenceV2Store: Send + Sync {
         &self,
         tenant_id: &str,
     ) -> impl Future<Output = Result<Vec<StoredEvidenceTransition>, StoreError>> + Send;
-
-    /// List the payload-free coordinates of every stored v2 evidence lifecycle transition in
-    /// `tenant_id`'s partition, ordered by `transition_id`. Reads fail closed exactly like
-    /// [`Self::list_evidence_transitions`], but no transition bytes are returned.
-    fn list_evidence_transition_coordinates(
-        &self,
-        tenant_id: &str,
-    ) -> impl Future<Output = Result<Vec<StoredEvidenceTransitionCoordinate>, StoreError>> + Send;
 
     /// Replace one stored record's content payload with the request's tombstone bytes,
     /// inside `request.tenant_id`'s partition.

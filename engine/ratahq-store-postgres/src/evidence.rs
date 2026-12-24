@@ -12,9 +12,8 @@ use ratahq_store::{
     EvidencePutOutcome, EvidenceRecordEnvelope, EvidenceRecordKey, EvidenceRecordPage,
     EvidenceTransitionEnvelope, EvidenceTransitionPage, EvidenceV2Store,
     MAX_EVIDENCE_LIFECYCLE_REVISION, SealedContinuityRoster, SnapshotRevision, StoreError,
-    StoreEvent, StoredContinuityRoster, StoredEvidenceRecord, StoredEvidenceRecordCoordinate,
-    StoredEvidenceTransition, StoredEvidenceTransitionCoordinate, TenantJournalRecord,
-    bytes_sha256, check_continuity_roster, check_evidence_delivery_key,
+    StoreEvent, StoredContinuityRoster, StoredEvidenceRecord, StoredEvidenceTransition,
+    TenantJournalRecord, bytes_sha256, check_continuity_roster, check_evidence_delivery_key,
     check_evidence_erasure_request, check_evidence_page_limit, check_evidence_record_envelope,
     check_evidence_record_key, check_evidence_transition_envelope, check_sha256, check_store_key,
     evidence_record_witness_mismatch, evidence_transition_witness_mismatch,
@@ -144,79 +143,6 @@ fn evidence_transition_row(
             idempotency_key,
         },
         transition_bytes,
-    })
-}
-
-/// Rebuild one record's payload-free coordinates from a row whose payload digests were
-/// recomputed by PostgreSQL. Fails closed on the same payload-form and digest rules as
-/// `evidence_record_row`, but the payload bytes never leave the database.
-fn evidence_record_coordinate_row(
-    row: &sqlx::postgres::PgRow,
-) -> Result<StoredEvidenceRecordCoordinate, StoreError> {
-    let record_kind: String = row.try_get("record_kind").map_err(read_failed)?;
-    let record_id: String = row.try_get("record_id").map_err(read_failed)?;
-    let tenant_id: String = row.try_get("tenant_id").map_err(read_failed)?;
-    let key_epoch: i64 = row.try_get("key_epoch").map_err(read_failed)?;
-    let idempotency_key: String = row.try_get("idempotency_key").map_err(read_failed)?;
-    let record_sha256: String = row.try_get("record_sha256").map_err(read_failed)?;
-    let record_bytes_sha256: Option<String> =
-        row.try_get("record_bytes_sha256").map_err(read_failed)?;
-    let tombstone_bytes_sha256: Option<String> =
-        row.try_get("tombstone_bytes_sha256").map_err(read_failed)?;
-    let tombstone_sha256: Option<String> = row.try_get("tombstone_sha256").map_err(read_failed)?;
-    let lifecycle_revision: i64 = row.try_get("lifecycle_revision").map_err(read_failed)?;
-    if let Some(mismatch) = evidence_record_witness_mismatch(
-        &record_sha256,
-        record_bytes_sha256.as_deref(),
-        tombstone_bytes_sha256.as_deref(),
-        tombstone_sha256.as_deref(),
-    ) {
-        return Err(mismatch.into_store_error(&format!("{record_kind}/{record_id}")));
-    }
-    let erased = tombstone_sha256.is_some();
-    Ok(StoredEvidenceRecordCoordinate {
-        tenant_id: tenant_id.clone(),
-        record_kind,
-        record_id,
-        record_sha256,
-        delivery: EvidenceDeliveryKey {
-            tenant_id,
-            key_epoch: evidence_epoch_from_row(key_epoch)?,
-            idempotency_key,
-        },
-        erased,
-        lifecycle_revision: evidence_lifecycle_revision_from_row(lifecycle_revision)?,
-        tombstone_sha256,
-    })
-}
-
-fn evidence_transition_coordinate_row(
-    row: &sqlx::postgres::PgRow,
-) -> Result<StoredEvidenceTransitionCoordinate, StoreError> {
-    let transition_id: String = row.try_get("transition_id").map_err(read_failed)?;
-    let target_kind: String = row.try_get("target_kind").map_err(read_failed)?;
-    let target_id: String = row.try_get("target_id").map_err(read_failed)?;
-    let tenant_id: String = row.try_get("tenant_id").map_err(read_failed)?;
-    let key_epoch: i64 = row.try_get("key_epoch").map_err(read_failed)?;
-    let idempotency_key: String = row.try_get("idempotency_key").map_err(read_failed)?;
-    let transition_sha256: String = row.try_get("transition_sha256").map_err(read_failed)?;
-    let recomputed: String = row
-        .try_get("transition_bytes_sha256")
-        .map_err(read_failed)?;
-    if let Some(mismatch) = evidence_transition_witness_mismatch(&transition_sha256, &recomputed) {
-        return Err(mismatch.into_store_error(&transition_id));
-    }
-    Ok(StoredEvidenceTransitionCoordinate {
-        tenant_id: tenant_id.clone(),
-        transition_id,
-        target_kind,
-        target_id,
-        transition_sha256,
-        delivery: EvidenceDeliveryKey {
-            tenant_id,
-            key_epoch: evidence_epoch_from_row(key_epoch)?,
-            idempotency_key,
-        },
     })
 }
 
@@ -389,26 +315,6 @@ impl EvidenceV2Store for PostgresStore {
         .await
         .map_err(read_failed)?;
         rows.iter().map(evidence_record_row).collect()
-    }
-
-    async fn list_evidence_record_coordinates(
-        &self,
-        tenant_id: &str,
-    ) -> Result<Vec<StoredEvidenceRecordCoordinate>, StoreError> {
-        check_store_key(tenant_id, "evidence tenant id")?;
-        let rows = sqlx::query(
-            "SELECT record_kind, record_id, tenant_id, key_epoch, idempotency_key, record_sha256, \
-             'sha256:' || encode(sha256(record_bytes), 'hex') AS record_bytes_sha256, \
-             'sha256:' || encode(sha256(tombstone_bytes), 'hex') AS tombstone_bytes_sha256, \
-             tombstone_sha256, lifecycle_revision \
-             FROM evidence_records WHERE tenant_id = $1 \
-             ORDER BY record_kind, record_id",
-        )
-        .bind(tenant_id)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(read_failed)?;
-        rows.iter().map(evidence_record_coordinate_row).collect()
     }
 
     async fn put_evidence_transition(
@@ -755,26 +661,6 @@ impl EvidenceV2Store for PostgresStore {
         .await
         .map_err(read_failed)?;
         Ok(bound)
-    }
-
-    async fn list_evidence_transition_coordinates(
-        &self,
-        tenant_id: &str,
-    ) -> Result<Vec<StoredEvidenceTransitionCoordinate>, StoreError> {
-        check_store_key(tenant_id, "evidence tenant id")?;
-        let rows = sqlx::query(
-            "SELECT transition_id, target_kind, target_id, tenant_id, key_epoch, \
-             idempotency_key, transition_sha256, \
-             'sha256:' || encode(sha256(transition_bytes), 'hex') AS transition_bytes_sha256 \
-             FROM evidence_transitions WHERE tenant_id = $1 ORDER BY transition_id",
-        )
-        .bind(tenant_id)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(read_failed)?;
-        rows.iter()
-            .map(evidence_transition_coordinate_row)
-            .collect()
     }
 
     async fn list_evidence_deliveries(

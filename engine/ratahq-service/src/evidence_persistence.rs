@@ -5241,22 +5241,6 @@ mod tests {
             Ok(rows)
         }
 
-        async fn list_evidence_record_coordinates(
-            &self,
-            tenant_id: &str,
-        ) -> Result<Vec<ratahq_store::StoredEvidenceRecordCoordinate>, StoreError> {
-            let rows = self.list_evidence_records(tenant_id).await?;
-            Ok(rows.iter().map(Into::into).collect())
-        }
-
-        async fn list_evidence_transition_coordinates(
-            &self,
-            tenant_id: &str,
-        ) -> Result<Vec<ratahq_store::StoredEvidenceTransitionCoordinate>, StoreError> {
-            let rows = self.list_evidence_transitions(tenant_id).await?;
-            Ok(rows.iter().map(Into::into).collect())
-        }
-
         async fn put_evidence_transition(
             &self,
             envelope: &EvidenceTransitionEnvelope,

@@ -25,8 +25,7 @@ use ratahq_store::{
     EvidenceDeliveryKey, EvidenceDeliveryPage, EvidenceErasureRequest, EvidencePutOutcome,
     EvidenceRecordEnvelope, EvidenceRecordKey, EvidenceRecordPage, EvidenceTransitionEnvelope,
     EvidenceTransitionPage, EvidenceV2Store, SealedContinuityRoster, SnapshotRevision, StoreError,
-    StoredContinuityRoster, StoredEvidenceRecord, StoredEvidenceRecordCoordinate,
-    StoredEvidenceTransition, StoredEvidenceTransitionCoordinate, TenantJournalRecord,
+    StoredContinuityRoster, StoredEvidenceRecord, StoredEvidenceTransition, TenantJournalRecord,
 };
 use ratahq_tenancy::domain::TenantId;
 use serde::Serialize;
@@ -616,13 +615,6 @@ impl<S: EvidenceV2Store> EvidenceV2Store for SharedEvidenceStore<S> {
         self.store.list_evidence_records(tenant_id).await
     }
 
-    async fn list_evidence_record_coordinates(
-        &self,
-        tenant_id: &str,
-    ) -> Result<Vec<StoredEvidenceRecordCoordinate>, StoreError> {
-        self.store.list_evidence_record_coordinates(tenant_id).await
-    }
-
     async fn put_evidence_transition(
         &self,
         envelope: &EvidenceTransitionEnvelope,
@@ -651,15 +643,6 @@ impl<S: EvidenceV2Store> EvidenceV2Store for SharedEvidenceStore<S> {
         tenant_id: &str,
     ) -> Result<Vec<StoredEvidenceTransition>, StoreError> {
         self.store.list_evidence_transitions(tenant_id).await
-    }
-
-    async fn list_evidence_transition_coordinates(
-        &self,
-        tenant_id: &str,
-    ) -> Result<Vec<StoredEvidenceTransitionCoordinate>, StoreError> {
-        self.store
-            .list_evidence_transition_coordinates(tenant_id)
-            .await
     }
 
     async fn erase_evidence_record(
