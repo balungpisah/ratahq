@@ -33,6 +33,8 @@ pub(super) struct RegisterIndexes {
     /// Passkey credential id -> its person.
     passkey_holder: CowMap<String, SubjectId>,
     merges_of: CowMap<MembershipId, BTreeSet<ResolutionCaseId>>,
+    /// Past and current merges. Check the duplicate's current disposition before use.
+    duplicates: CowMap<SubjectId, BTreeSet<SubjectId>>,
 }
 
 impl Default for RegisterIndexes {
@@ -51,6 +53,7 @@ impl RegisterIndexes {
             recovery_lookup: CowMap::with_depth(depth),
             passkey_holder: CowMap::with_depth(depth),
             merges_of: CowMap::with_depth(depth),
+            duplicates: CowMap::with_depth(depth),
         }
     }
 
@@ -108,9 +111,13 @@ impl RegisterIndexes {
         self.recovery_lookup.take_dirty();
         self.passkey_holder.take_dirty();
         self.merges_of.take_dirty();
+        self.duplicates.take_dirty();
     }
 
     pub(super) fn record_merge(&mut self, merge: &super::MergeRecord) {
+        self.duplicates
+            .get_or_insert_with(merge.continuing.clone(), BTreeSet::new)
+            .insert(merge.duplicate.clone());
         for entry in &merge.memberships {
             for membership in [Some(&entry.origin_membership), merge_target(&entry.outcome)]
                 .into_iter()
@@ -121,6 +128,10 @@ impl RegisterIndexes {
                     .insert(merge.case.clone());
             }
         }
+    }
+
+    pub(super) fn duplicates_of(&self, continuing: &SubjectId) -> impl Iterator<Item = &SubjectId> {
+        self.duplicates.get(continuing).into_iter().flatten()
     }
 
     pub(super) fn merges_of(
@@ -265,6 +276,7 @@ impl RegisterIndexes {
             || self.recovery_lookup.has_dirty()
             || self.passkey_holder.has_dirty()
             || self.merges_of.has_dirty()
+            || self.duplicates.has_dirty()
     }
 }
 

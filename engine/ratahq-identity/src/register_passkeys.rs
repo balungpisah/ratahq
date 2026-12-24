@@ -511,10 +511,37 @@ impl IdentityRegister {
         }
     }
 
+    /// Follow only current merges. An earlier split may have returned a
+    /// duplicate's pending replacement to a separate account.
+    fn merged_replacements(&self, subject: &SubjectId) -> Vec<SubjectId> {
+        let mut pending = vec![subject.clone()];
+        let mut seen = BTreeSet::from([subject.clone()]);
+        let mut replacements = Vec::new();
+        while let Some(owner) = pending.pop() {
+            for duplicate in self.indexes.duplicates_of(&owner) {
+                if matches!(self.persons.get(duplicate).map(|p| &p.disposition),
+                    Some(PersonDisposition::Superseded { continuing }) if continuing == &owner)
+                    && seen.insert(duplicate.clone())
+                {
+                    pending.push(duplicate.clone());
+                    if self
+                        .passkeys
+                        .get(duplicate)
+                        .is_some_and(|set| set.passkeys.is_empty())
+                    {
+                        replacements.push(duplicate.clone());
+                    }
+                }
+            }
+        }
+        replacements
+    }
+
     /// A replay of an old departure must leave a returning person's new account alone.
     pub(super) fn has_departing_passkeys(&self, membership: &MembershipRecord) -> bool {
-        self.passkeys.contains_key(&membership.subject)
-            && self.is_ratahq_application(&membership.application)
+        self.is_ratahq_application(&membership.application)
+            && (self.passkeys.contains_key(&membership.subject)
+                || !self.merged_replacements(&membership.subject).is_empty())
             && !self.memberships_of(&membership.subject).any(|other| {
                 other.membership_id != membership.membership_id
                     && other.state.admits_attach_or_restore_binding()
@@ -529,6 +556,11 @@ impl IdentityRegister {
         subject: &SubjectId,
         end: PasskeyEnd<'_>,
     ) -> Result<(), IdentityError> {
+        if matches!(end, PasskeyEnd::Departure(_)) {
+            for duplicate in self.merged_replacements(subject) {
+                self.passkeys.remove(&duplicate);
+            }
+        }
         let Some(mut set) = self.passkeys.remove(subject) else {
             return Ok(());
         };
@@ -1007,6 +1039,79 @@ mod tests {
             alice_stepped_up(&register, action);
         }
         assert_whole_state_eq(&before, &register);
+    }
+
+    #[test]
+    fn recovery_rule_departure_erases_the_merged_persons_empty_set() {
+        let mut register = recovery_with_passkeys();
+        let alice = subject("alice");
+        register
+            .complete_recovery(&adjudicator(), &alice, AFTER_QUARANTINE)
+            .unwrap();
+        let bob = subject("bob");
+        register
+            .open_resolution_case(
+                &adjudicator(),
+                &alice,
+                case("merge-case"),
+                DuplicateRiskDecision::SuspectedDuplicate,
+                "review",
+            )
+            .unwrap();
+        let merge = register
+            .merge_persons(
+                &adjudicator(),
+                MergeAuthorization {
+                    case: case("merge-case"),
+                    continuing: bob.clone(),
+                    duplicate: alice.clone(),
+                    rebind: BTreeSet::new(),
+                },
+            )
+            .unwrap();
+        let assignments = merge
+            .memberships
+            .into_iter()
+            .map(|entry| {
+                let subject = entry.origin_subject;
+                let assignment = if subject == bob {
+                    SplitAssignment::RemainsWith { subject }
+                } else {
+                    SplitAssignment::AssignTo { subject }
+                };
+                (entry.origin_membership, assignment)
+            })
+            .collect();
+        let split = SplitAuthorization {
+            case: case("split-case"),
+            merge_case: merge.case,
+            assignments,
+        };
+        let leave = |register: &mut IdentityRegister| {
+            let login = || fresh_login(register, APP_A, "sub-bob");
+            let session = register.login_session_capability(login(), NOW).unwrap();
+            let cap = register
+                .step_up(session, login(), StepUpAction::Leave, STEP_UP_STARTED, NOW)
+                .unwrap();
+            register
+                .leave_application(&cap, &bob, &application(APP_A))
+                .unwrap();
+        };
+        let mut separate = rows_roundtrip(&register);
+        separate
+            .split_merge_at(&adjudicator(), split.clone(), NOW, None)
+            .unwrap();
+        leave(&mut separate);
+        assert!(rows_roundtrip(&separate).passkeys.contains_key(&alice));
+
+        let mut merged = rows_roundtrip(&register);
+        leave(&mut merged);
+        let mut restored = rows_roundtrip(&merged);
+        assert!(!restored.passkeys.contains_key(&alice));
+        restored
+            .split_merge_at(&adjudicator(), split, NOW, None)
+            .unwrap();
+        assert!(!rows_roundtrip(&restored).passkeys.contains_key(&alice));
     }
 
     fn merge_with_rebound_login(register: &mut RegisterHarness) -> SplitAuthorization {
