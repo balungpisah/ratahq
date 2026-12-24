@@ -69,6 +69,8 @@ impl RestoredRegisterView<'_> {
         self.check_retained_journal()?;
         self.check_counter_ceilings()?;
         self.check_merge_repairs()?;
+        self.check_merge_ordinals()?;
+        self.check_added_through()?;
         self.check_binding_fences()?;
         self.check_provider_adapters()?;
         self.check_provider_routes()?;
@@ -125,6 +127,105 @@ impl RestoredRegisterView<'_> {
             return Self::refuse_restore(
                 "the split set and the merges' recorded repairs disagree".to_owned(),
             );
+        }
+        Ok(())
+    }
+
+    /// A merge's recorded binding ordinal separates the sign-ins it found from those it made.
+    fn check_merge_ordinals(&self) -> Result<(), IdentityError> {
+        for merge in self.merges.values() {
+            let Some(since) = merge.bindings_since else {
+                continue;
+            };
+            let later = |id: &BindingId| merge::binding_ordinal(id).is_some_and(|n| n >= since);
+            if since > self.next_binding_ordinal
+                || merge.bindings.iter().any(|merged| {
+                    later(&merged.origin_binding)
+                        || matches!(&merged.outcome, MergeBindingOutcome::Rebound { new_binding }
+                            if !later(new_binding))
+                })
+            {
+                return Self::refuse_restore(format!(
+                    "merge {} records a binding ordinal its own bindings disagree with",
+                    merge.case
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The sign-in a thing was added through exists, is older, and could have added it. Its
+    /// state proves nothing: it may since have been unlinked, moved or superseded.
+    fn check_added_through(&self) -> Result<(), IdentityError> {
+        let refuse = |what: String| {
+            Self::refuse_restore(format!(
+                "{what} names a sign-in it cannot have come through"
+            ))
+        };
+        // A link is made from a session of the same membership; a merge copies the sign-in it
+        // moves. Nothing else records a source.
+        for binding in self.bindings.values() {
+            let Some(source_id) = &binding.added_through else {
+                continue;
+            };
+            let related = self.bindings.get(source_id).is_some_and(|source| {
+                merge::binding_ordinal(source_id) < merge::binding_ordinal(&binding.binding_id)
+                    && match binding.cause {
+                        BindingCause::Link => source.membership_id == binding.membership_id,
+                        BindingCause::MergeRebind => {
+                            binding.predecessor.as_ref() == Some(source_id)
+                                && source.successor.as_ref() == Some(&binding.binding_id)
+                        }
+                        _ => false,
+                    }
+            });
+            if !related {
+                return refuse(format!("binding {}", binding.binding_id));
+            }
+        }
+        // A session belongs to the person of its sign-in's membership. Only a later claim of
+        // that membership gives it to somebody else.
+        let signs_in = |id: &BindingId, person: &SubjectId| {
+            self.bindings
+                .get(id)
+                .and_then(|binding| self.memberships.get(&binding.membership_id))
+                .is_some_and(|membership| {
+                    &membership.subject == person
+                        || enrolment::parse_claimed_marker(membership).is_some()
+                })
+        };
+        let on_membership = |id: &BindingId, membership: &MembershipId| {
+            self.bindings
+                .get(id)
+                .is_some_and(|binding| &binding.membership_id == membership)
+        };
+        for membership in self.memberships.values() {
+            if let Some(source) = &membership.claimed_through
+                && (on_membership(source, &membership.membership_id)
+                    || !signs_in(source, &membership.subject))
+            {
+                return refuse(format!("the claim of {}", membership.membership_id));
+            }
+        }
+        for (membership, set) in self.recovery_codes {
+            if let Some(source) = &set.added_through
+                && !on_membership(source, membership)
+            {
+                return refuse(format!("the recovery codes of {membership}"));
+            }
+        }
+        for (person, attempt) in self.recovery_attempts {
+            if attempt
+                .added_through
+                .as_ref()
+                .is_some_and(|source| !on_membership(source, &attempt.membership))
+                || attempt
+                    .contested_through
+                    .as_ref()
+                    .is_some_and(|source| !signs_in(source, person))
+            {
+                return refuse(format!("the recovery of {person}"));
+            }
         }
         Ok(())
     }
@@ -1115,6 +1216,86 @@ mod tests {
             }),
             "more than one merge",
         );
+    }
+
+    #[test]
+    fn restore_refuses_a_source_a_thing_cannot_have_come_through() {
+        let mut register = register();
+        let own = login_settled_alice(&mut register);
+        let first = alice_binding(&register, &own);
+        let bob = login_settled(&mut register, "bob", "sub-bob");
+        let foreign = alice_binding(&register, &bob);
+        let second = alice_links_second(&mut register);
+        let shown = alice_enrols(&mut register, 1);
+        let cannot = "cannot have come through";
+        let accepted = |register: &IdentityRegister, at: [&str; 3], source: &str| {
+            restore_forged(register, |snapshot| {
+                snapshot[at[0]][at[1]][at[2]] = serde_json::json!(source);
+            })
+        };
+        let link = ["bindings", second.as_str(), "added_through"];
+        let set = ["recovery_codes", own.as_str(), "added_through"];
+        accepted(&register, link, first.as_str()).unwrap();
+        for source in ["bnd-000000000099", second.as_str(), foreign.as_str()] {
+            refused_with(accepted(&register, link, source), cannot);
+        }
+        // A first sign-in came through none.
+        let signup = ["bindings", second.as_str(), "added_through"];
+        refused_with(
+            restore_forged(&register, |snapshot| {
+                snapshot[signup[0]][signup[1]]["cause"] = serde_json::json!("oauth-signup");
+            }),
+            cannot,
+        );
+        for source in ["bnd-000000000099", foreign.as_str()] {
+            refused_with(accepted(&register, set, source), cannot);
+            refused_with(
+                accepted(
+                    &register,
+                    ["memberships", own.as_str(), "claimed_through"],
+                    source,
+                ),
+                cannot,
+            );
+        }
+        register
+            .begin_recovery_with_code(&shown[0], tokens::NOW)
+            .unwrap();
+        let cap = register
+            .login_session_capability(
+                fresh_login(&register, APP_A, "sub-alice-second"),
+                tokens::NOW,
+            )
+            .unwrap();
+        register.contest_recovery(&cap, tokens::NOW).unwrap();
+        // The source stays valid after it is unlinked.
+        let cap = alice_stepped_up(&register, StepUpAction::Unlink);
+        register.unlink_binding(&cap, &second).unwrap();
+        restore_forged(&register, |_| {}).unwrap();
+        for field in ["added_through", "contested_through"] {
+            for source in ["bnd-000000000099", foreign.as_str()] {
+                refused_with(
+                    accepted(&register, ["recovery_attempts", "alice", field], source),
+                    cannot,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn restore_refuses_a_merge_whose_binding_ordinal_its_bindings_disagree_with() {
+        let (mut register, _alice_a, _alice_b, alias_b) = merge_fixture();
+        let moved = alice_binding(&register, &alias_b);
+        merge(&mut register, BTreeSet::from([moved]));
+        restore_forged(&register, |_| {}).unwrap();
+        for since in [0, register.next_binding_ordinal, u64::MAX] {
+            refused_with(
+                restore_forged(&register, |snapshot| {
+                    snapshot["merges"]["case-merge"]["bindings_since"] = serde_json::json!(since);
+                }),
+                "disagree with",
+            );
+        }
     }
 
     #[test]

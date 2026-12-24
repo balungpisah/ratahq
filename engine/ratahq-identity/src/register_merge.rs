@@ -195,7 +195,7 @@ impl SplitAccess {
 }
 
 /// The ordinal of a binding id. Ordinals only grow, so a later binding has a higher one.
-fn binding_ordinal(id: &BindingId) -> Option<u64> {
+pub(super) fn binding_ordinal(id: &BindingId) -> Option<u64> {
     id.as_str().strip_prefix("bnd-")?.parse().ok()
 }
 

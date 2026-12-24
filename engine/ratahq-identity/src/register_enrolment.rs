@@ -136,7 +136,7 @@ impl IdentityRegister {
 
 const CLAIMED_ROLE_PREFIX: &str = "ratahq.claimed.";
 
-fn parse_claimed_marker(membership: &MembershipRecord) -> Option<(u64, String)> {
+pub(super) fn parse_claimed_marker(membership: &MembershipRecord) -> Option<(u64, String)> {
     for role in &membership.application_asserted_roles {
         if let Some(rest) = role.as_str().strip_prefix(CLAIMED_ROLE_PREFIX)
             && let Some((ts, ceremony_id)) = rest.split_once('.')
