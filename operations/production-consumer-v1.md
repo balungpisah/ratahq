@@ -842,6 +842,10 @@ the adjudicators. A warning on `startup-removals-settled` reports `splits_pendin
 On `RataHQListedSplitPending`, have two adjudicators repeat each outstanding split
 using the original evidence. Restart after approval to refresh the startup gauge
 `ratahq_startup_splits_pending` and confirm that it is zero.
+A departure made directly on the merged membership while the split is pending can
+block approval. If this happened after restoring with an earlier build, restore
+the original backup again with the current build, keep the latest removals list,
+and repeat the split.
 
 Set `removals_file` in `runtime.json` to an absolute path in a directory that the process may
 write and that is not part of the database or its backups. Then:
