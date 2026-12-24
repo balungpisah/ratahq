@@ -1018,32 +1018,14 @@ impl IdentityRegister {
     ///
     /// A claim from before `claimed_from` was recorded does not name the earlier holder. The
     /// merge's own manifest, a later merge that opened the membership or its predecessor may
-    /// still do. Otherwise only a person whose enrolled membership is gone can have lost it to
-    /// a claim, and nothing tells which claimed one it was: every one that may be it counts,
-    /// unless its claim is known to be older than the merge.
+    /// still do, unless the claim is known to be older than the merge. A membership whose
+    /// earlier holder nothing names is left alone.
     fn claimed_away(
         &self,
         through: &MergeRecord,
         merged_at: &BTreeMap<ResolutionCaseId, u64>,
     ) -> Vec<MembershipId> {
         let merged_at = merged_at.get(&through.case).copied();
-        let declared = |membership: &MembershipId| {
-            self.indexes
-                .bindings_of(membership)
-                .filter_map(|id| self.bindings.get(id))
-                .any(|binding| {
-                    binding.proof_class == ProofClass::ApplicationDeclaration
-                        && binding.predecessor.is_none()
-                })
-        };
-        let lost_its_own = through
-            .continuing
-            .as_str()
-            .starts_with(enrolment::ENROLLED_SUBJECT_PREFIX)
-            && !self
-                .indexes
-                .memberships_of(&through.continuing)
-                .any(declared);
         let claimed_since = |membership: &MembershipRecord| {
             if membership.subject == through.continuing {
                 return false;
@@ -1082,10 +1064,7 @@ impl IdentityRegister {
                     let predecessor = self.memberships.get(membership.predecessor.as_ref()?)?;
                     Some(&predecessor.subject)
                 });
-            match opened_for {
-                Some(holder) => holder == &through.continuing,
-                None => lost_its_own && declared(id),
-            }
+            opened_for == Some(&through.continuing)
         };
         self.memberships
             .sorted_iter()
