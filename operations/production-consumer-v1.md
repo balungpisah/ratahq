@@ -146,7 +146,9 @@ a JSON receipt to stdout, and exits nonzero with detail on stderr for any refusa
 an ingestion API. Stop the serving process before a command that writes. The serving process,
 `seed` and every command that writes hold one PostgreSQL session lock per operator, so a second
 one refuses with "another ratahq-api process is running on this database; stop it first" and
-changes nothing. `evidence retention` only reads and runs at any time. A starting service waits
+changes nothing. Stop the service for `evidence retention` too. Opening the ledger can finish
+a pending erasure, so this command also holds the lock and settles the removals list.
+A starting service waits
 up to 30 seconds for the process it replaces. If a running service loses the lock's session, for
 example in a database restart, it takes the lock again; if another process took it first, the
 service stops (`process-lock-taken`). The lock uses one more database connection and needs a

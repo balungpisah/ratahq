@@ -983,6 +983,12 @@ def main() -> int:
         }, token)
         expect("foreign tenant grouping", status, body, 422, "request-refused")
         note("ADMITTED_DERIVATION_JOURNEY_OK")
+        query = {"tenant_id": TENANT, "record": {"kind": "outcome", "id": "outcome-smoke-1"}}
+        query_file = scratch / "locked-retention.json"
+        query_file.write_text(json.dumps(query))
+        locked = run_api(binary, env, ["evidence", "retention", "--file", str(query_file)])
+        if locked.returncode == 0 or "another ratahq-api process" not in locked.stderr:
+            fail("retention did not respect the serving process lock")
         stop_service(service)
 
         transition_content = {
@@ -1010,9 +1016,7 @@ def main() -> int:
                          "signature_sha256": signature_sha256},
             }],
         })
-        disposition = operator_command(binary, env, scratch, ["evidence", "retention"], {
-            "tenant_id": TENANT, "record": {"kind": "outcome", "id": "outcome-smoke-1"},
-        })
+        disposition = operator_command(binary, env, scratch, ["evidence", "retention"], query)
         if disposition["disposition"]["state"] != "erased":
             fail(f"erasure did not persist its disposition: {disposition}")
         service = start_service(binary, env, base, scratch)
