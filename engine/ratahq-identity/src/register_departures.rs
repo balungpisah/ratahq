@@ -313,7 +313,7 @@ mod tests {
         let (mut harness, alice_a, alice_b, alias_b) = merge_fixture();
         assert!(earlier(&harness, &alice_b).is_empty());
         let record = merge(&mut harness, BTreeSet::new());
-        assert_eq!(earlier(&harness, &alice_b), [alias_b.clone()]);
+        assert_eq!(earlier(&harness, &alice_b), std::slice::from_ref(&alias_b));
         assert!(earlier(&harness, &alice_a).is_empty());
         split(&mut harness, &record);
         assert!(earlier(&harness, &alice_b).is_empty());
@@ -334,7 +334,10 @@ mod tests {
             .unwrap();
         let record = merge(&mut harness, BTreeSet::new());
         let successor = held(&harness, "alice");
-        assert_eq!(earlier(&harness, &successor), [alias_b.clone()]);
+        assert_eq!(
+            earlier(&harness, &successor),
+            std::slice::from_ref(&alias_b)
+        );
         // After the repair each person has a way back to their own memberships only. Both had
         // the successor: one by mistake, the other as the continuation of the relation.
         split(&mut harness, &record);
