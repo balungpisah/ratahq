@@ -133,6 +133,33 @@ async function openTab(name: RegExp) {
 }
 
 describe("Passkeys on the person's page", () => {
+  it.each([
+    ["remove-passkey", "Remove Laptop", "/removal"],
+    ["cancel-passkey-removal", "Keep Laptop", "/removal/cancel"],
+    ["add-passkey", "Create passkey", ""],
+  ])("sends %s only once on a double press", async (action, label, suffix) => {
+    session = {
+      ...session,
+      step_up_action: action,
+      step_up_expires_at_unix_seconds: Math.floor(Date.now() / 1000) + 300,
+    };
+    if (action === "cancel-passkey-removal") {
+      passkeys = [PHONE, { ...LAPTOP, removal_effective_at_unix_seconds: 1_900_000_000 }];
+    }
+    await openTab(/Memberships/);
+    await screen.findByText("Laptop");
+    if (action === "add-passkey") {
+      fireEvent.input(await screen.findByLabelText("Name of the new passkey"), {
+        target: { value: "Tablet" },
+      });
+    }
+    press(label);
+    press(label);
+    const path = `${SUBJECT}/passkeys${suffix ? "/passkey-2" + suffix : ""}`;
+    await waitFor(() => expect(paths().filter((p) => p === path)).toHaveLength(1));
+    expect(paths().filter((p) => p.endsWith("/start"))).toHaveLength(suffix ? 0 : 1);
+  });
+
   it("removes a passkey after confirming with a passkey", async () => {
     await openTab(/Memberships/);
     await screen.findByText("Laptop");

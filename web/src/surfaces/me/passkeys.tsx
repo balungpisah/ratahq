@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { type ApiResponse, apiFetch } from "../../lib/api";
 import type { PrepareRequest } from "../../lib/confirmed-request";
 import { newIdempotencyKey } from "../../crypto/signing";
@@ -116,6 +116,28 @@ export interface PasskeysPanelProps {
 
 export function PasskeysPanel({ passkeys, confirmedFor, requests }: PasskeysPanelProps) {
   const [name, setName] = useState("");
+  const pending = useRef(new Set<string>());
+  const [busy, setBusy] = useState(new Set<string>());
+
+  // A second press can arrive before React has rendered the disabled button.
+  const once = (action: string, prepare: PrepareRequest): PrepareRequest => () => {
+    const request = prepare();
+    if ("problem" in request) return request;
+    return {
+      ...request,
+      send: async () => {
+        if (pending.current.has(action)) return;
+        pending.current.add(action);
+        setBusy(new Set(pending.current));
+        try {
+          await request.send();
+        } finally {
+          pending.current.delete(action);
+          setBusy(new Set(pending.current));
+        }
+      },
+    };
+  };
   const now = Date.now() / 1000;
   return (
     <section className="card stack-sm" aria-label="Passkeys">
@@ -148,14 +170,20 @@ export function PasskeysPanel({ passkeys, confirmedFor, requests }: PasskeysPane
             </span>
           </div>
           {passkey.removal_effective_at_unix_seconds ? (
-            <Button size="sm" request={requests.keep(passkey)}>
+            <Button size="sm"
+              disabled={busy.has("keep")}
+              request={once("keep", requests.keep(passkey))}
+            >
               {confirmedFor("cancel-passkey-removal") ? "Keep" : "Sign in to keep"} {passkey.name}
             </Button>
           ) : passkeys.some(
               (other) =>
                 other.passkey !== passkey.passkey && !other.removal_effective_at_unix_seconds,
             ) ? (
-            <Button size="sm" variant="danger" request={requests.remove(passkey)}>
+            <Button size="sm" variant="danger"
+              disabled={busy.has("remove")}
+              request={once("remove", requests.remove(passkey))}
+            >
               {confirmedFor("remove-passkey") ? "Remove" : "Confirm to remove"} {passkey.name}
             </Button>
           ) : null}
@@ -171,8 +199,8 @@ export function PasskeysPanel({ passkeys, confirmedFor, requests }: PasskeysPane
           <div>
             <Button
               variant="primary"
-              disabled={!validName(name.trim())}
-              request={requests.create(name.trim(), () => setName(""))}
+              disabled={busy.has("add") || !validName(name.trim())}
+              request={once("add", requests.create(name.trim(), () => setName("")))}
             >
               Create passkey
             </Button>
@@ -180,7 +208,9 @@ export function PasskeysPanel({ passkeys, confirmedFor, requests }: PasskeysPane
         </div>
       ) : (
         <div>
-          <Button request={requests.addAnother}>Confirm to add another passkey</Button>
+          <Button disabled={busy.has("add")} request={once("add", requests.addAnother)}>
+            Confirm to add another passkey
+          </Button>
         </div>
       )}
     </section>
