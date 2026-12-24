@@ -62,6 +62,9 @@ pub struct MergedBinding {
 pub struct MergeRecord {
     /// Fresh for each application, even if a restored database reuses the case.
     pub merge_id: String,
+    /// The list records a later split. Rebound authority was ended on restore.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rebound_access_ended: bool,
     pub case: ResolutionCaseId,
     pub continuing: SubjectId,
     pub duplicate: SubjectId,
@@ -465,6 +468,7 @@ impl IdentityRegister {
         }
         let record = MergeRecord {
             merge_id,
+            rebound_access_ended: false,
             case: case.clone(),
             continuing: continuing.clone(),
             duplicate: duplicate.clone(),
@@ -781,6 +785,63 @@ impl IdentityRegister {
             DependencyFence::EXHAUSTIVE,
         )?;
         Ok(())
+    }
+
+    /// Revoke the access covered by a listed split without assigning any relation.
+    /// The adjudicators must still repeat the split under dual control.
+    pub fn end_listed_split_access(
+        &mut self,
+        cap: &RoleCapability,
+        case: &ResolutionCaseId,
+        now: u64,
+    ) -> Result<(), IdentityError> {
+        require_capability(
+            cap,
+            &[IdentityActorRole::ConstitutionalPolicyAuthority],
+            "listed-split",
+        )?;
+        self.preflighted(|register| {
+            register.transact(|working| {
+                let merge = working.merges.get(case).cloned().ok_or_else(|| {
+                    IdentityError::MergeCaseRefused {
+                        case: case.to_string(),
+                        detail: "was never applied".to_owned(),
+                    }
+                })?;
+                if merge.rebound_access_ended || merge.split_repaired_by.is_some() {
+                    return Ok(());
+                }
+                for binding in merge.rebound_bindings() {
+                    if working
+                        .bindings
+                        .get(binding)
+                        .is_some_and(|record| !record.state.is_terminal())
+                    {
+                        working.transition_binding(
+                            cap,
+                            binding,
+                            BindingTransition::Revoke,
+                            "listed-split-revoked-binding",
+                        )?;
+                    }
+                }
+                working.end_rebound_passkeys(&merge, now);
+                if let Some(record) = working.merges.get_mut(case) {
+                    record.rebound_access_ended = true;
+                }
+                working.append(
+                    cap,
+                    IdentityEventKind::ListedSplitAccessEnded { case: case.clone() },
+                    EventRefs {
+                        subject: Some(merge.continuing),
+                        ..EventRefs::default()
+                    },
+                    "listed-split-access-ended",
+                    DependencyFence::EXHAUSTIVE,
+                )?;
+                Ok(())
+            })
+        })
     }
 
     fn end_rebound_passkeys(&mut self, merge: &MergeRecord, now: u64) {

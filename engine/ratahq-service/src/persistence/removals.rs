@@ -129,6 +129,27 @@ impl<S: Store + 'static> PersistedService<S> {
                 } => erasures.push((tenant_id, transition)),
             }
         }
+        // The list proves that rebound authority ended. Only adjudicators may
+        // assign the relations again, so keep reporting the case until they do.
+        let mut pending = Vec::new();
+        for merge in self.service.identity().standing_merges() {
+            if split.contains(&list.merge_tag(merge)) {
+                settled.splits_pending += 1;
+                if !merge.rebound_access_ended {
+                    pending.push(merge.case.clone());
+                }
+            }
+        }
+        for case in pending {
+            let now = crate::evidence_persistence::system_evidence_clock()();
+            if now == 0 {
+                return Err(ServiceError::RemovalsRefused {
+                    detail: "clock unavailable for listed split".to_owned(),
+                });
+            }
+            self.commit(|owner| owner.end_listed_split_access(&case, now))
+                .await?;
+        }
         if let Some(departed) = reissuable {
             self.commit(|owner| owner.retire_membership_id(&departed))
                 .await?;

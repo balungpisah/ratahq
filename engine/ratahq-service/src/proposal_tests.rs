@@ -1772,6 +1772,7 @@ async fn a_split_keeps_a_departure_with_its_owner_across_restore() {
             .0
             .merge_record
             .unwrap();
+        let between = store.detached_copy_for_test();
         for split in [split_first, !split_first] {
             if split {
                 let proposal = service
@@ -1864,6 +1865,29 @@ async fn a_split_keeps_a_departure_with_its_owner_across_restore() {
         assert_eq!(complete.lines().count(), 3);
         assert!(!complete.contains("case-7m1"));
         drop(service);
+        for _ in 0..2 {
+            let mut restored = PersistedService::start(config(), between.clone())
+                .await
+                .unwrap();
+            let settled = restored.settle_removals(&list).await.unwrap();
+            let identity = restored.service().identity();
+            assert_eq!(
+                identity
+                    .events()
+                    .iter()
+                    .filter(|event| event.reason_class == "listed-split-access-ended")
+                    .count(),
+                1
+            );
+            assert!(
+                identity
+                    .merge_record(&merge.case)
+                    .unwrap()
+                    .split_repaired_by
+                    .is_none()
+            );
+            assert_eq!(settled.splits_pending, 1);
+        }
         for copy in [backup.detached_copy_for_test(), backup] {
             let mut restored = PersistedService::start(config(), copy).await.unwrap();
             let settled = restored.settle_removals(&list).await.unwrap();

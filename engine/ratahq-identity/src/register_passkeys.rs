@@ -742,6 +742,25 @@ mod tests {
         let removal = pending
             .request_passkey_removal(&cap, retained, SETTLED)
             .unwrap();
+        let mut fenced = rows_roundtrip(&pending);
+        fenced
+            .end_listed_split_access(&policy(), &split.merge_case, SETTLED)
+            .unwrap();
+        let fenced = rows_roundtrip(&fenced);
+        assert!(
+            fenced
+                .login_session_capability(fresh_login(&fenced, APP_A, "sub-bob"), NOW)
+                .is_err()
+        );
+        assert_eq!(fenced.passkeys.get(&alice).unwrap().passkeys.len(), 1);
+        assert!(
+            fenced
+                .passkeys
+                .get(&alice)
+                .unwrap()
+                .passkeys
+                .contains_key(&retained)
+        );
         let mut expired = rows_roundtrip(&pending);
         pending
             .split_merge_at(&adjudicator(), split.clone(), removal.effective_at - 1)

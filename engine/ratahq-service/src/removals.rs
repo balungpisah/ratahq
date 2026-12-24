@@ -503,6 +503,8 @@ pub struct RemovalsSettled {
     pub listed: u64,
     /// Departures and erasures the database lacked and now has.
     pub departures_applied: u64,
+    /// Splits the adjudicators still need to repeat after restore.
+    pub splits_pending: u64,
     pub erasures_applied: u64,
     /// Removals of a membership or record this database does not hold.
     pub not_present: u64,

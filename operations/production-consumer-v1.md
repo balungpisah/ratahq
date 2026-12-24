@@ -834,6 +834,13 @@ The service checks all repairs before replaying any departure, including repairs
 committed to the database just before an interrupted append. It then appends any
 missing repairs. An independent departure by the other person still applies.
 
+If a backup contains the merge but lacks its listed split, startup revokes rebound
+sign-ins and their passkeys and journals the action. It leaves the assignments to
+the adjudicators. A warning on `startup-removals-settled` reports `splits_pending`.
+On `RataHQListedSplitPending`, have two adjudicators repeat each outstanding split
+using the original evidence. Restart after approval to refresh the startup gauge
+`ratahq_startup_splits_pending` and confirm that it is zero.
+
 Set `removals_file` in `runtime.json` to an absolute path in a directory that the process may
 write and that is not part of the database or its backups. Then:
 
@@ -841,7 +848,7 @@ write and that is not part of the database or its backups. Then:
 | --- | --- |
 | First start with an empty database | The list is created. |
 | Start with an existing database, and the file is missing | The start is refused. Put back the newest copy. Only if there never was a list, run `ratahq-api removals init`: it creates one from the departures and erasures the database holds. |
-| Normal start | Both sides are compared. The log event `startup-removals-settled` gives the counts: `listed`, `departures_applied`, `erasures_applied`, `not_present`, `other_content`, `appended`. |
+| Normal start | Both sides are compared. The log event `startup-removals-settled` gives the counts: `listed`, `splits_pending`, `departures_applied`, `erasures_applied`, `not_present`, `other_content`, `appended`. |
 | A person leaves or closes the departure, a merge is split, or a record is erased | The entry is on disk before the request is answered. If it cannot be written, the request fails and the process stops. The database already holds the removal, and the next start adds it to the list or is refused. |
 | A changed, missing, reordered or foreign line | The start is refused. |
 | The database holds a listed membership id for another person | The start is refused, and the message gives the line. The database went on with an older copy of the list, or without one. Use the list this database ran with, or restore the backup again and start it with the newest list. |

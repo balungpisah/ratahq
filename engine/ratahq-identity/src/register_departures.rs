@@ -129,6 +129,14 @@ impl IdentityRegister {
         earlier
     }
 
+    /// Merges for which adjudicators have not yet assigned the relations again.
+    pub fn standing_merges(&self) -> impl Iterator<Item = &MergeRecord> {
+        self.merges
+            .sorted_iter()
+            .map(|(_, merge)| merge)
+            .filter(|merge| merge.split_repaired_by.is_none())
+    }
+
     /// Repairs retained even after the corresponding journal entries expire.
     pub fn repaired_merges(&self) -> impl Iterator<Item = &MergeRecord> {
         self.merges

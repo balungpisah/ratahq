@@ -305,6 +305,9 @@ pub enum IdentityEventKind {
     PersonsMerged {
         case: ResolutionCaseId,
     },
+    ListedSplitAccessEnded {
+        case: ResolutionCaseId,
+    },
     ErroneousMergeSplit {
         case: ResolutionCaseId,
     },
