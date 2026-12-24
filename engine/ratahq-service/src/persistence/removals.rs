@@ -115,6 +115,7 @@ impl<S: Store + 'static> PersistedService<S> {
                     membership,
                     earlier,
                     stage,
+                    replayed_close,
                 } => {
                     let mut present = false;
                     let applicable = std::iter::once(&membership)
@@ -147,8 +148,12 @@ impl<S: Store + 'static> PersistedService<S> {
                                     ),
                                 });
                             }
-                            for (merge, entry) in relations.get(&id).into_iter().flatten() {
-                                list.record_split_departure(merge, entry, &applicable);
+                            // A closure still advances the stage. If the leave was
+                            // replayed, only its original entries identify who left.
+                            if !replayed_close {
+                                for (merge, entry) in relations.get(&id).into_iter().flatten() {
+                                    list.record_split_departure(merge, entry, &applicable);
+                                }
                             }
                             present = true;
                             let furthest = departures.entry(id.clone()).or_insert(stage);
@@ -235,12 +240,13 @@ impl<S: Store + 'static> PersistedService<S> {
         // departure that would survive a later repair of that merge.
         let departures: Vec<_> = register
             .departures()
-            .filter(|(membership, stage)| {
-                departures
-                    .get(&membership.membership_id)
-                    .is_none_or(|covered| covered < stage)
+            .filter_map(|(membership, stage)| {
+                let covered = departures.get(&membership.membership_id);
+                if covered.is_some_and(|prior| *prior >= stage) {
+                    return None;
+                }
+                Some(list.departure(register, membership, stage, covered.is_some()))
             })
-            .map(|(membership, stage)| list.departure(register, membership, stage))
             .collect();
         for departure in departures {
             list.append(departure).await?;
@@ -287,7 +293,9 @@ impl<S: Store> PersistedService<S> {
         };
         let register = self.service.identity();
         let departure = register.membership(membership).and_then(|membership| {
-            DepartureStage::of(membership).map(|stage| list.departure(register, membership, stage))
+            // Settlement has already listed the leave of any replayed membership.
+            DepartureStage::of(membership)
+                .map(|stage| list.departure(register, membership, stage, true))
         });
         if let Some(departure) = departure {
             list.append(departure).await?;

@@ -49,7 +49,7 @@ use crate::{
     authority_integrity::RemovalsKey, error::ServiceError, evidence_persistence::StoredErasure,
 };
 
-pub const REMOVALS_LIST_SCHEMA: &str = "ratahq-removals-list/4";
+pub const REMOVALS_LIST_SCHEMA: &str = "ratahq-removals-list/5";
 const HEADER_DOMAIN: &str = "ratahq:removals-list:header:v1";
 const LINE_DOMAIN: &str = "ratahq:removals-list:line:v1";
 const PERSON_DOMAIN: &str = "ratahq:removals-list:person:v1";
@@ -62,6 +62,8 @@ pub enum RemovalsError {
     AlreadyExists,
     #[error("the removals list belongs to another operator")]
     OtherOperator,
+    #[error("the removals list uses {found}, but this release requires {REMOVALS_LIST_SCHEMA}")]
+    OlderVersion { found: String },
     #[error("the removals list is not valid at line {line}")]
     Invalid { line: u64 },
     #[error("the removals list cannot be read or written: {0}")]
@@ -96,6 +98,9 @@ pub(crate) enum Removal {
         /// The memberships that were the same relation before it.
         earlier: Vec<EarlierMembership>,
         stage: DepartureStage,
+        /// True only when this closure completed a leave replayed from the list.
+        /// The earlier entries supply all evidence of who left.
+        replayed_close: bool,
     },
     Split {
         merge: String,
@@ -182,7 +187,7 @@ impl RemovalsList {
         let header = Header {
             schema: REMOVALS_LIST_SCHEMA.to_owned(),
             operator: operator.as_str().to_owned(),
-            mac: encode_hex(&header_mac(&key, operator.as_str())),
+            mac: encode_hex(&header_mac(&key, REMOVALS_LIST_SCHEMA, operator.as_str())),
         };
         let mut name = path.as_os_str().to_owned();
         name.push(".new");
@@ -229,7 +234,7 @@ impl RemovalsList {
             file,
             offset: 0,
             next_sequence: 1,
-            last_mac: header_mac(&key, operator.as_str()),
+            last_mac: header_mac(&key, REMOVALS_LIST_SCHEMA, operator.as_str()),
             known: BTreeSet::new(),
         };
         state.file.lock()?;
@@ -299,6 +304,7 @@ impl RemovalsList {
         register: &IdentityRegister,
         membership: &MembershipRecord,
         stage: DepartureStage,
+        listed_leave: bool,
     ) -> Removal {
         Removal::Departure {
             membership: self.listed(membership),
@@ -314,6 +320,9 @@ impl RemovalsList {
                 })
                 .collect(),
             stage,
+            replayed_close: stage == DepartureStage::Closed
+                && listed_leave
+                && membership.departure_was_replayed(),
         }
     }
 
@@ -493,6 +502,19 @@ impl State {
             let line = lines.next().ok_or(RemovalsError::Invalid { line: 1 })?;
             let header: Header = decode_line(line, 1)?;
             if header.schema != REMOVALS_LIST_SCHEMA {
+                if matches!(
+                    header.schema.as_str(),
+                    "ratahq-removals-list/1"
+                        | "ratahq-removals-list/2"
+                        | "ratahq-removals-list/3"
+                        | "ratahq-removals-list/4"
+                ) && header.operator == operator
+                    && mac_matches(&header_mac(key, &header.schema, operator), &header.mac)
+                {
+                    return Err(RemovalsError::OlderVersion {
+                        found: header.schema,
+                    });
+                }
                 return Err(RemovalsError::Invalid { line: 1 });
             }
             if header.operator != operator {
@@ -507,6 +529,16 @@ impl State {
         for line in lines {
             let number = self.next_sequence + 1;
             let entry: Line = decode_line(line, number)?;
+            if matches!(
+                entry.removal,
+                Removal::Departure {
+                    stage: DepartureStage::Left,
+                    replayed_close: true,
+                    ..
+                }
+            ) {
+                return Err(RemovalsError::Invalid { line: number });
+            }
             let mac = line_mac(key, &self.last_mac, self.next_sequence, &entry.removal)?;
             if entry.sequence != self.next_sequence || !mac_matches(&mac, &entry.mac) {
                 return Err(RemovalsError::Invalid { line: number });
@@ -529,10 +561,10 @@ fn removals_key(custody: &crate::custody::ServiceCustody) -> Result<RemovalsKey,
         .ok_or(RemovalsError::KeyAbsent)
 }
 
-fn header_mac(key: &RemovalsKey, operator: &str) -> [u8; 32] {
+fn header_mac(key: &RemovalsKey, schema: &str, operator: &str) -> [u8; 32] {
     key.tag(&signing_message(
         HEADER_DOMAIN,
-        [REMOVALS_LIST_SCHEMA.as_bytes(), operator.as_bytes()],
+        [schema.as_bytes(), operator.as_bytes()],
     ))
 }
 
@@ -650,12 +682,98 @@ mod tests {
             },
             earlier: Vec::new(),
             stage: DepartureStage::Left,
+            replayed_close: false,
         }
     }
 
     fn open(path: &Path) -> Result<(Arc<RemovalsList>, usize), RemovalsError> {
         RemovalsList::open(path, &operator(), &custody())
             .map(|(list, removals)| (Arc::new(list), removals.len()))
+    }
+
+    #[test]
+    fn only_a_verified_older_header_reports_the_required_version() {
+        let directory = Directory::new();
+        let path = directory.list();
+        let key = removals_key(&custody()).unwrap();
+        let operator = operator().as_str().to_owned();
+        for version in [1, 2, 3, 4, 6] {
+            let schema = format!("ratahq-removals-list/{version}");
+            let header = Header {
+                mac: encode_hex(&key.tag(&signing_message(
+                    HEADER_DOMAIN,
+                    [schema.as_bytes(), operator.as_bytes()],
+                ))),
+                schema: schema.clone(),
+                operator: operator.clone(),
+            };
+            std::fs::write(&path, encode_line(&header).unwrap()).unwrap();
+            let error = open(&path).unwrap_err();
+            if version == 6 {
+                assert!(matches!(error, RemovalsError::Invalid { line: 1 }));
+            } else {
+                let detail = error.to_string();
+                assert!(detail.contains(&schema), "{detail}");
+                assert!(detail.contains(REMOVALS_LIST_SCHEMA), "{detail}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_open_leave_cannot_be_a_replayed_closure() {
+        let directory = Directory::new();
+        let path = directory.list();
+        RemovalsList::create(&path, &operator(), &custody()).unwrap();
+        let (list, _) = open(&path).unwrap();
+        let mut leave = departure(1);
+        let Removal::Departure { replayed_close, .. } = &mut leave else {
+            unreachable!()
+        };
+        *replayed_close = true;
+        // Sign the inconsistent entry so only its meaning can cause refusal.
+        list.append(leave).await.unwrap();
+        assert!(matches!(
+            open(&path),
+            Err(RemovalsError::Invalid { line: 2 })
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_closed_departure_requires_an_authenticated_replay_flag() {
+        let directory = Directory::new();
+        let path = directory.list();
+        RemovalsList::create(&path, &operator(), &custody()).unwrap();
+        let (list, _) = open(&path).unwrap();
+        let mut closed = departure(1);
+        let Removal::Departure {
+            stage,
+            replayed_close,
+            ..
+        } = &mut closed
+        else {
+            unreachable!()
+        };
+        *stage = DepartureStage::Closed;
+        *replayed_close = true;
+        list.append(closed).await.unwrap();
+        assert_eq!(open(&path).unwrap().1, 1);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("ratahq-removals-list/5"));
+        let flag = r#","replayed_close":true"#;
+        assert!(text.contains(flag));
+        for (invalid, line) in [
+            (
+                text.replace("ratahq-removals-list/5", "ratahq-removals-list/4"),
+                1,
+            ),
+            (text.replace(flag, ""), 2),
+            (text.replace(flag, r#","replayed_close":false"#), 2),
+        ] {
+            std::fs::write(&path, invalid).unwrap();
+            assert!(
+                matches!(open(&path), Err(RemovalsError::Invalid { line: actual }) if actual == line)
+            );
+        }
     }
 
     #[test]

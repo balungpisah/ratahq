@@ -2888,6 +2888,128 @@ mod tests {
     }
 
     #[test]
+    fn a_listed_split_applies_each_relations_evidence_and_restores_the_person_once() {
+        let mut register = register();
+        for app in ["unknown", "ordinary"] {
+            register
+                .register_application(
+                    &registry(),
+                    application(app),
+                    TenantId::new(TENANT).unwrap(),
+                )
+                .unwrap();
+        }
+        settled_person(&mut register, "alice", APP_A, "user-1");
+        let decided = settled_person(&mut register, "alias", APP_B, "user-2");
+        let (unknown, unknown_key) = register
+            .join_existing("alias", "unknown", "user-3")
+            .unwrap();
+        let (ordinary, ordinary_key) = register
+            .join_existing("alias", "ordinary", "user-4")
+            .unwrap();
+        register
+            .open_resolution_case(
+                &adjudicator(),
+                &subject("alias"),
+                case("case-merge"),
+                DuplicateRiskDecision::SuspectedDuplicate,
+                "identity-resolution-case-opened",
+            )
+            .unwrap();
+        let record = merge(&mut register, BTreeSet::new());
+        let before = register.person(&record.duplicate).unwrap().person_epoch();
+        register
+            .end_listed_split_access(&policy(), &record.case, 1, &BTreeMap::new())
+            .unwrap();
+        for app in [APP_B, "unknown"] {
+            let successor = register
+                .pair_reserving_membership(&record.continuing, &application(app))
+                .unwrap()
+                .membership_id
+                .clone();
+            register
+                .reapply_departure(
+                    test_bootstrap(),
+                    ActorRef::new("removals-list").unwrap(),
+                    &successor,
+                    DepartureStage::Left,
+                )
+                .unwrap();
+        }
+        let evidence = BTreeMap::from([
+            (
+                decided.clone(),
+                SplitDepartureEvidence {
+                    owners: BTreeSet::from([record.continuing.clone()]),
+                    undecided: false,
+                },
+            ),
+            (
+                unknown.clone(),
+                SplitDepartureEvidence {
+                    owners: BTreeSet::new(),
+                    undecided: true,
+                },
+            ),
+        ]);
+        register
+            .split_merge_at(
+                &adjudicator(),
+                SplitAuthorization {
+                    case: case("case-split"),
+                    merge_case: record.case,
+                    assignments: BTreeMap::from([
+                        (
+                            decided,
+                            SplitAssignment::AssignTo {
+                                subject: record.duplicate.clone(),
+                            },
+                        ),
+                        (unknown, SplitAssignment::Ambiguous),
+                        (ordinary, SplitAssignment::Ambiguous),
+                    ]),
+                },
+                1,
+                Some(&evidence),
+                &BTreeMap::new(),
+            )
+            .unwrap();
+        let loaded = rows_roundtrip(&register);
+        let person = loaded.person(&record.duplicate).unwrap();
+        assert_eq!(person.disposition(), &PersonDisposition::Canonical);
+        assert_eq!(person.person_epoch(), before + 1);
+        let reserved = |who, app| {
+            loaded
+                .pair_reserving_membership(who, &application(app))
+                .map(|membership| membership.state)
+        };
+        assert_eq!(
+            reserved(&record.duplicate, APP_B),
+            Some(MembershipState::Provisional)
+        );
+        assert_eq!(reserved(&record.continuing, APP_B), None);
+        for who in [&record.duplicate, &record.continuing] {
+            assert_eq!(reserved(who, "unknown"), None);
+        }
+        assert!(
+            !loaded
+                .binding(&unknown_key)
+                .unwrap()
+                .state
+                .holds_reservation()
+        );
+        assert_eq!(reserved(&record.duplicate, "ordinary"), None);
+        assert_eq!(
+            reserved(&record.continuing, "ordinary"),
+            Some(MembershipState::Suspended)
+        );
+        assert_eq!(
+            loaded.binding(&ordinary_key).unwrap().state,
+            BindingState::Quarantined
+        );
+    }
+
+    #[test]
     fn an_ambiguous_split_assignment_suspends_the_relation_until_the_claimant_is_known() {
         let mut register = register();
         settled_person(&mut register, "alice", APP_A, "user-1");

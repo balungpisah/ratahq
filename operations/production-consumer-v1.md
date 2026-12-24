@@ -826,9 +826,17 @@ departure and every erasure. At each start, before the service answers anybody, 
 the database lacks. `seed` and the offline commands that write do the same before they write.
 Without a list the service does not start.
 
-The file format is `ratahq-removals-list/4`. Older files are refused. Keep the matching
-database and list together when rolling back. Never replace an existing list with an
-empty one. Each earlier membership in a departure records the merges that connect it
+The file format is `ratahq-removals-list/5`. When startup reports an older
+version and the required version, stop and keep the database and list together.
+In a disposable development setup, recreate both the database and the list
+with the current release.
+
+**Never rebuild the list from a database that holds real data.** Doing so loses
+every entry absent from that database, including departures and erasures since
+a backup was taken. Never substitute an empty list. Preserve the original list
+and use a release compatible with both it and the database.
+
+Each earlier membership in a departure records the merges that connect it
 to the membership left. Each tag identifies one application of a merge. Approving
 the same case again after a restore creates a fresh tag and keeps the old cancellation.
 A split adds an authenticated entry cancelling that connection.
@@ -836,10 +844,18 @@ The service checks all repairs before replaying any departure, including repairs
 committed to the database just before an interrupted append. It then appends any
 missing repairs. An independent departure by the other person still applies.
 
+Each departure includes an authenticated `replayed_close` flag. It is true only
+when someone closes a departure that the service had replayed from the list.
+The closure still ends the membership. Only the earlier entries establish who
+left, so closing the departure neither identifies an unknown person nor
+overrides a known one. A direct departure has the flag set to false even if it
+was already closed when the service first recorded it in the list.
+
 If a backup contains the merge but lacks its listed split, startup ends the same access
 as the split did and journals the action: the rebound sign-ins and every sign-in,
 passkey, recovery code, recovery, claim and invitation that came through them since the
-merge. It leaves the assignments to the adjudicators. A warning on `startup-removals-settled` reports `splits_pending`.
+merge. The next start completes a listed split that an earlier version ended only in part.
+It leaves the assignments to the adjudicators. A warning on `startup-removals-settled` reports `splits_pending`.
 On `RataHQListedSplitPending`, have two adjudicators repeat each outstanding split
 using the original evidence. Restart after approval to refresh the startup gauge
 `ratahq_startup_splits_pending` and confirm that it is zero.
