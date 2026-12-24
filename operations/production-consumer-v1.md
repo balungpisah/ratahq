@@ -843,18 +843,18 @@ On `RataHQListedSplitPending`, have two adjudicators repeat each outstanding spl
 using the original evidence. Restart after approval to refresh the startup gauge
 `ratahq_startup_splits_pending` and confirm that it is zero.
 
-A direct departure from the merged membership while the split is pending can
-block approval on any build. A departure replayed by an earlier build can also
-block approval. In either case, preserve the latest removals list and restore
-the original backup again with the current build before repeating the split.
-**Restoring again discards all writes since the first restore except what the
-removals list preserves.**
+The list can name the merged membership that was left without identifying
+which of the two people left it. If approval of a named assignment is refused
+for that reason, first try to clarify the departure with the people themselves.
+Withdraw or refuse the pending proposal and file a new split under a new case
+with `ambiguous` for that relation. A second adjudicator can approve it without
+another restore, including when a departure occurred while the split was pending
+or was replayed by an earlier build.
 
-If the list cannot establish who left a relation, startup still completes.
-An attempt to assign that relation to a person is refused. Withdraw or refuse
-the pending proposal, then file a new split under a new case with `ambiguous`
-for that relation. A second adjudicator can approve it without granting access.
-Use `remains-with` for a retained membership that stays with the continuing person.
+In this case approval separates the two people and closes the disputed relation.
+Neither receives a membership from it. Anyone who wants to participate again
+must join again. Use `remains-with` for a retained membership that stays with the
+continuing person.
 
 Set `removals_file` in `runtime.json` to an absolute path in a directory that the process may
 write and that is not part of the database or its backups. Then:
