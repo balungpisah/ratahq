@@ -200,12 +200,19 @@ def process_sample(pid):
             "io": key_values(f"/proc/{pid}/io")}
 
 
+def optional_cgroup_value(path):
+    # The root cgroup can expose CPU statistics without a quota interface.
+    try:
+        return path.read_text().strip()
+    except FileNotFoundError:
+        return None
+
+
 def linux_sample(pid):
     cgroup = Path("/sys/fs/cgroup")
     return {"at": time.perf_counter(), "unix_seconds": time.time(), "process": process_sample(pid),
             "cpu": key_values(cgroup / "cpu.stat"),
-            "pressure": {name: ((cgroup / f"{name}.pressure").read_text().strip()
-                                if (cgroup / f"{name}.pressure").exists() else None)
+            "pressure": {name: optional_cgroup_value(cgroup / f"{name}.pressure")
                          for name in ("cpu", "io", "memory")}}
 
 
@@ -329,7 +336,7 @@ def load(*args, **kwargs):
             "s.n_live_tup, s.n_dead_tup, s.n_mod_since_analyze, "
             "s.last_analyze::text, s.last_autoanalyze::text, s.analyze_count, s.autoanalyze_count "
             "FROM pg_stat_user_tables s JOIN pg_class c ON c.oid=s.relid ORDER BY s.relname").fetchall()
-        context["cpu_max"] = Path("/sys/fs/cgroup/cpu.max").read_text().strip()
+        context["cpu_max"] = optional_cgroup_value(Path("/sys/fs/cgroup/cpu.max"))
         context["ok"] = (not context["errors"] and not thread.is_alive()
                          and (state.get("analyze_after_writes") is None or "analyze" in context))
         result["attribution"] = context
@@ -360,6 +367,7 @@ if __name__ == "__main__":
             "pg_stat_statements": True, "track_io_timing": True,
             "autovacuum_disabled": args.disable_autovacuum or args.stable_statistics,
             "analyze_after_writes": args.analyze_after_writes,
+            "cpu_max_unavailable": "null means kernel interface absent",
             "pressure_unavailable": "null means kernel interface absent",
         }
         if any(not t.get("attribution", {}).get("ok", True) for t in report["trials"]):

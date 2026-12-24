@@ -489,9 +489,8 @@ def work_metrics(client):
     return result
 
 
-# This is intentionally explicit. The benchmark is allowed to select a stable subset of the
-# production capability manifest; adding a table to the schema manifest must not silently widen
-# benchmark authority or its measured workload.
+# Runtime readiness checks every table. Keep the list explicit so a new table
+# requires review before the disposable runtime role gains access to it.
 BENCHMARK_TABLES = (
     "journal",
     "contribution_records",
@@ -503,6 +502,8 @@ BENCHMARK_TABLES = (
     "registration_archives",
     "status_challenges",
     "subject_sessions",
+    "authority_entities",
+    "authority_tokens",
     "evidence_records",
     "evidence_transitions",
     "evidence_deliveries",
@@ -521,6 +522,8 @@ def _benchmark_grants():
     }
     missing = [name for name in BENCHMARK_TABLES if name not in table_privileges]
     require(not missing, f"benchmark tables missing from privilege manifest: {missing}")
+    unreviewed = sorted(table_privileges.keys() - BENCHMARK_TABLES)
+    require(not unreviewed, f"runtime tables missing from BENCHMARK_TABLES: {unreviewed}")
     lines = ["GRANT USAGE ON SCHEMA public TO bench_runtime;"]
     for table in BENCHMARK_TABLES:
         privileges = ", ".join(table_privileges[table])
