@@ -842,10 +842,19 @@ the adjudicators. A warning on `startup-removals-settled` reports `splits_pendin
 On `RataHQListedSplitPending`, have two adjudicators repeat each outstanding split
 using the original evidence. Restart after approval to refresh the startup gauge
 `ratahq_startup_splits_pending` and confirm that it is zero.
-A departure made directly on the merged membership while the split is pending can
-block approval. If this happened after restoring with an earlier build, restore
-the original backup again with the current build, keep the latest removals list,
-and repeat the split.
+
+A direct departure from the merged membership while the split is pending can
+block approval on any build. A departure replayed by an earlier build can also
+block approval. In either case, preserve the latest removals list and restore
+the original backup again with the current build before repeating the split.
+**Restoring again discards all writes since the first restore except what the
+removals list preserves.**
+
+If the list cannot establish who left a relation, startup still completes.
+An attempt to assign that relation to a person is refused. Withdraw or refuse
+the pending proposal, then file a new split under a new case with `ambiguous`
+for that relation. A second adjudicator can approve it without granting access.
+Use `remains-with` for a retained membership that stays with the continuing person.
 
 Set `removals_file` in `runtime.json` to an absolute path in a directory that the process may
 write and that is not part of the database or its backups. Then:
