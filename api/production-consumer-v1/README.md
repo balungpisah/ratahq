@@ -528,7 +528,7 @@ The answer is `{"result": {...}}` with the record reference, content digest, out
 names the transition id and the target's resulting `lifecycle_status`. A transition obeys the
 ledger's actor rule (correction, withdrawal and re-entry by the record's actor; dispute by any
 member; revocation and erasure by another member) and state machine, refused with
-`409 evidence-transition-forbidden`. Nobody can end a dispute with a transition for now: a new
+`409 evidence-transition-forbidden`. Nobody can end a dispute with a transition for now, so one filed by mistake stays open: a new
 `appeal` is always refused, and so is the re-entry of a record withdrawn while disputed.
 Correcting or withdrawing a disputed record stays possible. Every record of this application that
 replaces a disputed one, directly or in turn, stays out of the
