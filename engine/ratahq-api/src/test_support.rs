@@ -285,7 +285,7 @@ pub(crate) async fn initialized_service_with_config_at<S: ratahq_store::Store>(
     service
 }
 
-fn base64url(bytes: &[u8]) -> String {
+pub(crate) fn base64url(bytes: &[u8]) -> String {
     URL_SAFE_NO_PAD.encode(bytes)
 }
 

@@ -743,3 +743,174 @@ async fn a_pending_identity_proposal_persists_in_postgres_across_restart() {
     .unwrap();
     admin.close().await;
 }
+
+/// An ID token of `sub` from the test provider, signed with the key the route pins.
+fn id_token(sub: &str, nonce: &str, at: u64) -> String {
+    let header = base64url(
+        json!({"alg": "EdDSA", "kid": "idp-key"})
+            .to_string()
+            .as_bytes(),
+    );
+    let claims = base64url(
+        json!({
+            "iss": "https://idp.example",
+            "aud": "ratahq-subject-client",
+            "sub": sub,
+            "iat": at,
+            "exp": at + 300,
+            "auth_time": at,
+            "nonce": nonce,
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    let input = format!("{header}.{claims}");
+    let signature = signing_key(77).sign(input.as_bytes());
+    format!("{input}.{}", base64url(&signature.to_bytes()))
+}
+
+#[tokio::test]
+async fn a_sign_in_method_and_its_session_keep_their_route_in_postgres_across_restart() {
+    let (store, admin, schema) = postgres_store().await;
+    let at = now();
+    let mut service = started(store.clone(), at).await;
+    let secret = ratahq_identity::InvitationSecret::from_csprng_bytes([7; 32]);
+    let invitation = service
+        .commit(move |owner| {
+            let provisioned =
+                owner.provision_identity_membership(IdentityMembershipProvisioning {
+                    application: MANAGEMENT_APPLICATION.to_owned(),
+                    tenant: TENANT.to_owned(),
+                    subject: "subject-route-1".to_owned(),
+                    participation_epoch: "epoch-subject-route-1".to_owned(),
+                    account_user: "user-subject-route-1".to_owned(),
+                })?;
+            owner.issue_identity_invitation(&provisioned.membership, &secret, at)?;
+            Ok(secret.expose_once())
+        })
+        .await
+        .unwrap();
+    let service = std::sync::Arc::new(tokio::sync::Mutex::new(service));
+    let app = consumer_router(
+        ConsumerAppState::from_shared(std::sync::Arc::clone(&service), "https://api.ratahq.test")
+            .unwrap(),
+    );
+    let manager = token(&app, MANAGEMENT_CLIENT, "management-http-key", 11).await;
+    let (status, _, registered) = send(
+        &app,
+        command_request(
+            &format!(
+                "/api/v1/management/identity/applications/{MANAGEMENT_APPLICATION}/provider-routes"
+            ),
+            json!({
+                "idempotency_key": "pg-route",
+                "created_at_unix_seconds": now(),
+                "route": "primary",
+                "issuer": "https://idp.example",
+                "client_id": "ratahq-subject-client",
+                "redirect_uri": "https://api.ratahq.test/api/v1/subject/login/callback",
+                "authorization_endpoint": "https://idp.example/authorize",
+                "token_endpoint": "https://idp.example/token",
+                "namespace_scope_kind": "application",
+                "namespace_version": "v1",
+                "keys": [{
+                    "kty": "OKP",
+                    "kid": "idp-key",
+                    "crv": "Ed25519",
+                    "x": base64url(signing_key(77).verifying_key().as_bytes()),
+                }],
+            }),
+            &manager,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{registered}");
+    let nonce = "nonce-0123456789abcdef";
+    let sign_in_at = now();
+    let session = {
+        let mut service = service.lock().await;
+        service
+            .redeem_subject_invitation(
+                ratahq_service::RedeemInvitationCommand {
+                    created_at_unix_seconds: sign_in_at,
+                    application: MANAGEMENT_APPLICATION.to_owned(),
+                    route: "primary".to_owned(),
+                    invitation,
+                    id_token: id_token("idp-sub-route-1", nonce, sign_in_at),
+                    nonce: nonce.to_owned(),
+                },
+                sign_in_at,
+            )
+            .await
+            .unwrap();
+        service
+            .complete_subject_login(
+                MANAGEMENT_APPLICATION,
+                "primary",
+                &id_token("idp-sub-route-1", nonce, sign_in_at),
+                nonce,
+                None,
+                sign_in_at,
+            )
+            .await
+            .unwrap()
+            .handle
+    };
+    drop((app, service));
+
+    // Both stored records name the exact route.
+    let route = json!({"route": "primary", "scope": "application"});
+    let bindings: Vec<Vec<u8>> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT value_bytes FROM \"{schema}\".authority_entities WHERE collection = 'identity/binding'"
+    )))
+    .fetch_all(&admin)
+    .await
+    .unwrap();
+    let recorded: Vec<Value> = bindings
+        .iter()
+        .map(|row| serde_json::from_slice::<Value>(row).unwrap())
+        .filter(|binding| binding.get("sign_in_route").is_some())
+        .collect();
+    assert_eq!(recorded.len(), 1, "{recorded:?}");
+    assert_eq!(recorded[0]["sign_in_route"], route);
+    let anchors: Vec<Vec<u8>> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT anchor FROM \"{schema}\".subject_sessions"
+    )))
+    .fetch_all(&admin)
+    .await
+    .unwrap();
+    assert!(!anchors.is_empty());
+    for anchor in &anchors {
+        let anchor: Value = serde_json::from_slice(anchor).unwrap();
+        assert_eq!(anchor["sign_in_route"], route);
+    }
+
+    // A restart from the same schema revalidates the session and signs the person in again.
+    let mut restarted = started(store.clone(), at).await;
+    restarted
+        .read_authority()
+        .subject_session(&session, sign_in_at)
+        .await
+        .unwrap();
+    restarted
+        .complete_subject_login(
+            MANAGEMENT_APPLICATION,
+            "primary",
+            &id_token("idp-sub-route-1", nonce, sign_in_at),
+            nonce,
+            None,
+            sign_in_at,
+        )
+        .await
+        .unwrap();
+    drop(restarted);
+
+    store.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP SCHEMA \"{schema}\" CASCADE"
+    )))
+    .execute(&admin)
+    .await
+    .unwrap();
+    admin.close().await;
+}

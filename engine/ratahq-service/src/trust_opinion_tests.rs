@@ -343,15 +343,24 @@ async fn restart_with(
 
 /// Suspends the membership of scenario role `role`: it is no longer admitted.
 async fn suspend(fixture: &mut Fixture, role: &str) {
+    transition(
+        fixture,
+        role,
+        ratahq_identity::MembershipTransition::Suspend,
+    )
+    .await;
+}
+
+async fn transition(
+    fixture: &mut Fixture,
+    role: &str,
+    transition: ratahq_identity::MembershipTransition,
+) {
     let membership = fixture.memberships[role].clone();
     fixture
         .service
         .commit(|owner| {
-            owner.transition_identity_membership(
-                &membership,
-                ratahq_identity::MembershipTransition::Suspend,
-                "trust-opinion-test",
-            )
+            owner.transition_identity_membership(&membership, transition, "trust-opinion-test")
         })
         .await
         .unwrap();
@@ -1441,6 +1450,7 @@ fn key_for(head: u64, release: &str, bucket: Option<u64>) -> AreaKey {
         journal_head: head,
         last_expiry: None,
         excluded_sources: Vec::new(),
+        excluded_cross_app_sources: Vec::new(),
         cross_app_sources: Vec::new(),
     }
 }
@@ -1936,6 +1946,61 @@ async fn a_source_that_leaves_between_two_reads_stops_counting() {
         2,
         "admission is part of the cache key"
     );
+}
+
+/// The answer without a suspended source is the answer from before that source reported: every
+/// other number, count and explanation is the same, and reactivation restores the exact earlier
+/// answer.
+#[tokio::test]
+async fn a_suspended_source_stops_counting_and_nothing_else_changes() {
+    // The two views; the journal head is the only field that may differ between equal answers.
+    async fn both(fixture: &Fixture) -> [TrustOpinionAnswer; 2] {
+        let anchor = fixture.members.anchor.clone();
+        let mut answers = [
+            read(fixture, community(fixture)).await.unwrap(),
+            read(
+                fixture,
+                request(fixture, TrustOpinionView::Personal, Some(&anchor)),
+            )
+            .await
+            .unwrap(),
+        ];
+        for answer in &mut answers {
+            assert!(answer.lineage.evidence_journal_head.take().is_some());
+        }
+        answers
+    }
+
+    let mut fixture = served().await;
+    let without = both(&fixture).await;
+    let report = assessment(
+        "m-x-t",
+        &fixture.members.other,
+        &fixture.members.target,
+        AssessmentMeaning::InferredCapability,
+        AssessmentDirection::Favorable,
+        NOW - 100,
+    );
+    submit(&fixture, report).await;
+    let with = both(&fixture).await;
+    for (with, without) in with.iter().zip(&without) {
+        assert_ne!(with.favourable, without.favourable, "the report counts");
+        assert_eq!(
+            with.contributing_referees,
+            without.contributing_referees.map(|count| count + 1)
+        );
+    }
+
+    suspend(&mut fixture, "other").await;
+    assert_eq!(both(&fixture).await, without);
+
+    transition(
+        &mut fixture,
+        "other",
+        ratahq_identity::MembershipTransition::Reactivate,
+    )
+    .await;
+    assert_eq!(both(&fixture).await, with);
 }
 
 async fn prepared_and_fetched(

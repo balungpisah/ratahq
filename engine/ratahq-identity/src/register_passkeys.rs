@@ -91,12 +91,6 @@ impl IdentityRegister {
         Ok(usable)
     }
 
-    pub(super) fn is_ratahq_application(&self, application: &ApplicationId) -> bool {
-        self.provider_routes
-            .unordered_iter()
-            .any(|(_, route)| route.is_ratahq_core() && route.application() == application)
-    }
-
     /// Whether the session is of a RataHQ account that has a passkey. Its actions are confirmed
     /// with a passkey, whichever route of RataHQ's own application the session began with; one
     /// that is not a RataHQ sign-in has to sign in to RataHQ first. A departure session
@@ -547,7 +541,7 @@ mod tests {
     use super::{super::test_support::*, *};
     use crate::{
         passkey::NEW_PASSKEY_WAIT_SECONDS,
-        provider_verify::test_tokens::{NOW, route_config},
+        provider_verify::test_tokens::{NOW, route_config, valid_ed_token},
     };
 
     const ORIGIN: &str = "https://me.example";
@@ -560,7 +554,7 @@ mod tests {
         let mut register = register();
         register
             .register_ratahq_core_provider_route(
-                &registry(),
+                &policy(),
                 &tenant_one(),
                 route_config(APP_A, "primary"),
             )
@@ -907,11 +901,29 @@ mod tests {
             .join_existing("alice", APP_A, "returned-user")
             .unwrap();
         assert_ne!(old, new);
-        let cap = register.cap_for(&alice, Some(&app), SubjectSessionClass::Ordinary);
-        let login = fresh_login(&register, APP_A, "sub-alice");
+        // She has a RataHQ sign-in again. No command gives a returning person one yet, so a
+        // sign-in through a product route is recorded here as one through RataHQ's.
+        let core = fresh_login(&register, APP_A, "sub-alice")
+            .sign_in_route()
+            .clone();
         register
+            .register_provider_route(&policy(), &tenant_one(), route_config(APP_A, "product"))
+            .unwrap();
+        let login = register
+            .verify_provider_login(
+                &app,
+                &ProviderRouteId::new("product").unwrap(),
+                &valid_ed_token("sub-alice"),
+                &login_expectation(),
+            )
+            .unwrap();
+        let cap = register.cap_for(&alice, Some(&app), SubjectSessionClass::Ordinary);
+        let binding = register
             .link_binding_from_login(&cap, &alice, login, NOW)
             .unwrap();
+        let mut linked = register.binding(&binding).unwrap().clone();
+        linked.sign_in_route = Some(core);
+        register.register.bindings.insert(binding, linked);
         let mut laptop = device(2);
         first(&mut register, &mut laptop);
         register.register = rows_roundtrip(&register);

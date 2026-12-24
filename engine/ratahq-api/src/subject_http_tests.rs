@@ -150,6 +150,17 @@ async fn world_with_custody(
     route_bucket: Option<(u32, f64)>,
     adjust: impl FnOnce(&TestIdp, &mut CustodyMaterial),
 ) -> World {
+    let world = world_with_one_route(store, route_bucket, adjust).await;
+    register_route(&world, MANAGEMENT_APPLICATION, None).await;
+    world
+}
+
+/// The same world before the management application has a sign-in route of its own.
+async fn world_with_one_route(
+    store: InMemoryStore,
+    route_bucket: Option<(u32, f64)>,
+    adjust: impl FnOnce(&TestIdp, &mut CustodyMaterial),
+) -> World {
     let at = now();
     let clock = Arc::new(AtomicU64::new(at));
     let idp_clock = Arc::clone(&clock);
@@ -210,7 +221,6 @@ async fn world_with_custody(
         manager,
     };
     register_route(&world, APP, None).await;
-    register_route(&world, MANAGEMENT_APPLICATION, None).await;
     world
 }
 
@@ -261,6 +271,11 @@ async fn issue_invitation(
     .await;
     let invitation = body["result"]["invitation"].as_str().map(str::to_owned);
     (status, invitation, body)
+}
+
+/// A world whose management application is still free to become the RataHQ application.
+async fn ratahq_world() -> World {
+    world_with_one_route(InMemoryStore::new(), None, |_, _| {}).await
 }
 
 async fn world() -> World {

@@ -134,6 +134,7 @@ impl SubjectActs for IdentityRegister {
                         application,
                         membership: membership.clone(),
                         binding: None,
+                        sign_in_route: None,
                         membership_epoch: record.membership_epoch,
                     });
                 }

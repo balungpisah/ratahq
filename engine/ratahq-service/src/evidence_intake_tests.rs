@@ -1999,6 +1999,24 @@ async fn operator_signed_records_are_not_found_by_workloads() {
         .await
         .unwrap();
     let outcome = owned_outcome(&fixture, three, two).await;
+    // The workload's own disputed record, which it may correct only to records it submitted.
+    let own = assessment_request("own-disputed", one, two, &key("own-disputed"));
+    let own = submit(&fixture, &fixture.consumer, own).await.unwrap();
+    let step = |kind, name: &str| {
+        transition_in(
+            CONSUMER_APPLICATION,
+            kind,
+            name,
+            one,
+            own.record.clone(),
+            &own.content_digest,
+            &key(name),
+            CONSUMER_SEED,
+        )
+    };
+    transition(&fixture, step(TransitionKind::Dispute, "own-dispute"))
+        .await
+        .unwrap();
     let mut answers = Vec::new();
     for (label, id) in [("signed", "operator-signed"), ("absent", "never-stored")] {
         let target = EvidenceRecordRef::Assessment(AssessmentId::new(local(id)).unwrap());
@@ -2007,6 +2025,18 @@ async fn operator_signed_records_are_not_found_by_workloads() {
         } else {
             digest(b"x")
         };
+        let mut correction = step(TransitionKind::Correction, &format!("correct-{label}"));
+        correction.transition.content.successor = Some(SuccessorRef {
+            record: target.clone(),
+            content_digest: predecessor.clone(),
+        });
+        let wire = &mut correction.transition;
+        (
+            wire.signature_sha256,
+            wire.content_digest,
+            correction.signature_hex,
+        ) = sign(&wire.content, CONSUMER_SEED);
+        answers.push(code(transition(&fixture, correction).await.unwrap_err()));
         let dispute = transition_in(
             CONSUMER_APPLICATION,
             TransitionKind::Dispute,

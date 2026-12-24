@@ -88,6 +88,89 @@ defmodule RatahqConsumerTest do
     File.rm!(path)
   end
 
+  @tag :tmp_dir
+  test "save never exposes the credential, even while it is being created", %{tmp_dir: dir} do
+    parent = self()
+
+    observer =
+      spawn_link(fn ->
+        observe = fn observe, seen ->
+          receive do
+            :stop -> send(parent, {:exposed, Enum.uniq(seen)})
+          after
+            0 -> observe.(observe, exposed_files(dir) ++ seen)
+          end
+        end
+
+        observe.(observe, [])
+      end)
+
+    for _ <- 1..500 do
+      path = Path.join(dir, "cred.json")
+      assert :ok = Credentials.save(credentials(), path)
+      assert {:ok, %File.Stat{type: :regular, mode: mode}} = File.lstat(path)
+      assert Bitwise.band(mode, 0o777) == 0o600
+      assert File.ls!(dir) == ["cred.json"]
+      File.rm!(path)
+    end
+
+    send(observer, :stop)
+    assert_receive {:exposed, []}, 5_000
+  end
+
+  @tag :tmp_dir
+  test "save refuses an existing file or link and leaves nothing behind", %{tmp_dir: dir} do
+    existing = Path.join(dir, "existing.json")
+    File.write!(existing, "keep")
+
+    dangling = Path.join(dir, "dangling.json")
+    File.ln_s!(Path.join(dir, "elsewhere.json"), dangling)
+
+    link = Path.join(dir, "link.json")
+    File.ln_s!(existing, link)
+
+    for path <- [existing, dangling, link] do
+      assert {:error, %Error{reason: {:credential_file, :eexist}}} =
+               Credentials.save(credentials(), path)
+    end
+
+    assert File.read!(existing) == "keep"
+    assert Enum.sort(File.ls!(dir)) == ["dangling.json", "existing.json", "link.json"]
+
+    assert {:error, %Error{reason: {:credential_file, :enoent}}} =
+             Credentials.save(credentials(), Path.join([dir, "missing", "cred.json"]))
+  end
+
+  # Files another local user could open: directly in `dir`, or inside a subdirectory they may
+  # enter. Contents are listed before the subdirectory's mode is read, so tightening an empty
+  # directory is not reported.
+  defp exposed_files(dir) do
+    with {:ok, names} <- :file.list_dir(dir) do
+      Enum.flat_map(names, fn name ->
+        path = Path.join(dir, name)
+
+        case File.lstat(path) do
+          {:ok, %File.Stat{type: :regular, mode: mode}} ->
+            if Bitwise.band(mode, 0o077) == 0, do: [], else: [{name, Bitwise.band(mode, 0o777)}]
+
+          {:ok, %File.Stat{type: :directory}} ->
+            with {:ok, [_ | _] = inside} <- :file.list_dir(path),
+                 {:ok, %File.Stat{mode: mode}} when Bitwise.band(mode, 0o077) != 0 <-
+                   File.lstat(path) do
+              Enum.map(inside, &{name, &1})
+            else
+              _ -> []
+            end
+
+          _ ->
+            []
+        end
+      end)
+    else
+      _ -> []
+    end
+  end
+
   test "generate rejects empty identifiers" do
     assert {:error, %Error{reason: :invalid_credential}} = Credentials.generate("", "key-1")
     assert {:error, %Error{reason: :invalid_credential}} = Credentials.generate("client-1", "")

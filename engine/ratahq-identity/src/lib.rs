@@ -224,7 +224,9 @@ pub use person::{
 pub use provider_keys::{
     KEY_SET_MAX_AGE_SECONDS, ProviderKeyRefresh, ProviderKeySource, published_keys,
 };
-pub use provider_route::{PinnedKey, ProviderRoute, ProviderRouteConfig, TokenEndpointAuthMethod};
+pub use provider_route::{
+    PinnedKey, ProviderRoute, ProviderRouteConfig, SignInRoute, TokenEndpointAuthMethod,
+};
 pub use provider_verify::{
     LoginExpectation, ProviderLoginRejection, VerifiedProviderLogin, verify_id_token,
 };

@@ -117,7 +117,7 @@ impl IdentityRegister {
             reason: "route-changed",
         };
         let route = self
-            .provider_route(&verified.application, &verified.route)
+            .provider_route(&verified.application, verified.route())
             .ok_or(route_changed.clone())?;
         if route.is_withdrawn()
             || route.key_set_version() != verified.key_set_version
@@ -158,10 +158,12 @@ impl IdentityRegister {
     ) -> Result<SubjectCapability, IdentityError> {
         self.require_current_login(&verified, now)?;
         let authenticated_at = verified.authenticated_at;
+        let used = verified.sign_in_route.clone();
         let principal = AuthenticatedPrincipal::from_provider_login(
             verified.principal,
             verified.application,
             authenticated_at,
+            verified.sign_in_route,
         );
         let no_session = || refused("no ordinary session for this login");
         let key = principal.key().canonical();
@@ -173,13 +175,16 @@ impl IdentityRegister {
             // The principal holds no reservation: it may be the account of a membership its
             // person left but never closed (a lost leave response). That sign-in earns only a
             // departure session.
-            return self.departure_login(principal, authenticated_at);
+            return self.departure_login(principal, used, authenticated_at);
         };
         let membership = self
             .memberships
             .get(&binding.membership_id)
             .filter(|membership| &membership.application == principal.application())
             .ok_or_else(no_session)?;
+        if !self.sign_in_route_admits(binding, &membership.application, Some(&used)) {
+            return Err(no_session());
+        }
         let person = self
             .persons
             .get(&membership.subject)
@@ -202,6 +207,7 @@ impl IdentityRegister {
                 application: membership.application.clone(),
                 membership: membership.membership_id.clone(),
                 binding: Some(binding.binding_id.clone()),
+                sign_in_route: Some(used),
                 membership_epoch: membership.membership_epoch,
             }),
             class,
@@ -219,6 +225,7 @@ impl IdentityRegister {
     fn departure_login(
         &self,
         principal: AuthenticatedPrincipal,
+        used: SignInRoute,
         authenticated_at: u64,
     ) -> Result<SubjectCapability, IdentityError> {
         let no_session = || refused("no ordinary session for this login");
@@ -230,6 +237,7 @@ impl IdentityRegister {
             .filter(|binding| {
                 binding.state == BindingState::Revoked
                     && binding.fenced_by == Some(BindingFence::Departure)
+                    && self.sign_in_route_admits(binding, principal.application(), Some(&used))
                     && self
                         .memberships
                         .get(&binding.membership_id)
@@ -265,6 +273,7 @@ impl IdentityRegister {
                 application: membership.application.clone(),
                 membership: membership.membership_id.clone(),
                 binding: Some(binding.binding_id.clone()),
+                sign_in_route: Some(used),
                 membership_epoch: membership.membership_epoch,
             }),
             class: SubjectSessionClass::Departure,
@@ -302,6 +311,11 @@ impl IdentityRegister {
             || membership.application != anchor.application
             || person.person_epoch != anchor.person_epoch
             || !departure_admits(binding, membership, person)
+            || !self.sign_in_route_admits(
+                binding,
+                &anchor.application,
+                anchor.sign_in_route.as_ref(),
+            )
         {
             return Err(refuse());
         }
@@ -316,6 +330,7 @@ impl IdentityRegister {
                 application: membership.application.clone(),
                 membership: membership.membership_id.clone(),
                 binding: Some(binding.binding_id.clone()),
+                sign_in_route: anchor.sign_in_route.clone(),
                 membership_epoch: membership.membership_epoch,
             }),
             class: SubjectSessionClass::Departure,
@@ -372,6 +387,7 @@ impl IdentityRegister {
             authenticated_at: cap.authenticated_at,
             step_up: None,
             recovery_code: true,
+            sign_in_route: None,
             tag: String::new(),
         };
         anchor.tag = hex::encode(ring::hmac::sign(
@@ -390,6 +406,7 @@ impl IdentityRegister {
         let person = self.persons.get(&anchor.subject).ok_or_else(stale)?;
         if anchor.class != SubjectSessionClass::RightsRecovery
             || anchor.binding.is_some()
+            || anchor.sign_in_route.is_some()
             || membership.application != anchor.application
             || membership.membership_epoch != anchor.membership_epoch
             || person.person_epoch != anchor.person_epoch
@@ -408,6 +425,7 @@ impl IdentityRegister {
                 application: anchor.application.clone(),
                 membership: anchor.membership.clone(),
                 binding: None,
+                sign_in_route: None,
                 membership_epoch: anchor.membership_epoch,
             }),
             class: SubjectSessionClass::RightsRecovery,
@@ -417,7 +435,7 @@ impl IdentityRegister {
         })
     }
 
-    fn anchor_key(&self) -> ring::hmac::Key {
+    pub(super) fn anchor_key(&self) -> ring::hmac::Key {
         ring::hmac::Key::new(ring::hmac::HMAC_SHA256, self.handle_key.as_str().as_bytes())
     }
 
@@ -445,6 +463,11 @@ impl IdentityRegister {
             || membership.membership_epoch != relation.membership_epoch
             || person.person_epoch != cap.person_epoch
             || !class_admits(cap.class, binding, membership, person)
+            || !self.sign_in_route_admits(
+                binding,
+                &relation.application,
+                relation.sign_in_route.as_ref(),
+            )
         {
             return Err(unanchorable());
         }
@@ -460,6 +483,7 @@ impl IdentityRegister {
             authenticated_at: cap.authenticated_at,
             step_up: cap.step_up.recorded(),
             recovery_code: false,
+            sign_in_route: relation.sign_in_route.clone(),
             tag: String::new(),
         };
         anchor.tag = hex::encode(ring::hmac::sign(
@@ -497,6 +521,11 @@ impl IdentityRegister {
             || membership.application != anchor.application
             || membership.membership_epoch != anchor.membership_epoch
             || person.person_epoch != anchor.person_epoch
+            || !self.sign_in_route_admits(
+                binding,
+                &anchor.application,
+                anchor.sign_in_route.as_ref(),
+            )
         {
             return Err(stale());
         }
@@ -511,6 +540,7 @@ impl IdentityRegister {
                 application: anchor.application.clone(),
                 membership: anchor.membership.clone(),
                 binding: anchor.binding.clone(),
+                sign_in_route: anchor.sign_in_route.clone(),
                 membership_epoch: anchor.membership_epoch,
             }),
             class: anchor.class,
@@ -597,11 +627,21 @@ impl IdentityRegister {
         {
             return Err(step_up_required(action));
         }
+        let used = verified.sign_in_route.clone();
         let principal = AuthenticatedPrincipal::from_provider_login(
             verified.principal,
             verified.application,
             authenticated_at,
+            verified.sign_in_route,
         );
+        // A RataHQ-level session is re-proved only at that level.
+        let core_session = relation
+            .sign_in_route
+            .as_ref()
+            .is_some_and(|session| session.scope.is_ratahq_core());
+        if core_session && !used.scope.is_ratahq_core() {
+            return Err(refuse());
+        }
         let key = principal.key().canonical();
         let resolves = match cap.class {
             SubjectSessionClass::Ordinary => self
@@ -611,6 +651,7 @@ impl IdentityRegister {
                 .is_some_and(|binding| {
                     binding.state == BindingState::Active
                         && binding.membership_id == relation.membership
+                        && self.sign_in_route_admits(binding, &relation.application, Some(&used))
                 }),
             // A departure re-proves exactly the account its session was issued for (the
             // binding the leave revoked), never any binding the membership ever had.
@@ -619,7 +660,9 @@ impl IdentityRegister {
                 .as_ref()
                 .and_then(|binding_id| self.bindings.get(binding_id))
                 .is_some_and(|binding| {
-                    binding.membership_id == relation.membership && binding.key.canonical() == key
+                    binding.membership_id == relation.membership
+                        && binding.key.canonical() == key
+                        && self.sign_in_route_admits(binding, &relation.application, Some(&used))
                 }),
         };
         if !resolves {
@@ -731,6 +774,7 @@ impl IdentityRegister {
                 // The binding the leave revoked: a departure session names the account that
                 // left, and a departure step-up re-proves that same account.
                 binding: relation.binding.clone(),
+                sign_in_route: relation.sign_in_route.clone(),
                 membership_epoch: membership.membership_epoch,
             }),
             class: SubjectSessionClass::Departure,
@@ -868,6 +912,10 @@ impl IdentityRegister {
                 Some(SubjectRelation {
                     application: application.clone(),
                     membership: membership_id.clone(),
+                    sign_in_route: binding
+                        .as_ref()
+                        .and_then(|binding| self.bindings.get(binding))
+                        .and_then(|binding| binding.sign_in_route.clone()),
                     binding,
                     membership_epoch: membership.membership_epoch,
                 })

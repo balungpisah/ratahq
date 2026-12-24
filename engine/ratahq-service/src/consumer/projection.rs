@@ -153,35 +153,39 @@ impl ReadCore {
         if is_workload_platform_handle(workload, subject) {
             return Err(membership_not_admitted());
         }
+        self.admitted_membership(&workload.tenant_id, &workload.application_id, subject)
+            .ok_or_else(membership_not_admitted)
+    }
+
+    /// The currently admitted membership `subject` holds in `application` of `tenant`: Active,
+    /// of a canonical person whose control and participation are current.
+    pub(crate) fn admitted_membership(
+        &self,
+        tenant: &str,
+        application: &str,
+        subject: &str,
+    ) -> Option<super::AdmittedMembership> {
         let handle = MembershipHandle::deserialize(serde::de::value::StrDeserializer::<
             serde::de::value::Error,
         >::new(subject))
-        .map_err(|_| membership_not_admitted())?;
-        let Ok(application) = IdentityApplicationId::new(workload.application_id.clone()) else {
-            return Err(membership_not_admitted());
-        };
-        let Ok(tenant) = IdentityTenantId::new(workload.tenant_id.clone()) else {
-            return Err(membership_not_admitted());
-        };
+        .ok()?;
+        let application = IdentityApplicationId::new(application.to_owned()).ok()?;
+        let tenant = IdentityTenantId::new(tenant.to_owned()).ok()?;
         let membership = self
             .identity()
             .membership_by_handle(&application, &handle)
             .filter(|membership| {
                 membership.tenant == tenant && membership.state == MembershipState::Active
-            })
-            .ok_or_else(membership_not_admitted)?;
-        let person = self
-            .identity()
+            })?;
+        self.identity()
             .person(&membership.subject)
             .filter(|person| {
                 person.uncertainty().is_none()
                     && person.control().is_current()
                     && *person.disposition() == PersonDisposition::Canonical
                     && person.participation().status() == ParticipationEpochStatus::Active
-            })
-            .ok_or_else(membership_not_admitted)?;
-        let _ = person;
-        Ok(super::AdmittedMembership {
+            })?;
+        Some(super::AdmittedMembership {
             handle,
             subject: membership.subject.clone(),
             membership_epoch: membership.membership_epoch,

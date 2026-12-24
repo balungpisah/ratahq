@@ -130,6 +130,7 @@ impl IdentityRegister {
                     application: membership.application.clone(),
                     membership: membership.membership_id.clone(),
                     binding: None,
+                    sign_in_route: Some(verified.sign_in_route.clone()),
                     membership_epoch: membership.membership_epoch,
                 }),
                 class: SubjectSessionClass::Ordinary,
@@ -141,6 +142,7 @@ impl IdentityRegister {
                 verified.principal,
                 verified.application,
                 verified.authenticated_at,
+                verified.sign_in_route,
             );
             // The redemption event and the binding it creates; every link refusal is proved
             // before the invitation is consumed.

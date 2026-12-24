@@ -45,7 +45,7 @@ use subtle::ConstantTimeEq;
 
 use crate::{
     domain::{ApplicationId, ExternalPrincipalRef, ProviderRouteId, ProviderSubject},
-    provider_route::{PinnedKey, ProviderRoute},
+    provider_route::{PinnedKey, ProviderRoute, SignInRoute},
 };
 
 /// Upper bound on a presented compact ID token.
@@ -139,7 +139,7 @@ impl ProviderLoginRejection {
 #[derive(Debug, Eq, PartialEq)]
 pub struct VerifiedProviderLogin {
     pub(crate) application: ApplicationId,
-    pub(crate) route: ProviderRouteId,
+    pub(crate) sign_in_route: SignInRoute,
     pub(crate) key_set_version: u64,
     pub(crate) principal: ExternalPrincipalRef,
     pub(crate) authenticated_at: u64,
@@ -155,8 +155,12 @@ impl VerifiedProviderLogin {
         &self.application
     }
 
+    pub fn sign_in_route(&self) -> &SignInRoute {
+        &self.sign_in_route
+    }
+
     pub fn route(&self) -> &ProviderRouteId {
-        &self.route
+        &self.sign_in_route.route
     }
 
     pub fn authenticated_at(&self) -> u64 {
@@ -424,7 +428,7 @@ fn check_claims(
         .map_err(|_| R::SubjectInvalid)?;
     Ok(VerifiedProviderLogin {
         application: route.application().clone(),
-        route: route.route().clone(),
+        sign_in_route: route.sign_in_route(),
         key_set_version: route.key_set_version(),
         principal,
         authenticated_at: auth_time.unwrap_or(issued),

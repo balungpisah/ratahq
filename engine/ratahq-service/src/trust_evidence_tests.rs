@@ -476,7 +476,7 @@ fn records_of_a_source_that_is_not_admitted_are_left_out_and_counted() {
         area_sources(
             &records,
             &ApplicationId::new(APP).unwrap(),
-            &ContextId::new(CONTEXT).unwrap()
+            &ContextId::new(CONTEXT).unwrap(),
         ),
         vec![handle(1), handle(3)]
     );
@@ -1183,6 +1183,7 @@ fn map_at(records: &[DerivationLedgerRecord], serving_time: u64) -> MappedArea {
             application: ApplicationId::new(OTHER_APP).unwrap(),
             source_subject: handle(7),
             local_subject: handle(2),
+            excluded_sources: BTreeSet::new(),
         }],
     )
     .unwrap()

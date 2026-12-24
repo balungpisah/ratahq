@@ -501,10 +501,11 @@ impl RataHqService {
     ) -> Result<(), ServiceError> {
         let config = route_config(command, command.created_at_unix_seconds)?;
         let application = config.application.clone();
-        let (capability, tenant, identity) =
-            self.identity_tenant_administration(manager, &application)?;
+        let operator = self
+            .operator_for_test(ratahq_identity::IdentityActorRole::ConstitutionalPolicyAuthority)?;
+        let (_, tenant, identity) = self.identity_tenant_administration(manager, &application)?;
         identity
-            .register_ratahq_core_provider_route(&capability, &tenant, config)
+            .register_ratahq_core_provider_route(&operator, &tenant, config)
             .map_err(route_refusal)
     }
 

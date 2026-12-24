@@ -3,7 +3,7 @@
 
 use ratahq_test_idp::passkey::SoftwarePasskey;
 
-use super::{person_controls::register_core_route, *};
+use super::{person_controls::signed_in_to_ratahq, *};
 use crate::passport_concurrency::GatedStore;
 
 const LIST: &str = "/api/v1/subject/passkeys";
@@ -11,15 +11,6 @@ const CONFIRMATION: &str = "/api/v1/subject/passkeys/confirmation";
 const HOURS_72: u64 = 72 * 60 * 60;
 
 type Answer = (StatusCode, HeaderMap, Value);
-
-/// A person signed in to RataHQ itself.
-async fn person(world: &World) -> String {
-    let (_, invitation) = world.invitations[1].clone();
-    world.idp.set_subject("idp-sub-carol");
-    let cookie = signed_in(world, MANAGEMENT_APPLICATION, &invitation).await;
-    register_core_route(world, MANAGEMENT_APPLICATION).await;
-    cookie
-}
 
 async fn signed_in_again(world: &World) -> String {
     let (outcome, cookie) = login(world, MANAGEMENT_APPLICATION).await;
@@ -106,7 +97,7 @@ async fn added(
 
 /// A person with one passkey.
 async fn person_with_passkey(world: &World) -> (String, SoftwarePasskey) {
-    let cookie = person(world).await;
+    let cookie = signed_in_to_ratahq(world).await;
     let cookie = step_up(world, &cookie, "add-passkey").await;
     let mut phone = SoftwarePasskey::new(SITE, 1);
     let (cookie, _) = added(world, &cookie, "Phone", "add-phone", &mut phone).await;
@@ -130,7 +121,7 @@ async fn begin_step_up(world: &World, cookie: &str, action: &str) -> (StatusCode
 
 #[tokio::test]
 async fn once_there_is_a_passkey_it_confirms_what_the_account_does() {
-    let world = world().await;
+    let world = ratahq_world().await;
     let (cookie, mut phone) = person_with_passkey(&world).await;
     for action in ["leave", "link", "unlink", "recovery-codes", "create-grant"] {
         let refused = begin_step_up(&world, &cookie, action).await;
@@ -143,14 +134,14 @@ async fn once_there_is_a_passkey_it_confirms_what_the_account_does() {
     assert_eq!(status, StatusCode::OK, "{body}");
     let cookie = set_cookie_value(&headers, SESSION).unwrap();
     let cookie = confirmed(&world, &cookie, "link", &mut phone).await;
-    let (outcome, cookie) = link_with(&world, &cookie, "idp-sub-carol-second").await;
+    let (outcome, cookie) = link_with(&world, &cookie, "idp-sub-dana-second").await;
     assert_eq!(outcome, "/me?link=ok");
     let cookie = confirmed(&world, &cookie.unwrap(), "leave", &mut phone).await;
     let (status, headers, body) = leave(&world, &cookie, "leave-ratahq").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     // Leaving was confirmed with the passkey; closing it for good takes the provider sign-in.
     let departure = set_cookie_value(&headers, SESSION).unwrap();
-    world.idp.set_subject("idp-sub-carol");
+    world.idp.set_subject("idp-sub-dana");
     let departure = step_up(&world, &departure, "leave").await;
     let (status, _, body) = close(&world, &departure, "close-ratahq").await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -158,7 +149,7 @@ async fn once_there_is_a_passkey_it_confirms_what_the_account_does() {
 
 #[tokio::test]
 async fn a_confirmation_ends_when_its_passkey_is_removed() {
-    let world = world().await;
+    let world = ratahq_world().await;
     let (cookie, mut phone) = person_with_passkey(&world).await;
     let cookie = confirmed(&world, &cookie, "add-passkey", &mut phone).await;
     let mut laptop = SoftwarePasskey::new(SITE, 2);
@@ -196,9 +187,9 @@ async fn a_confirmation_ends_when_its_passkey_is_removed() {
 
 #[tokio::test]
 async fn a_grant_from_the_account_needs_its_passkey_too() {
-    let world = world().await;
+    let world = ratahq_world().await;
     // Another session, confirmed with the provider sign-in before there was a passkey.
-    let first = person(&world).await;
+    let first = signed_in_to_ratahq(&world).await;
     let other = signed_in_again(&world).await;
     let other = step_up(&world, &other, "create-grant").await;
     let first = step_up(&world, &first, "add-passkey").await;
@@ -250,7 +241,7 @@ const REFUSED: (StatusCode, &str) = (StatusCode::UNPROCESSABLE_ENTITY, "passkey-
 
 #[tokio::test]
 async fn a_person_adds_a_second_passkey_with_the_first_and_names_both() {
-    let world = world().await;
+    let world = ratahq_world().await;
     let (cookie, mut phone) = person_with_passkey(&world).await;
     // The step-up was used up with the addition.
     assert_problem(
@@ -298,7 +289,7 @@ async fn a_person_adds_a_second_passkey_with_the_first_and_names_both() {
 
 #[tokio::test]
 async fn a_removal_takes_effect_after_72_hours_unless_another_method_cancels_it() {
-    let world = world().await;
+    let world = ratahq_world().await;
     let (cookie, mut phone) = person_with_passkey(&world).await;
     let cookie = confirmed(&world, &cookie, "add-passkey", &mut phone).await;
     let mut laptop = SoftwarePasskey::new(SITE, 2);
@@ -370,7 +361,7 @@ async fn a_removal_takes_effect_after_72_hours_unless_another_method_cancels_it(
 
 #[tokio::test]
 async fn a_counter_that_goes_back_is_refused_and_one_that_stays_zero_is_not() {
-    let world = world().await;
+    let world = ratahq_world().await;
     let (cookie, mut phone) = person_with_passkey(&world).await;
     let cookie = confirmed(&world, &cookie, "add-passkey", &mut phone).await;
     phone.counter = Some(9);
@@ -392,7 +383,7 @@ async fn a_counter_that_goes_back_is_refused_and_one_that_stays_zero_is_not() {
 
 #[tokio::test]
 async fn a_ceremony_is_for_one_session_once_within_five_minutes() {
-    let world = world().await;
+    let world = ratahq_world().await;
     let (cookie, mut phone) = person_with_passkey(&world).await;
     let refuse = async |cookie: &str, body: &Value| {
         assert_problem(
@@ -424,7 +415,7 @@ async fn a_ceremony_is_for_one_session_once_within_five_minutes() {
 
 #[tokio::test]
 async fn an_addition_belongs_to_the_session_that_started_it() {
-    let world = world().await;
+    let world = ratahq_world().await;
     let (cookie, mut phone) = person_with_passkey(&world).await;
     let other = signed_in_again(&world).await;
     let cookie = confirmed(&world, &cookie, "add-passkey", &mut phone).await;
@@ -441,7 +432,7 @@ async fn an_addition_belongs_to_the_session_that_started_it() {
 
 #[tokio::test]
 async fn a_change_waits_for_its_confirmation_to_be_used_up() {
-    let mut world = world().await;
+    let mut world = ratahq_world().await;
     let (cookie, mut phone) = person_with_passkey(&world).await;
     // The same service over a store that can refuse to end a session.
     let store = GatedStore::over(world.store.clone());
@@ -476,7 +467,7 @@ async fn a_change_waits_for_its_confirmation_to_be_used_up() {
 
 #[tokio::test]
 async fn a_confirmation_about_passkeys_does_not_create_a_grant() {
-    let world = world().await;
+    let world = ratahq_world().await;
     let (cookie, mut phone) = person_with_passkey(&world).await;
     let cookie = confirmed(&world, &cookie, "add-passkey", &mut phone).await;
     let grant = grant_body(&world);
@@ -496,7 +487,7 @@ async fn a_confirmation_about_passkeys_does_not_create_a_grant() {
 
 #[tokio::test]
 async fn only_a_ratahq_sign_in_on_a_configured_site_has_passkeys() {
-    let world = world().await;
+    let world = ratahq_world().await;
     let (_, invitation) = world.invitations[0].clone();
     let product = signed_in(&world, APP, &invitation).await;
     let class = "subject-session-class-insufficient";
@@ -564,7 +555,7 @@ async fn leaving_erases_the_passkey_row_across_service_restarts() {
         count
     }
 
-    let world = world().await;
+    let world = ratahq_world().await;
     let (cookie, mut phone) = person_with_passkey(&world).await;
     assert_eq!(passkey_rows(&world).await, 1);
     let cookie = confirmed(&world, &cookie, "leave", &mut phone).await;

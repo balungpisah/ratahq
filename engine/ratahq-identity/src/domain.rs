@@ -46,7 +46,7 @@ use ratahq_identifiers::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::error::IdentityError;
+use crate::{error::IdentityError, provider_route::SignInRoute};
 
 pub const MAX_IDENTIFIER_BYTES: usize = ratahq_identifiers::MAX_IDENTIFIER_BYTES;
 
@@ -620,6 +620,9 @@ pub struct AuthenticatedPrincipal {
     /// application-local logins, which RataHQ does not verify.
     #[serde(skip_serializing_if = "Option::is_none")]
     authenticated_at: Option<u64>,
+    /// The route that verified the provider login. Absent for application-local logins.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sign_in_route: Option<SignInRoute>,
 }
 
 impl AuthenticatedPrincipal {
@@ -634,6 +637,7 @@ impl AuthenticatedPrincipal {
             application,
             proof_class: ProofClass::ProviderAssertion,
             authenticated_at: None,
+            sign_in_route: None,
         }
     }
 
@@ -644,12 +648,14 @@ impl AuthenticatedPrincipal {
         principal: ExternalPrincipalRef,
         application: ApplicationId,
         authenticated_at: u64,
+        sign_in_route: SignInRoute,
     ) -> Self {
         Self {
             key: BindingKey::ExternalPrincipal(principal),
             application,
             proof_class: ProofClass::InvitationRedemption,
             authenticated_at: Some(authenticated_at),
+            sign_in_route: Some(sign_in_route),
         }
     }
 
@@ -659,12 +665,14 @@ impl AuthenticatedPrincipal {
         principal: ExternalPrincipalRef,
         application: ApplicationId,
         authenticated_at: u64,
+        sign_in_route: SignInRoute,
     ) -> Self {
         Self {
             key: BindingKey::ExternalPrincipal(principal),
             application,
             proof_class: ProofClass::ProviderAssertion,
             authenticated_at: Some(authenticated_at),
+            sign_in_route: Some(sign_in_route),
         }
     }
 
@@ -696,6 +704,7 @@ impl AuthenticatedPrincipal {
             application,
             proof_class,
             authenticated_at: None,
+            sign_in_route: None,
         })
     }
 
@@ -714,6 +723,11 @@ impl AuthenticatedPrincipal {
     /// The verified provider authentication instant, when this is a provider login.
     pub fn authenticated_at(&self) -> Option<u64> {
         self.authenticated_at
+    }
+
+    /// The route that verified this provider login, when it is one.
+    pub fn sign_in_route(&self) -> Option<&SignInRoute> {
+        self.sign_in_route.as_ref()
     }
 
     pub(crate) fn require_application(

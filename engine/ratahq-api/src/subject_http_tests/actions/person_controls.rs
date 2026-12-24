@@ -2,9 +2,11 @@
 //! Test builds hold every answer to the published contract; these tests make each of these
 //! operations answer.
 
+use ed25519_dalek::Signer as _;
 use ratahq_service::{RegisterProviderRouteCommand, client_auth::AuthorizedWorkload};
 
 use super::*;
+use crate::test_support::{base64url, signing_key};
 
 async fn enrol(world: &World, account: &str, key: &str) -> Value {
     let (status, _, body) = send(
@@ -34,7 +36,7 @@ async fn claim_link(world: &World, handle: &str, key: &str) -> (StatusCode, Head
 }
 
 /// Make the test provider a RataHQ sign-in route of `application`.
-pub(super) async fn register_core_route(world: &World, application: &str) {
+async fn register_core_route(world: &World, application: &str) {
     let at = world.clock.load(Ordering::SeqCst);
     let manager = AuthorizedWorkload {
         client_id: "client-http-management".to_owned(),
@@ -50,7 +52,7 @@ pub(super) async fn register_core_route(world: &World, application: &str) {
         "idempotency_key": "core-route-registration-key",
         "created_at_unix_seconds": at,
         "application": application,
-        "route": "ratahq-core",
+        "route": ROUTE,
         "issuer": world.idp.issuer(),
         "client_id": CLIENT,
         "redirect_uri": CALLBACK,
@@ -68,6 +70,43 @@ pub(super) async fn register_core_route(world: &World, application: &str) {
         .commit(move |owner| owner.register_core_provider_route_for_test(&manager, &command))
         .await
         .unwrap();
+}
+
+/// A new person signs up through that route, then signs in over HTTP: their session. The world
+/// must have no product route in the management application ([`ratahq_world`]).
+pub(super) async fn signed_in_to_ratahq(world: &World) -> String {
+    let at = world.clock.load(Ordering::SeqCst);
+    register_core_route(world, MANAGEMENT_APPLICATION).await;
+    let nonce = "nonce-0123456789abcdef";
+    let part = |value: Value| base64url(value.to_string().as_bytes());
+    let input = format!(
+        "{}.{}",
+        part(json!({"alg": "EdDSA", "kid": "test-idp-key-1"})),
+        part(json!({
+            "iss": world.idp.issuer(), "aud": CLIENT, "sub": "idp-sub-dana",
+            "iat": at, "exp": at + 300, "auth_time": at, "nonce": nonce,
+        }))
+    );
+    let signature = signing_key(41).sign(input.as_bytes());
+    let id_token = format!("{input}.{}", base64url(&signature.to_bytes()));
+    world
+        .service
+        .lock()
+        .await
+        .commit(move |owner| {
+            owner.sign_up_through_core_route_for_test(
+                (MANAGEMENT_APPLICATION, ROUTE),
+                "subject-dana",
+                (&id_token, nonce),
+                at,
+            )
+        })
+        .await
+        .unwrap();
+    world.idp.set_subject("idp-sub-dana");
+    let (outcome, cookie) = login(world, MANAGEMENT_APPLICATION).await;
+    assert_eq!(outcome, "/me?signin=ok");
+    cookie.unwrap()
 }
 
 #[tokio::test]
@@ -98,22 +137,21 @@ async fn an_operator_declared_membership_says_so_to_its_platform() {
 
 #[tokio::test]
 async fn a_claim_link_is_accepted_only_from_a_ratahq_sign_in_and_keeps_the_handle() {
-    let world = world().await;
+    let world = ratahq_world().await;
     let member = enrol(&world, "member-to-claim", "enrol-claim").await;
     assert_eq!(member["state"], "unclaimed");
     let handle = member["membership_handle"].as_str().unwrap().to_owned();
-    let (_, carol_invitation) = world.invitations[1].clone();
-    world.idp.set_subject("idp-sub-carol");
-    let carol = signed_in(&world, MANAGEMENT_APPLICATION, &carol_invitation).await;
+    let (_, bob_invitation) = world.invitations[0].clone();
+    let bob = signed_in(&world, APP, &bob_invitation).await;
 
     let (status, _, issued) = claim_link(&world, &handle, "claim-link").await;
     assert_eq!(status, StatusCode::OK, "{issued}");
     assert_eq!(issued["result"]["membership_handle"], handle);
-    let accept = async |key: &str| {
+    let accept = async |session: &str, key: &str| {
         post_action(
             &world,
             "/api/v1/subject/claims/accept",
-            &carol,
+            session,
             key,
             Some(json!({"claim_token": issued["result"]["claim_token"]})),
         )
@@ -121,12 +159,18 @@ async fn a_claim_link_is_accepted_only_from_a_ratahq_sign_in_and_keeps_the_handl
     };
     // The platform's own provider is not a RataHQ sign-in. The refusal leaves the link usable.
     assert_problem(
-        &accept("claim-by-platform").await,
+        &accept(&bob, "claim-by-platform").await,
         StatusCode::FORBIDDEN,
         "subject-session-class-insufficient",
     );
-    register_core_route(&world, MANAGEMENT_APPLICATION).await;
-    let (status, _, accepted) = accept("claim-by-person").await;
+    let dana = signed_in_to_ratahq(&world).await;
+    // Nor once a RataHQ route uses the same provider.
+    assert_problem(
+        &accept(&bob, "claim-by-platform-later").await,
+        StatusCode::FORBIDDEN,
+        "subject-session-class-insufficient",
+    );
+    let (status, _, accepted) = accept(&dana, "claim-by-person").await;
     assert_eq!(status, StatusCode::OK, "{accepted}");
     assert_eq!(accepted["result"]["membership_handle"], handle);
     assert_eq!(accepted["result"]["application"], APP);
@@ -135,16 +179,13 @@ async fn a_claim_link_is_accepted_only_from_a_ratahq_sign_in_and_keeps_the_handl
         accepted["result"]["ceremony_id"],
         issued["result"]["ceremony_id"]
     );
-    assert!(
-        !accepted.to_string().contains("subject-carol"),
-        "{accepted}"
-    );
+    assert!(!accepted.to_string().contains("subject-dana"), "{accepted}");
     // A lost answer: the same request again returns the same receipt. A new one is refused.
-    let (status, _, repeated) = accept("claim-by-person").await;
+    let (status, _, repeated) = accept(&dana, "claim-by-person").await;
     assert_eq!(status, StatusCode::OK, "{repeated}");
     assert_eq!(repeated, accepted);
     assert_problem(
-        &accept("claim-second-time").await,
+        &accept(&dana, "claim-second-time").await,
         StatusCode::UNAUTHORIZED,
         "invalid-token",
     );
@@ -172,7 +213,7 @@ async fn a_claimed_membership_that_was_left_stays_gone_in_a_copy_from_before_the
     std::fs::create_dir(&directory).unwrap();
     let list = directory.join("removals.jsonl");
 
-    let world = world().await;
+    let world = ratahq_world().await;
     world.service.lock().await.create_removals(&list).unwrap();
     world
         .service
@@ -195,18 +236,15 @@ async fn a_claimed_membership_that_was_left_stays_gone_in_a_copy_from_before_the
     world.idp.set_subject("idp-sub-member");
     let before = signed_in(&world, APP, &invitation.unwrap()).await;
 
-    let (_, carol_invitation) = world.invitations[1].clone();
-    world.idp.set_subject("idp-sub-carol");
-    let carol = signed_in(&world, MANAGEMENT_APPLICATION, &carol_invitation).await;
     let older = world.store.detached_copy_for_test();
 
-    register_core_route(&world, MANAGEMENT_APPLICATION).await;
+    let claimant = signed_in_to_ratahq(&world).await;
     let (status, _, issued) = claim_link(&world, &handle, "claim-link").await;
     assert_eq!(status, StatusCode::OK, "{issued}");
     let (status, _, accepted) = post_action(
         &world,
         "/api/v1/subject/claims/accept",
-        &carol,
+        &claimant,
         "claim-by-person",
         Some(json!({"claim_token": issued["result"]["claim_token"]})),
     )

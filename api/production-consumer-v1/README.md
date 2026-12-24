@@ -449,7 +449,8 @@ the direct-evidence projection; it never merges into one number with it.
 Platform evidence intake is `POST /api/v1/evidence/records` (one signed record of any of the
 seven kinds: `event`, `assessment`, `outcome`, `resolution`, `boundary-action`, `safety-report`,
 `portable-claim`) and `POST /api/v1/evidence/transitions` (one signed lifecycle transition:
-`correction`, `withdrawal`, `dispute`, `appeal`, `revocation`, `erasure`, `re-entry`). Both take a
+`correction`, `withdrawal`, `dispute`, `appeal` (not accepted for now), `revocation`, `erasure`,
+`re-entry`). Both take a
 `trust-submit` workload bearer and an `Idempotency-Key`, and are the only public HTTP reach into
 the evidence ledger. They are ordinary writes but not sealed-state commits: no service writer
 lock is taken, the ledger's own delivery key and atomic store write decide idempotency, and a
@@ -526,11 +527,20 @@ The answer is `{"result": {...}}` with the record reference, content digest, out
 (`accepted` | `duplicate-delivery`) and `ingested_at_unix_seconds`; a transition's receipt also
 names the transition id and the target's resulting `lifecycle_status`. A transition obeys the
 ledger's actor rule (correction, withdrawal and re-entry by the record's actor; dispute by any
-member; appeal, revocation and erasure by another member) and state machine, refused with
-`409 evidence-transition-forbidden`. A record's `expires_at` ends its validity period:
-from that second on it [no longer counts in a trust opinion](#what-enters). It does not end the
-right to contest or repair the record: an expired record can still be disputed, appealed, corrected,
-withdrawn, revoked and erased under the same rules. Only its re-entry is refused, with `422
+member; revocation and erasure by another member) and state machine, refused with
+`409 evidence-transition-forbidden`. Nobody can end a dispute with a transition for now: a new
+`appeal` is always refused, and so is the re-entry of a record withdrawn while disputed.
+Correcting or withdrawing a disputed record stays possible. Every record of this application that
+replaces a disputed one, directly or in turn, stays out of the
+[trust opinion](#live-trust-opinions), the reliability derivation and the room projection until
+the dispute ends, whatever it changes, and counts in `disputed_excluded` for its own subject. The
+`successor` that corrects a disputed record, or a record held this way, must be one this
+application submitted, or the answer is `404 evidence-record-not-found`. A dispute about
+one submitter's record never holds a record that another submitter stored. An `appeal` or re-entry
+stored earlier keeps its effect. A record's `expires_at` ends its validity period: from that second
+on it [no longer counts in a trust opinion](#what-enters). It does not end the right to contest or
+repair the record: an expired record can still be disputed, corrected, withdrawn, revoked and
+erased under the same rules. Its re-entry is refused, with `422
 evidence-record-invalid`. A new resolution still needs an unexpired, active assessment and
 outcome. A target that does not exist, a target another application
 stored, and a record the operator signed are refused alike with `404 evidence-record-not-found`;
@@ -541,8 +551,9 @@ evidence custody for the tenant nor the evidence master
 ([evidence custody](#evidence-custody-is-derived)) refuses with
 `contextual-evidence-unconfigured`.
 
-Decided 2026-12-23, not built: another member's appeal will no longer lift a dispute. Only the
-person who filed it, or an independent reviewer, will make the record count again
+Another member's appeal no longer lifts a dispute. Decided 2026-12-23, not built: the person who
+filed a dispute can take it back, and an independent reviewer can end it. Until one of these is
+built, nobody can end a dispute, also one filed by mistake
 ([decisions](../../knowledge/passport/person-control-decisions-2026-12-23.md)).
 
 ### The platform handle
@@ -762,8 +773,9 @@ Decimal strings are on the parameter set's grid, rounded in the direction that c
 - `band`: `none` | `weak` | `moderate` | `strong`, from the amount of evidence alone.
 - `contributing_referees`, `distinct_dependencies`, `disputed_excluded`: how many reporters
   carried weight, how many distinct facts they reported, and how many disputed, unexpired
-  records about this subject were left out. When `resource-budget-exceeded` stopped the
-  computation the first two are absent: nothing was counted.
+  records about this subject were left out, including records that replace a disputed one. When
+  `resource-budget-exceeded` stopped the computation the first two are absent: nothing was
+  counted.
 
 `abstentions` explain an answer that is not (fully) given: `no-evidence`,
 `insufficient-evidence` (less evidence than the publication floor), `no-reachable-referee`

@@ -18,7 +18,7 @@ evidence_level: reasoned
 
 The owner answered five questions about how a person controls their own record when trust earned in one product helps them begin in another. This card records the answers in plain words. A "product" is an application that uses RataHQ. A "fact" is a signed record a product sent about a person.
 
-**All five are decided, not built.** Each section says what exists today. Until the code changes, the public contract (`api/production-consumer-v1/README.md`) still describes what the service does.
+**All five are decided. Only part of the fourth is built:** a product cannot end a dispute about its own record. The person's own action and the reviewer are not built. Each section says what exists today. Until the code changes, the public contract (`api/production-consumer-v1/README.md`) still describes what the service does.
 
 ## 1. A passkey before sensitive actions, from the start
 
@@ -59,8 +59,9 @@ Products are told this before they join. A fact already sent as staying in its o
 **No reviewer is named yet.** Tests use a made-up one. The person's dispute action stays closed until the owner names a person.
 
 - **Replaces:** the contract rule that an appeal by another member lifts a dispute. It also narrows [dispute due process](../evidence/dispute-due-process.md) and the [claim lifecycle](../evidence/claim-lifecycle.md): interim treatment was proportional to the risk in each case, and now every disputed fact is set aside. Setting it aside is still not a finding of error.
-- **Not settled:** today a product can also correct or withdraw its own disputed record, and another member can revoke or erase one. The decision does not say whether they stay.
-- **Today:** a disputed record stops counting at once and the opinion reports the number left out. There is no limit, no deadline, and no reviewer. A person can contest a typed claim from their page, but not an evidence record. This decision does not close the existing typed-claim action.
+- **Decided on 2026-12-24:** a product can still correct its own disputed record. The correction is stored, but the record that replaces the disputed one does not count, and is reported as left out, until the dispute ends.
+- **Not settled:** today a product can also withdraw its own disputed record, and another member can revoke or erase one. The decision does not say whether they stay.
+- **Today:** a disputed record stops counting at once and the opinion reports the number left out. A new appeal is refused, and so is entering a record again that was withdrawn while disputed. A corrected record follows the rule above. The person cannot take back their dispute and there is no reviewer, so nobody can end a dispute yet. There is no limit and no deadline. A person can contest a typed claim from their page, but not an evidence record. This decision does not close the existing typed-claim action.
 
 ## 5. Leaving erases, and coming back needs consent
 
