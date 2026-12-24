@@ -158,4 +158,21 @@ set -e
 grep -Eq "test a_pending_identity_proposal_persists_in_postgres_across_restart( \.\.\.|\.\.\.) ok" \
     "$PROPOSAL_OUTPUT" || fail 'identity proposal PostgreSQL test did not execute successfully'
 
+# A split of a mistaken merge ends what was added through the moved sign-in, across restarts.
+SPLIT_OUTPUT="$WORK_DIR/postgres-split.out"
+printf 'running split PostgreSQL restart test\n'
+set +e
+(
+    cd "$ENGINE_ROOT"
+    export RATAHQ_TEST_DATABASE_URL="$database_url"
+    export RATAHQ_REQUIRE_POSTGRES=1
+    run_bounded 1200 cargo test --locked -p ratahq-service --lib \
+        a_split_ends_moved_access_across_a_postgres_restart -- --nocapture
+) 2>&1 | tee "$SPLIT_OUTPUT"
+split_status=${PIPESTATUS[0]}
+set -e
+[ "$split_status" -eq 0 ] || fail "split PostgreSQL test failed with status $split_status"
+grep -Eq 'test result: ok\. 1 passed; 0 failed; 0 ignored' "$SPLIT_OUTPUT" || \
+    fail 'split PostgreSQL test did not execute successfully'
+
 printf '%s\n' 'PRODUCTION_CONSUMER_POSTGRES_OK'

@@ -1063,6 +1063,303 @@ mod tests {
         ));
     }
 
+    /// Alice and alias each sign in through APP_A; alias is merged into alice by mistake with
+    /// its sign-in moved. Returns alice's membership and the split that repairs the merge.
+    fn mistaken_merge(h: &mut RegisterHarness) -> (MembershipId, SplitAuthorization) {
+        let own = login_settled_alice(h);
+        let other = login_settled(h, "alias", "sub-other");
+        let moved = alice_binding(h, &other);
+        h.open_resolution_case(
+            &adjudicator(),
+            &subject("alias"),
+            case("case-merge"),
+            DuplicateRiskDecision::SuspectedDuplicate,
+            "identity-resolution-case-opened",
+        )
+        .unwrap();
+        merge(h, BTreeSet::from([moved]));
+        let split = SplitAuthorization {
+            case: case("case-split"),
+            merge_case: case("case-merge"),
+            assignments: BTreeMap::from([
+                (
+                    own.clone(),
+                    SplitAssignment::RemainsWith {
+                        subject: subject("alice"),
+                    },
+                ),
+                (
+                    other,
+                    SplitAssignment::AssignTo {
+                        subject: subject("alias"),
+                    },
+                ),
+            ]),
+        };
+        (own, split)
+    }
+
+    fn session(register: &IdentityRegister, sub: &str) -> SubjectCapability {
+        register
+            .login_session_capability(fresh_login(register, APP_A, sub), tokens::NOW)
+            .unwrap()
+    }
+
+    fn stepped(register: &IdentityRegister, sub: &str, action: StepUpAction) -> SubjectCapability {
+        register
+            .step_up(
+                session(register, sub),
+                fresh_login(register, APP_A, sub),
+                action,
+                STEP_UP_STARTED,
+                tokens::NOW,
+            )
+            .unwrap()
+    }
+
+    /// Whoever signs in with `from` links `to` to alice's account.
+    fn link(register: &mut IdentityRegister, from: &str, to: &str) -> BindingId {
+        let cap = stepped(register, from, StepUpAction::Link);
+        let login = fresh_login(register, APP_A, to);
+        register
+            .link_binding_from_login(&cap, &subject("alice"), login, tokens::NOW)
+            .unwrap()
+    }
+
+    fn enrol(register: &mut IdentityRegister, sub: &str, seed: u8) -> Vec<String> {
+        let cap = stepped(register, sub, StepUpAction::RecoveryCodes);
+        let material = codes(seed);
+        register
+            .enroll_recovery_codes(&cap, &material, tokens::NOW)
+            .unwrap();
+        material.expose_once()
+    }
+
+    /// Split a register loaded back from its rows, and load the result back again.
+    fn split_across_restarts(
+        register: &IdentityRegister,
+        split: &SplitAuthorization,
+    ) -> IdentityRegister {
+        let mut restarted = rows_roundtrip(register);
+        restarted
+            .split_merge(&adjudicator(), split.clone())
+            .unwrap();
+        rows_roundtrip(&restarted)
+    }
+
+    fn state(register: &IdentityRegister, binding: &BindingId) -> BindingState {
+        register.binding(binding).unwrap().state
+    }
+
+    #[test]
+    fn a_split_ends_sign_ins_linked_through_a_moved_one() {
+        let mut h = register();
+        let (_, split) = mistaken_merge(&mut h);
+        let first = link(&mut h, "sub-other", "sub-first");
+        let second = link(&mut h, "sub-first", "sub-second");
+        let own = link(&mut h, "sub-alice", "sub-alice-second");
+        let anchor = h.session_anchor(&session(&h, "sub-second")).unwrap();
+        // An unlinked sign-in in the middle does not hide what was linked through it.
+        let mut gap = rows_roundtrip(&h);
+        let cap = stepped(&gap, "sub-second", StepUpAction::Unlink);
+        gap.unlink_binding(&cap, &first).unwrap();
+
+        for register in [rows_roundtrip(&h), gap] {
+            let after = split_across_restarts(&register, &split);
+            assert_eq!(state(&after, &first), BindingState::Revoked);
+            assert_eq!(state(&after, &second), BindingState::Revoked);
+            assert!(after.capability_from_anchor(&anchor).is_err());
+            assert!(
+                after
+                    .login_session_capability(fresh_login(&after, APP_A, "sub-second"), tokens::NOW)
+                    .is_err()
+            );
+            // What alice linked herself still signs her in.
+            assert_eq!(state(&after, &own), BindingState::Active);
+            assert_eq!(
+                session(&after, "sub-alice-second").class(),
+                SubjectSessionClass::Ordinary
+            );
+        }
+    }
+
+    #[test]
+    fn a_split_follows_links_through_a_later_merge() {
+        let mut h = register();
+        let (own, split) = mistaken_merge(&mut h);
+        let carol = login_settled(&mut h, "carol", "sub-carol");
+        let first = link(&mut h, "sub-other", "sub-first");
+        h.open_resolution_case(
+            &adjudicator(),
+            &subject("alice"),
+            case("case-later"),
+            DuplicateRiskDecision::SuspectedDuplicate,
+            "identity-resolution-case-opened",
+        )
+        .unwrap();
+        let rebind = BTreeSet::from([first, alice_binding(&h, &own)]);
+        let later = h
+            .merge_persons(
+                &adjudicator(),
+                MergeAuthorization {
+                    case: case("case-later"),
+                    continuing: subject("carol"),
+                    duplicate: subject("alice"),
+                    rebind,
+                },
+            )
+            .unwrap();
+        assert_eq!(session(&h, "sub-first").membership(), Some(&carol));
+        let after = split_across_restarts(&h, &split);
+        assert!(
+            after
+                .login_session_capability(fresh_login(&after, APP_A, "sub-first"), tokens::NOW)
+                .is_err()
+        );
+        // Alice's own sign-in, moved by the later merge, is not touched by this split.
+        assert_eq!(later.bindings.len(), 3);
+        assert_eq!(session(&after, "sub-alice").membership(), Some(&carol));
+    }
+
+    #[test]
+    fn a_split_ends_only_the_recovery_codes_enrolled_through_a_moved_sign_in() {
+        let mut h = register();
+        let (membership, split) = mistaken_merge(&mut h);
+        link(&mut h, "sub-other", "sub-first");
+        enrol(&mut h, "sub-first", 23);
+        let after = split_across_restarts(&h, &split);
+        assert!(!after.recovery_codes.contains_key(&membership));
+        let own = enrol(&mut h, "sub-alice", 29);
+        let mut after = split_across_restarts(&h, &split);
+        after
+            .begin_recovery_with_code(&own[0], tokens::NOW)
+            .unwrap();
+    }
+
+    #[test]
+    fn a_split_ends_a_recovery_begun_or_contested_through_a_moved_sign_in() {
+        // Who enrolled the codes that began it, and who contested it.
+        for (began, contested) in [
+            ("sub-other", None),
+            ("sub-other", Some("sub-other")),
+            ("sub-other", Some("sub-alice")),
+            ("sub-alice", Some("sub-other")),
+        ] {
+            let mut h = register();
+            let (_, split) = mistaken_merge(&mut h);
+            let shown = enrol(&mut h, began, 23);
+            h.begin_recovery_with_code(&shown[0], tokens::NOW).unwrap();
+            if let Some(contested) = contested {
+                let cap = session(&h, contested);
+                h.contest_recovery(&cap, tokens::NOW).unwrap();
+            }
+            let after = split_across_restarts(&h, &split);
+            assert!(!after.recovery_attempts.contains_key(&subject("alice")));
+            assert_eq!(
+                session(&after, "sub-alice").class(),
+                SubjectSessionClass::Ordinary
+            );
+        }
+        // Alice's own pending recovery still holds the split.
+        let mut h = register();
+        let (_, split) = mistaken_merge(&mut h);
+        let shown = enrol(&mut h, "sub-alice", 23);
+        h.begin_recovery_with_code(&shown[0], tokens::NOW).unwrap();
+        assert!(matches!(
+            h.split_merge(&adjudicator(), split).unwrap_err(),
+            IdentityError::ControlNotCurrent { .. }
+        ));
+    }
+
+    #[test]
+    fn a_split_ends_invitations_issued_or_redeemed_since_the_merge() {
+        let mut h = register();
+        let (membership, split) = mistaken_merge(&mut h);
+        h.issue_invitation(&provisioner(), &membership, &secret(1), tokens::NOW)
+            .unwrap();
+        let redeemed = h
+            .redeem_with(&secret(1).expose_once(), APP_A, "sub-invited", tokens::NOW)
+            .unwrap();
+        h.issue_invitation(&provisioner(), &membership, &secret(2), tokens::NOW)
+            .unwrap();
+        let after = split_across_restarts(&h, &split);
+        assert_eq!(state(&after, &redeemed.binding), BindingState::Revoked);
+        assert!(!after.has_outstanding_invitation(&membership, tokens::NOW));
+        assert_eq!(
+            session(&after, "sub-alice").class(),
+            SubjectSessionClass::Ordinary
+        );
+    }
+
+    /// The register as a merge from before `added_through` was recorded left it.
+    fn without_records(register: &IdentityRegister) -> IdentityRegister {
+        fn strip(value: &mut serde_json::Value) {
+            match value {
+                serde_json::Value::Object(fields) => {
+                    for field in ["added_through", "contested_through", "claimed_through"] {
+                        fields.remove(field);
+                    }
+                    fields.values_mut().for_each(strip);
+                }
+                serde_json::Value::Array(items) => items.iter_mut().for_each(strip),
+                _ => {}
+            }
+        }
+        restore_patched(register, strip)
+    }
+
+    #[test]
+    fn splitting_an_unrecorded_merge_ends_everything_added_since_and_leaves_a_way_back() {
+        let mut h = register();
+        let (membership, split) = mistaken_merge(&mut h);
+        let mut added = vec![
+            link(&mut h, "sub-other", "sub-first"),
+            link(&mut h, "sub-alice", "sub-alice-second"),
+        ];
+        // The other person also removes alice's only earlier sign-in.
+        let cap = stepped(&h, "sub-first", StepUpAction::Unlink);
+        let own = alice_binding(&h, &membership);
+        h.unlink_binding(&cap, &own).unwrap();
+        enrol(&mut h, "sub-first", 23);
+        h.issue_invitation(&provisioner(), &membership, &secret(1), tokens::NOW)
+            .unwrap();
+        let mut unrecorded = without_records(&h);
+        // Added after the upgrade, with a record: it still ends.
+        added.push(link(&mut unrecorded, "sub-alice-second", "sub-alice-third"));
+
+        let mut after = split_across_restarts(&unrecorded, &split);
+        for binding in &added {
+            assert_eq!(state(&after, binding), BindingState::Revoked);
+        }
+        assert!(!after.recovery_codes.contains_key(&membership));
+        assert!(!after.has_outstanding_invitation(&membership, tokens::NOW));
+        // A new invitation to alice's kept membership lets her prove her sign-in again.
+        after
+            .issue_invitation(&provisioner(), &membership, &secret(2), tokens::NOW)
+            .unwrap();
+        let login = fresh_login(&after, APP_A, "sub-alice");
+        after
+            .redeem_invitation(&secret(2).expose_once(), login, tokens::NOW)
+            .unwrap();
+        let cap = session(&after, "sub-alice");
+        assert_eq!(cap.subject(), &subject("alice"));
+        assert_eq!(cap.class(), SubjectSessionClass::Ordinary);
+    }
+
+    #[test]
+    fn splitting_an_unrecorded_merge_ends_a_pending_recovery_and_keeps_earlier_sign_ins() {
+        let mut h = register();
+        let (_, split) = mistaken_merge(&mut h);
+        let shown = enrol(&mut h, "sub-other", 23);
+        h.begin_recovery_with_code(&shown[0], tokens::NOW).unwrap();
+        let after = split_across_restarts(&without_records(&h), &split);
+        assert!(!after.recovery_attempts.contains_key(&subject("alice")));
+        assert_eq!(
+            session(&after, "sub-alice").class(),
+            SubjectSessionClass::Ordinary
+        );
+    }
+
     #[test]
     fn an_erroneous_merge_splits_back_to_the_humans_it_joined() {
         let (mut register, _alice_a, alice_b, alias_b) = merge_fixture();

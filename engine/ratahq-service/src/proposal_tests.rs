@@ -63,10 +63,10 @@ fn adjudicator((client_id, key_id, seed): (&str, &str, u8)) -> InitialAdjudicati
     }
 }
 
-async fn seeded_with(
-    store: InMemoryStore,
+async fn seeded_with<S: ratahq_store::Store>(
+    store: S,
     adjudicators: Vec<InitialAdjudicationAuthority>,
-) -> PersistedService<InMemoryStore> {
+) -> PersistedService<S> {
     let mut service = PersistedService::start(config(), store).await.unwrap();
     service
         .genesis(
@@ -87,12 +87,12 @@ async fn seeded_with(
     service
 }
 
-async fn two_adjudicators(store: InMemoryStore) -> PersistedService<InMemoryStore> {
+async fn two_adjudicators<S: ratahq_store::Store>(store: S) -> PersistedService<S> {
     seeded_with(store, vec![adjudicator(FIRST), adjudicator(SECOND)]).await
 }
 
-async fn try_token(
-    service: &mut PersistedService<InMemoryStore>,
+async fn try_token<S: ratahq_store::Store>(
+    service: &mut PersistedService<S>,
     (client, kid, seed): (&str, &str, u8),
 ) -> Result<String, ServiceError> {
     let entropy = ENTROPY.fetch_add(1, Ordering::Relaxed);
@@ -118,11 +118,17 @@ async fn try_token(
         .map(|outcome| outcome.access_token)
 }
 
-async fn token(service: &mut PersistedService<InMemoryStore>, who: (&str, &str, u8)) -> String {
+async fn token<S: ratahq_store::Store>(
+    service: &mut PersistedService<S>,
+    who: (&str, &str, u8),
+) -> String {
     try_token(service, who).await.unwrap()
 }
 
-async fn provision(service: &mut PersistedService<InMemoryStore>, subject: &str) -> String {
+async fn provision<S: ratahq_store::Store>(
+    service: &mut PersistedService<S>,
+    subject: &str,
+) -> String {
     service
         .commit(|owner| {
             owner.provision_identity_membership(IdentityMembershipProvisioning {
@@ -150,7 +156,7 @@ fn refusal_code(error: ServiceError) -> &'static str {
 }
 
 /// Alice (continuing) and Bob (duplicate) with Bob's suspected-duplicate case `case-7m1` open.
-async fn merge_ready(service: &mut PersistedService<InMemoryStore>, first: &str) {
+async fn merge_ready<S: ratahq_store::Store>(service: &mut PersistedService<S>, first: &str) {
     provision(service, "alice").await;
     provision(service, "bob").await;
     service
@@ -1633,4 +1639,360 @@ async fn no_client_may_take_a_key_an_adjudicator_currently_holds() {
         .await
         .unwrap();
     assert!(crate::authority_rows::oracle::agreed_refusals() > agreed_before);
+}
+
+const LOGIN_ROUTE: &str = "primary";
+const LOGIN_NONCE: &str = "nonce-0123456789abcdef";
+const LOGIN_SEED: u8 = 77;
+
+fn consumer_application() -> ratahq_identity::domain::ApplicationId {
+    ratahq_identity::domain::ApplicationId::new(CONSUMER_APPLICATION).unwrap()
+}
+
+fn base64url(bytes: &[u8]) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+/// An ID token of `sub` for the consumer application's login route.
+fn id_token(sub: &str) -> String {
+    use ed25519_dalek::Signer as _;
+    let input = format!(
+        "{}.{}",
+        base64url(br#"{"alg":"EdDSA","kid":"login-key","typ":"JWT"}"#),
+        base64url(
+            serde_json::json!({
+                "iss": "https://issuer.example",
+                "aud": "client-1",
+                "sub": sub,
+                "iat": NOW - 5,
+                "exp": NOW + 300,
+                "auth_time": NOW - 10,
+                "nonce": LOGIN_NONCE,
+            })
+            .to_string()
+            .as_bytes()
+        )
+    );
+    let signature = signing_key(LOGIN_SEED).sign(input.as_bytes());
+    format!("{input}.{}", base64url(&signature.to_bytes()))
+}
+
+fn login(identity: &IdentityRegister, sub: &str) -> ratahq_identity::VerifiedProviderLogin {
+    identity
+        .verify_provider_login(
+            &consumer_application(),
+            &ratahq_identity::domain::ProviderRouteId::new(LOGIN_ROUTE).unwrap(),
+            &id_token(sub),
+            &ratahq_identity::LoginExpectation {
+                nonce: LOGIN_NONCE,
+                now_unix_seconds: NOW,
+                max_age_seconds: None,
+            },
+        )
+        .unwrap()
+}
+
+fn signed_in(
+    identity: &IdentityRegister,
+    sub: &str,
+) -> Result<ratahq_identity::SubjectCapability, ServiceError> {
+    Ok(identity.login_session_capability(login(identity, sub), NOW)?)
+}
+
+fn stepped_up(
+    identity: &IdentityRegister,
+    sub: &str,
+    action: ratahq_identity::StepUpAction,
+) -> Result<ratahq_identity::SubjectCapability, ServiceError> {
+    let session = signed_in(identity, sub)?;
+    Ok(identity.step_up(session, login(identity, sub), action, NOW - 60, NOW)?)
+}
+
+/// Register the login route and give alice and bob one provider sign-in each. Returns bob's.
+async fn first_sign_ins<S: ratahq_store::Store>(
+    service: &mut PersistedService<S>,
+) -> ratahq_identity::domain::BindingId {
+    use ratahq_identity::domain::{ActorRef, NamespaceScopeKind, NamespaceVersion, TenantId};
+    service
+        .commit(|owner| {
+            let admin = owner.bootstrap.grant(
+                IdentityActorRole::TenantAdministrator,
+                ActorRef::new("test-routes").unwrap(),
+            )?;
+            owner.touch_identity().register_provider_route(
+                &admin,
+                &TenantId::new("tenant-management").unwrap(),
+                ratahq_identity::ProviderRouteConfig {
+                    route: ratahq_identity::domain::ProviderRouteId::new(LOGIN_ROUTE).unwrap(),
+                    application: consumer_application(),
+                    issuer: "https://issuer.example".to_owned(),
+                    client_id: "client-1".to_owned(),
+                    redirect_uri: "https://app.example/me/callback".to_owned(),
+                    authorization_endpoint: "https://issuer.example/authorize".to_owned(),
+                    token_endpoint: "https://issuer.example/token".to_owned(),
+                    namespace_scope_kind: NamespaceScopeKind::Application,
+                    namespace_version: NamespaceVersion::new("v1").unwrap(),
+                    keys: vec![ratahq_identity::PinnedKey::Okp {
+                        kid: "login-key".to_owned(),
+                        crv: "Ed25519".to_owned(),
+                        x: base64url(signing_key(LOGIN_SEED).verifying_key().as_bytes()),
+                    }],
+                },
+            )?;
+            let mut linked = None;
+            for who in ["alice", "bob"] {
+                let cap = owner.identity().test_subject_capability(
+                    &SubjectId::new(who).unwrap(),
+                    Some(&consumer_application()),
+                    ratahq_identity::SubjectSessionClass::Ordinary,
+                )?;
+                let login = login(owner.identity(), &format!("sub-{who}"));
+                linked = Some(owner.subject_link_binding(&cap, login, NOW)?);
+            }
+            Ok(linked.unwrap())
+        })
+        .await
+        .unwrap()
+}
+
+async fn link_through<S: ratahq_store::Store>(
+    service: &mut PersistedService<S>,
+    from: &str,
+    to: &str,
+) -> ratahq_identity::domain::BindingId {
+    service
+        .commit(|owner| {
+            let cap = stepped_up(owner.identity(), from, ratahq_identity::StepUpAction::Link)?;
+            let login = login(owner.identity(), to);
+            Ok(owner.subject_link_binding(&cap, login, NOW)?)
+        })
+        .await
+        .unwrap()
+}
+
+/// Bob is merged into alice by mistake with his sign-in moved; he links another sign-in,
+/// grants a read and begins a recovery there. The split, across restarts, ends all of it and
+/// keeps what alice linked.
+async fn split_ends_moved_access<S: ratahq_store::Store + Clone>(store: S) {
+    use crate::owner_grants::{
+        OwnerPresentationGrantQuery, StoredGrantIdentityBinding, StoredOwnerPresentationGrant,
+    };
+    use ratahq_identity::{BindingState, StepUpAction, SubjectSessionClass};
+
+    let mut service = two_adjudicators(store.clone()).await;
+    let first = token(&mut service, FIRST).await;
+    let second = token(&mut service, SECOND).await;
+    merge_ready(&mut service, &first).await;
+    let moved = first_sign_ins(&mut service).await;
+    let merge = service
+        .propose_identity_merge(
+            &first,
+            ProposeMergeCommand {
+                rebind: vec![moved.to_string()],
+                ..propose_merge("merge-moved")
+            },
+            NOW,
+        )
+        .await
+        .unwrap()
+        .result
+        .0
+        .proposal
+        .proposal_id;
+    let record = service
+        .approve_identity_proposal(
+            &second,
+            decide("approve-moved", "merge", &merge, ProposalDecision::Approve),
+            NOW,
+        )
+        .await
+        .unwrap()
+        .result
+        .0
+        .merge_record
+        .unwrap();
+
+    let own = link_through(&mut service, "sub-alice", "sub-alice-second").await;
+    let added = link_through(&mut service, "sub-bob", "sub-bob-second").await;
+    let codes = ratahq_identity::recovery::RecoveryCodeMaterial::from_csprng_bytes(
+        (0..10).map(|index| [index; 32]).collect(),
+    )
+    .unwrap();
+    service
+        .commit(|owner| {
+            let cap = stepped_up(
+                owner.identity(),
+                "sub-bob-second",
+                StepUpAction::RecoveryCodes,
+            )?;
+            owner.subject_enroll_recovery_codes(&cap, &codes, NOW)?;
+            let membership = owner
+                .identity()
+                .membership(cap.membership().unwrap())
+                .unwrap()
+                .clone();
+            owner.owner_grants_mut().insert_owner_presentation_grant(
+                StoredOwnerPresentationGrant {
+                    grant_id: key("grant-moved"),
+                    tenant_id: membership.tenant.to_string(),
+                    application_id: membership.application.to_string(),
+                    subject: membership.handle.as_str().to_owned(),
+                    purpose: crate::consumer::ContributionPurpose::LivingRecord,
+                    recipient: "recipient".to_owned(),
+                    period_start: NOW - 100,
+                    period_end: NOW + 100,
+                    registered_at_unix_seconds: NOW,
+                    identity: StoredGrantIdentityBinding {
+                        membership_epoch: membership.membership_epoch,
+                        binding_epoch: membership.binding_epoch,
+                    },
+                },
+                0,
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let granted = |service: &PersistedService<S>| {
+        let owner = service.service();
+        let membership = owner
+            .identity()
+            .pair_reserving_membership(&SubjectId::new("alice").unwrap(), &consumer_application())
+            .unwrap();
+        owner
+            .core
+            .owner_grants()
+            .matches_owner_presentation_grant(OwnerPresentationGrantQuery {
+                tenant_id: membership.tenant.as_str(),
+                application_id: membership.application.as_str(),
+                subject: membership.handle.as_str(),
+                grant_id: &key("grant-moved"),
+                purpose: crate::consumer::ContributionPurpose::LivingRecord,
+                recipient: "recipient",
+                period: (NOW, NOW),
+                membership_epoch: membership.membership_epoch,
+                binding_epoch: membership.binding_epoch,
+            })
+    };
+    assert!(granted(&service));
+    service
+        .begin_subject_recovery(CONSUMER_APPLICATION, &codes.expose_once()[0], None, NOW)
+        .await
+        .unwrap();
+    let session = service
+        .complete_subject_login(
+            CONSUMER_APPLICATION,
+            LOGIN_ROUTE,
+            &id_token("sub-bob-second"),
+            LOGIN_NONCE,
+            None,
+            NOW,
+        )
+        .await
+        .unwrap()
+        .handle;
+    service.subject_session(&session, NOW).await.unwrap();
+    drop(service);
+
+    let mut service = two_adjudicators(store.clone()).await;
+    let first = token(&mut service, FIRST).await;
+    let second = token(&mut service, SECOND).await;
+    let split = service
+        .propose_identity_split(
+            &second,
+            ProposeSplitCommand {
+                idempotency_key: key("split-moved"),
+                created_at_unix_seconds: NOW,
+                case: "case-7s1".to_owned(),
+                merge_case: "case-7m1".to_owned(),
+                assignments: record
+                    .memberships
+                    .iter()
+                    .map(|merged| {
+                        let subject = merged.origin_subject.clone();
+                        let assignment = if subject.as_str() == "alice" {
+                            SplitAssignment::RemainsWith { subject }
+                        } else {
+                            SplitAssignment::AssignTo { subject }
+                        };
+                        (merged.origin_membership.to_string(), assignment)
+                    })
+                    .collect(),
+                reason_class: "erroneous-merge".to_owned(),
+                operator_principal: String::new(),
+            },
+            NOW,
+        )
+        .await
+        .unwrap()
+        .result
+        .0
+        .proposal
+        .proposal_id;
+    service
+        .approve_identity_proposal(
+            &first,
+            decide(
+                "approve-split-moved",
+                "split",
+                &split,
+                ProposalDecision::Approve,
+            ),
+            NOW,
+        )
+        .await
+        .unwrap();
+    drop(service);
+
+    let mut service = two_adjudicators(store).await;
+    let identity = service.service().identity();
+    assert_eq!(
+        identity.binding(&added).unwrap().state,
+        BindingState::Revoked
+    );
+    assert_eq!(identity.binding(&own).unwrap().state, BindingState::Active);
+    assert!(signed_in(identity, "sub-bob-second").is_err());
+    assert_eq!(
+        signed_in(identity, "sub-alice-second").unwrap().class(),
+        SubjectSessionClass::Ordinary
+    );
+    assert!(!granted(&service));
+    assert!(service.subject_session(&session, NOW).await.is_err());
+}
+
+#[tokio::test]
+async fn a_split_ends_access_added_through_a_moved_sign_in() {
+    split_ends_moved_access(InMemoryStore::new()).await;
+}
+
+#[tokio::test]
+async fn a_split_ends_moved_access_across_a_postgres_restart() {
+    // postgres-gate.sh runs this by name with a database and refuses the skip below.
+    let Ok(url) = std::env::var("RATAHQ_TEST_DATABASE_URL") else {
+        assert!(
+            std::env::var_os("RATAHQ_REQUIRE_POSTGRES").is_none(),
+            "RATAHQ_REQUIRE_POSTGRES is set without RATAHQ_TEST_DATABASE_URL"
+        );
+        eprintln!("skipped: RATAHQ_TEST_DATABASE_URL unset");
+        return;
+    };
+    let admin = sqlx::PgPool::connect(&url).await.unwrap();
+    let schema = format!("split_{}", std::process::id());
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let options = url
+        .parse::<sqlx::postgres::PgConnectOptions>()
+        .unwrap()
+        .options([("search_path", schema.as_str())]);
+    let store = ratahq_store_postgres::PostgresStore::connect_with_options(options)
+        .await
+        .unwrap();
+    split_ends_moved_access(store).await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&admin)
+        .await
+        .unwrap();
 }

@@ -1417,4 +1417,103 @@ mod tests {
         );
         assert!(restored.membership_claim(&unclaimed_id).is_none());
     }
+
+    #[test]
+    fn a_split_suspends_a_membership_claimed_through_a_moved_sign_in() {
+        for recorded in [true, false] {
+            let mut h = register();
+            h.register_ratahq_core_provider_route(
+                &registry(),
+                &tenant_one(),
+                tokens::route_config(APP_B, "primary"),
+            )
+            .unwrap();
+            let own = settled_person(&mut h, "alice", APP_B, "user-1b");
+            let other = settled_person(&mut h, "alias", APP_B, "user-2b");
+            let cap = h.cap_for(
+                &subject("alias"),
+                Some(&application(APP_B)),
+                SubjectSessionClass::Ordinary,
+            );
+            let login = fresh_login(&h, APP_B, "sub-other");
+            let moved = h
+                .link_binding_from_login(&cap, &subject("alias"), login, tokens::NOW)
+                .unwrap();
+            let target = h
+                .enrol_application_account(
+                    &capability(EnrolmentOrigin::Workload),
+                    ApplicationUserId::new("declared-other").unwrap(),
+                    subject("enr-0123456789abcdef0123456789abcdef"),
+                    epoch("epoch-declared"),
+                )
+                .unwrap()
+                .membership
+                .unwrap();
+            h.open_resolution_case(
+                &adjudicator(),
+                &subject("alias"),
+                case("case-merge"),
+                DuplicateRiskDecision::SuspectedDuplicate,
+                "identity-resolution-case-opened",
+            )
+            .unwrap();
+            merge(&mut h, BTreeSet::from([moved]));
+            let cap = h
+                .login_session_capability(fresh_login(&h, APP_B, "sub-other"), tokens::NOW)
+                .unwrap();
+            h.claim_unclaimed_membership(&cap, &target, "ceremony-001", tokens::NOW)
+                .unwrap();
+
+            let mut register = rows_roundtrip(&h);
+            if !recorded {
+                register = restore_patched(&register, |snapshot| {
+                    for collection in ["memberships", "bindings"] {
+                        for (_, record) in snapshot[collection].as_object_mut().unwrap() {
+                            let record = record.as_object_mut().unwrap();
+                            record.remove("claimed_through");
+                            record.remove("added_through");
+                        }
+                    }
+                });
+            }
+            register
+                .split_merge(
+                    &adjudicator(),
+                    SplitAuthorization {
+                        case: case("case-split"),
+                        merge_case: case("case-merge"),
+                        assignments: BTreeMap::from([
+                            (
+                                own.clone(),
+                                SplitAssignment::RemainsWith {
+                                    subject: subject("alice"),
+                                },
+                            ),
+                            (
+                                other,
+                                SplitAssignment::AssignTo {
+                                    subject: subject("alias"),
+                                },
+                            ),
+                        ]),
+                    },
+                )
+                .unwrap();
+            let after = rows_roundtrip(&register);
+            assert_eq!(
+                after.membership(&target).unwrap().state,
+                MembershipState::Suspended
+            );
+            assert!(
+                after
+                    .indexes
+                    .bindings_of(&target)
+                    .all(|id| after.binding(id).unwrap().state != BindingState::Active)
+            );
+            assert_eq!(
+                after.membership(&own).unwrap().state,
+                MembershipState::Active
+            );
+        }
+    }
 }
