@@ -28,18 +28,14 @@
 //! # What the types themselves enforce
 //!
 //! - **Authentication is never proof of uniqueness, truth, or authorization.**
-//!   [`domain::AuthenticatedPrincipal`] is the whole result of a login and has no accessor
-//!   that yields a subject, a membership, or an authority. The only route from it to a
-//!   canonical person is [`register::IdentityRegister::create_or_bind`], which records which
-//!   of the four ceremony branches was taken.
-//! - **A login result cannot be constructed at all outside this crate.**
-//!   [`domain::AuthenticatedPrincipal`] has no public constructor and no `Deserialize`. Its
-//!   only public entry points are
-//!   [`register::IdentityRegister::login_session_capability`] and the other login entries, which consume an ID token
-//!   verified offline against a tenant-registered [`provider_route::ProviderRoute`], and
-//!   [`register::IdentityRegister::authenticate_account_login`], which only the operator
-//!   provisioning role may call and which requires the registry-consumed
-//!   `ApplicationId -> TenantId` fact.
+//!   [`domain::AuthenticatedPrincipal`] identifies a principal in one application. It carries
+//!   no canonical subject, membership or authority. To start a session,
+//!   [`register::IdentityRegister::login_session_capability`] checks a verified provider
+//!   login against the register's bindings.
+//! - **Only the register constructs authenticated principals.** Provider logins require an
+//!   ID token verified against a registered [`provider_route::ProviderRoute`]. Account
+//!   enrolment through [`register::IdentityRegister::enrol_application_account`] requires
+//!   an enrolment capability for the application's owning tenant.
 //! - **Person-mediated commands are bound to one subject.** Leave, close-departure, link,
 //!   unlink and begin-recovery take a [`subject::SubjectCapability`], minted only by
 //!   [`register::IdentityRegister::login_session_capability`] from a verified provider login and
@@ -168,10 +164,8 @@
 //!   audience, `azp`, expiry, `iat`, nonce and (when requested) `auth_time`. It does NOT run
 //!   the authorization-code exchange, PKCE, redirect binding, discovery or JWKS refresh;
 //!   those belong to the code-flow transaction of the owning service and are not in this
-//!   crate. Application-local logins remain unverified: a caller holding the provisioning
-//!   role can still assert an arbitrary application account through
-//!   [`register::IdentityRegister::authenticate_account_login`], and this crate claims
-//!   nothing about that credential.
+//!   crate. Enrolment distinguishes operator provisioning from a workload's account
+//!   declaration. The register does not verify the application's local credentials.
 //! - **Concurrency and storage.** Every command here is a single-threaded mutation of an
 //!   in-memory aggregate. Serializable reservation under real concurrency, crash/retry, and
 //!   restore reconciliation are store-adapter obligations and are not evidenced.

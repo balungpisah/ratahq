@@ -875,7 +875,7 @@ impl DeliveryIdentity {
 ///
 /// Backed by [`CowMap`]/[`CowSet`] at [`Depth::Two`] so a probe clone in admission and lifecycle
 /// transitions shares every shard. It also copies the keys touched since the last
-/// [`Self::settle`], so a view is settled before it is installed.
+/// `settle`, so a view is settled before it is installed.
 #[derive(Clone, Debug, PartialEq)]
 pub struct UnifiedEvidenceLedger {
     deliveries: CowMap<DeliveryIdentity, String>,

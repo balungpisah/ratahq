@@ -30,10 +30,9 @@
 //! `Deserialize` from a token while its source record stays publicly constructible closes
 //! nothing, so the chain here is gated end to end:
 //!
-//! - [`AuthenticatedPrincipal`] has no public constructor at all. Its two mints are
-//!   `pub(crate)` and are reachable only through
-//!   the register's crate-private provider-login mint (a consumed verified ID token)
-//!   and [`crate::register::IdentityRegister::authenticate_account_login`] (provisioning).
+//! - [`AuthenticatedPrincipal`] has no public constructor. The register checks a verified
+//!   provider login before use. Account enrolment requires a capability checked by
+//!   [`crate::register::IdentityRegister::enrol_application_account`].
 //! - [`ExternalPrincipalRef`] is minted only from an ID token verified against a registered
 //!   [`crate::provider_route::ProviderRoute`]. A caller therefore chooses neither the
 //!   namespace scope kind, the canonical issuer, nor the canonicalization version.
@@ -603,19 +602,10 @@ impl MembershipClaimState {
 
 /// Bounded control of one presented principal or account, scoped to one application.
 ///
-/// This is the complete output of authentication. It carries no canonical subject, no
-/// membership, and no authority; there is no method on it that yields any of those. It is
-/// consumed by a create-or-bind ceremony or a link, which record which branch was taken.
-///
-/// It is unforgeable outside the login flow, mirroring `ratahq_engine`'s
-/// `VerifiedControlReceipt`: it does not derive `Deserialize`, and it has **no public
-/// constructor of any kind**. Both mints below are `pub(crate)`, and the only public entry
-/// points to them are
-/// the register's crate-private provider-login mint and
-/// [`crate::register::IdentityRegister::authenticate_account_login`], each of which requires a
-/// value only the register holds — a registered, still-current provider route that verified
-/// the token, and the registry-consumed `ApplicationId -> TenantId` fact respectively. A caller with no register can mint nothing;
-/// a caller with a register still chooses neither the namespace nor the owning tenant.
+/// This proof carries no canonical subject, membership or authority. It has no public
+/// constructor and cannot be deserialized. The register checks the current provider route
+/// before consuming a verified login. For an application account, the register checks
+/// that the tenant on the enrolment capability owns the application.
 ///
 /// Each mint also pins the proof class to the evidence that could produce it: a provider
 /// assertion may only be minted from a route-minted [`ExternalPrincipalRef`], and an

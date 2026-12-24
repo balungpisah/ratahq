@@ -131,10 +131,11 @@ impl ProviderLoginRejection {
 
 /// An ID token that verified against one route's pinned key set at one key-set version.
 ///
-/// No public constructor, not `Clone`, not `Deserialize`. Consumed by value by
-/// [`crate::register::IdentityRegister::login_session_capability`],
-/// [`crate::register::IdentityRegister::create_or_bind_from_login`] or
-/// [`crate::register::IdentityRegister::link_binding_from_login`].
+/// The register consumes this value once, for example to
+/// [start a session](crate::register::IdentityRegister::login_session_capability),
+/// [redeem an invitation](crate::register::IdentityRegister::redeem_invitation) or
+/// [link a binding](crate::register::IdentityRegister::link_binding_from_login).
+/// It has no public constructor and implements neither `Clone` nor `Deserialize`.
 #[derive(Debug, Eq, PartialEq)]
 pub struct VerifiedProviderLogin {
     pub(crate) application: ApplicationId,

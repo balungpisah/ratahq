@@ -23,15 +23,11 @@
 //!
 //! # Create is disjoint from reactivate
 //!
-//! The create-or-bind ceremony ([`IdentityRegister::create_or_bind`] for operator
-//! provisioning, [`IdentityRegister::create_or_bind_from_login`] for a verified login) only
-//! creates: a provisional person with its first membership and binding, a quarantined
-//! possible duplicate, or a recorded refusal. It refuses a subject that already has a person
-//! and a key that is already reserved, and it never binds into an existing person. An
-//! existing person enters a further application through [`IdentityRegister::join_application`],
-//! which refuses with [`IdentityError::PairReservationHeld`], naming the held relation's state,
-//! while the pair holds a membership; it adds a principal to its own membership through
-//! [`IdentityRegister::link_binding`]. Reactivation is
+//! [`IdentityRegister::enrol_application_account`] creates a person and their first
+//! membership, then activates that membership. [`IdentityRegister::join_application`]
+//! refuses an existing pair reservation with [`IdentityError::PairReservationHeld`].
+//! A holder can add a verified provider login to their own membership through
+//! [`IdentityRegister::link_binding_from_login`]. Reactivation requires
 //! [`IdentityRegister::transition_membership`] with [`MembershipTransition::Reactivate`],
 //! which exists only for `suspended` and requires the adjudicator role.
 
@@ -186,14 +182,11 @@ pub enum DuplicateRiskDecision {
     Contested,
 }
 
-/// The one create-or-bind ceremony both OAuth and direct signup enter.
+/// The branch recorded by the creation ceremony. Account enrolment uses
+/// [`Self::CreateProvisionalPerson`]. Adding a provider binding to a membership instead
+/// requires [`IdentityRegister::link_binding_from_login`].
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields, tag = "branch", rename_all = "kebab-case")]
-///
-/// An existing person joins a further application through [`IdentityRegister::join_application`]
-/// and adds a principal to its own membership through [`IdentityRegister::link_binding`]; no
-/// ceremony binds a principal into an existing person, because a login through one
-/// application's route would then carry identity authority into another tenant's application.
 pub enum CeremonyBranch {
     /// The participant represents that they have no RataHQ person and policy permits
     /// creation. The person, its first participation epoch, and the first membership are
