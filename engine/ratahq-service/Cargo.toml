@@ -38,6 +38,8 @@ operator-join = []
 unpublished-sharing = []
 
 [dev-dependencies]
+ratahq-store-postgres = { path = "../ratahq-store-postgres" }
+sqlx.workspace = true
 # Holds served trust opinions to the published response schema.
 ratahq-contract-conformance.workspace = true
 ratahq-service = { path = ".", features = ["authority-shadow-oracle", "operator-join", "unpublished-sharing"] }
