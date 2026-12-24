@@ -624,3 +624,99 @@ async fn tenant_history_from_store(
 async fn tenant_history_all_from_store(world: &World) -> Vec<ratahq_store::BusinessHistoryEvent> {
     tenant_history_query(world, None).await
 }
+
+#[tokio::test]
+async fn only_a_fresh_sign_in_after_completed_recovery_can_replace_the_old_passkeys() {
+    use ratahq_test_idp::passkey::SoftwarePasskey;
+    let world = ratahq_world().await;
+    install_adjudicators(&world).await;
+    let cookie = person_controls::signed_in_to_ratahq(&world).await;
+    let (cookie, codes) = enrol(&world, &cookie, "codes-before-passkey").await;
+    let cookie = step_up(&world, &cookie, "add-passkey").await;
+    let (old, _) = passkeys::added(
+        &world,
+        &cookie,
+        "Original",
+        "original",
+        &mut SoftwarePasskey::new(SITE, 1),
+    )
+    .await;
+    let (status, headers, begun) =
+        attempt(&world, MANAGEMENT_APPLICATION, &codes[0], [203, 0, 113, 13]).await;
+    assert_eq!(status, StatusCode::OK, "{begun}");
+    let recovery = set_cookie_value(&headers, SESSION).unwrap();
+    assert_eq!(session(&world, &old).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        session(&world, &recovery).await.1["class"],
+        "rights-recovery"
+    );
+    let list = "/api/v1/subject/passkeys";
+    assert_eq!(
+        subject_call(&world, "GET", list, &recovery, None, None, None)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    advance(&world, 3600);
+    assert_eq!(session(&world, &recovery).await.0, StatusCode::UNAUTHORIZED);
+    let ended = || async {
+        world
+            .service
+            .lock()
+            .await
+            .service()
+            .identity()
+            .events()
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event.kind,
+                    ratahq_identity::IdentityEventKind::PasskeysEnded
+                )
+            })
+            .count()
+    };
+    assert_eq!(ended().await, 0);
+    advance(&world, QUARANTINE - 3600);
+    let token = adjudicator_token(&world, ADJUDICATOR_A).await;
+    let (status, result) = adjudicate(
+        &world,
+        &token,
+        "subject-dana",
+        "recovery/complete",
+        "complete-recovery",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(ended().await, 1);
+    let (_, cookie) = login(&world, MANAGEMENT_APPLICATION).await;
+    let cookie = cookie.unwrap();
+    let (status, _, view) = subject_call(&world, "GET", list, &cookie, None, None, None).await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(
+        view,
+        json!({"passkeys":[], "replacement_after_recovery":true})
+    );
+    let cookie = step_up(&world, &cookie, "add-passkey").await;
+    let (cookie, _) = passkeys::added(
+        &world,
+        &cookie,
+        "New device",
+        "replacement",
+        &mut SoftwarePasskey::new(SITE, 2),
+    )
+    .await;
+    let (_, _, view) = subject_call(&world, "GET", list, &cookie, None, None, None).await;
+    assert_eq!(view["replacement_after_recovery"], false);
+    assert_eq!(view["passkeys"][0]["passkey"], "passkey-2");
+    let (status, refusal) = begin_bound(
+        &world,
+        "/api/v1/subject/step-up",
+        &cookie,
+        json!({"route":ROUTE,"action":"add-passkey"}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(refusal["code"], "passkey-refused");
+}
