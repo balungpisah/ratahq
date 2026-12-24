@@ -1743,7 +1743,9 @@ async fn a_split_keeps_a_departure_with_its_owner_across_restore() {
 
     for split_first in [false, true] {
         let directory = std::env::temp_dir().join(format!(
-            "ratahq-split-departure-{}-{}", std::process::id(), ENTROPY.fetch_add(1, Ordering::Relaxed)
+            "ratahq-split-departure-{}-{}",
+            std::process::id(),
+            ENTROPY.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir(&directory).unwrap();
         let list = directory.join("list");
@@ -1758,31 +1760,69 @@ async fn a_split_keeps_a_departure_with_its_owner_across_restore() {
         open_bobs_case(&mut service, &first).await;
         let backup = store.detached_copy_for_test();
         let proposal = file_merge(&mut service, &first, "merge-then-split").await;
-        let merge = service.approve_identity_proposal(
-            &second, decide("approve", "merge", &proposal, ProposalDecision::Approve), NOW
-        ).await.unwrap().result.0.merge_record.unwrap();
+        let merge = service
+            .approve_identity_proposal(
+                &second,
+                decide("approve", "merge", &proposal, ProposalDecision::Approve),
+                NOW,
+            )
+            .await
+            .unwrap()
+            .result
+            .0
+            .merge_record
+            .unwrap();
         for split in [split_first, !split_first] {
             if split {
-                let proposal = service.propose_identity_split(&second, ProposeSplitCommand {
-                    idempotency_key: key("split-repair"),
-                    created_at_unix_seconds: NOW,
-                    case: "case-7s1".to_owned(),
-                    merge_case: merge.case.to_string(),
-                    assignments: merge.memberships.iter().map(|entry| {
-                        let subject = entry.origin_subject.clone();
-                        let assignment = if entry.origin_membership == alice {
-                            SplitAssignment::RemainsWith { subject }
-                        } else {
-                            SplitAssignment::AssignTo { subject }
-                        };
-                        (entry.origin_membership.to_string(), assignment)
-                    }).collect(),
-                    reason_class: "erroneous-merge".to_owned(),
-                    operator_principal: String::new(),
-                }, NOW).await.unwrap().result.0.proposal;
-                service.approve_identity_proposal(&first, decide("approve-repair", "split", &proposal.proposal_id, ProposalDecision::Approve), NOW).await.unwrap();
+                let proposal = service
+                    .propose_identity_split(
+                        &second,
+                        ProposeSplitCommand {
+                            idempotency_key: key("split-repair"),
+                            created_at_unix_seconds: NOW,
+                            case: "case-7s1".to_owned(),
+                            merge_case: merge.case.to_string(),
+                            assignments: merge
+                                .memberships
+                                .iter()
+                                .map(|entry| {
+                                    let subject = entry.origin_subject.clone();
+                                    let assignment = if entry.origin_membership == alice {
+                                        SplitAssignment::RemainsWith { subject }
+                                    } else {
+                                        SplitAssignment::AssignTo { subject }
+                                    };
+                                    (entry.origin_membership.to_string(), assignment)
+                                })
+                                .collect(),
+                            reason_class: "erroneous-merge".to_owned(),
+                            operator_principal: String::new(),
+                        },
+                        NOW,
+                    )
+                    .await
+                    .unwrap()
+                    .result
+                    .0
+                    .proposal;
+                service
+                    .approve_identity_proposal(
+                        &first,
+                        decide(
+                            "approve-repair",
+                            "split",
+                            &proposal.proposal_id,
+                            ProposalDecision::Approve,
+                        ),
+                        NOW,
+                    )
+                    .await
+                    .unwrap();
             } else {
-                service.commit(|owner| owner.reapply_departure(&alice, DepartureStage::Closed)).await.unwrap();
+                service
+                    .commit(|owner| owner.reapply_departure(&alice, DepartureStage::Closed))
+                    .await
+                    .unwrap();
                 service.settle_removals(&list).await.unwrap();
             }
         }
@@ -1795,13 +1835,21 @@ async fn a_split_keeps_a_departure_with_its_owner_across_restore() {
             let settled = restored.settle_removals(&list).await.unwrap();
             assert_eq!(settled.appended, 0);
             let identity = restored.service().identity();
-            assert_eq!(identity.membership(&alice).unwrap().state, MembershipState::Terminated);
-            assert_eq!(identity.membership(&bob).unwrap().state, MembershipState::Active);
+            assert_eq!(
+                identity.membership(&alice).unwrap().state,
+                MembershipState::Terminated
+            );
+            assert_eq!(
+                identity.membership(&bob).unwrap().state,
+                MembershipState::Active
+            );
             if !split_first {
                 // Crash after committing the split, before appending its line.
                 let end = complete.trim_end().rfind('\n').unwrap() + 1;
                 std::fs::write(&list, &complete[..end]).unwrap();
-                let mut live = PersistedService::start(config(), store.clone()).await.unwrap();
+                let mut live = PersistedService::start(config(), store.clone())
+                    .await
+                    .unwrap();
                 assert_eq!(live.settle_removals(&list).await.unwrap().appended, 1);
                 assert_eq!(std::fs::read_to_string(&list).unwrap(), complete);
             }

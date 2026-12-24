@@ -93,7 +93,9 @@ pub(crate) enum Removal {
         earlier: Vec<EarlierMembership>,
         stage: DepartureStage,
     },
-    Split { merge: String },
+    Split {
+        merge: String,
+    },
     Erasure {
         tenant_id: TenantId,
         transition: Box<StoredErasure>,
@@ -269,7 +271,9 @@ impl RemovalsList {
     }
 
     pub(crate) fn lists_split(&self, merge: &str) -> bool {
-        self.state().known.contains(&RemovalId::Split(merge.to_owned()))
+        self.state()
+            .known
+            .contains(&RemovalId::Split(merge.to_owned()))
     }
 
     pub(crate) fn lists_erasure(&self, tenant: &TenantId, transition_id: &str) -> bool {
@@ -293,7 +297,10 @@ impl RemovalsList {
                 .into_iter()
                 .map(|(earlier, through)| EarlierMembership {
                     membership: self.listed(earlier),
-                    through: through.into_iter().map(|merge| self.merge_tag(merge)).collect(),
+                    through: through
+                        .into_iter()
+                        .map(|merge| self.merge_tag(merge))
+                        .collect(),
                 })
                 .collect(),
             stage,
@@ -303,7 +310,11 @@ impl RemovalsList {
     pub(crate) fn merge_tag(&self, merge: &ratahq_identity::MergeRecord) -> String {
         encode_hex(&self.key.tag(&signing_message(
             "ratahq:removals-list:merge:v1",
-            [merge.case.as_str().as_bytes(), merge.continuing.as_str().as_bytes(), merge.duplicate.as_str().as_bytes()],
+            [
+                merge.case.as_str().as_bytes(),
+                merge.continuing.as_str().as_bytes(),
+                merge.duplicate.as_str().as_bytes(),
+            ],
         )))
     }
 

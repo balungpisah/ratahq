@@ -229,7 +229,9 @@ impl RestoredRegisterView<'_> {
     /// Every passkey set belongs to a known person, every passkey is one this service would have
     /// stored under its own credential id, and no two passkeys share one.
     fn check_passkeys(&self) -> Result<(), IdentityError> {
-        let repaired: BTreeSet<_> = self.merges.values()
+        let repaired: BTreeSet<_> = self
+            .merges
+            .values()
             .filter(|merge| merge.split_repaired_by.is_some())
             .flat_map(MergeRecord::rebound_bindings)
             .collect();
@@ -237,11 +239,14 @@ impl RestoredRegisterView<'_> {
         for (subject, set) in self.passkeys {
             let handle_ok = hex::decode(&set.user_handle).is_ok_and(|handle| handle.len() == 16);
             let passkeys_ok = set.passkeys.iter().all(|(ordinal, passkey)| {
-                let binding_ok = self.bindings.get(&passkey.added_through)
+                let binding_ok = self
+                    .bindings
+                    .get(&passkey.added_through)
                     .filter(|binding| matches!(binding.key, BindingKey::ExternalPrincipal(_)))
                     .and_then(|binding| self.memberships.get(&binding.membership_id))
                     .is_some_and(|membership| &membership.subject == subject);
-                binding_ok && !repaired.contains(&passkey.added_through)
+                binding_ok
+                    && !repaired.contains(&passkey.added_through)
                     && *ordinal > 0
                     && *ordinal < set.next_ordinal
                     && passkey.key.credential_id().as_deref() == Ok(&passkey.credential_id)
@@ -298,12 +303,17 @@ impl RestoredRegisterView<'_> {
         }
         for (membership_id, membership) in self.memberships {
             let valid_origin = match membership.tombstoned_from {
-                Some(before) => membership.state == MembershipState::Tombstoned
-                    && next_membership_state(before, MembershipTransition::Tombstone) == Some(membership.state),
+                Some(before) => {
+                    membership.state == MembershipState::Tombstoned
+                        && next_membership_state(before, MembershipTransition::Tombstone)
+                            == Some(membership.state)
+                }
                 None => membership.state != MembershipState::Tombstoned,
             };
             if !valid_origin {
-                return Self::refuse_restore(format!("membership {membership_id} has an invalid tombstone origin"));
+                return Self::refuse_restore(format!(
+                    "membership {membership_id} has an invalid tombstone origin"
+                ));
             }
             if &membership.membership_id != membership_id {
                 return Self::refuse_restore(format!(

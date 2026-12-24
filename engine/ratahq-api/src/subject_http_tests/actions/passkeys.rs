@@ -552,11 +552,15 @@ async fn leaving_erases_the_passkey_row_across_service_restarts() {
     async fn passkey_rows(world: &World) -> usize {
         let service = world.service.lock().await;
         let mut count = 0;
-        service.service().identity().rows(&mut |row| {
-            if row.collection == "identity/passkeys" {
-                count += 1;
-            }
-        }).unwrap();
+        service
+            .service()
+            .identity()
+            .rows(&mut |row| {
+                if row.collection == "identity/passkeys" {
+                    count += 1;
+                }
+            })
+            .unwrap();
         count
     }
 

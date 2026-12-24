@@ -3385,15 +3385,24 @@ impl<S: Store> PersistedService<S> {
             command.with_operator_principal(self.operator.to_string()),
             now,
         )?;
-        let view = self.run_consumer_operation(prepared, now, RataHqService::approve_identity_proposal)
+        let view = self
+            .run_consumer_operation(prepared, now, RataHqService::approve_identity_proposal)
             .await?;
         if let Some(list) = &self.removals
-            && let crate::client_auth::IdentityProposalPayload::Split(split) = &view.result.0.proposal.payload
+            && let crate::client_auth::IdentityProposalPayload::Split(split) =
+                &view.result.0.proposal.payload
         {
-            let merge = self.service.identity().merge_record(&split.merge_case).ok_or_else(|| ServiceError::RemovalsRefused {
-                detail: "the approved split has no merge record".to_owned()
-            })?;
-            list.append(crate::removals::Removal::Split { merge: list.merge_tag(merge) }).await?;
+            let merge = self
+                .service
+                .identity()
+                .merge_record(&split.merge_case)
+                .ok_or_else(|| ServiceError::RemovalsRefused {
+                    detail: "the approved split has no merge record".to_owned(),
+                })?;
+            list.append(crate::removals::Removal::Split {
+                merge: list.merge_tag(merge),
+            })
+            .await?;
         }
         Ok(view)
     }

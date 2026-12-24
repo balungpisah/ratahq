@@ -1332,7 +1332,8 @@ impl IdentityRegister {
         let erase = matches!(
             after,
             MembershipState::Leaving | MembershipState::Terminated
-        ) || (after == MembershipState::Tombstoned && membership.state == MembershipState::Terminated);
+        ) || (after == MembershipState::Tombstoned
+            && membership.state == MembershipState::Terminated);
         let erase = erase && self.has_departing_passkeys(&membership);
         self.require_sequence_headroom(1 + u64::from(erase))?;
         if erase {

@@ -572,10 +572,14 @@ async fn evidence_retention(runtime: LoadedRuntime, path: &Path) -> Result<(), S
     // lock through the query and settle any completion before reporting success.
     let removals = runtime.removals_file.clone();
     let mut started = open_started_service(runtime).await?;
-    let ledger =
-        DurableEvidenceLedger::open(started.store.clone(), keys, tenant, ratahq_service::system_evidence_clock())
-            .await
-            .map_err(|_| "evidence ledger open refused".to_owned())?;
+    let ledger = DurableEvidenceLedger::open(
+        started.store.clone(),
+        keys,
+        tenant,
+        ratahq_service::system_evidence_clock(),
+    )
+    .await
+    .map_err(|_| "evidence ledger open refused".to_owned())?;
     settle(&mut started.service, removals.as_deref()).await?;
     let disposition = ledger
         .retention_disposition(&query.record)

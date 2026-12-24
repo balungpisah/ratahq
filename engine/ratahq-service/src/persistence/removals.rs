@@ -63,8 +63,12 @@ impl<S: Store + 'static> PersistedService<S> {
 
         // Resolve every repair before considering any departure, including a split
         // committed immediately before a crash that prevented its append.
-        let repairs: BTreeSet<_> = self.service.identity().repaired_merges()
-            .map(|merge| list.merge_tag(merge)).collect();
+        let repairs: BTreeSet<_> = self
+            .service
+            .identity()
+            .repaired_merges()
+            .map(|merge| list.merge_tag(merge))
+            .collect();
         let mut split = repairs.clone();
         for entry in &removals {
             if let Removal::Split { merge } = entry {
@@ -84,12 +88,15 @@ impl<S: Store + 'static> PersistedService<S> {
                     stage,
                 } => {
                     let mut present = false;
-                    let applicable = earlier.iter()
+                    let applicable = earlier
+                        .iter()
                         .filter(|origin| origin.through.iter().all(|merge| !split.contains(merge)))
                         .map(|origin| &origin.membership);
                     for listed in std::iter::once(&membership).chain(applicable) {
-                        let id = MembershipId::new(listed.membership_id.clone()).map_err(|_| ServiceError::RemovalsRefused {
-                            detail: format!("invalid membership on line {}", index + 2),
+                        let id = MembershipId::new(listed.membership_id.clone()).map_err(|_| {
+                            ServiceError::RemovalsRefused {
+                                detail: format!("invalid membership on line {}", index + 2),
+                            }
                         })?;
                         if let Some(held) = self.service.identity().membership(&id) {
                             // Nothing is written yet. Skipping the entry could let a person
@@ -126,8 +133,11 @@ impl<S: Store + 'static> PersistedService<S> {
             self.commit(|owner| owner.retire_membership_id(&departed))
                 .await?;
         }
-        let missing: Vec<_> = departures.iter().filter(|(id, stage)| self.service.identity().departure_is_missing(id, **stage))
-            .map(|(id, stage)| (id.clone(), *stage)).collect();
+        let missing: Vec<_> = departures
+            .iter()
+            .filter(|(id, stage)| self.service.identity().departure_is_missing(id, **stage))
+            .map(|(id, stage)| (id.clone(), *stage))
+            .collect();
         for batch in missing.chunks(DEPARTURES_PER_COMMIT) {
             self.commit(|owner| {
                 for (membership, stage) in batch {
@@ -164,7 +174,11 @@ impl<S: Store + 'static> PersistedService<S> {
         // departure that would survive a later repair of that merge.
         let departures: Vec<_> = register
             .departures()
-            .filter(|(membership, stage)| departures.get(&membership.membership_id).is_none_or(|covered| covered < stage))
+            .filter(|(membership, stage)| {
+                departures
+                    .get(&membership.membership_id)
+                    .is_none_or(|covered| covered < stage)
+            })
             .map(|(membership, stage)| list.departure(register, membership, stage))
             .collect();
         for departure in departures {
