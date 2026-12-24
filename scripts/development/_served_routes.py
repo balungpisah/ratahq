@@ -23,7 +23,8 @@ HTTP_METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRA
 OPERATOR_PREFIX = "/operator"
 PROBE_PATHS = ("/healthz", "/readyz")
 ROUTE_CALL = re.compile(
-    r"\.\s*(route|route_service|nest|nest_service|merge|fallback|fallback_service)\b(?=\s*(?:\(|::))"
+    r"(?:\.|::)\s*(route|route_service|nest|nest_service|merge|fallback|fallback_service)\b"
+    r"(?=\s*(?:\(|::))"
     r"|(?<![.\w])register_post_read\s*\("
 )
 # Only these compositions are accounted for in the route inventory. In particular,

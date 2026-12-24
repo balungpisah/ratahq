@@ -28,6 +28,11 @@ class RouterTests(unittest.TestCase):
             with self.subTest(method=method), self.assertRaises(SystemExit):
                 routes.check_composition(Path("router.rs"), f"router.{method}(extra)")
 
+    def test_associated_router_calls_are_not_silently_skipped(self):
+        for receiver in ("Router", "axum::Router", "Router::<State>"):
+            with self.subTest(receiver=receiver), self.assertRaises(SystemExit):
+                routes.check_composition(Path("router.rs"), f'{receiver}::route(router, "/extra", get(extra))')
+
     def test_test_substrings_do_not_hide_outside_routes(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
