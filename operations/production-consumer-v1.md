@@ -148,6 +148,8 @@ an ingestion API. Stop the serving process before a command that writes. The ser
 one refuses with "another ratahq-api process is running on this database; stop it first" and
 changes nothing. Stop the service for `evidence retention` too. Opening the ledger can finish
 a pending erasure, so this command also holds the lock and settles the removals list.
+It requires completed genesis and refuses an empty database without creating a list or
+initializing the database.
 A starting service waits
 up to 30 seconds for the process it replaces. If a running service loses the lock's session, for
 example in a database restart, it takes the lock again; if another process took it first, the

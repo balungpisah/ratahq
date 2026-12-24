@@ -559,6 +559,22 @@ struct RetentionQueryFile {
     record: EvidenceRecordRef,
 }
 
+/// Retention may finish an erasure, but it never initializes an operator.
+async fn restore_for_retention<S: Store + 'static>(
+    config: ServiceConfig,
+    store: S,
+    removals: Option<&Path>,
+) -> Result<PersistedService<S>, String> {
+    let mut service = PersistedService::start(config, store)
+        .await
+        .map_err(|_| "durable service restore failed".to_owned())?;
+    if service.revision().is_none() || service.service().registry().requires_genesis() {
+        return Err("retention requires an existing database with completed genesis".to_owned());
+    }
+    settle(&mut service, removals).await?;
+    Ok(service)
+}
+
 async fn evidence_retention(runtime: LoadedRuntime, path: &Path) -> Result<(), String> {
     let query: RetentionQueryFile = read_input(path)?;
     let keys = evidence_key_registry(
@@ -570,17 +586,16 @@ async fn evidence_retention(runtime: LoadedRuntime, path: &Path) -> Result<(), S
         .map_err(|_| "retention query tenant id is invalid".to_owned())?;
     // Opening the ledger can complete an interrupted erasure. Keep the command
     // lock through the query and settle any completion before reporting success.
-    let removals = runtime.removals_file.clone();
-    let mut started = open_started_service(runtime).await?;
-    let ledger = DurableEvidenceLedger::open(
-        started.store.clone(),
-        keys,
-        tenant,
-        ratahq_service::system_evidence_clock(),
-    )
-    .await
-    .map_err(|_| "evidence ledger open refused".to_owned())?;
-    settle(&mut started.service, removals.as_deref()).await?;
+    let store = connect_checked_store(&runtime.database_url).await?;
+    let _lock = command_lock(&runtime).await?;
+    let removals = runtime.removals_file.as_deref();
+    let mut service =
+        restore_for_retention(runtime.service_config, store.clone(), removals).await?;
+    let ledger =
+        DurableEvidenceLedger::open(store, keys, tenant, ratahq_service::system_evidence_clock())
+            .await
+            .map_err(|_| "evidence ledger open refused".to_owned())?;
+    settle(&mut service, removals).await?;
     let disposition = ledger
         .retention_disposition(&query.record)
         .await
@@ -1178,6 +1193,22 @@ mod tests {
             }],
         }))
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn retention_refuses_a_fresh_store_without_initializing_it() {
+        let store = InMemoryStore::new();
+        let config = crate::seed::tests::test_service_config;
+        let mut random = [0; 8];
+        getrandom::fill(&mut random).unwrap();
+        let list =
+            std::env::temp_dir().join(format!("ratahq-retention-{}", u64::from_le_bytes(random)));
+        let opened = restore_for_retention(config(), store.clone(), Some(&list)).await;
+        assert!(matches!(opened, Err(message) if message.contains("existing database")));
+        assert!(!list.exists());
+        let again = PersistedService::start(config(), store).await.unwrap();
+        assert!(again.revision().is_none());
+        assert!(again.service().registry().requires_genesis());
     }
 
     /// A record is erased, an older backup is restored, and before the first `serve` the operator
