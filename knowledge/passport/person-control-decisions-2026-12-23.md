@@ -101,3 +101,12 @@ RataHQ now supports passkeys. An ordinary session signed in to RataHQ can list t
 sharing, generating recovery codes and leaving. A provider sign-in still confirms closing a
 departure or cancelling a passkey removal. Product sessions continue to use their provider.
 The public contract (`api/production-consumer-v1/README.md`) describes the current flows.
+
+## Implementation note for section 5 (2026-12-24)
+
+Closing a departure after a restore completes the earlier decision to leave.
+The removals list (`ratahq-removals-list/5`) records whether the service had
+replayed the departure before it was closed. When two people are separated
+again, such a closure adds no evidence about which person left. If the earlier
+entries cannot identify that person, neither person receives a new membership
+from the disputed relation. Anyone who wants to return must join again.
