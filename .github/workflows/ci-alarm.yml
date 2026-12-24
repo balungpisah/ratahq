@@ -2,9 +2,10 @@
 #
 # Verification was failing from 2026-09-03 to 2026-09-07 and nobody was told. This workflow is
 # the voice. It reads CI state with the built-in token and sends Telegram messages with two
-# repository secrets, and runs no repository code beyond this file. A cancelled run is not a
-# failure: a newer push to the same pull request replaces it.
-# There is nothing for a pull request to poison.
+# repository secrets. The only other repository code it runs is scripts/ci_alarm_decision.py from
+# `main`, never from the run that triggered it, so there is nothing for a pull request to poison.
+# A cancelled run on a pull request is not a failure: a newer push replaces it. A cancelled run on
+# `main` raises the alarm unless a newer run for `main` exists, whose own end then decides.
 #
 # Secrets (Settings → Secrets and variables → Actions):
 #   TELEGRAM_BOT_TOKEN  — from @BotFather
@@ -25,6 +26,7 @@ on:
 
 permissions:
   actions: read
+  contents: read
 
 jobs:
   test-scream:
@@ -50,11 +52,31 @@ jobs:
   scream-on-failure:
     if: >-
       github.event_name == 'workflow_run' &&
-      contains(fromJSON('["failure","timed_out","startup_failure"]'), github.event.workflow_run.conclusion)
+      (contains(fromJSON('["failure","timed_out","startup_failure"]'), github.event.workflow_run.conclusion) ||
+       (github.event.workflow_run.conclusion == 'cancelled' &&
+        github.event.workflow_run.head_branch == 'main' &&
+        github.event.workflow_run.event != 'pull_request'))
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
+      # For this event `github.sha` is the last commit of the default branch, not of the run.
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        if: github.event.workflow_run.conclusion == 'cancelled'
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Look for a newer run that replaced the cancelled one
+        id: decide
+        if: github.event.workflow_run.conclusion == 'cancelled'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WORKFLOW_ID: ${{ github.event.workflow_run.workflow_id }}
+          RUN_NUMBER: ${{ github.event.workflow_run.run_number }}
+        run: python3 scripts/ci_alarm_decision.py | tee -a "$GITHUB_OUTPUT"
+      # Only an explicit `false` is silent: a failed checkout or lookup still sends the message.
       - name: Send the failure to Telegram
+        if: ${{ !cancelled() && steps.decide.outputs.raise != 'false' }}
         env:
           BOT: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           CHAT: ${{ secrets.TELEGRAM_CHAT_ID }}

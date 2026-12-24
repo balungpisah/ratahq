@@ -11,8 +11,9 @@ are what keep that harmless.
   and only when Verification passed on `main` for that exact commit. It is the only workflow with
   `packages: write` and `id-token: write`.
 - `.github/workflows/ci-alarm.yml` reads Actions state and sends a message when Verification fails
-  or times out, or stays queued longer than 20 minutes or running longer than 105 minutes. It runs
-  no repository code. Until its two secrets exist it logs `CI_ALARM_UNCONFIGURED` and exits 0.
+  or times out, or stays queued longer than 20 minutes or running longer than 105 minutes. A
+  cancelled run on `main` also sends a message unless a newer run for `main` exists. The only script
+  it runs is `scripts/ci_alarm_decision.py`, from `main`. Until its two secrets exist it logs `CI_ALARM_UNCONFIGURED` and exits 0.
 - Third-party actions are pinned to a commit SHA.
 
 ## Settings a workflow file cannot enforce

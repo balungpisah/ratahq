@@ -19,6 +19,7 @@ python3 scripts/check_gate_wiring.py --wiring-only >"$TEST_ROOT/wiring.out"
 grep -Fq 'GATE WIRING: noncircular' "$TEST_ROOT/wiring.out"
 python3 scripts/test_check_gate_wiring.py >"$TEST_ROOT/wiring-tests.out" 2>&1
 python3 scripts/test_falsify_guards.py >"$TEST_ROOT/falsify-tests.out" 2>&1
+python3 scripts/test_ci_alarm_decision.py >"$TEST_ROOT/alarm-tests.out" 2>&1
 
 # Every test and file that a gate or a workflow names must exist.
 python3 scripts/check_gate_references.py >"$TEST_ROOT/references.out"
