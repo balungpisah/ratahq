@@ -1400,22 +1400,27 @@ mod tests {
         for recorded in [true, false] {
             let mut h = register();
             h.register_ratahq_core_provider_route(
-                &registry(),
+                &policy(),
                 &tenant_one(),
                 tokens::route_config(APP_B, "primary"),
             )
             .unwrap();
             let own = settled_person(&mut h, "alice", APP_B, "user-1b");
-            let other = settled_person(&mut h, "alias", APP_B, "user-2b");
-            let cap = h.cap_for(
-                &subject("alias"),
-                Some(&application(APP_B)),
-                SubjectSessionClass::Ordinary,
-            );
             let login = fresh_login(&h, APP_B, "sub-other");
-            let moved = h
-                .link_binding_from_login(&cap, &subject("alias"), login, tokens::NOW)
+            let signed_up = h
+                .create_or_bind_from_login(
+                    login,
+                    tokens::NOW,
+                    CreationRoute::Oauth,
+                    CeremonyBranch::CreateProvisionalPerson {
+                        subject: subject("alias"),
+                        participation_epoch: epoch("epoch-alias"),
+                    },
+                )
                 .unwrap();
+            let other = signed_up.membership.unwrap();
+            let moved = signed_up.binding.unwrap();
+            activate_person(&mut h, "alias", &other);
             let target = h
                 .enrol_application_account(
                     &capability(EnrolmentOrigin::Workload),
