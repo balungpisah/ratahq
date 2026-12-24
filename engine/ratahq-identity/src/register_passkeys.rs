@@ -757,7 +757,12 @@ mod tests {
         );
         let mut expired = rows_roundtrip(&pending);
         pending
-            .split_merge_at(&adjudicator(), split.clone(), removal.effective_at - 1)
+            .split_merge_at(
+                &adjudicator(),
+                split.clone(),
+                removal.effective_at - 1,
+                None,
+            )
             .unwrap();
         assert!(
             pending.passkeys.get(&alice).unwrap().passkeys[&retained]
@@ -765,11 +770,11 @@ mod tests {
                 .is_none()
         );
         expired
-            .split_merge_at(&adjudicator(), split.clone(), removal.effective_at)
+            .split_merge_at(&adjudicator(), split.clone(), removal.effective_at, None)
             .unwrap();
         assert!(!expired.passkeys.contains_key(&alice));
         register
-            .split_merge_at(&adjudicator(), split, SETTLED)
+            .split_merge_at(&adjudicator(), split, SETTLED, None)
             .unwrap();
         assert_eq!(numbers(&register, NOW), [retained]);
         assert!(

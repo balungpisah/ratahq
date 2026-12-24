@@ -3387,8 +3387,15 @@ impl<S: Store> PersistedService<S> {
             command.with_operator_principal(self.operator.to_string()),
             now,
         )?;
+        let removals = self.removals.clone();
         let view = self
-            .run_consumer_operation(prepared, now, RataHqService::approve_identity_proposal)
+            .run_consumer_operation(prepared, now, move |service, prepared, now| {
+                service.approve_identity_proposal(
+                    prepared,
+                    now,
+                    removals.as_ref().map(|list| &list.split_departures),
+                )
+            })
             .await?;
         if let Some(list) = &self.removals
             && let crate::client_auth::IdentityProposalPayload::Split(split) =

@@ -7,7 +7,7 @@ use std::{
     sync::Arc,
 };
 
-use ratahq_identity::{DepartureStage, domain::MembershipId};
+use ratahq_identity::{DepartureStage, MergeMembershipOutcome, domain::MembershipId};
 use ratahq_store::Store;
 
 use super::PersistedService;
@@ -56,9 +56,9 @@ impl<S: Store + 'static> PersistedService<S> {
     /// its commit. Must finish before the service answers anybody.
     pub async fn settle_removals(&mut self, path: &Path) -> Result<RemovalsSettled, ServiceError> {
         self.ensure_command_ready()?;
-        let (list, removals) =
+        let (mut list, removals) =
             RemovalsList::open(path, &self.operator, self.service.core.custody())?;
-        let list = Arc::new(list);
+
         let mut settled = RemovalsSettled::default();
 
         // Resolve every repair before considering any departure, including a split
@@ -73,6 +73,35 @@ impl<S: Store + 'static> PersistedService<S> {
         for entry in &removals {
             if let Removal::Split { merge } = entry {
                 split.insert(merge.clone());
+            }
+        }
+        // A replacement may name a merge successor or an already superseded
+        // origin. The latter never changes state during departure replay.
+        let mut relations = BTreeMap::<_, Vec<_>>::new();
+        for merge in self.service.identity().standing_merges() {
+            if !split.contains(&list.merge_tag(merge)) {
+                continue;
+            }
+            list.split_departures
+                .entry(merge.merge_id.clone())
+                .or_default();
+            for entry in &merge.memberships {
+                match &entry.outcome {
+                    MergeMembershipOutcome::RemainedCurrent => continue,
+                    MergeMembershipOutcome::SupersededIntoExisting { .. } => {}
+                    MergeMembershipOutcome::SupersededWithSuccessor {
+                        successor_membership,
+                    } => {
+                        relations
+                            .entry(successor_membership)
+                            .or_default()
+                            .push((merge, entry));
+                    }
+                }
+                relations
+                    .entry(&entry.origin_membership)
+                    .or_default()
+                    .push((merge, entry));
             }
         }
         // The furthest stage each listed person reached.
@@ -112,6 +141,27 @@ impl<S: Store + 'static> PersistedService<S> {
                                     ),
                                 });
                             }
+                            for (merge, entry) in relations.get(&id).into_iter().flatten() {
+                                let Some(owner) = list.split_departure_owner(
+                                    &membership,
+                                    entry.application.as_str(),
+                                    &merge.continuing,
+                                    &entry.origin_subject,
+                                ) else {
+                                    return Err(ServiceError::RemovalsRefused {
+                                        detail: format!(
+                                            "line {} does not identify a unique person for the listed split",
+                                            index + 2
+                                        ),
+                                    });
+                                };
+                                list.split_departures
+                                    .entry(merge.merge_id.clone())
+                                    .or_default()
+                                    .entry(entry.origin_membership.clone())
+                                    .or_default()
+                                    .insert(owner);
+                            }
                             present = true;
                             let furthest = departures.entry(id.clone()).or_insert(stage);
                             *furthest = (*furthest).max(stage);
@@ -129,6 +179,7 @@ impl<S: Store + 'static> PersistedService<S> {
                 } => erasures.push((tenant_id, transition)),
             }
         }
+        let list = Arc::new(list);
         // The list proves that rebound authority ended. Only adjudicators may
         // assign the relations again, so keep reporting the case until they do.
         let mut pending = Vec::new();

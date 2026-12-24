@@ -689,6 +689,7 @@ impl RataHqService {
         intent: &ConsumerOperationIntent,
         command: &DecideProposalCommand,
         now: u64,
+        departures: Option<&crate::removals::SplitDepartures>,
     ) -> Result<(IdentityProposalResult, IdentityProposalOutcome), ServiceError> {
         self.client_authority_mut().observe_service_time(now)?;
         let proposal = self
@@ -801,8 +802,11 @@ impl RataHqService {
                         );
                     }
                     IdentityProposalPayload::Split(split) => {
+                        let owners = identity
+                            .merge_record(&split.merge_case)
+                            .and_then(|merge| departures?.get(&merge.merge_id));
                         identity
-                            .split_merge_at(&capability, split, now)
+                            .split_merge_at(&capability, split, now, owners)
                             .map_err(identity_refusal)?;
                     }
                 }
@@ -863,11 +867,12 @@ impl RataHqService {
         &mut self,
         prepared: PreparedConsumerOperation<DecideProposalCommand>,
         now: u64,
+        departures: Option<&crate::removals::SplitDepartures>,
     ) -> Result<OperationView<IdentityProposalApprovedResult>, ServiceError> {
         let PreparedConsumerOperation {
             command, intent, ..
         } = prepared;
-        let (result, _) = self.decide_identity_proposal(&intent, &command, now)?;
+        let (result, _) = self.decide_identity_proposal(&intent, &command, now, departures)?;
         store_view(
             self,
             intent,
@@ -885,7 +890,7 @@ impl RataHqService {
         let PreparedConsumerOperation {
             command, intent, ..
         } = prepared;
-        let (result, _) = self.decide_identity_proposal(&intent, &command, now)?;
+        let (result, _) = self.decide_identity_proposal(&intent, &command, now, None)?;
         store_view(
             self,
             intent,
@@ -903,7 +908,7 @@ impl RataHqService {
         let PreparedConsumerOperation {
             command, intent, ..
         } = prepared;
-        let (result, _) = self.decide_identity_proposal(&intent, &command, now)?;
+        let (result, _) = self.decide_identity_proposal(&intent, &command, now, None)?;
         store_view(
             self,
             intent,

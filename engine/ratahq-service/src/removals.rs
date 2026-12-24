@@ -23,7 +23,7 @@
 //! its id or content, so that names it in any older database.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::{File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
     path::Path,
@@ -34,7 +34,8 @@ use std::{
 };
 
 use ratahq_canonical::{encode_hex, signing_message};
-use ratahq_engine::OperatorPrincipal;
+use ratahq_engine::{OperatorPrincipal, SubjectId};
+use ratahq_identity::domain::MembershipId;
 use ratahq_identity::{DepartureStage, IdentityRegister, MembershipRecord};
 use ratahq_tenancy::domain::TenantId;
 use serde::{Deserialize, Serialize};
@@ -144,9 +145,14 @@ impl Removal {
     }
 }
 
+/// Rebuilt at settlement from authenticated entries for outstanding repairs.
+/// Merge id, original relation, then the people who left that relation.
+pub(crate) type SplitDepartures = BTreeMap<String, BTreeMap<MembershipId, BTreeSet<SubjectId>>>;
+
 /// The open list. Appends are serialized here and, between processes, by a lock on the file.
 #[derive(Debug)]
 pub struct RemovalsList {
+    pub(crate) split_departures: SplitDepartures,
     key: RemovalsKey,
     state: Mutex<State>,
     failed: AtomicBool,
@@ -230,6 +236,7 @@ impl RemovalsList {
         Ok((
             Self {
                 key,
+                split_departures: BTreeMap::new(),
                 state: Mutex::new(state),
                 failed: AtomicBool::new(false),
             },
@@ -335,15 +342,46 @@ impl RemovalsList {
     /// The keyed values that tie a membership id to each subject it had.
     fn person_checks(&self, membership: &MembershipRecord) -> impl Iterator<Item = String> {
         membership.subjects().map(|subject| {
-            encode_hex(&self.key.tag(&signing_message(
-                PERSON_DOMAIN,
-                [
-                    membership.membership_id.as_str().as_bytes(),
-                    membership.application.as_str().as_bytes(),
-                    subject.as_str().as_bytes(),
-                ],
-            )))
+            self.person_check(
+                membership.membership_id.as_str(),
+                membership.application.as_str(),
+                subject,
+            )
         })
+    }
+
+    fn person_check(&self, id: &str, application: &str, subject: &SubjectId) -> String {
+        encode_hex(&self.key.tag(&signing_message(
+            PERSON_DOMAIN,
+            [
+                id.as_bytes(),
+                application.as_bytes(),
+                subject.as_str().as_bytes(),
+            ],
+        )))
+    }
+
+    /// The earlier id identifies the relation, but only the direct entry identifies
+    /// the person who left it. A successor can be a predecessor for either person.
+    pub(crate) fn split_departure_owner(
+        &self,
+        direct: &ListedMembership,
+        application: &str,
+        continuing: &SubjectId,
+        original: &SubjectId,
+    ) -> Option<SubjectId> {
+        let matches = |subject| {
+            direct.person_checks.contains(&self.person_check(
+                &direct.membership_id,
+                application,
+                subject,
+            ))
+        };
+        match (matches(continuing), matches(original)) {
+            (true, false) => Some(continuing.clone()),
+            (false, true) => Some(original.clone()),
+            _ => None,
+        }
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
@@ -575,6 +613,30 @@ mod tests {
     fn open(path: &Path) -> Result<(Arc<RemovalsList>, usize), RemovalsError> {
         RemovalsList::open(path, &operator(), &custody())
             .map(|(list, removals)| (Arc::new(list), removals.len()))
+    }
+
+    #[test]
+    fn split_departure_requires_exactly_one_matching_person() {
+        let directory = Directory::new();
+        RemovalsList::create(&directory.list(), &operator(), &custody()).unwrap();
+        let (list, _) = open(&directory.list()).unwrap();
+        let first = SubjectId::new("first").unwrap();
+        let second = SubjectId::new("second").unwrap();
+        let mut direct = ListedMembership {
+            membership_id: "mem-000000000001".to_owned(),
+            person_checks: vec![list.person_check("mem-000000000001", "other", &first)],
+        };
+        let owner =
+            |entry: &ListedMembership| list.split_departure_owner(entry, "app", &first, &second);
+        assert_eq!(owner(&direct), None);
+        direct
+            .person_checks
+            .push(list.person_check(&direct.membership_id, "app", &first));
+        assert_eq!(owner(&direct), Some(first.clone()));
+        direct
+            .person_checks
+            .push(list.person_check(&direct.membership_id, "app", &second));
+        assert_eq!(owner(&direct), None);
     }
 
     /// A list with three departures, and its lines.

@@ -499,7 +499,7 @@ impl IdentityRegister {
         cap: &RoleCapability,
         authorization: SplitAuthorization,
     ) -> Result<(), IdentityError> {
-        self.split_merge_at(cap, authorization, 0)
+        self.split_merge_at(cap, authorization, 0, None)
     }
 
     /// Repair an erroneous merge that joined two actual humans.
@@ -509,17 +509,20 @@ impl IdentityRegister {
     /// refuses with [`IdentityError::ClaimLaunderingRefused`]. Ambiguous relations are
     /// suspended and their bindings quarantined until the proper claimant is established.
     /// Nothing favourable moves merely because it was present on the merged record: a
-    /// restored person comes back uncontrolled and provisional in every application.
+    /// restored person comes back uncontrolled and provisional where they have not left.
+    /// For a listed repair, pass the verified departure owners by original membership
+    /// from startup settlement, including an empty map if nobody left.
     pub fn split_merge_at(
         &mut self,
         cap: &RoleCapability,
         authorization: SplitAuthorization,
         now: u64,
+        departures: Option<&BTreeMap<MembershipId, BTreeSet<SubjectId>>>,
     ) -> Result<(), IdentityError> {
         self.preflighted(|register| {
             // All-or-nothing, like the merge it repairs: apply on a working clone and commit only
             // on full success, so a refusal during the mutation phase mutates nothing.
-            register.transact(|working| working.apply_split(cap, authorization, now))
+            register.transact(|working| working.apply_split(cap, authorization, now, departures))
         })
     }
 
@@ -528,6 +531,7 @@ impl IdentityRegister {
         cap: &RoleCapability,
         authorization: SplitAuthorization,
         now: u64,
+        departures: Option<&BTreeMap<MembershipId, BTreeSet<SubjectId>>>,
     ) -> Result<(), IdentityError> {
         require_capability(cap, &[IdentityActorRole::IdentityAdjudicator], "split")?;
         let SplitAuthorization {
@@ -541,6 +545,12 @@ impl IdentityRegister {
                 detail: "was never applied, so it cannot be split".to_owned(),
             }
         })?;
+        if merge.rebound_access_ended && departures.is_none() {
+            return Err(IdentityError::MergeCaseRefused {
+                case: merge_case.to_string(),
+                detail: "listed split requires settled departure records".to_owned(),
+            });
+        }
         // The same freeze holds for the repair: no person the split touches may be compromised
         // or recovery-held.
         let mut touched = vec![merge.continuing.clone(), merge.duplicate.clone()];
@@ -625,17 +635,26 @@ impl IdentityRegister {
                 }
                 (SplitAssignment::AssignTo { subject }, outcome) => {
                     self.restore_person_for_split(cap, subject, &case)?;
+                    let owners =
+                        departures.and_then(|records| records.get(&merged.origin_membership));
                     let predecessor = match outcome {
                         MergeMembershipOutcome::SupersededWithSuccessor {
                             successor_membership,
                         } => {
                             // A departure after the original repair can replay onto its
-                            // predecessor. Separate the people without reopening that relation.
+                            // predecessor. Retiring it is separate from deciding who left.
                             if merge.rebound_access_ended
                                 && let Some(record) = self.memberships.get(&successor_membership)
                                 && record.departure_replayed
                                 && let Some(stage) = DepartureStage::of(record)
                             {
+                                if owners.is_none() {
+                                    return Err(IdentityError::MergeCaseRefused {
+                                        case: merge_case.to_string(),
+                                        detail: "replayed departure lacks a verified owner"
+                                            .to_owned(),
+                                    });
+                                }
                                 if stage == DepartureStage::Left {
                                     // Only the person can close a departure. Supersede the
                                     // mistaken successor under split authority so it cannot
@@ -648,18 +667,21 @@ impl IdentityRegister {
                                         Some(&merge),
                                     )?;
                                 }
-                                continue;
+                            } else {
+                                self.transition_membership(
+                                    cap,
+                                    &successor_membership,
+                                    MembershipTransition::Supersede,
+                                    "erroneous-merge-repair",
+                                )?;
                             }
-                            self.transition_membership(
-                                cap,
-                                &successor_membership,
-                                MembershipTransition::Supersede,
-                                "erroneous-merge-repair",
-                            )?;
                             successor_membership
                         }
                         _ => merged.origin_membership.clone(),
                     };
+                    if owners.is_some_and(|people| people.contains(subject)) {
+                        continue;
+                    }
                     let epoch = self
                         .persons
                         .get(subject)

@@ -1739,6 +1739,41 @@ async fn a_departure_after_a_merge_is_applied_to_a_copy_from_before_it() {
 
 #[tokio::test]
 async fn a_split_keeps_a_departure_with_its_owner_across_restore() {
+    check_split_departures(SplitDepartures::Original).await;
+    check_split_departures(SplitDepartures::Replacement).await;
+}
+
+#[tokio::test]
+async fn repeated_split_restores_the_duplicate_when_only_the_continuing_person_left() {
+    check_split_departures(SplitDepartures::LaterJoin).await;
+}
+
+#[tokio::test]
+async fn repeated_split_preserves_a_departure_with_an_existing_continuing_membership() {
+    check_split_departures(SplitDepartures::SharedApplication).await;
+}
+
+#[tokio::test]
+async fn repeated_split_preserves_both_departures() {
+    check_split_departures(SplitDepartures::Both).await;
+}
+
+#[tokio::test]
+async fn repeated_split_after_a_direct_leave_requires_a_fresh_restore() {
+    check_split_departures(SplitDepartures::Direct).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SplitDepartures {
+    Original,
+    Replacement,
+    LaterJoin,
+    SharedApplication,
+    Direct,
+    Both,
+}
+
+async fn check_split_departures(scenario: SplitDepartures) {
     use ratahq_identity::{DepartureStage, MembershipId, MembershipState};
 
     async fn repair(
@@ -1746,7 +1781,7 @@ async fn a_split_keeps_a_departure_with_its_owner_across_restore() {
         first: &str,
         second: &str,
         command: ProposeSplitCommand,
-    ) {
+    ) -> Result<(), ServiceError> {
         let proposal = service
             .propose_identity_split(second, command, NOW)
             .await
@@ -1766,15 +1801,22 @@ async fn a_split_keeps_a_departure_with_its_owner_across_restore() {
                 NOW,
             )
             .await
-            .unwrap();
+            .map(|_| ())
     }
 
-    for (split_first, successor) in [
-        (false, None),
-        (true, None),
-        (true, Some(DepartureStage::Closed)),
-        (true, Some(DepartureStage::Left)),
-    ] {
+    let existing = matches!(
+        scenario,
+        SplitDepartures::Original | SplitDepartures::SharedApplication
+    );
+    let cases = if scenario == SplitDepartures::Original {
+        [(false, None), (true, None)]
+    } else {
+        [
+            (true, Some(DepartureStage::Closed)),
+            (true, Some(DepartureStage::Left)),
+        ]
+    };
+    for (split_first, replay) in cases {
         let directory = std::env::temp_dir().join(format!(
             "ratahq-split-departure-{}-{}",
             std::process::id(),
@@ -1788,7 +1830,7 @@ async fn a_split_keeps_a_departure_with_its_owner_across_restore() {
         service.settle_removals(&list).await.unwrap();
         let first = token(&mut service, FIRST).await;
         let second = token(&mut service, SECOND).await;
-        let alice_in = if successor.is_some() {
+        let alice_in = if !existing {
             "application-management"
         } else {
             CONSUMER_APPLICATION
@@ -1833,7 +1875,7 @@ async fn a_split_keeps_a_departure_with_its_owner_across_restore() {
             operator_principal: String::new(),
         };
         let app = ratahq_identity::ApplicationId::new(CONSUMER_APPLICATION).unwrap();
-        if let Some(stage) = successor {
+        if let Some(stage) = replay {
             let continuing = service
                 .service()
                 .identity()
@@ -1849,7 +1891,9 @@ async fn a_split_keeps_a_departure_with_its_owner_across_restore() {
                 .membership_id
                 .clone();
             assert_ne!(created, bob);
-            repair(&mut service, &first, &second, repair_command.clone()).await;
+            repair(&mut service, &first, &second, repair_command.clone())
+                .await
+                .unwrap();
             let replacement = service
                 .service()
                 .identity()
@@ -1858,11 +1902,82 @@ async fn a_split_keeps_a_departure_with_its_owner_across_restore() {
                 .membership_id
                 .clone();
             assert_ne!(replacement, created);
-            service
-                .commit(|owner| owner.reapply_departure(&replacement, stage))
-                .await
-                .unwrap();
+            let bob_left = !matches!(
+                scenario,
+                SplitDepartures::LaterJoin | SplitDepartures::Direct
+            );
+            if bob_left {
+                service
+                    .commit(|owner| owner.reapply_departure(&replacement, stage))
+                    .await
+                    .unwrap();
+            }
+            if matches!(scenario, SplitDepartures::LaterJoin | SplitDepartures::Both) {
+                let joined = service
+                    .commit(|owner| {
+                        owner.provision_joined_membership(IdentityMembershipProvisioning {
+                            application: CONSUMER_APPLICATION.to_owned(),
+                            tenant: "tenant-management".to_owned(),
+                            subject: "alice".to_owned(),
+                            participation_epoch: "epoch-alice".to_owned(),
+                            account_user: "user-alice".to_owned(),
+                        })
+                    })
+                    .await
+                    .unwrap();
+                let joined = MembershipId::new(joined.membership).unwrap();
+                assert_eq!(
+                    service
+                        .service()
+                        .identity()
+                        .membership(&joined)
+                        .unwrap()
+                        .predecessor
+                        .as_ref(),
+                    Some(&created)
+                );
+                service
+                    .commit(|owner| owner.reapply_departure(&joined, stage))
+                    .await
+                    .unwrap();
+            }
             service.settle_removals(&list).await.unwrap();
+            if scenario == SplitDepartures::Direct {
+                let mut pending =
+                    PersistedService::start(config(), between.detached_copy_for_test())
+                        .await
+                        .unwrap();
+                assert_eq!(
+                    pending.settle_removals(&list).await.unwrap().splits_pending,
+                    1
+                );
+                let cap = pending
+                    .service()
+                    .identity()
+                    .test_subject_capability(
+                        &merge.continuing,
+                        Some(&app),
+                        ratahq_identity::SubjectSessionClass::Ordinary,
+                    )
+                    .unwrap();
+                let leaving = pending
+                    .commit(|owner| owner.subject_leave_application(cap))
+                    .await
+                    .unwrap();
+                if stage == DepartureStage::Closed {
+                    pending
+                        .commit(|owner| owner.subject_close_departure(&leaving))
+                        .await
+                        .unwrap();
+                }
+                pending.settle_removals(&list).await.unwrap();
+                assert!(
+                    repair(&mut pending, &first, &second, repair_command.clone())
+                        .await
+                        .is_err()
+                );
+                // Restore the original backup again, retaining the updated list.
+            }
             let listed = std::fs::read_to_string(&list).unwrap();
             drop(service);
 
@@ -1879,68 +1994,95 @@ async fn a_split_keeps_a_departure_with_its_owner_across_restore() {
             );
             assert_eq!(
                 DepartureStage::of(restored.service().identity().membership(&created).unwrap()),
-                Some(stage)
+                (!existing).then_some(stage)
             );
             drop(restored);
             let mut restored = PersistedService::start(config(), between.clone())
                 .await
                 .unwrap();
             restored.settle_removals(&list).await.unwrap();
-            repair(&mut restored, &first, &second, repair_command).await;
+            repair(&mut restored, &first, &second, repair_command)
+                .await
+                .unwrap();
             drop(restored);
 
-            let mut restarted = PersistedService::start(config(), between).await.unwrap();
-            assert_eq!(
-                restarted
-                    .settle_removals(&list)
+            for _ in 0..2 {
+                let mut restarted = PersistedService::start(config(), between.clone())
                     .await
-                    .unwrap()
-                    .splits_pending,
-                0
-            );
-            let identity = restarted.service().identity();
-            assert!(
-                identity
-                    .merge_record(&merge.case)
-                    .unwrap()
-                    .split_repaired_by
-                    .is_some()
-            );
-            assert_eq!(
-                identity.person(&merge.continuing).unwrap().disposition(),
-                &continuing
-            );
-            assert_eq!(
-                identity.person(&merge.duplicate).unwrap().disposition(),
-                &ratahq_identity::PersonDisposition::Canonical
-            );
-            for subject in [&merge.continuing, &merge.duplicate] {
-                assert!(identity.pair_reserving_membership(subject, &app).is_none());
-            }
-            assert_eq!(
-                identity.membership(&created).unwrap().state,
-                match stage {
-                    DepartureStage::Closed => MembershipState::Terminated,
-                    DepartureStage::Left => MembershipState::Superseded,
-                }
-            );
-            assert_eq!(std::fs::read_to_string(&list).unwrap(), listed);
-            assert!(!merge.bindings.is_empty());
-            for binding in &merge.bindings {
+                    .unwrap();
+                assert_eq!(
+                    restarted
+                        .settle_removals(&list)
+                        .await
+                        .unwrap()
+                        .splits_pending,
+                    0
+                );
+                let identity = restarted.service().identity();
                 assert!(
                     identity
-                        .binding(&binding.origin_binding)
+                        .merge_record(&merge.case)
                         .unwrap()
-                        .state
-                        .is_terminal()
+                        .split_repaired_by
+                        .is_some()
                 );
+                assert_eq!(
+                    identity.person(&merge.continuing).unwrap().disposition(),
+                    &continuing
+                );
+                assert_eq!(
+                    identity.person(&merge.duplicate).unwrap().disposition(),
+                    &ratahq_identity::PersonDisposition::Canonical
+                );
+                let restored_bob = identity.pair_reserving_membership(&merge.duplicate, &app);
+                if bob_left {
+                    assert!(
+                        restored_bob.is_none(),
+                        "a departed replacement was reopened"
+                    );
+                } else {
+                    assert_eq!(
+                        restored_bob.expect("Bob never left").state,
+                        MembershipState::Provisional
+                    );
+                }
+                let restored_alice = identity.pair_reserving_membership(&merge.continuing, &app);
+                if existing {
+                    assert_eq!(restored_alice.unwrap().membership_id, alice);
+                    assert_eq!(
+                        identity.membership(&alice).unwrap().state,
+                        MembershipState::Active
+                    );
+                } else {
+                    assert!(restored_alice.is_none());
+                    assert_eq!(
+                        identity.membership(&created).unwrap().state,
+                        match stage {
+                            DepartureStage::Closed => MembershipState::Terminated,
+                            DepartureStage::Left => MembershipState::Superseded,
+                        }
+                    );
+                }
+                assert_eq!(std::fs::read_to_string(&list).unwrap(), listed);
+                assert!(!merge.bindings.is_empty());
+                for binding in &merge.bindings {
+                    assert!(
+                        identity
+                            .binding(&binding.origin_binding)
+                            .unwrap()
+                            .state
+                            .is_terminal()
+                    );
+                }
             }
             std::fs::remove_dir_all(directory).unwrap();
             continue;
         }
         for split in [split_first, !split_first] {
             if split {
-                repair(&mut service, &first, &second, repair_command.clone()).await;
+                repair(&mut service, &first, &second, repair_command.clone())
+                    .await
+                    .unwrap();
                 if split_first {
                     // Roll back to the open case while retaining its cancellation.
                     let retry = directory.join("same-case");
