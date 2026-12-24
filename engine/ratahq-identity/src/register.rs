@@ -152,16 +152,16 @@ where
     set
 }
 
-/// Every monotonic counter in this aggregate is bounded below `u64::MAX`. Restore refuses a
-/// counter parked at the ceiling, so producers refuse the advance that would publish
-/// unrestorable `MAX`. Every advance is `checked_add`-guarded and pre-validated before any
-/// mutation, so no command can panic, wrap to a reused value, leave a partial mutation behind
-/// on overflow, or commit rows that cannot restart.
 /// The counter value in an id this register issued; `None` for an id of another form.
 fn membership_ordinal(id: &MembershipId) -> Option<u64> {
     id.as_str().strip_prefix("mem-")?.parse().ok()
 }
 
+/// Every monotonic counter in this aggregate is bounded below `u64::MAX`. Restore refuses a
+/// counter parked at the ceiling, so producers refuse the advance that would publish
+/// unrestorable `MAX`. Every advance is `checked_add`-guarded and pre-validated before any
+/// mutation, so no command can panic, wrap to a reused value, leave a partial mutation behind
+/// on overflow, or commit rows that cannot restart.
 fn checked_advance(value: u64, counter: &'static str) -> Result<u64, IdentityError> {
     let next = value
         .checked_add(1)
@@ -284,9 +284,6 @@ pub struct IdentityRegister {
     #[serde(serialize_with = "crate::domain::serialize_handle_derivation_key")]
     handle_key: HandleDerivationKey,
     applications: CowMap<ApplicationId, TenantId>,
-    /// `provider_kind|canonical_issuer -> adapter`. Registered configuration: a login can only
-    /// name an adapter that a privileged actor put here, so the namespace scope kind, sector,
-    /// and canonicalization version are never a caller's choice.
     /// `application|route -> route`: per-application OIDC trust material registered by the
     /// owning tenant's administrator. The only source of verified provider logins.
     provider_routes: CowMap<String, ProviderRoute>,
