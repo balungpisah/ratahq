@@ -449,12 +449,11 @@ The listener owns at most 1,024 connection tasks, including sockets still sendin
 Excess sockets are closed before spawning work; this transport refusal has no HTTP response.
 Completed tasks are reaped, connection-task panics stop serving, and forced shutdown aborts
 owned connections rather than detaching them. The listener closes a connection that does not
-deliver a complete request head within 10 seconds. HTTP keep-alive is off: every response carries `Connection: close` and each connection
-serves one request. hyper's header-read timer also bounds the idle wait on a kept-alive
-connection and has no separate idle timeout, so with keep-alive on, a proxy that pools backend
-connections longer than 10 seconds (Caddy's default is about 2 minutes) could send a
-non-replayable POST on a connection the process is closing and return 502. The tradeoff is one
-TCP connect per request on the proxy-to-backend hop. Each `/api/v1` request is bounded to 120 seconds end to end (longer than the
+deliver a complete request head within 10 seconds. HTTP keep-alive is enabled.
+The same timer closes idle connections between requests. Set the proxy's upstream idle
+timeout below 10 seconds so it retires pooled connections before the service closes them.
+Reusing a closing connection for a non-replayable POST can cause a 502 response.
+Each `/api/v1` request is bounded to 120 seconds end to end (longer than the
 slowest healthy write: 15-second body arrival plus a 30-second service-lock wait plus a 60-second
 owned commit). Reads do not wait on the writer mutex; Passport may wait up to 30 seconds for a
 bounded page slot and, when its snapshot came from the local in-flight commit, for that

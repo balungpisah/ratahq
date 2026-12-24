@@ -23,6 +23,7 @@ validate_runbook() {
         '/healthz' \
         '/readyz' \
         'SIGTERM' \
+        'HTTP keep-alive is enabled' \
         'conflicting-replay refusal' \
         'commit ambiguity' \
         'quarantine' \
