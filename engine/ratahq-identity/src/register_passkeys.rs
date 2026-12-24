@@ -726,15 +726,37 @@ mod tests {
                 (entry.origin_membership, assignment)
             })
             .collect();
+        let split = SplitAuthorization {
+            case: case("split-case"),
+            merge_case: merge.case,
+            assignments,
+        };
+        let cap = confirm(
+            &mut register,
+            &mut phone,
+            StepUpAction::RemovePasskey,
+            SETTLED,
+        )
+        .unwrap();
+        let mut pending = rows_roundtrip(&register);
+        let removal = pending
+            .request_passkey_removal(&cap, retained, SETTLED)
+            .unwrap();
+        let mut expired = rows_roundtrip(&pending);
+        pending
+            .split_merge_at(&adjudicator(), split.clone(), removal.effective_at - 1)
+            .unwrap();
+        assert!(
+            pending.passkeys.get(&alice).unwrap().passkeys[&retained]
+                .removal
+                .is_none()
+        );
+        expired
+            .split_merge_at(&adjudicator(), split.clone(), removal.effective_at)
+            .unwrap();
+        assert!(!expired.passkeys.contains_key(&alice));
         register
-            .split_merge(
-                &adjudicator(),
-                SplitAuthorization {
-                    case: case("split-case"),
-                    merge_case: merge.case,
-                    assignments,
-                },
-            )
+            .split_merge_at(&adjudicator(), split, SETTLED)
             .unwrap();
         assert_eq!(numbers(&register, NOW), [retained]);
         assert!(

@@ -84,7 +84,9 @@ the opaque proposal id, the case id, the actor and its reason, and on decisions
 A departure covers earlier memberships connected by a merge only while that merge stands.
 After the adjudicators approve a split, restoring an older database with the current
 removals list preserves the other person's membership. The split does not reverse a
-departure that person made independently.
+departure that person made independently. A split revokes passkeys added through
+rebound sign-ins. If all remaining live passkeys are pending removal, it cancels
+those removals. Expired passkeys stay expired.
 
 The merge approval's operation result carries the merge record, which names the membership ids a
 split must assign. Its `merge_id` is a fresh random identifier of 64 lowercase hexadecimal

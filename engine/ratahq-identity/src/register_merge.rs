@@ -136,7 +136,7 @@ impl IdentityRegister {
     /// Journal that a second, distinct adjudicator approved a frozen dual-control proposal.
     ///
     /// The owning service calls this in the same command as the [`Self::merge_persons_with_id`] or
-    /// [`Self::split_merge`] it authorizes, so a refusal of either rolls both back. The
+    /// [`Self::split_merge_at`] it authorizes, so a refusal of either rolls both back. The
     /// approver is the capability's actor; this crate cannot authenticate either party, so
     /// the distinctness of proposer and approver is the owning service's obligation, and it is
     /// only re-checked here as far as the recorded references allow.
@@ -488,6 +488,15 @@ impl IdentityRegister {
         Ok(record)
     }
 
+    #[cfg(test)]
+    pub fn split_merge(
+        &mut self,
+        cap: &RoleCapability,
+        authorization: SplitAuthorization,
+    ) -> Result<(), IdentityError> {
+        self.split_merge_at(cap, authorization, 0)
+    }
+
     /// Repair an erroneous merge that joined two actual humans.
     ///
     /// Every relation the merge recorded must be individually assigned, and a relation may be
@@ -496,15 +505,16 @@ impl IdentityRegister {
     /// suspended and their bindings quarantined until the proper claimant is established.
     /// Nothing favourable moves merely because it was present on the merged record: a
     /// restored person comes back uncontrolled and provisional in every application.
-    pub fn split_merge(
+    pub fn split_merge_at(
         &mut self,
         cap: &RoleCapability,
         authorization: SplitAuthorization,
+        now: u64,
     ) -> Result<(), IdentityError> {
         self.preflighted(|register| {
             // All-or-nothing, like the merge it repairs: apply on a working clone and commit only
             // on full success, so a refusal during the mutation phase mutates nothing.
-            register.transact(|working| working.apply_split(cap, authorization))
+            register.transact(|working| working.apply_split(cap, authorization, now))
         })
     }
 
@@ -512,6 +522,7 @@ impl IdentityRegister {
         &mut self,
         cap: &RoleCapability,
         authorization: SplitAuthorization,
+        now: u64,
     ) -> Result<(), IdentityError> {
         require_capability(cap, &[IdentityActorRole::IdentityAdjudicator], "split")?;
         let SplitAuthorization {
@@ -753,16 +764,7 @@ impl IdentityRegister {
 
         // The split journal entry covers the removal of authority derived from
         // rebound sign-ins. Keep the continuing person's own credentials intact.
-        if let Some(mut set) = self.passkeys.remove(&merge.continuing) {
-            let rebound: BTreeSet<_> = merge.rebound_bindings().collect();
-            self.indexes.forget_passkeys(&set);
-            set.passkeys
-                .retain(|_, key| !rebound.contains(&key.added_through));
-            if !set.passkeys.is_empty() {
-                self.indexes.record_passkeys(&merge.continuing, &set);
-                self.passkeys.insert(merge.continuing.clone(), set);
-            }
-        }
+        self.end_rebound_passkeys(&merge, now);
 
         if let Some(record) = self.merges.get_mut(&merge_case) {
             record.split_repaired_by = Some(case.clone());
@@ -779,6 +781,34 @@ impl IdentityRegister {
             DependencyFence::EXHAUSTIVE,
         )?;
         Ok(())
+    }
+
+    fn end_rebound_passkeys(&mut self, merge: &MergeRecord, now: u64) {
+        let rebound: BTreeSet<_> = merge.rebound_bindings().collect();
+        if !self.passkeys.get(&merge.continuing).is_some_and(|set| {
+            set.passkeys
+                .values()
+                .any(|key| rebound.contains(&key.added_through))
+        }) {
+            return;
+        }
+        if let Some(mut set) = self.passkeys.remove(&merge.continuing) {
+            self.indexes.forget_passkeys(&set);
+            set.passkeys
+                .retain(|_, key| !rebound.contains(&key.added_through) && key.is_live(now));
+            if set.passkeys.is_empty() {
+                return;
+            }
+            // Never revive expired credentials. Keep a last usable key when
+            // the removal request relied on a now-revoked replacement.
+            if set.passkeys.values().all(|key| key.removal.is_some()) {
+                for key in set.passkeys.values_mut() {
+                    key.removal = None;
+                }
+            }
+            self.indexes.record_passkeys(&merge.continuing, &set);
+            self.passkeys.insert(merge.continuing.clone(), set);
+        }
     }
 
     fn restore_person_for_split(

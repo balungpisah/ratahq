@@ -802,7 +802,7 @@ impl RataHqService {
                     }
                     IdentityProposalPayload::Split(split) => {
                         identity
-                            .split_merge(&capability, split)
+                            .split_merge_at(&capability, split, now)
                             .map_err(identity_refusal)?;
                     }
                 }
