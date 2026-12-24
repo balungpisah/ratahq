@@ -231,6 +231,8 @@ pub enum IdentityEventKind {
     PasskeyRemovalCancelled {
         passkey: u64,
     },
+    /// The account no longer has any passkeys.
+    PasskeysEnded,
     /// A route was withdrawn. Terminal: no login verifies against it again.
     ProviderRouteWithdrawn {
         route: String,

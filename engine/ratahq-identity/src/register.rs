@@ -1336,7 +1336,14 @@ impl IdentityRegister {
         // after the state has been written.
         let next_membership_epoch =
             checked_advance(membership.membership_epoch, "membership-epoch")?;
-        self.require_sequence_headroom(1)?;
+        let erase = matches!(
+            after,
+            MembershipState::Leaving | MembershipState::Terminated | MembershipState::Tombstoned
+        ) && self.has_departing_passkeys(&membership);
+        self.require_sequence_headroom(1 + u64::from(erase))?;
+        if erase {
+            self.end_passkeys(cap, &membership.subject, reason_class)?;
+        }
         let membership_mut = self.memberships.get_mut(membership_id).ok_or_else(|| {
             IdentityError::UnknownMembership {
                 membership: membership_id.to_string(),
@@ -1450,7 +1457,9 @@ impl IdentityRegister {
         let live = self.live_bindings_of(membership_id);
         checked_advance(membership.membership_epoch, "membership-epoch")?;
         self.preflight_revoke_bindings(membership_id)?;
-        self.require_sequence_headroom(1 + live.len() as u64)?;
+        self.require_sequence_headroom(
+            1 + live.len() as u64 + u64::from(self.has_departing_passkeys(&membership)),
+        )?;
         let after = if leaving {
             Some(self.apply_single_membership_transition(
                 cap,

@@ -238,7 +238,9 @@ Without one the action is `401 subject-step-up-required`; the wrong session clas
 departure session steps up again with the account that left.
 
 - `POST /subject/memberships/current/leave` (ordinary, `x-csrf-token`, `Idempotency-Key`):
-  every session of the membership is revoked and its bindings fenced; the response sets a
+  leaving RataHQ removes its passkeys immediately, including those pending removal. Leaving
+  a product keeps the RataHQ passkeys. Every session of the membership is revoked and its
+  bindings fenced. The response sets a
   `departure` session, which alone may `POST /subject/memberships/current/close-departure`
   (`terminated`; every session ends) after its own `leave` step-up (the departure re-proves the
   account it was issued for). Both write `subject-left` by handle (`leaving`, then

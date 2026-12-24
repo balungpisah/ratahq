@@ -91,17 +91,22 @@ impl IdentityRegister {
         Ok(usable)
     }
 
+    pub(super) fn is_ratahq_application(&self, application: &ApplicationId) -> bool {
+        self.provider_routes
+            .unordered_iter()
+            .any(|(_, route)| route.is_ratahq_core() && route.application() == application)
+    }
+
     /// Whether the session is of a RataHQ account that has a passkey. Its actions are confirmed
     /// with a passkey, whichever route of RataHQ's own application the session began with; one
     /// that is not a RataHQ sign-in has to sign in to RataHQ first. A departure session
     /// only closes a leave that was already confirmed, so it keeps the provider sign-in.
     pub fn confirms_with_passkey(&self, cap: &SubjectCapability, now: u64) -> bool {
         let ratahq_account = cap.class == SubjectSessionClass::Ordinary
-            && cap.relation.as_ref().is_some_and(|relation| {
-                self.provider_routes.unordered_iter().any(|(_, route)| {
-                    route.is_ratahq_core() && route.application() == &relation.application
-                })
-            });
+            && cap
+                .relation
+                .as_ref()
+                .is_some_and(|relation| self.is_ratahq_application(&relation.application));
         ratahq_account
             && self
                 .passkeys
@@ -464,6 +469,40 @@ impl IdentityRegister {
         }
     }
 
+    /// A replay of an old departure must leave a returning person's new account alone.
+    pub(super) fn has_departing_passkeys(&self, membership: &MembershipRecord) -> bool {
+        self.passkeys.contains_key(&membership.subject)
+            && self.is_ratahq_application(&membership.application)
+            && !self.memberships_of(&membership.subject).any(|other| {
+                other.membership_id != membership.membership_id
+                    && other.state.admits_attach_or_restore_binding()
+                    && self.is_ratahq_application(&other.application)
+            })
+    }
+
+    /// End every passkey of the person, including one whose removal was pending.
+    pub(super) fn end_passkeys(
+        &mut self,
+        cap: &RoleCapability,
+        subject: &SubjectId,
+        reason_class: &str,
+    ) -> Result<(), IdentityError> {
+        let Some(set) = self.passkeys.remove(subject) else {
+            return Ok(());
+        };
+        self.indexes.forget_passkeys(&set);
+        self.append(
+            cap,
+            IdentityEventKind::PasskeysEnded,
+            EventRefs {
+                subject: Some(subject.clone()),
+                ..EventRefs::default()
+            },
+            reason_class,
+            DependencyFence::NONE,
+        )
+    }
+
     fn append_passkey_event(
         &mut self,
         cap: &SubjectCapability,
@@ -655,6 +694,66 @@ mod tests {
             register.membership(&other).unwrap().subject,
             subject("carol")
         );
+    }
+
+    #[test]
+    fn leaving_ratahq_ends_passkeys_including_on_replay() {
+        let mut register = core_register();
+        let mut phone = device(1);
+        first(&mut register, &mut phone);
+        let alice = subject("alice");
+        let product = register
+            .join_existing("alice", APP_B, "user-alice")
+            .unwrap()
+            .0;
+        register.leave_as(&alice, &application(APP_B)).unwrap();
+        register.close_departure_as(&product).unwrap();
+        let leave = confirm(&mut register, &mut phone, StepUpAction::Leave, SETTLED).unwrap();
+        let membership = leave.membership().unwrap().clone();
+        let credential = register.passkeys.get(&alice).unwrap().passkeys[&1]
+            .credential_id
+            .clone();
+        let backup = serde_json::to_vec(&register.register).unwrap();
+        let check = |register: &IdentityRegister| {
+            assert!(!register.passkeys.contains_key(&alice));
+            assert!(register.indexes.passkey_holder(&credential).is_none());
+        };
+        register
+            .leave_application(&leave, &alice, &application(APP_A))
+            .unwrap();
+        check(&register);
+        // An older writer could have saved the leave without deleting the keys.
+        let mut stale = serde_json::to_value(&register.register).unwrap();
+        stale["passkeys"] =
+            serde_json::from_slice::<serde_json::Value>(&backup).unwrap()["passkeys"].clone();
+        let mut stale = IdentityRegister::restore(&serde_json::to_vec(&stale).unwrap()).unwrap();
+        assert!(stale.departure_is_missing(&membership, DepartureStage::Left));
+        assert!(
+            stale
+                .reapply_departure(
+                    test_bootstrap(),
+                    ActorRef::new("removals-list").unwrap(),
+                    &membership,
+                    DepartureStage::Left
+                )
+                .unwrap()
+        );
+        check(&stale);
+        assert!(!stale.departure_is_missing(&membership, DepartureStage::Left));
+        for stage in [DepartureStage::Left, DepartureStage::Closed] {
+            let mut older = IdentityRegister::restore(&backup).unwrap();
+            assert!(
+                older
+                    .reapply_departure(
+                        test_bootstrap(),
+                        ActorRef::new("removals-list").unwrap(),
+                        &membership,
+                        stage
+                    )
+                    .unwrap()
+            );
+            check(&older);
+        }
     }
 
     #[test]
