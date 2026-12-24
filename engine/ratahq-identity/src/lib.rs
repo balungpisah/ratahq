@@ -53,7 +53,7 @@
 //!   binding hangs off, so a binding can never be more alive than its relation.
 //! - **A false merge is repairable without claim laundering.**
 //!   [`register::MergeRecord`] retains, per relation, the human it belonged to before the
-//!   merge, and [`register::IdentityRegister::split_merge`] refuses to assign a relation to
+//!   merge, and [`register::IdentityRegister::split_merge_at`] refuses to assign a relation to
 //!   any other human. A split releases the reservation of every definitively reattributed
 //!   binding that still holds one, in whatever legal state it is in.
 //! - **No counter wraps and no command half-applies.** Every monotonic counter — ordinals,
