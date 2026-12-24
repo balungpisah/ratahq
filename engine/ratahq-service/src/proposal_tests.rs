@@ -1812,7 +1812,10 @@ async fn split_ends_moved_access<S: ratahq_store::Store + Clone>(store: S) {
         .0
         .merge_record
         .unwrap();
-    assert_eq!(service.service().merge_applied_at(&record.case), Some(NOW));
+    assert_eq!(
+        service.service().merges_applied_at(),
+        BTreeMap::from([(record.case.clone(), NOW)])
+    );
 
     let own = link_through(&mut service, "sub-alice", "sub-alice-second").await;
     let added = link_through(&mut service, "sub-bob", "sub-bob-second").await;

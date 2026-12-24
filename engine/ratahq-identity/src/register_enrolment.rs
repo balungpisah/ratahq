@@ -1395,8 +1395,147 @@ mod tests {
         assert!(restored.membership_claim(&unclaimed_id).is_none());
     }
 
+    /// A person who signs up in APP_B through its RataHQ-level route.
+    fn core_member(h: &mut RegisterHarness, who: &str, sub: &str) -> (MembershipId, BindingId) {
+        let login = fresh_login(h, APP_B, sub);
+        let signed_up = h
+            .create_or_bind_from_login(
+                login,
+                tokens::NOW,
+                CreationRoute::Oauth,
+                CeremonyBranch::CreateProvisionalPerson {
+                    subject: subject(who),
+                    participation_epoch: epoch(&format!("epoch-{who}")),
+                },
+            )
+            .unwrap();
+        let membership = signed_up.membership.unwrap();
+        activate_person(h, who, &membership);
+        (membership, signed_up.binding.unwrap())
+    }
+
+    /// A register whose APP_B route is RataHQ-level, and a membership a workload declared in
+    /// APP_A, already joined by its owner's own login.
+    fn with_declared() -> (RegisterHarness, MembershipId) {
+        let mut h = register();
+        h.register_ratahq_core_provider_route(
+            &policy(),
+            &tenant_one(),
+            tokens::route_config(APP_B, "primary"),
+        )
+        .unwrap();
+        with_route(&mut h, APP_A);
+        let declared = h
+            .enrol_application_account(
+                &capability(EnrolmentOrigin::Workload),
+                ApplicationUserId::new("declared-other").unwrap(),
+                subject("enr-0123456789abcdef0123456789abcdef"),
+                epoch("epoch-declared"),
+            )
+            .unwrap()
+            .membership
+            .unwrap();
+        h.issue_invitation(&provisioner(), &declared, &secret(1), tokens::NOW)
+            .unwrap();
+        h.redeem_with(&secret(1).expose_once(), APP_A, "sub-declared", tokens::NOW)
+            .unwrap();
+        (h, declared)
+    }
+
+    fn claim(h: &mut RegisterHarness, sub: &str, target: &MembershipId, now: u64) {
+        let cap = h
+            .login_session_capability(fresh_login(h, APP_B, sub), tokens::NOW)
+            .unwrap();
+        h.claim_unclaimed_membership(&cap, target, "ceremony-001", now)
+            .unwrap();
+    }
+
+    fn merge_into(
+        h: &mut RegisterHarness,
+        name: &str,
+        continuing: &str,
+        duplicate: &str,
+        moved: &BindingId,
+    ) {
+        h.open_resolution_case(
+            &adjudicator(),
+            &subject(duplicate),
+            case(name),
+            DuplicateRiskDecision::SuspectedDuplicate,
+            "identity-resolution-case-opened",
+        )
+        .unwrap();
+        h.merge_persons(
+            &adjudicator(),
+            MergeAuthorization {
+                case: case(name),
+                continuing: subject(continuing),
+                duplicate: subject(duplicate),
+                rebind: BTreeSet::from([moved.clone()]),
+            },
+        )
+        .unwrap();
+    }
+
+    /// Split `case-merge` (alias into alice, both in APP_B), across restarts.
+    fn split(
+        register: &IdentityRegister,
+        recorded: bool,
+        own: &MembershipId,
+        other: &MembershipId,
+        merged_at: &[(&str, u64)],
+    ) -> IdentityRegister {
+        let mut register = rows_roundtrip(register);
+        if !recorded {
+            register = restore_patched(&register, |snapshot| {
+                for collection in ["memberships", "bindings", "merges"] {
+                    for (_, record) in snapshot[collection].as_object_mut().unwrap() {
+                        let record = record.as_object_mut().unwrap();
+                        for field in ["claimed_through", "added_through", "bindings_since"] {
+                            record.remove(field);
+                        }
+                    }
+                }
+            });
+        }
+        let merged_at = merged_at
+            .iter()
+            .map(|(name, merged_at)| (case(name), *merged_at))
+            .collect();
+        register
+            .split_merge_applied_at(
+                &adjudicator(),
+                SplitAuthorization {
+                    case: case("case-split"),
+                    merge_case: case("case-merge"),
+                    assignments: BTreeMap::from([
+                        (
+                            own.clone(),
+                            SplitAssignment::RemainsWith {
+                                subject: subject("alice"),
+                            },
+                        ),
+                        (
+                            other.clone(),
+                            SplitAssignment::AssignTo {
+                                subject: subject("alias"),
+                            },
+                        ),
+                    ]),
+                },
+                &merged_at,
+            )
+            .unwrap();
+        rows_roundtrip(&register)
+    }
+
     #[test]
     fn a_split_suspends_a_membership_claimed_through_a_moved_sign_in() {
+        let (mut h, target) = with_declared();
+        let (own, _) = core_member(&mut h, "alice", "sub-alice");
+        let (other, moved) = core_member(&mut h, "alias", "sub-other");
+        merge_into(&mut h, "case-merge", "alice", "alias", &moved);
+        claim(&mut h, "sub-other", &target, tokens::NOW);
         // With a record the time never matters; without one, only a claim known to be older
         // than the merge stays.
         for (recorded, merged_at, suspended) in [
@@ -1406,106 +1545,49 @@ mod tests {
             (false, Some(tokens::NOW), true),
             (false, Some(tokens::NOW + 1), false),
         ] {
-            let mut h = register();
-            h.register_ratahq_core_provider_route(
-                &policy(),
-                &tenant_one(),
-                tokens::route_config(APP_B, "primary"),
-            )
-            .unwrap();
-            let own = settled_person(&mut h, "alice", APP_B, "user-1b");
-            let login = fresh_login(&h, APP_B, "sub-other");
-            let signed_up = h
-                .create_or_bind_from_login(
-                    login,
-                    tokens::NOW,
-                    CreationRoute::Oauth,
-                    CeremonyBranch::CreateProvisionalPerson {
-                        subject: subject("alias"),
-                        participation_epoch: epoch("epoch-alias"),
-                    },
-                )
-                .unwrap();
-            let other = signed_up.membership.unwrap();
-            let moved = signed_up.binding.unwrap();
-            activate_person(&mut h, "alias", &other);
-            let target = h
-                .enrol_application_account(
-                    &capability(EnrolmentOrigin::Workload),
-                    ApplicationUserId::new("declared-other").unwrap(),
-                    subject("enr-0123456789abcdef0123456789abcdef"),
-                    epoch("epoch-declared"),
-                )
-                .unwrap()
-                .membership
-                .unwrap();
-            h.open_resolution_case(
-                &adjudicator(),
-                &subject("alias"),
-                case("case-merge"),
-                DuplicateRiskDecision::SuspectedDuplicate,
-                "identity-resolution-case-opened",
-            )
-            .unwrap();
-            merge(&mut h, BTreeSet::from([moved]));
-            let cap = h
-                .login_session_capability(fresh_login(&h, APP_B, "sub-other"), tokens::NOW)
-                .unwrap();
-            h.claim_unclaimed_membership(&cap, &target, "ceremony-001", tokens::NOW)
-                .unwrap();
-
-            let mut register = rows_roundtrip(&h);
-            if !recorded {
-                register = restore_patched(&register, |snapshot| {
-                    for collection in ["memberships", "bindings"] {
-                        for (_, record) in snapshot[collection].as_object_mut().unwrap() {
-                            let record = record.as_object_mut().unwrap();
-                            record.remove("claimed_through");
-                            record.remove("added_through");
-                        }
-                    }
-                });
-            }
-            register
-                .split_merge_applied_at(
-                    &adjudicator(),
-                    SplitAuthorization {
-                        case: case("case-split"),
-                        merge_case: case("case-merge"),
-                        assignments: BTreeMap::from([
-                            (
-                                own.clone(),
-                                SplitAssignment::RemainsWith {
-                                    subject: subject("alice"),
-                                },
-                            ),
-                            (
-                                other,
-                                SplitAssignment::AssignTo {
-                                    subject: subject("alias"),
-                                },
-                            ),
-                        ]),
-                    },
-                    merged_at,
-                )
-                .unwrap();
-            let after = rows_roundtrip(&register);
-            assert_eq!(
-                after.membership(&target).unwrap().state == MembershipState::Suspended,
-                suspended
-            );
-            assert!(
-                !suspended
-                    || after.indexes.bindings_of(&target).all(|id| after
-                        .binding(id)
-                        .unwrap()
-                        .state
-                        != BindingState::Active)
-            );
+            let known: Vec<_> = merged_at.map(|at| ("case-merge", at)).into_iter().collect();
+            let after = split(&h, recorded, &own, &other, &known);
             assert_eq!(
                 after.membership(&own).unwrap().state,
                 MembershipState::Active
+            );
+            let state = after.membership(&target).unwrap().state;
+            let login = fresh_login(&after, APP_A, "sub-declared");
+            if !suspended {
+                assert_eq!(state, MembershipState::Active);
+                assert!(after.provider_principal_bound(&login));
+                continue;
+            }
+            assert_eq!(state, MembershipState::Suspended);
+            assert!(after.login_session_capability(login, tokens::NOW).is_err());
+        }
+    }
+
+    #[test]
+    fn an_old_claim_is_dated_against_the_merge_that_reached_its_person() {
+        // Carol claims before or after alice, with the moved sign-in, is merged into her.
+        for (claimed_at, suspended) in [(tokens::NOW + 15, false), (tokens::NOW + 25, true)] {
+            let (mut h, target) = with_declared();
+            let (own, _) = core_member(&mut h, "alice", "sub-alice");
+            let (other, moved) = core_member(&mut h, "alias", "sub-other");
+            core_member(&mut h, "carol", "sub-carol");
+            merge_into(&mut h, "case-merge", "alice", "alias", &moved);
+            if !suspended {
+                claim(&mut h, "sub-carol", &target, claimed_at);
+            }
+            let moved = h.bindings.get(&moved).unwrap().successor.clone().unwrap();
+            merge_into(&mut h, "case-later", "carol", "alice", &moved);
+            if suspended {
+                claim(&mut h, "sub-carol", &target, claimed_at);
+            }
+            let known = [
+                ("case-merge", tokens::NOW + 10),
+                ("case-later", tokens::NOW + 20),
+            ];
+            let after = split(&h, false, &own, &other, &known);
+            assert_eq!(
+                after.membership(&target).unwrap().state == MembershipState::Suspended,
+                suspended
             );
         }
     }
