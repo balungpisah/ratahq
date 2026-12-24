@@ -1769,7 +1769,12 @@ async fn a_split_keeps_a_departure_with_its_owner_across_restore() {
             .unwrap();
     }
 
-    for (split_first, successor) in [(false, false), (true, false), (true, true)] {
+    for (split_first, successor) in [
+        (false, None),
+        (true, None),
+        (true, Some(DepartureStage::Closed)),
+        (true, Some(DepartureStage::Left)),
+    ] {
         let directory = std::env::temp_dir().join(format!(
             "ratahq-split-departure-{}-{}",
             std::process::id(),
@@ -1783,7 +1788,7 @@ async fn a_split_keeps_a_departure_with_its_owner_across_restore() {
         service.settle_removals(&list).await.unwrap();
         let first = token(&mut service, FIRST).await;
         let second = token(&mut service, SECOND).await;
-        let alice_in = if successor {
+        let alice_in = if successor.is_some() {
             "application-management"
         } else {
             CONSUMER_APPLICATION
@@ -1828,7 +1833,7 @@ async fn a_split_keeps_a_departure_with_its_owner_across_restore() {
             operator_principal: String::new(),
         };
         let app = ratahq_identity::ApplicationId::new(CONSUMER_APPLICATION).unwrap();
-        if successor {
+        if let Some(stage) = successor {
             let continuing = service
                 .service()
                 .identity()
@@ -1854,10 +1859,11 @@ async fn a_split_keeps_a_departure_with_its_owner_across_restore() {
                 .clone();
             assert_ne!(replacement, created);
             service
-                .commit(|owner| owner.reapply_departure(&replacement, DepartureStage::Closed))
+                .commit(|owner| owner.reapply_departure(&replacement, stage))
                 .await
                 .unwrap();
             service.settle_removals(&list).await.unwrap();
+            let listed = std::fs::read_to_string(&list).unwrap();
             drop(service);
 
             let mut restored = PersistedService::start(config(), between.clone())
@@ -1872,13 +1878,8 @@ async fn a_split_keeps_a_departure_with_its_owner_across_restore() {
                 1
             );
             assert_eq!(
-                restored
-                    .service()
-                    .identity()
-                    .membership(&created)
-                    .unwrap()
-                    .state,
-                MembershipState::Terminated
+                DepartureStage::of(restored.service().identity().membership(&created).unwrap()),
+                Some(stage)
             );
             drop(restored);
             let mut restored = PersistedService::start(config(), between.clone())
@@ -1918,8 +1919,12 @@ async fn a_split_keeps_a_departure_with_its_owner_across_restore() {
             }
             assert_eq!(
                 identity.membership(&created).unwrap().state,
-                MembershipState::Terminated
+                match stage {
+                    DepartureStage::Closed => MembershipState::Terminated,
+                    DepartureStage::Left => MembershipState::Superseded,
+                }
             );
+            assert_eq!(std::fs::read_to_string(&list).unwrap(), listed);
             assert!(!merge.bindings.is_empty());
             for binding in &merge.bindings {
                 assert!(

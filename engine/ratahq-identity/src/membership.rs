@@ -125,6 +125,7 @@ pub enum MembershipTransition {
     CloseTermination,
     /// `provisional | active | restricted | suspended -> superseded`. Terminal replacement
     /// caused by an authorized identity repair or successor application/membership.
+    /// A listed split can also retire its mistaken successor after a replayed leave.
     Supersede,
     /// `terminated | superseded -> tombstoned`, after authorized erasure or retention expiry.
     Tombstone,
@@ -147,7 +148,8 @@ impl MembershipTransition {
     }
 }
 
-/// The whole membership transition table. `None` means the edge does not exist.
+/// Ordinary membership transitions. The register checks a repeat split against
+/// its merge manifest separately when retiring a successor with a replayed leave.
 pub fn next_membership_state(
     from: MembershipState,
     transition: MembershipTransition,

@@ -632,13 +632,22 @@ impl IdentityRegister {
                             // A departure after the original repair can replay onto its
                             // predecessor. Separate the people without reopening that relation.
                             if merge.rebound_access_ended
-                                && self.memberships.get(&successor_membership).is_some_and(
-                                    |record| {
-                                        record.departure_replayed
-                                            && DepartureStage::of(record).is_some()
-                                    },
-                                )
+                                && let Some(record) = self.memberships.get(&successor_membership)
+                                && record.departure_replayed
+                                && let Some(stage) = DepartureStage::of(record)
                             {
+                                if stage == DepartureStage::Left {
+                                    // Only the person can close a departure. Supersede the
+                                    // mistaken successor under split authority so it cannot
+                                    // reserve the continuing person's place indefinitely.
+                                    self.apply_single_membership_transition(
+                                        cap,
+                                        &successor_membership,
+                                        MembershipTransition::Supersede,
+                                        "split-replayed-departure",
+                                        Some(&merge),
+                                    )?;
+                                }
                                 continue;
                             }
                             self.transition_membership(

@@ -1279,6 +1279,7 @@ impl IdentityRegister {
                 membership_id,
                 transition,
                 reason_class,
+                None,
             )
         })
     }
@@ -1289,6 +1290,7 @@ impl IdentityRegister {
         membership_id: &MembershipId,
         transition: MembershipTransition,
         reason_class: &str,
+        listed_split: Option<&MergeRecord>,
     ) -> Result<MembershipState, IdentityError> {
         require_capability(
             cap,
@@ -1302,13 +1304,29 @@ impl IdentityRegister {
                 membership: membership_id.to_string(),
             })?
             .clone();
-        let after = next_membership_state(membership.state, transition).ok_or({
-            IdentityError::InvalidMembershipTransition {
-                membership: membership_id.to_string(),
-                from: membership.state.as_token(),
-                transition: transition.as_token(),
-            }
-        })?;
+        // A repeat split can supersede its own mistaken successor after replay.
+        // Ordinary commands have no merge manifest and cannot take this edge.
+        let after = if transition == MembershipTransition::Supersede
+            && membership.state == MembershipState::Leaving
+            && membership.departure_replayed
+            && listed_split.is_some_and(|merge| {
+                merge.rebound_access_ended
+                    && merge.memberships.iter().any(|entry| {
+                        matches!(&entry.outcome,
+                            MergeMembershipOutcome::SupersededWithSuccessor { successor_membership }
+                            if successor_membership == membership_id)
+                    })
+            }) {
+            MembershipState::Superseded
+        } else {
+            next_membership_state(membership.state, transition).ok_or({
+                IdentityError::InvalidMembershipTransition {
+                    membership: membership_id.to_string(),
+                    from: membership.state.as_token(),
+                    transition: transition.as_token(),
+                }
+            })?
+        };
         self.revalidate_tenant(&membership)?;
         let person = self
             .persons
@@ -1350,6 +1368,9 @@ impl IdentityRegister {
         })?;
         if after == MembershipState::Tombstoned {
             membership_mut.tombstoned_from = Some(membership.state);
+        }
+        if after == MembershipState::Superseded {
+            membership_mut.departure_replayed = false;
         }
         membership_mut.state = after;
         membership_mut.membership_epoch = next_membership_epoch;
@@ -1468,6 +1489,7 @@ impl IdentityRegister {
                 membership_id,
                 transition,
                 reason_class,
+                None,
             )?)
         } else {
             None
@@ -1488,6 +1510,7 @@ impl IdentityRegister {
                 membership_id,
                 transition,
                 reason_class,
+                None,
             ),
         }
     }
