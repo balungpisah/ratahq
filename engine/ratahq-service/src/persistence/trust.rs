@@ -10,7 +10,7 @@ use std::{
 use ratahq_store::Store;
 use ratahq_tenancy::domain::ApplicationId;
 
-use super::{ReadAuthority, compute_trust, trust_admission};
+use super::{ReadAuthority, compute_refused, compute_trust, trust_admission};
 use crate::{
     ServiceError,
     consumer::{ReleaseCheck, TrustOpinionPlan, TrustServing},
@@ -99,12 +99,6 @@ impl<S: Store> ReadAuthority<S> {
                     .release_unavailable(release_digest, head))
             }
         }
-    }
-}
-
-fn compute_refused(error: ratahq_store::StoreError) -> ServiceError {
-    ServiceError::DurableStateUnreadable {
-        detail: error.to_string(),
     }
 }
 

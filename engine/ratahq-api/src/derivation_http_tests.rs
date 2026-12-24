@@ -1311,3 +1311,57 @@ async fn admitted_but_uncomputable_parameter_set_abstains() {
     .unwrap();
     assert!(at_central_upper.1 >= Rational::new(39, 40), "{body}");
 }
+
+/// Both derivations run on the blocking pool: while its only thread is busy, neither answers, and
+/// the threads that serve every other request stay free.
+#[test]
+fn both_derivations_run_off_the_async_workers() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let fixture = fixture().await;
+        let derivation = derivation_body(&fixture.member_handle, bound(&fixture));
+        // The first read opens and caches the tenant's evidence, on the blocking pool too.
+        let (status, snapshot) = post(
+            &fixture.app,
+            RELIABILITY_PATH,
+            &fixture.token,
+            derivation.clone(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{snapshot}");
+        let grouping = grouping(grouping_content(vec![grouping_entry(
+            &fixture.member_handle,
+        )]));
+        let room = room_body(
+            &grouping,
+            room_input(&fixture.member_handle, vec![snapshot]),
+        );
+        for (path, body) in [(RELIABILITY_PATH, derivation), (ROOM_PATH, room)] {
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let busy = tokio::task::spawn_blocking(move || held.recv());
+            let mut answer = Box::pin(post(&fixture.app, path, &fixture.token, body));
+            let early =
+                tokio::time::timeout(std::time::Duration::from_millis(300), &mut answer).await;
+            assert!(early.is_err(), "{path} derived on an async worker");
+            let (status, _, body) = send(
+                &fixture.app,
+                request(
+                    "GET",
+                    "/api/v1/evidence/platform-handle",
+                    axum::body::Body::empty(),
+                    Some(&fixture.token),
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{path} held up others: {body}");
+            release.send(()).unwrap();
+            busy.await.unwrap().unwrap();
+            let (status, body) = answer.await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+    });
+}

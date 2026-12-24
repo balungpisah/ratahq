@@ -349,7 +349,14 @@ async fn trust_admission() -> Result<tokio::sync::OwnedSemaphorePermit, StoreErr
     admit(&TRUST_COMPUTE_SLOTS, "trust").await
 }
 
-/// Trust work on the blocking pool under one trust compute slot.
+fn compute_refused(error: StoreError) -> ServiceError {
+    ServiceError::DurableStateUnreadable {
+        detail: error.to_string(),
+    }
+}
+
+/// Trust work — opinions, reliability derivations and room projections — on the blocking pool
+/// under one trust compute slot.
 async fn compute_trust<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, StoreError> {
@@ -2111,28 +2118,35 @@ impl<S: Store + Clone> PreparedReliabilityDerivation<S> {
             .map_err(|error| ServiceError::DurableStateUnreadable {
                 detail: error.to_string(),
             })?;
-            let roster = cut.roster.as_ref().ok_or(ServiceError::ConsumerRefused {
-                code: "derivation-refused",
-                detail: "the tenant's continuity roster is not published".to_owned(),
-            })?;
-            crate::evidence_persistence::derivation_control_group_id(
-                roster,
-                &plan.parts.input.key.source_continuity,
-            )
-            .map_err(|_| ServiceError::ConsumerRefused {
-                code: "derivation-refused",
-                detail: "the requested subject holds no active membership on the roster".to_owned(),
-            })?;
-            crate::reliability_derivation::derive_reliability_snapshot_from_cut(
-                &cut,
-                &application,
-                plan.parts.parameters.clone(),
-                plan.parts.input.clone(),
-            )
-            .map_err(|error| ServiceError::ConsumerRefused {
-                code: "derivation-refused",
-                detail: format!("{error}"),
+            let parameters = plan.parts.parameters.clone();
+            let input = plan.parts.input.clone();
+            compute_trust(move || {
+                let roster = cut.roster.as_ref().ok_or(ServiceError::ConsumerRefused {
+                    code: "derivation-refused",
+                    detail: "the tenant's continuity roster is not published".to_owned(),
+                })?;
+                crate::evidence_persistence::derivation_control_group_id(
+                    roster,
+                    &input.key.source_continuity,
+                )
+                .map_err(|_| ServiceError::ConsumerRefused {
+                    code: "derivation-refused",
+                    detail: "the requested subject holds no active membership on the roster"
+                        .to_owned(),
+                })?;
+                crate::reliability_derivation::derive_reliability_snapshot_from_cut(
+                    &cut,
+                    &application,
+                    parameters,
+                    input,
+                )
+                .map_err(|error| ServiceError::ConsumerRefused {
+                    code: "derivation-refused",
+                    detail: format!("{error}"),
+                })
             })
+            .await
+            .map_err(compute_refused)?
         }
         .await;
         FetchedReliabilityDerivation {
@@ -2168,19 +2182,29 @@ impl<S: Store + Clone> PreparedRoomModeration<S> {
             .map_err(|error| ServiceError::DurableStateUnreadable {
                 detail: error.to_string(),
             })?;
-            crate::room_moderation_projection::project_room_moderation_from_cut(
-                &cut,
-                &plan.parts.keys,
-                plan.parts.room.wire(),
-                &plan.parts.parameters,
-                plan.parts.policy.clone(),
-                plan.parts.grouping.clone(),
-                plan.parts.input.clone(),
-            )
-            .map_err(|error| ServiceError::ConsumerRefused {
-                code: "projection-refused",
-                detail: format!("{error}"),
+            let keys = plan.parts.keys.clone();
+            let room = plan.parts.room.wire().clone();
+            let parameters = plan.parts.parameters.clone();
+            let policy = plan.parts.policy.clone();
+            let grouping = plan.parts.grouping.clone();
+            let input = plan.parts.input.clone();
+            compute_trust(move || {
+                crate::room_moderation_projection::project_room_moderation_from_cut(
+                    &cut,
+                    &keys,
+                    &room,
+                    &parameters,
+                    policy,
+                    grouping,
+                    input,
+                )
+                .map_err(|error| ServiceError::ConsumerRefused {
+                    code: "projection-refused",
+                    detail: format!("{error}"),
+                })
             })
+            .await
+            .map_err(compute_refused)?
         }
         .await;
         FetchedRoomModeration {
