@@ -264,7 +264,16 @@ departure session steps up again with the account that left.
   `departure` session, which alone may `POST /subject/memberships/current/close-departure`
   (`terminated`; every session ends) after its own `leave` step-up (the departure re-proves the
   account it was issued for). Both write `subject-left` by handle (`leaving`, then
-  `terminated`). A lost leave response is recovered either way: replaying the same request
+  `terminated`). A tenant management reader that handles `subject-left` must also consume
+  `subject-leave-cancelled` for the same application and handle. Both appear in management
+  history under the subject self-service client. Ordinary workload history does not include them.
+  Treat `leaving` as pending. On cancellation clear that pending action, refresh the membership
+  and respect its current restrictions. Do not revive sessions or grants. A later leave is a new
+  action. A closed departure is final.
+
+  When `GET /subject/record` returns `leave_cancelled: true`, tell the person a request to
+  leave this application was cancelled because an account merge was undone. They can start
+  a fresh leave with the same step-up procedure. A lost leave response is recovered either way: replaying the same request
   (the same, now revoked, session cookie, its `x-csrf-token` and the same `Idempotency-Key`)
   within 5 minutes returns the original receipt with a fresh departure session (any earlier
   departure session is revoked), or signing in again with that account opens a departure

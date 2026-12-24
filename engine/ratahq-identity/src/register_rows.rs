@@ -1450,6 +1450,35 @@ mod tests {
     }
 
     #[test]
+    fn both_restore_paths_require_an_open_departure_record() {
+        let mut h = register();
+        let membership = settled_person(&mut h, "alice", APP_A, "user-1");
+        h.leave_as(&subject("alice"), &application(APP_A)).unwrap();
+        for field in ["departure", "before", "id"] {
+            let remove = |row: &mut serde_json::Value| {
+                let obj = if field == "departure" {
+                    row
+                } else {
+                    &mut row["departure"]
+                };
+                obj.as_object_mut().unwrap().remove(field).unwrap();
+            };
+            let mut rows = rows_of(&h);
+            let row = rows
+                .iter_mut()
+                .find(|r| r.collection == "identity/membership")
+                .unwrap();
+            let mut value = serde_json::from_slice(row.value.as_ref().unwrap()).unwrap();
+            remove(&mut value);
+            row.value = Some(serde_json::to_vec(&value).unwrap());
+            assert!(load(rows).is_err());
+            let mut snapshot = serde_json::to_value(&*h).unwrap();
+            remove(&mut snapshot["memberships"][membership.as_str()]);
+            assert!(IdentityRegister::restore(&serde_json::to_vec(&snapshot).unwrap()).is_err());
+        }
+    }
+
+    #[test]
     fn the_loader_refuses_rows_no_register_writes() {
         let register = generated_register().0;
         let rows = rows_of(&register);

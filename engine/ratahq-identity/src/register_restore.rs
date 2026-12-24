@@ -172,7 +172,9 @@ impl RestoredRegisterView<'_> {
             let related = self.bindings.get(source_id).is_some_and(|source| {
                 merge::binding_ordinal(source_id) < merge::binding_ordinal(&binding.binding_id)
                     && match binding.cause {
-                        BindingCause::Link => source.membership_id == binding.membership_id,
+                        BindingCause::Link | BindingCause::LeaveCancelled => {
+                            source.membership_id == binding.membership_id
+                        }
                         BindingCause::MergeRebind => {
                             binding.predecessor.as_ref() == Some(source_id)
                                 && source.successor.as_ref() == Some(&binding.binding_id)
@@ -198,6 +200,23 @@ impl RestoredRegisterView<'_> {
                 .is_some_and(|binding| &binding.membership_id == membership)
         };
         for membership in self.memberships.values() {
+            if DepartureStage::of(membership).is_some() && membership.departure.is_none() {
+                return Self::refuse_restore("missing departure record".into());
+            }
+            if let Some(d) = &membership.departure
+                && (d.id.len() != 64
+                    || !d.id.bytes().all(|b| b.is_ascii_hexdigit())
+                    || next_membership_state(d.before, MembershipTransition::Leave).is_none()
+                    || d.bindings.iter().any(|(id, state)| {
+                        !on_membership(id, &membership.membership_id)
+                            || !matches!(state, BindingState::Active | BindingState::Quarantined)
+                    })
+                    || d.starter
+                        .as_ref()
+                        .is_some_and(|id| d.bindings.get(id) != Some(&BindingState::Active)))
+            {
+                return Self::refuse_restore("inconsistent departure record".into());
+            }
             if let Some(source) = &membership.claimed_through
                 && (on_membership(source, &membership.membership_id)
                     || !signs_in(source, &membership.subject))

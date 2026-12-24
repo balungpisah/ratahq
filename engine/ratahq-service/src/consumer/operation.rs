@@ -77,7 +77,7 @@ pub trait ConsumerOperationResult: DeserializeOwned {
 #[derive(Clone)]
 pub(super) struct ConsumerOperationIntent {
     pub(super) workload: AuthorizedWorkload,
-    key: ratahq_store::OperationKey,
+    pub(super) key: ratahq_store::OperationKey,
     pub(super) operation_id: String,
     fingerprint: String,
 }

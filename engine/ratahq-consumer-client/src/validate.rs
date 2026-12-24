@@ -449,6 +449,13 @@ mod tests {
     }
 
     #[test]
+    fn management_history_accepts_both_leave_events() {
+        for kind in ["subject-left", "subject-leave-cancelled"] {
+            validate_management_history_query(&format!("kind={kind}")).unwrap();
+        }
+    }
+
+    #[test]
     fn history_json_form_takes_only_schema_fields_and_maps_cursor_refusals() {
         let accepted = normalize_consumer_history_query(&serde_json::json!({
             "cursor": null, "limit": 7, "kind": "claim-submitted", "query": "member-one",
