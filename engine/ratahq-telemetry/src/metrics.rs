@@ -22,6 +22,7 @@ pub const TRUST_OPINION_TOTAL: &str = "ratahq_trust_opinion_total";
 pub const STORE_SSI_RETRIES_TOTAL: &str = "ratahq_store_ssi_retries_total";
 pub const SUBJECT_RATE_LIMITED_TOTAL: &str = "ratahq_subject_rate_limited_total";
 pub const PROVIDER_KEY_ROUTES: &str = "ratahq_provider_key_routes";
+pub const STARTUP_SPLITS_PENDING: &str = "ratahq_startup_splits_pending";
 
 /// Counters whose events happen below the HTTP process. `ratahq-api` renders them; the crate
 /// that sees the event increments them.

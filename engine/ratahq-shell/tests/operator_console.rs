@@ -91,6 +91,8 @@ ratahq_clock_steps_total{{direction=\"forward\"}} 0\n\
 # TYPE ratahq_provider_key_routes gauge\n\
 ratahq_provider_key_routes{{state=\"failing\"}} 0\n\
 ratahq_provider_key_routes{{state=\"expired\"}} 0\n\
+# TYPE ratahq_startup_splits_pending gauge\n\
+ratahq_startup_splits_pending 0\n\
 # TYPE ratahq_access_remaining_seconds gauge\n\
 ratahq_access_remaining_seconds{{role=\"operator\"}} 31536000\n\
 # TYPE ratahq_http_requests_total counter\n\
@@ -800,6 +802,7 @@ async fn readiness_and_alerts_reflect_a_healthy_upstream() {
         "RataHQNotAccepting",
         "RataHQSignInProviderKeyRefreshFailing",
         "RataHQSignInProviderKeysExpired",
+        "RataHQListedSplitPending",
         "RataHQDatabaseUnhealthy",
         "RataHQRestarted",
         "RataHQRestartLoop",

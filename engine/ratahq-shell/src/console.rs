@@ -284,6 +284,7 @@ pub struct ProcessMetrics {
     pub subject_rate_limited: u64,
     pub provider_key_routes_failing: Option<u64>,
     pub provider_key_routes_expired: Option<u64>,
+    pub startup_splits_pending: Option<u64>,
 }
 
 impl ProcessMetrics {
@@ -1299,6 +1300,10 @@ pub fn process_metrics(samples: &[MetricSample]) -> Option<ProcessMetrics> {
                     _ => {}
                 }
             }
+            metrics::STARTUP_SPLITS_PENDING => {
+                known = true;
+                metrics.startup_splits_pending = Some(count(sample.value));
+            }
             _ => {}
         }
     }
@@ -1403,6 +1408,8 @@ enum Eval {
     ProviderKeysFailing,
     /// `ratahq_provider_key_routes{state="expired"} > 0`
     ProviderKeysExpired,
+    /// `ratahq_startup_splits_pending > 0`
+    ListedSplitPending,
     /// `ratahq_access_remaining_seconds > above <= limit`, for any role
     AccessRemaining {
         above: Option<u32>,
@@ -1442,6 +1449,7 @@ pub struct Rule {
 }
 
 const RUNBOOK_STEADY: &str = "operations/production-consumer-v1.md#steady-state-operation";
+const RUNBOOK_REMOVALS: &str = "operations/production-consumer-v1.md#the-removals-list";
 const RUNBOOK_DATABASE: &str =
     "operations/production-consumer-v1.md#database-preparation-and-least-privilege";
 const RUNBOOK_INCIDENT: &str =
@@ -1737,6 +1745,14 @@ pub static RULES: &[Rule] = &[
         for_duration: Duration::from_secs(60),
         eval: Eval::ProviderKeysExpired,
     },
+    Rule {
+        id: "RataHQListedSplitPending",
+        severity: "page",
+        summary: "A restored merge needs a repeat split by two adjudicators",
+        runbook: Some(RUNBOOK_REMOVALS),
+        for_duration: Duration::from_secs(60),
+        eval: Eval::ListedSplitPending,
+    },
 ];
 
 fn firing(condition: bool) -> &'static str {
@@ -1766,6 +1782,9 @@ pub fn evaluate_alerts(
                 Eval::ProviderKeysExpired => metrics
                     .and_then(|m| m.provider_key_routes_expired)
                     .map_or("unknown", |routes| firing(routes > 0)),
+                Eval::ListedSplitPending => metrics
+                    .and_then(|m| m.startup_splits_pending)
+                    .map_or("unknown", |splits| firing(splits > 0)),
                 Eval::AccessRemaining { above, limit } => metrics
                     .map(|m| &m.access_remaining_seconds)
                     .filter(|roles| !roles.is_empty())
@@ -1828,6 +1847,7 @@ ratahq_clock_steps_total{direction="backward"} 0
 ratahq_clock_steps_total{direction="forward"} 2
 ratahq_provider_key_routes{state="failing"} 1
 ratahq_provider_key_routes{state="expired"} 0
+ratahq_startup_splits_pending 1
 ratahq_http_requests_total{route="/api/v1/token",method="POST",status="200"} 3
 ratahq_http_requests_total{route="/api/v1/contribution/typed-claims",method="POST",status="200"} 40
 ratahq_http_problems_total{code="invalid-client"} 1
@@ -1951,6 +1971,7 @@ ratahq_http_request_duration_seconds_count{route="/slow"} 10
         assert_eq!(states["RataHQRestarted"], "unknown", "no history here");
         assert_eq!(states["RataHQSignInProviderKeyRefreshFailing"], "firing");
         assert_eq!(states["RataHQSignInProviderKeysExpired"], "ok");
+        assert_eq!(states["RataHQListedSplitPending"], "firing");
         assert_eq!(states["ShellEdgeNotReady"], "ok");
         assert_eq!(
             states["RataHQServerErrors"], "unknown",
@@ -2111,6 +2132,7 @@ ratahq_http_request_duration_seconds_count{route="/slow"} 10
             Eval::ProviderKeysExpired => {
                 "ratahq_provider_key_routes{state=\"expired\"} > 0".to_owned()
             }
+            Eval::ListedSplitPending => "ratahq_startup_splits_pending > 0".to_owned(),
             Eval::Increase { selector, window } => format!(
                 "increase({}[{}]) > 0",
                 promql_selector(selector),
