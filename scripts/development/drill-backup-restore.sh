@@ -183,7 +183,7 @@ services:
       POSTGRES_PASSWORD: $migration_password
       RATAHQ_RUNTIME_PASSWORD: $runtime_password
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ratahq_migration -d ratahq"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U ratahq_migration -d ratahq"]
       interval: 2s
       timeout: 3s
       retries: 30

@@ -160,11 +160,13 @@ docker network create --internal "$net" >/dev/null
 docker run --detach --name "$pg" --network "$net" \
     --env POSTGRES_DB=ratahq --env POSTGRES_USER=ratahq_migration --env POSTGRES_PASSWORD="$migration_password" \
     "$postgres_image" >/dev/null
+# The image starts a socket-only server during init and then shuts it down.
+# Wait for the final server to listen on TCP before restoring.
 for _ in $(seq 1 60); do
-    if pg_exec pg_isready -U ratahq_migration -d ratahq >/dev/null 2>&1; then break; fi
+    if pg_exec pg_isready -h 127.0.0.1 -U ratahq_migration -d ratahq >/dev/null 2>&1; then break; fi
     sleep 1
 done
-pg_exec pg_isready -U ratahq_migration -d ratahq >/dev/null 2>&1 || fail_step isolated-database "postgres did not become ready"
+pg_exec pg_isready -h 127.0.0.1 -U ratahq_migration -d ratahq >/dev/null 2>&1 || fail_step isolated-database "postgres did not become ready"
 psql_target "create role ratahq_runtime login nosuperuser nocreatedb nocreaterole noinherit noreplication nobypassrls password '$runtime_password'" >/dev/null
 step isolated-database "created on private network $net"
 
