@@ -36,6 +36,21 @@ const REPLIES: Record<string, unknown> = {
     proposal_id: PROPOSAL,
     payload_digest: DIGEST,
   },
+  [`/operator/identity/split-proposals/${OTHER}`]: {
+    proposal_id: OTHER,
+    payload_digest: DIGEST,
+    not_restored: "subject-sam",
+    payload: {
+      kind: "split",
+      payload: {
+        assignments: {
+          "mem-owner": { assignment: "ambiguous" },
+          "mem-kept": { assignment: "remains-with", subject: "subject-alex" },
+          "mem-merged": { assignment: "ambiguous" },
+        },
+      },
+    },
+  },
   [`/operator/identity/split-proposals/${PROPOSAL}`]: {
     proposal_id: PROPOSAL,
     payload_digest: DIGEST,
@@ -173,6 +188,24 @@ describe("identity decisions", () => {
     expect(button("Approve proposal").getAttribute("data-agent-confirm")).toContain(
       "leaving subject-sam without any sign-in",
     );
+  });
+
+  it("tells who gets no account back and which memberships are suspended", async () => {
+    await openTab("Identity & Recovery");
+    type("Reason class", "same-human-evidence");
+    await choose("Proposal type", "Split proposal");
+    type("Proposal ID", OTHER);
+    press("Read proposal");
+    const lost = (await screen.findByText(/does not get their account back/)).parentElement;
+    expect(lost?.textContent).toContain("subject-sam");
+    expect(lost?.textContent).toContain("cannot be undone again");
+    const held = screen.getByText(/marked ambiguous/).parentElement;
+    expect(held?.textContent).toContain("mem-owner, mem-merged.");
+    expect(held?.textContent).toContain("its sign-ins are held");
+    expect(screen.queryByText(/without any sign-in/)).toBeNull();
+    const confirm = button("Approve proposal").getAttribute("data-agent-confirm");
+    expect(confirm).toContain("giving subject-sam no account back for good");
+    expect(confirm).toContain("suspending mem-owner, mem-merged");
   });
 
   it("drops the digest of a proposal that is no longer named when it arrives", async () => {

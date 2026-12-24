@@ -369,6 +369,10 @@ A split leaves each person it separates again without any sign-in, and there is 
 one back. The proposal names them in `left_without_sign_in` before it is approved, and the console
 says so above the decision. Check with the second adjudicator that this is meant.
 
+A split that marks everything of the merged person `ambiguous` gives them no account back at all, and
+a merge can be split only once. The proposal names that person in `not_restored`. Assign what is
+known to be theirs to them instead.
+
 A compromised or recovery-held person cannot be merged or split. The identity register refuses
 it, and proposing it is refused up front, so a compromise (above) also freezes any pending merge
 or split that names the person until recovery is settled.

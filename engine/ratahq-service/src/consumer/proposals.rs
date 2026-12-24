@@ -14,8 +14,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ratahq_engine::{OperatorPrincipal, SubjectId};
 use ratahq_identity::{
-    DualControlApproval, IdentityError, MergeAuthorization, MergeRecord, SplitAssignment,
-    SplitAuthorization,
+    DualControlApproval, IdentityError, IdentityRegister, MergeAuthorization, MergeRecord,
+    SplitAssignment, SplitAuthorization,
     domain::{ActorRef, BindingId, MembershipId, ResolutionCaseId},
 };
 use serde::{Deserialize, Serialize};
@@ -135,21 +135,32 @@ pub struct IdentityProposalView {
     /// sign-in, and nothing they or an application can do gives one back.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub left_without_sign_in: BTreeSet<SubjectId>,
+    /// The person a merge took in whom its split gives no account back, because it assigns
+    /// nothing to them. A merge is split only once, so its approval is final for them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_restored: Option<SubjectId>,
 }
 
 impl IdentityProposalView {
-    fn of(proposal: &StoredIdentityProposal, now: u64) -> Self {
+    fn of(proposal: &StoredIdentityProposal, identity: &IdentityRegister, now: u64) -> Self {
         let decision = proposal.decision.as_ref();
-        let left_without_sign_in = match &proposal.payload {
-            IdentityProposalPayload::Merge(_) => BTreeSet::new(),
-            IdentityProposalPayload::Split(split) => split
-                .assignments
-                .values()
-                .filter_map(|assignment| match assignment {
-                    SplitAssignment::AssignTo { subject } => Some(subject.clone()),
-                    SplitAssignment::RemainsWith { .. } | SplitAssignment::Ambiguous => None,
-                })
-                .collect(),
+        let (left_without_sign_in, not_restored) = match &proposal.payload {
+            IdentityProposalPayload::Merge(_) => (BTreeSet::new(), None),
+            IdentityProposalPayload::Split(split) => {
+                let restored: BTreeSet<_> = split
+                    .assignments
+                    .values()
+                    .filter_map(|assignment| match assignment {
+                        SplitAssignment::AssignTo { subject } => Some(subject.clone()),
+                        SplitAssignment::RemainsWith { .. } | SplitAssignment::Ambiguous => None,
+                    })
+                    .collect();
+                let not_restored = identity
+                    .merge_record(&split.merge_case)
+                    .map(|merge| merge.duplicate.clone())
+                    .filter(|duplicate| !restored.contains(duplicate));
+                (restored, not_restored)
+            }
         };
         Self {
             proposal_id: proposal.proposal_id.clone(),
@@ -166,6 +177,7 @@ impl IdentityProposalView {
             decision_reason_class: decision.map(|decision| decision.reason_class.clone()),
             decided_at_unix_seconds: decision.map(|decision| decision.decided_at_unix_seconds),
             left_without_sign_in,
+            not_restored,
         }
     }
 }
@@ -475,7 +487,7 @@ impl ReadCore {
         self.client_authority()
             .identity_proposal(proposal_id)
             .filter(|proposal| proposal.payload.kind() == kind)
-            .map(|proposal| IdentityProposalView::of(proposal, now))
+            .map(|proposal| IdentityProposalView::of(proposal, self.identity(), now))
             .ok_or_else(unknown_proposal)
     }
 }
@@ -661,7 +673,7 @@ impl RataHqService {
             expires_at_unix_seconds: now.saturating_add(IDENTITY_PROPOSAL_TTL_SECONDS),
             decision: None,
         };
-        let view = IdentityProposalView::of(&proposal, now);
+        let view = IdentityProposalView::of(&proposal, self.identity(), now);
         self.client_authority_mut()
             .insert_identity_proposal(proposal, now)
             .map_err(|_| ServiceError::ConsumerRefused {
@@ -855,7 +867,7 @@ impl RataHqService {
             .core
             .client_authority()
             .identity_proposal(&proposal.proposal_id)
-            .map(|proposal| IdentityProposalView::of(proposal, now))
+            .map(|proposal| IdentityProposalView::of(proposal, self.identity(), now))
             .ok_or_else(|| ServiceError::DurableStateUnreadable {
                 detail: "a decided proposal was pruned in its own command".to_owned(),
             })?;

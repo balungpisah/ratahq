@@ -84,6 +84,8 @@ interface IdentityProposal {
   proposal_id?: string;
   payload_digest?: string;
   left_without_sign_in?: string[];
+  not_restored?: string;
+  payload?: { payload?: { assignments?: Record<string, { assignment?: string }> } };
 }
 
 export interface ShadowDiffReport {
@@ -459,6 +461,9 @@ export function OperatorApp() {
     proposalResult.proposal_id === proposalId.trim() &&
     proposalResult.payload_digest === expectedDigest.trim() &&
     PAYLOAD_DIGEST.test(expectedDigest.trim());
+  const ambiguous = Object.entries(proposalResult?.payload?.payload?.assignments ?? {})
+    .filter(([, { assignment }]) => assignment === "ambiguous")
+    .map(([membership]) => membership);
   const approvalHint = !proposalShown
     ? "Not available yet: read the proposal first. After a change to its type, ID or digest, read it again."
     : !reasonClass.trim()
@@ -473,12 +478,14 @@ export function OperatorApp() {
         return cannotSend("Read the proposal first: only the proposal shown can be approved.");
       }
       const separated = proposalResult?.left_without_sign_in ?? [];
-      const notice =
-        decision === "approve" && separated.length > 0
-          ? `, leaving ${separated.join(", ")} without any sign-in`
-          : "";
+      const notice = [
+        separated.length > 0 && `, leaving ${separated.join(", ")} without any sign-in`,
+        proposalResult?.not_restored &&
+          `, giving ${proposalResult.not_restored} no account back for good`,
+        ambiguous.length > 0 && `, suspending ${ambiguous.join(", ")}`,
+      ];
       return operatorRequest(
-        `${decision === "approve" ? "Approves" : "Refuses"} ${proposalKind} proposal ${named(proposalId.trim())}${notice}`,
+        `${decision === "approve" ? "Approves" : "Refuses"} ${proposalKind} proposal ${named(proposalId.trim())}${decision === "approve" ? notice.filter(Boolean).join("") : ""}`,
         `${proposalPath}/${decision}`,
         {
           idempotency_key: newIdempotencyKey(),
@@ -975,6 +982,19 @@ export function OperatorApp() {
                       <strong>This split leaves people without any sign-in:</strong>{" "}
                       <code>{proposalResult.left_without_sign_in.join(", ")}</code>. There is no way
                       yet to give one back.
+                    </Notice>
+                  ) : null}
+                  {proposalResult?.not_restored ? (
+                    <Notice tone="danger" role="status">
+                      <strong>This person does not get their account back:</strong>{" "}
+                      <code>{proposalResult.not_restored}</code>. This merge cannot be undone again.
+                    </Notice>
+                  ) : null}
+                  {ambiguous.length > 0 ? (
+                    <Notice tone="warn" role="status">
+                      <strong>Memberships marked ambiguous:</strong>{" "}
+                      <code>{ambiguous.join(", ")}</code>. Each one, or the one the merge made from
+                      it, is suspended if it is still open, and its sign-ins are held.
                     </Notice>
                   ) : null}
                   <Field>

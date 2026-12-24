@@ -163,14 +163,22 @@ async fn merge_ready<S: ratahq_store::Store>(service: &mut PersistedService<S>, 
 }
 
 async fn open_case<S: ratahq_store::Store>(service: &mut PersistedService<S>, first: &str) {
+    open_case_as(service, first, "case-7m1").await;
+}
+
+async fn open_case_as<S: ratahq_store::Store>(
+    service: &mut PersistedService<S>,
+    first: &str,
+    case: &str,
+) {
     service
         .open_identity_resolution_case(
             first,
             OpenResolutionCaseCommand {
-                idempotency_key: key("open-bob"),
+                idempotency_key: key(&format!("open-{case}")),
                 created_at_unix_seconds: NOW,
                 subject: "bob".to_owned(),
-                case: "case-7m1".to_owned(),
+                case: case.to_owned(),
                 decision: DuplicateRiskDecision::SuspectedDuplicate,
                 reason_class: "duplicate-signal".to_owned(),
                 operator_principal: String::new(),
@@ -359,6 +367,7 @@ async fn two_adjudicators_merge_and_then_split_the_merge_under_dual_control() {
         .identity_proposal(&first, "split", &split.proposal_id, NOW)
         .unwrap();
     assert_eq!(read, split);
+    assert!(split.not_restored.is_none());
     let read = service
         .read_authority()
         .identity_proposal(&first, "merge", &proposal.proposal_id, NOW)
@@ -2168,6 +2177,150 @@ async fn split_ends_moved_access<S: ratahq_store::Store + Clone>(store: S, recov
         );
     }
     assert!(service.subject_session(&session, NOW).await.is_err());
+}
+
+#[tokio::test]
+async fn a_split_proposal_names_who_it_gives_no_account_back() {
+    let mut service = two_adjudicators(InMemoryStore::new()).await;
+    let first = token(&mut service, FIRST).await;
+    let second = token(&mut service, SECOND).await;
+    let moved = signed_up_ready(&mut service, &first).await;
+    let record = merge_moving(&mut service, &first, &second, &moved).await;
+    let split = |label: &str, case: &str| ProposeSplitCommand {
+        idempotency_key: key(label),
+        created_at_unix_seconds: NOW,
+        case: case.to_owned(),
+        merge_case: "case-7m1".to_owned(),
+        assignments: record
+            .memberships
+            .iter()
+            .map(|merged| {
+                (
+                    merged.origin_membership.to_string(),
+                    SplitAssignment::Ambiguous,
+                )
+            })
+            .collect(),
+        reason_class: "erroneous-merge".to_owned(),
+        operator_principal: String::new(),
+    };
+    let bob = SubjectId::new("bob").unwrap();
+
+    // The proposer in the answer to filing it, the approver on reading it and in the answer to
+    // approving it.
+    let filed = service
+        .propose_identity_split(&first, split("split-ambiguous", "case-7s1"), NOW)
+        .await
+        .unwrap()
+        .result
+        .0
+        .proposal;
+    let read = service
+        .read_authority()
+        .identity_proposal(&second, "split", &filed.proposal_id, NOW)
+        .unwrap();
+    assert_eq!(read, filed);
+    let approved = service
+        .approve_identity_proposal(
+            &second,
+            decide(
+                "approve-ambiguous",
+                "split",
+                &filed.proposal_id,
+                ProposalDecision::Approve,
+            ),
+            NOW,
+        )
+        .await
+        .unwrap()
+        .result
+        .0
+        .proposal;
+    for view in [&filed, &approved] {
+        assert_eq!(view.not_restored.as_ref(), Some(&bob));
+        assert!(view.left_without_sign_in.is_empty());
+    }
+
+    // As it says: he has no account, and the merge cannot be split again.
+    let identity = service.service().identity();
+    assert!(matches!(
+        identity.person(&bob).unwrap().disposition(),
+        ratahq_identity::PersonDisposition::Superseded { .. }
+    ));
+    assert_eq!(
+        refusal_code(
+            service
+                .propose_identity_split(&first, split("split-again", "case-7s2"), NOW)
+                .await
+                .unwrap_err()
+        ),
+        "identity-transition-refused"
+    );
+}
+
+#[tokio::test]
+async fn only_two_adjudicators_can_merge_a_separated_person_again() {
+    let mut service = two_adjudicators(InMemoryStore::new()).await;
+    let first = token(&mut service, FIRST).await;
+    let second = token(&mut service, SECOND).await;
+    let moved = signed_up_ready(&mut service, &first).await;
+    let record = merge_moving(&mut service, &first, &second, &moved).await;
+    split_moved(&mut service, &first, &second, &record).await;
+    let bob = SubjectId::new("bob").unwrap();
+    let person = |service: &PersistedService<InMemoryStore>| {
+        service.service().identity().person(&bob).unwrap().clone()
+    };
+    let superseded = |service: &PersistedService<InMemoryStore>| {
+        matches!(
+            person(service).disposition(),
+            ratahq_identity::PersonDisposition::Superseded { .. }
+        )
+    };
+
+    open_case_as(&mut service, &first, "case-7m2").await;
+    let merge = |label: &str| ProposeMergeCommand {
+        case: "case-7m2".to_owned(),
+        ..propose_merge(label)
+    };
+    // Nobody but an adjudicator files it, and the one who filed it cannot approve it.
+    let manager = token(
+        &mut service,
+        (MANAGEMENT_CLIENT, MANAGEMENT_KEY, MANAGEMENT_SEED),
+    )
+    .await;
+    assert!(matches!(
+        service
+            .propose_identity_merge(&manager, merge("again-manager"), NOW)
+            .await
+            .unwrap_err(),
+        ServiceError::ClientAuth(ClientAuthError::InsufficientScope)
+    ));
+    let before = person(&service);
+    let id = service
+        .propose_identity_merge(&first, merge("again-file"), NOW)
+        .await
+        .unwrap()
+        .result
+        .0
+        .proposal
+        .proposal_id;
+    let approve = |label: &str| decide(label, "merge", &id, ProposalDecision::Approve);
+    assert_eq!(
+        refusal_code(
+            service
+                .approve_identity_proposal(&first, approve("again-self"), NOW)
+                .await
+                .unwrap_err()
+        ),
+        "identity-proposal-self-approval"
+    );
+    assert_eq!(person(&service), before);
+    assert!(!superseded(&service));
+    service
+        .approve_identity_proposal(&second, approve("again-second"), NOW)
+        .await
+        .unwrap();
+    assert!(superseded(&service));
 }
 
 /// The rows of an earlier version, which recorded none of this, are split after a restart. The

@@ -84,6 +84,8 @@ Path short forms: `service/` = `engine/ratahq-service/src/`, `identity/` = `engi
 - The owner has named the independent reviewer.
 - The law on erasure and retention is checked before the first real person's data is stored.
 
+This also blocks real people's data: A person who is separated again after a mistaken merge cannot sign in to their account until the rules for lost access exist.
+
 Until then the honest sentence is: "RataHQ gives a product an opinion from its own facts. Carrying trust between products is not ready."
 
 Two limits remain even then. One sign-in account is not proof of one human. And product B only learns what Sari chose to share, so a missing record is never a sign of a bad one.
