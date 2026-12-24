@@ -14,9 +14,9 @@ use std::{
 
 use axum::{
     Json, Router,
-    body::Bytes,
+    body::{Body, Bytes, HttpBody},
     extract::{DefaultBodyLimit, MatchedPath, RawQuery, Request, State},
-    http::{StatusCode, header},
+    http::{StatusCode, header, request::Parts},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{MethodRouter, get, post},
@@ -148,6 +148,7 @@ struct Admission {
     _permits: Arc<(
         tokio::sync::OwnedSemaphorePermit,
         tokio::sync::OwnedSemaphorePermit,
+        Option<tokio::sync::OwnedSemaphorePermit>,
     )>,
 }
 
@@ -234,10 +235,9 @@ pub const MAX_CONCURRENT_STATUS_CHALLENGES: usize = 8;
 /// pages, against 32 x (2 MiB fetched x 4) = 256 MiB without this bound. Excess reads wait up to
 /// the service-lock wait for a slot, then fail as retryable 503 `dependency-unavailable`.
 pub const MAX_CONCURRENT_PASSPORT_READS: usize = 16;
-/// Upper bound on one consumer request, including reading its body. The slowest healthy
-/// write stacks all three constructed bounds: body arrival (`BODY_READ_TIMEOUT`, 15 s),
-/// one service-lock wait (`SERVICE_LOCK_WAIT`, 30 s), then an owned commit
-/// (`MUTATION_TIMEOUT`, 60 s) — 105 s before decode and telemetry overhead. Reads do not
+/// Upper bound on one consumer request after its body arrived. The slowest healthy
+/// write stacks one service-lock wait (`SERVICE_LOCK_WAIT`, 30 s) and an owned commit
+/// (`MUTATION_TIMEOUT`, 60 s) — 90 s before decode and telemetry overhead. Reads do not
 /// queue behind the writer mutex: a healthy read clones the last published authority and
 /// performs one bounded store fetch; a Passport read may also wait up to one
 /// `SERVICE_LOCK_WAIT` for a page slot. This bound exceeds both with margin, so it can only
@@ -245,14 +245,20 @@ pub const MAX_CONCURRENT_PASSPORT_READS: usize = 16;
 /// only abandons the response: an already owned mutation settles under `MUTATION_TIMEOUT`.
 /// Actual mutation cancellation remains fail-closed.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
-/// Deadline, counted from admission, for receiving the whole request body (at most 1 MiB, 16 KiB
-/// for `/token`). Without it a slow-body client would hold an admission slot for the full
-/// `REQUEST_TIMEOUT`, so every admitted slow client could starve every caller. A body still arriving at the
+/// Deadline for receiving the whole request body (at most 1 MiB). A body still arriving at the
 /// deadline fails as 503 `dependency-unavailable`, like the request timeout: the request was too
 /// slow, not malformed, so the answer stays retryable.
 pub const BODY_READ_TIMEOUT: Duration = Duration::from_secs(15);
+/// Reliability derivations and room projections admitted at once. They share the two trust compute
+/// slots with trust opinions; one beyond this bound waits up to the service-lock wait before it
+/// takes a read slot, then fails as retryable 503 `dependency-unavailable`.
+pub const MAX_CONCURRENT_DERIVATIONS: usize = 8;
+/// End-person requests admitted at once, for reads and for writes. Their session is checked only
+/// in the database, so requests without a valid one must not be able to take every read or write
+/// slot. With the status bound this leaves at least eight of either class to other requests.
+pub const MAX_CONCURRENT_SUBJECT_REQUESTS: usize = 16;
 /// Consumer requests admitted at once. Each may buffer up to `MAX_COMMAND_BODY_BYTES`, so this
-/// also bounds buffered request bodies (64 MiB before decoding), leaving room for
+/// also bounds the bodies of admitted requests (64 MiB before decoding), leaving room for
 /// authority staging and bounded Passport pages in the 512 MiB deployment. Excess requests are shed immediately with
 /// 503 `dependency-unavailable` rather than queued. Probes are routed outside this bound.
 pub const MAX_IN_FLIGHT_REQUESTS: usize = 64;
@@ -260,8 +266,13 @@ pub const DEFAULT_HISTORY_LIMIT: u16 = ratahq_store::DEFAULT_BUSINESS_HISTORY_PA
 
 #[path = "provider_keys.rs"]
 mod provider_keys;
+#[path = "receiving.rs"]
+mod receiving;
 #[path = "subject.rs"]
 mod subject;
+pub use receiving::{
+    MAX_CLIENT_BODIES, MAX_CLIENT_BYTES, MAX_PUBLIC_BODIES, MAX_SUBJECT_BODY_BYTES,
+};
 pub use subject::passkeys::Passkeys;
 pub use subject::{
     CSRF_HEADER as SUBJECT_CSRF_HEADER, LOGIN_COOKIE as SUBJECT_LOGIN_COOKIE,
@@ -287,6 +298,11 @@ pub struct ConsumerAppState<S: Store> {
     token_exchanges: Arc<Semaphore>,
     status_challenges: Arc<Semaphore>,
     passport_reads: Arc<Semaphore>,
+    derivations: Arc<Semaphore>,
+    /// Writes, then reads.
+    subject_requests: [Arc<Semaphore>; 2],
+    receiving: Arc<receiving::Rooms>,
+    max_request_bytes: usize,
     in_flight: Arc<Semaphore>,
     request_timeout: Duration,
     body_read_timeout: Duration,
@@ -363,6 +379,12 @@ impl<S: Store> ConsumerAppState<S> {
             token_exchanges: Arc::new(Semaphore::new(MAX_CONCURRENT_TOKEN_EXCHANGES)),
             status_challenges: Arc::new(Semaphore::new(MAX_CONCURRENT_STATUS_CHALLENGES)),
             passport_reads: Arc::new(Semaphore::new(MAX_CONCURRENT_PASSPORT_READS)),
+            derivations: Arc::new(Semaphore::new(MAX_CONCURRENT_DERIVATIONS)),
+            subject_requests: std::array::from_fn(|_| {
+                Arc::new(Semaphore::new(MAX_CONCURRENT_SUBJECT_REQUESTS))
+            }),
+            receiving: Arc::default(),
+            max_request_bytes: MAX_COMMAND_BODY_BYTES,
             in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS)),
             request_timeout: REQUEST_TIMEOUT,
             body_read_timeout: BODY_READ_TIMEOUT,
@@ -457,6 +479,11 @@ impl<S: Store> ConsumerAppState<S> {
     pub(crate) fn with_body_read_timeout(mut self, body_read_timeout: Duration) -> Self {
         self.body_read_timeout = body_read_timeout;
         self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn derivation_permits(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.derivations)
     }
 
     /// Test-only admission sizing for small-scale overload tests. Production
@@ -689,6 +716,10 @@ impl<S: Store> Clone for ConsumerAppState<S> {
             token_exchanges: Arc::clone(&self.token_exchanges),
             status_challenges: Arc::clone(&self.status_challenges),
             passport_reads: Arc::clone(&self.passport_reads),
+            derivations: Arc::clone(&self.derivations),
+            subject_requests: self.subject_requests.clone(),
+            receiving: Arc::clone(&self.receiving),
+            max_request_bytes: self.max_request_bytes,
             in_flight: Arc::clone(&self.in_flight),
             request_timeout: self.request_timeout,
             body_read_timeout: self.body_read_timeout,
@@ -1063,6 +1094,7 @@ fn build_consumer_router<S: Store + Clone + 'static>(
         ));
 
     state.route_admissions = Arc::new(route_admissions);
+    state.max_request_bytes = max_request_bytes;
 
     let router = Router::new()
         .nest("/api/v1", token.merge(protected).merge(status))
@@ -1400,9 +1432,16 @@ fn history_response(
     }))
 }
 
+fn is_derivation(path: &str) -> bool {
+    matches!(
+        path,
+        "/api/v1/passport/reliability-derivation" | "/api/v1/passport/room-moderation-projection"
+    )
+}
+
 /// Process-wide admission: shed beyond `MAX_IN_FLIGHT_REQUESTS` and bound each request by
-/// `REQUEST_TIMEOUT`, both as 503 `dependency-unavailable`. The body must also arrive within
-/// `BODY_READ_TIMEOUT` of admission, so a slow sender releases its slot early.
+/// `REQUEST_TIMEOUT`, both as 503 `dependency-unavailable`. A request is admitted only once its
+/// whole body has arrived.
 async fn admit_request<S: Store>(
     State(state): State<ConsumerAppState<S>>,
     request: Request,
@@ -1411,21 +1450,45 @@ async fn admit_request<S: Store>(
     if !state.mutations_healthy() {
         return ApiError::DependencyUnavailable.into_response();
     }
-    let Ok(_admitted) = Arc::clone(&state.in_flight).try_acquire_owned() else {
-        return ApiError::DependencyUnavailable.into_response();
+    let (mut parts, body) = request.into_parts();
+    let (body, receiving) = match receive_body(&state, &parts, body).await {
+        Ok(received) => received,
+        Err(refusal) => return refusal.into_response(),
     };
+    let path = parts
+        .extensions
+        .get::<MatchedPath>()
+        .map(MatchedPath::as_str);
     // At most 32 reads and 32 writes, 64 total, including abandoned owned writes.
     // The route registration records the exceptional POST read routes alongside their handlers;
     // unregistered paths retain the method-based GET/HEAD read and write-by-default behavior.
     // MatchedPath is used instead of the raw URI so a future parameterized route cannot be
     // misclassified by comparing a user-controlled path value.
     let is_read = matches!(
-        *request.method(),
+        parts.method,
         axum::http::Method::GET | axum::http::Method::HEAD
-    ) || (*request.method() == axum::http::Method::POST
+    ) || (parts.method == axum::http::Method::POST
         && state
             .route_admissions
-            .is_post_read(request.extensions().get::<MatchedPath>()));
+            .is_post_read(parts.extensions.get::<MatchedPath>()));
+    let mut limited = None;
+    if receiving.is_some() && path.is_some_and(is_derivation) {
+        // Wait here, in the client's share of the receiving room, not on a read slot.
+        let wait = Arc::clone(&state.derivations).acquire_owned();
+        let Ok(Ok(permit)) = tokio::time::timeout(state.lock_wait, wait).await else {
+            return ApiError::DependencyRetryable.into_response();
+        };
+        limited = Some(permit);
+    } else if path.is_some_and(receiving::is_subject_route) {
+        let requests = &state.subject_requests[usize::from(is_read)];
+        let Ok(permit) = Arc::clone(requests).try_acquire_owned() else {
+            return ApiError::DependencyRetryable.into_response();
+        };
+        limited = Some(permit);
+    }
+    let Ok(_admitted) = Arc::clone(&state.in_flight).try_acquire_owned() else {
+        return ApiError::DependencyUnavailable.into_response();
+    };
     let capacity = if is_read {
         &state.read_capacity
     } else {
@@ -1434,71 +1497,121 @@ async fn admit_request<S: Store>(
     let Ok(class) = Arc::clone(capacity).try_acquire_owned() else {
         return ApiError::DependencyUnavailable.into_response();
     };
+    drop(receiving);
     let admission = Admission {
-        _permits: Arc::new((_admitted, class)),
+        _permits: Arc::new((_admitted, class, limited)),
     };
-    let (mut parts, body) = request.into_parts();
+    // Kept here until the response as well: a handler that does not take it drops it early.
     parts.extensions.insert(admission.clone());
-    let expired = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let body = axum::body::Body::new(DeadlineBody {
-        inner: body,
-        deadline: Box::pin(tokio::time::sleep(state.body_read_timeout)),
-        expired: Arc::clone(&expired),
-    });
-    let response = tokio::time::timeout(
+    tokio::time::timeout(
         state.request_timeout,
         next.run(Request::from_parts(parts, body)),
     )
     .await
-    .unwrap_or_else(|_| ApiError::DependencyUnavailable.into_response());
-    // The extractor saw the deadline as an unreadable body; report it as the retryable
-    // slow-request refusal it is.
-    if expired.load(std::sync::atomic::Ordering::Acquire) {
-        return ApiError::DependencyUnavailable.into_response();
+    .unwrap_or_else(|_| ApiError::DependencyUnavailable.into_response())
+}
+
+/// Receive a whole request body within `BODY_READ_TIMEOUT`, in the room its sender belongs to
+/// (see [`receiving`]). A route that needs an access token has it checked first, against the
+/// published authority in memory; the handler repeats the check.
+async fn receive_body<S: Store>(
+    state: &ConsumerAppState<S>,
+    parts: &Parts,
+    body: Body,
+) -> Result<(Body, Option<receiving::Place>), ApiError> {
+    let path = parts
+        .extensions
+        .get::<MatchedPath>()
+        .map(MatchedPath::as_str);
+    let Some(path) = path.filter(|path| path.starts_with("/api/v1/") && !body.is_end_stream())
+    else {
+        // Nothing to receive, or no handler that reads it.
+        return Ok((body, None));
+    };
+    let (room, client, limit) = match state.receiving.public(path) {
+        Some((room, limit)) => (room, String::new(), limit),
+        None => match bearer_client(state, parts) {
+            Ok(client) => (&state.receiving.clients, client, MAX_COMMAND_BODY_BYTES),
+            Err(refusal) => return Err(refuse_unread(state, body, refusal).await),
+        },
+    };
+    let limit = limit.min(state.max_request_bytes);
+    // Exact with a `Content-Length`; without one the body may use the whole limit.
+    let declared = body
+        .size_hint()
+        .upper()
+        .map(|bytes| usize::try_from(bytes).unwrap_or(usize::MAX));
+    let reserved = declared.unwrap_or(limit);
+    if reserved > limit {
+        return Err(refuse_unread(state, body, ApiError::PayloadTooLarge).await);
     }
-    response
+    let place = room
+        .enter(&client, reserved)
+        .ok_or(ApiError::DependencyRetryable)?;
+    let mut received = Vec::with_capacity(reserved);
+    read_frames(state, body, |data| {
+        if data.len() > reserved - received.len() {
+            return Err(ApiError::PayloadTooLarge);
+        }
+        received.extend_from_slice(data);
+        Ok(())
+    })
+    .await?;
+    // The admitted request keeps only what arrived.
+    received.shrink_to_fit();
+    Ok((Body::from(received), Some(place)))
 }
 
-/// A request body that fails, instead of waiting, once its read deadline has passed, and records
-/// that it did so `admit_request` can answer 503 rather than the extractor's 400.
-struct DeadlineBody {
-    inner: axum::body::Body,
-    deadline: std::pin::Pin<Box<tokio::time::Sleep>>,
-    expired: Arc<std::sync::atomic::AtomicBool>,
+/// The client a request's access token belongs to.
+fn bearer_client<S: Store>(state: &ConsumerAppState<S>, parts: &Parts) -> Result<String, ApiError> {
+    let token = BearerToken::from_headers(&parts.headers)?;
+    let (read, now) = state.read_for_authorized_now()?;
+    read.token_client(token.expose_to_service(), now)
+        .map_err(map_protected_error)
 }
 
-impl http_body::Body for DeadlineBody {
-    type Data = axum::body::Bytes;
-    type Error = axum::Error;
+/// Read a refused body to its end, keeping nothing. Closing a connection on unread data can
+/// destroy the answer before the sender, or a proxy, has read it. Beyond the largest accepted
+/// body, past the deadline, or when that room is full, the sender is not waited for.
+async fn refuse_unread<S: Store>(
+    state: &ConsumerAppState<S>,
+    body: Body,
+    refusal: ApiError,
+) -> ApiError {
+    if let Some(_place) = state.receiving.refused.enter("", 0) {
+        let mut left = MAX_COMMAND_BODY_BYTES;
+        let _ = read_frames(state, body, |data| {
+            left = left
+                .checked_sub(data.len())
+                .ok_or(ApiError::PayloadTooLarge)?;
+            Ok(())
+        })
+        .await;
+    }
+    refusal
+}
 
-    fn poll_frame(
-        mut self: std::pin::Pin<&mut Self>,
-        context: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
-        if let std::task::Poll::Ready(frame) =
-            std::pin::Pin::new(&mut self.inner).poll_frame(context)
+async fn read_frames<S: Store>(
+    state: &ConsumerAppState<S>,
+    mut body: Body,
+    mut keep: impl FnMut(&[u8]) -> Result<(), ApiError>,
+) -> Result<(), ApiError> {
+    let read = async {
+        while let Some(frame) =
+            std::future::poll_fn(|context| std::pin::Pin::new(&mut body).poll_frame(context)).await
         {
-            return std::task::Poll::Ready(frame);
-        }
-        match self.deadline.as_mut().poll(context) {
-            std::task::Poll::Ready(()) => {
-                self.expired
-                    .store(true, std::sync::atomic::Ordering::Release);
-                std::task::Poll::Ready(Some(Err(axum::Error::new(
-                    "request body was not received before its read deadline",
-                ))))
+            let frame = frame.map_err(|_| ApiError::MalformedRequest {
+                reason: "the request body could not be read".to_owned(),
+            })?;
+            if let Some(data) = frame.data_ref() {
+                keep(data)?;
             }
-            std::task::Poll::Pending => std::task::Poll::Pending,
         }
-    }
-
-    fn is_end_stream(&self) -> bool {
-        self.inner.is_end_stream()
-    }
-
-    fn size_hint(&self) -> http_body::SizeHint {
-        self.inner.size_hint()
-    }
+        Ok(())
+    };
+    tokio::time::timeout(state.body_read_timeout, read)
+        .await
+        .map_err(|_| ApiError::DependencyUnavailable)?
 }
 
 async fn exchange_token<S: Store + 'static>(

@@ -1273,9 +1273,15 @@ async fn passport_http_writer_panic_after_commit_fails_a_waiting_read_closed() {
 #[tokio::test]
 async fn passport_http_reads_overlap_and_completed_writes_do_not_restart_them() {
     let fixture = fixture().await;
+    let read_capacity = fixture.state.read_capacity_permits().available_permits();
     let first = spawn_read(&fixture, Some(64));
     let second = spawn_read(&fixture, Some(65));
     fixture.gate.wait_for_reads(2).await;
+    // An admitted read keeps its slot until it is answered.
+    assert_eq!(
+        fixture.state.read_capacity_permits().available_permits(),
+        read_capacity - 2
+    );
 
     // This real token exchange commits while both SQL snapshots are held in flight.
     let _manager = tokio::time::timeout(DEADLINE, exchange_token(&fixture.app, NOW))

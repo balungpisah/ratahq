@@ -2129,6 +2129,24 @@ impl ClientAuthAuthority {
         )
     }
 
+    /// The client of a token that authorizes at least one scope.
+    pub(crate) fn token_client(
+        &self,
+        presented_token: &str,
+        now: u64,
+    ) -> Result<String, ClientAuthError> {
+        if !valid_token_shape(presented_token) {
+            return Err(ClientAuthError::InvalidToken);
+        }
+        let scope = self
+            .state
+            .token(&token_verifier(presented_token))
+            .and_then(|record| record.scopes.first())
+            .ok_or(ClientAuthError::InvalidToken)?;
+        self.authorize_registered_any_context(presented_token, scope, now)
+            .map(|workload| workload.client_id)
+    }
+
     /// Parses only into untrusted wire values. Registry algorithm/key selection happens before
     /// cryptographic verification; no algorithm or key material comes from the assertion.
     pub fn authenticate(

@@ -98,6 +98,12 @@ impl ReadCore {
         Ok(registration_client)
     }
 
+    pub(crate) fn token_client(&self, token: &str, now: u64) -> Result<String, ServiceError> {
+        let client = self.client_authority().token_client(token, now)?;
+        self.require_serving_registration(&client, now)?;
+        Ok(client)
+    }
+
     pub(crate) fn require_serving_registration(
         &self,
         client_id: &str,

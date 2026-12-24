@@ -450,7 +450,8 @@ exchange, so a forged or replayed assertion is refused (`invalid-client`) withou
 service state; the staged exchange repeats every check. An assertion `iat` up to 30 seconds
 ahead of the service clock is tolerated for ordinary client-clock skew; `exp` remains strict
 and the assertion lifetime is still bounded in both directions. At most 16 exchanges are admitted at
-once; excess exchanges receive 429 `access-token-capacity-exhausted` and should back off.
+once; excess exchanges receive 429 `access-token-capacity-exhausted` and should back off. A bad
+assertion is refused before it takes one of those places or waits for the service lock.
 
 The listener owns at most 1,024 connection tasks, including sockets still sending headers.
 Excess sockets are closed before spawning work; this transport refusal has no HTTP response.
@@ -460,16 +461,36 @@ deliver a complete request head within 10 seconds. HTTP keep-alive is enabled.
 The same timer closes idle connections between requests. Set the proxy's upstream idle
 timeout below 10 seconds so it retires pooled connections before the service closes them.
 Reusing a closing connection for a non-replayable POST can cause a 502 response.
-Each `/api/v1` request is bounded to 120 seconds end to end (longer than the
-slowest healthy write: 15-second body arrival plus a 30-second service-lock wait plus a 60-second
+The body of a request must arrive within 15 seconds; a body still arriving then is refused as 503
+`dependency-unavailable` (too slow, not malformed, so retryable). A request takes none of the
+request places below until its body is complete. Until then it holds a place for its body, counted
+with the memory reserved for it: its `Content-Length`, or the route's body limit without one.
+
+| Bodies being received | At once | Body limit |
+|---|---|---|
+| Routes that need an access token, all clients | 256 bodies, 64 MiB; one client at most 64 bodies, 16 MiB | `max_request_bytes`, at most 1 MiB |
+| Token exchange | 128 | 16 KiB |
+| Registration status | 128 | 32 KiB |
+| End-person routes (`/api/v1/subject/`) | 128 | 64 KiB |
+
+An access token is checked before its request's body is received, so an unknown or expired token is
+refused as 401 whatever the body holds. The four groups do not share places: when one is full, only
+its own further requests are refused, with 503 `dependency-unavailable` and `Retry-After`. These
+limits bound what the process holds; a deployment reachable from the internet also needs a limit
+per client address in front of it. The supplied Caddyfile closes a body that is still arriving after
+30 seconds.
+
+Once its body is complete, each `/api/v1` request is bounded to 120
+seconds (longer than the slowest healthy write: a 30-second service-lock wait plus a 60-second
 owned commit). Reads do not wait on the writer mutex; Passport may wait up to 30 seconds for a
 bounded page slot and, when its snapshot came from the local in-flight commit, for that
 commit's publication or terminal supervision within the same request bound. At most 64 requests run at once,
 partitioned into 32 GET/HEAD requests and 32 other requests. Exhausting either the global or class capacity returns 503
 `dependency-unavailable` without queueing. This reserves read capacity during write overload
-and write capacity during read overload; it is not per-tenant fairness. The request body must
-arrive within 15 seconds of admission; a body still arriving then is refused as 503
-`dependency-unavailable` (too slow, not malformed, so retryable) and frees its slot.
+and write capacity during read overload; it is not per-tenant fairness. At most 16 reads and
+16 writes are on end-person routes, whose session is checked only in the database, and at most 8
+requests are reliability derivations or room projections. A further end-person request is refused with the same
+503; a further derivation waits up to 30 seconds before it takes a request place.
 Probes (`/healthz`, `/readyz`, `/metrics`) bypass request admission but share the connection cap.
 
 A mutation remains request-owned while waiting for the single service lock. After acquiring

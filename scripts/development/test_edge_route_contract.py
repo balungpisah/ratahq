@@ -21,6 +21,12 @@ class ProxyTests(unittest.TestCase):
             with self.subTest(proxy=bad), self.assertRaises(EDGE["Refused"]):
                 EDGE["proxy_rules"](valid + bad, "ratahq:8791")
 
+    def test_the_edge_waits_longer_for_a_body_than_the_api(self):
+        EDGE["check_body_deadline"]("timeouts {\n read_body 30s\n}")
+        for bad in ("", "read_body 15s", "read_body 5s", "read_header 30s"):
+            with self.subTest(options=bad), self.assertRaises(EDGE["Refused"]):
+                EDGE["check_body_deadline"](bad)
+
     def test_keepalive_among_other_http_options(self):
         def rules(value):
             site = (

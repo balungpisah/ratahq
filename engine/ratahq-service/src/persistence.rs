@@ -330,6 +330,7 @@ static PASSPORT_COMPUTE_SLOTS: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> 
 /// reads cannot starve projections (and the reverse). Two, because one graph build at the
 /// design's measured scale takes seconds and about 1.5 GB (`docs/plans/2026-11-10-platform-
 /// trust-api.md` §6): two bound the peak at about 3 GB while a view still runs beside a build.
+/// Reliability derivations and room projections take the same slots.
 /// A trust read also opens its tenant's cut while holding one of these slots.
 pub(crate) const TRUST_COMPUTE_PERMITS: usize = 2;
 
@@ -941,6 +942,13 @@ impl<S: Store> ReadAuthority<S> {
     ) -> Result<(), ServiceError> {
         self.ensure_not_poisoned()?;
         self.core.preverify_client_assertion(request, now)
+    }
+
+    /// The client a live access token belongs to, whatever its scopes, against the last published
+    /// authority. It grants no operation: every operation authorizes the token for its own scope.
+    pub fn token_client(&self, presented_token: &str, now: u64) -> Result<String, ServiceError> {
+        self.ensure_not_poisoned()?;
+        self.core.token_client(presented_token, now)
     }
 
     pub async fn registration_request(

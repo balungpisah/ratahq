@@ -95,6 +95,17 @@ def strip_caddy_comments(text: str) -> str:
     return "\n".join(lines)
 
 
+def check_body_deadline(options: str) -> None:
+    """The edge waits for a body longer than the API, so a slow sender gets the API's answer."""
+    edge = re.search(r"(?m)^\s*read_body\s+(\d+)s\s*$", options)
+    source = read(ROOT / "engine" / "ratahq-api" / "src" / "consumer.rs")
+    api = re.search(r"const BODY_READ_TIMEOUT: Duration = Duration::from_secs\((\d+)\);", source)
+    if api is None:
+        fail("cannot determine the API body deadline")
+    if edge is None or int(edge[1]) <= int(api[1]):
+        fail("the edge needs a body deadline longer than the API's")
+
+
 def parse_site_blocks(text: str) -> list[tuple[str, str]]:
     """Top-level Caddyfile site blocks as (address, inner).
 
@@ -155,6 +166,9 @@ def parse_site_blocks(text: str) -> list[tuple[str, str]]:
     expanded: list[tuple[str, str]] = []
     for addr, inner in blocks:
         if addr.startswith("("):
+            continue
+        if not addr:
+            check_body_deadline(inner)
             continue
         # Caddy imports previously defined snippets, including inside operator_site.
         for name, body in reversed(snippets.items()):

@@ -599,7 +599,7 @@ def executor_thread_index():
     return int(suffix) if suffix.isdigit() else None
 
 
-def slow_case(client, bootstrap, pid, expected_write_slots=None, partial=None, read_limit=200):
+def slow_case(client, bootstrap, pid, expected_held_bodies=None, partial=None, read_limit=200):
     # `partial` receives evidence as it is produced, so a failed check keeps it.
     partial = {} if partial is None else partial
     sockets = []
@@ -642,12 +642,12 @@ def slow_case(client, bootstrap, pid, expected_write_slots=None, partial=None, r
                         partial["refusal_diagnostics_omitted"] = refusals_omitted
                     require(status in (429, 503), f"unexpected slow-body fixture status {status}")
                     waiting.remove(sock)
-                if expected_write_slots is not None and len(waiting) == expected_write_slots:
+                if expected_held_bodies is not None and len(waiting) == expected_held_bodies:
                     break
             pending = len(waiting)
             require(0 < pending < len(sockets), f"slow-body fixture did not hold and shed requests: {pending}")
-            if expected_write_slots is not None:
-                require(pending == expected_write_slots, f"held {pending} writes, expected {expected_write_slots}")
+            if expected_held_bodies is not None:
+                require(pending == expected_held_bodies, f"held {pending} bodies, expected {expected_held_bodies}")
             def read_one(i):
                 conn = client.edge.connection()
                 conn.timeout = max(.5, min(2, deadline - time.perf_counter()))
@@ -661,7 +661,7 @@ def slow_case(client, bootstrap, pid, expected_write_slots=None, partial=None, r
                 finally:
                     conn.close()
             reads_start = time.perf_counter()
-            # Stay inside the current read class while its write class is full.
+            # Stay inside the read class while slow bodies are held.
             with ThreadPoolExecutor(32) as pool:
                 outcomes = list(pool.map(read_one, range(64)))
             reads_wall = time.perf_counter() - reads_start
@@ -690,7 +690,7 @@ def slow_case(client, bootstrap, pid, expected_write_slots=None, partial=None, r
         require(result["readiness"] == 200, "readiness failed under slow writers")
         require(result["successful"] > 0, "slow writers starved all reads")
         require(all(row["status"] in (200, 503) for row in rows), "unexpected read result under slow writers")
-        if expected_write_slots is not None:
+        if expected_held_bodies is not None:
             require(result["successful"] == len(rows), "slow writers consumed reserved read capacity")
     finally:
         for sock in sockets:
@@ -757,7 +757,7 @@ def spawn(binary, env, events, generation):
 
 
 def trial(binary, after, container, endpoint, directory, bootstrap, port, number, scenario, workers, count, template,
-          expected_write_slots=None, record=None, checkpoint=lambda: None, arrival_rate=None,
+          expected_held_bodies=None, record=None, checkpoint=lambda: None, arrival_rate=None,
           stable_statistics=False, seed_claims=64, read_limit=200):
     record = {} if record is None else record
     events = ServerEvents()
@@ -847,7 +847,7 @@ def trial(binary, after, container, endpoint, directory, bootstrap, port, number
             safe_checkpoint(checkpoint)
             if scenario == "slow-body":
                 enter("timed-load")
-                record.update(slow_case(demo, bootstrap, processes[-1].pid, expected_write_slots, record, read_limit))
+                record.update(slow_case(demo, bootstrap, processes[-1].pid, expected_held_bodies, record, read_limit))
                 writes = 0
             else:
                 clients = [client("demo_credential") for _ in range(workers)]
@@ -902,7 +902,8 @@ def parser():
     p.add_argument("--before")
     p.add_argument("--after")
     p.add_argument("--candidate", help="validate one build; mutually exclusive with --before/--after")
-    p.add_argument("--write-slots", type=int, default=32, help="expected held writes in candidate slow-body check")
+    p.add_argument("--held-bodies", type=int, default=64,
+                   help="expected request bodies of one client held in candidate slow-body check")
     p.add_argument("--output", type=Path)
     p.add_argument("--requests", type=int, default=1000)
     p.add_argument("--arrival-rate", type=float,
@@ -1116,7 +1117,7 @@ def main():
     after = args.candidate or args.after
     for binary in binaries.values():
         require(binary and Path(binary).is_absolute() and os.access(binary, os.X_OK), "absolute executable binaries required")
-    require(0 < args.write_slots < 520, "--write-slots must be between 1 and 519")
+    require(0 < args.held_bodies < 520, "--held-bodies must be between 1 and 519")
     workers = [int(v) for v in args.workers.split(",")]
     if args.smoke:
         args.requests, args.repetitions = 64, 1
@@ -1144,7 +1145,7 @@ def main():
                            "goodput": "HTTP 200 / wall seconds including worker completion",
                            "mix": "even index read, odd index write; equal-size write bodies",
                            "slow_body": "520 headers-only POSTs, Content-Length 4096; 64 GETs over 32 workers; <25s",
-                           "expected_write_slots": args.write_slots if args.candidate else None,
+                           "expected_held_bodies": args.held_bodies if args.candidate else None,
                            "order": "single candidate" if args.candidate else "AB,BA alternating per scenario/concurrency",
                            "arrival_rate_per_second": args.arrival_rate,
                            "statistics": ("ANALYZE after seeds; autovacuum disabled on disposable server"
@@ -1181,7 +1182,7 @@ def main():
                         checkpoint()
                         trial(binaries[variant], after, container, endpoint, directory, bootstrap, port,
                               record["trial"], scenario, concurrency, args.requests, template,
-                              args.write_slots if args.candidate else None, record, checkpoint,
+                              args.held_bodies if args.candidate else None, record, checkpoint,
                               args.arrival_rate, args.stable_statistics, args.seed_claims, args.read_limit)
                         record["complete"] = True
                         checkpoint()
