@@ -62,6 +62,7 @@ Products are told this before they join. A fact already sent as staying in its o
 - **Decided on 2026-12-24:** a product can still correct its own disputed record. The correction is stored, but the record that replaces the disputed one does not count, and is reported as left out, until the dispute ends.
 - **Not settled:** today a product can also withdraw its own disputed record, and another member can revoke or erase one. The decision does not say whether they stay.
 - **Today:** a disputed record stops counting at once and the opinion reports the number left out. A new appeal is refused, and so is entering a record again that was withdrawn while disputed. A corrected record follows the rule above. The person cannot take back their dispute and there is no reviewer, so nobody can end a dispute yet. There is no limit and no deadline. A person can contest a typed claim from their page, but not an evidence record. This decision does not close the existing typed-claim action.
+- **Decided on 2026-12-24:** filing by the person and taking back their own dispute are built together, once the reviewer is named, because both need the same proof of who the person is. Until then a dispute filed by mistake stays open. A product never gets a way to withdraw a dispute, because it could then silence a person.
 
 ## 5. Leaving erases, and coming back needs consent
 
@@ -88,6 +89,7 @@ Products are told this before they join. A fact already sent as staying in its o
 
 1. The law on erasure and retention is checked.
 2. The owner names the independent reviewer.
+3. A person can dispute a fact and take back their own dispute.
 
 ## Two follow-ups, approved 2026-12-24 under the owner's delegation
 
