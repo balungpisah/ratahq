@@ -2047,4 +2047,166 @@ mod tests {
             );
         }
     }
+
+    /// The declared person is merged into alice by mistake and split off again.
+    fn separated() -> (IdentityRegister, SubjectId, MembershipId, String) {
+        let (mut h, declared) = with_declared();
+        core_member(&mut h, "alice", "sub-alice");
+        core_member(&mut h, "dana", "sub-dana");
+        let shown = enrol_codes(&mut h, "sub-declared", 23).remove(0);
+        let holder = h.membership(&declared).unwrap().subject.clone();
+        merge_into(&mut h, "case-merge", "alice", holder.as_str(), None);
+        let after = repair(&h, true);
+        let restored = after
+            .pair_reserving_membership(&holder, &application(APP_A))
+            .unwrap()
+            .membership_id
+            .clone();
+        assert_ne!(restored, declared);
+        (after, holder, restored, shown)
+    }
+
+    #[test]
+    fn nothing_an_application_does_gives_a_separated_person_control() {
+        let (mut register, holder, restored, shown) = separated();
+        assert_eq!(
+            register.person(&holder).unwrap().control,
+            crate::person::ControlState::Uncontrolled
+        );
+        assert!(!register.provider_principal_bound(&fresh_login(&register, APP_A, "sub-declared")));
+        register
+            .issue_invitation(&provisioner(), &restored, &secret(4), tokens::NOW)
+            .unwrap();
+        // The second pass starts from the stored rows.
+        for _ in 0..2 {
+            let before = register.clone();
+            for sub in ["sub-declared", "sub-stranger"] {
+                let login = fresh_login(&register, APP_A, sub);
+                assert!(matches!(
+                    register
+                        .redeem_invitation(&secret(4).expose_once(), login, tokens::NOW)
+                        .unwrap_err(),
+                    IdentityError::ControlNotCurrent {
+                        control: "uncontrolled",
+                        ..
+                    }
+                ));
+            }
+            assert!(
+                register
+                    .begin_recovery_with_code(&shown, tokens::NOW)
+                    .is_err()
+            );
+            assert!(matches!(
+                register.begin_recovery_as(&holder).unwrap_err(),
+                IdentityError::RecoveryRefused { .. }
+            ));
+            assert_whole_state_eq(&register, &before);
+            register = rows_roundtrip(&register);
+        }
+    }
+
+    #[test]
+    fn nobody_claims_the_membership_of_a_separated_person() {
+        let (mut register, holder, restored, _) = separated();
+        // The second pass starts from the stored rows.
+        for _ in 0..2 {
+            let before = register.clone();
+            // The declaration came back with the relation, so only its state holds a claim off.
+            assert_eq!(
+                register.membership_claim_state(&restored),
+                Some(crate::domain::MembershipClaimState::Unclaimed)
+            );
+            // Enrolling the declared name again finds the same membership and opens no other.
+            let name = ApplicationUserId::new("declared-other").unwrap();
+            assert_eq!(
+                register
+                    .account_membership(&application(APP_A), &name)
+                    .unwrap()
+                    .membership_id,
+                restored
+            );
+            assert!(matches!(
+                register
+                    .enrol_application_account(
+                        &capability(EnrolmentOrigin::Workload),
+                        name,
+                        subject("enr-3123456789abcdef0123456789abcdef"),
+                        epoch("epoch-again"),
+                    )
+                    .unwrap_err(),
+                IdentityError::BindingKeyReserved { .. }
+            ));
+            assert!(matches!(
+                register
+                    .transition_membership(
+                        &provisioner(),
+                        &restored,
+                        MembershipTransition::Activate,
+                        "provisioning-activated",
+                    )
+                    .unwrap_err(),
+                IdentityError::ControlNotCurrent { .. }
+            ));
+            for sub in ["sub-alice", "sub-dana"] {
+                let cap = register
+                    .login_session_capability(fresh_login(&register, APP_B, sub), tokens::NOW)
+                    .unwrap();
+                assert!(matches!(
+                    register
+                        .claim_unclaimed_membership(&cap, &restored, "ceremony-002", tokens::NOW)
+                        .unwrap_err(),
+                    IdentityError::SubjectCapabilityRefused {
+                        reason: "target membership is not active"
+                    }
+                ));
+            }
+            assert_whole_state_eq(&register, &before);
+            assert_eq!(register.membership(&restored).unwrap().subject, holder);
+            register = rows_roundtrip(&register);
+        }
+    }
+
+    #[test]
+    fn a_merge_an_earlier_version_split_loads_and_stays_as_it_is() {
+        let (mut h, declared) = with_declared();
+        let moved = merge_into_declared(&mut h, &declared, APP_A, true).unwrap();
+        let added = link(&mut h, "sub-other", "sub-linked");
+        // An earlier version revoked the moved sign-in alone and recorded nothing.
+        let unlinked = restore_patched(&h, |snapshot| {
+            snapshot["bindings"][added.as_str()]
+                .as_object_mut()
+                .unwrap()
+                .remove("added_through")
+                .unwrap();
+        });
+        let split = without_records(&repair(&unlinked, true));
+        let mut loaded = rows_roundtrip(&split);
+        assert_whole_state_eq(&loaded, &split);
+        let state = |id: &BindingId| loaded.binding(id).unwrap().state;
+        assert_eq!(state(&moved), BindingState::Revoked);
+        assert_eq!(state(&added), BindingState::Active);
+
+        let merge = loaded.merge_record(&case("case-merge")).unwrap();
+        assert_eq!(merge.split_repaired_by, Some(case("case-split")));
+        let assignments = merge
+            .memberships
+            .iter()
+            .map(|merged| (merged.origin_membership.clone(), SplitAssignment::Ambiguous))
+            .collect();
+        assert!(matches!(
+            loaded
+                .split_merge(
+                    &adjudicator(),
+                    SplitAuthorization {
+                        case: case("case-again"),
+                        merge_case: case("case-merge"),
+                        assignments,
+                    },
+                )
+                .unwrap_err(),
+            IdentityError::MergeCaseRefused { .. }
+        ));
+        assert_whole_state_eq(&loaded, &split);
+    }
 }
