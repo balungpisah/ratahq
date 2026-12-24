@@ -241,6 +241,11 @@ pub struct ClaimRecord {
 }
 
 impl MembershipRecord {
+    /// Whether a list replay began this departure, even after it was closed.
+    pub fn departure_was_replayed(&self) -> bool {
+        self.departure_replayed
+    }
+
     /// Every subject this membership ever had, the present one first.
     pub fn subjects(&self) -> impl Iterator<Item = &SubjectId> {
         std::iter::once(&self.subject)
