@@ -182,7 +182,12 @@ export function MeApp() {
   const [consentRevision, setConsentRevision] = useState(0);
   const [bindings, setBindings] = useState<SubjectBinding[]>([]);
   // Only a session signed in to RataHQ itself has passkeys; for any other this stays null.
-  const [passkeys, setPasskeys] = useState<SubjectPasskey[] | null>(null);
+  const [passkeyList, setPasskeyList] = useState<{
+    passkeys: SubjectPasskey[];
+    replacement_after_recovery: boolean;
+  } | null>(null);
+  const passkeys = passkeyList?.passkeys ?? null;
+  const replaceAfterRecovery = passkeyList?.replacement_after_recovery === true && passkeys?.length === 0;
   const [passkeysUnread, setPasskeysUnread] = useState(false);
   const [generatedCodes, setGeneratedCodes] = useState<string[]>([]);
 
@@ -240,10 +245,10 @@ export function MeApp() {
     const readsRecord = ordinary || s?.class === "rights-recovery";
     // The session appears together with its passkeys: they decide how it confirms an action.
     const passkeyRes = ordinary
-      ? await apiFetch<{ passkeys: SubjectPasskey[] }>("/api/v1/subject/passkeys")
+      ? await apiFetch<NonNullable<typeof passkeyList>>("/api/v1/subject/passkeys")
       : null;
     setSession(s);
-    setPasskeys(passkeyRes?.data?.passkeys ?? null);
+    setPasskeyList(passkeyRes?.ok ? passkeyRes.data ?? null : null);
     // A refusal means the session has none; any other failure leaves that open.
     setPasskeysUnread(!!passkeyRes && (passkeyRes.networkError || passkeyRes.status >= 500));
     if (!readsRecord) {
@@ -607,6 +612,15 @@ export function MeApp() {
   const finalCount = allClaims.filter((c) => c.finalized).length;
   const disputedCount = allClaims.filter((c) => c.state.toLowerCase() === "disputed").length;
 
+  const passkeyPanel = passkeys ? (
+    <PasskeysPanel
+      passkeys={passkeys}
+      replaceAfterRecovery={replaceAfterRecovery}
+      confirmedFor={steppedUpFor}
+      requests={passkeyRequests}
+    />
+  ) : null;
+
   return (
     <div className="app-shell">
       <header className="surface-header">
@@ -788,6 +802,7 @@ export function MeApp() {
           </section>
         )}
 
+        {replaceAfterRecovery ? passkeyPanel : null}
         <Tabs defaultValue="record">
           <TabsList aria-label="Personal ledger sections">
             <TabsTab value="record">My Record</TabsTab>
@@ -988,13 +1003,7 @@ export function MeApp() {
                 Your passkeys could not be read. Reload the page and try again.
               </p>
             ) : null}
-            {passkeys ? (
-              <PasskeysPanel
-                passkeys={passkeys}
-                confirmedFor={steppedUpFor}
-                requests={passkeyRequests}
-              />
-            ) : null}
+            {replaceAfterRecovery ? null : passkeyPanel}
           </TabsPanel>
 
           <TabsPanel value="grants" className="stack-md">

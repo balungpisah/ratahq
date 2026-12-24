@@ -364,7 +364,7 @@ impl IdentityRegister {
         }
         // Passkeys stay with the person they were added for. A merge can neither move them nor
         // end them without the person.
-        if self.passkeys.contains_key(&duplicate) {
+        if self.has_passkeys(&duplicate) {
             return Err(IdentityError::MergeCaseRefused {
                 case: case.to_string(),
                 detail: "cannot run while the duplicate person has passkeys".to_owned(),
@@ -1497,8 +1497,9 @@ impl IdentityRegister {
     }
 
     /// End the passkeys added through a sign-in in `access`, whoever's they are. Every passkey
-    /// records its sign-in, so one added through a person's own stays. The caller's journal
-    /// entry covers them.
+    /// records its sign-in, so one added through a person's own stays. Where this ends the
+    /// replacement after a recovery, or a key that descends from it, and leaves no usable one,
+    /// the person may add a replacement again. The caller's journal entry covers them.
     fn end_split_passkeys(&mut self, access: &SplitAccess, now: u64) {
         let ended = |key: &crate::passkey::PasskeyRecord| access.contains(Some(&key.added_through));
         let people: Vec<SubjectId> = self
@@ -1512,10 +1513,14 @@ impl IdentityRegister {
                 continue;
             };
             self.indexes.forget_passkeys(&set);
+            let ends_replacement = set
+                .passkeys
+                .values()
+                .any(|key| key.replaces_after_recovery && key.is_live(now) && ended(key));
             // Never revive expired credentials.
             set.passkeys
                 .retain(|_, key| !ended(key) && key.is_live(now));
-            if set.passkeys.is_empty() {
+            if set.passkeys.is_empty() && !ends_replacement {
                 continue;
             }
             // Keep a last usable key when the removal request relied on a now-ended

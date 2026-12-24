@@ -22,7 +22,36 @@ fn refused<T>(refusal: PasskeyRefusal) -> Result<T, IdentityError> {
     Err(IdentityError::PasskeyRefused { refusal })
 }
 
+pub(super) enum PasskeyEnd<'a> {
+    Departure(&'a str),
+    Recovery,
+}
+
 impl IdentityRegister {
+    pub(super) fn has_passkeys(&self, subject: &SubjectId) -> bool {
+        self.passkeys
+            .get(subject)
+            .is_some_and(|set| !set.passkeys.is_empty())
+    }
+
+    /// An empty set preserves a pending replacement after recovery. A first enrolment
+    /// has no set, and a pending removal still has a credential.
+    pub fn replacement_after_recovery(&self, cap: &SubjectCapability) -> bool {
+        self.is_ratahq_core_session(cap) && self.awaits_replacement(cap)
+    }
+
+    pub(super) fn awaits_replacement(&self, cap: &SubjectCapability) -> bool {
+        cap.class == SubjectSessionClass::Ordinary
+            && cap
+                .relation
+                .as_ref()
+                .is_some_and(|relation| self.is_ratahq_application(&relation.application))
+            && self
+                .passkeys
+                .get(&cap.subject)
+                .is_some_and(|set| set.passkeys.is_empty())
+    }
+
     fn require_core_session(
         &self,
         cap: &SubjectCapability,
@@ -116,6 +145,9 @@ impl IdentityRegister {
         action: StepUpAction,
         now: u64,
     ) -> Result<(), IdentityError> {
+        if self.awaits_replacement(cap) {
+            self.require_core_session(cap, action.as_token())?;
+        }
         match action {
             StepUpAction::Leave
             | StepUpAction::Link
@@ -135,6 +167,7 @@ impl IdentityRegister {
         self.require_core_session(cap, action.as_token())?;
         match action {
             StepUpAction::CancelPasskeyRemoval => Ok(()),
+            StepUpAction::AddPasskey if self.replacement_after_recovery(cap) => Ok(()),
             StepUpAction::AddPasskey if !self.passkeys.contains_key(&cap.subject) => {
                 if FIRST_PASSKEY_BY_SIGN_IN {
                     Ok(())
@@ -227,7 +260,7 @@ impl IdentityRegister {
 
     /// Whether the capability may add a passkey now: a fresh `add-passkey` step-up made with
     /// one of the person's own passkeys. The first passkey has none to confirm it, so it needs
-    /// `first_by_sign_in`.
+    /// `first_by_sign_in`. An empty set permits one replacement by sign-in.
     fn require_passkey_addition(
         &self,
         cap: &SubjectCapability,
@@ -243,6 +276,13 @@ impl IdentityRegister {
                 refused(PasskeyRefusal::FirstPasskey)
             };
         };
+        if set.passkeys.is_empty()
+            && cap.step_up.recorded().is_some_and(|proof| {
+                proof.passkey.is_none() && self.step_up_counts(cap, proof, now)
+            })
+        {
+            return Ok(Some(set));
+        }
         let ordinal = cap
             .step_up
             .passkey()
@@ -302,6 +342,16 @@ impl IdentityRegister {
                 return refused(PasskeyRefusal::Name);
             }
             let user_handle = hex::encode(new.user_handle());
+            // The confirming key may be retired before a later split.
+            // Carry its recovery origin along the chain of devices.
+            let replaces_after_recovery = set.is_some_and(|set| {
+                set.passkeys.is_empty()
+                    || cap
+                        .step_up
+                        .passkey()
+                        .and_then(|ordinal| set.passkeys.get(&ordinal))
+                        .is_some_and(|key| key.replaces_after_recovery)
+            });
             let mut set = set.cloned().unwrap_or_else(|| PasskeySet {
                 user_handle: user_handle.clone(),
                 next_ordinal: 1,
@@ -330,6 +380,7 @@ impl IdentityRegister {
             set.passkeys.insert(
                 ordinal,
                 PasskeyRecord {
+                    replaces_after_recovery,
                     added_through: cap.binding().cloned().ok_or(
                         IdentityError::SubjectMismatch {
                             action: "add-passkey",
@@ -469,10 +520,46 @@ impl IdentityRegister {
         }
     }
 
+    /// Follow only current merges. An earlier split may have returned a
+    /// duplicate's pending replacement to a separate account.
+    fn merged_replacements(&self, subject: &SubjectId) -> Vec<SubjectId> {
+        let mut pending = vec![subject.clone()];
+        let mut seen = BTreeSet::from([subject.clone()]);
+        let mut replacements = Vec::new();
+        while let Some(owner) = pending.pop() {
+            for case in self.indexes.merges_into(&owner) {
+                let Some(merge) = self.merges.get(case) else {
+                    continue;
+                };
+                // On restore the list ends rebound access before adjudicators
+                // repeat a split. The departure must already respect that split.
+                if merge.rebound_access_ended || merge.split_repaired_by.is_some() {
+                    continue;
+                }
+                let duplicate = &merge.duplicate;
+                if matches!(self.persons.get(duplicate).map(|p| &p.disposition),
+                    Some(PersonDisposition::Superseded { continuing }) if continuing == &owner)
+                    && seen.insert(duplicate.clone())
+                {
+                    pending.push(duplicate.clone());
+                    if self
+                        .passkeys
+                        .get(duplicate)
+                        .is_some_and(|set| set.passkeys.is_empty())
+                    {
+                        replacements.push(duplicate.clone());
+                    }
+                }
+            }
+        }
+        replacements
+    }
+
     /// A replay of an old departure must leave a returning person's new account alone.
     pub(super) fn has_departing_passkeys(&self, membership: &MembershipRecord) -> bool {
-        self.passkeys.contains_key(&membership.subject)
-            && self.is_ratahq_application(&membership.application)
+        self.is_ratahq_application(&membership.application)
+            && (self.passkeys.contains_key(&membership.subject)
+                || !self.merged_replacements(&membership.subject).is_empty())
             && !self.memberships_of(&membership.subject).any(|other| {
                 other.membership_id != membership.membership_id
                     && other.state.admits_attach_or_restore_binding()
@@ -485,12 +572,27 @@ impl IdentityRegister {
         &mut self,
         cap: &RoleCapability,
         subject: &SubjectId,
-        reason_class: &str,
+        end: PasskeyEnd<'_>,
     ) -> Result<(), IdentityError> {
-        let Some(set) = self.passkeys.remove(subject) else {
+        if matches!(end, PasskeyEnd::Departure(_)) {
+            for duplicate in self.merged_replacements(subject) {
+                self.passkeys.remove(&duplicate);
+            }
+        }
+        let Some(mut set) = self.passkeys.remove(subject) else {
             return Ok(());
         };
         self.indexes.forget_passkeys(&set);
+        let reason_class = match end {
+            PasskeyEnd::Departure(_) if set.passkeys.is_empty() => return Ok(()),
+            PasskeyEnd::Departure(reason) => reason,
+            PasskeyEnd::Recovery => {
+                // Preserve the device handle and never reuse a credential ordinal.
+                set.passkeys.clear();
+                self.passkeys.insert(subject.clone(), set);
+                "recovery-completed"
+            }
+        };
         self.append(
             cap,
             IdentityEventKind::PasskeysEnded,
@@ -589,8 +691,20 @@ mod tests {
         action: StepUpAction,
         now: u64,
     ) -> Result<SubjectCapability, IdentityError> {
+        confirm_through(register, "sub-alice", device, action, now)
+    }
+
+    fn confirm_through(
+        register: &mut RegisterHarness,
+        sub: &str,
+        device: &mut SoftwarePasskey,
+        action: StepUpAction,
+        now: u64,
+    ) -> Result<SubjectCapability, IdentityError> {
         let site = PasskeySite::new(ORIGIN).unwrap();
-        let cap = alice_cap(register);
+        let cap = register
+            .login_session_capability(fresh_login(register, APP_A, sub), NOW)
+            .unwrap();
         let offered = register.passkeys_for(&cap, action, now)?;
         let (options, pending) = site.start_use(&offered).unwrap();
         let answer = device.get(&options);
@@ -630,6 +744,214 @@ mod tests {
             .collect()
     }
 
+    fn recovery_with_passkeys() -> RegisterHarness {
+        let mut register = core_register();
+        let shown = alice_enrols(&mut register, 3);
+        let mut phone = device(1);
+        first(&mut register, &mut phone);
+        second(&mut register, &mut phone, &mut device(2), SETTLED);
+        let code = register
+            .begin_recovery_with_code(&shown[0], RECOVERY_BEGUN_AT)
+            .unwrap();
+        assert_eq!(code.class(), SubjectSessionClass::RightsRecovery);
+        assert!(register.passkey_addition(&code, SETTLED).is_err());
+        register
+    }
+
+    #[test]
+    fn only_a_completed_recovery_ends_passkeys_and_allows_one_replacement() {
+        let mut register = recovery_with_passkeys();
+        let alice = subject("alice");
+        let before = register.passkeys.get(&alice).unwrap().clone();
+        assert_eq!(before.passkeys.len(), 2);
+        assert!(
+            register
+                .complete_recovery(&adjudicator(), &alice, AFTER_QUARANTINE - 1)
+                .is_err()
+        );
+        assert_eq!(register.passkeys.get(&alice), Some(&before));
+        let mut contested = rows_roundtrip(&register);
+        let login = contested
+            .login_session_capability(fresh_login(&contested, APP_A, "sub-alice"), NOW)
+            .unwrap();
+        contested
+            .contest_recovery(&login, RECOVERY_BEGUN_AT + 1)
+            .unwrap();
+        assert!(
+            contested
+                .complete_recovery(&adjudicator(), &alice, AFTER_QUARANTINE)
+                .is_err()
+        );
+        assert_eq!(contested.passkeys.get(&alice), Some(&before));
+        register
+            .complete_recovery(&adjudicator(), &alice, AFTER_QUARANTINE)
+            .unwrap();
+        register.register = rows_roundtrip(&register);
+        let empty = register.passkeys.get(&alice).unwrap();
+        assert!(empty.passkeys.is_empty());
+        assert_eq!(empty.next_ordinal, before.next_ordinal);
+        for key in before.passkeys.values() {
+            assert!(
+                register
+                    .indexes
+                    .passkey_holder(&key.credential_id)
+                    .is_none()
+            );
+        }
+        assert_eq!(
+            register
+                .events()
+                .iter()
+                .filter(|e| matches!(e.kind, IdentityEventKind::PasskeysEnded))
+                .count(),
+            1
+        );
+        for action in [
+            StepUpAction::Leave,
+            StepUpAction::Link,
+            StepUpAction::Unlink,
+            StepUpAction::RecoveryCodes,
+            StepUpAction::CreateGrant,
+            StepUpAction::AddPasskey,
+        ] {
+            register
+                .check_sign_in_confirms(&alice_cap(&register), action, NOW)
+                .unwrap();
+            alice_stepped_up(&register, action);
+        }
+        let add = alice_stepped_up(&register, StepUpAction::AddPasskey);
+        assert!(
+            register
+                .passkey_addition(&alice_cap(&register), NOW)
+                .is_err()
+        );
+        assert_eq!(
+            register.passkey_addition(&add, NOW).unwrap().user_handle,
+            Some(HANDLE)
+        );
+        assert!(
+            register
+                .passkey_addition(&add, NOW + crate::subject::STEP_UP_MAX_AGE_SECONDS + 1)
+                .is_err()
+        );
+        let mut replacement = device(3);
+        assert_eq!(
+            register.add_passkey_when(
+                false,
+                &add,
+                &new_passkey(&mut replacement, HANDLE),
+                "replacement",
+                NOW
+            ),
+            Ok(3)
+        );
+        assert!(register.passkey_addition(&add, NOW).is_err());
+        assert!(
+            register
+                .check_sign_in_confirms(&alice_cap(&register), StepUpAction::AddPasskey, NOW)
+                .is_err()
+        );
+        assert_eq!(
+            second(&mut register, &mut replacement, &mut device(4), SETTLED),
+            4
+        );
+    }
+
+    #[test]
+    fn a_recovery_without_passkeys_does_not_authorize_first_enrolment() {
+        let mut register = core_register();
+        let shown = alice_enrols(&mut register, 3);
+        register
+            .begin_recovery_with_code(&shown[0], RECOVERY_BEGUN_AT)
+            .unwrap();
+        register
+            .complete_recovery(&adjudicator(), &subject("alice"), AFTER_QUARANTINE)
+            .unwrap();
+        let add = alice_stepped_up(&register, StepUpAction::AddPasskey);
+        assert!(!register.replacement_after_recovery(&add));
+        assert_eq!(
+            refusal(register.require_passkey_addition(&add, false, NOW)),
+            PasskeyRefusal::FirstPasskey
+        );
+        if !FIRST_PASSKEY_BY_SIGN_IN {
+            assert_eq!(
+                refusal(register.check_sign_in_confirms(&add, StepUpAction::AddPasskey, NOW)),
+                PasskeyRefusal::FirstPasskey
+            );
+        }
+        assert!(
+            !register
+                .events()
+                .iter()
+                .any(|e| matches!(e.kind, IdentityEventKind::PasskeysEnded))
+        );
+    }
+
+    #[test]
+    fn a_recovered_set_stays_with_its_person_across_merge_and_split_and_ends_on_leave() {
+        let mut register = recovery_with_passkeys();
+        let alice = subject("alice");
+        register
+            .complete_recovery(&adjudicator(), &alice, AFTER_QUARANTINE)
+            .unwrap();
+        let mut leaving = rows_roundtrip(&register);
+        let leave = alice_stepped_up(&leaving, StepUpAction::Leave);
+        leaving
+            .leave_application(&leave, &alice, &application(APP_A))
+            .unwrap();
+        assert!(!rows_roundtrip(&leaving).passkeys.contains_key(&alice));
+
+        settled_person(&mut register, "carol", APP_B, "user-carol");
+        register
+            .open_resolution_case(
+                &adjudicator(),
+                &alice,
+                case("case-merge"),
+                DuplicateRiskDecision::SuspectedDuplicate,
+                "identity-resolution-case-opened",
+            )
+            .unwrap();
+        let record = register
+            .merge_persons(
+                &adjudicator(),
+                MergeAuthorization {
+                    case: case("case-merge"),
+                    continuing: subject("carol"),
+                    duplicate: alice.clone(),
+                    rebind: BTreeSet::new(),
+                },
+            )
+            .unwrap();
+        register.register = rows_roundtrip(&register);
+        register
+            .split_merge_at(
+                &adjudicator(),
+                SplitAuthorization {
+                    case: case("case-split"),
+                    merge_case: record.case,
+                    assignments: record
+                        .memberships
+                        .into_iter()
+                        .map(|m| {
+                            (
+                                m.origin_membership,
+                                SplitAssignment::AssignTo {
+                                    subject: alice.clone(),
+                                },
+                            )
+                        })
+                        .collect(),
+                },
+                NOW,
+                None,
+                &BTreeMap::new(),
+            )
+            .unwrap();
+        let after = rows_roundtrip(&register);
+        assert!(after.passkeys.get(&alice).unwrap().passkeys.is_empty());
+        assert!(!after.passkeys.contains_key(&subject("carol")));
+    }
+
     #[test]
     fn a_sign_in_adds_the_first_passkey_only_under_the_test_setting() {
         let mut register = core_register();
@@ -659,20 +981,109 @@ mod tests {
     }
 
     #[test]
-    fn split_ends_only_passkeys_added_through_the_rebound_login() {
-        let mut register = core_register();
+    fn recovery_rule_requires_a_core_session_and_fresh_core_login() {
+        use crate::provider_verify::test_tokens as tokens;
+        let mut register = recovery_with_passkeys();
         let alice = subject("alice");
-        let bob = subject("bob");
+        register
+            .complete_recovery(&adjudicator(), &alice, AFTER_QUARANTINE)
+            .unwrap();
+        let mut route = route_config(APP_A, "application");
+        route.client_id = "application-client".to_owned();
+        route.keys = vec![tokens::ed_pinned("application-key", 22)];
+        register
+            .register_provider_route(&policy(), &tenant_one(), route)
+            .unwrap();
         let login = |register: &IdentityRegister| {
+            let mut claims = tokens::claims("sub-other");
+            claims["aud"] = serde_json::json!("application-client");
             register
-                .login_session_capability(fresh_login(register, APP_A, "sub-bob"), NOW)
+                .verify_provider_login(
+                    &application(APP_A),
+                    &ProviderRouteId::new("application").unwrap(),
+                    &tokens::ed_token(&tokens::ed_header("application-key"), &claims, 22),
+                    &login_expectation(),
+                )
                 .unwrap()
         };
-        let original = login(&register).binding().unwrap().clone();
+        let link = alice_stepped_up(&register, StepUpAction::Link);
+        let other = login(&register);
+        register
+            .link_binding_from_login(&link, &alice, other, NOW)
+            .unwrap();
+        let before = register.register.clone();
+        let session = || {
+            register
+                .login_session_capability(login(&register), NOW)
+                .unwrap()
+        };
+        assert!(!register.is_ratahq_core_session(&session()));
+        for action in [
+            StepUpAction::Leave,
+            StepUpAction::Link,
+            StepUpAction::Unlink,
+            StepUpAction::RecoveryCodes,
+            StepUpAction::CreateGrant,
+            StepUpAction::AddPasskey,
+            StepUpAction::CancelPasskeyRemoval,
+        ] {
+            assert!(matches!(
+                register.check_sign_in_confirms(&session(), action, NOW),
+                Err(IdentityError::SubjectMismatch { .. })
+            ));
+            assert!(!register.step_up_counts(
+                &session(),
+                StepUp {
+                    action,
+                    authenticated_at: NOW,
+                    passkey: None
+                },
+                NOW
+            ));
+            assert!(
+                register
+                    .step_up(session(), login(&register), action, STEP_UP_STARTED, NOW)
+                    .is_err()
+            );
+            assert!(
+                register
+                    .step_up(
+                        session(),
+                        fresh_login(&register, APP_A, "sub-alice"),
+                        action,
+                        STEP_UP_STARTED,
+                        NOW
+                    )
+                    .is_err()
+            );
+            assert!(
+                register
+                    .step_up(
+                        alice_cap(&register),
+                        login(&register),
+                        action,
+                        STEP_UP_STARTED,
+                        NOW
+                    )
+                    .is_err()
+            );
+            alice_stepped_up(&register, action);
+        }
+        assert_whole_state_eq(&before, &register);
+    }
+
+    #[test]
+    fn recovery_rule_departure_erases_the_merged_persons_empty_set() {
+        let mut register = recovery_with_passkeys();
+        let alice = subject("alice");
+        register
+            .complete_recovery(&adjudicator(), &alice, AFTER_QUARANTINE)
+            .unwrap();
+        let bob = subject("bob");
         register
             .open_resolution_case(
                 &adjudicator(),
-                &bob,
+                &alice,
                 case("merge-case"),
                 DuplicateRiskDecision::SuspectedDuplicate,
                 "review",
@@ -683,15 +1094,312 @@ mod tests {
                 &adjudicator(),
                 MergeAuthorization {
                     case: case("merge-case"),
+                    continuing: bob.clone(),
+                    duplicate: alice.clone(),
+                    rebind: BTreeSet::new(),
+                },
+            )
+            .unwrap();
+        let assignments = merge
+            .memberships
+            .into_iter()
+            .map(|entry| {
+                let subject = entry.origin_subject;
+                let assignment = if subject == bob {
+                    SplitAssignment::RemainsWith { subject }
+                } else {
+                    SplitAssignment::AssignTo { subject }
+                };
+                (entry.origin_membership, assignment)
+            })
+            .collect();
+        let split = SplitAuthorization {
+            case: case("split-case"),
+            merge_case: merge.case,
+            assignments,
+        };
+        let leave = |register: &mut IdentityRegister| {
+            let login = || fresh_login(register, APP_A, "sub-bob");
+            let session = register.login_session_capability(login(), NOW).unwrap();
+            let cap = register
+                .step_up(session, login(), StepUpAction::Leave, STEP_UP_STARTED, NOW)
+                .unwrap();
+            register
+                .leave_application(&cap, &bob, &application(APP_A))
+                .unwrap();
+        };
+        let mut separate = rows_roundtrip(&register);
+        separate
+            .split_merge_at(&adjudicator(), split.clone(), NOW, None, &BTreeMap::new())
+            .unwrap();
+        leave(&mut separate);
+        assert!(rows_roundtrip(&separate).passkeys.contains_key(&alice));
+
+        // A backup from before the split loads the listed split fence
+        // before replaying the continuing person's later departure.
+        let mut listed = rows_roundtrip(&register);
+        let membership = listed
+            .pair_reserving_membership(&bob, &application(APP_A))
+            .unwrap()
+            .membership_id
+            .clone();
+        listed
+            .end_listed_split_access(&policy(), &split.merge_case, NOW, &BTreeMap::new())
+            .unwrap();
+        let mut listed = rows_roundtrip(&listed);
+        assert!(
+            listed
+                .reapply_departure(
+                    test_bootstrap(),
+                    crate::domain::ActorRef::new("removals-list").unwrap(),
+                    &membership,
+                    DepartureStage::Left,
+                )
+                .unwrap()
+        );
+        let mut listed = rows_roundtrip(&listed);
+        assert_eq!(listed.passkeys.get(&alice), register.passkeys.get(&alice));
+        listed
+            .split_merge_at(
+                &adjudicator(),
+                split.clone(),
+                NOW,
+                Some(&BTreeMap::new()),
+                &BTreeMap::new(),
+            )
+            .unwrap();
+        assert_eq!(
+            rows_roundtrip(&listed).passkeys.get(&alice),
+            register.passkeys.get(&alice)
+        );
+
+        let mut merged = rows_roundtrip(&register);
+        leave(&mut merged);
+        let mut restored = rows_roundtrip(&merged);
+        assert!(!restored.passkeys.contains_key(&alice));
+        restored
+            .split_merge_at(&adjudicator(), split, NOW, None, &BTreeMap::new())
+            .unwrap();
+        assert!(!rows_roundtrip(&restored).passkeys.contains_key(&alice));
+    }
+
+    fn merge_with_rebound_login(register: &mut RegisterHarness) -> SplitAuthorization {
+        merge_rebinding(register, "bob", "sub-bob")
+    }
+
+    fn merge_rebinding(
+        register: &mut RegisterHarness,
+        person: &str,
+        sub: &str,
+    ) -> SplitAuthorization {
+        let alice = subject("alice");
+        let duplicate = subject(person);
+        let login = |register: &IdentityRegister| {
+            register
+                .login_session_capability(fresh_login(register, APP_A, sub), NOW)
+                .unwrap()
+        };
+        let original = login(register).binding().unwrap().clone();
+        register
+            .open_resolution_case(
+                &adjudicator(),
+                &duplicate,
+                case(&format!("merge-{person}")),
+                DuplicateRiskDecision::SuspectedDuplicate,
+                "review",
+            )
+            .unwrap();
+        let merge = register
+            .merge_persons(
+                &adjudicator(),
+                MergeAuthorization {
+                    case: case(&format!("merge-{person}")),
                     continuing: alice.clone(),
-                    duplicate: bob.clone(),
+                    duplicate,
                     rebind: BTreeSet::from([original]),
                 },
             )
             .unwrap();
+        let assignments = merge
+            .memberships
+            .into_iter()
+            .map(|entry| {
+                let subject = entry.origin_subject;
+                let assignment = if subject == alice {
+                    SplitAssignment::RemainsWith { subject }
+                } else {
+                    SplitAssignment::AssignTo { subject }
+                };
+                (entry.origin_membership, assignment)
+            })
+            .collect();
+        SplitAuthorization {
+            case: case(&format!("split-{person}")),
+            merge_case: merge.case,
+            assignments,
+        }
+    }
+
+    #[test]
+    fn replacement_chain_survives_device_changes_and_splits() {
+        for next_login in ["sub-bob", "sub-carol", "sub-alice"] {
+            let mut register = recovery_with_passkeys();
+            let alice = subject("alice");
+            register
+                .complete_recovery(&adjudicator(), &alice, AFTER_QUARANTINE)
+                .unwrap();
+            let mut splits = vec![merge_with_rebound_login(&mut register)];
+            if next_login == "sub-carol" {
+                login_settled(&mut register, "carol", next_login);
+                splits.push(merge_rebinding(&mut register, "carol", next_login));
+            }
+            let login = || fresh_login(&register, APP_A, "sub-bob");
+            let session = register.login_session_capability(login(), NOW).unwrap();
+            let cap = register
+                .step_up(
+                    session,
+                    login(),
+                    StepUpAction::AddPasskey,
+                    STEP_UP_STARTED,
+                    NOW,
+                )
+                .unwrap();
+            let mut old = device(3);
+            let mut new = device(4);
+            let original = register
+                .add_passkey(&cap, &new_passkey(&mut old, HANDLE), "original", NOW)
+                .unwrap();
+            register.register = rows_roundtrip(&register);
+            let add = confirm_through(
+                &mut register,
+                next_login,
+                &mut old,
+                StepUpAction::AddPasskey,
+                NOW,
+            )
+            .unwrap();
+            let next = register
+                .add_passkey(&add, &new_passkey(&mut new, HANDLE), "next", NOW)
+                .unwrap();
+            let remove = confirm_through(
+                &mut register,
+                next_login,
+                &mut new,
+                StepUpAction::RemovePasskey,
+                SETTLED,
+            )
+            .unwrap();
+            let at = register
+                .request_passkey_removal(&remove, original, SETTLED)
+                .unwrap()
+                .effective_at;
+            assert_eq!(numbers(&register, at), [next]);
+            for listed in [false, true] {
+                let mut restored = rows_roundtrip(&register);
+                for (index, split) in splits.iter().enumerate() {
+                    if listed {
+                        restored
+                            .end_listed_split_access(
+                                &policy(),
+                                &split.merge_case,
+                                at,
+                                &BTreeMap::new(),
+                            )
+                            .unwrap();
+                    } else {
+                        restored
+                            .split_merge_at(
+                                &adjudicator(),
+                                split.clone(),
+                                at,
+                                None,
+                                &BTreeMap::new(),
+                            )
+                            .unwrap();
+                    }
+                    restored = rows_roundtrip(&restored);
+                    let add = alice_stepped_up(&restored, StepUpAction::AddPasskey);
+                    if next_login == "sub-alice" || index + 1 < splits.len() {
+                        assert!(!restored.replacement_after_recovery(&add));
+                        assert!(restored.passkey_addition(&add, NOW).is_err());
+                        assert_eq!(restored.subject_passkeys(&add, at).unwrap()[0].0, next);
+                    } else {
+                        assert!(restored.replacement_after_recovery(&add));
+                        assert_eq!(
+                            restored.add_passkey(
+                                &add,
+                                &new_passkey(&mut device(5), HANDLE),
+                                "replacement",
+                                NOW
+                            ),
+                            Ok(next + 1)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn recovery_rule_split_restores_the_replacement_after_a_rebound_login() {
+        let mut register = recovery_with_passkeys();
+        let alice = subject("alice");
+        register
+            .complete_recovery(&adjudicator(), &alice, AFTER_QUARANTINE)
+            .unwrap();
+        let split = merge_with_rebound_login(&mut register);
+        let login = || fresh_login(&register, APP_A, "sub-bob");
+        let session = register.login_session_capability(login(), NOW).unwrap();
         let cap = register
             .step_up(
-                login(&register),
+                session,
+                login(),
+                StepUpAction::AddPasskey,
+                STEP_UP_STARTED,
+                NOW,
+            )
+            .unwrap();
+        assert_eq!(
+            register.add_passkey(
+                &cap,
+                &new_passkey(&mut device(3), HANDLE),
+                "replacement",
+                NOW
+            ),
+            Ok(3)
+        );
+        for listed in [false, true] {
+            let mut restored = rows_roundtrip(&register);
+            if listed {
+                restored
+                    .end_listed_split_access(&policy(), &split.merge_case, NOW, &BTreeMap::new())
+                    .unwrap();
+            } else {
+                restored
+                    .split_merge_at(&adjudicator(), split.clone(), NOW, None, &BTreeMap::new())
+                    .unwrap();
+            }
+            let mut restored = rows_roundtrip(&restored);
+            let add = alice_stepped_up(&restored, StepUpAction::AddPasskey);
+            assert!(restored.replacement_after_recovery(&add));
+            assert_eq!(
+                restored.add_passkey(&add, &new_passkey(&mut device(4), HANDLE), "new", NOW),
+                Ok(4)
+            );
+            assert!(!rows_roundtrip(&restored).replacement_after_recovery(&add));
+        }
+    }
+
+    #[test]
+    fn split_ends_only_passkeys_added_through_the_rebound_login() {
+        let mut register = core_register();
+        let alice = subject("alice");
+        let split = merge_with_rebound_login(&mut register);
+        let cap = register
+            .step_up(
+                register
+                    .login_session_capability(fresh_login(&register, APP_A, "sub-bob"), NOW)
+                    .unwrap(),
                 fresh_login(&register, APP_A, "sub-bob"),
                 StepUpAction::AddPasskey,
                 STEP_UP_STARTED,
@@ -707,24 +1415,6 @@ mod tests {
         let retained = second(&mut register, &mut phone, &mut laptop, NOW);
         register.register = rows_roundtrip(&register);
         let before = register.passkeys.get(&alice).unwrap().clone();
-        let assignments = merge
-            .memberships
-            .into_iter()
-            .map(|entry| {
-                let subject = entry.origin_subject;
-                let assignment = if subject == alice {
-                    SplitAssignment::RemainsWith { subject }
-                } else {
-                    SplitAssignment::AssignTo { subject }
-                };
-                (entry.origin_membership, assignment)
-            })
-            .collect();
-        let split = SplitAuthorization {
-            case: case("split-case"),
-            merge_case: merge.case,
-            assignments,
-        };
         let cap = confirm(
             &mut register,
             &mut phone,

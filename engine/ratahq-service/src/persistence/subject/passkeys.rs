@@ -64,7 +64,7 @@ impl<S: Store> ReadAuthority<S> {
         }
         identity
             .subject_passkeys(&cap, now)
-            .map(SubjectPasskeysView::new)
+            .map(|keys| SubjectPasskeysView::new(keys, identity.replacement_after_recovery(&cap)))
             .map_err(subject_action_refusal)
     }
 }

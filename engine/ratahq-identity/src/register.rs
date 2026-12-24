@@ -1359,7 +1359,11 @@ impl IdentityRegister {
         let erase = erase && self.has_departing_passkeys(&membership);
         self.require_sequence_headroom(1 + u64::from(erase))?;
         if erase {
-            self.end_passkeys(cap, &membership.subject, reason_class)?;
+            self.end_passkeys(
+                cap,
+                &membership.subject,
+                passkeys::PasskeyEnd::Departure(reason_class),
+            )?;
         }
         let membership_mut = self.memberships.get_mut(membership_id).ok_or_else(|| {
             IdentityError::UnknownMembership {

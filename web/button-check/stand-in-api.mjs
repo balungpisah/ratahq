@@ -23,6 +23,7 @@ export function createStandInApi(contract, meStatic) {
     applicationVersion: 0,
     session: null,
     passkeys: [],
+    replacementAfterRecovery: false,
     confirming: null,
     grants: [],
     revision: 2,
@@ -315,7 +316,10 @@ export function createStandInApi(contract, meStatic) {
       reply.bindings[1].issuer = "https://idp-two.example";
       return reply;
     },
-    listSubjectPasskeys: () => ({ passkeys: state.passkeys }),
+    listSubjectPasskeys: () => ({
+      passkeys: state.passkeys,
+      replacement_after_recovery: state.replacementAfterRecovery,
+    }),
     startSubjectPasskeyConfirmation: ({ body }) => {
       state.confirming = body.action;
       return contract.fixture("subject-passkey-start-response");

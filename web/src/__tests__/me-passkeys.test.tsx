@@ -13,6 +13,7 @@ const PHONE = {
 const LAPTOP = { ...PHONE, passkey: "passkey-2", name: "Laptop", synced: false };
 
 let session: Record<string, unknown>;
+let replacementAfterRecovery: boolean;
 let passkeys: Record<string, unknown>[] | null;
 let writes: Array<{ path: string; body: unknown; csrf: string | null }>;
 let deviceError: string | null;
@@ -53,7 +54,7 @@ function answer(path: string, init?: RequestInit): Response {
       return json(record[after] ?? {});
     }
     if (path === `${SUBJECT}/passkeys`) {
-      return passkeys ? json({ passkeys }) : json({ code: "no-passkeys-here" }, listStatus);
+      return passkeys ? json({ passkeys, replacement_after_recovery: replacementAfterRecovery }) : json({ code: "no-passkeys-here" }, listStatus);
     }
     if (path === `${SUBJECT}/bindings`) {
       const unlink_consequence = "sign-in-method-removed";
@@ -86,6 +87,7 @@ function answer(path: string, init?: RequestInit): Response {
 }
 
 beforeEach(() => {
+  replacementAfterRecovery = false;
   writes = [];
   deviceError = null;
   listStatus = 403;
@@ -133,6 +135,37 @@ async function openTab(name: RegExp) {
 }
 
 describe("Passkeys on the person's page", () => {
+  it("offers a replacement by sign-in only after recovery", async () => {
+    passkeys = [];
+    await openTab(/Memberships/);
+    await screen.findByText(/This account has no passkey/);
+    expect(screen.queryByRole("button", { name: /add a new passkey/i })).toBeNull();
+    cleanup();
+    replacementAfterRecovery = true;
+    await openTab(/Memberships/);
+    await screen.findByText(/old passkeys no longer work/i);
+    const button = screen.getByRole("button", { name: "Sign in to add a new passkey" });
+    button.focus();
+    expect(document.activeElement).toBe(button);
+    fireEvent.click(button);
+    await waitFor(() => expect(paths()).toEqual([`${SUBJECT}/step-up`]));
+    expect(writes[0].body).toMatchObject({ action: "add-passkey" });
+  });
+
+  it("creates the replacement after signing in again", async () => {
+    passkeys = [];
+    replacementAfterRecovery = true;
+    session = { ...session, step_up_action: "add-passkey",
+      step_up_expires_at_unix_seconds: Math.floor(Date.now() / 1000) + 300 };
+    await openTab(/Memberships/);
+    fireEvent.input(await screen.findByLabelText("Name of the new passkey"), {
+      target: { value: "Replacement" },
+    });
+    press("Create passkey");
+    await screen.findByText("Passkey Replacement was added.");
+    expect(paths()).toEqual([`${SUBJECT}/passkeys/start`, `${SUBJECT}/passkeys`]);
+  });
+
   it.each([
     ["remove-passkey", "Remove Laptop", "/removal"],
     ["cancel-passkey-removal", "Keep Laptop", "/removal/cancel"],

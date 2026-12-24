@@ -201,7 +201,11 @@ impl IdentityRegister {
         if transitions.is_empty() && self.departure_is_missing(membership_id, stage) {
             let subject = membership.subject.clone();
             self.require_sequence_headroom(1)?;
-            self.end_passkeys(&cap, &subject, "departure-reapplied")?;
+            self.end_passkeys(
+                &cap,
+                &subject,
+                passkeys::PasskeyEnd::Departure("departure-reapplied"),
+            )?;
             return Ok(true);
         }
         for transition in &transitions {

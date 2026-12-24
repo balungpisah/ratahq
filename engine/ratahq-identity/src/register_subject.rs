@@ -576,6 +576,7 @@ impl IdentityRegister {
     /// provider sign-in only cancels a passkey removal.
     pub fn step_up_counts(&self, cap: &SubjectCapability, step_up: StepUp, now: u64) -> bool {
         step_up_fresh(step_up, step_up.action, now)
+            && (!self.awaits_replacement(cap) || self.is_ratahq_core_session(cap))
             && match step_up.passkey {
                 Some(ordinal) => self.live_passkey(&cap.subject, ordinal, now).is_ok(),
                 None => {
@@ -640,6 +641,9 @@ impl IdentityRegister {
             .sign_in_route
             .as_ref()
             .is_some_and(|session| session.scope.is_ratahq_core());
+        if self.awaits_replacement(&cap) && !self.is_ratahq_core_session(&cap) {
+            return Err(refuse());
+        }
         if core_session && !used.scope.is_ratahq_core() {
             return Err(refuse());
         }

@@ -115,9 +115,12 @@ Set `RATAHQ_API_SUBJECT_ORIGIN` to the https address of the person's page (compo
 `https://$SUBJECT_HOST`). Passkeys belong to that host name, so keep it stable: passkeys made for one
 host do not work on another. Without the setting no passkey can be added or used. The service logs
 `passkey-counter-went-back` with the application when a passkey's use counter goes backwards; that
-use was refused, and the refusal is recorded. A production build adds no first passkey yet. Once
-passkeys are stored, an image from before this feature refuses to start on that data; go back only to
-an image that has it.
+use was refused, and the refusal is recorded. A production build permits one replacement after
+completed recovery. An account that never had a passkey cannot add its first by sign-in. Once
+passkeys are stored, an image without passkey support refuses to start on that data.
+After a replacement passkey has been added, even an image that supports passkeys but
+predates recovery replacements refuses to start on that data. Do not roll back past
+the release that introduced replacement passkeys.
 
 An optional continuity roster declares `tenant_id`, an advancing `roster_version`, and
 `entries` containing `application`, `subject`, `control_group_id`, and `disposition`.
@@ -816,6 +819,23 @@ restored authority. The instance must verify migrations and authority rows befor
 Run deterministic read/retry/conflict/isolation checks, stop it gracefully, restart it, and
 repeat the reads. Any digest, signature, revision, provenance, replay, or authority mismatch
 keeps the restore quarantined.
+
+### Passkeys after account recovery
+
+Only completion by an adjudicator after the waiting period ends the old passkeys.
+Starting recovery, expiry of the code session and an objection leave them intact.
+After completion the person must sign in to RataHQ again to add a replacement.
+
+**Restoring a backup from before completion brings the old passkeys back.**
+The removals list does not replay a recovery. Check recovery records after a
+restore. Repeat the affected recovery, including the waiting period and independent
+review, before relying on the reset. If the restored copy already has a pending
+attempt, review that attempt and complete it only if eligible. Have the person
+sign in again and check the passkey list.
+
+**A backup taken after completion but before replacement restores the empty list.**
+The new passkey will no longer work. The next fresh RataHQ sign-in can confirm
+one replacement again. Ask the person to sign in and register a new passkey.
 
 ### The removals list
 

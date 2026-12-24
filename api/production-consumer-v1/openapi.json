@@ -1585,7 +1585,7 @@
     "/management/identity/persons/{subject}/recovery/complete": {
       "post": {
         "operationId": "completeIdentityRecovery",
-        "description": "Identity adjudicator only. Completes the person's begun recovery: control becomes controlled with new binding epochs. Refused while the 72 h quarantine runs (409 subject-recovery-quarantine-active), when the recovery was contested (409 subject-recovery-contested), or by the adjudicator who recorded the compromise it answers (409 identity-recovery-adjudicator-conflict). It revives no terminal membership, reactivates nothing and resolves no case; a suspended membership needs a separate reactivation.",
+        "description": "Identity adjudicator only. Completes the person's begun recovery: control becomes controlled with new binding epochs. Completion ends all old passkeys, including pending removals. A fresh RataHQ sign-in may confirm one replacement if the account had passkeys. Refused while the 72 h quarantine runs (409 subject-recovery-quarantine-active), when the recovery was contested (409 subject-recovery-contested), or by the adjudicator who recorded the compromise it answers (409 identity-recovery-adjudicator-conflict). It revives no terminal membership, reactivates nothing and resolves no case; a suspended membership needs a separate reactivation.",
         "security": [
           {
             "workloadBearer": []
@@ -2587,7 +2587,7 @@
     "/subject/step-up": {
       "post": {
         "operationId": "beginSubjectStepUp",
-        "description": "Begin a forced re-authentication for exactly one action (leave, link, unlink, recovery-codes, create-grant or cancel-passkey-removal; close-departure is covered by leave), bound to the caller's live session: prompt=login and max_age=0, and the ID token's auth_time must be present and no earlier than this start. The callback rotates the session; the step-up is single use (the action it authorises consumes it) and expires after 300 s. A session signed in to RataHQ itself can also step up for cancel-passkey-removal; the other passkey actions are confirmed with a passkey. Once a RataHQ account has a passkey, so are leave, link, unlink, recovery-codes and create-grant (422 passkey-refused here). An ordinary session otherwise steps up for any other action, a departure session only for leave, a rights-recovery session never (403 subject-session-class-insufficient).",
+        "description": "Begin a forced re-authentication for exactly one action (leave, link, unlink, recovery-codes, create-grant, add-passkey or cancel-passkey-removal; close-departure is covered by leave), bound to the caller's live session: prompt=login and max_age=0, and the ID token's auth_time must be present and no earlier than this start. The callback rotates the session; the step-up is single use (the action it authorises consumes it) and expires after 300 s. A session signed in to RataHQ itself can step up for cancel-passkey-removal or, when replacement_after_recovery is true, add-passkey. Other passkey actions require a passkey. Once a RataHQ account has a passkey, so are leave, link, unlink, recovery-codes and create-grant (422 passkey-refused here). An ordinary session otherwise steps up for any other action, a departure session only for leave, a rights-recovery session never (403 subject-session-class-insufficient).",
         "security": [
           {
             "subjectSession": []
@@ -3062,7 +3062,7 @@
     "/subject/passkeys": {
       "get": {
         "operationId": "listSubjectPasskeys",
-        "description": "The passkeys of the person's RataHQ account that still work. Only an ordinary session signed in to RataHQ itself has them; any other is 403 subject-session-class-insufficient.",
+        "description": "The passkeys of the person's RataHQ account that still work and whether recovery permits one replacement by sign-in. Only an ordinary session signed in to RataHQ itself has them; any other is 403 subject-session-class-insufficient.",
         "security": [
           {
             "subjectSession": []
@@ -3166,7 +3166,7 @@
     "/subject/passkeys/start": {
       "post": {
         "operationId": "startSubjectPasskeyAddition",
-        "description": "Start adding a passkey. Needs a fresh add-passkey step-up made with an existing passkey of the account. The first passkey is added when the account is created, not here (422 passkey-refused).",
+        "description": "Start adding a passkey. Needs a fresh add-passkey step-up with an existing passkey or, when replacement_after_recovery is true, a fresh RataHQ sign-in. An account that never had a passkey cannot add its first here (422 passkey-refused).",
         "security": [
           {
             "subjectSession": []
