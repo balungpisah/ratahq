@@ -4631,7 +4631,7 @@ async fn a_suspended_applications_access_can_be_renewed_before_it_ends() {
     let ends_at = NOW + 365 * DAY;
     assert_eq!(renewed.result.access_ends_at_unix_seconds, Some(ends_at));
     let after = row(&service);
-    assert_eq!(after.access_ends_at_unix_seconds, Some(ends_at));
+    assert_eq!(after.access_ends_at_unix_seconds, ends_at);
     assert!(!after.renewal_due);
     assert_eq!(
         after.application_state,
