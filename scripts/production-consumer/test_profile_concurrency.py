@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import unittest
 
 SPEC = importlib.util.spec_from_file_location("profile_concurrency", Path(__file__).with_name("profile-concurrency.py"))
@@ -13,6 +14,14 @@ SPEC.loader.exec_module(P)
 
 
 class CollectorTests(unittest.TestCase):
+    def test_cpu_quota_can_be_absent_without_implying_unlimited_cpu(self):
+        with tempfile.TemporaryDirectory() as directory:
+            quota = Path(directory) / "cpu.max"
+            self.assertIsNone(P.optional_cgroup_value(quota))
+            for value in ("max 100000", "200000 100000"):
+                quota.write_text(value + "\n")
+                self.assertEqual(P.optional_cgroup_value(quota), value)
+
     def test_passport_compute_keeps_only_fixed_phases(self):
         collector = P.ProfileEvents()
         value = {"event": "write-profile", "kind": "passport-compute", "unix_seconds": 1,
