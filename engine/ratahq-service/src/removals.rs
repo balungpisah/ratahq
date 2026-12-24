@@ -38,7 +38,7 @@ use ratahq_engine::{OperatorPrincipal, SubjectId};
 use ratahq_identity::domain::MembershipId;
 use ratahq_identity::{
     DepartureStage, IdentityRegister, MembershipRecord, MergeMembershipOutcome, MergeRecord,
-    MergedMembership,
+    MergedMembership, SplitDepartureEvidence,
 };
 use ratahq_tenancy::domain::TenantId;
 use serde::{Deserialize, Serialize};
@@ -149,10 +149,8 @@ impl Removal {
 }
 
 /// Rebuilt at settlement from authenticated entries for outstanding repairs.
-/// Merge id, original relation, then the people who left that relation.
-/// An empty set marks an entry with no independent witness. An absent key
-/// means that no applicable departure reached the relation.
-pub(crate) type SplitDepartures = BTreeMap<String, BTreeMap<MembershipId, BTreeSet<SubjectId>>>;
+/// Keyed by merge id and then by the original relation.
+pub(crate) type SplitDepartures = BTreeMap<String, BTreeMap<MembershipId, SplitDepartureEvidence>>;
 
 /// The open list. Appends are serialized here and, between processes, by a lock on the file.
 #[derive(Debug)]
@@ -395,20 +393,14 @@ impl RemovalsList {
             &merge.continuing,
             &entry.origin_subject,
         );
-        self.split_departures
+        let evidence = self
+            .split_departures
             .entry(merge.merge_id.clone())
             .or_default()
             .entry(entry.origin_membership.clone())
-            .and_modify(|known| {
-                // One unresolved departure requires adjudication,
-                // regardless of the order of subsequent entries.
-                if owners.is_empty() {
-                    known.clear();
-                } else if !known.is_empty() {
-                    known.extend(owners.iter().cloned());
-                }
-            })
-            .or_insert(owners);
+            .or_default();
+        evidence.undecided |= owners.is_empty();
+        evidence.owners.extend(owners);
     }
 
     /// Claims retain the declaring subject alongside the claimant. A later

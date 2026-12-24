@@ -235,7 +235,7 @@ pub use register::{
     CeremonyBranch, CeremonyRecord, CreateOrBindRequest, DepartureStage, DuplicateRiskDecision,
     Events, IDENTITY_COLLECTIONS, IdentityRegister, MergeAuthorization, MergeBindingOutcome,
     MergeMembershipOutcome, MergeRecord, MergedBinding, MergedMembership, RegisterLoader,
-    ResolutionOutcome, RetainedEvents, SplitAssignment, SplitAuthorization,
+    ResolutionOutcome, RetainedEvents, SplitAssignment, SplitAuthorization, SplitDepartureEvidence,
     required_membership_roles,
 };
 pub use subject::{

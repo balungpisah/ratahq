@@ -291,7 +291,7 @@ pub(crate) fn identity_refusal(error: IdentityError) -> ServiceError {
         Some(code) => ServiceError::ConsumerRefused {
             code,
             detail: if matches!(error, IdentityError::SplitDepartureUndecided) {
-                "the removals list cannot identify who left this relation. File a new split proposal with an ambiguous assignment for that relation".to_owned()
+                error.to_string()
             } else {
                 identity_refusal_detail(code).to_owned()
             },

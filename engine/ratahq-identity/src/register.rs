@@ -77,6 +77,7 @@ mod merge;
 pub use merge::{
     DualControlApproval, MergeAuthorization, MergeBindingOutcome, MergeMembershipOutcome,
     MergeRecord, MergedBinding, MergedMembership, SplitAssignment, SplitAuthorization,
+    SplitDepartureEvidence,
 };
 #[path = "register_journal.rs"]
 mod journal;
@@ -1304,11 +1305,10 @@ impl IdentityRegister {
                 membership: membership_id.to_string(),
             })?
             .clone();
-        // A repeat split can supersede its own mistaken successor after replay.
+        // A listed split can retire its own mistaken successor after a departure.
         // Ordinary commands have no merge manifest and cannot take this edge.
         let after = if transition == MembershipTransition::Supersede
             && membership.state == MembershipState::Leaving
-            && membership.departure_replayed
             && listed_split.is_some_and(|merge| {
                 merge.rebound_access_ended
                     && merge.memberships.iter().any(|entry| {
