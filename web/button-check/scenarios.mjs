@@ -452,6 +452,13 @@ async function me({ open, api }) {
   // An account with passkeys: one of them confirms. The page uses the sign-in to keep one being removed.
   const passkeys = `${subject}/passkeys`;
   const confirmed = [`POST ${passkeys}/confirmation/start`, `POST ${passkeys}/confirmation`];
+  api.state.replacementAfterRecovery = true;
+  page = await signIn({ class: "ordinary" });
+  await page.press("Sign in to add a new passkey", stepUp);
+  page = await signIn(steppedUp("add-passkey"));
+  await page.fill("Name of the new passkey", "Replacement");
+  await page.press("Create passkey", [`POST ${passkeys}/start`, `POST ${passkeys}`, ...refresh]);
+  api.state.replacementAfterRecovery = false;
   api.state.passkeys = api.contract.fixture("subject-passkeys-response").passkeys;
   page = await signIn({ class: "ordinary" });
   await page.tab("Memberships & Claim Link");

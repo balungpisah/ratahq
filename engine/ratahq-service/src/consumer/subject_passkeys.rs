@@ -66,12 +66,18 @@ pub struct SubjectPasskeyView {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SubjectPasskeysView {
+    /// A fresh RataHQ sign-in may confirm one replacement after completed recovery.
+    pub replacement_after_recovery: bool,
     pub passkeys: Vec<SubjectPasskeyView>,
 }
 
 impl SubjectPasskeysView {
-    pub(crate) fn new(passkeys: Vec<(u64, &PasskeyRecord)>) -> Self {
+    pub(crate) fn new(
+        passkeys: Vec<(u64, &PasskeyRecord)>,
+        replacement_after_recovery: bool,
+    ) -> Self {
         Self {
+            replacement_after_recovery,
             passkeys: passkeys
                 .into_iter()
                 .map(|(ordinal, passkey)| SubjectPasskeyView {

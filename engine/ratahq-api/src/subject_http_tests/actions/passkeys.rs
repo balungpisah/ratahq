@@ -81,7 +81,7 @@ async fn addition(world: &World, cookie: &str, name: &str, passkey: &mut Softwar
 }
 
 /// Add a passkey with the step-up the session already carries: the next session.
-async fn added(
+pub(super) async fn added(
     world: &World,
     cookie: &str,
     name: &str,

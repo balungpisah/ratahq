@@ -277,7 +277,7 @@ impl IdentityRegister {
         }
         // Passkeys stay with the person they were added for. A merge can neither move them nor
         // end them without the person.
-        if self.passkeys.contains_key(&duplicate) {
+        if self.has_passkeys(&duplicate) {
             return Err(IdentityError::MergeCaseRefused {
                 case: case.to_string(),
                 detail: "cannot run while the duplicate person has passkeys".to_owned(),
@@ -935,9 +935,15 @@ impl IdentityRegister {
         }
         if let Some(mut set) = self.passkeys.remove(&merge.continuing) {
             self.indexes.forget_passkeys(&set);
+            // Undo the use of the replacement only when this split ends it.
+            let ends_replacement = set.passkeys.values().any(|key| {
+                key.replaces_after_recovery
+                    && key.is_live(now)
+                    && rebound.contains(&key.added_through)
+            });
             set.passkeys
                 .retain(|_, key| !rebound.contains(&key.added_through) && key.is_live(now));
-            if set.passkeys.is_empty() {
+            if set.passkeys.is_empty() && !ends_replacement {
                 return;
             }
             // Never revive expired credentials. Keep a last usable key when

@@ -595,8 +595,12 @@ impl IdentityRegister {
             };
             checked_advance(membership.binding_epoch, "binding-epoch")?;
         }
-        // One control event plus one binding-epoch fence per live relation.
-        self.require_sequence_headroom(1 + live.len() as u64)?;
+        // Reserve every event before changing credentials or control.
+        let end_passkeys = self.has_passkeys(subject);
+        self.require_sequence_headroom(1 + live.len() as u64 + u64::from(end_passkeys))?;
+        if end_passkeys {
+            self.end_passkeys(cap, subject, passkeys::PasskeyEnd::Recovery)?;
+        }
 
         let person = self.person_mut(subject)?;
         person.control = ControlState::Controlled;
