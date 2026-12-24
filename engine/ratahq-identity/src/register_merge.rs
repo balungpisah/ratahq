@@ -161,7 +161,7 @@ struct SplitAccess {
     claimed: BTreeSet<MembershipId>,
     /// Memberships such a sign-in reached through a merge from before `bindings_since` was
     /// recorded, with the time of that merge where it is known. Nothing tells who added what
-    /// there since, so everything added since ends.
+    /// there since, so everything added since ends unless its own source is recorded.
     unrecorded: BTreeMap<MembershipId, Option<u64>>,
     /// Memberships whose outstanding invitation is withdrawn: an invitation does not record
     /// who received it.
@@ -180,11 +180,16 @@ impl SplitAccess {
             || self.contains(attempt.contested_through.as_ref())
     }
 
-    /// Codes issued in the second of the merge count as issued since.
+    /// Codes with a recorded source end with it. Of the others, those issued in the second of
+    /// the merge count as issued since.
     fn ends_codes(&self, set: &crate::recovery::RecoveryCodeSet) -> bool {
-        self.unrecorded
-            .get(&set.membership)
-            .is_some_and(|merged_at| merged_at.is_none_or(|merged_at| set.issued_at >= merged_at))
+        (set.added_through.is_none()
+            && self
+                .unrecorded
+                .get(&set.membership)
+                .is_some_and(|merged_at| {
+                    merged_at.is_none_or(|merged_at| set.issued_at >= merged_at)
+                }))
             || self.claimed.contains(&set.membership)
             || self.contains(set.added_through.as_ref())
     }
@@ -1136,7 +1141,9 @@ impl IdentityRegister {
     }
 
     /// Everything added to `memberships` from the binding ordinal `first` on, reached through
-    /// `through`, a merge without a record.
+    /// `through`, a merge without a record. A sign-in that records its source is left to
+    /// [`Self::split_access`], which ends it with that source: one that came through a sign-in
+    /// older than the merge is the owner's.
     fn add_unrecorded(
         &self,
         access: &mut SplitAccess,
@@ -1163,6 +1170,7 @@ impl IdentityRegister {
             access.invited.insert(membership.membership_id.clone());
             pending.extend(
                 self.bindings_since(&membership.membership_id, first)
+                    .filter(|binding| binding.added_through.is_none())
                     .map(|binding| binding.binding_id.clone()),
             );
             // A claim for that person without a record stays only when it is known to be older
@@ -2285,6 +2293,24 @@ mod tests {
             enrol(&mut h, "sub-alice", 23);
             let split = merge_by_mistake(&mut h, &own, other, true);
             let after = split_knowing(&without_records(&h), &split, merged_at);
+            assert_eq!(after.recovery_codes.contains_key(&own), kept);
+        }
+    }
+
+    #[test]
+    fn splitting_an_unrecorded_merge_keeps_what_an_earlier_sign_in_is_known_to_have_added() {
+        // Alice's own sign-in, or the moved one, adds sign-ins and codes after the upgrade.
+        for (source, kept) in [("sub-alice", true), ("sub-other", false)] {
+            let mut h = register();
+            let (own, split) = mistaken_merge(&mut h);
+            let mut register = without_records(&h);
+            let second = link(&mut register, source, "sub-second");
+            let third = link(&mut register, "sub-second", "sub-third");
+            enrol(&mut register, "sub-third", 23);
+            let after = split_across_restarts(&register, &split);
+            for binding in [&second, &third] {
+                assert_eq!(state(&after, binding) == BindingState::Active, kept);
+            }
             assert_eq!(after.recovery_codes.contains_key(&own), kept);
         }
     }
