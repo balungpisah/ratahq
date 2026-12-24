@@ -81,6 +81,11 @@ proposer so one adjudicator cannot lock the others out). A decision may carry
 idempotency fingerprint, so the same key with a different digest is `idempotency-conflict`. History entries carry
 the opaque proposal id, the case id, the actor and its reason, and on decisions
 `summary.proposer_client_id` and `summary.proposer_reason_class`; never a canonical person id.
+A departure covers earlier memberships connected by a merge only while that merge stands.
+After the adjudicators approve a split, restoring an older database with the current
+removals list preserves the other person's membership. The split does not reverse a
+departure that person made independently.
+
 The merge approval's operation result carries the merge record, which names the membership ids a
 split must assign. A deployment with one adjudicator can propose but never approve. The
 service enforces distinct adjudicator *clients* and *keys*: pairwise distinct among

@@ -45,7 +45,7 @@ use crate::{
     authority_integrity::RemovalsKey, error::ServiceError, evidence_persistence::StoredErasure,
 };
 
-pub const REMOVALS_LIST_SCHEMA: &str = "ratahq-removals-list/2";
+pub const REMOVALS_LIST_SCHEMA: &str = "ratahq-removals-list/3";
 const HEADER_DOMAIN: &str = "ratahq:removals-list:header:v1";
 const LINE_DOMAIN: &str = "ratahq:removals-list:line:v1";
 const PERSON_DOMAIN: &str = "ratahq:removals-list:person:v1";
@@ -90,13 +90,22 @@ pub(crate) enum Removal {
         /// The membership that was left.
         membership: ListedMembership,
         /// The memberships that were the same relation before it.
-        earlier: Vec<ListedMembership>,
+        earlier: Vec<EarlierMembership>,
         stage: DepartureStage,
     },
+    Split { merge: String },
     Erasure {
         tenant_id: TenantId,
         transition: Box<StoredErasure>,
     },
+}
+
+/// Every merge on this path must still stand for the departure to apply.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct EarlierMembership {
+    pub(crate) membership: ListedMembership,
+    pub(crate) through: Vec<String>,
 }
 
 /// One membership of a departure.
@@ -114,6 +123,7 @@ pub(crate) struct ListedMembership {
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 enum RemovalId {
     Departure(String, DepartureStage),
+    Split(String),
     Erasure(TenantId, String),
 }
 
@@ -123,6 +133,7 @@ impl Removal {
             Self::Departure {
                 membership, stage, ..
             } => RemovalId::Departure(membership.membership_id.clone(), *stage),
+            Self::Split { merge } => RemovalId::Split(merge.clone()),
             Self::Erasure {
                 tenant_id,
                 transition,
@@ -257,6 +268,10 @@ impl RemovalsList {
         self.state().next_sequence - 1
     }
 
+    pub(crate) fn lists_split(&self, merge: &str) -> bool {
+        self.state().known.contains(&RemovalId::Split(merge.to_owned()))
+    }
+
     pub(crate) fn lists_erasure(&self, tenant: &TenantId, transition_id: &str) -> bool {
         self.state().known.contains(&RemovalId::Erasure(
             tenant.clone(),
@@ -274,12 +289,22 @@ impl RemovalsList {
         Removal::Departure {
             membership: self.listed(membership),
             earlier: register
-                .earlier_memberships(&membership.membership_id)
+                .departure_origins(&membership.membership_id)
                 .into_iter()
-                .map(|earlier| self.listed(earlier))
+                .map(|(earlier, through)| EarlierMembership {
+                    membership: self.listed(earlier),
+                    through: through.into_iter().map(|merge| self.merge_tag(merge)).collect(),
+                })
                 .collect(),
             stage,
         }
+    }
+
+    pub(crate) fn merge_tag(&self, merge: &ratahq_identity::MergeRecord) -> String {
+        encode_hex(&self.key.tag(&signing_message(
+            "ratahq:removals-list:merge:v1",
+            [merge.case.as_str().as_bytes(), merge.continuing.as_str().as_bytes(), merge.duplicate.as_str().as_bytes()],
+        )))
     }
 
     fn listed(&self, membership: &MembershipRecord) -> ListedMembership {

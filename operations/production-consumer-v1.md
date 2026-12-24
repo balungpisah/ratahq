@@ -822,6 +822,14 @@ departure and every erasure. At each start, before the service answers anybody, 
 the database lacks. `seed` and the offline commands that write do the same before they write.
 Without a list the service does not start.
 
+The file format is `ratahq-removals-list/3`. Older files are refused. Keep the matching
+database and list together when rolling back. Never replace an existing list with an
+empty one. Each earlier membership in a departure records the merges that connect it
+to the membership left. A split adds an authenticated entry cancelling that connection.
+The service checks all repairs before replaying any departure, including repairs
+committed to the database just before an interrupted append. It then appends any
+missing repairs. An independent departure by the other person still applies.
+
 Set `removals_file` in `runtime.json` to an absolute path in a directory that the process may
 write and that is not part of the database or its backups. Then:
 
@@ -830,7 +838,7 @@ write and that is not part of the database or its backups. Then:
 | First start with an empty database | The list is created. |
 | Start with an existing database, and the file is missing | The start is refused. Put back the newest copy. Only if there never was a list, run `ratahq-api removals init`: it creates one from the departures and erasures the database holds. |
 | Normal start | Both sides are compared. The log event `startup-removals-settled` gives the counts: `listed`, `departures_applied`, `erasures_applied`, `not_present`, `other_content`, `appended`. |
-| A person leaves or closes the departure, or a record is erased | The entry is on disk before the request is answered. If it cannot be written, the request fails and the process stops. The database already holds the removal, and the next start adds it to the list or is refused. |
+| A person leaves or closes the departure, a merge is split, or a record is erased | The entry is on disk before the request is answered. If it cannot be written, the request fails and the process stops. The database already holds the removal, and the next start adds it to the list or is refused. |
 | A changed, missing, reordered or foreign line | The start is refused. |
 | The database holds a listed membership id for another person | The start is refused, and the message gives the line. The database went on with an older copy of the list, or without one. Use the list this database ran with, or restore the backup again and start it with the newest list. |
 | `removals_file` is not set | The start is refused. Only a development setup without real people may set `"development_without_removals_list": true` instead; every start then logs the warning `startup-removals-disabled-for-development`, and a restore can undo a removal. |
