@@ -170,6 +170,10 @@ impl IdentityRegister {
             .ok_or(IdentityError::RecoveryRefused {
                 reason: "the quarantine end overflows",
             })?;
+        let added_through = self
+            .recovery_codes
+            .get(membership)
+            .and_then(|set| set.added_through.clone());
         let revoked: Vec<MembershipId> = self
             .indexes
             .memberships_of(subject)
@@ -218,6 +222,8 @@ impl IdentityRegister {
                 quarantine_until,
                 prior_control,
                 contested_at: None,
+                added_through,
+                contested_through: None,
                 conflicted_adjudicators,
             },
         );
@@ -306,6 +312,7 @@ impl IdentityRegister {
                 generation,
                 issued_at: now,
                 verifiers,
+                added_through: cap.binding().cloned(),
             });
             register.append(
                 &cap.role,
@@ -457,6 +464,7 @@ impl IdentityRegister {
             )?;
             if let Some(record) = register.recovery_attempts.get_mut(&subject) {
                 record.contested_at = Some(now);
+                record.contested_through = cap.binding().cloned();
             }
             Ok(())
         })
@@ -668,7 +676,7 @@ impl IdentityRegister {
         self.recovery_codes.insert(set.membership.clone(), set);
     }
 
-    fn remove_recovery_codes(&mut self, membership: &MembershipId) {
+    pub(super) fn remove_recovery_codes(&mut self, membership: &MembershipId) {
         if let Some(removed) = self.recovery_codes.remove(membership) {
             self.indexes.forget_recovery_codes(&removed);
         }

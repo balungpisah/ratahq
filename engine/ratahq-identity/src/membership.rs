@@ -216,6 +216,10 @@ pub struct MembershipRecord {
     /// Ordinal of this relation in the (subject, application) history. Every post-terminal
     /// rejoin or successor increments it, so no handle is ever derived twice.
     pub rejoin_ordinal: u64,
+    /// The sign-in whose session claimed this membership for its person. Absent when it was
+    /// never claimed and on rows from before it was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) claimed_through: Option<BindingId>,
 }
 
 impl MembershipRecord {
@@ -414,6 +418,10 @@ pub struct BindingRecord {
     pub successor: Option<BindingId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fenced_by: Option<BindingFence>,
+    /// The sign-in whose session linked this one, or the one a merge moved here. Absent on a
+    /// first sign-in, on an invitation's and on rows from before it was recorded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) added_through: Option<BindingId>,
 }
 
 /// Crate-private deserialization mirror of [`BindingRecord`] for store rehydration only. The
@@ -434,6 +442,8 @@ pub(crate) struct StoredBindingRecord {
     successor: Option<BindingId>,
     #[serde(default)]
     fenced_by: Option<BindingFence>,
+    #[serde(default)]
+    added_through: Option<BindingId>,
 }
 
 impl StoredBindingRecord {
@@ -450,6 +460,7 @@ impl StoredBindingRecord {
             predecessor: self.predecessor,
             successor: self.successor,
             fenced_by: self.fenced_by,
+            added_through: self.added_through,
         }
     }
 }

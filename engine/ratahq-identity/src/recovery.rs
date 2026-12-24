@@ -116,6 +116,9 @@ pub struct RecoveryCodeSet {
     pub generation: u64,
     pub issued_at: u64,
     pub verifiers: BTreeMap<String, String>,
+    /// The sign-in whose session enrolled the set. Absent on rows from before it was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) added_through: Option<crate::domain::BindingId>,
 }
 
 /// A begun recovery of one person.
@@ -129,6 +132,12 @@ pub struct RecoveryAttempt {
     /// The control state the begin replaced; a contest restores it.
     pub prior_control: ControlState,
     pub contested_at: Option<u64>,
+    /// The sign-in the code set that began it was enrolled through, as that set recorded it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) added_through: Option<crate::domain::BindingId>,
+    /// The sign-in that contested it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) contested_through: Option<crate::domain::BindingId>,
     /// Adjudicators who may not complete this attempt: whoever recorded the compromise it
     /// answers (no investigate-and-approve).
     pub conflicted_adjudicators: Vec<ActorRef>,

@@ -373,6 +373,7 @@ impl IdentityRegister {
                 updated.participation_epoch = canonical_epoch;
                 updated.membership_epoch = next_epoch;
                 updated.controller_confirmed = true;
+                updated.claimed_through = cap.binding().cloned();
                 updated.application_asserted_roles.insert(claimed_marker);
 
                 working.pair_reservations.remove(&old_pair);

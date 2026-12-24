@@ -554,6 +554,10 @@ impl RataHqService {
             }
         }
         for subject in &touched {
+            // The split itself ends a recovery begun through a sign-in the merge moved.
+            if subject == &merge.continuing && self.identity().split_ends_hold(merge) {
+                continue;
+            }
             refuse_frozen(self.identity(), subject)?;
         }
         for subject in [&merge.continuing, &merge.duplicate] {
