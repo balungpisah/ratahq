@@ -31,6 +31,11 @@ const REPLIES: Record<string, unknown> = {
     proposal_id: PROPOSAL,
     payload_digest: DIGEST,
   },
+  [`/operator/identity/split-proposals/${PROPOSAL}`]: {
+    proposal_id: PROPOSAL,
+    payload_digest: DIGEST,
+    left_without_sign_in: ["subject-sam"],
+  },
 };
 
 beforeEach(() => {
@@ -108,6 +113,24 @@ describe("identity decisions", () => {
     await waitFor(() => expect(isDisabled("Approve proposal")).toBe(false));
     await choose("Proposal type", "Split proposal");
     expect(isDisabled("Approve proposal")).toBe(true);
+  });
+
+  it("tells who a split leaves without a sign-in before it can be approved", async () => {
+    await openTab("Identity & Recovery");
+    type("Reason class", "same-human-evidence");
+    type("Proposal ID", PROPOSAL);
+    press("Read proposal");
+    await waitFor(() => expect(isDisabled("Approve proposal")).toBe(false));
+    expect(screen.queryByText(/without any sign-in/)).toBeNull();
+    expect(button("Approve proposal").getAttribute("data-agent-confirm")).not.toContain("sign-in");
+
+    await choose("Proposal type", "Split proposal");
+    press("Read proposal");
+    const notice = await screen.findByText(/without any sign-in/);
+    expect(notice.parentElement?.textContent).toContain("subject-sam");
+    expect(button("Approve proposal").getAttribute("data-agent-confirm")).toContain(
+      "leaving subject-sam without any sign-in",
+    );
   });
 
   it("drops the digest of a proposal that is no longer named when it arrives", async () => {

@@ -2,7 +2,7 @@
 //! (`docs/plans/identity-adjudication-api.md`, "Phase C: merge and split under dual control").
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use super::*;
@@ -348,6 +348,27 @@ async fn two_adjudicators_merge_and_then_split_the_merge_under_dual_control() {
         .0
         .proposal;
     assert_eq!(split.kind, "split");
+    // Both adjudicators are told who the split leaves without a sign-in, before it is applied:
+    // the proposer in the answer to filing it, the approver on reading it.
+    assert_eq!(
+        split.left_without_sign_in,
+        BTreeSet::from([SubjectId::new("bob").unwrap()])
+    );
+    let read = service
+        .read_authority()
+        .identity_proposal(&first, "split", &split.proposal_id, NOW)
+        .unwrap();
+    assert_eq!(read, split);
+    let read = service
+        .read_authority()
+        .identity_proposal(&first, "merge", &proposal.proposal_id, NOW)
+        .unwrap();
+    assert!(
+        serde_json::to_value(read)
+            .unwrap()
+            .get("left_without_sign_in")
+            .is_none()
+    );
     // A split proposal is unknown on the merge route.
     assert_eq!(
         refusal_code(

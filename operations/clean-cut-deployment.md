@@ -365,6 +365,10 @@ in total), so one cannot lock the others out. When approving or refusing, pass t
 `payload_digest` you reviewed as `expected_payload_digest`: a mismatch is refused with 409 and
 changes nothing.
 
+A split leaves each person it separates again without any sign-in, and there is no way yet to give
+one back. The proposal names them in `left_without_sign_in` before it is approved, and the console
+says so above the decision. Check with the second adjudicator that this is meant.
+
 A compromised or recovery-held person cannot be merged or split. The identity register refuses
 it, and proposing it is refused up front, so a compromise (above) also freezes any pending merge
 or split that names the person until recovery is settled.

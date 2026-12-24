@@ -362,7 +362,8 @@ operator role, or one that reuses the process credential's client id or key.
   `…/canonicalize`, `…/compromise`, each `{reason_class, idempotency_key}`.
 - `POST /operator/identity/merge-proposals` `{case, continuing, duplicate, rebind, reason_class, idempotency_key}`
   and `POST /operator/identity/split-proposals` `{case, merge_case, assignments, reason_class, idempotency_key}`.
-- `GET /operator/identity/{merge,split}-proposals/{proposal_id}`.
+- `GET /operator/identity/{merge,split}-proposals/{proposal_id}`. The console warns above the
+  decision when a split would leave people without any sign-in (`left_without_sign_in`).
 - `POST /operator/identity/{merge,split}-proposals/{proposal_id}/{approve,withdraw,refuse}`
   `{reason_class, idempotency_key, expected_payload_digest?}`.
 

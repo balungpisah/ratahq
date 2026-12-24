@@ -131,11 +131,26 @@ pub struct IdentityProposalView {
     pub decided_by_client_id: Option<String>,
     pub decision_reason_class: Option<String>,
     pub decided_at_unix_seconds: Option<u64>,
+    /// The people a split separates again. Its approval leaves each of them without any
+    /// sign-in, and nothing they or an application can do gives one back.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub left_without_sign_in: BTreeSet<SubjectId>,
 }
 
 impl IdentityProposalView {
     fn of(proposal: &StoredIdentityProposal, now: u64) -> Self {
         let decision = proposal.decision.as_ref();
+        let left_without_sign_in = match &proposal.payload {
+            IdentityProposalPayload::Merge(_) => BTreeSet::new(),
+            IdentityProposalPayload::Split(split) => split
+                .assignments
+                .values()
+                .filter_map(|assignment| match assignment {
+                    SplitAssignment::AssignTo { subject } => Some(subject.clone()),
+                    SplitAssignment::RemainsWith { .. } | SplitAssignment::Ambiguous => None,
+                })
+                .collect(),
+        };
         Self {
             proposal_id: proposal.proposal_id.clone(),
             kind: proposal.payload.kind().to_owned(),
@@ -150,6 +165,7 @@ impl IdentityProposalView {
             decided_by_client_id: decision.map(|decision| decision.decided_by_client_id.clone()),
             decision_reason_class: decision.map(|decision| decision.reason_class.clone()),
             decided_at_unix_seconds: decision.map(|decision| decision.decided_at_unix_seconds),
+            left_without_sign_in,
         }
     }
 }

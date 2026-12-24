@@ -79,6 +79,12 @@ export interface GovernanceGate {
   auto_apply_permitted: boolean;
 }
 
+/** The parts of an identity proposal this page acts on; it shows the whole answer. */
+interface IdentityProposal {
+  payload_digest?: string;
+  left_without_sign_in?: string[];
+}
+
 export interface ShadowDiffReport {
   schema_version: string;
   proposal_id: string;
@@ -235,7 +241,7 @@ export function OperatorApp() {
   const [proposalId, setProposalId] = useState("");
   const [proposalKind, setProposalKind] = useState<"merge" | "split">("merge");
   const [reasonClass, setReasonClass] = useState("");
-  const [proposalResult, setProposalResult] = useState<unknown>(null);
+  const [proposalResult, setProposalResult] = useState<IdentityProposal | null>(null);
   const [expectedDigest, setExpectedDigest] = useState("");
   const [identityOutput, setIdentityOutput] = useState<unknown>(null);
 
@@ -439,7 +445,7 @@ export function OperatorApp() {
 
   const handleReadProposal = async () => {
     forgetProposal();
-    const res = await opGet<{ payload_digest?: string }>(proposalPath);
+    const res = await opGet<IdentityProposal>(proposalPath);
     // Another proposal may have been named while this one was being read.
     if (!res || namedProposal.current !== proposalPath) return;
     setProposalResult(res);
@@ -453,8 +459,13 @@ export function OperatorApp() {
       if (decision === "approve" && !PAYLOAD_DIGEST.test(digest)) {
         return cannotSend("Read the proposal first: approving needs its payload digest.");
       }
+      const separated = proposalResult?.left_without_sign_in ?? [];
+      const notice =
+        decision === "approve" && separated.length > 0
+          ? `, leaving ${separated.join(", ")} without any sign-in`
+          : "";
       return operatorRequest(
-        `${decision === "approve" ? "Approves" : "Refuses"} ${proposalKind} proposal ${named(proposalId.trim())}`,
+        `${decision === "approve" ? "Approves" : "Refuses"} ${proposalKind} proposal ${named(proposalId.trim())}${notice}`,
         `${proposalPath}/${decision}`,
         {
           idempotency_key: newIdempotencyKey(),
@@ -946,6 +957,13 @@ export function OperatorApp() {
                     Read proposal
                   </Button>
                   {proposalResult ? <pre>{JSON.stringify(proposalResult, null, 2)}</pre> : null}
+                  {proposalResult?.left_without_sign_in?.length ? (
+                    <Notice tone="warn" role="status">
+                      <strong>This split leaves people without any sign-in:</strong>{" "}
+                      <code>{proposalResult.left_without_sign_in.join(", ")}</code>. There is no way
+                      yet to give one back.
+                    </Notice>
+                  ) : null}
                   <Field>
                     <FieldLabel>Expected payload digest</FieldLabel>
                     <Input value={expectedDigest} onValueChange={setExpectedDigest} />

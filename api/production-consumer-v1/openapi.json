@@ -1900,7 +1900,7 @@
     "/management/identity/split-proposals": {
       "post": {
         "operationId": "proposeSplit",
-        "description": "Identity adjudicator only. Files a dual-control split proposal with a frozen payload; nothing changes until a second, distinct adjudicator approves.",
+        "description": "Identity adjudicator only. Files a dual-control split proposal with a frozen payload; nothing changes until a second, distinct adjudicator approves. The proposal names the people the split would leave without any sign-in (left_without_sign_in).",
         "security": [
           {
             "workloadBearer": []
@@ -1961,7 +1961,7 @@
     "/management/identity/split-proposals/{proposal_id}": {
       "get": {
         "operationId": "getSplitProposal",
-        "description": "Identity adjudicator only. One split proposal; a proposal of the other kind is unknown here.",
+        "description": "Identity adjudicator only. One split proposal; a proposal of the other kind is unknown here. It names the people the split would leave without any sign-in (left_without_sign_in).",
         "security": [
           {
             "workloadBearer": []
