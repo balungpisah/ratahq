@@ -2331,6 +2331,82 @@ mod tests {
     }
 
     #[test]
+    fn a_compromise_recorded_during_a_recovery_holds_a_split_and_outlasts_a_listed_one() {
+        let alice = subject("alice");
+        let refused = |register: &IdentityRegister, split: &SplitAuthorization| {
+            let mut tried = rows_roundtrip(register);
+            assert!(matches!(
+                tried
+                    .split_merge(&adjudicator(), split.clone())
+                    .unwrap_err(),
+                IdentityError::ControlNotCurrent {
+                    control: "compromised",
+                    ..
+                }
+            ));
+            assert_whole_state_eq(&tried, register);
+        };
+        let listed = |register: &IdentityRegister| {
+            let mut ended = rows_roundtrip(register);
+            ended
+                .end_listed_split_access(
+                    &policy(),
+                    &case("case-merge"),
+                    tokens::NOW,
+                    &BTreeMap::new(),
+                )
+                .unwrap();
+            let ended = rows_roundtrip(&ended);
+            assert_eq!(
+                ended.person(&alice).unwrap().control(),
+                ControlState::Compromised
+            );
+            assert!(!ended.recovery_attempts.contains_key(&alice));
+            ended
+        };
+        // Who enrolled the codes that began the recovery, and whether it answers a compromise.
+        for (own, answers) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut h = register();
+            let (_, split) = mistaken_merge(&mut h);
+            let binding = |sub| session(&h, sub).binding().unwrap().clone();
+            let (hers, moved) = (binding("sub-alice"), binding("sub-other"));
+            let shown = enrol(&mut h, if own { "sub-alice" } else { "sub-other" }, 23);
+            if answers {
+                h.record_compromise(&adjudicator(), &alice, "account-takeover")
+                    .unwrap();
+            }
+            h.begin_recovery_with_code(&shown[0], tokens::NOW).unwrap();
+            let pending = rows_roundtrip(&h);
+            if answers && !own {
+                // Ending the recovery leaves the compromise it was to answer.
+                refused(&pending, &split);
+                listed(&pending);
+            }
+            h.record_compromise(&adjudicator(), &alice, "account-takeover")
+                .unwrap();
+            let held = rows_roundtrip(&h);
+            assert!(!held.recovery_attempts.contains_key(&alice));
+            refused(&held, &split);
+            listed(&held);
+
+            if !(answers && own) {
+                continue;
+            }
+            // Alice's own recovery ends the compromise, and the split goes through.
+            let quarantined = tokens::NOW + crate::recovery::RECOVERY_QUARANTINE_SECONDS;
+            let mut recovered = pending;
+            recovered
+                .complete_recovery(&other_adjudicator(), &alice, quarantined)
+                .unwrap();
+            let after = split_across_restarts(&recovered, &split);
+            assert!(after.person(&alice).unwrap().control().is_current());
+            // Her sign-in waits, as before the split, for the adjudicators to restore it.
+            assert_eq!(state(&after, &hers), BindingState::Quarantined);
+            assert_eq!(state(&after, &moved), BindingState::Revoked);
+        }
+    }
+
+    #[test]
     fn a_split_ends_invitations_issued_or_redeemed_since_the_merge() {
         let mut h = register();
         let (membership, split) = mistaken_merge(&mut h);
