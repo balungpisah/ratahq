@@ -633,17 +633,26 @@ async fn started<S: ratahq_store::Store + Clone + 'static>(
 #[tokio::test]
 async fn a_pending_identity_proposal_persists_in_postgres_across_restart() {
     let (store, admin, schema) = postgres_store().await;
-    approved_merge(&store, now()).await;
+    approved_merge(&store, now(), true).await;
     cleanup(store, admin, schema).await;
 }
 
-async fn approved_merge(store: &ratahq_store_postgres::PostgresStore, at: u64) -> Value {
+async fn approved_merge(
+    store: &ratahq_store_postgres::PostgresStore,
+    at: u64,
+    shared: bool,
+) -> Value {
     let mut service = started(store.clone(), at).await;
     for subject in ["subject-adjudication-1", "subject-duplicate-1"] {
         service
             .commit(|owner| {
                 owner.provision_identity_membership(IdentityMembershipProvisioning {
-                    application: "application-http-consumer".to_owned(),
+                    application: if !shared && subject == "subject-adjudication-1" {
+                        MANAGEMENT_APPLICATION
+                    } else {
+                        "application-http-consumer"
+                    }
+                    .to_owned(),
                     tenant: TENANT.to_owned(),
                     subject: subject.to_owned(),
                     participation_epoch: format!("epoch-{subject}"),
@@ -776,16 +785,21 @@ async fn split_after_settlement(
         pending
     );
     let app = consumer_router(ConsumerAppState::new(service, "https://api.ratahq.test").unwrap());
-    let first = token(&app, ADJUDICATOR_CLIENT, ADJUDICATOR_KEY, ADJUDICATOR_SEED).await;
-    let second = token(&app, SECOND_ADJUDICATOR, SECOND_KEY, SECOND_SEED).await;
+    let (status, approved) = submit_split(&app, assignments, "case-7s1").await;
+    assert_eq!(status, StatusCode::OK, "{approved}");
+}
+
+async fn submit_split(app: &Router, assignments: &Value, case: &str) -> (StatusCode, Value) {
+    let first = token(app, ADJUDICATOR_CLIENT, ADJUDICATOR_KEY, ADJUDICATOR_SEED).await;
+    let second = token(app, SECOND_ADJUDICATOR, SECOND_KEY, SECOND_SEED).await;
     let (status, _, split) = send(
-        &app,
+        app,
         command_request(
             &format!("{IDENTITY}/split-proposals"),
             json!({
-                "idempotency_key":"pg-split",
+                "idempotency_key":format!("pg-split-{case}"),
                 "created_at_unix_seconds":now(),
-                "case":"case-7s1",
+                "case":case,
                 "merge_case":"case-7m1",
                 "assignments":assignments,
                 "reason_class":"erroneous-merge"
@@ -797,15 +811,123 @@ async fn split_after_settlement(
     assert_eq!(status, StatusCode::OK, "{split}");
     let id = split["result"]["proposal"]["proposal_id"].as_str().unwrap();
     let (status, _, approved) = send(
-        &app,
+        app,
         command_request(
             &format!("{IDENTITY}/split-proposals/{id}/approve"),
-            adjudication_body("pg-approve-split", "second-review-concurs"),
+            adjudication_body(&format!("pg-approve-{case}"), "second-review-concurs"),
             &first,
         ),
     )
     .await;
+    (status, approved)
+}
+
+async fn copy_merged_state(pool: &sqlx::PgPool, schema: &str, copy: &str) {
+    // With the writer dropped, copy the service, authority, and operation history
+    // into an independently migrated schema before the first split.
+    for table in [
+        "service_snapshots",
+        "authority_entities",
+        "authority_tokens",
+        "operations",
+        "business_history",
+        "business_history_high_water",
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO {copy}.{table} SELECT * FROM {schema}.{table}"
+        )))
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn direct_departure_during_a_listed_split_separates_without_reenrolment() {
+    let (store, admin, schema) = postgres_store().await;
+    let (backup, pool, copy) = postgres_store().await;
+    let at = now();
+    let merge = approved_merge(&store, at, false).await;
+    copy_merged_state(&pool, &schema, &copy).await;
+    let path = std::env::temp_dir().join(format!("{schema}.removals"));
+    let service = PersistedService::start(config(at), store.clone())
+        .await
+        .unwrap();
+    service.create_removals(&path).unwrap();
+    drop(service);
+    let origin = merge["memberships"][0]["origin_membership"]
+        .as_str()
+        .unwrap();
+    let named = json!({(origin):{"assignment":"assign-to","subject":"subject-duplicate-1"}});
+    split_after_settlement(&store, at, &path, &named, 0).await;
+
+    let mut pending = PersistedService::start(config(at), backup.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        pending.settle_removals(&path).await.unwrap().splits_pending,
+        1
+    );
+    let duplicate = ratahq_engine::SubjectId::new("subject-duplicate-1").unwrap();
+    let continuing = ratahq_engine::SubjectId::new("subject-adjudication-1").unwrap();
+    let application = ratahq_identity::ApplicationId::new("application-http-consumer").unwrap();
+    let cap = pending
+        .service()
+        .identity()
+        .test_subject_capability(
+            &continuing,
+            Some(&application),
+            ratahq_identity::SubjectSessionClass::Ordinary,
+        )
+        .unwrap();
+    pending
+        .commit(|owner| owner.subject_leave_application(cap))
+        .await
+        .unwrap();
+    // Approve in the same process, without running settlement again.
+    let app = consumer_router(ConsumerAppState::new(pending, "https://api.ratahq.test").unwrap());
+    let (status, problem) = submit_split(&app, &named, "case-7s1").await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{problem}");
+    assert_eq!(problem["code"], "identity-transition-refused");
+    let ambiguous = json!({(origin):{"assignment":"ambiguous"}});
+    let (status, approved) = submit_split(&app, &ambiguous, "case-7s2").await;
     assert_eq!(status, StatusCode::OK, "{approved}");
+    drop(app);
+    for _ in 0..2 {
+        let mut restarted = PersistedService::start(config(at), backup.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            restarted
+                .settle_removals(&path)
+                .await
+                .unwrap()
+                .splits_pending,
+            0
+        );
+        let identity = restarted.service().identity();
+        for person in [&duplicate, &continuing] {
+            assert_eq!(
+                identity.person(person).unwrap().disposition(),
+                &ratahq_identity::PersonDisposition::Canonical
+            );
+            assert!(
+                identity
+                    .pair_reserving_membership(person, &application)
+                    .is_none()
+            );
+        }
+    }
+    assert!(
+        problem["detail"]
+            .as_str()
+            .unwrap()
+            .contains("unknown who left"),
+        "{problem}"
+    );
+    std::fs::remove_file(path).unwrap();
+    cleanup(store, admin, schema).await;
+    cleanup(backup, pool, copy).await;
 }
 
 #[tokio::test]
@@ -822,7 +944,7 @@ async fn check_departed_replacement(later_merge: bool) {
     let (store, admin, schema) = postgres_store().await;
     let (backup, pool, copy) = postgres_store().await;
     let at = now();
-    let merge = approved_merge(&store, at).await;
+    let merge = approved_merge(&store, at, true).await;
     let mut assignments = json!({});
     for row in merge["memberships"].as_array().unwrap() {
         let subject = &row["origin_subject"];
@@ -834,23 +956,7 @@ async fn check_departed_replacement(later_merge: bool) {
         assignments[row["origin_membership"].as_str().unwrap()] =
             json!({"subject":subject,"assignment":assignment});
     }
-    // With the writer dropped, copy the service, authority, and operation history
-    // into an independently migrated schema before the first split.
-    for table in [
-        "service_snapshots",
-        "authority_entities",
-        "authority_tokens",
-        "operations",
-        "business_history",
-        "business_history_high_water",
-    ] {
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "INSERT INTO {copy}.{table} SELECT * FROM {schema}.{table}"
-        )))
-        .execute(&pool)
-        .await
-        .unwrap();
-    }
+    copy_merged_state(&pool, &schema, &copy).await;
     let path = std::env::temp_dir().join(format!("{schema}.removals"));
     let service = PersistedService::start(config(at), store.clone())
         .await
