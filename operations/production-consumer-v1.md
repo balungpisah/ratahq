@@ -117,8 +117,10 @@ host do not work on another. Without the setting no passkey can be added or used
 `passkey-counter-went-back` with the application when a passkey's use counter goes backwards; that
 use was refused, and the refusal is recorded. A production build permits one replacement after
 completed recovery. An account that never had a passkey cannot add its first by sign-in. Once
-passkeys are stored, an image from before this feature refuses to start on that data; go back only to
-an image that has it.
+passkeys are stored, an image without passkey support refuses to start on that data.
+After a replacement passkey has been added, even an image that supports passkeys but
+predates recovery replacements refuses to start on that data. Do not roll back past
+the release that introduced replacement passkeys.
 
 An optional continuity roster declares `tenant_id`, an advancing `roster_version`, and
 `entries` containing `application`, `subject`, `control_group_id`, and `disposition`.
