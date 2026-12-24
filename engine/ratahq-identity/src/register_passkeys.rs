@@ -34,7 +34,7 @@ impl IdentityRegister {
             .is_some_and(|set| !set.passkeys.is_empty())
     }
 
-    /// Only completion of recovery keeps an empty set. A first enrolment
+    /// An empty set preserves a pending replacement after recovery. A first enrolment
     /// has no set, and a pending removal still has a credential.
     pub fn replacement_after_recovery(&self, cap: &SubjectCapability) -> bool {
         self.is_ratahq_core_session(cap) && self.awaits_replacement(cap)
@@ -342,6 +342,7 @@ impl IdentityRegister {
                 return refused(PasskeyRefusal::Name);
             }
             let user_handle = hex::encode(new.user_handle());
+            let replaces_after_recovery = set.is_some_and(|set| set.passkeys.is_empty());
             let mut set = set.cloned().unwrap_or_else(|| PasskeySet {
                 user_handle: user_handle.clone(),
                 next_ordinal: 1,
@@ -370,6 +371,7 @@ impl IdentityRegister {
             set.passkeys.insert(
                 ordinal,
                 PasskeyRecord {
+                    replaces_after_recovery,
                     added_through: cap.binding().cloned().ok_or(
                         IdentityError::SubjectMismatch {
                             action: "add-passkey",
@@ -1007,9 +1009,7 @@ mod tests {
         assert_whole_state_eq(&before, &register);
     }
 
-    #[test]
-    fn split_ends_only_passkeys_added_through_the_rebound_login() {
-        let mut register = core_register();
+    fn merge_with_rebound_login(register: &mut RegisterHarness) -> SplitAuthorization {
         let alice = subject("alice");
         let bob = subject("bob");
         let login = |register: &IdentityRegister| {
@@ -1017,7 +1017,7 @@ mod tests {
                 .login_session_capability(fresh_login(register, APP_A, "sub-bob"), NOW)
                 .unwrap()
         };
-        let original = login(&register).binding().unwrap().clone();
+        let original = login(register).binding().unwrap().clone();
         register
             .open_resolution_case(
                 &adjudicator(),
@@ -1038,9 +1038,86 @@ mod tests {
                 },
             )
             .unwrap();
+        let assignments = merge
+            .memberships
+            .into_iter()
+            .map(|entry| {
+                let subject = entry.origin_subject;
+                let assignment = if subject == alice {
+                    SplitAssignment::RemainsWith { subject }
+                } else {
+                    SplitAssignment::AssignTo { subject }
+                };
+                (entry.origin_membership, assignment)
+            })
+            .collect();
+        SplitAuthorization {
+            case: case("split-case"),
+            merge_case: merge.case,
+            assignments,
+        }
+    }
+
+    #[test]
+    fn recovery_rule_split_restores_the_replacement_after_a_rebound_login() {
+        let mut register = recovery_with_passkeys();
+        let alice = subject("alice");
+        register
+            .complete_recovery(&adjudicator(), &alice, AFTER_QUARANTINE)
+            .unwrap();
+        let split = merge_with_rebound_login(&mut register);
+        let login = || fresh_login(&register, APP_A, "sub-bob");
+        let session = register.login_session_capability(login(), NOW).unwrap();
         let cap = register
             .step_up(
-                login(&register),
+                session,
+                login(),
+                StepUpAction::AddPasskey,
+                STEP_UP_STARTED,
+                NOW,
+            )
+            .unwrap();
+        assert_eq!(
+            register.add_passkey(
+                &cap,
+                &new_passkey(&mut device(3), HANDLE),
+                "replacement",
+                NOW
+            ),
+            Ok(3)
+        );
+        for listed in [false, true] {
+            let mut restored = rows_roundtrip(&register);
+            if listed {
+                restored
+                    .end_listed_split_access(&policy(), &split.merge_case, NOW)
+                    .unwrap();
+            } else {
+                restored
+                    .split_merge_at(&adjudicator(), split.clone(), NOW, None)
+                    .unwrap();
+            }
+            let mut restored = rows_roundtrip(&restored);
+            let add = alice_stepped_up(&restored, StepUpAction::AddPasskey);
+            assert!(restored.replacement_after_recovery(&add));
+            assert_eq!(
+                restored.add_passkey(&add, &new_passkey(&mut device(4), HANDLE), "new", NOW),
+                Ok(4)
+            );
+            assert!(!rows_roundtrip(&restored).replacement_after_recovery(&add));
+        }
+    }
+
+    #[test]
+    fn split_ends_only_passkeys_added_through_the_rebound_login() {
+        let mut register = core_register();
+        let alice = subject("alice");
+        let split = merge_with_rebound_login(&mut register);
+        let cap = register
+            .step_up(
+                register
+                    .login_session_capability(fresh_login(&register, APP_A, "sub-bob"), NOW)
+                    .unwrap(),
                 fresh_login(&register, APP_A, "sub-bob"),
                 StepUpAction::AddPasskey,
                 STEP_UP_STARTED,
@@ -1056,24 +1133,6 @@ mod tests {
         let retained = second(&mut register, &mut phone, &mut laptop, NOW);
         register.register = rows_roundtrip(&register);
         let before = register.passkeys.get(&alice).unwrap().clone();
-        let assignments = merge
-            .memberships
-            .into_iter()
-            .map(|entry| {
-                let subject = entry.origin_subject;
-                let assignment = if subject == alice {
-                    SplitAssignment::RemainsWith { subject }
-                } else {
-                    SplitAssignment::AssignTo { subject }
-                };
-                (entry.origin_membership, assignment)
-            })
-            .collect();
-        let split = SplitAuthorization {
-            case: case("split-case"),
-            merge_case: merge.case,
-            assignments,
-        };
         let cap = confirm(
             &mut register,
             &mut phone,

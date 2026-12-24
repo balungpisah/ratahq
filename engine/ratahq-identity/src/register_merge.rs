@@ -935,9 +935,15 @@ impl IdentityRegister {
         }
         if let Some(mut set) = self.passkeys.remove(&merge.continuing) {
             self.indexes.forget_passkeys(&set);
+            // Undo the use of the replacement only when this split ends it.
+            let ends_replacement = set.passkeys.values().any(|key| {
+                key.replaces_after_recovery
+                    && key.is_live(now)
+                    && rebound.contains(&key.added_through)
+            });
             set.passkeys
                 .retain(|_, key| !rebound.contains(&key.added_through) && key.is_live(now));
-            if set.passkeys.is_empty() {
+            if set.passkeys.is_empty() && !ends_replacement {
                 return;
             }
             // Never revive expired credentials. Keep a last usable key when
