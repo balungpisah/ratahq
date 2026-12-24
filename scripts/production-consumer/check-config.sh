@@ -21,7 +21,7 @@ validate_config() {
         "config_version", "custody_bundle", "genesis_plan", "instance_id",
         "listen_address", "management_bootstrap",
         "max_request_bytes", "operator_id", "public_audience",
-        "public_issuer", "shutdown_grace_seconds"
+        "public_issuer", "removals_file", "shutdown_grace_seconds"
       ] | sort) and
       .config_version == 1 and
       (.listen_address | type == "string" and test("^[^[:space:]]+:[0-9]{1,5}$") and
@@ -31,6 +31,7 @@ validate_config() {
       (.public_audience | type == "string" and length >= 1 and length <= 256) and
       (.operator_id | type == "string" and length >= 1 and length <= 256) and
       (.instance_id | type == "string" and length >= 1 and length <= 256) and
+      (.removals_file | type == "string" and startswith("/")) and
       (.max_request_bytes | type == "number" and floor == . and . >= 1 and . <= 1048576) and
       (.shutdown_grace_seconds | type == "number" and floor == . and . >= 1 and . <= 120) and
       (.custody_bundle | type == "object" and keys == ["path", "sha256"] and
@@ -57,6 +58,10 @@ jq '.config_version = 2' "$EXAMPLE" >"$tmp_dir/bad-version.json"
 ! validate_config "$tmp_dir/bad-version.json" || fail 'unsupported version mutation was accepted'
 jq 'del(.custody_bundle.sha256)' "$EXAMPLE" >"$tmp_dir/missing-digest.json"
 ! validate_config "$tmp_dir/missing-digest.json" || fail 'missing digest mutation was accepted'
+jq 'del(.removals_file)' "$EXAMPLE" >"$tmp_dir/no-removals.json"
+! validate_config "$tmp_dir/no-removals.json" || fail 'missing removals list mutation was accepted'
+jq '.development_without_removals_list = true' "$EXAMPLE" >"$tmp_dir/development.json"
+! validate_config "$tmp_dir/development.json" || fail 'development-only removals opt-out was accepted'
 jq '.max_request_bytes = 1048577' "$EXAMPLE" >"$tmp_dir/unbounded.json"
 ! validate_config "$tmp_dir/unbounded.json" || fail 'oversized request limit mutation was accepted'
 for issuer_suffix in '/path' '?query=1' '#fragment'; do

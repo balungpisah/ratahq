@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Locked whole-workspace verification with every real-PostgreSQL path enabled.
+# Locked whole-workspace tests with every real-PostgreSQL path enabled. Formatting and clippy
+# belong to scripts/verify.sh.
 set -Eeuo pipefail
 
 # shellcheck source=scripts/production-consumer/lib.sh

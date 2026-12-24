@@ -114,7 +114,8 @@ async function run() {
               id.includes("node_modules") ||
               id.includes("/src/lib/") ||
               id.includes("/src/components/") ||
-              id.includes("/src/crypto/")
+              id.includes("/src/crypto/") ||
+              id.includes("/sdk/typescript/src/")
             ) {
               return "runtime";
             }

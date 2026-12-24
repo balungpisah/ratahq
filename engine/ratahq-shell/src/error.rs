@@ -3,7 +3,7 @@
 //! Any `ratahq_consumer_client::Error` carrying an upstream problem `code`
 //! from the closed consumer table passes through with the table's canonical
 //! status and that code. A local input refusal maps to its closed 4xx code;
-//! everything else fails closed to `upstream-unavailable` 502. No new codes are
+//! everything else fails closed to `dependency-unavailable` 503. No new codes are
 //! invented, and no request bodies, tokens, or assertions are echoed.
 
 use std::time::Duration;
@@ -37,7 +37,7 @@ struct ProblemBody {
 /// upstream codes pass through with the table's canonical status (not the
 /// upstream status, so a weird upstream still fails closed to our table).
 /// A refusal of the caller's own input is the 4xx it deserves; everything the
-/// caller cannot fix is 502 `upstream-unavailable`. The match is exhaustive: a
+/// caller cannot fix is 503 `dependency-unavailable`. The match is exhaustive: a
 /// new client error variant must be classified here.
 pub fn map_client_error(error: ClientError) -> (StatusCode, String, String) {
     let input =
@@ -135,7 +135,7 @@ fn upstream_unavailable() -> (StatusCode, String, String) {
 }
 
 /// Convert a typed-client failure into the shell problem envelope, keeping an upstream numeric
-/// `Retry-After` on a 429.
+/// `Retry-After` on a 429 or 503.
 pub fn client_error_response(error: ClientError, request_id: &str) -> Response {
     let (status, code, detail, retry_after) = map_client_error_with_retry(error);
     problem_response_with_retry(status, &code, detail, request_id, retry_after)
@@ -162,8 +162,10 @@ pub fn problem_response_with_retry(
     retry_after: Option<u64>,
 ) -> Response {
     let mut response = problem_response(status, code, detail, request_id);
-    if status == StatusCode::TOO_MANY_REQUESTS
-        && let Some(retry_after) = retry_after
+    if matches!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
+    ) && let Some(retry_after) = retry_after
         && let Ok(value) = HeaderValue::from_str(&retry_after.to_string())
     {
         response.headers_mut().insert(header::RETRY_AFTER, value);
@@ -239,6 +241,28 @@ mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(code, "operation-not-found");
         assert_eq!(detail, "gone");
+    }
+
+    #[test]
+    fn retry_after_survives_on_429_and_503_only() {
+        for (code, kept) in [
+            ("registration-status-capacity-exhausted", true),
+            ("dependency-unavailable", true),
+            ("operation-not-found", false),
+        ] {
+            let error = ClientError::Http {
+                status: ReqwestStatus::SERVICE_UNAVAILABLE,
+                code: Some(code.to_owned()),
+                detail: None,
+                retry_after: Some(7),
+            };
+            let response = client_error_response(error, "rqh-test");
+            assert_eq!(
+                response.headers().get(header::RETRY_AFTER).is_some(),
+                kept,
+                "{code}"
+            );
+        }
     }
 
     #[test]

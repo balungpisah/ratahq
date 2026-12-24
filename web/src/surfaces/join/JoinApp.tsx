@@ -1,5 +1,6 @@
 import React, { useRef, useState } from "react";
 import { SurfaceNav } from "../../components/SurfaceNav";
+import { useWorkbenchServed } from "../../lib/workbench";
 import { AgentStatusPill } from "../../lib/agent-bridge";
 import { apiFetch, formatProblemSummary } from "../../lib/api";
 import { named, type PrepareRequest } from "../../lib/confirmed-request";
@@ -82,6 +83,7 @@ function unwrapObj(value: unknown): Record<string, unknown> | null {
 }
 
 export function JoinApp() {
+  const workbench = useWorkbenchServed();
   // Tab 1: Registration request state
   const [applicationId, setApplicationId] = useState("");
   const [keyId, setKeyId] = useState("key-v1");
@@ -141,6 +143,19 @@ export function JoinApp() {
     const { errs, valid } = checkDraft();
     setFieldErrors(errs);
     return valid;
+  };
+
+  // The credential file names both identifiers, so a changed one needs a new key.
+  const renameCredential = (set: (value: string) => void) => (value: string) => {
+    set(value);
+    if (!generated) return;
+    setGenerated(null);
+    setDownloaded(false);
+    setPhase("draft");
+    setFilingNotice({
+      tone: "warn",
+      text: `The key generated for ${generated.clientId} (${generated.keyId}) was dropped. Generate a new one and discard its file.`,
+    });
   };
 
   const handleGenerateKey = async () => {
@@ -394,7 +409,7 @@ export function JoinApp() {
 
   return (
     <div className="app-shell">
-      <SurfaceNav current="Join" rightSlot={<AgentStatusPill />} />
+      <SurfaceNav current="Join" workbench={workbench} rightSlot={<AgentStatusPill />} />
       <main className="main-container is-narrow stack-lg">
         <div className="page-header">
           <p className="page-eyebrow">Workload Registration</p>
@@ -425,7 +440,7 @@ export function JoinApp() {
                   <Input
                     disabled={frozen}
                     value={applicationId}
-                    onValueChange={setApplicationId}
+                    onValueChange={renameCredential(setApplicationId)}
                     placeholder="e.g. acme-community"
                   />
                   <FieldDescription>
@@ -441,7 +456,7 @@ export function JoinApp() {
                   <Input
                     disabled={frozen}
                     value={keyId}
-                    onValueChange={setKeyId}
+                    onValueChange={renameCredential(setKeyId)}
                     placeholder="key-v1"
                   />
                   {fieldErrors.keyId ? <FieldError>{fieldErrors.keyId}</FieldError> : null}

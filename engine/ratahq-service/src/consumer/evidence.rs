@@ -37,9 +37,9 @@ use crate::{
     },
     evidence_intake::EvidenceRecordSubmission,
     evidence_persistence::{
-        EvidenceProvenance, EvidenceSigner, ObservationOpportunityId, PersistedRecord,
-        ProtectedContentReference, ProvenanceChannel, RecordAuthorityDeclaration, RetentionPolicy,
-        TransitionSubmission, WorkloadSigningKey,
+        EvidencePersistenceError, EvidenceProvenance, EvidenceSigner, ObservationOpportunityId,
+        PersistedRecord, ProtectedContentReference, ProvenanceChannel, RecordAuthorityDeclaration,
+        RetentionPolicy, TransitionSubmission, WorkloadSigningKey,
     },
     service::ReadCore,
 };
@@ -122,6 +122,7 @@ pub(crate) struct EvidenceRecordPlan {
     pub tenant: TenantId,
     pub submission: EvidenceRecordSubmission,
     pub signer: EvidenceSigner,
+    pub authorized_at: u64,
 }
 
 /// One authorized transition submission, frozen against the published authority.
@@ -129,6 +130,7 @@ pub(crate) struct EvidenceTransitionPlan {
     pub tenant: TenantId,
     pub submission: TransitionSubmission,
     pub signer: EvidenceSigner,
+    pub authorized_at: u64,
 }
 
 impl ReadCore {
@@ -206,6 +208,7 @@ impl ReadCore {
             tenant,
             submission,
             signer,
+            authorized_at: now,
         })
     }
 
@@ -242,6 +245,7 @@ impl ReadCore {
                 provenance: stamped_provenance(request.provenance, &application),
             },
             signer,
+            authorized_at: now,
         })
     }
 
@@ -288,16 +292,21 @@ impl ReadCore {
         }))
     }
 
-    /// Whether `planned` is still the client's registered, enabled key in this publication.
-    /// Checked again once the tenant's ledger lock is held, so a key rotated or a client
-    /// disabled while the write waited never signs it.
-    pub(crate) fn workload_signer_current(&self, planned: &EvidenceSigner) -> bool {
+    /// Require that `planned` is still the client's registered, enabled key in this publication
+    /// and that its application is still serving. `authorized_at` is when the write was authorized.
+    /// Checked again once the tenant's ledger lock is held, so a key rotated, a client disabled or
+    /// an application suspended while the write waited refuses it.
+    pub(crate) fn confirm_evidence_signer(
+        &self,
+        planned: &EvidenceSigner,
+        authorized_at: u64,
+    ) -> Result<(), EvidencePersistenceError> {
         let EvidenceSigner::WorkloadClient(planned) = planned else {
-            return true;
+            return Ok(());
         };
         self.client_authority()
             .registration(&planned.client_id)
-            .is_some_and(|registration| {
+            .filter(|registration| {
                 registration.enabled
                     && registration.tenant_id == planned.tenant_id.as_str()
                     && registration.application_id == planned.application_id.as_str()
@@ -305,6 +314,9 @@ impl ReadCore {
                     && registration.key_epoch == planned.key_epoch
                     && registration.verifying_key == planned.verifying_key
             })
+            .ok_or(EvidencePersistenceError::SignerRetired)?;
+        self.require_serving_registration(&planned.client_id, authorized_at)
+            .map_err(|_| EvidencePersistenceError::ApplicationNotServing)
     }
 }
 

@@ -8,7 +8,6 @@
 use ratahq_identifiers::{
     IdentifierValidation, validate_identifier as validate_canonical_identifier,
 };
-use serde::{Deserialize, Serialize};
 
 use crate::error::EngineError;
 
@@ -59,71 +58,10 @@ canonical_identifier!(
     "subject_id"
 );
 canonical_identifier!(
-    /// The operator-scoped principal that administratively controls a subject.
-    ControllerId,
-    "controller_id"
-);
-canonical_identifier!(
-    /// The operator's own principal namespace root, scoping every derived budget key.
+    /// The operator's own principal.
     OperatorPrincipal,
     "operator_principal"
 );
-
-/// The decided control dispositions. `UnknownOrUnavailable` exists so refusals can name
-/// what was missing; it never flows into a computation.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields, tag = "state", rename_all = "kebab-case")]
-pub enum ControlDisposition {
-    /// The controller holds exactly one subject in the requested population.
-    KnownIndependent,
-    /// The controller holds two or more subjects; all of them share one governed budget.
-    KnownCommonControl { control_group: String },
-    /// The roster has no entry for this subject. The run that produced this refuses.
-    UnknownOrUnavailable { reason_class: String },
-}
-
-/// A subject's derived budget coordinates. The influence principal is always the
-/// subject's own; only the budget key is shared under common control.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct SubjectControl {
-    pub subject: SubjectId,
-    pub disposition: ControlDisposition,
-    pub influence_principal: String,
-    pub budget_key: String,
-    pub budget_class: BudgetClass,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum BudgetClass {
-    Human,
-    CommonControl,
-}
-
-impl BudgetClass {
-    /// The serialized name, as an execution artifact's principal budget sink spells it.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Human => "human",
-            Self::CommonControl => "common-control",
-        }
-    }
-}
-
-/// The subject's own influence principal: `principal:<subject>`.
-pub fn influence_principal(subject: &SubjectId) -> String {
-    format!("principal:{subject}")
-}
-
-/// The shared governed budget key for one controller's group:
-/// `control-group:<operator>:<controller>`.
-pub fn common_control_budget_key(
-    operator: &OperatorPrincipal,
-    controller: &ControllerId,
-) -> String {
-    format!("control-group:{operator}:{controller}")
-}
 
 pub(crate) fn validate_identifier(field: &'static str, value: &str) -> Result<(), EngineError> {
     let reason = match validate_canonical_identifier(value) {
@@ -157,20 +95,5 @@ mod tests {
         let parsed: SubjectId = serde_json::from_str("\"alice\"").unwrap();
         assert_eq!(parsed.as_str(), "alice");
         assert!(serde_json::from_str::<SubjectId>("\"-bad\"").is_err());
-    }
-
-    #[test]
-    fn budget_coordinates_are_exact_formats() {
-        let subject = SubjectId::new("alice").unwrap();
-        let operator = OperatorPrincipal::new("operator-principal").unwrap();
-        let controller = ControllerId::new("adversary").unwrap();
-        assert_eq!(influence_principal(&subject), "principal:alice");
-        assert_eq!(
-            common_control_budget_key(&operator, &controller),
-            "control-group:operator-principal:adversary"
-        );
-        for class in [BudgetClass::Human, BudgetClass::CommonControl] {
-            assert_eq!(serde_json::to_value(class).unwrap(), class.as_str());
-        }
     }
 }

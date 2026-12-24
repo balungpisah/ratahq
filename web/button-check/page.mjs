@@ -105,6 +105,29 @@ export async function openPage(origin, path, coverage, cookies = new Map()) {
   };
   Object.defineProperty(window, "crypto", { value: crypto });
   Object.defineProperty(window.navigator, "clipboard", { value: { writeText: async () => {} } });
+  // A device that always confirms.
+  window.PublicKeyCredential = class {
+    static parseRequestOptionsFromJSON(options) {
+      if (!options.challenge) throw new TypeError("these are not passkey options");
+      return options;
+    }
+    static parseCreationOptionsFromJSON = this.parseRequestOptionsFromJSON;
+    constructor(response) {
+      this.response = response;
+    }
+    toJSON() {
+      const id = "AQEBAQEBAQEBAQEBAQEBAQ";
+      return { id, rawId: id, type: "public-key", response: this.response };
+    }
+  };
+  const credential = async (response) =>
+    new window.PublicKeyCredential({ clientDataJSON: "e30", ...response });
+  Object.defineProperty(window.navigator, "credentials", {
+    value: {
+      create: () => credential({ attestationObject: "oA" }),
+      get: () => credential({ authenticatorData: "AA", signature: "AA" }),
+    },
+  });
   window.URL.createObjectURL = () => "blob:stand-in";
   window.URL.revokeObjectURL = () => {};
   window.matchMedia ??= () => ({
@@ -161,6 +184,8 @@ export async function openPage(origin, path, coverage, cookies = new Map()) {
     sent
       .filter((request) => request.status < 200 || request.status >= 300)
       .filter((request) => !(request.status === 401 && /\/session$/.test(request.path)))
+      // Only a session signed in to RataHQ itself has passkeys; any other is told so.
+      .filter((request) => !(request.status === 403 && /\/subject\/passkeys$/.test(request.path)))
       .map(
         (request) =>
           `${request.method} ${request.path} answered ${request.status} ${request.detail}`,
@@ -232,6 +257,28 @@ export async function openPage(origin, path, coverage, cookies = new Map()) {
     if (matches.length === 1) return matches[0];
     missing(`${matches.length} controls (${kind}) are labelled ${label}`);
     return null;
+  };
+
+  /**
+   * Whether an agent's press on a marked control asks the person, who then says no. It asks only
+   * when exactly one registered request stands behind the mark.
+   */
+  const agentAsks = async (element) => {
+    const mark = element.getAttribute("data-agent-confirm").trim().slice(0, 200);
+    const agent = window.__ratahqAgent;
+    const ref = agent.snapshot().find((item) => item.confirm === mark)?.ref ?? labelOf(element);
+    let answer = null;
+    const acting = agent.act({ steps: [{ ref, action: "press" }] }).then((result) => {
+      answer = result;
+    });
+    const question = () => document.querySelector('[role="alertdialog"]');
+    for (let waited = 0; waited < 100 && !answer && !question(); waited += 1) await settle();
+    const asked = question();
+    if (!asked) return false;
+    [...asked.querySelectorAll("button")].find((button) => text(button) === "Cancel").click();
+    await acting;
+    await settle();
+    return true;
   };
 
   const rowText = (row) => [...row.cells].map(text).join(" ");
@@ -323,6 +370,14 @@ export async function openPage(origin, path, coverage, cookies = new Map()) {
       const control = describe(element);
       const wasDisabled = disabled(element);
       checkOwnRequests();
+      const problems = [];
+      if (!wasDisabled && element.hasAttribute("data-agent-confirm")) {
+        if (!(await agentAsks(element))) {
+          problems.push("it is marked for confirmation, but an agent's press asks nobody");
+        }
+        if (requests.length > 0) problems.push("an agent's refused press sent a request");
+        requests = [];
+      }
       element.click();
       await settle();
       // A slow machine may still be signing; a refusal or a dead button ends the wait early.
@@ -335,7 +390,7 @@ export async function openPage(origin, path, coverage, cookies = new Map()) {
       requests = [];
       coverage.pressed(control);
       if (sent.length > 0) coverage.sent(surface);
-      const problems = refusals(sent);
+      problems.push(...refusals(sent));
       for (const wanted of expected) {
         if (!sent.some((request) => matches(request, wanted))) problems.push(`never sent ${wanted}`);
       }

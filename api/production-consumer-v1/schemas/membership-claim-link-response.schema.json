@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:ratahq:production-consumer-v1:membership-claim-link-response",
-  "description": "A single-use claim link for one unclaimed active membership of the calling application. It is held in memory only: a repeated request issues a new one, and a service restart ends it.",
+  "description": "A claim link for one unclaimed active membership of the calling application. It stays valid until it expires, and stops working once the membership is claimed. It is held in memory only: a repeated request issues a new one, and a service restart ends it.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -26,7 +26,7 @@
         "claim_token": {
           "type": "string",
           "pattern": "^[A-Za-z0-9_-]{43}$",
-          "description": "Single-use secret. Deliver it to the person and do not store or log it."
+          "description": "Secret. Deliver it to the person and do not store or log it."
         },
         "ceremony_id": {
           "type": "string",

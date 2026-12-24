@@ -19,6 +19,15 @@ groups:
           summary: "RataHQ process is not scrapeable"
           runbook: operations/production-consumer-v1.md#steady-state-operation
 
+      - alert: RataHQListedSplitPending
+        expr: ratahq_startup_splits_pending > 0
+        for: 1m
+        labels:
+          severity: page
+        annotations:
+          summary: "A restored merge needs a repeat split by two adjudicators"
+          runbook: operations/production-consumer-v1.md#the-removals-list
+
       - alert: RataHQNotAccepting
         expr: ratahq_readiness{component="accepting"} == 0
         for: 2m
@@ -39,36 +48,27 @@ groups:
           description: "The periodic writable-primary and least-privilege check failed. Readiness is withdrawn until it recovers."
           runbook: operations/production-consumer-v1.md#database-preparation-and-least-privilege
 
-      - alert: RataHQServicePoisoned
-        expr: ratahq_readiness{component="service"} == 0
+      # A poisoned service and a stepped clock end the process within moments, before a scrape can
+      # see the service or clock gauge at 0. Only the new start time survives the restart.
+      - alert: RataHQRestarted
+        expr: changes(ratahq_process_start_time_seconds[10m]) > 0
         for: 0m
-        labels:
-          severity: page
-        annotations:
-          summary: "RataHQ owning service is poisoned; the process is exiting for supervisor restart"
-          description: "A durable write became ambiguous. Do not edit rows; let the supervisor relaunch and reconcile by idempotency key."
-          runbook: operations/production-consumer-v1.md#conflict-poison-and-incident-response
-
-  - name: ratahq-clock
-    rules:
-      - alert: RataHQClockStepped
-        expr: increase(ratahq_clock_steps_total[10m]) > 0
-        for: 0m
-        labels:
-          severity: page
-        annotations:
-          summary: "Host wall clock stepped beyond tolerance ({{ $labels.direction }})"
-          description: "The process withdrew readiness and exited nonzero. Investigate host time synchronisation before the supervisor's relaunch is trusted."
-          runbook: operations/production-consumer-v1.md#steady-state-operation
-
-      - alert: RataHQClockDrifting
-        expr: abs(ratahq_clock_drift_seconds) > 0.5
-        for: 5m
         labels:
           severity: warn
         annotations:
-          summary: "Wall clock is drifting against the monotonic clock"
-          description: "Sustained drift below the step tolerance still indicates broken time synchronisation."
+          summary: "RataHQ restarted"
+          description: "Expected after a deployment. Otherwise read the last shutdown-begin event: service-poisoned means a durable write became ambiguous, clock-stepped means the host clock jumped. Do not edit rows; reconcile by idempotency key."
+          runbook: operations/production-consumer-v1.md#conflict-poison-and-incident-response
+
+      - alert: RataHQRestartLoop
+        expr: changes(ratahq_process_start_time_seconds[30m]) >= 3
+        for: 0m
+        labels:
+          severity: page
+        annotations:
+          summary: "RataHQ keeps restarting"
+          description: "Three restarts within thirty minutes. The shutdown-begin and process-refused events name the reason: a poisoned service, a stepped clock or a refused start."
+          runbook: operations/production-consumer-v1.md#conflict-poison-and-incident-response
 
   # Seconds left for the operator, and for the first adjudicator to end. No label names anybody.
   # The three ranges do not overlap, so each role has one alert at a time.
@@ -126,7 +126,7 @@ groups:
           runbook: operations/production-consumer-v1.md#rotation-and-revocation
 
       - alert: RataHQAuthorizationOrIsolationRefusals
-        expr: sum(rate(ratahq_http_problems_total{code=~"access-denied|access_token_scope_insufficient|workload_authority_revoked|operation-not-found"}[5m])) > 0.2
+        expr: sum(rate(ratahq_http_problems_total{code=~"access_token_scope_insufficient|workload_authority_revoked|operation-not-found"}[5m])) > 0.2
         for: 10m
         labels:
           severity: warn
@@ -243,3 +243,25 @@ groups:
         annotations:
           summary: "Sustained subject rate-limit rejections"
           description: "End-person subject endpoints are rejecting requests at a sustained rate. Check for credential or recovery-code brute-force traffic."
+
+  - name: ratahq-sign-in
+    rules:
+      - alert: RataHQSignInProviderKeyRefreshFailing
+        expr: ratahq_provider_key_routes{state="failing"} > 0
+        for: 15m
+        labels:
+          severity: warn
+        annotations:
+          summary: "Sign-in provider keys cannot be refreshed"
+          description: "The provider's key-set address does not give a usable answer. Sign-in continues with the current keys until their time limit, and stops earlier for a key the provider has already replaced."
+          runbook: operations/production-consumer-v1.md#sign-in-provider-keys
+
+      - alert: RataHQSignInProviderKeysExpired
+        expr: ratahq_provider_key_routes{state="expired"} > 0
+        for: 1m
+        labels:
+          severity: page
+        annotations:
+          summary: "Sign-in is refused: a provider's keys reached their time limit"
+          description: "No refresh succeeded for at least six days. Nobody can sign in through the route until a refresh succeeds or its administrator sets the current keys."
+          runbook: operations/production-consumer-v1.md#sign-in-provider-keys

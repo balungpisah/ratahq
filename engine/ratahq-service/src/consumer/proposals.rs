@@ -1,9 +1,9 @@
 //! Phase C of `docs/plans/identity-adjudication-api.md`: dual-control merge and split.
 //!
-//! One adjudicator files a proposal with a frozen payload (nothing in the register changes);
-//! a second, distinct, currently enabled adjudicator approves it, which applies exactly that
-//! payload through `merge_persons` / `split_merge` in the same command that journals the dual
-//! control. The proposer may withdraw it; any other adjudicator may refuse it. Proposals expire
+//! One adjudicator files a proposal with a frozen payload. A second, distinct, currently
+//! enabled adjudicator approves it. The same command records both decisions and applies the
+//! payload through `merge_persons_with_id` or `split_merge_at`. The proposer may withdraw it.
+//! Any other adjudicator may refuse it. Proposals expire
 //! after [`crate::client_auth::IDENTITY_PROPOSAL_TTL_SECONDS`].
 //!
 //! Authority rules: `knowledge/governance/decision-rights.md` and
@@ -12,10 +12,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use ratahq_contract::case_embeds_subject;
 use ratahq_engine::{OperatorPrincipal, SubjectId};
 use ratahq_identity::{
-    DualControlApproval, IdentityError, IdentityRegister, MergeAuthorization, MergeRecord,
-    SplitAssignment, SplitAuthorization,
+    DualControlApproval, IdentityError, MergeAuthorization, MergeRecord, SplitAssignment,
+    SplitAuthorization,
     domain::{ActorRef, BindingId, MembershipId, ResolutionCaseId},
 };
 use serde::{Deserialize, Serialize};
@@ -23,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use super::{
     ADJUDICATION_SCOPE, AffectedHistoryScope, ConsumerOperationResult, OperationHistoryDescriptor,
     OperationView, PreparedConsumerOperation,
-    adjudication::{case_embeds_subject, identity_refusal, valid_reason_class},
+    adjudication::{identity_refusal, valid_reason_class},
     history::AdjudicationSummary,
     operation::{
         ConsumerOperationIntent, check_command, consumer_refusal, fingerprint, store_view,
@@ -131,23 +132,25 @@ pub struct IdentityProposalView {
     pub decided_by_client_id: Option<String>,
     pub decision_reason_class: Option<String>,
     pub decided_at_unix_seconds: Option<u64>,
-    /// The people a split separates again. Its approval leaves each of them without any
+    /// The people a split separates again, also where an ambiguous assignment does. Its approval leaves each of them without any
     /// sign-in, and nothing they or an application can do gives one back.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub left_without_sign_in: BTreeSet<SubjectId>,
-    /// The person a merge took in whom its split gives no account back, because it assigns
-    /// nothing to them. A merge is split only once, so its approval is final for them.
+    /// The person a merge took in whom its split gives no account back, because it neither
+    /// assigns anything to them nor separates them. A merge is split only once, so its approval is final for them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub not_restored: Option<SubjectId>,
 }
 
 impl IdentityProposalView {
-    fn of(proposal: &StoredIdentityProposal, identity: &IdentityRegister, now: u64) -> Self {
+    fn of(proposal: &StoredIdentityProposal, core: &ReadCore, now: u64) -> Self {
+        let identity = core.identity();
+        let departures = core.split_departures();
         let decision = proposal.decision.as_ref();
         let (left_without_sign_in, not_restored) = match &proposal.payload {
             IdentityProposalPayload::Merge(_) => (BTreeSet::new(), None),
             IdentityProposalPayload::Split(split) => {
-                let restored: BTreeSet<_> = split
+                let mut restored: BTreeSet<_> = split
                     .assignments
                     .values()
                     .filter_map(|assignment| match assignment {
@@ -155,10 +158,15 @@ impl IdentityProposalView {
                         SplitAssignment::RemainsWith { .. } | SplitAssignment::Ambiguous => None,
                     })
                     .collect();
-                let not_restored = identity
-                    .merge_record(&split.merge_case)
-                    .map(|merge| merge.duplicate.clone())
-                    .filter(|duplicate| !restored.contains(duplicate));
+                let mut not_restored = None;
+                if let Some(merge) = identity.merge_record(&split.merge_case) {
+                    let departures = departures.and_then(|merges| merges.get(&merge.merge_id));
+                    if identity.split_restores_duplicate(split, merge, departures) {
+                        restored.insert(merge.duplicate.clone());
+                    } else {
+                        not_restored = Some(merge.duplicate.clone());
+                    }
+                }
                 (restored, not_restored)
             }
         };
@@ -487,7 +495,7 @@ impl ReadCore {
         self.client_authority()
             .identity_proposal(proposal_id)
             .filter(|proposal| proposal.payload.kind() == kind)
-            .map(|proposal| IdentityProposalView::of(proposal, self.identity(), now))
+            .map(|proposal| IdentityProposalView::of(proposal, self, now))
             .ok_or_else(unknown_proposal)
     }
 }
@@ -673,7 +681,7 @@ impl RataHqService {
             expires_at_unix_seconds: now.saturating_add(IDENTITY_PROPOSAL_TTL_SECONDS),
             decision: None,
         };
-        let view = IdentityProposalView::of(&proposal, self.identity(), now);
+        let view = IdentityProposalView::of(&proposal, &self.core, now);
         self.client_authority_mut()
             .insert_identity_proposal(proposal, now)
             .map_err(|_| ServiceError::ConsumerRefused {
@@ -821,6 +829,7 @@ impl RataHqService {
                 let proposer = ActorRef::new(proposal.proposer_client_id.clone())
                     .map_err(ServiceError::Identity)?;
                 let merged_at = self.merges_applied_at();
+                let departures = self.core.split_departures.clone();
                 let (capability, identity) = self.identity_adjudication(&intent.workload)?;
                 identity
                     .record_dual_control_approval(
@@ -837,15 +846,26 @@ impl RataHqService {
                     .map_err(identity_refusal)?;
                 match proposal.payload.clone() {
                     IdentityProposalPayload::Merge(merge) => {
+                        let mut random_id = [0; 32];
+                        getrandom::fill(&mut random_id).map_err(|error| {
+                            ServiceError::PersistenceFailed {
+                                detail: format!(
+                                    "operating-system randomness unavailable for merge: {error}"
+                                ),
+                            }
+                        })?;
                         merge_record = Some(
                             identity
-                                .merge_persons(&capability, merge)
+                                .merge_persons_with_id(&capability, merge, random_id)
                                 .map_err(identity_refusal)?,
                         );
                     }
                     IdentityProposalPayload::Split(split) => {
+                        let owners = identity
+                            .merge_record(&split.merge_case)
+                            .and_then(|merge| departures.as_ref()?.get(&merge.merge_id));
                         identity
-                            .split_merge_applied_at(&capability, split, &merged_at)
+                            .split_merge_at(&capability, split, now, owners, &merged_at)
                             .map_err(identity_refusal)?;
                     }
                 }
@@ -867,7 +887,7 @@ impl RataHqService {
             .core
             .client_authority()
             .identity_proposal(&proposal.proposal_id)
-            .map(|proposal| IdentityProposalView::of(proposal, self.identity(), now))
+            .map(|proposal| IdentityProposalView::of(proposal, &self.core, now))
             .ok_or_else(|| ServiceError::DurableStateUnreadable {
                 detail: "a decided proposal was pruned in its own command".to_owned(),
             })?;

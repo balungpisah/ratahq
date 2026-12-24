@@ -54,7 +54,7 @@ mod evidence_http_tests;
 #[path = "consumer/mutation_http_tests.rs"]
 mod mutation_http_tests;
 
-struct ReadGate {
+pub(crate) struct ReadGate {
     entered: Semaphore,
     release: Semaphore,
     enabled: AtomicBool,
@@ -87,6 +87,8 @@ struct ReadGate {
     evidence_writes: AtomicU64,
     /// Refuse evidence record/transition writes as a backend failure.
     fail_evidence_writes: AtomicBool,
+    /// Refuse to end a subject session.
+    pub(crate) fail_session_ends: AtomicBool,
 }
 
 impl ReadGate {
@@ -111,6 +113,7 @@ impl ReadGate {
             gate_evidence_writes: AtomicBool::new(false),
             evidence_writes: AtomicU64::new(0),
             fail_evidence_writes: AtomicBool::new(false),
+            fail_session_ends: AtomicBool::new(false),
         }
     }
 
@@ -193,9 +196,18 @@ impl ReadGate {
 // Clone is safe: `inner` shares the in-memory store's state and `gate` is already Arc-shared,
 // so a clone gates through the identical read path rather than an independent store.
 #[derive(Clone)]
-struct GatedStore {
+pub(crate) struct GatedStore {
     inner: InMemoryStore,
-    gate: Arc<ReadGate>,
+    pub(crate) gate: Arc<ReadGate>,
+}
+
+impl GatedStore {
+    pub(crate) fn over(inner: InMemoryStore) -> Self {
+        Self {
+            inner,
+            gate: Arc::new(ReadGate::new()),
+        }
+    }
 }
 
 impl ServiceStateStore for GatedStore {
@@ -370,6 +382,11 @@ impl ServiceStateStore for GatedStore {
         reason: &str,
         now_unix_seconds: u64,
     ) -> Result<bool, ratahq_store::StoreError> {
+        if self.gate.fail_session_ends.load(Ordering::SeqCst) {
+            return Err(StoreError::Backend {
+                reason: "injected session end failure".to_owned(),
+            });
+        }
         self.inner
             .revoke_subject_session(operator, verifier, reason, now_unix_seconds)
             .await
@@ -505,12 +522,6 @@ impl EvidenceV2Store for GatedStore {
     ) -> Result<Vec<ratahq_store::StoredEvidenceRecord>, StoreError> {
         self.inner.list_evidence_records(tenant_id).await
     }
-    async fn list_evidence_record_coordinates(
-        &self,
-        tenant_id: &str,
-    ) -> Result<Vec<ratahq_store::StoredEvidenceRecordCoordinate>, StoreError> {
-        self.inner.list_evidence_record_coordinates(tenant_id).await
-    }
     async fn put_evidence_transition(
         &self,
         envelope: &ratahq_store::EvidenceTransitionEnvelope,
@@ -532,14 +543,6 @@ impl EvidenceV2Store for GatedStore {
         tenant_id: &str,
     ) -> Result<Vec<ratahq_store::StoredEvidenceTransition>, StoreError> {
         self.inner.list_evidence_transitions(tenant_id).await
-    }
-    async fn list_evidence_transition_coordinates(
-        &self,
-        tenant_id: &str,
-    ) -> Result<Vec<ratahq_store::StoredEvidenceTransitionCoordinate>, StoreError> {
-        self.inner
-            .list_evidence_transition_coordinates(tenant_id)
-            .await
     }
     async fn erase_evidence_record(
         &self,

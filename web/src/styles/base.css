@@ -550,7 +550,6 @@ pre {
 
 .input,
 .textarea,
-.select-native,
 [data-slot="input"],
 [data-slot="textarea"],
 [data-slot="select-trigger"] {
@@ -575,7 +574,6 @@ pre {
 
 .input:focus-visible,
 .textarea:focus-visible,
-.select-native:focus-visible,
 [data-slot="input"]:focus-visible,
 [data-slot="textarea"]:focus-visible,
 [data-slot="select-trigger"]:focus-visible {
@@ -858,16 +856,4 @@ pre {
   justify-content: flex-end;
   gap: 0.65rem;
   margin-top: 1rem;
-}
-
-.sr-only {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  padding: 0;
-  margin: -1px;
-  overflow: hidden;
-  clip: rect(0, 0, 0, 0);
-  white-space: nowrap;
-  border: 0;
 }

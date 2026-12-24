@@ -2104,6 +2104,42 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn get_access_reads_when_the_callers_access_ends() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (token_stream, _) = listener.accept().unwrap();
+            let (headers, _) = read_request(&token_stream);
+            assert!(headers.starts_with("POST /api/v1/token HTTP/1.1"));
+            respond(token_stream, "200 OK", token_body("rt1_access", 600));
+            let (stream, _) = listener.accept().unwrap();
+            let headers = read_head(&stream);
+            assert!(headers.starts_with("GET /api/v1/access HTTP/1.1"));
+            assert!(
+                headers
+                    .to_ascii_lowercase()
+                    .contains("authorization: bearer rt1_access\r\n")
+            );
+            respond(
+                stream,
+                "200 OK",
+                serde_json::from_str(include_str!(
+                    "../../../api/production-consumer-v1/fixtures/positive/access-response-due.json"
+                ))
+                .unwrap(),
+            );
+        });
+        let client = cached_test_client(&address);
+        let answer = client.get_access().await.unwrap();
+        assert_eq!(
+            answer["result"]["access_ends_at_unix_seconds"],
+            1_800_000_000
+        );
+        assert_eq!(answer["result"]["renewal_due"], true);
+        server.join().unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn lifecycle_and_scoped_reads_use_the_contribution_surface() {
         const CLAIM_ID: &str = "example://member/alex/event/3";
         const SUBJECT: &str = "example://member/alex";

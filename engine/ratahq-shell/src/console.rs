@@ -19,18 +19,16 @@ use serde::Serialize;
 pub const ACTIVITY_CAPACITY: usize = 500;
 pub const OPERATION_CAPACITY: usize = 100;
 pub const SAMPLE_TTL: Duration = Duration::from_secs(2);
-/// The `[10m]` window of `increase(ratahq_clock_steps_total[10m]) > 0` in `alerts.yaml`.
-pub const CLOCK_STEP_WINDOW: Duration = Duration::from_secs(600);
 /// Background sampling cadence: alert windows and `for:` durations accumulate without an open
 /// console.
 pub const ALERT_SAMPLE_PERIOD: Duration = Duration::from_secs(15);
 const WINDOW_5M: Duration = Duration::from_secs(300);
 const WINDOW_15M: Duration = Duration::from_secs(900);
+const WINDOW_10M: Duration = Duration::from_secs(600);
+const WINDOW_30M: Duration = Duration::from_secs(1800);
 const MAX_ALERT_WINDOW: Duration = WINDOW_15M;
 /// A 900 s window holds at most ~451 observations at the [`SAMPLE_TTL`] floor; defensive only.
 const MAX_WINDOW_OBSERVATIONS: usize = 512;
-/// `abs(ratahq_clock_drift_seconds) > 0.5` in `alerts.yaml`.
-const CLOCK_DRIFT_SECONDS: f64 = 0.5;
 /// `RataHQSlowRequests` threshold; an exact `le="1"` boundary of the shared
 /// `ratahq_telemetry::metrics::DURATION_BUCKETS` (asserted in the tests).
 pub const SLOW_REQUEST_SECONDS: f64 = 1.0;
@@ -243,7 +241,7 @@ pub struct ComponentView {
     pub healthy: bool,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug)]
 pub struct RequestCount {
     pub route: String,
     pub method: String,
@@ -251,21 +249,17 @@ pub struct RequestCount {
     pub count: u64,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug)]
 pub struct ProblemCount {
     pub code: String,
     pub count: u64,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug)]
 pub struct LatencyView {
     pub route: String,
     pub count: u64,
-    pub mean_seconds: Option<f64>,
-    pub p95_upper_bound_seconds: Option<f64>,
-    /// Cumulative count in the `le` bucket equal to `SLOW_REQUEST_SECONDS`, if exported. Not
-    /// serialized.
-    #[serde(skip)]
+    /// Cumulative count in the `le` bucket equal to `SLOW_REQUEST_SECONDS`, if exported.
     pub within_slow_threshold: Option<u64>,
 }
 
@@ -288,6 +282,9 @@ pub struct ProcessMetrics {
     pub trust_opinion_abstained: u64,
     pub store_ssi_retries: u64,
     pub subject_rate_limited: u64,
+    pub provider_key_routes_failing: Option<u64>,
+    pub provider_key_routes_expired: Option<u64>,
+    pub startup_splits_pending: Option<u64>,
 }
 
 impl ProcessMetrics {
@@ -324,7 +321,7 @@ struct SamplerState {
     probe_states: HashMap<&'static str, &'static str>,
     component_states: BTreeMap<String, bool>,
     alert_states: HashMap<&'static str, (&'static str, u64)>,
-    clock_steps: Option<ClockStepTrack>,
+    restarts: Option<RestartTrack>,
     windows: Option<WindowHistory>,
     /// When each rule's raw condition started holding, for `for:` gating.
     pending_since: HashMap<&'static str, Instant>,
@@ -332,90 +329,65 @@ struct SamplerState {
     gate_started_at: Option<Option<f64>>,
 }
 
-/// What the shell has seen of `ratahq_clock_steps_total` (backward + forward) for one process
-/// incarnation, identified by `ratahq_process_start_time_seconds`.
-#[derive(Clone, Copy, Debug)]
-struct ClockStepTrack {
-    started_at_unix_seconds: Option<f64>,
-    total: u64,
+/// The changes of `ratahq_process_start_time_seconds` the shell has seen.
+#[derive(Debug)]
+struct RestartTrack {
+    started_at_unix_seconds: f64,
     first_seen: Instant,
-    last_increase: Option<Instant>,
-    /// The first observation already carried steps that cannot be placed in time.
-    unexplained_initial: bool,
+    /// How long the first process had run when it was first seen.
+    first_age: Duration,
+    changes: VecDeque<Instant>,
 }
 
-/// Windowed `RataHQClockStepped`: `firing` only when the step total increased within
-/// [`CLOCK_STEP_WINDOW`], mirroring `increase(ratahq_clock_steps_total[10m]) > 0`.
-///
-/// - Same process (same start time, total not decreased): an increase since the previous
-///   sample is stamped at this observation (the latest moment it can have happened, so the
-///   alert never clears early), and fires until the window has passed.
-/// - First observation of a process (shell boot, a new start time, or a counter reset): a total
-///   of 0 is `ok`. A non-zero total fires if the process started within the window, since every
-///   step it counts then happened inside the window; it is stamped at this observation. If the
-///   process is older (or its start time is absent), the steps may or may not be recent, so the
-///   state is `unknown` until the shell has watched the counter for a full window without an
-///   increase, then `ok`. The shell does not guess `ok` for a step it cannot place.
-/// - No step series: `unknown`, as before.
-///
-/// Window arithmetic uses the monotonic clock; only the process-start comparison needs wall time.
-fn clock_stepped_state(
-    track: &mut Option<ClockStepTrack>,
-    process: &Result<ProcessMetrics, ProcessError>,
+impl RestartTrack {
+    /// Whether at least `at_least` changes lie within `window`, as `changes(...[window])` counts
+    /// them. A failed scrape does not hide them. Until the shell can account for the full window, a
+    /// process that began inside it may itself be a restart, so the state is `unknown`, not `ok`.
+    fn state(&self, window: Duration, at_least: usize, now: Instant) -> &'static str {
+        let seen = self
+            .changes
+            .iter()
+            .filter(|at| now.saturating_duration_since(**at) < window)
+            .count();
+        if seen >= at_least {
+            "firing"
+        } else if now.saturating_duration_since(self.first_seen) + self.first_age < window {
+            "unknown"
+        } else {
+            "ok"
+        }
+    }
+}
+
+fn observe_restarts(
+    track: &mut Option<RestartTrack>,
+    metrics: &ProcessMetrics,
     now: Instant,
     now_unix_ms: u64,
-) -> &'static str {
-    let Ok(metrics) = process else {
-        return "unknown";
+) {
+    let Some(started) = metrics.started_at_unix_seconds else {
+        return;
     };
-    if metrics.clock_steps_backward.is_none() && metrics.clock_steps_forward.is_none() {
-        return "unknown";
+    let Some(track) = track else {
+        let age = now_unix_ms as f64 / 1000.0 - started;
+        *track = Some(RestartTrack {
+            started_at_unix_seconds: started,
+            first_seen: now,
+            first_age: Duration::try_from_secs_f64(age).unwrap_or_default(),
+            changes: VecDeque::new(),
+        });
+        return;
+    };
+    if track.started_at_unix_seconds != started {
+        track.started_at_unix_seconds = started;
+        track.changes.push_back(now);
     }
-    let total = metrics
-        .clock_steps_backward
-        .unwrap_or(0)
-        .saturating_add(metrics.clock_steps_forward.unwrap_or(0));
-    let started_at = metrics.started_at_unix_seconds;
-    let next = match *track {
-        Some(previous)
-            if previous.started_at_unix_seconds == started_at && total >= previous.total =>
-        {
-            ClockStepTrack {
-                total,
-                last_increase: if total > previous.total {
-                    Some(now)
-                } else {
-                    previous.last_increase
-                },
-                ..previous
-            }
-        }
-        _ => {
-            let now_unix_seconds = now_unix_ms as f64 / 1000.0;
-            let started_recently = started_at.is_some_and(|started| {
-                now_unix_seconds - started <= CLOCK_STEP_WINDOW.as_secs_f64()
-            });
-            ClockStepTrack {
-                started_at_unix_seconds: started_at,
-                total,
-                first_seen: now,
-                last_increase: (total > 0 && started_recently).then_some(now),
-                unexplained_initial: total > 0 && !started_recently,
-            }
-        }
-    };
-    *track = Some(next);
-    if next
-        .last_increase
-        .is_some_and(|at| now.saturating_duration_since(at) < CLOCK_STEP_WINDOW)
+    while track
+        .changes
+        .front()
+        .is_some_and(|at| now.saturating_duration_since(*at) >= WINDOW_30M)
     {
-        "firing"
-    } else if next.unexplained_initial
-        && now.saturating_duration_since(next.first_seen) < CLOCK_STEP_WINDOW
-    {
-        "unknown"
-    } else {
-        "ok"
+        track.changes.pop_front();
     }
 }
 
@@ -495,7 +467,7 @@ struct WindowHistory {
 impl WindowHistory {
     /// The observation a `window` ending at `now` is measured from; `None` is an all-zero baseline.
     ///
-    /// Mirrors [`clock_stepped_state`]: an increase between observations is stamped at the later
+    /// An increase between observations is stamped at the later
     /// one, and counts present at the first observation count only if the process started within
     /// the window. Otherwise the first observation is the baseline, so counts the shell cannot
     /// place in time never fire.
@@ -520,7 +492,7 @@ impl WindowHistory {
 }
 
 /// Append one successful scrape to the incarnation's history, or start a new history on a new
-/// process start time or any counter decrease (as [`ClockStepTrack`] does).
+/// process start time or any counter decrease.
 fn observe_windows(
     history: &mut Option<WindowHistory>,
     metrics: &ProcessMetrics,
@@ -774,9 +746,9 @@ impl Console {
 
 /// Evaluate, record transitions, cache, and return one sample. Runs under the sampler lock.
 ///
-/// Raw states come from `evaluate_alerts`; `RataHQClockStepped` and the windowed rules are then
-/// replaced with history-based states, and every rule is gated by its `for:` duration before
-/// transitions are recorded.
+/// Raw states come from `evaluate_alerts`; the restart and windowed rules are then replaced with
+/// history-based states, and every rule is gated by its `for:` duration before transitions are
+/// recorded.
 fn finish_sample(
     state: &mut SamplerState,
     activity: &Activity,
@@ -786,16 +758,19 @@ fn finish_sample(
     observed_at_unix_ms: u64,
 ) -> Arc<Sample> {
     let mut evaluated = evaluate_alerts(&probes, &process);
-    let clock_stepped =
-        clock_stepped_state(&mut state.clock_steps, &process, now, observed_at_unix_ms);
     if let Ok(metrics) = &process {
+        observe_restarts(&mut state.restarts, metrics, now, observed_at_unix_ms);
         observe_windows(&mut state.windows, metrics, now, observed_at_unix_ms);
     }
     let windows = state.windows.as_ref().filter(|_| process.is_ok());
     // `evaluate_alerts` preserves `RULES` order, so the index addresses the window counters.
     for (index, (rule, alert_state)) in evaluated.iter_mut().enumerate() {
         match rule.eval {
-            Eval::ClockStepped => *alert_state = clock_stepped,
+            Eval::Restarts { window, at_least } => {
+                if let Some(track) = &state.restarts {
+                    *alert_state = track.state(window, at_least, now);
+                }
+            }
             Eval::Increase { .. } | Eval::Rate { .. } | Eval::SlowRequests { .. } => {
                 if let Some(history) = windows {
                     *alert_state = windowed_state(history, index, rule.eval, now);
@@ -1186,7 +1161,6 @@ fn count(value: f64) -> u64 {
 #[derive(Default)]
 struct HistogramAcc {
     buckets: Vec<(f64, f64)>,
-    sum: Option<f64>,
     count: Option<f64>,
 }
 
@@ -1272,12 +1246,6 @@ pub fn process_metrics(samples: &[MetricSample]) -> Option<ProcessMetrics> {
                         .push((le, sample.value));
                 }
             }
-            metrics::HTTP_REQUEST_DURATION_SECONDS_SUM => {
-                known = true;
-                if let Some(route) = sample.label("route") {
-                    histograms.entry(route.to_owned()).or_default().sum = finite(sample.value);
-                }
-            }
             metrics::HTTP_REQUEST_DURATION_SECONDS_COUNT => {
                 known = true;
                 if let Some(route) = sample.label("route") {
@@ -1320,6 +1288,22 @@ pub fn process_metrics(samples: &[MetricSample]) -> Option<ProcessMetrics> {
                     .subject_rate_limited
                     .saturating_add(count(sample.value));
             }
+            metrics::PROVIDER_KEY_ROUTES => {
+                known = true;
+                match sample.label("state") {
+                    Some("failing") => {
+                        metrics.provider_key_routes_failing = Some(count(sample.value));
+                    }
+                    Some("expired") => {
+                        metrics.provider_key_routes_expired = Some(count(sample.value));
+                    }
+                    _ => {}
+                }
+            }
+            metrics::STARTUP_SPLITS_PENDING => {
+                known = true;
+                metrics.startup_splits_pending = Some(count(sample.value));
+            }
             _ => {}
         }
     }
@@ -1335,16 +1319,10 @@ pub fn process_metrics(samples: &[MetricSample]) -> Option<ProcessMetrics> {
             count,
         })
         .collect();
-    metrics
-        .requests
-        .sort_by_key(|entry| std::cmp::Reverse(entry.count));
     metrics.problems = problems
         .into_iter()
         .map(|(code, count)| ProblemCount { code, count })
         .collect();
-    metrics
-        .problems
-        .sort_by_key(|entry| std::cmp::Reverse(entry.count));
     metrics.latency = histograms
         .into_iter()
         .map(|(route, acc)| latency_view(route, acc))
@@ -1352,40 +1330,20 @@ pub fn process_metrics(samples: &[MetricSample]) -> Option<ProcessMetrics> {
     Some(metrics)
 }
 
-fn latency_view(route: String, mut acc: HistogramAcc) -> LatencyView {
-    let total = acc.count.or_else(|| {
+fn latency_view(route: String, acc: HistogramAcc) -> LatencyView {
+    let cumulative = |bound: f64| {
         acc.buckets
             .iter()
-            .find(|(le, _)| *le == f64::INFINITY)
+            .find(|(le, _)| *le == bound)
             .map(|(_, cumulative)| *cumulative)
-    });
-    let total_count = total.map_or(0, count);
-    let mean_seconds = match (acc.sum, total_count) {
-        (Some(sum), n) if n > 0 => finite(sum / n as f64),
-        _ => None,
-    };
-    let within_slow_threshold = acc
-        .buckets
-        .iter()
-        .find(|(le, _)| *le == SLOW_REQUEST_SECONDS)
-        .map(|(_, cumulative)| count(*cumulative));
-    acc.buckets.retain(|(le, _)| le.is_finite());
-    acc.buckets.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let p95_upper_bound_seconds = if total_count == 0 {
-        None
-    } else {
-        let target = 0.95 * total_count as f64;
-        acc.buckets
-            .iter()
-            .find(|(_, cumulative)| *cumulative >= target)
-            .map(|(le, _)| *le)
     };
     LatencyView {
+        count: acc
+            .count
+            .or_else(|| cumulative(f64::INFINITY))
+            .map_or(0, count),
+        within_slow_threshold: cumulative(SLOW_REQUEST_SECONDS).map(count),
         route,
-        count: total_count,
-        mean_seconds,
-        p95_upper_bound_seconds,
-        within_slow_threshold,
     }
 }
 
@@ -1441,8 +1399,17 @@ impl CounterSelector {
 enum Eval {
     TargetDown,
     Gauge(&'static str),
-    ClockStepped,
-    ClockDrifting,
+    /// `changes(ratahq_process_start_time_seconds[window]) >= at_least`
+    Restarts {
+        window: Duration,
+        at_least: usize,
+    },
+    /// `ratahq_provider_key_routes{state="failing"} > 0`
+    ProviderKeysFailing,
+    /// `ratahq_provider_key_routes{state="expired"} > 0`
+    ProviderKeysExpired,
+    /// `ratahq_startup_splits_pending > 0`
+    ListedSplitPending,
     /// `ratahq_access_remaining_seconds > above <= limit`, for any role
     AccessRemaining {
         above: Option<u32>,
@@ -1482,12 +1449,14 @@ pub struct Rule {
 }
 
 const RUNBOOK_STEADY: &str = "operations/production-consumer-v1.md#steady-state-operation";
+const RUNBOOK_REMOVALS: &str = "operations/production-consumer-v1.md#the-removals-list";
 const RUNBOOK_DATABASE: &str =
     "operations/production-consumer-v1.md#database-preparation-and-least-privilege";
 const RUNBOOK_INCIDENT: &str =
     "operations/production-consumer-v1.md#conflict-poison-and-incident-response";
 const RUNBOOK_ACCESS: &str = "operations/production-consumer-v1.md#when-access-is-about-to-end";
 const RUNBOOK_ROTATION: &str = "operations/production-consumer-v1.md#rotation-and-revocation";
+const RUNBOOK_PROVIDER_KEYS: &str = "operations/production-consumer-v1.md#sign-in-provider-keys";
 
 /// Mirror of `deploy/observability/alerts.yaml` plus the shell-only edge rule.
 pub static RULES: &[Rule] = &[
@@ -1516,28 +1485,26 @@ pub static RULES: &[Rule] = &[
         eval: Eval::Gauge("database"),
     },
     Rule {
-        id: "RataHQServicePoisoned",
-        severity: "page",
-        summary: "RataHQ owning service is poisoned; the process is exiting for supervisor restart",
+        id: "RataHQRestarted",
+        severity: "warn",
+        summary: "RataHQ restarted",
         runbook: Some(RUNBOOK_INCIDENT),
         for_duration: Duration::ZERO,
-        eval: Eval::Gauge("service"),
+        eval: Eval::Restarts {
+            window: WINDOW_10M,
+            at_least: 1,
+        },
     },
     Rule {
-        id: "RataHQClockStepped",
+        id: "RataHQRestartLoop",
         severity: "page",
-        summary: "Host wall clock stepped beyond tolerance",
-        runbook: Some(RUNBOOK_STEADY),
+        summary: "RataHQ keeps restarting",
+        runbook: Some(RUNBOOK_INCIDENT),
         for_duration: Duration::ZERO,
-        eval: Eval::ClockStepped,
-    },
-    Rule {
-        id: "RataHQClockDrifting",
-        severity: "warn",
-        summary: "Wall clock is drifting against the monotonic clock",
-        runbook: None,
-        for_duration: Duration::from_secs(300),
-        eval: Eval::ClockDrifting,
+        eval: Eval::Restarts {
+            window: WINDOW_30M,
+            at_least: 3,
+        },
     },
     Rule {
         id: "RataHQAccessEnding",
@@ -1608,7 +1575,6 @@ pub static RULES: &[Rule] = &[
         for_duration: Duration::from_secs(600),
         eval: Eval::Rate {
             selector: CounterSelector::ProblemCodes(&[
-                "access-denied",
                 "access_token_scope_insufficient",
                 "workload_authority_revoked",
                 "operation-not-found",
@@ -1763,16 +1729,40 @@ pub static RULES: &[Rule] = &[
             per_second: 1.0,
         },
     },
+    Rule {
+        id: "RataHQSignInProviderKeyRefreshFailing",
+        severity: "warn",
+        summary: "Sign-in provider keys cannot be refreshed",
+        runbook: Some(RUNBOOK_PROVIDER_KEYS),
+        for_duration: Duration::from_secs(900),
+        eval: Eval::ProviderKeysFailing,
+    },
+    Rule {
+        id: "RataHQSignInProviderKeysExpired",
+        severity: "page",
+        summary: "Sign-in is refused: a provider's keys reached their time limit",
+        runbook: Some(RUNBOOK_PROVIDER_KEYS),
+        for_duration: Duration::from_secs(60),
+        eval: Eval::ProviderKeysExpired,
+    },
+    Rule {
+        id: "RataHQListedSplitPending",
+        severity: "page",
+        summary: "A restored merge needs a repeat split by two adjudicators",
+        runbook: Some(RUNBOOK_REMOVALS),
+        for_duration: Duration::from_secs(60),
+        eval: Eval::ListedSplitPending,
+    },
 ];
 
 fn firing(condition: bool) -> &'static str {
     if condition { "firing" } else { "ok" }
 }
 
-/// Stateless evaluation of one observation, without `for:` gating. `RataHQClockStepped` here only
-/// reports whether any step has been counted since the process started, and the windowed rules
-/// (`increase`/`rate`/`histogram_quantile`) are `unknown` because this path has no history;
-/// `finish_sample` replaces both with history-based states before anything reaches a caller.
+/// Stateless evaluation of one observation, without `for:` gating. The restart and windowed rules
+/// (`changes`/`increase`/`rate`/`histogram_quantile`) are `unknown` because this path has no
+/// history; `finish_sample` replaces them with history-based states before anything reaches a
+/// caller.
 pub fn evaluate_alerts(
     probes: &[ProbeView],
     process: &Result<ProcessMetrics, ProcessError>,
@@ -1786,21 +1776,15 @@ pub fn evaluate_alerts(
                 Eval::Gauge(component) => metrics
                     .and_then(|m| m.component(component))
                     .map_or("unknown", |healthy| firing(!healthy)),
-                Eval::ClockStepped => match metrics {
-                    Some(m)
-                        if m.clock_steps_backward.is_some() || m.clock_steps_forward.is_some() =>
-                    {
-                        firing(
-                            m.clock_steps_backward.unwrap_or(0)
-                                + m.clock_steps_forward.unwrap_or(0)
-                                > 0,
-                        )
-                    }
-                    _ => "unknown",
-                },
-                Eval::ClockDrifting => metrics
-                    .and_then(|m| m.clock_drift_seconds)
-                    .map_or("unknown", |drift| firing(drift.abs() > CLOCK_DRIFT_SECONDS)),
+                Eval::ProviderKeysFailing => metrics
+                    .and_then(|m| m.provider_key_routes_failing)
+                    .map_or("unknown", |routes| firing(routes > 0)),
+                Eval::ProviderKeysExpired => metrics
+                    .and_then(|m| m.provider_key_routes_expired)
+                    .map_or("unknown", |routes| firing(routes > 0)),
+                Eval::ListedSplitPending => metrics
+                    .and_then(|m| m.startup_splits_pending)
+                    .map_or("unknown", |splits| firing(splits > 0)),
                 Eval::AccessRemaining { above, limit } => metrics
                     .map(|m| &m.access_remaining_seconds)
                     .filter(|roles| !roles.is_empty())
@@ -1820,7 +1804,10 @@ pub fn evaluate_alerts(
                         .find(|probe| probe.target == "edge")
                         .is_none_or(|probe| probe.state != "ready"),
                 ),
-                Eval::Increase { .. } | Eval::Rate { .. } | Eval::SlowRequests { .. } => "unknown",
+                Eval::Restarts { .. }
+                | Eval::Increase { .. }
+                | Eval::Rate { .. }
+                | Eval::SlowRequests { .. } => "unknown",
             };
             (rule, state)
         })
@@ -1858,6 +1845,9 @@ ratahq_readiness{component="clock"} 1
 ratahq_clock_drift_seconds -0.012
 ratahq_clock_steps_total{direction="backward"} 0
 ratahq_clock_steps_total{direction="forward"} 2
+ratahq_provider_key_routes{state="failing"} 1
+ratahq_provider_key_routes{state="expired"} 0
+ratahq_startup_splits_pending 1
 ratahq_http_requests_total{route="/api/v1/token",method="POST",status="200"} 3
 ratahq_http_requests_total{route="/api/v1/contribution/typed-claims",method="POST",status="200"} 40
 ratahq_http_problems_total{code="invalid-client"} 1
@@ -1915,18 +1905,10 @@ ratahq_http_request_duration_seconds_count{route="/slow"} 10
         assert_eq!(metrics.component("accepting"), Some(true));
         assert_eq!(metrics.clock_steps_forward, Some(2));
         assert_eq!(metrics.clock_steps_backward, Some(0));
-        assert_eq!(metrics.requests[0].count, 40);
-        assert_eq!(metrics.problems[0].code, "claim-conflict");
+        assert!(metrics.requests.iter().any(|r| r.count == 40));
+        assert!(metrics.problems.iter().any(|p| p.code == "claim-conflict"));
         let r = metrics.latency.iter().find(|l| l.route == "/r").unwrap();
         assert_eq!(r.count, 100);
-        assert_eq!(r.p95_upper_bound_seconds, Some(0.1));
-        assert_eq!(r.mean_seconds, Some(0.025));
-        let slow = metrics.latency.iter().find(|l| l.route == "/slow").unwrap();
-        assert_eq!(
-            slow.p95_upper_bound_seconds, None,
-            "only +Inf satisfies p95"
-        );
-        assert_eq!(slow.mean_seconds, Some(4.0));
     }
 
     #[test]
@@ -1986,8 +1968,10 @@ ratahq_http_request_duration_seconds_count{route="/slow"} 10
         assert_eq!(states["RataHQTargetDown"], "ok");
         assert_eq!(states["RataHQDatabaseUnhealthy"], "firing");
         assert_eq!(states["RataHQNotAccepting"], "ok");
-        assert_eq!(states["RataHQClockStepped"], "firing");
-        assert_eq!(states["RataHQClockDrifting"], "ok");
+        assert_eq!(states["RataHQRestarted"], "unknown", "no history here");
+        assert_eq!(states["RataHQSignInProviderKeyRefreshFailing"], "firing");
+        assert_eq!(states["RataHQSignInProviderKeysExpired"], "ok");
+        assert_eq!(states["RataHQListedSplitPending"], "firing");
         assert_eq!(states["ShellEdgeNotReady"], "ok");
         assert_eq!(
             states["RataHQServerErrors"], "unknown",
@@ -2006,8 +1990,8 @@ ratahq_http_request_duration_seconds_count{route="/slow"} 10
         .collect();
         assert_eq!(down["RataHQTargetDown"], "firing");
         assert_eq!(down["RataHQDatabaseUnhealthy"], "unknown");
-        assert_eq!(down["RataHQClockStepped"], "unknown");
-        assert_eq!(down["RataHQClockDrifting"], "unknown");
+        assert_eq!(down["RataHQRestarted"], "unknown");
+        assert_eq!(down["RataHQSignInProviderKeyRefreshFailing"], "unknown");
         assert_eq!(down["ShellEdgeNotReady"], "firing");
     }
 
@@ -2134,13 +2118,21 @@ ratahq_http_request_duration_seconds_count{route="/slow"} 10
         Some(match eval {
             Eval::TargetDown => "up{job=\"ratahq\"} == 0".to_owned(),
             Eval::Gauge(component) => format!("ratahq_readiness{{component=\"{component}\"}} == 0"),
-            Eval::ClockStepped => format!(
-                "increase(ratahq_clock_steps_total[{}]) > 0",
-                promql_window(CLOCK_STEP_WINDOW)
+            Eval::Restarts { window, at_least } => format!(
+                "changes(ratahq_process_start_time_seconds[{}]) {}",
+                promql_window(window),
+                match at_least {
+                    1 => "> 0".to_owned(),
+                    more => format!(">= {more}"),
+                }
             ),
-            Eval::ClockDrifting => {
-                format!("abs(ratahq_clock_drift_seconds) > {CLOCK_DRIFT_SECONDS}")
+            Eval::ProviderKeysFailing => {
+                "ratahq_provider_key_routes{state=\"failing\"} > 0".to_owned()
             }
+            Eval::ProviderKeysExpired => {
+                "ratahq_provider_key_routes{state=\"expired\"} > 0".to_owned()
+            }
+            Eval::ListedSplitPending => "ratahq_startup_splits_pending > 0".to_owned(),
             Eval::Increase { selector, window } => format!(
                 "increase({}[{}]) > 0",
                 promql_selector(selector),
@@ -2332,224 +2324,8 @@ ratahq_http_request_duration_seconds_count{route="/slow"} 10
         assert_eq!(json["target"], "edge");
     }
 
-    fn steps(
-        backward: u64,
-        forward: u64,
-        started_at: Option<f64>,
-    ) -> Result<ProcessMetrics, ProcessError> {
-        Ok(ProcessMetrics {
-            started_at_unix_seconds: started_at,
-            clock_steps_backward: Some(backward),
-            clock_steps_forward: Some(forward),
-            ..ProcessMetrics::default()
-        })
-    }
-
     const NOW_UNIX_MS: u64 = 1_800_000_000_000;
     const NOW_UNIX_S: f64 = 1_800_000_000.0;
-
-    #[test]
-    fn clock_stepped_fires_only_within_the_window_after_an_observed_increase() {
-        let t0 = Instant::now();
-        let at = |secs: u64| t0 + Duration::from_secs(secs);
-        let ms = |secs: u64| NOW_UNIX_MS + secs * 1000;
-        let old_start = Some(NOW_UNIX_S - 86_400.0);
-        let mut track = None;
-        assert_eq!(
-            clock_stepped_state(&mut track, &steps(0, 0, old_start), at(0), ms(0)),
-            "ok"
-        );
-        assert_eq!(
-            clock_stepped_state(&mut track, &steps(0, 1, old_start), at(10), ms(10)),
-            "firing"
-        );
-        assert_eq!(
-            clock_stepped_state(&mut track, &steps(0, 1, old_start), at(609), ms(609)),
-            "firing"
-        );
-        assert_eq!(
-            clock_stepped_state(&mut track, &steps(0, 1, old_start), at(611), ms(611)),
-            "ok",
-            "a step older than the window no longer fires, although steps-since-start > 0"
-        );
-        assert_eq!(
-            clock_stepped_state(&mut track, &steps(1, 1, old_start), at(700), ms(700)),
-            "firing"
-        );
-        assert_eq!(
-            clock_stepped_state(&mut track, &steps(1, 1, old_start), at(1_301), ms(1_301)),
-            "ok"
-        );
-    }
-
-    #[test]
-    fn clock_stepped_first_observation_uses_process_start() {
-        let t0 = Instant::now();
-        let later = t0 + CLOCK_STEP_WINDOW + Duration::from_secs(1);
-        let later_ms = NOW_UNIX_MS + CLOCK_STEP_WINDOW.as_millis() as u64 + 1000;
-
-        // Started 60 s ago with steps: every counted step is inside the window.
-        let recent = Some(NOW_UNIX_S - 60.0);
-        let mut track = None;
-        assert_eq!(
-            clock_stepped_state(&mut track, &steps(0, 2, recent), t0, NOW_UNIX_MS),
-            "firing"
-        );
-        assert_eq!(
-            clock_stepped_state(&mut track, &steps(0, 2, recent), later, later_ms),
-            "ok"
-        );
-
-        // Started an hour ago with steps: cannot place them, so unknown until a quiet window.
-        let old = Some(NOW_UNIX_S - 3_600.0);
-        let mut track = None;
-        assert_eq!(
-            clock_stepped_state(&mut track, &steps(3, 0, old), t0, NOW_UNIX_MS),
-            "unknown"
-        );
-        assert_eq!(
-            clock_stepped_state(
-                &mut track,
-                &steps(3, 0, old),
-                t0 + Duration::from_secs(300),
-                NOW_UNIX_MS + 300_000
-            ),
-            "unknown"
-        );
-        assert_eq!(
-            clock_stepped_state(&mut track, &steps(3, 0, old), later, later_ms),
-            "ok"
-        );
-
-        // Missing start time is treated like an old process.
-        let mut track = None;
-        assert_eq!(
-            clock_stepped_state(&mut track, &steps(1, 0, None), t0, NOW_UNIX_MS),
-            "unknown"
-        );
-
-        // No step series, or no metrics at all: unknown and the track is untouched.
-        let mut track = None;
-        let no_series = Ok(ProcessMetrics::default());
-        assert_eq!(
-            clock_stepped_state(&mut track, &no_series, t0, NOW_UNIX_MS),
-            "unknown"
-        );
-        let down = Err(ProcessError {
-            code: "unreachable",
-            http_status: None,
-        });
-        assert_eq!(
-            clock_stepped_state(&mut track, &down, t0, NOW_UNIX_MS),
-            "unknown"
-        );
-        assert!(track.is_none());
-    }
-
-    #[test]
-    fn clock_stepped_treats_a_restart_as_a_new_process() {
-        let t0 = Instant::now();
-        let quiet = t0 + CLOCK_STEP_WINDOW + Duration::from_secs(1);
-        let quiet_ms = NOW_UNIX_MS + CLOCK_STEP_WINDOW.as_millis() as u64 + 1000;
-        let first = Some(NOW_UNIX_S - 86_400.0);
-        let mut track = None;
-        assert_eq!(
-            clock_stepped_state(&mut track, &steps(0, 5, first), t0, NOW_UNIX_MS),
-            "unknown"
-        );
-        assert_eq!(
-            clock_stepped_state(&mut track, &steps(0, 5, first), quiet, quiet_ms),
-            "ok"
-        );
-        // Restarted 30 s ago and already stepped once: a new start time, lower total.
-        let second = Some(quiet_ms as f64 / 1000.0 - 30.0);
-        assert_eq!(
-            clock_stepped_state(&mut track, &steps(0, 1, second), quiet, quiet_ms),
-            "firing"
-        );
-        // A counter reset under an unchanged start label is also a new incarnation.
-        let mut track = None;
-        assert_eq!(
-            clock_stepped_state(&mut track, &steps(0, 0, first), t0, NOW_UNIX_MS),
-            "ok"
-        );
-        assert_eq!(
-            clock_stepped_state(&mut track, &steps(0, 4, first), t0, NOW_UNIX_MS),
-            "firing"
-        );
-        assert_eq!(
-            clock_stepped_state(&mut track, &steps(0, 0, first), quiet, quiet_ms),
-            "ok",
-            "reset to zero"
-        );
-    }
-
-    #[test]
-    fn sample_alert_list_uses_the_windowed_clock_state() {
-        let mut state = SamplerState::default();
-        let activity = Activity::default();
-        let probes = vec![ProbeView {
-            target: "edge",
-            state: "ready",
-            http_status: Some(200),
-            latency_ms: Some(1),
-        }];
-        let clock_state = |sample: &Sample| {
-            sample
-                .alerts
-                .iter()
-                .find(|alert| alert.id == "RataHQClockStepped")
-                .unwrap()
-                .state
-        };
-        let t0 = Instant::now();
-        // REALISTIC: started 1790000000.25, forward steps 2. Observed long after start.
-        let metrics = process_metrics(&parse_prometheus(REALISTIC)).unwrap();
-        let late_ms = 1_790_000_000_250 + 86_400_000;
-        let first = finish_sample(
-            &mut state,
-            &activity,
-            probes.clone(),
-            Ok(metrics.clone()),
-            t0,
-            late_ms,
-        );
-        assert_eq!(clock_state(&first), "unknown");
-        let later = t0 + CLOCK_STEP_WINDOW + Duration::from_secs(1);
-        let second = finish_sample(
-            &mut state,
-            &activity,
-            probes.clone(),
-            Ok(metrics.clone()),
-            later,
-            late_ms + 601_000,
-        );
-        assert_eq!(
-            clock_state(&second),
-            "ok",
-            "steps-since-start > 0 alone never fires forever"
-        );
-        let mut stepped = metrics;
-        stepped.clock_steps_forward = Some(3);
-        let third = finish_sample(
-            &mut state,
-            &activity,
-            probes,
-            Ok(stepped),
-            later,
-            late_ms + 601_000,
-        );
-        assert_eq!(clock_state(&third), "firing");
-        let ring = lock(&activity.0);
-        assert!(ring.events.iter().any(|event| matches!(
-            event.body,
-            EventBody::Alert {
-                alert: "RataHQClockStepped",
-                from: "ok",
-                to: "firing"
-            }
-        )));
-    }
 
     const WINDOWED: [&str; 9] = [
         "RataHQAuthenticationRefusalSurge",
@@ -2613,6 +2389,70 @@ ratahq_http_request_duration_seconds_count{route="/slow"} 10
         ) -> HashMap<&'static str, &'static str> {
             self.sample(secs, Ok(metrics))
         }
+    }
+
+    #[test]
+    fn restart_rules_count_the_start_times_the_shell_saw_change() {
+        let running = |started: f64| ProcessMetrics {
+            started_at_unix_seconds: Some(started),
+            ..ProcessMetrics::default()
+        };
+        let down = || {
+            Err(ProcessError {
+                code: "unreachable",
+                http_status: None,
+            })
+        };
+        let restarts = |states: &HashMap<&'static str, &'static str>| {
+            (states["RataHQRestarted"], states["RataHQRestartLoop"])
+        };
+        let mut h = Harness::new();
+        assert_eq!(restarts(&h.sample(0, down())), ("unknown", "unknown"));
+        let old = NOW_UNIX_S - 86_400.0;
+        assert_eq!(restarts(&h.alert_states(1, running(old))), ("ok", "ok"));
+        let first = running(NOW_UNIX_S + 100.0);
+        assert_eq!(
+            restarts(&h.alert_states(110, first.clone())),
+            ("firing", "ok")
+        );
+        assert_eq!(
+            restarts(&h.alert_states(709, first.clone())),
+            ("firing", "ok")
+        );
+        assert_eq!(restarts(&h.alert_states(711, first)), ("ok", "ok"));
+
+        // Two more within thirty minutes of the first; an unanswered scrape hides none of them.
+        let _ = h.alert_states(900, running(NOW_UNIX_S + 890.0));
+        let last = running(NOW_UNIX_S + 1_000.0);
+        assert_eq!(
+            restarts(&h.alert_states(1_010, last.clone())),
+            ("firing", "firing")
+        );
+        assert_eq!(restarts(&h.sample(1_020, down())), ("firing", "firing"));
+        assert_eq!(restarts(&h.alert_states(1_911, last)), ("ok", "ok"));
+        assert!(lock(&h.activity.0).events.iter().any(|event| matches!(
+            event.body,
+            EventBody::Alert {
+                alert: "RataHQRestartLoop",
+                from: "ok",
+                to: "firing"
+            }
+        )));
+    }
+
+    #[test]
+    fn a_process_first_seen_just_after_its_start_may_be_a_restart() {
+        let young = ProcessMetrics {
+            started_at_unix_seconds: Some(NOW_UNIX_S - 60.0),
+            ..ProcessMetrics::default()
+        };
+        let mut h = Harness::new();
+        let states = h.alert_states(0, young.clone());
+        assert_eq!(states["RataHQRestarted"], "unknown");
+        let states = h.alert_states(541, young.clone());
+        assert_eq!(states["RataHQRestarted"], "ok");
+        assert_eq!(states["RataHQRestartLoop"], "unknown");
+        assert_eq!(h.alert_states(1_741, young)["RataHQRestartLoop"], "ok");
     }
 
     /// Healthy gauges, the given problem counts, and `server_errors` 500 responses.
@@ -2748,7 +2588,7 @@ ratahq_http_request_duration_seconds_count{route="/slow"} 10
             &[
                 ("invalid-client", 200),
                 ("invalid-token", 100),
-                ("access-denied", 60),
+                ("workload_authority_revoked", 60),
                 ("workload_authority_stale", 30),
                 ("payload-too-large", 150),
             ],
@@ -2857,8 +2697,6 @@ ratahq_http_request_duration_seconds_count{route="/slow"} 10
         let old = NOW_UNIX_S - 86_400.0;
         let parsed = latency_metrics(old, &[("/slow", 100, Some(97))]);
         assert_eq!(parsed.latency[0].within_slow_threshold, Some(97));
-        let json = serde_json::to_value(&parsed.latency[0]).unwrap();
-        assert!(json.get("within_slow_threshold").is_none(), "{json}");
 
         let slow = |h: &mut Harness, secs: u64, count: u64, within: u64| {
             let metrics = latency_metrics(

@@ -9,8 +9,7 @@ use super::{
     OperationHistoryDescriptor, OperationView, PreparedConsumerOperation, SUBMISSION_SCOPE,
     onboarding::ApplicationRegistrationParts,
     operation::{
-        ConsumerOperationIntent, check_command, consumer_refusal, engine_refusal, fingerprint,
-        store_view,
+        ConsumerOperationIntent, check_command, consumer_refusal, fingerprint, store_view,
     },
 };
 use crate::{
@@ -22,11 +21,6 @@ use crate::{
     },
     error::ServiceError,
     service::{RataHqService, ReadCore},
-};
-use ratahq_engine::{
-    AdmissionPolicySet, AuthorityGroup, AuthorityGroupId, AuthorityPolicy, ControllerId,
-    EvidenceEpochId, FirstPartyControlRoster, IssuerId, OperatorPrincipal, PolicyScopeId,
-    SubjectId,
 };
 use ratahq_tenancy::{
     domain::{
@@ -105,16 +99,6 @@ pub struct RegistrationDecisionCommand {
     pub request_id: String,
     pub decision: RegistrationDecision,
     pub reason: Option<String>,
-    /// Service operator principal, filled by the persistence layer from its own configuration —
-    /// never from the HTTP request — to scope the seeded roster and admission policies.
-    pub operator_principal: String,
-}
-
-impl RegistrationDecisionCommand {
-    pub fn with_operator_principal(mut self, operator_principal: String) -> Self {
-        self.operator_principal = operator_principal;
-        self
-    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -479,8 +463,6 @@ impl RataHqService {
                 manager_application.effective_policy_version(),
             )
         };
-        let operator_principal =
-            OperatorPrincipal::new(command.operator_principal.clone()).map_err(engine_refusal)?;
         let credential_expires_at = now
             .checked_add(super::onboarding::ACCESS_TERM_SECONDS)
             .ok_or_else(|| ServiceError::StartRefused {
@@ -511,7 +493,6 @@ impl RataHqService {
             credential_references: BTreeSet::from([CredentialReference::new(
                 credential_reference.clone(),
             )?]),
-            predecessor: None,
         };
         let registration = RegisteredWorkloadClient {
             client_id: client_id.clone(),
@@ -541,47 +522,6 @@ impl RataHqService {
             policy_root_epoch: 1,
             expires_at: credential_expires_at,
         };
-        // The operator's approval is the trust root for the seeded authority: each requested
-        // subject is self-controlled, and evidence for it must be signed by the applicant's
-        // own approved key.
-        let evidence_epoch = EvidenceEpochId::new(format!("evidence-{}-v1", stored.application_id))
-            .map_err(engine_refusal)?;
-        let policy_scope = PolicyScopeId::new(format!("policy-{}-v1", stored.application_id))
-            .map_err(engine_refusal)?;
-        let authority_group = AuthorityGroupId::new(format!("authority-{}", stored.application_id))
-            .map_err(engine_refusal)?;
-        let issuer =
-            IssuerId::new(format!("issuer-{}", stored.application_id)).map_err(engine_refusal)?;
-        let issuer_key = crate::client_auth::encode_hex(&stored.verifying_key);
-        let mut roster_entries = BTreeMap::new();
-        let mut policies = BTreeMap::new();
-        for subject in &stored.subjects {
-            let subject_id = SubjectId::new(subject.clone()).map_err(engine_refusal)?;
-            let controller_id = ControllerId::new(subject.clone()).map_err(engine_refusal)?;
-            roster_entries.insert(subject_id.clone(), controller_id);
-            policies.insert(
-                subject_id.clone(),
-                AuthorityPolicy::new(
-                    operator_principal.clone(),
-                    subject_id,
-                    evidence_epoch.clone(),
-                    policy_scope.clone(),
-                    BTreeMap::from([(
-                        authority_group.clone(),
-                        AuthorityGroup {
-                            members: BTreeMap::from([(issuer.clone(), issuer_key.clone())]),
-                        },
-                    )]),
-                    1,
-                )
-                .map_err(engine_refusal)?,
-            );
-        }
-        let roster = FirstPartyControlRoster {
-            operator_principal: operator_principal.clone(),
-            entries: roster_entries,
-        };
-        let admission_policies = AdmissionPolicySet::new(policies).map_err(engine_refusal)?;
         let parts = ApplicationRegistrationParts {
             application_wire,
             credential: CredentialReference::new(credential_reference)?,
@@ -600,8 +540,6 @@ impl RataHqService {
             },
             registration,
             grant,
-            roster,
-            admission_policies,
         };
         let ids = self.register_consumer_application(&intent.operation_id, parts)?;
         self.client_authority_mut()
@@ -758,11 +696,6 @@ impl ReadCore {
                 "registration-decision-invalid",
                 "a refusal must record a reason",
             );
-        }
-        if OperatorPrincipal::new(&command.operator_principal).is_err() {
-            return Err(ServiceError::StartRefused {
-                detail: "service operator principal is not configured".to_owned(),
-            });
         }
         let manager = self.authorize(presented_token, MANAGEMENT_SCOPE, now)?;
         self.registration_request_for_tenant(&command.request_id, &manager.tenant_id, now)?;

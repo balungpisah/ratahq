@@ -71,8 +71,6 @@ impl EvidenceWitnessMismatch {
 
 /// Judge one stored record from the digests recomputed over whatever payload it holds:
 /// `content_sha256` when it holds content, `tombstone_bytes_sha256` when it holds a tombstone.
-/// Callers that hold the bytes hash them once; PostgreSQL coordinate listings pass digests the
-/// database recomputed without moving the bytes.
 pub fn evidence_record_witness_mismatch(
     record_sha256: &str,
     content_sha256: Option<&str>,
@@ -252,17 +250,6 @@ pub struct EvidenceDeliveryPage {
     pub journal_head: u64,
 }
 
-/// One consistent multi-table snapshot cut of a tenant's evidence state (PostgreSQL: one
-/// `REPEATABLE READ READ ONLY` transaction; in-memory: one state lock).
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct EvidenceSnapshotCut {
-    pub journal_high_water: u64,
-    pub records: Vec<StoredEvidenceRecord>,
-    pub transitions: Vec<StoredEvidenceTransition>,
-    pub deliveries: BTreeMap<EvidenceDeliveryKey, String>,
-    pub continuity_roster: Option<StoredContinuityRoster>,
-}
-
 /// One v2 evidence lifecycle transition presented for storage. The target record must
 /// already be stored. `expected_lifecycle_revision` is required: exact duplicate delivery
 /// replays are judged first without consulting it; every novel transition atomically compares
@@ -296,8 +283,6 @@ pub struct StoredEvidenceTransition {
 
 /// The payload-free coordinates of one stored v2 evidence record: identity, delivery
 /// binding, content witness, payload form, tombstone witness, and lifecycle revision.
-/// Listing coordinates verifies payload digests exactly like the full listing, but does
-/// not return the payload bytes, so state-manifest work never moves record content.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StoredEvidenceRecordCoordinate {
     pub tenant_id: String,
@@ -434,15 +419,6 @@ pub trait EvidenceV2Store: Send + Sync {
         tenant_id: &str,
     ) -> impl Future<Output = Result<Vec<StoredEvidenceRecord>, StoreError>> + Send;
 
-    /// List the payload-free coordinates of every stored v2 evidence record in
-    /// `tenant_id`'s partition, ordered by `(record_kind, record_id)`. Reads fail closed
-    /// exactly like [`Self::list_evidence_records`]: every payload digest is re-derived
-    /// inside the store, but no payload bytes are returned.
-    fn list_evidence_record_coordinates(
-        &self,
-        tenant_id: &str,
-    ) -> impl Future<Output = Result<Vec<StoredEvidenceRecordCoordinate>, StoreError>> + Send;
-
     /// Store one v2 evidence lifecycle transition immutably under its `(tenant_id,
     /// transition_id)` identity, binding its delivery identity. The tenant partition is
     /// `envelope.delivery.tenant_id`. Exact duplicate delivery replays are no-ops even
@@ -468,14 +444,6 @@ pub trait EvidenceV2Store: Send + Sync {
         &self,
         tenant_id: &str,
     ) -> impl Future<Output = Result<Vec<StoredEvidenceTransition>, StoreError>> + Send;
-
-    /// List the payload-free coordinates of every stored v2 evidence lifecycle transition in
-    /// `tenant_id`'s partition, ordered by `transition_id`. Reads fail closed exactly like
-    /// [`Self::list_evidence_transitions`], but no transition bytes are returned.
-    fn list_evidence_transition_coordinates(
-        &self,
-        tenant_id: &str,
-    ) -> impl Future<Output = Result<Vec<StoredEvidenceTransitionCoordinate>, StoreError>> + Send;
 
     /// Replace one stored record's content payload with the request's tombstone bytes,
     /// inside `request.tenant_id`'s partition.
@@ -690,30 +658,6 @@ pub trait EvidenceV2Store: Send + Sync {
                 .take(limit)
                 .collect();
             Ok(EvidenceDeliveryPage { rows, journal_head })
-        }
-    }
-
-    /// Read one consistent multi-table snapshot cut of `tenant_id`'s evidence state (journal
-    /// high water, records, transitions, deliveries, and continuity roster). PostgreSQL runs
-    /// this inside a single `REPEATABLE READ READ ONLY` transaction using keyset pagination.
-    fn evidence_snapshot_cut(
-        &self,
-        tenant_id: &str,
-    ) -> impl Future<Output = Result<EvidenceSnapshotCut, StoreError>> + Send {
-        async move {
-            check_key(tenant_id, "evidence tenant id")?;
-            let journal_high_water = self.tenant_journal_high_water(tenant_id).await?;
-            let records = self.list_evidence_records(tenant_id).await?;
-            let transitions = self.list_evidence_transitions(tenant_id).await?;
-            let deliveries = self.list_evidence_deliveries(tenant_id).await?;
-            let continuity_roster = self.get_continuity_roster(tenant_id).await?;
-            Ok(EvidenceSnapshotCut {
-                journal_high_water,
-                records,
-                transitions,
-                deliveries,
-                continuity_roster,
-            })
         }
     }
 }

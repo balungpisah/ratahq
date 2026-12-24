@@ -5,11 +5,15 @@
 //! Discovery, authorize, token and JWKS on loopback, enforces PKCE `S256`, exact
 //! `redirect_uri`/`client_id` and single-use codes, and exposes knobs for the negative cases a
 //! relying party must refuse: a wrong nonce, a shifted or missing `auth_time`, key rotation, an error or
-//! redirect from the token endpoint, and an oversized token response.
+//! redirect from the token endpoint, an oversized token response, and a key-set endpoint that
+//! fails, redirects or publishes a chosen document. It can demand a client secret, and can send
+//! `auth_time` only when asked for it.
 //!
 //! It is excluded from every release build: the container builds name only the shipped
 //! binaries, and `scripts/security/check_release_features.py` refuses a release dependency
 //! graph that reaches this crate.
+
+pub mod passkey;
 
 use std::{
     collections::HashMap,
@@ -20,11 +24,14 @@ use std::{
 use axum::{
     Form, Json, Router,
     extract::{Query, State},
-    http::{StatusCode, header},
+    http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use base64::{
+    Engine as _,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+};
 use ed25519_dalek::{Signer as _, SigningKey};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -45,6 +52,14 @@ pub struct Knobs {
     pub token_redirect: Option<String>,
     /// Pad the token response past any sane size bound.
     pub oversized_token_response: bool,
+    /// Respond to the key-set endpoint with this status and no keys.
+    pub jwks_error_status: Option<u16>,
+    /// Respond to the key-set endpoint with a redirect to this URL.
+    pub jwks_redirect: Option<String>,
+    /// Publish exactly this document at the key-set endpoint.
+    pub jwks_document: Option<Value>,
+    /// Send `auth_time` only when the request asks for that claim by name.
+    pub auth_time_only_on_request: bool,
 }
 
 struct Pending {
@@ -53,6 +68,7 @@ struct Pending {
     nonce: String,
     challenge: String,
     subject: String,
+    auth_time_requested: bool,
 }
 
 struct Inner {
@@ -65,6 +81,8 @@ struct Inner {
     knobs: Knobs,
     codes: HashMap<String, Pending>,
     next_code: u64,
+    jwks_requests: u64,
+    client_secret: Option<String>,
 }
 
 /// A running provider. Dropping it aborts the server.
@@ -117,6 +135,8 @@ impl TestIdp {
             knobs: Knobs::default(),
             codes: HashMap::new(),
             next_code: 1,
+            jwks_requests: 0,
+            client_secret: None,
         }));
         let app = Router::new()
             .route("/.well-known/openid-configuration", get(discovery))
@@ -146,6 +166,15 @@ impl TestIdp {
         format!("http://{}/token", self.address)
     }
 
+    pub fn jwks_uri(&self) -> String {
+        format!("http://{}/jwks", self.address)
+    }
+
+    /// How often the key-set endpoint was asked, whatever it answered.
+    pub fn jwks_requests(&self) -> u64 {
+        lock(&self.inner).jwks_requests
+    }
+
     /// The current signing key as a pinned-key JWK (`kty`, `kid`, `crv`, `x`).
     pub fn pinned_key(&self) -> Value {
         let inner = lock(&self.inner);
@@ -155,6 +184,11 @@ impl TestIdp {
     /// Issue later tokens as this provider subject.
     pub fn set_subject(&self, subject: &str) {
         lock(&self.inner).subject = subject.to_owned();
+    }
+
+    /// Demand this client secret at the token endpoint (`client_secret_basic`), or none.
+    pub fn require_client_secret(&self, secret: Option<&str>) {
+        lock(&self.inner).client_secret = secret.map(str::to_owned);
     }
 
     /// Rotate to a new signing key.
@@ -206,6 +240,10 @@ fn approve_query(inner: &Shared, query: &HashMap<String, String>) -> Result<Stri
         nonce: get("nonce")?,
         challenge: get("code_challenge")?,
         subject: state.subject.clone(),
+        auth_time_requested: query.get("claims").is_some_and(|claims| {
+            serde_json::from_str::<Value>(claims)
+                .is_ok_and(|claims| claims["id_token"].get("auth_time").is_some())
+        }),
     };
     let code = format!("code-{}", state.next_code);
     state.next_code += 1;
@@ -220,7 +258,14 @@ fn approve_query(inner: &Shared, query: &HashMap<String, String>) -> Result<Stri
 }
 
 async fn discovery(State(inner): State<Shared>) -> Json<Value> {
-    let issuer = lock(&inner).issuer.clone();
+    let (issuer, method) = {
+        let inner = lock(&inner);
+        let method = match inner.client_secret {
+            Some(_) => "client_secret_basic",
+            None => "none",
+        };
+        (inner.issuer.clone(), method)
+    };
     Json(json!({
         "issuer": issuer,
         "authorization_endpoint": format!("{issuer}/authorize"),
@@ -230,13 +275,25 @@ async fn discovery(State(inner): State<Shared>) -> Json<Value> {
         "subject_types_supported": ["public"],
         "id_token_signing_alg_values_supported": ["EdDSA"],
         "code_challenge_methods_supported": ["S256"],
-        "token_endpoint_auth_methods_supported": ["none"],
+        "token_endpoint_auth_methods_supported": [method],
     }))
 }
 
-async fn jwks(State(inner): State<Shared>) -> Json<Value> {
-    let inner = lock(&inner);
-    Json(json!({"keys": [public_jwk(inner.seed, &inner.kid)]}))
+async fn jwks(State(inner): State<Shared>) -> Response {
+    let mut inner = lock(&inner);
+    inner.jwks_requests += 1;
+    if let Some(location) = inner.knobs.jwks_redirect.clone() {
+        return (StatusCode::FOUND, [(header::LOCATION, location)]).into_response();
+    }
+    if let Some(status) = inner.knobs.jwks_error_status {
+        return StatusCode::from_u16(status)
+            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
+            .into_response();
+    }
+    if let Some(document) = inner.knobs.jwks_document.clone() {
+        return Json(document).into_response();
+    }
+    Json(json!({"keys": [public_jwk(inner.seed, &inner.kid)]})).into_response()
 }
 
 async fn authorize_http(
@@ -254,11 +311,36 @@ struct TokenForm {
     grant_type: String,
     code: String,
     redirect_uri: String,
-    client_id: String,
+    /// Absent when the client authenticates in the `Authorization` header.
+    client_id: Option<String>,
     code_verifier: String,
 }
 
-async fn token(State(inner): State<Shared>, Form(form): Form<TokenForm>) -> Response {
+/// The client the token request comes from, when it authenticates as this provider demands.
+fn token_client(state: &Inner, headers: &HeaderMap, form: &TokenForm) -> Option<String> {
+    let Some(secret) = &state.client_secret else {
+        return form.client_id.clone();
+    };
+    let encoded = headers
+        .get(header::AUTHORIZATION)?
+        .to_str()
+        .ok()?
+        .strip_prefix("Basic ")?;
+    let pair = String::from_utf8(STANDARD.decode(encoded).ok()?).ok()?;
+    let (client, presented) = pair.split_once(':')?;
+    let decode = |part: &str| -> Option<String> {
+        url::form_urlencoded::parse(format!("v={part}").as_bytes())
+            .next()
+            .map(|(_, value)| value.into_owned())
+    };
+    (decode(presented)? == *secret && form.client_id.is_none()).then_some(decode(client)?)
+}
+
+async fn token(
+    State(inner): State<Shared>,
+    headers: HeaderMap,
+    Form(form): Form<TokenForm>,
+) -> Response {
     let mut state = lock(&inner);
     if let Some(location) = state.knobs.token_redirect.clone() {
         return (StatusCode::FOUND, [(header::LOCATION, location)]).into_response();
@@ -270,6 +352,13 @@ async fn token(State(inner): State<Shared>, Form(form): Form<TokenForm>) -> Resp
         )
             .into_response();
     }
+    let Some(client) = token_client(&state, &headers, &form) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error": "invalid_client"})),
+        )
+            .into_response();
+    };
     let Some(pending) = state.codes.remove(&form.code) else {
         return (
             StatusCode::BAD_REQUEST,
@@ -280,7 +369,7 @@ async fn token(State(inner): State<Shared>, Form(form): Form<TokenForm>) -> Resp
     let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(form.code_verifier.as_bytes()));
     if form.grant_type != "authorization_code"
         || form.redirect_uri != pending.redirect_uri
-        || form.client_id != pending.client_id
+        || client != pending.client_id
         || challenge != pending.challenge
     {
         return (
@@ -304,7 +393,8 @@ async fn token(State(inner): State<Shared>, Form(form): Form<TokenForm>) -> Resp
         "auth_time": auth_time,
         "nonce": state.knobs.wrong_nonce.clone().unwrap_or(pending.nonce),
     });
-    if state.knobs.omit_auth_time
+    if (state.knobs.omit_auth_time
+        || (state.knobs.auth_time_only_on_request && !pending.auth_time_requested))
         && let Some(object) = claims.as_object_mut()
     {
         object.remove("auth_time");

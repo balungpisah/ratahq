@@ -7,7 +7,7 @@
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use ratahq_identity::{
-    LoginExpectation,
+    LoginExpectation, TokenEndpointAuthMethod,
     domain::{ApplicationId, ProviderRouteId},
 };
 use serde::{Deserialize, Serialize};
@@ -36,6 +36,17 @@ pub(crate) fn subject_refused() -> ServiceError {
     }
 }
 
+/// How the code exchange authenticates to the provider's token endpoint.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum TokenEndpointAuthentication {
+    /// A public client: PKCE only.
+    Public,
+    /// The client secret custody holds for exactly this route.
+    ClientSecret(crate::ProviderClientSecret),
+    /// The route needs a client secret and custody holds none for it.
+    SecretMissing,
+}
+
 /// The registered endpoints of one active route, for building the authorization request
 /// and performing the code exchange. Every URL here was validated at registration.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -47,6 +58,7 @@ pub struct SubjectLoginRoute {
     pub redirect_uri: String,
     pub authorization_endpoint: String,
     pub token_endpoint: String,
+    pub token_endpoint_authentication: TokenEndpointAuthentication,
 }
 
 pub(crate) fn parse_route_coordinates(
@@ -220,6 +232,15 @@ impl ReadCore {
             redirect_uri: found.redirect_uri().to_owned(),
             authorization_endpoint: found.authorization_endpoint().to_owned(),
             token_endpoint: found.token_endpoint().to_owned(),
+            token_endpoint_authentication: match found.token_endpoint_auth_method() {
+                TokenEndpointAuthMethod::None => TokenEndpointAuthentication::Public,
+                TokenEndpointAuthMethod::ClientSecretBasic => self
+                    .custody()
+                    .provider_client_secret(found)
+                    .map_or(TokenEndpointAuthentication::SecretMissing, |held| {
+                        TokenEndpointAuthentication::ClientSecret(held.clone())
+                    }),
+            },
         })
     }
 

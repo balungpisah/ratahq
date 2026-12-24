@@ -2,10 +2,10 @@
 //! membership, binding or recovery-code set.
 //!
 //! Never serialised: restore rebuilds them from the records. Every indexed attribute (a
-//! membership's handle and subject, a binding's membership and key, a recovery code's lookup)
-//! is fixed once its record exists, so state transitions never touch an index; only the
-//! creation of a membership, binding or merge and the installation or removal of a
-//! recovery-code set do. Merge indexes retain immutable manifest references; reads consult
+//! membership's handle, a binding's membership and key, a recovery code's lookup, a passkey's
+//! credential id) is fixed once its record exists, except a membership's person, which a claim
+//! changes. State transitions never touch an index; only the creation of a membership, binding
+//! or merge, a claim, and the installation or removal of a recovery-code or passkey set do. Merge indexes retain immutable manifest references; reads consult
 //! the manifest's current repair status.
 
 use std::collections::BTreeSet;
@@ -16,6 +16,7 @@ use ratahq_state::{CowMap, Depth};
 use crate::{
     domain::{BindingId, MembershipHandle, MembershipId, ResolutionCaseId},
     membership::{BindingRecord, MembershipRecord},
+    passkey::PasskeySet,
     recovery::RecoveryCodeSet,
 };
 
@@ -29,6 +30,8 @@ pub(super) struct RegisterIndexes {
     /// Canonical key -> every binding ever created for it, terminal ones included.
     bindings_by_key: CowMap<String, BTreeSet<BindingId>>,
     recovery_lookup: CowMap<String, MembershipId>,
+    /// Passkey credential id -> its person.
+    passkey_holder: CowMap<String, SubjectId>,
     merges_of: CowMap<MembershipId, BTreeSet<ResolutionCaseId>>,
 }
 
@@ -46,6 +49,7 @@ impl RegisterIndexes {
             bindings_of: CowMap::with_depth(depth),
             bindings_by_key: CowMap::with_depth(depth),
             recovery_lookup: CowMap::with_depth(depth),
+            passkey_holder: CowMap::with_depth(depth),
             merges_of: CowMap::with_depth(depth),
         }
     }
@@ -54,9 +58,17 @@ impl RegisterIndexes {
         memberships: impl IntoIterator<Item = &'a MembershipRecord>,
         bindings: impl IntoIterator<Item = &'a BindingRecord>,
         recovery_codes: impl IntoIterator<Item = &'a RecoveryCodeSet>,
+        passkeys: impl IntoIterator<Item = (&'a SubjectId, &'a PasskeySet)>,
         merges: impl IntoIterator<Item = &'a super::MergeRecord>,
     ) -> Self {
-        Self::rebuild_at(Depth::Three, memberships, bindings, recovery_codes, merges)
+        Self::rebuild_at(
+            Depth::Three,
+            memberships,
+            bindings,
+            recovery_codes,
+            passkeys,
+            merges,
+        )
     }
 
     fn rebuild_at<'a>(
@@ -64,6 +76,7 @@ impl RegisterIndexes {
         memberships: impl IntoIterator<Item = &'a MembershipRecord>,
         bindings: impl IntoIterator<Item = &'a BindingRecord>,
         recovery_codes: impl IntoIterator<Item = &'a RecoveryCodeSet>,
+        passkeys: impl IntoIterator<Item = (&'a SubjectId, &'a PasskeySet)>,
         merges: impl IntoIterator<Item = &'a super::MergeRecord>,
     ) -> Self {
         let mut indexes = Self::with_depth(depth);
@@ -75,6 +88,9 @@ impl RegisterIndexes {
         }
         for set in recovery_codes {
             indexes.record_recovery_codes(set);
+        }
+        for (subject, set) in passkeys {
+            indexes.record_passkeys(subject, set);
         }
         for merge in merges {
             indexes.record_merge(merge);
@@ -90,6 +106,7 @@ impl RegisterIndexes {
         self.bindings_of.take_dirty();
         self.bindings_by_key.take_dirty();
         self.recovery_lookup.take_dirty();
+        self.passkey_holder.take_dirty();
         self.merges_of.take_dirty();
     }
 
@@ -121,6 +138,19 @@ impl RegisterIndexes {
             .insert(membership.membership_id.clone());
     }
 
+    /// The membership passes from its recorded person to `subject`.
+    pub(super) fn move_membership(&mut self, membership: &MembershipRecord, subject: &SubjectId) {
+        if let Some(held) = self.memberships_of.get_mut(&membership.subject) {
+            held.remove(&membership.membership_id);
+            if held.is_empty() {
+                self.memberships_of.remove(&membership.subject);
+            }
+        }
+        self.memberships_of
+            .get_or_insert_with(subject.clone(), BTreeSet::new)
+            .insert(membership.membership_id.clone());
+    }
+
     pub(super) fn record_binding(&mut self, binding: &BindingRecord) {
         self.bindings_of
             .get_or_insert_with(binding.membership_id.clone(), BTreeSet::new)
@@ -141,6 +171,23 @@ impl RegisterIndexes {
         for lookup in set.verifiers.keys() {
             self.recovery_lookup.remove(lookup);
         }
+    }
+
+    pub(super) fn record_passkeys(&mut self, subject: &SubjectId, set: &PasskeySet) {
+        for passkey in set.passkeys.values() {
+            self.passkey_holder
+                .insert(passkey.credential_id.clone(), subject.clone());
+        }
+    }
+
+    pub(super) fn forget_passkeys(&mut self, set: &PasskeySet) {
+        for passkey in set.passkeys.values() {
+            self.passkey_holder.remove(&passkey.credential_id);
+        }
+    }
+
+    pub(super) fn passkey_holder(&self, credential_id: &str) -> Option<&SubjectId> {
+        self.passkey_holder.get(credential_id)
     }
 
     pub(super) fn membership_with_handle(
@@ -194,6 +241,7 @@ impl super::IdentityRegister {
             self.memberships.unordered_iter().map(|(_, record)| record),
             self.bindings.unordered_iter().map(|(_, record)| record),
             self.recovery_codes.unordered_iter().map(|(_, set)| set),
+            self.passkeys.unordered_iter(),
             self.merges.unordered_iter().map(|(_, merge)| merge),
         );
         assert!(
@@ -215,6 +263,7 @@ impl RegisterIndexes {
             || self.bindings_of.has_dirty()
             || self.bindings_by_key.has_dirty()
             || self.recovery_lookup.has_dirty()
+            || self.passkey_holder.has_dirty()
             || self.merges_of.has_dirty()
     }
 }

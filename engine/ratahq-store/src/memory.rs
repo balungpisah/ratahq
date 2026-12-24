@@ -142,6 +142,20 @@ impl InMemoryStore {
         }
     }
 
+    /// A copy that shares nothing with this store, as a restored backup would be. Test-only.
+    #[doc(hidden)]
+    pub fn detached_copy_for_test(&self) -> Self {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        Self {
+            state: Arc::new(Mutex::new(state)),
+            clock: Arc::clone(&self.clock),
+        }
+    }
+
     fn now_unix_seconds(&self) -> Result<u64, StoreError> {
         self.clock.now_unix_seconds()
     }

@@ -21,14 +21,13 @@ use std::{collections::BTreeSet, fmt};
 
 use ratahq_state::{CowMap, CowSet, Depth};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use ratahq_tenancy::domain::{ApplicationId, TenantId};
 
 use crate::context_contracts::{
     ContextId, PortabilityDefault, RegisteredEventType, RegisteredPurposeId, RoomId,
-    VisibilityDefault, VocabularyPackId,
+    VisibilityDefault, VocabularyPackId, identifier_defect,
 };
 
 pub const TYPED_INTERACTION_EVENT_SCHEMA: &str = "ratahq-typed-interaction-event/1";
@@ -50,7 +49,6 @@ pub const MAX_SAFETY_CORROBORATIONS: usize = 4;
 /// re-entry cannot be cycled to multiply influence; the documented semantics admit re-entry once.
 pub const MAX_RE_ENTRIES: usize = 1;
 
-const MAX_IDENTIFIER_BYTES: usize = 128;
 const MAX_JUSTIFICATION_BYTES: usize = 1_024;
 
 macro_rules! evidence_identifier {
@@ -898,8 +896,9 @@ impl DeliveryIdentity {
 /// so two applications of one tenant never share an idempotency key. This type does not isolate
 /// tenants; identical local IDs collide. The durable store remains the live HTTP fence.
 ///
-/// Backed by [`CowMap`]/[`CowSet`] at [`Depth::Two`] so probe clones in admission and lifecycle
-/// transitions are O(1) instead of O(N).
+/// Backed by [`CowMap`]/[`CowSet`] at [`Depth::Two`] so a probe clone in admission and lifecycle
+/// transitions shares every shard. It also copies the keys touched since the last
+/// `settle`, so a view is settled before it is installed.
 #[derive(Clone, Debug, PartialEq)]
 pub struct UnifiedEvidenceLedger {
     deliveries: CowMap<DeliveryIdentity, String>,
@@ -920,6 +919,19 @@ impl UnifiedEvidenceLedger {
             records: CowMap::with_depth(Depth::Two),
             dependencies: CowSet::with_depth(Depth::Two),
         }
+    }
+
+    /// Forget which keys were touched. Nothing reads them: the ledger is rebuilt from the
+    /// store, never written from this view. Kept, they are copied by every probe clone.
+    pub(crate) fn settle(&mut self) {
+        self.deliveries.take_dirty();
+        self.records.take_dirty();
+        self.dependencies.take_dirty();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_settled(&self) -> bool {
+        !self.deliveries.has_dirty() && !self.records.has_dirty() && !self.dependencies.has_dirty()
     }
 
     pub fn deliver_event(
@@ -1101,6 +1113,34 @@ impl UnifiedEvidenceLedger {
         now: u64,
         authority: SubmissionAuthority,
     ) -> Result<LifecycleStatus, EvidenceContractError> {
+        self.apply(wire, now, authority, &[])
+    }
+
+    /// Apply a transition that was admitted before: one the store holds, or an erasure from the
+    /// removals list. Such an erasure wins over whatever became of the record in a database that
+    /// did not know it, so it also ends a corrected or revoked record. Every other rule holds.
+    pub(crate) fn apply_admitted_transition(
+        &mut self,
+        wire: EvidenceLifecycleTransitionWire,
+        now: u64,
+        authority: SubmissionAuthority,
+    ) -> Result<LifecycleStatus, EvidenceContractError> {
+        self.apply(
+            wire,
+            now,
+            authority,
+            &[LifecycleStatus::Corrected, LifecycleStatus::Revoked],
+        )
+    }
+
+    /// `also_erasable` are the statuses an erasure may end besides those of its rule.
+    fn apply(
+        &mut self,
+        wire: EvidenceLifecycleTransitionWire,
+        now: u64,
+        authority: SubmissionAuthority,
+        also_erasable: &[LifecycleStatus],
+    ) -> Result<LifecycleStatus, EvidenceContractError> {
         require_schema(
             &wire.schema_version,
             EVIDENCE_LIFECYCLE_TRANSITION_SCHEMA,
@@ -1164,7 +1204,7 @@ impl UnifiedEvidenceLedger {
             // (`knowledge/evidence/claim-lifecycle.md`, "State interaction"). A stored appeal
             // still answers a dispute. Only re-entry is refused: its author withdrew the record, and
             // may not bring it back once it has lapsed.
-            if content.kind == TransitionKind::ReEntry && now >= state.expires_at {
+            if content.kind == TransitionKind::ReEntry && has_expired(state.expires_at, now) {
                 return Err(EvidenceContractError::OutsideLifecycle {
                     artifact: "evidence-record",
                 });
@@ -1193,7 +1233,9 @@ impl UnifiedEvidenceLedger {
                 }
                 TransitionActorRule::AnyActor => {}
             }
-            if !allowed.contains(&state.status) {
+            let erasable =
+                content.kind == TransitionKind::Erasure && also_erasable.contains(&state.status);
+            if !allowed.contains(&state.status) && !erasable {
                 return Err(EvidenceContractError::TransitionForbidden);
             }
             // Withdrawal and re-entry cannot be cycled to multiply influence: the governed
@@ -1328,13 +1370,6 @@ impl UnifiedEvidenceLedger {
                 .records
                 .get(target)
                 .is_some_and(|state| state.disputing_handle.is_some())
-    }
-
-    /// Distinct upstream dependencies among admitted records. Copied deliveries sharing one
-    /// upstream fact collapse to one dependency, so duplicate and copied delivery can never
-    /// multiply influence.
-    pub fn distinct_dependency_count(&self) -> usize {
-        self.dependencies.len()
     }
 
     pub fn status(&self, record: &EvidenceRecordRef) -> Option<LifecycleStatus> {
@@ -1489,7 +1524,7 @@ impl UnifiedEvidenceLedger {
             .records
             .get(record)
             .ok_or(EvidenceContractError::UnknownRecord)?;
-        if now >= state.expires_at {
+        if has_expired(state.expires_at, now) {
             return Err(EvidenceContractError::OutsideLifecycle {
                 artifact: "evidence-record",
             });
@@ -1625,6 +1660,12 @@ fn require_schema(
     }
 }
 
+/// The one expiry rule: `expires_at` is the exclusive end of the validity period, so a record is
+/// valid while `now < expires_at`.
+pub(crate) const fn has_expired(expires_at: u64, now: u64) -> bool {
+    now >= expires_at
+}
+
 fn require_lifecycle(
     effective_at: u64,
     expires_at: u64,
@@ -1634,21 +1675,14 @@ fn require_lifecycle(
     if effective_at >= expires_at {
         return Err(EvidenceContractError::InvalidLifecycle { artifact });
     }
-    if now < effective_at || now >= expires_at {
+    if now < effective_at || has_expired(expires_at, now) {
         return Err(EvidenceContractError::OutsideLifecycle { artifact });
     }
     Ok(())
 }
 
 pub(crate) fn require_digest(value: &str) -> Result<(), EvidenceContractError> {
-    let Some(hex) = value.strip_prefix("sha256:") else {
-        return Err(EvidenceContractError::MalformedDigest);
-    };
-    if hex.len() == 64
-        && hex
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
+    if ratahq_canonical::is_sha256_digest(value) {
         Ok(())
     } else {
         Err(EvidenceContractError::MalformedDigest)
@@ -1679,34 +1713,16 @@ pub(crate) fn validate_identifier(
     field: &'static str,
     value: &str,
 ) -> Result<(), EvidenceContractError> {
-    if value.is_empty() {
-        return Err(EvidenceContractError::InvalidIdentifier {
-            field,
-            reason: "must not be empty",
-        });
+    match identifier_defect(value) {
+        Some(reason) => Err(EvidenceContractError::InvalidIdentifier { field, reason }),
+        None => Ok(()),
     }
-    if value.len() > MAX_IDENTIFIER_BYTES {
-        return Err(EvidenceContractError::InvalidIdentifier {
-            field,
-            reason: "exceeds 128 bytes",
-        });
-    }
-    let valid = value
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':'));
-    if !valid {
-        return Err(EvidenceContractError::InvalidIdentifier {
-            field,
-            reason: "contains a non-canonical character",
-        });
-    }
-    Ok(())
 }
 
 fn digest_of_value<T: Serialize>(value: &T) -> Result<String, EvidenceContractError> {
     let bytes = serde_json::to_vec(value)
         .map_err(|error| EvidenceContractError::Serialization(error.to_string()))?;
-    Ok(format!("sha256:{:x}", Sha256::digest(bytes)))
+    Ok(ratahq_canonical::sha256_digest(&bytes))
 }
 
 #[cfg(test)]
@@ -2109,14 +2125,14 @@ mod tests {
             must(ledger.deliver_event(duplicate, NOW)),
             DeliveryOutcome::DuplicateDelivery
         );
-        assert_eq!(ledger.distinct_dependency_count(), 1);
+        assert_eq!(ledger.dependencies.len(), 1);
 
         let distinct = event_wire("event-2", "actor-2", "delivery-5", "fact-2");
         assert_eq!(
             must(ledger.deliver_event(distinct, NOW)),
             DeliveryOutcome::Accepted
         );
-        assert_eq!(ledger.distinct_dependency_count(), 2);
+        assert_eq!(ledger.dependencies.len(), 2);
     }
 
     #[test]
@@ -3162,7 +3178,7 @@ mod tests {
             ),
             NOW,
         ));
-        let dependencies_before = ledger.distinct_dependency_count();
+        let dependencies_before = ledger.dependencies.len();
 
         // A byte-identical redelivery of the consumed withdrawal is an idempotent no-op: it
         // reports the record's unchanged status and never re-runs the transition.
@@ -3171,7 +3187,7 @@ mod tests {
             LifecycleStatus::Active
         );
         assert_eq!(ledger.status(&event_ref), Some(LifecycleStatus::Active));
-        assert_eq!(ledger.distinct_dependency_count(), dependencies_before);
+        assert_eq!(ledger.dependencies.len(), dependencies_before);
     }
 
     #[test]
@@ -3197,7 +3213,7 @@ mod tests {
             must(ledger.deliver_event(wire.clone(), NOW)),
             DeliveryOutcome::DuplicateDelivery
         );
-        assert_eq!(ledger.distinct_dependency_count(), 1);
+        assert_eq!(ledger.dependencies.len(), 1);
 
         // Same tuple, different content: fail-closed conflict.
         let conflicting = event_wire("event-2", "actor-1", "delivery-1", "fact-2");

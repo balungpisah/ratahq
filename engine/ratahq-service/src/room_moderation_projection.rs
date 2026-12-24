@@ -5,22 +5,21 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use ratahq_canonical::{is_sha256_digest, sha256_digest};
 use ratahq_engine::Rational;
-use ratahq_store::Store;
 use ratahq_tenancy::domain::{ApplicationId, TenantId};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::{
     context_contracts::{
-        ROOM_CONTEXT_DECLARATION_SCHEMA, RegisteredEventType, RoomContextDeclaration,
-        RoomContextDeclarationWire, RoomId,
+        ROOM_CONTEXT_DECLARATION_SCHEMA, RegisteredEventType, RoomContextDeclarationWire, RoomId,
+        identifier_defect,
     },
     evidence_contracts::MembershipHandle,
     evidence_persistence::{
-        AuthenticatedDerivationCut, CanonicalContinuityRosterWire, DurableEvidenceLedger,
-        EvidenceKeyRegistry, EvidencePersistenceError, derivation_control_group_id,
+        AuthenticatedDerivationCut, CanonicalContinuityRosterWire, EvidenceKeyRegistry,
+        EvidencePersistenceError, derivation_control_group_id,
     },
     reliability_derivation::{
         DerivedReliability, PassportDerivationParameterSet, RELIABILITY_SNAPSHOT_SCHEMA,
@@ -138,7 +137,7 @@ impl RoomInfluenceGrouping {
         }
         let bytes = serde_json::to_vec(&self.content)
             .map_err(|error| RoomModerationProjectionError::Serialization(error.to_string()))?;
-        if self.content_digest != digest_bytes(&bytes)
+        if self.content_digest != sha256_digest(&bytes)
             || !is_sha256_digest(&self.signature_sha256)
             || self.content.projection_epoch == 0
             || self.content.frozen_at_unix_seconds == 0
@@ -248,90 +247,11 @@ pub enum RoomModerationProjectionError {
     Serialization(String),
 }
 
-/// Verify all durable inputs and derive one in-memory projection. Current votes are deliberately
-/// absent from this interface, and the ledger is borrowed read-only. `parameters` is the
-/// governed derivation parameter set for the workload: every supplied snapshot must carry
-/// exactly that set, and the reliability-bonus ceiling applied below comes from it, never
-/// from snapshot bytes. Cheap snapshot-admissibility refusals run before any durable read.
-pub async fn project_room_moderation<S: Store>(
-    ledger: &DurableEvidenceLedger<S>,
-    manifest_bytes: &[u8],
-    room: &RoomContextDeclaration,
-    parameters: &PassportDerivationParameterSet,
-    policy: RoomModerationPolicy,
-    grouping: RoomInfluenceGrouping,
-    input: RoomModerationProjectionInput,
-) -> Result<RoomModerationProjection, RoomModerationProjectionError> {
-    let policy = RoomModerationPolicy::admit(policy)?;
-    let grouping_bytes = grouping.validate_shape()?;
-    validate_projection_input(room.wire(), &policy, &grouping, &input)?;
-    check_snapshot_admissibility(room.wire(), parameters, &input)?;
-    ledger.verify_state_manifest(manifest_bytes).await?;
-    ledger
-        .verify_derivation_governor_artifact(
-            &grouping.content.tenant_id,
-            &grouping_bytes,
-            &grouping.signature_hex,
-            &grouping.signature_sha256,
-        )
-        .map_err(|_| RoomModerationProjectionError::GroupingUnauthenticated)?;
-    // One authenticated durable cut serves every snapshot replay and the projection below:
-    // the opening manifest check bounds this window and the closing check refuses a run that
-    // straddled a cooperative write. While snapshots remain unverified, durable-load failures
-    // keep the replay path's opaque SnapshotRefused; with no snapshots supplied, no record cut
-    // is needed at all and the roster load keeps its top-level reporting.
-    let manifest_digest = digest_bytes(manifest_bytes);
-    let snapshots_pending = !input.snapshots.is_empty();
-    let records = if snapshots_pending {
-        ledger
-            .derivation_records()
-            .await
-            .map_err(|_| RoomModerationProjectionError::SnapshotRefused)?
-    } else {
-        Vec::new()
-    };
-    let roster = ledger
-        .derivation_continuity_roster()
-        .await
-        .map_err(|error| {
-            if snapshots_pending {
-                RoomModerationProjectionError::SnapshotRefused
-            } else {
-                RoomModerationProjectionError::Persistence(error)
-            }
-        })?
-        .ok_or(if snapshots_pending {
-            RoomModerationProjectionError::SnapshotRefused
-        } else {
-            RoomModerationProjectionError::ContinuityUnavailable
-        })?;
-    for snapshot in &input.snapshots {
-        verify_snapshot_from_cut(
-            &records,
-            &roster,
-            manifest_digest.clone(),
-            &room.wire().application_id,
-            snapshot,
-            parameters,
-        )
-        .map_err(|_| RoomModerationProjectionError::SnapshotRefused)?;
-    }
-    let projection = project_from_cut(
-        room.wire(),
-        manifest_digest,
-        &roster,
-        parameters,
-        policy,
-        grouping,
-        input,
-    )?;
-    ledger.verify_state_manifest(manifest_bytes).await?;
-    Ok(projection)
-}
-
-/// Derive one in-memory room-moderation projection directly from an already-authenticated
-/// derivation cut, preserving the exact validation and refusal precedence of
-/// [`project_room_moderation`].
+/// Derive one in-memory room-moderation projection from an already-authenticated derivation
+/// cut. Current votes are deliberately absent from this interface. `parameters` is the governed
+/// derivation parameter set for the workload: every supplied snapshot must carry exactly that
+/// set, and the reliability-bonus ceiling comes from it, never from snapshot bytes. Cheap
+/// snapshot-admissibility refusals run before any replay.
 pub(crate) fn project_room_moderation_from_cut(
     cut: &AuthenticatedDerivationCut,
     keys: &EvidenceKeyRegistry,
@@ -381,36 +301,6 @@ pub(crate) fn project_room_moderation_from_cut(
         grouping,
         input,
     )
-}
-
-/// Re-verify every declared durable input and require byte-identical projection replay.
-pub async fn verify_room_moderation_projection<S: Store>(
-    ledger: &DurableEvidenceLedger<S>,
-    manifest_bytes: &[u8],
-    room: &RoomContextDeclaration,
-    parameters: &PassportDerivationParameterSet,
-    grouping: RoomInfluenceGrouping,
-    projection: &RoomModerationProjection,
-) -> Result<(), RoomModerationProjectionError> {
-    if projection.schema_version != ROOM_MODERATION_PROJECTION_SCHEMA
-        || projection.content_digest != digest_value(&projection.content)?
-    {
-        return Err(RoomModerationProjectionError::ProjectionReplayMismatch);
-    }
-    let replayed = project_room_moderation(
-        ledger,
-        manifest_bytes,
-        room,
-        parameters,
-        projection.content.policy.clone(),
-        grouping,
-        projection.content.replay_input.clone(),
-    )
-    .await?;
-    if replayed != *projection {
-        return Err(RoomModerationProjectionError::ProjectionReplayMismatch);
-    }
-    Ok(())
 }
 
 /// Cheap, durable-independent snapshot admissibility (D07): refuses an oversized list,
@@ -800,29 +690,13 @@ fn ensure_projection_wire_closed(
 }
 
 fn valid_group_identifier(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= MAX_GROUP_IDENTIFIER_BYTES
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':'))
-}
-
-fn is_sha256_digest(value: &str) -> bool {
-    value.len() == 71
-        && value.starts_with("sha256:")
-        && value[7..]
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    value.len() <= MAX_GROUP_IDENTIFIER_BYTES && identifier_defect(value).is_none()
 }
 
 fn digest_value<T: Serialize>(value: &T) -> Result<String, RoomModerationProjectionError> {
     let bytes = serde_json::to_vec(value)
         .map_err(|error| RoomModerationProjectionError::Serialization(error.to_string()))?;
-    Ok(digest_bytes(&bytes))
-}
-
-fn digest_bytes(bytes: &[u8]) -> String {
-    format!("sha256:{:x}", Sha256::digest(bytes))
+    Ok(sha256_digest(&bytes))
 }
 
 #[cfg(test)]
@@ -1261,6 +1135,15 @@ mod tests {
         ));
     }
 
+    /// Weights are frozen before voting opens, so a projection request cannot carry votes.
+    #[test]
+    fn projection_input_refuses_a_vote_field() {
+        let mut wire = serde_json::to_value(input(&[handle("source-1")])).unwrap();
+        serde_json::from_value::<RoomModerationProjectionInput>(wire.clone()).unwrap();
+        wire["current_votes"] = serde_json::json!([]);
+        assert!(serde_json::from_value::<RoomModerationProjectionInput>(wire).is_err());
+    }
+
     #[test]
     fn consumer_policy_cannot_change_passport_parameters_or_bounds() {
         let mut invalid = policy(Rational::new(2, 1)).content;
@@ -1559,12 +1442,13 @@ mod tests {
         let grouping_bytes = serde_json::to_vec(&signed_grouping.content).unwrap();
         let sig = governor.sign(&grouping_bytes).to_bytes();
         signed_grouping.signature_hex = hex::encode(sig);
-        signed_grouping.signature_sha256 = digest_bytes(&sig);
+        signed_grouping.signature_sha256 = sha256_digest(&sig);
 
         let cut = AuthenticatedDerivationCut {
             tenant_id: TenantId::new("tenant-1").unwrap(),
             tenant_evidence_revision: 0,
             records: Vec::new(),
+            expiries: Vec::new(),
             roster: Some(roster(&[
                 ("source-1", "control-1"),
                 ("source-2", "control-2"),

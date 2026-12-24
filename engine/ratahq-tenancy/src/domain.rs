@@ -77,15 +77,6 @@ impl PolicyVersion {
     pub fn value(self) -> u64 {
         self.0
     }
-
-    /// Advance without wrapping onto a previously used version.
-    pub fn checked_next(self) -> Option<Self> {
-        self.0.checked_add(1).map(Self)
-    }
-
-    pub fn is_saturated(self) -> bool {
-        self.0 == u64::MAX
-    }
 }
 
 impl fmt::Display for PolicyVersion {
@@ -230,17 +221,8 @@ pub enum ApplicationLifecycleState {
     /// consequence ceiling, security evidence and conflicts are being validated.
     InReview,
     Active,
-    /// Capabilities, throughput, audiences or consequence ceiling narrowed while an
-    /// investigation or remediation proceeds.
-    Restricted,
     /// New sessions, commands, queries, deliveries and subscription changes are rejected.
     Suspended,
-    /// Authority frozen, records exported, credentials and subscriptions revoked, governed
-    /// retention started.
-    Decommissioning,
-    /// Configuration and secrets deleted. A minimal non-reusable identifier and disposition
-    /// remain so the identifier can never be reassigned.
-    Tombstoned,
 }
 
 impl ApplicationLifecycleState {
@@ -249,23 +231,8 @@ impl ApplicationLifecycleState {
             Self::Proposed => "proposed",
             Self::InReview => "review",
             Self::Active => "active",
-            Self::Restricted => "restricted",
             Self::Suspended => "suspended",
-            Self::Decommissioning => "decommissioning",
-            Self::Tombstoned => "tombstoned",
         }
-    }
-
-    /// Whether the application may serve ordinary product traffic in this state.
-    ///
-    /// `Restricted` is included: it is narrowed, not stopped. Everything else is closed.
-    pub fn serves_ordinary_traffic(self) -> bool {
-        matches!(self, Self::Active | Self::Restricted)
-    }
-
-    /// Whether this state is terminal. A tombstone is never left.
-    pub fn is_terminal(self) -> bool {
-        matches!(self, Self::Tombstoned)
     }
 }
 
@@ -380,33 +347,6 @@ impl RegistryRole {
     }
 }
 
-/// The state of one credential epoch.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum CredentialEpochState {
-    /// Current. Exactly one epoch of an application is `Active` at a time.
-    Active,
-    /// Superseded but still accepted inside a declared overlapping rotation window.
-    RotatingOut,
-    /// Revoked. Never accepted again, and never returned to any other state.
-    Revoked,
-}
-
-impl CredentialEpochState {
-    pub fn as_token(self) -> &'static str {
-        match self {
-            Self::Active => "active",
-            Self::RotatingOut => "rotating-out",
-            Self::Revoked => "revoked",
-        }
-    }
-
-    /// Whether a credential in this state is accepted for authentication.
-    pub fn is_accepted(self) -> bool {
-        matches!(self, Self::Active | Self::RotatingOut)
-    }
-}
-
 /// Every enum here renders as its stable token, so a refusal message and a serialized record
 /// name a state the same way.
 macro_rules! display_as_token {
@@ -428,7 +368,6 @@ display_as_token!(
     QuotaClass,
     ConsequenceClass,
     RegistryRole,
-    CredentialEpochState,
 );
 
 /// A wall-clock instant, in whole seconds since the Unix epoch.
@@ -440,17 +379,6 @@ display_as_token!(
 pub struct UnixSeconds(pub u64);
 
 impl fmt::Display for UnixSeconds {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{}", self.0)
-    }
-}
-
-/// A monotonically increasing credential epoch number within one application.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(transparent)]
-pub struct CredentialEpoch(pub u32);
-
-impl fmt::Display for CredentialEpoch {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(formatter, "{}", self.0)
     }
@@ -491,40 +419,6 @@ mod tests {
     }
 
     #[test]
-    fn only_active_and_restricted_serve_ordinary_traffic() {
-        for state in [
-            ApplicationLifecycleState::Active,
-            ApplicationLifecycleState::Restricted,
-        ] {
-            assert!(state.serves_ordinary_traffic(), "{state:?}");
-        }
-        for state in [
-            ApplicationLifecycleState::Proposed,
-            ApplicationLifecycleState::InReview,
-            ApplicationLifecycleState::Suspended,
-            ApplicationLifecycleState::Decommissioning,
-            ApplicationLifecycleState::Tombstoned,
-        ] {
-            assert!(!state.serves_ordinary_traffic(), "{state:?}");
-        }
-    }
-
-    #[test]
-    fn a_tombstone_is_the_only_terminal_state() {
-        assert!(ApplicationLifecycleState::Tombstoned.is_terminal());
-        for state in [
-            ApplicationLifecycleState::Proposed,
-            ApplicationLifecycleState::InReview,
-            ApplicationLifecycleState::Active,
-            ApplicationLifecycleState::Restricted,
-            ApplicationLifecycleState::Suspended,
-            ApplicationLifecycleState::Decommissioning,
-        ] {
-            assert!(!state.is_terminal(), "{state:?}");
-        }
-    }
-
-    #[test]
     fn no_registry_role_may_reach_subject_data() {
         for role in [
             RegistryRole::TenantApplicationAdministrator,
@@ -558,13 +452,6 @@ mod tests {
     }
 
     #[test]
-    fn a_revoked_credential_epoch_is_never_accepted() {
-        assert!(!CredentialEpochState::Revoked.is_accepted());
-        assert!(CredentialEpochState::Active.is_accepted());
-        assert!(CredentialEpochState::RotatingOut.is_accepted());
-    }
-
-    #[test]
     fn every_quota_class_appears_exactly_once_in_all() {
         let mut seen = QuotaClass::ALL.to_vec();
         seen.sort();
@@ -585,10 +472,7 @@ mod tests {
             ApplicationLifecycleState::Proposed,
             ApplicationLifecycleState::InReview,
             ApplicationLifecycleState::Active,
-            ApplicationLifecycleState::Restricted,
             ApplicationLifecycleState::Suspended,
-            ApplicationLifecycleState::Decommissioning,
-            ApplicationLifecycleState::Tombstoned,
         ]
         .iter()
         .map(|state| state.as_token())

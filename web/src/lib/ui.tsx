@@ -46,32 +46,14 @@ import {
 import {
   AlertDialog as SdkAlertDialog,
   AlertDialogBackdrop as SdkAlertDialogBackdrop,
-  AlertDialogClose as SdkAlertDialogClose,
   AlertDialogContent as SdkAlertDialogContent,
   AlertDialogDescription as SdkAlertDialogDescription,
   AlertDialogTitle as SdkAlertDialogTitle,
-  AlertDialogTrigger as SdkAlertDialogTrigger,
 } from "@ui-sdk/react/alert-dialog";
-import { Switch as SdkSwitch, SwitchThumb as SdkSwitchThumb } from "@ui-sdk/react/switch";
 import {
   SegmentedControl as SdkSegmentedControl,
   SegmentedControlItem as SdkSegmentedControlItem,
 } from "@ui-sdk/react/segmented-control";
-import {
-  Accordion as SdkAccordion,
-  AccordionHeader as SdkAccordionHeader,
-  AccordionItem as SdkAccordionItem,
-  AccordionPanel as SdkAccordionPanel,
-  AccordionTrigger as SdkAccordionTrigger,
-} from "@ui-sdk/react/accordion";
-import {
-  Popover as SdkPopover,
-  PopoverClose as SdkPopoverClose,
-  PopoverContent as SdkPopoverContent,
-  PopoverDescription as SdkPopoverDescription,
-  PopoverTitle as SdkPopoverTitle,
-  PopoverTrigger as SdkPopoverTrigger,
-} from "@ui-sdk/react/popover";
 
 export {
   SdkField as Field,
@@ -81,12 +63,6 @@ export {
   SdkInput as Input,
   SdkTextarea as Textarea,
   SdkSelect as Select,
-  SdkSelectTrigger as SelectTrigger,
-  SdkSelectValue as SelectValue,
-  SdkSelectContent as SelectContent,
-  SdkSelectList as SelectList,
-  SdkSelectItem as SelectItem,
-  SdkSelectItemText as SelectItemText,
   SdkTabs as Tabs,
   SdkTabsList as TabsList,
   SdkTabsTab as TabsTab,
@@ -99,27 +75,12 @@ export {
   SdkDialogDescription as DialogDescription,
   SdkDialogClose as DialogClose,
   SdkAlertDialog as AlertDialog,
-  SdkAlertDialogTrigger as AlertDialogTrigger,
   SdkAlertDialogBackdrop as AlertDialogBackdrop,
   SdkAlertDialogContent as AlertDialogContent,
   SdkAlertDialogTitle as AlertDialogTitle,
   SdkAlertDialogDescription as AlertDialogDescription,
-  SdkAlertDialogClose as AlertDialogClose,
-  SdkSwitch as Switch,
-  SdkSwitchThumb as SwitchThumb,
   SdkSegmentedControl as SegmentedControl,
   SdkSegmentedControlItem as SegmentedControlItem,
-  SdkAccordion as Accordion,
-  SdkAccordionItem as AccordionItem,
-  SdkAccordionHeader as AccordionHeader,
-  SdkAccordionTrigger as AccordionTrigger,
-  SdkAccordionPanel as AccordionPanel,
-  SdkPopover as Popover,
-  SdkPopoverTrigger as PopoverTrigger,
-  SdkPopoverContent as PopoverContent,
-  SdkPopoverTitle as PopoverTitle,
-  SdkPopoverDescription as PopoverDescription,
-  SdkPopoverClose as PopoverClose,
 };
 
 export type ButtonVariant = "default" | "primary" | "danger" | "ghost";

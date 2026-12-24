@@ -205,6 +205,7 @@ export class RatahqClient {
 
   submitEvidenceRecord(unsigned: Record<string, unknown>): Promise<Record<string, unknown>>;
   submitEvidenceTransition(unsigned: Record<string, unknown>): Promise<Record<string, unknown>>;
+  getAccess(): Promise<Record<string, unknown>>;
   getPlatformHandle(): Promise<Record<string, unknown>>;
 
   getPassportProjection(query: PassportProjectionQuery): Promise<Record<string, unknown>>;

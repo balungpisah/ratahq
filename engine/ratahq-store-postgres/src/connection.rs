@@ -448,25 +448,6 @@ const EVIDENCE_WRITER_POOL_MAX_CONNECTIONS: u32 = 8;
 /// Evidence-writer connections opened eagerly at build.
 const EVIDENCE_WRITER_POOL_MIN_WARM_CONNECTIONS: u32 = 1;
 
-/// Configurable connection ceilings for the three runtime pools (`serving`, `writer`,
-/// `evidence_writer`). Zero values fall back to the built-in defaults.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct PostgresPoolConfig {
-    pub serving_max_connections: u32,
-    pub writer_max_connections: u32,
-    pub evidence_writer_max_connections: u32,
-}
-
-impl Default for PostgresPoolConfig {
-    fn default() -> Self {
-        Self {
-            serving_max_connections: POOL_MAX_CONNECTIONS,
-            writer_max_connections: WRITER_POOL_MAX_CONNECTIONS,
-            evidence_writer_max_connections: EVIDENCE_WRITER_POOL_MAX_CONNECTIONS,
-        }
-    }
-}
-
 /// SQLx validates and drains every connection before returning it to the idle pool.
 /// Reuse that result briefly on the reserved writer path; check again after idle time.
 /// This does not change on-release validation, cancellation draining, or error semantics.
@@ -492,14 +473,6 @@ pub(crate) async fn connect_pool(
     options: PgConnectOptions,
     purpose: PoolPurpose,
 ) -> Result<PgPool, StoreError> {
-    connect_pool_with_limit(options, purpose, None).await
-}
-
-pub(crate) async fn connect_pool_with_limit(
-    options: PgConnectOptions,
-    purpose: PoolPurpose,
-    max_connections_override: Option<u32>,
-) -> Result<PgPool, StoreError> {
     // Wide temporal covers can trigger LLVM compilation from cost estimates alone.
     // This OLTP pool uses bounded indexed probes, not JIT-worthy analytical scans.
     let mut options = options.options([("jit", "off")]);
@@ -511,7 +484,7 @@ pub(crate) async fn connect_pool_with_limit(
     // loopback: first 8-read burst median 66 ms cold vs 43 ms warmed over
     // eight alternating fresh servers). Migration pools stay lazy: one-shot
     // DDL under deployment authority gains nothing from idle connections.
-    let (default_max, default_min) = match purpose {
+    let (max_connections, min_connections) = match purpose {
         PoolPurpose::Serving => (POOL_MAX_CONNECTIONS, POOL_MIN_WARM_CONNECTIONS),
         PoolPurpose::Writer => (
             WRITER_POOL_MAX_CONNECTIONS,
@@ -523,10 +496,6 @@ pub(crate) async fn connect_pool_with_limit(
         ),
         PoolPurpose::Migration => (POOL_MAX_CONNECTIONS, 0),
     };
-    let max_connections = max_connections_override
-        .filter(|value| *value > 0)
-        .unwrap_or(default_max);
-    let min_connections = default_min.min(max_connections);
     let mut pool = PgPoolOptions::new()
         .max_connections(max_connections)
         .min_connections(min_connections)

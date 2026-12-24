@@ -36,25 +36,6 @@ pub enum IdentityError {
         owning_tenant: String,
         attempted_tenant: String,
     },
-    /// A login named a provider adapter that no privileged actor has registered. A caller
-    /// cannot declare its own adapter into existence, so an unregistered provider mints
-    /// nothing rather than falling back to a caller-supplied namespace declaration.
-    #[error("no registered provider adapter for {provider_kind} at issuer {canonical_issuer}")]
-    ProviderAdapterNotRegistered {
-        provider_kind: String,
-        canonical_issuer: String,
-    },
-    /// One (kind, canonical issuer) has exactly one registered adapter. Re-registering it would
-    /// silently retarget every key already minted under the previous declaration; a namespace
-    /// change is an explicit version advance instead.
-    #[error(
-        "a provider adapter for {provider_kind} at issuer {canonical_issuer} is already \
-         registered; advance its namespace version instead of re-registering it"
-    )]
-    ProviderAdapterAlreadyRegistered {
-        provider_kind: String,
-        canonical_issuer: String,
-    },
     /// A binding transition is legal in the binding table but illegal for the state of the
     /// membership the binding belongs to. A binding is subordinate to its membership: it can
     /// never be more alive than the relation it hangs off.
@@ -166,6 +147,12 @@ pub enum IdentityError {
     /// whole split refuses rather than leaving a relation attributed by accident.
     #[error("split assignment is incomplete: membership {membership} was not assigned")]
     SplitAssignmentIncomplete { membership: String },
+    /// The listed chain cannot establish who left after a previous split.
+    #[error(
+        "It is unknown who left this membership. An ambiguous assignment separates the two people without opening a membership for either."
+    )]
+    SplitDepartureUndecided,
+
     /// A split named a membership the recorded merge never touched.
     #[error("split names membership {membership}, which merge case {case} did not move")]
     SplitAssignmentForeign { membership: String, case: String },
@@ -249,6 +236,11 @@ pub enum IdentityError {
     /// consumed or foreign invitation all refuse with the same shape.
     #[error("invitation refused: {reason}")]
     InvitationRefused { reason: &'static str },
+    /// A passkey command was refused.
+    #[error("passkey refused: {refusal}")]
+    PasskeyRefused {
+        refusal: crate::passkey::PasskeyRefusal,
+    },
     /// An ID token failed offline verification against the route's pinned trust material.
     #[error("provider login refused: {reason}")]
     ProviderLoginRefused { reason: &'static str },
@@ -259,14 +251,7 @@ impl From<ratahq_engine::EngineError> for IdentityError {
     /// [`ratahq_engine::SubjectId`]. Its refusal is carried through unchanged rather than
     /// re-described, so one identifier vocabulary is in force across both crates.
     fn from(error: ratahq_engine::EngineError) -> Self {
-        match error {
-            ratahq_engine::EngineError::InvalidIdentifier { field, reason } => {
-                Self::InvalidIdentifier { field, reason }
-            }
-            other => Self::InvalidIdentifier {
-                field: "subject_id",
-                reason: other.to_string(),
-            },
-        }
+        let ratahq_engine::EngineError::InvalidIdentifier { field, reason } = error;
+        Self::InvalidIdentifier { field, reason }
     }
 }

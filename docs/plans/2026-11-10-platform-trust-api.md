@@ -202,7 +202,8 @@ recipient for this purpose and period; it is checked at prepare and again before
 personal view the viewer must be an active member of the requesting application.
 
 **Computation and cache.** One `AreaGraph<Interval64>` and its community view per
-(tenant, application, area, evidence journal head, release digest, decay bucket), built once on the
+(tenant, application, area, evidence journal head, release digest, decay bucket, latest record
+expiry reached), built once on the
 bounded blocking pool, single-flight, held in a bounded cache. A community opinion is a lookup plus
 the last step. A personal view runs the sparse chain from the viewer on the same graph, on the
 blocking pool, per request.
@@ -225,7 +226,11 @@ infer facts of its own tenant's roster from them (for example that two members s
 group). The roster is signed by that tenant's own governor. Nothing about another tenant can be
 inferred. This is revisited before evidence from other platforms enters a graph.
 
-`disputed_excluded` counts disputed records about the answer's subject only.
+`disputed_excluded` counts disputed, unexpired records about the answer's subject only.
+
+**Expiry (owner decision, 2026-12-24).** A record counts while the serving time is before its
+`expires_at`, in both views, for referral edges, platform attestations, verification and borrowed
+evidence alike. When everything has expired the answer abstains; it is not a low value.
 
 ## 5a. Member enrolment by the platform (owner decision, 2026-11-10)
 

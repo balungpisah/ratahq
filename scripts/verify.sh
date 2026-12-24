@@ -22,12 +22,7 @@ env -u CARGO_ENCODED_RUSTFLAGS RUSTFLAGS="${RUSTFLAGS:-} --cfg ratahq_write_path
 env -u CARGO_ENCODED_RUSTFLAGS RUSTFLAGS="${RUSTFLAGS:-} --cfg ratahq_write_path_profile" \
   cargo test --manifest-path engine/Cargo.toml --release --locked -p ratahq-telemetry --lib
 
-cargo fmt --manifest-path experiments/standing-propagation-oracle/Cargo.toml --all -- --check
-cargo clippy --manifest-path experiments/standing-propagation-oracle/Cargo.toml --all-targets -- -D warnings
-cargo check --manifest-path experiments/standing-propagation-oracle/Cargo.toml --all-targets
-
 RUSTDOCFLAGS="-D warnings" cargo doc --manifest-path engine/Cargo.toml --no-deps --workspace
-RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --manifest-path experiments/standing-propagation-oracle/Cargo.toml
 
 # test_production_docs.sh runs test_all_gates.sh and requires ALL_CURRENT_GATES_OK.
 bash scripts/test_production_docs.sh

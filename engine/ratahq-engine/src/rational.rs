@@ -146,19 +146,6 @@ impl Rational {
     }
 }
 
-/// [`Rational::checked_sum`] with the engine's refusal: every engine sum over artifact- or
-/// manifest-supplied rationals goes through here.
-pub(crate) fn bounded_sum<'a>(
-    values: impl IntoIterator<Item = &'a Rational>,
-    what: &str,
-) -> Result<Rational, crate::error::EngineError> {
-    Rational::checked_sum(values).ok_or_else(|| {
-        crate::error::EngineError::DerivedValueUnencodable {
-            context: format!("running sum of {what} exceeds {MAX_RUNNING_SUM_BITS} bits"),
-        }
-    })
-}
-
 impl Default for Rational {
     fn default() -> Self {
         Self::zero()

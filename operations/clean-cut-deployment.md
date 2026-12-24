@@ -40,7 +40,7 @@ Durable state lives in two places and they are matched:
 
 1. PostgreSQL, in the `postgres-data` volume — the ledger.
 2. `deploy/development/runtime/` — `custody.json` (signing material), `genesis-plan.json`,
-   `management-bootstrap.json`, `runtime.json`.
+   `management-bootstrap.json`, `runtime.json`, and the removals list in `removals/`.
 
 Wiping one and keeping the other is the one way to make this go wrong. A fresh ledger under an
 old custody key, or an old ledger under a fresh key, produces signature and genesis failures
@@ -89,9 +89,11 @@ sudo mv ../../ratahq-init-tmp/runtime ./runtime && sudo rmdir ../../ratahq-init-
 #         custody_bundle.path       = /run/secrets/ratahq/custody.json
 #         genesis_plan.path         = /run/config/ratahq/genesis-plan.json
 #         management_bootstrap.path = /run/secrets/ratahq/management-bootstrap.json
+#         removals_file             = /var/lib/ratahq/removals/removals.jsonl
 #         listen_address            = 0.0.0.0:8791
 # 7. Ownership: the service user is 65532 and reads the two secrets; the operator owns
-#    the rest. The directory must stay traversable so `compose cp` can publish the cert.
+#    the rest; `removals/` keeps the owner (65532) and mode (0700) that init gave it.
+#    The directory must stay traversable so `compose cp` can publish the cert.
 sudo chown "$(id -u):$(id -g)" runtime && sudo chmod 0755 runtime
 sudo chown 65532:65532 runtime/custody.json runtime/management-bootstrap.json
 sudo chmod 0400          runtime/custody.json runtime/management-bootstrap.json
@@ -261,11 +263,11 @@ application, so a clean cut does not leave you locked out:
 | `demo-credential.json` | Same shape, for the pre-created demo application. Secret |
 | `bootstrap-summary.json` | Every generated id: tenant, application, client, key, demo subject, participation epoch |
 
-`init --with-adjudicator` also provisions the separately accountable identity adjudicator
+`init --adjudicators 1` also provisions the separately accountable identity adjudicator
 (development and pilot only; see `docs/plans/identity-adjudication-api.md`). It writes one more
 secret, `adjudicator-credential.json` (`client-local-adjudicator` / `key-local-adjudicator`), adds
-an `adjudicator` entry to `management-bootstrap.json`, and records `adjudicator_client_id` in the
-summary. That client holds only the `identity-adjudication` scope and is installed at startup
+an entry to `adjudicators` in `management-bootstrap.json`, and lists the client under
+`adjudicator_client_ids` in the summary. That client holds only the `identity-adjudication` scope and is installed at startup
 right after the management authority. It is the only principal that may call
 `/api/v1/management/identity/persons/{subject}…`. The manager cannot grant, rotate or disable
 it, and no onboarding package or registration approval can carry the scope. Client ids whose
@@ -273,10 +275,10 @@ it, and no onboarding package or registration approval can carry the scope. Clie
 them are refused. Without the flag there is no adjudicator, and those routes refuse every caller.
 Like the other management routes, they are tunnel-only.
 
-The adjudicator's whole lifecycle is the `adjudicator` entry in `management-bootstrap.json`,
+The adjudicator's whole lifecycle is its `adjudicators` entry in `management-bootstrap.json`,
 applied at the next startup. After any edit, repin that file's `sha256` in `runtime.json`.
 
-- **Revoke:** delete the `adjudicator` entry and restart. The installed adjudicator is
+- **Revoke:** delete its entry and restart. The installed adjudicator is
   disabled: its tokens stop working and it cannot obtain new ones.
 - **Renew only** (same key): keep `key_id`, `verifying_key` and `key_epoch`, and set a strictly
   later `grant.expires_at`. Restart. The expiry is extended, and existing tokens keep working,
@@ -347,11 +349,10 @@ the management credential. In production, generate or hand over each adjudicator
 that each is held by a different, separately accountable person, and never leave several
 adjudicator seeds in one place.
 
-For development, provision at least two with `ratahq-api init --adjudicators 2` (1 to 5; `--with-adjudicator` is the same as
-`--adjudicators 1`). The first keeps the Phase A names (`client-local-adjudicator`,
-`adjudicator-credential.json`, the `adjudicator` entry). Each further one is
-`client-local-adjudicator-N` with `adjudicator-N-credential.json`, listed under `adjudicators` in
-`management-bootstrap.json`. Give each credential to a different, separately accountable
+For development, provision at least two with `ratahq-api init --adjudicators 2` (1 to 5). The first
+is `client-local-adjudicator` with `adjudicator-credential.json`; each further one is
+`client-local-adjudicator-N` with `adjudicator-N-credential.json`. All are listed under
+`adjudicators` in `management-bootstrap.json`. Give each credential to a different, separately accountable
 person. Every entry has its own key, epoch and lifecycle as above: remove one entry to revoke that
 adjudicator alone; rotate or renew each independently. Client ids and keys must be pairwise
 distinct and distinct from every other client, or startup refuses.
@@ -371,7 +372,8 @@ says so above the decision. Check with the second adjudicator that this is meant
 
 A split that marks everything of the merged person `ambiguous` gives them no account back at all, and
 a merge can be split only once. The proposal names that person in `not_restored`. Assign what is
-known to be theirs to them instead.
+known to be theirs to them instead. Only where a restored database cannot tell who left does
+`ambiguous` separate the two people; the proposal then names that person in `left_without_sign_in`.
 
 A compromised or recovery-held person cannot be merged or split. The identity register refuses
 it, and proposing it is refused up front, so a compromise (above) also freezes any pending merge

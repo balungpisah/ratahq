@@ -5,11 +5,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use ratahq_canonical::{is_sha256_digest, sha256_digest};
 use ratahq_engine::Rational;
-use ratahq_store::Store;
 use ratahq_tenancy::domain::ApplicationId;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::{
@@ -21,8 +20,7 @@ use crate::{
     },
     evidence_persistence::{
         AuthenticatedDerivationCut, CanonicalContinuityRosterWire, DerivationLedgerRecord,
-        DurableEvidenceLedger, EvidencePersistenceError, PersistedRecord, ProvenanceChannel,
-        derivation_control_group_id,
+        EvidencePersistenceError, PersistedRecord, ProvenanceChannel, derivation_control_group_id,
     },
 };
 
@@ -389,37 +387,7 @@ pub enum ReliabilityDerivationError {
     Serialization(String),
 }
 
-/// Derive an in-memory snapshot from authenticated durable evidence and a current signed state
-/// manifest. The ledger is read only; no result is written back.
-pub async fn derive_reliability_snapshot<S: Store>(
-    ledger: &DurableEvidenceLedger<S>,
-    manifest_bytes: &[u8],
-    application: &ApplicationId,
-    parameters: PassportDerivationParameterSet,
-    input: ReliabilityDerivationInput,
-) -> Result<ReliabilitySnapshot, ReliabilityDerivationError> {
-    let parameters = PassportDerivationParameterSet::admit(parameters)?;
-    ledger.verify_state_manifest(manifest_bytes).await?;
-    let records = ledger.derivation_records().await?;
-    let roster = ledger
-        .derivation_continuity_roster()
-        .await?
-        .ok_or(ReliabilityDerivationError::MissingLineage)?;
-    let snapshot = derive_from_cut(
-        &records,
-        &roster,
-        digest_bytes(manifest_bytes),
-        application,
-        parameters,
-        input,
-    )?;
-    // Close the read window: a cooperative write after the first manifest check must make this
-    // run stale rather than letting records from two durable cuts share one lineage claim.
-    ledger.verify_state_manifest(manifest_bytes).await?;
-    Ok(snapshot)
-}
-
-/// Derive an in-memory snapshot directly from an already-authenticated derivation cut.
+/// Derive an in-memory snapshot from an already-authenticated derivation cut.
 pub(crate) fn derive_reliability_snapshot_from_cut(
     cut: &AuthenticatedDerivationCut,
     application: &ApplicationId,
@@ -439,37 +407,6 @@ pub(crate) fn derive_reliability_snapshot_from_cut(
         parameters,
         input,
     )
-}
-
-/// Verify byte-for-byte replay from the snapshot's declared inputs under current durable truth.
-/// `parameters` is the governed set for the workload; the snapshot's embedded set is
-/// authenticated against it before any durable read.
-pub async fn verify_snapshot<S: Store>(
-    ledger: &DurableEvidenceLedger<S>,
-    manifest_bytes: &[u8],
-    application: &ApplicationId,
-    snapshot: &ReliabilitySnapshot,
-    parameters: &PassportDerivationParameterSet,
-) -> Result<(), ReliabilityDerivationError> {
-    if !snapshot_shape_ok(snapshot, parameters) {
-        return Err(ReliabilityDerivationError::SnapshotReplayMismatch);
-    }
-    ledger.verify_state_manifest(manifest_bytes).await?;
-    let records = ledger.derivation_records().await?;
-    let roster = ledger
-        .derivation_continuity_roster()
-        .await?
-        .ok_or(ReliabilityDerivationError::MissingLineage)?;
-    verify_snapshot_from_cut(
-        &records,
-        &roster,
-        digest_bytes(manifest_bytes),
-        application,
-        snapshot,
-        parameters,
-    )?;
-    ledger.verify_state_manifest(manifest_bytes).await?;
-    Ok(())
 }
 
 /// Cheap, durable-independent shape check: schema, outer digest, and the embedded parameter
@@ -495,6 +432,8 @@ fn snapshot_shape_ok(
         .unwrap_or(false)
 }
 
+/// Verify byte-for-byte replay of the snapshot's declared inputs over one cut. `parameters` is
+/// the governed set for the workload; the snapshot's embedded set is checked against it first.
 pub(crate) fn verify_snapshot_from_cut(
     records: &[DerivationLedgerRecord],
     roster: &CanonicalContinuityRosterWire,
@@ -1703,14 +1642,6 @@ fn apply_trial_refusals(
         && trial.sensitivity_stable
 }
 
-fn is_sha256_digest(value: &str) -> bool {
-    value.len() == 71
-        && value.starts_with("sha256:")
-        && value[7..]
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
-
 fn checked_posterior_shapes(
     prior_success: &Rational,
     prior_failure: &Rational,
@@ -2253,11 +2184,7 @@ fn registration_digest(
 fn digest_value<T: Serialize>(value: &T) -> Result<String, ReliabilityDerivationError> {
     let bytes = serde_json::to_vec(value)
         .map_err(|error| ReliabilityDerivationError::Serialization(error.to_string()))?;
-    Ok(digest_bytes(&bytes))
-}
-
-fn digest_bytes(bytes: &[u8]) -> String {
-    format!("sha256:{:x}", Sha256::digest(bytes))
+    Ok(sha256_digest(&bytes))
 }
 
 #[cfg(test)]
@@ -3028,6 +2955,91 @@ mod tests {
         ));
     }
 
+    /// A corroborated and a contradicted trial of one source are counted side by side: neither
+    /// removes the other, and a corroborated adverse record is listed without a score.
+    #[test]
+    fn invariant_9_favorable_and_adverse_never_cancel() {
+        let (mut records, mut roster, mut input) = exact_cut();
+        append_trial(
+            &mut records,
+            &mut roster,
+            &mut input,
+            2,
+            "source-1",
+            "dependency-2",
+            ResolutionBearing::Contradicts,
+        );
+        let snapshot = derive_from_cut(
+            &records,
+            &roster,
+            digest64('7'),
+            &application(),
+            parameters(),
+            input,
+        )
+        .unwrap();
+        let counts = &snapshot.content.counts;
+        assert_eq!((counts.raw_favorable, counts.raw_unfavorable), (1, 1));
+        assert_eq!(counts.effective_favorable, Rational::one());
+        assert_eq!(counts.effective_unfavorable, Rational::one());
+
+        let (mut records, roster, mut input) = exact_cut();
+        let PersistedRecord::Assessment { wire } = &mut records[0].record else {
+            unreachable!();
+        };
+        wire.content.direction = AssessmentDirection::Adverse;
+        wire.content_digest = digest_value(&wire.content).unwrap();
+        input.key.direction = AssessmentDirection::Adverse;
+        input.declarations[0].content.direction = AssessmentDirection::Adverse;
+        refresh_trial_commitment(&mut records, &mut input, 0, 0);
+        let adverse = derive_from_cut(
+            &records,
+            &roster,
+            digest64('7'),
+            &application(),
+            parameters(),
+            input,
+        )
+        .unwrap();
+        assert_eq!(
+            adverse.content.adverse_material.corroborated_records,
+            vec![EvidenceRecordRef::Resolution(
+                ResolutionId::new("resolution-1").unwrap()
+            )]
+        );
+        assert!(adverse.content.adverse_material.numeric_score.is_none());
+    }
+
+    /// A trial that never got an outcome gives no result. It is not counted against the source.
+    #[test]
+    fn invariant_10_missing_evidence_is_abstention_not_adverse() {
+        let (mut records, roster, mut input) = exact_cut();
+        records.truncate(1);
+        input.declarations[0].content.outcome_digest.clear();
+        input.declarations[0].content.resolution_digest.clear();
+        input.declarations[0] =
+            TrialEligibilityDeclaration::build(input.declarations[0].content.clone()).unwrap();
+        let snapshot = derive_from_cut(
+            &records,
+            &roster,
+            digest64('7'),
+            &application(),
+            parameters(),
+            input,
+        )
+        .unwrap();
+        assert!(
+            abstention_reasons(&snapshot)
+                .contains(&ReliabilityAbstentionReason::TooFewEligibleTrials)
+        );
+        let counts = &snapshot.content.counts;
+        assert_eq!(counts.mature_unresolved_count, 1);
+        assert_eq!((counts.raw_favorable, counts.raw_unfavorable), (0, 0));
+        assert_eq!(counts.effective_unfavorable, Rational::zero());
+        let adverse = &snapshot.content.adverse_material;
+        assert!(adverse.corroborated_records.is_empty() && adverse.numeric_score.is_none());
+    }
+
     #[test]
     fn invariant_12_nonreproducing_snapshot_refuses() {
         let (records, roster, input) = exact_cut();
@@ -3051,6 +3063,45 @@ mod tests {
                 &snapshot,
                 &parameters()
             ),
+            Err(ReliabilityDerivationError::SnapshotReplayMismatch)
+        ));
+    }
+
+    /// A snapshot names the evidence state it was derived from. It is refused against any other
+    /// state: a later one, an earlier one after a rollback, or another tenant's. The replay
+    /// writes the state it really ran over, so a rewritten name is refused too.
+    #[test]
+    fn a_snapshot_of_another_evidence_state_refuses() {
+        let (records, roster, input) = exact_cut();
+        let snapshot = derive_from_cut(
+            &records,
+            &roster,
+            digest64('7'),
+            &application(),
+            parameters(),
+            input,
+        )
+        .unwrap();
+        let verify = |snapshot: &ReliabilitySnapshot, state: char| {
+            verify_snapshot_from_cut(
+                &records,
+                &roster,
+                digest64(state),
+                &application(),
+                snapshot,
+                &parameters(),
+            )
+        };
+        verify(&snapshot, '7').unwrap();
+        assert!(matches!(
+            verify(&snapshot, '8'),
+            Err(ReliabilityDerivationError::SnapshotReplayMismatch)
+        ));
+        let mut forged = snapshot;
+        forged.content.evidence_state_manifest_digest = digest64('8');
+        forged.content_digest = digest_value(&forged.content).unwrap();
+        assert!(matches!(
+            verify(&forged, '7'),
             Err(ReliabilityDerivationError::SnapshotReplayMismatch)
         ));
     }
@@ -4979,6 +5030,7 @@ mod tests {
             tenant_id: TenantId::new("tenant-1").unwrap(),
             tenant_evidence_revision: 0,
             records: records.clone(),
+            expiries: crate::evidence_persistence::distinct_expiries(&records),
             roster: Some(roster.clone()),
             manifest_digest: digest64('7'),
         };

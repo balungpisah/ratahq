@@ -22,6 +22,10 @@ pub enum ServiceError {
     #[error("authority rows refuse start ({check}): {detail}")]
     AuthorityRowsRefused { check: &'static str, detail: String },
 
+    /// The removals list cannot be used, so a start refuses and a removal is not confirmed.
+    #[error("removals list refused: {detail}")]
+    RemovalsRefused { detail: String },
+
     /// Ordinary durable commands cannot create the registry's initial state. Genesis must be
     /// completed through the typed, plan-bound operation first.
     #[error("the durable registry has not completed typed genesis")]

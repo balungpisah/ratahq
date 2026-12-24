@@ -146,8 +146,10 @@ knowing which ones you need. This is that map.
   seeds, never commit them.
 - **Audit/gates/readiness-evidence and `docs/records/` are append-only.** Cite
   by date; do not rewrite. Prose pins exist — check file headers for status.
+  The only exception is the owner-approved
+  [archive removal of 2026-12-24](docs/records/2026-12-24-evidence-archive-removal.md).
 - **`ratahq-cli` ≠ `ratahq-consumer`.** The first is the engine's offline
-  operator tool (manifests/rosters/scores/`trust`/`trust-health`/`trust-simulate`/`trust-shadow-diff`);
+  operator tool (`trust`/`trust-health`/`trust-simulate`/`trust-shadow-diff`);
   the second is the consumer client binary. Do not conflate them in docs or code.
 - **Never fabricate a trust release, anchors, verifiers or parameters.** The
   defaults are RataHQ's (`ratahq-trust-defaults/1`); an override is governance,

@@ -50,11 +50,7 @@ impl ConsumerOperationResult for EnrolledMemberResult {
             kind: ratahq_store::BusinessEventKind::MembershipEnrolled,
             target_id: Some(self.membership_handle.clone()),
             target_secondary_id: None,
-            state: if self.created {
-                "created-unclaimed"
-            } else {
-                "existing-unclaimed"
-            },
+            state: if self.created { "created" } else { "existing" },
             epoch: None,
             affected_scope: AffectedHistoryScope::CallerWorkload,
         }
@@ -105,7 +101,7 @@ fn workload_membership<'a>(
 }
 
 /// Validated coordinates of an `Unclaimed`, `Active` membership in the caller workload's own
-/// application and tenant, ready for issuing a short-lived single-use claim link.
+/// application and tenant, ready for issuing a short-lived claim link.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PreparedClaimLink {
     pub tenant_id: String,
@@ -187,7 +183,7 @@ impl ReadCore {
         })
     }
 
-    /// Authorize a workload to initiate a single-use claim link for one `Unclaimed`, `Active`
+    /// Authorize a workload to initiate a claim link for one `Unclaimed`, `Active`
     /// membership in its own application. Refuses already-claimed, operator-declared,
     /// non-active, foreign, or unknown handles.
     pub(crate) fn prepare_membership_claim_link(

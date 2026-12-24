@@ -75,6 +75,9 @@ pub(crate) fn binding_not_found() -> ServiceError {
 pub(crate) fn subject_action_refusal(error: IdentityError) -> ServiceError {
     match error {
         IdentityError::SubjectStepUpRequired { .. } => step_up_required(),
+        IdentityError::PasskeyRefused { refusal } => {
+            super::subject_passkeys::passkey_refusal(refusal)
+        }
         IdentityError::SubjectMismatch { .. } | IdentityError::SubjectCapabilityRefused { .. } => {
             subject_refused()
         }

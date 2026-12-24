@@ -606,7 +606,7 @@ mod tests {
         // keeps the filing (retained until 1,000) live.
         let store = Arc::new(InMemoryStore::new_with_clock(105));
         let health_state = Arc::new(AtomicU8::new(super::super::PersistenceStatus::Ready as u8));
-        let health = super::super::PersistenceHealth(Arc::clone(&health_state));
+        let health = super::super::PersistenceHealth(Arc::clone(&health_state), Arc::default());
         let authority =
             RegistrationStatusAuthority::new(Arc::clone(&store), operator.clone(), health).clone();
 
@@ -640,7 +640,7 @@ mod tests {
             semantic_fingerprint_sha256: format!("sha256:{}", "ab".repeat(32)),
             created_at_unix_seconds: 100,
             result_bytes: b"{}".to_vec(),
-            receipt_mac: None,
+            receipt_mac: Some([7; 32]),
         };
         let history = ratahq_store::BusinessHistoryWrite {
             events: Vec::new(),

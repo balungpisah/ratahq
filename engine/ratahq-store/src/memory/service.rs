@@ -5,8 +5,8 @@ use crate::{
     AtomicServiceOperationOutcome, AuthorityCommit, AuthorityEntityPage, AuthoritySnapshot,
     AuthoritySnapshotLimits, AuthoritySnapshotRead, AuthorityStartProbe, AuthorityTokenPage,
     BusinessHistoryEvent, BusinessHistoryPage, BusinessHistoryQuery, ContributionRecordKind,
-    ContributionRecordWrite, EntityKey, EntityWrite, LEGACY_COMPOSITE_PREFIX,
-    MAX_AUTHORITY_HEAD_BYTES, MAX_AUXILIARY_PURGE_PER_COMMIT, MAX_BUSINESS_HISTORY_SCAN_WINDOW,
+    ContributionRecordWrite, EntityKey, EntityWrite, MAX_AUTHORITY_HEAD_BYTES,
+    MAX_AUXILIARY_PURGE_PER_COMMIT, MAX_BUSINESS_HISTORY_SCAN_WINDOW,
     MAX_OPERATION_PURGE_PER_COMMIT, MAX_STORE_KEY_BYTES, OperationCommit, OperationKey,
     OperationRecord, RegistrationArchiveRecord, SealedServiceSnapshot, ServiceStateStore,
     SnapshotRevision, StatusChallengeRecord, StoreError, StoredContributionRecord,
@@ -32,10 +32,9 @@ impl ServiceStateStore for InMemoryStore {
             if let Some(stored) = stored {
                 let bytes = &stored.snapshot.snapshot_bytes;
                 // The PostgreSQL read never transfers an oversized head; judge it from the
-                // same length and bounded prefix so both backends refuse it identically.
+                // same length so both backends refuse it identically.
                 if bytes.len() > MAX_AUTHORITY_HEAD_BYTES {
-                    let prefix = &bytes[..LEGACY_COMPOSITE_PREFIX.len()];
-                    return Err(refuse_oversized_stored_head(bytes.len() as u64, prefix));
+                    return Err(refuse_oversized_stored_head(bytes.len() as u64));
                 }
                 check_authority_head(&stored.snapshot)?;
             }
@@ -913,11 +912,6 @@ fn replay(
             key: operation.key.idempotency_key.clone(),
         });
     }
-    if operation.receipt_mac.is_some() && existing.receipt_mac.is_none() {
-        return Err(StoreError::Backend {
-            reason: "stored operation receipt is missing its integrity MAC".to_owned(),
-        });
-    }
     let revision = state
         .service_snapshots
         .get(operator)
@@ -1268,7 +1262,7 @@ mod tests {
             semantic_fingerprint_sha256: format!("sha256:{}", "a".repeat(64)),
             created_at_unix_seconds: 1,
             result_bytes: b"old-result".to_vec(),
-            receipt_mac: None,
+            receipt_mac: Some([7; 32]),
         };
         let record = ContributionRecordWrite {
             kind: ContributionRecordKind::Claim,
@@ -1312,7 +1306,7 @@ mod tests {
             semantic_fingerprint_sha256: format!("sha256:{}", "b".repeat(64)),
             created_at_unix_seconds: 2,
             result_bytes: b"new-result".to_vec(),
-            receipt_mac: None,
+            receipt_mac: Some([7; 32]),
         };
         assert!(matches!(
             commit_operation(
@@ -1410,7 +1404,7 @@ mod tests {
             semantic_fingerprint_sha256: format!("sha256:{}", "d".repeat(64)),
             created_at_unix_seconds: 1,
             result_bytes: b"result".to_vec(),
-            receipt_mac: None,
+            receipt_mac: Some([7; 32]),
         };
         assert!(check_operation(&base).is_ok());
         for invalid in [0, i64::MAX as u64 + 1] {

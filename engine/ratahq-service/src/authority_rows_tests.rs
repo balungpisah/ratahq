@@ -211,13 +211,11 @@ async fn real_identity_and_tenancy_capture_prove_base_presence_in_both_direction
     registry_live
         .transition(TransitionApplication {
             application: ApplicationId::new(CONSUMER_APPLICATION).unwrap(),
-            to: ApplicationLifecycleState::Decommissioning,
+            to: ApplicationLifecycleState::Suspended,
             reason: TransitionReason::new("capture-presence").unwrap(),
             approvals: RecordedApprovals::none(),
             actor_role: RegistryRole::TenantApplicationAdministrator,
             now: UnixSeconds(NOW + 1),
-            reactivation_credential: None,
-            reactivation_rotation_window: None,
         })
         .unwrap();
     let mut registry_rows = Vec::<(RowChange, bool)>::new();
@@ -678,7 +676,7 @@ async fn entity_row_tampering_is_refused_by_the_check_it_breaks() {
         .iter_mut()
         .find(|row| row.collection == "client/onboarding-package")
         .unwrap();
-    row.collection = "client/application-authority".to_owned();
+    row.collection = "client/consumed-onboarding-package".to_owned();
     expect(
         "move a row to another collection",
         scenario.load(&moved_collection, revision),

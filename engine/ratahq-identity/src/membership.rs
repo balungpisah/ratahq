@@ -34,8 +34,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     domain::{
-        ApplicationId, ApplicationRole, BindingId, BindingKey, MembershipHandle, MembershipId,
-        ParticipationEpochId, PresentationAlias, ProofClass, ResolutionCaseId, TenantId,
+        ApplicationId, BindingId, BindingKey, MembershipHandle, MembershipId, ParticipationEpochId,
+        PresentationAlias, ProofClass, ResolutionCaseId, TenantId,
     },
     person::ParticipationEpochStatus,
     provider_route::SignInRoute,
@@ -125,6 +125,7 @@ pub enum MembershipTransition {
     CloseTermination,
     /// `provisional | active | restricted | suspended -> superseded`. Terminal replacement
     /// caused by an authorized identity repair or successor application/membership.
+    /// A listed split can also retire its mistaken successor during a departure.
     Supersede,
     /// `terminated | superseded -> tombstoned`, after authorized erasure or retention expiry.
     Tombstone,
@@ -147,7 +148,8 @@ impl MembershipTransition {
     }
 }
 
-/// The whole membership transition table. `None` means the edge does not exist.
+/// Ordinary membership transitions. The register checks a repeat split against
+/// its merge manifest separately when retiring a successor in the leaving state.
 pub fn next_membership_state(
     from: MembershipState,
     transition: MembershipTransition,
@@ -206,11 +208,19 @@ pub struct MembershipRecord {
     pub tenant: TenantId,
     pub handle: MembershipHandle,
     pub state: MembershipState,
+    /// The terminal state a tombstone replaced. A merge can end without a successor id.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) tombstoned_from: Option<MembershipState>,
+    /// A replay started this departure. A listed split must preserve it even after
+    /// the event that recorded the replay has left the journal.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) departure_replayed: bool,
     pub membership_epoch: u64,
     pub binding_epoch: u64,
     pub creation_route: CreationRoute,
     pub controller_confirmed: bool,
-    pub application_asserted_roles: BTreeSet<ApplicationRole>,
+    /// Set once, when a person claims a relation its application had declared.
+    pub claimed: Option<ClaimRecord>,
     pub presentation_aliases: BTreeSet<PresentationAlias>,
     pub predecessor: Option<MembershipId>,
     pub successor: Option<MembershipId>,
@@ -221,22 +231,30 @@ pub struct MembershipRecord {
     /// never claimed and on rows from before it was recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) claimed_through: Option<BindingId>,
-    /// Whose membership this was before it was claimed. Absent like `claimed_through`.
+    /// The merges into the declared person before the claim: whoever they let in could use
+    /// the membership while it was still that person's. Absent like `claimed_through`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) claimed_from: Option<ClaimedFrom>,
+    pub(crate) claimed_after: Option<BTreeSet<ResolutionCaseId>>,
 }
 
-/// The earlier holder of a claimed membership.
+/// How and when a person claimed one membership.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct ClaimedFrom {
-    pub(crate) subject: SubjectId,
-    /// The merges into that person before the claim: whoever they let in could use the
-    /// membership while it was still that person's.
-    pub(crate) merges: BTreeSet<ResolutionCaseId>,
+pub struct ClaimRecord {
+    pub claimed_at: u64,
+    pub ceremony_id: String,
+    /// The subject its application had declared, which the claim replaced. The same membership
+    /// is recognised by it in a copy from before the claim.
+    pub declared_subject: SubjectId,
 }
 
 impl MembershipRecord {
+    /// Every subject this membership ever had, the present one first.
+    pub fn subjects(&self) -> impl Iterator<Item = &SubjectId> {
+        std::iter::once(&self.subject)
+            .chain(self.claimed.iter().map(|claim| &claim.declared_subject))
+    }
+
     /// The only application-visible projection of this relation.
     pub fn view(&self, participation: ParticipationEpochStatus) -> ApplicationMembershipView {
         ApplicationMembershipView {

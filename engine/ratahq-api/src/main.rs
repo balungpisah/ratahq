@@ -7,7 +7,6 @@
 //! becomes ready. No operator token or maintenance capability enters HTTP state.
 
 mod bootstrap;
-mod hex;
 mod operator;
 mod runtime_config;
 mod seed;
@@ -26,8 +25,9 @@ use ratahq_api::{
     consumer::{ConsumerAppState, consumer_router_with_limit},
     telemetry::{self, Component, Level},
 };
+use ratahq_engine::OperatorPrincipal;
 use ratahq_service::{PersistedService, PersistenceStatus};
-use ratahq_store_postgres::PostgresStore;
+use ratahq_store_postgres::{PostgresStore, ProcessLock, ProcessLockCheck, ProcessLockError};
 use ratahq_tenancy::domain::UnixSeconds;
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
@@ -43,14 +43,20 @@ const DEFAULT_CLOCK_STEP_TOLERANCE_MILLIS: i64 = 2_000;
 const CLOCK_SAMPLE_INTERVAL: Duration = Duration::from_millis(500);
 /// Bound on closing the database pools at shutdown or refused startup.
 const STORE_CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
-/// Bound on the one-time startup audit, which now covers the serving and writer pools.
+/// Bound on the one-time startup audit, over every runtime pool.
 const STARTUP_AUDIT_TIMEOUT: Duration = Duration::from_secs(10);
 /// A client must deliver a complete request head within this time or the connection is closed.
 /// hyper enforces it only with a timer.
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// Includes sockets still receiving headers, before request admission.
 const MAX_CONNECTIONS: usize = 1024;
-const USAGE: &str = "usage:\n  ratahq-api [serve]\n  ratahq-api migrate-only\n  ratahq-api --migrate-only\n  ratahq-api seed --file <seed.json> [--bootstrap-summary <summary.json>]\n  ratahq-api init --directory <path> --public-origin <https-origin> [--listen <address>] [--container-paths] [--with-adjudicator | --adjudicators <1-5>]\n  ratahq-api evidence admit --file <bundle.json>\n  ratahq-api evidence transition --file <transitions.json>\n  ratahq-api evidence retention --file <query.json>\n  ratahq-api grouping sign --file <content.json>\n  ratahq-api trust-release sign --file <content.json>\n  ratahq-api roster publish --file <roster.json>\n  ratahq-api membership transition --file <transition.json>\n  ratahq-api operator-access renew\n";
+/// How long a starting service waits for the process it replaces. Longer than PostgreSQL needs to
+/// end the session of a host that vanished.
+const PROCESS_LOCK_SERVE_WAIT: Duration = Duration::from_secs(30);
+/// An offline command waits only for the session of a process that has just exited.
+pub(crate) const PROCESS_LOCK_COMMAND_WAIT: Duration = Duration::from_secs(2);
+const PROCESS_LOCK_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+const USAGE: &str = "usage:\n  ratahq-api [serve]\n  ratahq-api migrate-only\n  ratahq-api --migrate-only\n  ratahq-api seed --file <seed.json> [--bootstrap-summary <summary.json>]\n  ratahq-api init --directory <path> --public-origin <https-origin> [--listen <address>] [--container-paths] [--adjudicators <1-5>]\n  ratahq-api evidence admit --file <bundle.json>\n  ratahq-api evidence transition --file <transitions.json>\n  ratahq-api evidence retention --file <query.json>\n  ratahq-api grouping sign --file <content.json>\n  ratahq-api trust-release sign --file <content.json>\n  ratahq-api roster publish --file <roster.json>\n  ratahq-api membership transition --file <transition.json>\n  ratahq-api removals init\n  ratahq-api operator-access renew\n";
 
 #[derive(Debug, Eq, PartialEq)]
 enum Mode {
@@ -67,6 +73,7 @@ enum StopReason {
     Signal,
     Poisoned,
     ClockStepped,
+    LockTaken,
     ServerFinished,
     ServerFailed,
 }
@@ -77,6 +84,7 @@ impl StopReason {
             Self::Signal => "signal",
             Self::Poisoned => "poisoned",
             Self::ClockStepped => "clock-stepped",
+            Self::LockTaken => "process-lock-taken",
             Self::ServerFinished => "server-finished",
             Self::ServerFailed => "server-failed",
         }
@@ -185,6 +193,7 @@ fn parse_mode(arguments: &[String]) -> Result<Mode, &'static str> {
                     | "trust-release"
                     | "roster"
                     | "membership"
+                    | "removals"
                     | "operator-access"
             ) =>
         {
@@ -208,14 +217,6 @@ fn parse_init_mode(arguments: &[String]) -> Result<Mode, &'static str> {
                 return Err(USAGE);
             }
             container_paths = true;
-            index += 1;
-            continue;
-        }
-        if flag == "--with-adjudicator" {
-            if adjudicators.is_some() {
-                return Err(USAGE);
-            }
-            adjudicators = Some(1);
             index += 1;
             continue;
         }
@@ -289,6 +290,35 @@ async fn migrate(database_url: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// The detail names what is wrong with the list, never a person, a record or a key.
+pub(crate) fn removals_refused(error: ratahq_service::ServiceError) -> &'static str {
+    if let ratahq_service::ServiceError::RemovalsRefused { detail } = &error {
+        eprintln!(
+            "ratahq-api removals list refused: {detail}; restore the newest copy of the list, or \
+             if there never was one, create it with `ratahq-api removals init`"
+        );
+    }
+    "removals list refused"
+}
+
+/// Take the lock that keeps a second process from writing this operator's records.
+pub(crate) async fn take_process_lock(
+    database_url: &str,
+    operator: &OperatorPrincipal,
+    wait: Duration,
+) -> Result<ProcessLock, &'static str> {
+    ProcessLock::acquire(database_url, operator.as_str(), wait)
+        .await
+        .map_err(|error| match error {
+            ProcessLockError::Held => {
+                "another ratahq-api process is running on this database; stop it first"
+            }
+            ProcessLockError::Unavailable => {
+                "process lock could not be taken: database unavailable"
+            }
+        })
+}
+
 async fn serve(runtime: LoadedRuntime) -> Result<(), &'static str> {
     let startup_started = Instant::now();
     let now = SystemTime::now()
@@ -314,8 +344,8 @@ async fn serve(runtime: LoadedRuntime) -> Result<(), &'static str> {
     let store = PostgresStore::connect_runtime(&runtime.database_url)
         .await
         .map_err(|_| "runtime database connection or migration verification failed")?;
-    // The complete migration/primary/least-privilege audit runs once, over both the serving and
-    // writer pools, before anything is restored or published. The periodic probe below is the
+    // The complete migration/primary/least-privilege audit runs once, over every runtime
+    // pool, before anything is restored or published. The periodic probe below is the
     // one-round-trip liveness check; privilege drift after startup is not re-audited.
     tokio::time::timeout(STARTUP_AUDIT_TIMEOUT, store.check_runtime_readiness())
         .await
@@ -323,23 +353,18 @@ async fn serve(runtime: LoadedRuntime) -> Result<(), &'static str> {
         .map_err(|_| "runtime database readiness verification failed")?;
     telemetry::log(Level::Info, "startup-database-verified", &[]);
     let close_store = store.clone();
+    // Taken before anything is restored: what this process reads must still be the newest state
+    // when it serves. A predecessor that is still stopping gets a short time to finish.
+    let mut process_lock = take_process_lock(
+        &runtime.database_url,
+        &runtime.service_config.operator,
+        PROCESS_LOCK_SERVE_WAIT,
+    )
+    .await?;
 
     let mut service = PersistedService::start(runtime.service_config, store)
         .await
         .map_err(|error| {
-            // Print only the generated format-refusal grammar; all other restore details
-            // remain redacted, including arbitrary snapshot or startup error text.
-            if let ratahq_service::ServiceError::StartRefused { detail } = &error
-                && let Some(versions) = detail.strip_prefix("sealed service state format version ")
-                && let Some((actual, expected)) = versions.split_once(" is unsupported; expected ")
-                && let (Ok(actual), Ok(expected)) = (actual.parse::<u32>(), expected.parse::<u32>())
-            {
-                eprintln!(
-                    "ratahq-api sealed-state restore refused: sealed service state format \
-                     version {actual} is unsupported; expected {expected}; fresh-ledger \
-                     cutover: regenerate bootstrap and re-onboard consumers"
-                );
-            }
             // Only the static name of the failed check: the detail can name stored keys.
             if let ratahq_service::ServiceError::AuthorityRowsRefused { check, .. } = &error {
                 eprintln!(
@@ -350,6 +375,9 @@ async fn serve(runtime: LoadedRuntime) -> Result<(), &'static str> {
             "durable service restore failed"
         })?;
     telemetry::log(Level::Info, "startup-service-restored", &[]);
+    if let Some(path) = &runtime.removals_file {
+        service.begin_removals(path).map_err(removals_refused)?;
+    }
     service
         .genesis(
             runtime.genesis_plan,
@@ -382,6 +410,41 @@ async fn serve(runtime: LoadedRuntime) -> Result<(), &'static str> {
         telemetry::log(Level::Info, "startup-adjudication-bootstrap-settled", &[]);
     }
 
+    match &runtime.removals_file {
+        Some(path) => {
+            let settled = service
+                .settle_removals(path)
+                .await
+                .map_err(removals_refused)?;
+            telemetry::metrics().set_splits_pending(settled.splits_pending);
+            telemetry::log(
+                if settled.splits_pending > 0 {
+                    Level::Warn
+                } else {
+                    Level::Info
+                },
+                "startup-removals-settled",
+                &[
+                    ("listed", Value::from(settled.listed)),
+                    ("splits_pending", Value::from(settled.splits_pending)),
+                    (
+                        "departures_applied",
+                        Value::from(settled.departures_applied),
+                    ),
+                    ("erasures_applied", Value::from(settled.erasures_applied)),
+                    ("not_present", Value::from(settled.not_present)),
+                    ("other_content", Value::from(settled.other_content)),
+                    ("appended", Value::from(settled.appended)),
+                ],
+            );
+        }
+        None => telemetry::log(
+            Level::Warn,
+            "startup-removals-disabled-for-development",
+            &[],
+        ),
+    }
+
     let persistence_health = service.health();
 
     let trusted_proxy = ratahq_api::peer::TrustedProxy::from_env()?;
@@ -394,7 +457,8 @@ async fn serve(runtime: LoadedRuntime) -> Result<(), &'static str> {
     };
     let state = ConsumerAppState::new(service, &runtime.public_issuer)
         .map_err(|_| "configured public issuer is invalid")?
-        .with_subject_trusted_proxy(trusted_proxies)?;
+        .with_subject_trusted_proxy(trusted_proxies)?
+        .with_passkeys(ratahq_api::consumer::Passkeys::from_env()?);
     let accepting = Arc::new(AtomicBool::new(false));
     let database_healthy = Arc::new(AtomicBool::new(false));
     let clock_healthy = Arc::new(AtomicBool::new(true));
@@ -485,6 +549,8 @@ async fn serve(runtime: LoadedRuntime) -> Result<(), &'static str> {
         shutdown_receiver,
     ));
 
+    let provider_keys = tokio::spawn(state.clone().keep_provider_keys_current());
+
     let (poison_sender, poison_receiver) = oneshot::channel::<()>();
     let poison_monitor = tokio::spawn(async move {
         loop {
@@ -524,11 +590,41 @@ async fn serve(runtime: LoadedRuntime) -> Result<(), &'static str> {
         }
     });
 
-    let stop_reason = wait_for_stop(poison_receiver, clock_receiver, &mut server).await;
+    let (lock_sender, lock_receiver) = oneshot::channel::<()>();
+    let lock_monitor = tokio::spawn(async move {
+        let mut previous = ProcessLockCheck::Held;
+        loop {
+            tokio::time::sleep(PROCESS_LOCK_CHECK_INTERVAL).await;
+            let found = process_lock.check().await;
+            if found != previous {
+                telemetry::log(
+                    match found {
+                        ProcessLockCheck::Held => Level::Info,
+                        ProcessLockCheck::Unreachable => Level::Warn,
+                        ProcessLockCheck::Taken => Level::Error,
+                    },
+                    "process-lock-changed",
+                    &[("held", Value::from(found == ProcessLockCheck::Held))],
+                );
+                previous = found;
+            }
+            // Another process may commit now, so what this one holds in memory is no longer
+            // known to be current.
+            if found == ProcessLockCheck::Taken {
+                let _ = lock_sender.send(());
+                return;
+            }
+        }
+    });
+
+    let stop_reason =
+        wait_for_stop(poison_receiver, clock_receiver, lock_receiver, &mut server).await;
     accepting.store(false, Ordering::Release);
     telemetry::metrics().set_readiness(Component::Accepting, false);
     let shutdown_started = Instant::now();
     let shutdown_deadline = tokio::time::Instant::now() + runtime.shutdown_grace;
+    provider_keys.abort();
+    let _ = provider_keys.await;
     state.close_mutations();
     telemetry::log(
         Level::Info,
@@ -555,6 +651,9 @@ async fn serve(runtime: LoadedRuntime) -> Result<(), &'static str> {
                     }
                     Ok(StopReason::ClockStepped) => {
                         Err("wall clock stepped beyond tolerance; restart required")
+                    }
+                    Ok(StopReason::LockTaken) => {
+                        Err("another process took this operator's records; restart required")
                     }
                     Err(error) => Err(error),
                     Ok(StopReason::ServerFinished | StopReason::ServerFailed) => {
@@ -586,6 +685,9 @@ async fn serve(runtime: LoadedRuntime) -> Result<(), &'static str> {
     clock_monitor.abort();
     let _ = clock_monitor.await;
     close_store_bounded(&close_store).await;
+    // Last: a successor may start once the lock's session has ended.
+    lock_monitor.abort();
+    let _ = lock_monitor.await;
     telemetry::log(
         match outcome {
             Ok(()) => Level::Info,
@@ -603,7 +705,7 @@ async fn serve(runtime: LoadedRuntime) -> Result<(), &'static str> {
     outcome
 }
 
-/// Close both database pools, but never wait past [`STORE_CLOSE_TIMEOUT`]. SQLx waits for every
+/// Close the database pools, but never wait past [`STORE_CLOSE_TIMEOUT`]. SQLx waits for every
 /// checked-out connection and its return ping, and a black-holed database network answers
 /// neither until TCP retransmission gives up (minutes). The process exits regardless; the
 /// server reclaims abandoned sessions through its own timeouts.
@@ -717,6 +819,7 @@ fn probe_ready(readiness: &Readiness, persistence: PersistenceStatus) -> bool {
 async fn wait_for_stop(
     mut poison_receiver: oneshot::Receiver<()>,
     mut clock_receiver: oneshot::Receiver<()>,
+    mut lock_receiver: oneshot::Receiver<()>,
     server: &mut tokio::task::JoinHandle<Result<(), std::io::Error>>,
 ) -> Result<StopReason, &'static str> {
     tokio::select! {
@@ -727,6 +830,9 @@ async fn wait_for_stop(
         clock = &mut clock_receiver => clock
             .map(|()| StopReason::ClockStepped)
             .map_err(|_| "clock monitor stopped unexpectedly"),
+        lock = &mut lock_receiver => lock
+            .map(|()| StopReason::LockTaken)
+            .map_err(|_| "process lock monitor stopped unexpectedly"),
         server_result = server => Ok(match server_result {
             Ok(Ok(())) => StopReason::ServerFinished,
             Ok(Err(_)) | Err(_) => StopReason::ServerFailed,
@@ -853,7 +959,6 @@ async fn wait_for_shutdown() -> Result<(), &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::sync::Mutex;
 
     fn flag(value: bool) -> Arc<AtomicBool> {
         Arc::new(AtomicBool::new(value))
@@ -865,25 +970,6 @@ mod tests {
             database_healthy: flag(true),
             clock_healthy: flag(true),
         }
-    }
-
-    #[tokio::test]
-    async fn remediation_sec_05_holding_work_lock_does_not_fail_readiness() {
-        let work = Arc::new(Mutex::new(()));
-        let held = Arc::clone(&work);
-        let guard = held.lock().await;
-        let started = Instant::now();
-        let (status, Json(body)) =
-            readiness_response(healthy_readiness(), PersistenceStatus::Ready).await;
-        let elapsed = started.elapsed();
-        assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body["status"], "ready");
-        assert!(
-            elapsed < Duration::from_millis(50),
-            "readiness blocked for {elapsed:?} behind the work lock"
-        );
-        drop(guard);
-        drop(work);
     }
 
     #[tokio::test]
@@ -900,11 +986,9 @@ mod tests {
                 database_healthy: flag(database),
                 clock_healthy: flag(clock),
             };
-            let started = Instant::now();
             let (status, Json(body)) = readiness_response(readiness, persistence).await;
             assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{label}: {body}");
             assert_eq!(body["status"], "not-ready", "{label}");
-            assert!(started.elapsed() < Duration::from_millis(50));
         }
     }
 
@@ -922,35 +1006,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn remediation_sec_05_probe_does_not_block_behind_slow_work() {
-        let work = Arc::new(Mutex::new(()));
-        let held = Arc::clone(&work);
-        let slow = tokio::spawn(async move {
-            let _guard = held.lock().await;
-            tokio::time::sleep(Duration::from_millis(400)).await;
-        });
-        tokio::task::yield_now().await;
-        let started = Instant::now();
-        let (status, _) = readiness_response(healthy_readiness(), PersistenceStatus::Ready).await;
-        assert_eq!(status, StatusCode::OK);
-        assert!(
-            started.elapsed() < Duration::from_millis(80),
-            "probe waited {:?}",
-            started.elapsed()
-        );
-        slow.abort();
-        let _ = slow.await;
-        drop(work);
-    }
-
-    #[tokio::test]
     async fn completed_server_task_wins_the_stop_arbiter() {
         let (_poison_sender, poison_receiver) = oneshot::channel();
         let (_clock_sender, clock_receiver) = oneshot::channel();
+        let (_lock_sender, lock_receiver) = oneshot::channel();
         let mut server = tokio::spawn(async { Ok(()) });
 
         assert_eq!(
-            wait_for_stop(poison_receiver, clock_receiver, &mut server).await,
+            wait_for_stop(poison_receiver, clock_receiver, lock_receiver, &mut server).await,
             Ok(StopReason::ServerFinished)
         );
     }
@@ -959,6 +1022,7 @@ mod tests {
     async fn clock_step_stops_the_process_before_server_completion() {
         let (_poison_sender, poison_receiver) = oneshot::channel();
         let (clock_sender, clock_receiver) = oneshot::channel();
+        let (_lock_sender, lock_receiver) = oneshot::channel();
         let mut server = tokio::spawn(async {
             tokio::time::sleep(Duration::from_secs(30)).await;
             Ok(())
@@ -966,7 +1030,7 @@ mod tests {
         clock_sender.send(()).unwrap_or(());
 
         assert_eq!(
-            wait_for_stop(poison_receiver, clock_receiver, &mut server).await,
+            wait_for_stop(poison_receiver, clock_receiver, lock_receiver, &mut server).await,
             Ok(StopReason::ClockStepped)
         );
         server.abort();

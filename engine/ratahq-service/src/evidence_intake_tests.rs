@@ -19,9 +19,10 @@ use crate::{
     ServiceError,
     client_auth::{CLIENT_ASSERTION_TYPE, ClientAssertionRequest, TokenEntropy},
     consumer::{
-        ClientLifecycleAction, ClientLifecycleCommand, EvidenceRecordRequest,
-        EvidenceTransitionRequest, ManagementOnboardingCommand, SubmittedEvidenceRecord,
-        SubmittedProtectedReference, SubmittedProvenance,
+        ApplicationLifecycleAction, ApplicationLifecycleCommand, ClientLifecycleAction,
+        ClientLifecycleCommand, EvidenceRecordRequest, EvidenceTransitionRequest,
+        ManagementOnboardingCommand, SubmittedEvidenceRecord, SubmittedProtectedReference,
+        SubmittedProvenance,
     },
     context_contracts::{
         ContextId, PortabilityDefault, RegisteredEventType, RegisteredPurposeId, RoomId,
@@ -1293,6 +1294,287 @@ async fn operator_and_route_share_one_intake_and_one_rebuild() {
     );
 }
 
+/// A new directory of one test, which removes it at its end.
+fn scratch_directory() -> std::path::PathBuf {
+    let mut random = [0_u8; 8];
+    getrandom::fill(&mut random).unwrap();
+    let directory = std::env::temp_dir().join(format!("ratahq-removals-{}", hex(&random)));
+    std::fs::create_dir(&directory).unwrap();
+    directory
+}
+
+async fn join(
+    service: &mut PersistedService<InMemoryStore>,
+    who: &str,
+) -> ratahq_identity::domain::MembershipId {
+    let provisioned = service
+        .commit(|owner| {
+            owner.provision_identity_membership(crate::IdentityMembershipProvisioning {
+                application: CONSUMER_APPLICATION.to_owned(),
+                tenant: TENANT.to_owned(),
+                subject: format!("member-{who}"),
+                participation_epoch: format!("epoch-{who}"),
+                account_user: format!("user-{who}"),
+            })
+        })
+        .await
+        .unwrap();
+    ratahq_identity::domain::MembershipId::new(provisioned.membership).unwrap()
+}
+
+/// Membership ids are a counter, which goes back with an older copy of the store. The id of a
+/// listed departure that the copy does not know is not given out again: the list would end the
+/// new membership at the next start.
+#[tokio::test]
+async fn the_id_of_a_listed_departure_is_not_issued_again() {
+    let mut fixture = fixture().await;
+    let older = fixture.store.detached_copy_for_test();
+    let first = join(&mut fixture.service, "returning").await;
+    fixture
+        .service
+        .commit(|owner| owner.reapply_departure(&first, ratahq_identity::DepartureStage::Closed))
+        .await
+        .unwrap();
+    let directory = scratch_directory();
+    let list = directory.join("removals.jsonl");
+    fixture.service.create_removals(&list).unwrap();
+    let settled = fixture.service.settle_removals(&list).await.unwrap();
+    assert_eq!((settled.listed, settled.appended), (1, 1));
+
+    let restarted = || PersistedService::start(evidence_config(true), older.clone());
+    let mut restored = restarted().await.unwrap();
+    let settled = restored.settle_removals(&list).await.unwrap();
+    assert_eq!((settled.listed, settled.not_present), (1, 1));
+    let second = join(&mut restored, "returning").await;
+    assert_ne!(first, second);
+
+    let mut again = restarted().await.unwrap();
+    let settled = again.settle_removals(&list).await.unwrap();
+    assert_eq!((settled.departures_applied, settled.not_present), (0, 1));
+    assert_eq!(
+        again
+            .service()
+            .identity()
+            .membership(&second)
+            .unwrap()
+            .state,
+        ratahq_identity::MembershipState::Active
+    );
+    std::fs::remove_dir_all(&directory).unwrap();
+}
+
+/// A copy that went on without the list can have given a departed person's membership id to
+/// somebody else. Neither ending that membership nor passing over the departure is right.
+#[tokio::test]
+async fn a_listed_departure_whose_id_belongs_to_somebody_else_refuses_the_start() {
+    let mut fixture = fixture().await;
+    let older = fixture.store.detached_copy_for_test();
+    let departed = join(&mut fixture.service, "leaving").await;
+    fixture
+        .service
+        .commit(|owner| owner.reapply_departure(&departed, ratahq_identity::DepartureStage::Closed))
+        .await
+        .unwrap();
+    let directory = scratch_directory();
+    let list = directory.join("removals.jsonl");
+    fixture.service.create_removals(&list).unwrap();
+    fixture.service.settle_removals(&list).await.unwrap();
+    let listed = std::fs::read(&list).unwrap();
+
+    let mut other = PersistedService::start(evidence_config(true), older)
+        .await
+        .unwrap();
+    assert_eq!(join(&mut other, "somebody-else").await, departed);
+    let revision = other.revision();
+    match other.settle_removals(&list).await {
+        Err(ServiceError::RemovalsRefused { detail }) => {
+            assert!(
+                detail.starts_with("line 2 is the departure of a membership"),
+                "{detail}"
+            );
+            assert!(!detail.contains(departed.as_str()), "{detail}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(other.revision(), revision);
+    assert_eq!(std::fs::read(&list).unwrap(), listed);
+    assert_eq!(
+        other
+            .service()
+            .identity()
+            .membership(&departed)
+            .unwrap()
+            .state,
+        ratahq_identity::MembershipState::Active
+    );
+    std::fs::remove_dir_all(&directory).unwrap();
+}
+
+/// An erasure is undone by going back to an older copy of the store, and the removals list does
+/// it again. The erased record's content is gone from that copy too.
+#[tokio::test]
+async fn a_listed_erasure_is_applied_again_to_an_older_copy() {
+    let mut fixture = fixture().await;
+    let directory = scratch_directory();
+    let list = directory.join("removals.jsonl");
+    fixture.service.create_removals(&list).unwrap();
+    let settled = fixture.service.settle_removals(&list).await.unwrap();
+    assert_eq!(settled, crate::removals::RemovalsSettled::default());
+
+    let (one, two) = (fixture.members[0].clone(), fixture.members[1].clone());
+    let record = submit(
+        &fixture,
+        &fixture.consumer,
+        assessment_request("erased-later", &one, &two, &key("record")),
+    )
+    .await
+    .unwrap();
+    let older = fixture.store.detached_copy_for_test();
+    let no_custody_store = older.detached_copy_for_test();
+    let erasure = transition_in(
+        CONSUMER_APPLICATION,
+        TransitionKind::Erasure,
+        "erase",
+        &fixture.members[2],
+        record.record.clone(),
+        &record.content_digest,
+        &key("erase"),
+        CONSUMER_SEED,
+    );
+    let erased = transition(&fixture, erasure).await.unwrap();
+    assert_eq!(erased.lifecycle_status, LifecycleStatus::Erased);
+
+    let available = |store: InMemoryStore| async move {
+        let row = store
+            .evidence_records_page(TENANT, None, 10)
+            .await
+            .unwrap()
+            .rows
+            .remove(0);
+        matches!(row.payload, ratahq_store::EvidencePayload::Available { .. })
+    };
+    assert!(!available(fixture.store.clone()).await);
+    // Without the list the older copy has the content again.
+    assert!(available(older.clone()).await);
+    let restarted = || PersistedService::start(evidence_config(true), older.clone());
+    let mut restored = restarted().await.unwrap();
+    let settled = restored.settle_removals(&list).await.unwrap();
+    assert_eq!(
+        settled,
+        crate::removals::RemovalsSettled {
+            listed: 1,
+            erasures_applied: 1,
+            ..Default::default()
+        }
+    );
+    assert!(!available(older.clone()).await);
+    // The next start finds nothing to do.
+    let settled = restarted()
+        .await
+        .unwrap()
+        .settle_removals(&list)
+        .await
+        .unwrap();
+    assert_eq!((settled.listed, settled.erasures_applied), (1, 0));
+
+    // A new list takes in what the database already holds.
+    let second = directory.join("second.jsonl");
+    let mut restarted = restarted().await.unwrap();
+    restarted.create_removals(&second).unwrap();
+    let settled = restarted.settle_removals(&second).await.unwrap();
+    assert_eq!((settled.listed, settled.appended), (1, 1));
+
+    // Without evidence custody the erasure cannot be applied, so the start is refused.
+    let mut without = PersistedService::start(evidence_config(false), no_custody_store)
+        .await
+        .unwrap();
+    assert!(matches!(
+        without.settle_removals(&list).await,
+        Err(ServiceError::RemovalsRefused { .. })
+    ));
+    std::fs::remove_dir_all(&directory).unwrap();
+}
+
+/// A listed erasure wins over what became of the record in a copy that did not know it: a
+/// correction and a revocation end a record, but they leave its content.
+#[tokio::test]
+async fn a_listed_erasure_wins_over_a_correction_or_revocation_in_an_older_copy() {
+    for kind in [TransitionKind::Correction, TransitionKind::Revocation] {
+        let mut fixture = fixture().await;
+        let directory = scratch_directory();
+        let list = directory.join("removals.jsonl");
+        fixture.service.create_removals(&list).unwrap();
+        fixture.service.settle_removals(&list).await.unwrap();
+        let (one, two) = (fixture.members[0].clone(), fixture.members[1].clone());
+        let mut receipts = Vec::new();
+        for id in ["erased", "successor"] {
+            let request = assessment_request(id, &one, &two, &key(id));
+            receipts.push(submit(&fixture, &fixture.consumer, request).await.unwrap());
+        }
+        let older = fixture.store.detached_copy_for_test();
+        let change = |kind, id: &str, actor: &str| {
+            transition_in(
+                CONSUMER_APPLICATION,
+                kind,
+                id,
+                actor,
+                receipts[0].record.clone(),
+                &receipts[0].content_digest,
+                &key(id),
+                CONSUMER_SEED,
+            )
+        };
+        let erasure = change(TransitionKind::Erasure, "erase", &fixture.members[2]);
+        transition(&fixture, erasure).await.unwrap();
+
+        // The older copy goes on without the list.
+        let start = || PersistedService::start(evidence_config(true), older.clone());
+        fixture.service = start().await.unwrap();
+        fixture.service.set_evidence_clock(Arc::new(|| NOW + 5));
+        let mut ended = change(kind, "end", &one);
+        if kind == TransitionKind::Correction {
+            ended.transition.content.successor = Some(SuccessorRef {
+                record: receipts[1].record.clone(),
+                content_digest: receipts[1].content_digest.clone(),
+            });
+        } else {
+            ended = change(kind, "end", &fixture.members[3]);
+        }
+        let (signature_sha256, content_digest, signature_hex) =
+            sign(&ended.transition.content, CONSUMER_SEED);
+        ended.transition.signature_sha256 = signature_sha256;
+        ended.transition.content_digest = content_digest;
+        ended.signature_hex = signature_hex;
+        transition(&fixture, ended).await.unwrap();
+        // The author of an erasure still cannot erase a record that has ended.
+        let late = change(TransitionKind::Erasure, "late", &fixture.members[2]);
+        transition(&fixture, late).await.unwrap_err();
+
+        for applied in [1, 0] {
+            let settled = start().await.unwrap().settle_removals(&list).await.unwrap();
+            assert_eq!(
+                (settled.listed, settled.erasures_applied),
+                (1, applied),
+                "{kind:?}"
+            );
+            let row = older
+                .get_evidence_record(
+                    TENANT,
+                    "assessment",
+                    &format!("{CONSUMER_APPLICATION}:erased"),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(!matches!(
+                row.payload,
+                ratahq_store::EvidencePayload::Available { .. }
+            ));
+        }
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+}
+
 #[tokio::test]
 async fn header_key_must_equal_the_wire_key() {
     let fixture = fixture().await;
@@ -1908,6 +2190,94 @@ async fn a_key_rotated_or_disabled_while_the_write_waits_refuses_it() {
     );
 }
 
+/// An application suspended between authorization and the write refuses a record and an erasure
+/// with the refusal authorization gives, and stores neither. Both are taken after reactivation.
+#[tokio::test]
+async fn an_application_suspended_while_the_write_waits_refuses_it() {
+    let mut fixture = fixture().await;
+    let (one, two) = (fixture.members[0].clone(), fixture.members[1].clone());
+    let stored = submit(
+        &fixture,
+        &fixture.consumer,
+        assessment_request("stored-before", &one, &two, &key("stored-before")),
+    )
+    .await
+    .unwrap();
+    let erasure = transition_in(
+        CONSUMER_APPLICATION,
+        TransitionKind::Erasure,
+        "erase-waits",
+        &fixture.members[2],
+        stored.record.clone(),
+        &stored.content_digest,
+        &key("erase-waits"),
+        CONSUMER_SEED,
+    );
+    let record = assessment_request("record-waits", &one, &two, &key("record-waits"));
+    let reads = fixture.service.read_authority();
+    let waiting_record = reads
+        .prepare_evidence_record(&fixture.consumer, &wire_key(&record), record.clone(), NOW)
+        .unwrap();
+    let waiting_erasure = reads
+        .prepare_evidence_transition(
+            &fixture.consumer,
+            erasure.transition.content.idempotency_key.as_str(),
+            erasure.clone(),
+            NOW,
+        )
+        .unwrap();
+    let manager = fixture.manager.clone();
+    let command = |label: &str, action| ApplicationLifecycleCommand {
+        idempotency_key: key(label),
+        created_at_unix_seconds: NOW,
+        application_id: CONSUMER_APPLICATION.to_owned(),
+        action,
+    };
+    fixture
+        .service
+        .manage_application_lifecycle(
+            &manager,
+            command("suspend-mid-write", ApplicationLifecycleAction::Suspend),
+            NOW,
+        )
+        .await
+        .unwrap();
+
+    let refusals = [
+        waiting_record
+            .submit(fixture.service.read_authority_handle())
+            .await
+            .unwrap_err(),
+        waiting_erasure
+            .submit(fixture.service.read_authority_handle())
+            .await
+            .unwrap_err(),
+        submit(&fixture, &fixture.consumer, record.clone())
+            .await
+            .unwrap_err(),
+    ]
+    .map(code);
+    assert_eq!(refusals[0].0, "application-not-active");
+    assert!(
+        refusals.iter().all(|refusal| refusal == &refusals[0]),
+        "{refusals:?}"
+    );
+    let entries = fixture.store.list_evidence_records(TENANT).await.unwrap();
+    assert_eq!(entries.len(), 1);
+
+    fixture
+        .service
+        .manage_application_lifecycle(
+            &manager,
+            command("reactivate-after", ApplicationLifecycleAction::Reactivate),
+            NOW,
+        )
+        .await
+        .unwrap();
+    submit(&fixture, &fixture.consumer, record).await.unwrap();
+    transition(&fixture, erasure).await.unwrap();
+}
+
 /// Every identifier that names a ledger identity or lookup must sit in the application's
 /// namespace, and the refusal names the field.
 #[tokio::test]
@@ -2050,6 +2420,41 @@ struct GatedStore {
     inner: InMemoryStore,
     gate: Arc<tokio::sync::Semaphore>,
     rebuilds: Arc<AtomicU64>,
+    fault: Arc<std::sync::Mutex<Option<Fault>>>,
+}
+
+/// What goes wrong once a transition was sent to the store.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Fault {
+    /// It is stored, the answer is lost, and nothing can be read any more.
+    AnswerLost,
+    /// It is stored and answered, and then its row cannot be read.
+    ReadFails,
+    /// It is stored, but the answer never arrives.
+    NeverAnswers,
+    /// The store refuses it before writing, and then nothing can be read any more.
+    NotCommitted,
+}
+
+impl GatedStore {
+    fn over(inner: InMemoryStore) -> Self {
+        Self {
+            inner,
+            gate: Arc::new(tokio::sync::Semaphore::new(16)),
+            rebuilds: Arc::new(AtomicU64::new(0)),
+            fault: Arc::default(),
+        }
+    }
+
+    fn fault(&self) -> Option<Fault> {
+        *self.fault.lock().unwrap()
+    }
+}
+
+fn backend_failure() -> ratahq_store::StoreError {
+    ratahq_store::StoreError::Backend {
+        reason: "injected".to_owned(),
+    }
 }
 
 impl ratahq_store::EvidenceV2Store for GatedStore {
@@ -2080,18 +2485,21 @@ impl ratahq_store::EvidenceV2Store for GatedStore {
         self.inner.list_evidence_records(tenant_id).await
     }
 
-    async fn list_evidence_record_coordinates(
-        &self,
-        tenant_id: &str,
-    ) -> Result<Vec<ratahq_store::StoredEvidenceRecordCoordinate>, ratahq_store::StoreError> {
-        self.inner.list_evidence_record_coordinates(tenant_id).await
-    }
-
     async fn put_evidence_transition(
         &self,
         envelope: &ratahq_store::EvidenceTransitionEnvelope,
     ) -> Result<ratahq_store::EvidencePutOutcome, ratahq_store::StoreError> {
-        self.inner.put_evidence_transition(envelope).await
+        if self.fault() == Some(Fault::NotCommitted) {
+            return Err(ratahq_store::StoreError::NotCommitted {
+                reason: "injected".to_owned(),
+            });
+        }
+        let outcome = self.inner.put_evidence_transition(envelope).await;
+        match self.fault() {
+            Some(Fault::AnswerLost) => Err(backend_failure()),
+            Some(Fault::NeverAnswers) => std::future::pending().await,
+            _ => outcome,
+        }
     }
 
     async fn get_evidence_transition(
@@ -2099,6 +2507,9 @@ impl ratahq_store::EvidenceV2Store for GatedStore {
         tenant_id: &str,
         transition_id: &str,
     ) -> Result<Option<ratahq_store::StoredEvidenceTransition>, ratahq_store::StoreError> {
+        if self.fault().is_some() {
+            return Err(backend_failure());
+        }
         self.inner
             .get_evidence_transition(tenant_id, transition_id)
             .await
@@ -2109,16 +2520,6 @@ impl ratahq_store::EvidenceV2Store for GatedStore {
         tenant_id: &str,
     ) -> Result<Vec<ratahq_store::StoredEvidenceTransition>, ratahq_store::StoreError> {
         self.inner.list_evidence_transitions(tenant_id).await
-    }
-
-    async fn list_evidence_transition_coordinates(
-        &self,
-        tenant_id: &str,
-    ) -> Result<Vec<ratahq_store::StoredEvidenceTransitionCoordinate>, ratahq_store::StoreError>
-    {
-        self.inner
-            .list_evidence_transition_coordinates(tenant_id)
-            .await
     }
 
     async fn erase_evidence_record(
@@ -2189,9 +2590,8 @@ impl ratahq_store::EvidenceV2Store for GatedStore {
 #[tokio::test]
 async fn a_cold_open_outlives_a_request_that_stops_waiting() {
     let store = GatedStore {
-        inner: InMemoryStore::new(),
         gate: Arc::new(tokio::sync::Semaphore::new(0)),
-        rebuilds: Arc::new(AtomicU64::new(0)),
+        ..GatedStore::over(InMemoryStore::new())
     };
     let mut keys = crate::EvidenceKeyRegistry::new();
     keys.establish_attestation_secret(attestation_secret())
@@ -2219,4 +2619,89 @@ async fn a_cold_open_outlives_a_request_that_stops_waiting() {
     joined.await.unwrap().unwrap();
     intake.prepare_tenant(&tenant()).await.unwrap();
     assert_eq!(store.rebuilds.load(Ordering::SeqCst), 1);
+}
+
+/// An erasure that may be stored but is not listed marks the list as failed, so the process
+/// stops and its next start lists it. A refusal that stored nothing leaves the list alone.
+#[tokio::test]
+async fn an_erasure_that_may_be_stored_unlisted_fails_the_list() {
+    for (fault, stored) in [
+        (Fault::AnswerLost, true),
+        (Fault::ReadFails, true),
+        (Fault::NeverAnswers, true),
+        (Fault::NotCommitted, false),
+    ] {
+        let fixture = fixture().await;
+        let record = submit(
+            &fixture,
+            &fixture.consumer,
+            assessment_request(
+                "erased-unlisted",
+                &fixture.members[0],
+                &fixture.members[1],
+                &key("record"),
+            ),
+        )
+        .await
+        .unwrap();
+        let request = transition_in(
+            CONSUMER_APPLICATION,
+            TransitionKind::Erasure,
+            "erase",
+            &fixture.members[2],
+            record.record.clone(),
+            &record.content_digest,
+            &key("erase"),
+            CONSUMER_SEED,
+        );
+        let submission = crate::evidence_persistence::TransitionSubmission {
+            wire: request.transition,
+            signature_hex: request.signature_hex,
+            provenance: EvidenceProvenance {
+                channel: ProvenanceChannel::ConsumerDeclaration,
+                source_application_id: ApplicationId::new(CONSUMER_APPLICATION).unwrap(),
+                observation_opportunity_id: ObservationOpportunityId::new("opportunity-2").unwrap(),
+            },
+        };
+        let signer = EvidenceSigner::WorkloadClient(WorkloadSigningKey {
+            tenant_id: tenant(),
+            application_id: ApplicationId::new(CONSUMER_APPLICATION).unwrap(),
+            client_id: CONSUMER_CLIENT.to_owned(),
+            key_id: CONSUMER_KEY.to_owned(),
+            key_epoch: 1,
+            verifying_key: signing_key(CONSUMER_SEED).verifying_key().to_bytes(),
+        });
+
+        let store = GatedStore::over(fixture.store.clone());
+        let mut keys = crate::EvidenceKeyRegistry::new();
+        keys.establish_attestation_secret(attestation_secret())
+            .unwrap();
+        let intake = EvidenceIntake::new(Arc::new(store.clone()), Some(keys), Arc::new(|| NOW));
+        let directory = scratch_directory();
+        let path = directory.join("removals.jsonl");
+        fixture.service.create_removals(&path).unwrap();
+        let (list, _) = crate::removals::RemovalsList::open(
+            &path,
+            &evidence_config(true).operator,
+            fixture.service.service().core.custody(),
+        )
+        .unwrap();
+        let list = Arc::new(list);
+        intake.list_removals(Arc::clone(&list));
+        intake.prepare_tenant(&tenant()).await.unwrap();
+
+        *store.fault.lock().unwrap() = Some(fault);
+        let answer = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            intake.submit_transition(&tenant(), submission, &signer),
+        )
+        .await;
+        assert_eq!(answer.is_err(), fault == Fault::NeverAnswers, "{fault:?}");
+        assert!(!matches!(answer, Ok(Ok(_))), "{fault:?}");
+        let rows = store.inner.list_evidence_transitions(TENANT).await.unwrap();
+        assert_eq!(rows.len(), usize::from(stored), "{fault:?}");
+        assert_eq!(list.len(), 0, "{fault:?}");
+        assert_eq!(list.failed(), stored, "{fault:?}");
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
 }

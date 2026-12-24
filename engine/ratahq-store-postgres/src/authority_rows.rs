@@ -444,9 +444,9 @@ impl PostgresStore {
 
     /// One statement, so one snapshot. The highest history revision is computed as
     /// `MAX(service_revision)` over the operator's `business_history` rows so an out-of-order or
-    /// tampered earlier row cannot hide behind a newer `event_position`. The highest receipt
-    /// revision is one backward step of `operations_revision_idx`
-    /// `(operator_principal, service_revision)`; a receipt exists exactly when it has one.
+    /// tampered earlier row cannot hide behind a newer `event_position`. Both maxima are one
+    /// backward index step (`business_history_revision`, `operations_revision_idx`); a row
+    /// exists exactly when there is one.
     pub(crate) async fn authority_start_probe_impl(
         &self,
         operator: &OperatorPrincipal,

@@ -127,26 +127,29 @@ impl IdentityRegister {
                             .filter_map(|entry| indexes::merge_target(&entry.outcome))
                             .cloned(),
                     );
+                } else {
+                    // The split went on with this relation as the one that points to its
+                    // mistaken successor and is of its own person.
+                    let mistaken: Vec<_> = merge
+                        .memberships
+                        .iter()
+                        .filter(|entry| entry.origin_membership == id)
+                        .filter_map(|entry| indexes::merge_target(&entry.outcome))
+                        .collect();
+                    pending.extend(
+                        self.memberships_of(&membership.subject)
+                            .filter(|next| {
+                                next.predecessor
+                                    .as_ref()
+                                    .is_some_and(|before| mistaken.contains(&before))
+                            })
+                            .map(|next| next.membership_id.clone()),
+                    );
                 }
             }
         }
         None
     }
-}
-
-const CLAIMED_ROLE_PREFIX: &str = "ratahq.claimed.";
-
-pub(super) fn parse_claimed_marker(membership: &MembershipRecord) -> Option<(u64, String)> {
-    for role in &membership.application_asserted_roles {
-        if let Some(rest) = role.as_str().strip_prefix(CLAIMED_ROLE_PREFIX)
-            && let Some((ts, ceremony_id)) = rest.split_once('.')
-            && let Ok(claimed_at) = ts.parse::<u64>()
-            && !ceremony_id.is_empty()
-        {
-            return Some((claimed_at, ceremony_id.to_owned()));
-        }
-    }
-    None
 }
 
 impl IdentityRegister {
@@ -161,10 +164,10 @@ impl IdentityRegister {
         membership: &MembershipId,
     ) -> Option<MembershipClaimState> {
         let record = self.memberships.get(membership)?;
-        if let Some((claimed_at, ceremony_id)) = parse_claimed_marker(record) {
+        if let Some(claim) = &record.claimed {
             return Some(MembershipClaimState::Claimed {
-                claimed_at,
-                ceremony_id,
+                claimed_at: claim.claimed_at,
+                ceremony_id: claim.ceremony_id.clone(),
             });
         }
         if self.membership_claim(membership).is_some() {
@@ -342,9 +345,6 @@ impl IdentityRegister {
                         reason: "canonical person already holds a membership in this application",
                     });
                 }
-                let claimed_marker = crate::domain::ApplicationRole::new(format!(
-                    "{CLAIMED_ROLE_PREFIX}{now}.{ceremony_id}"
-                ))?;
                 let next_epoch = checked_advance(target.membership_epoch, "membership-epoch")?;
                 working.end_recovery_through(
                     &cap.role,
@@ -355,23 +355,26 @@ impl IdentityRegister {
                 working.require_sequence_headroom(1)?;
 
                 let old_pair = pair_key(&target.subject, &target.application);
-                let claimed_from = crate::membership::ClaimedFrom {
-                    merges: working
-                        .merges
-                        .sorted_iter()
-                        .filter(|(_, merge)| merge.continuing == target.subject)
-                        .map(|(case, _)| case.clone())
-                        .collect(),
-                    subject: target.subject.clone(),
-                };
+                let claimed_after = working
+                    .merges
+                    .sorted_iter()
+                    .filter(|(_, merge)| merge.continuing == target.subject)
+                    .map(|(case, _)| case.clone())
+                    .collect();
+                working.indexes.move_membership(&target, &canonical_subject);
                 let mut updated = target;
-                updated.subject = canonical_subject.clone();
+                let declared_subject =
+                    std::mem::replace(&mut updated.subject, canonical_subject.clone());
                 updated.participation_epoch = canonical_epoch;
                 updated.membership_epoch = next_epoch;
                 updated.controller_confirmed = true;
                 updated.claimed_through = cap.binding().cloned();
-                updated.claimed_from = Some(claimed_from);
-                updated.application_asserted_roles.insert(claimed_marker);
+                updated.claimed_after = Some(claimed_after);
+                updated.claimed = Some(crate::membership::ClaimRecord {
+                    claimed_at: now,
+                    ceremony_id: ceremony_id.to_owned(),
+                    declared_subject,
+                });
 
                 working.pair_reservations.remove(&old_pair);
                 working
@@ -380,12 +383,6 @@ impl IdentityRegister {
                 working
                     .memberships
                     .insert(target_membership_id.clone(), updated.clone());
-                working.indexes = RegisterIndexes::rebuild(
-                    working.memberships.sorted_iter().map(|(_, v)| v),
-                    working.bindings.sorted_iter().map(|(_, v)| v),
-                    working.recovery_codes.sorted_iter().map(|(_, v)| v),
-                    working.merges.sorted_iter().map(|(_, v)| v),
-                );
                 working.append(
                     &cap.role,
                     IdentityEventKind::MembershipTransitioned {
@@ -416,7 +413,7 @@ impl IdentityRegister {
         if self
             .memberships
             .get(membership)
-            .is_some_and(|record| parse_claimed_marker(record).is_some())
+            .is_some_and(|record| record.claimed.is_some())
         {
             return None;
         }
@@ -1409,6 +1406,44 @@ mod tests {
             })
         );
         assert!(restored.membership_claim(&unclaimed_id).is_none());
+
+        // A merge after the claim gives the relation a successor with another id and another
+        // subject. The way back leads to the claimed membership and both subjects it had.
+        settled_person(&mut harness, "carol", APP_B, "carol-user");
+        harness
+            .open_resolution_case(
+                &adjudicator(),
+                &subject("alice"),
+                case("case-claimed"),
+                DuplicateRiskDecision::SuspectedDuplicate,
+                "identity-resolution-case-opened",
+            )
+            .unwrap();
+        harness
+            .merge_persons(
+                &adjudicator(),
+                MergeAuthorization {
+                    case: case("case-claimed"),
+                    continuing: subject("carol"),
+                    duplicate: subject("alice"),
+                    rebind: BTreeSet::new(),
+                },
+            )
+            .unwrap();
+        let successor = harness
+            .pair_reserving_membership(&subject("carol"), &application(APP_A))
+            .unwrap();
+        assert_ne!(successor.membership_id, unclaimed_id);
+        let earlier = harness.earlier_memberships(&successor.membership_id);
+        assert_eq!(earlier.len(), 1);
+        assert_eq!(earlier[0].membership_id, unclaimed_id);
+        assert_eq!(
+            earlier[0].subjects().collect::<Vec<_>>(),
+            [
+                &subject("alice"),
+                &subject("enr-0123456789abcdef0123456789abcdef")
+            ]
+        );
     }
 
     /// A person who signs up in APP_B through its RataHQ-level route.
@@ -1563,7 +1598,7 @@ mod tests {
                     let record = record.as_object_mut().unwrap();
                     for field in [
                         "claimed_through",
-                        "claimed_from",
+                        "claimed_after",
                         "added_through",
                         "bindings_since",
                     ] {
@@ -1591,7 +1626,7 @@ mod tests {
             .map(|(name, merged_at)| (case(name), *merged_at))
             .collect();
         register
-            .split_merge_applied_at(
+            .split_merge_at(
                 &adjudicator(),
                 SplitAuthorization {
                     case: case("case-split"),
@@ -1611,6 +1646,8 @@ mod tests {
                         ),
                     ]),
                 },
+                tokens::NOW,
+                None,
                 &merged_at,
             )
             .unwrap();
@@ -1679,6 +1716,15 @@ mod tests {
 
     /// Split `case-merge` as its manifest records, across restarts.
     fn repair(register: &IdentityRegister, recorded: bool) -> IdentityRegister {
+        repair_knowing(register, recorded, None)
+    }
+
+    /// [`repair`] where the time of the merge may be known.
+    fn repair_knowing(
+        register: &IdentityRegister,
+        recorded: bool,
+        merged_at: Option<u64>,
+    ) -> IdentityRegister {
         let mut register = if recorded {
             rows_roundtrip(register)
         } else {
@@ -1701,23 +1747,28 @@ mod tests {
             })
             .collect();
         register
-            .split_merge(
+            .split_merge_at(
                 &adjudicator(),
                 SplitAuthorization {
                     case: case("case-split"),
                     merge_case: case("case-merge"),
                     assignments,
                 },
+                tokens::NOW,
+                None,
+                &merged_at
+                    .map(|merged_at| (case("case-merge"), merged_at))
+                    .into_iter()
+                    .collect(),
             )
             .unwrap();
         rows_roundtrip(&register)
     }
 
     /// Whether the merge names the declared membership (alias was in APP_A too) or not, moved
-    /// a sign-in or not, and is recorded or not. Without a record only its name tells that the
-    /// membership was the person's.
+    /// a sign-in or not, and is recorded or not.
     fn every_merge() -> impl Iterator<Item = (&'static str, bool, bool)> {
-        [(APP_A, true), (APP_A, false), (APP_B, true)]
+        [(APP_A, true), (APP_A, false), (APP_B, true), (APP_B, false)]
             .into_iter()
             .flat_map(|(app, recorded)| [true, false].map(|moved| (app, moved, recorded)))
     }
@@ -1744,7 +1795,7 @@ mod tests {
                 assert_eq!(after.binding(binding).unwrap().state, BindingState::Revoked);
             }
             assert!(!after.recovery_codes.contains_key(&declared));
-            assert!(!after.has_outstanding_invitation(&declared, tokens::NOW));
+            assert!(!invited_to(&after, &declared));
             // The membership stays hers, with the sign-in from before the merge.
             let kept = after.membership(&declared).unwrap();
             assert_eq!(kept.subject, subject("dana"));
@@ -1769,7 +1820,7 @@ mod tests {
             for binding in [&first, &second] {
                 assert_eq!(after.binding(binding).unwrap().state, BindingState::Active);
             }
-            assert!(after.has_outstanding_invitation(&own, tokens::NOW));
+            assert!(invited_to(&after, &own));
         }
     }
 
@@ -1811,19 +1862,16 @@ mod tests {
             Some(&sign_in),
         );
         let own = invited(&mut h, &declared, 2, "sub-dana-invited");
-        let after = repair(&h, true);
-        assert_eq!(after.binding(&own).unwrap().state, BindingState::Active);
-    }
-
-    #[test]
-    fn a_split_leaves_a_claimed_membership_whose_earlier_holder_nothing_names() {
-        let (mut h, declared) = with_declared();
-        core_member(&mut h, "dana", "sub-dana");
-        merge_into_declared(&mut h, &declared, APP_B, true);
-        claim(&mut h, "sub-dana", &declared, tokens::NOW);
-        let own = invited(&mut h, &declared, 2, "sub-dana-invited");
-        let after = repair(&h, false);
-        assert_eq!(after.binding(&own).unwrap().state, BindingState::Active);
+        // Without a record, only a claim known to be older than the merge stays.
+        for (recorded, merged_at, state) in [
+            (true, None, BindingState::Active),
+            (false, Some(tokens::NOW + 1), BindingState::Active),
+            (false, Some(tokens::NOW), BindingState::Revoked),
+            (false, None, BindingState::Revoked),
+        ] {
+            let after = repair_knowing(&h, recorded, merged_at);
+            assert_eq!(after.binding(&own).unwrap().state, state);
+        }
     }
 
     #[test]
@@ -1834,8 +1882,11 @@ mod tests {
         claim(&mut h, "sub-dana", &declared, tokens::NOW);
         let from = |membership: &MembershipId, subject: &str, merges: &[&str]| {
             restore_forged(&h, |snapshot| {
-                snapshot["memberships"][membership.as_str()]["claimed_from"] =
-                    serde_json::json!({ "subject": subject, "merges": merges });
+                let record = &mut snapshot["memberships"][membership.as_str()];
+                record["claimed_after"] = serde_json::json!(merges);
+                if record.get("claimed").is_some_and(|claim| !claim.is_null()) {
+                    record["claimed"]["declared_subject"] = serde_json::json!(subject);
+                }
             })
         };
         let holder = "enr-0123456789abcdef0123456789abcdef";
@@ -1843,7 +1894,7 @@ mod tests {
         for (membership, subject, merges) in [
             (&own, holder, &["case-merge"][..]),
             (&declared, "dana", &[][..]),
-            (&declared, "nobody", &[][..]),
+            (&declared, "nobody", &["case-merge"][..]),
             (&declared, "alias", &["case-merge"][..]),
             (&declared, holder, &["case-unknown"][..]),
         ] {

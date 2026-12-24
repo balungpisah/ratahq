@@ -75,7 +75,8 @@ All sums are in canonical order (lexicographic by the byte encoding of the keys 
 1. **Atom weight.** `w_i = w[class_i] · m[area_i→c] · decay(class_i, now − observed_at_i)`, with
    `decay = retention^floor(age/bucket)` or 1. Atoms with a future `observed_at`, an unknown member,
    an unmapped area (`m = 0`), a source with unknown control, or `budget_key(source) =
-   budget_key(target)` (self-evidence) are excluded and counted by reason.
+   budget_key(target)` (self-evidence) are excluded and counted by reason. Expiry is not part of the
+   calculation: the service leaves expired records out before it builds the input (2026-12-24).
 2. **Copies collapse.** For one `(source, target, polarity, dependency)` keep the maximum weight.
 3. **Pair cap.** Members of one `budget_key` are one source for capping. For budget key `b` and
    target `t` let `S_bt` be the sum of the retained weights (both polarities) of `b`'s members about
@@ -183,8 +184,8 @@ Published decimals (grid `10^-d`): `R` rounded down, `N` rounded up, `E` and `L`
 rounded up — the direction that claims less trust.
 
 Required test: on generated small inputs the `Interval64` result encloses the `Rational` result for
-every published quantity, and the chain in `Rational` mode reproduces the experiment oracle's node
-values on an equivalent manifest (independent implementation).
+every published quantity, and the chain in `Rational` mode reproduces fixed vectors computed by an
+independent implementation.
 
 ## 8. Certified Beta quantile (also used by the reliability derivation)
 

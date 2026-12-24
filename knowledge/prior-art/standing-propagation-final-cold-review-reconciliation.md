@@ -15,6 +15,8 @@ evidence_level: reasoned
 
 # Standing propagation final cold-review reconciliation
 
+> **Historical, 2026-12-24.** The code, fixtures, commands and evidence files this card names were removed from the repository together with the rejected candidate. They remain in git history up to commit `e7e885c`. No command below can be run from a current checkout.
+
 ## Immutable reviewed evidence
 
 The [verbatim 362-line final report](../references/ratahq-okf-0.2-standing-propagation-final-cold-review-33adfd9.md) reviews exact clean commit `33adfd913478701384a2f7e3e9d29e81c93679de`. Its complete external report was retained at `/private/tmp/ratahq-stage11-coldreview-E7BQEa/ratahq-stage11-final-cold-review-33adfd9.md` before preservation, and its tracked bytes have SHA-256 `2ca52faa7d72aabfbcbbb4c410947154ebc25b8b98f5edff242ceb1a51004ad1`.
