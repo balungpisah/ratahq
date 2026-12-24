@@ -845,15 +845,18 @@ using the original evidence. Restart after approval to refresh the startup gauge
 
 The list can name the merged membership that was left without identifying
 which of the two people left it. If approval of a named assignment is refused
-for that reason, first try to clarify the departure with the people themselves.
+for that reason, a statement from the people cannot change the refusal; tell
+them what follows and record what they say with the evidence of the case.
 Withdraw or refuse the pending proposal and file a new split under a new case
 with `ambiguous` for that relation. A second adjudicator can approve it without
 another restore, including when a departure occurred while the split was pending
 or was replayed by an earlier build.
 
 In this case approval separates the two people and closes the disputed relation.
-Neither receives a membership from it. Anyone who wants to participate again
-must join again. Use `remains-with` for a retained membership that stays with the
+Neither receives a membership from it. The decision is final: this merge cannot
+be split again. Anyone who wants to participate must join again. An account that a
+platform declared cannot do that yet: the platform cannot enroll the account again
+until the consent step for returning people is built. Use `remains-with` for a retained membership that stays with the
 continuing person.
 
 Set `removals_file` in `runtime.json` to an absolute path in a directory that the process may
