@@ -69,6 +69,16 @@ pub struct MergeRecord {
     pub split_repaired_by: Option<ResolutionCaseId>,
 }
 
+impl MergeRecord {
+    /// The sign-ins invalidated when this merge is repaired, even if already unlinked.
+    pub(super) fn rebound_bindings(&self) -> impl Iterator<Item = &BindingId> {
+        self.bindings.iter().filter_map(|binding| match &binding.outcome {
+            MergeBindingOutcome::Rebound { new_binding } => Some(new_binding),
+            MergeBindingOutcome::Quarantined => None,
+        })
+    }
+}
+
 /// The adjudicator's merge authorization.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -708,6 +718,18 @@ impl IdentityRegister {
                         )?;
                     }
                 }
+            }
+        }
+
+        // The split journal entry covers the removal of authority derived from
+        // rebound sign-ins. Keep the continuing person's own credentials intact.
+        if let Some(mut set) = self.passkeys.remove(&merge.continuing) {
+            let rebound: BTreeSet<_> = merge.rebound_bindings().collect();
+            self.indexes.forget_passkeys(&set);
+            set.passkeys.retain(|_, key| !rebound.contains(&key.added_through));
+            if !set.passkeys.is_empty() {
+                self.indexes.record_passkeys(&merge.continuing, &set);
+                self.passkeys.insert(merge.continuing.clone(), set);
             }
         }
 

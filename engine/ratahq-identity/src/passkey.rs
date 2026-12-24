@@ -57,6 +57,8 @@ pub struct PasskeyRemoval {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PasskeyRecord {
+    /// The provider binding of the session that registered this credential.
+    pub added_through: crate::domain::BindingId,
     pub key: StoredPasskey,
     pub credential_id: String,
     /// The person's own name for it.

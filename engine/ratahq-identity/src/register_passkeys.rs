@@ -336,6 +336,10 @@ impl IdentityRegister {
             set.passkeys.insert(
                 ordinal,
                 PasskeyRecord {
+                    added_through: cap.binding().cloned().ok_or(IdentityError::SubjectMismatch {
+                        action: "add-passkey",
+                        reason: "a sign-in binding is required",
+                    })?,
                     key: new.passkey().clone(),
                     credential_id: new.credential_id().to_owned(),
                     name: name.to_owned(),
@@ -656,6 +660,50 @@ mod tests {
             Ok(1)
         );
         assert_eq!(numbers(&register, NOW), [1]);
+    }
+
+    #[test]
+    fn split_ends_only_passkeys_added_through_the_rebound_login() {
+        let mut register = core_register();
+        let alice = subject("alice");
+        let bob = subject("bob");
+        let login = |register: &IdentityRegister| register
+            .login_session_capability(fresh_login(register, APP_A, "sub-bob"), NOW).unwrap();
+        let original = login(&register).binding().unwrap().clone();
+        register.open_resolution_case(&adjudicator(), &bob, case("merge-case"),
+            DuplicateRiskDecision::SuspectedDuplicate, "review").unwrap();
+        let merge = register.merge_persons(&adjudicator(), MergeAuthorization {
+            case: case("merge-case"), continuing: alice.clone(), duplicate: bob.clone(),
+            rebind: BTreeSet::from([original]),
+        }).unwrap();
+        let cap = register.step_up(login(&register), fresh_login(&register, APP_A, "sub-bob"),
+            StepUpAction::AddPasskey, STEP_UP_STARTED, NOW).unwrap();
+        assert_eq!(cap.subject(), &alice);
+        let mut phone = device(1);
+        register.add_passkey_when(true, &cap, &new_passkey(&mut phone, HANDLE), "phone", NOW).unwrap();
+        let mut laptop = device(2);
+        let retained = second(&mut register, &mut phone, &mut laptop, NOW);
+        register.register = rows_roundtrip(&register);
+        let before = register.passkeys.get(&alice).unwrap().clone();
+        let assignments = merge.memberships.into_iter().map(|entry| {
+            let subject = entry.origin_subject;
+            let assignment = if subject == alice {
+                SplitAssignment::RemainsWith { subject }
+            } else {
+                SplitAssignment::AssignTo { subject }
+            };
+            (entry.origin_membership, assignment)
+        }).collect();
+        register.split_merge(&adjudicator(), SplitAuthorization {
+            case: case("split-case"), merge_case: merge.case, assignments,
+        }).unwrap();
+        assert_eq!(numbers(&register, NOW), [retained]);
+        assert!(register.indexes.passkey_holder(&phone.credential_id()).is_none());
+        register.register = rows_roundtrip(&register);
+        confirm(&mut register, &mut laptop, StepUpAction::Leave, SETTLED).unwrap();
+        refused_with(restore_forged(&register, |snapshot| {
+            snapshot["passkeys"]["alice"] = serde_json::to_value(before).unwrap();
+        }), "passkey");
     }
 
     #[test]
@@ -1193,6 +1241,7 @@ mod tests {
         for change in [
             (|sets| sets["mallory"] = sets["alice"].take()) as fn(&mut serde_json::Value),
             |sets| sets["bob"] = sets["alice"].clone(),
+            |sets| sets["bob"] = sets["alice"].take(),
             |sets| sets["alice"]["user_handle"] = "00".into(),
             |sets| sets["alice"]["next_ordinal"] = 2.into(),
             |sets| sets["alice"]["passkeys"]["1"]["key"] = "{}".into(),

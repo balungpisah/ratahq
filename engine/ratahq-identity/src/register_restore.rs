@@ -229,11 +229,20 @@ impl RestoredRegisterView<'_> {
     /// Every passkey set belongs to a known person, every passkey is one this service would have
     /// stored under its own credential id, and no two passkeys share one.
     fn check_passkeys(&self) -> Result<(), IdentityError> {
+        let repaired: BTreeSet<_> = self.merges.values()
+            .filter(|merge| merge.split_repaired_by.is_some())
+            .flat_map(MergeRecord::rebound_bindings)
+            .collect();
         let mut credential_ids = BTreeSet::new();
         for (subject, set) in self.passkeys {
             let handle_ok = hex::decode(&set.user_handle).is_ok_and(|handle| handle.len() == 16);
             let passkeys_ok = set.passkeys.iter().all(|(ordinal, passkey)| {
-                *ordinal > 0
+                let binding_ok = self.bindings.get(&passkey.added_through)
+                    .filter(|binding| matches!(binding.key, BindingKey::ExternalPrincipal(_)))
+                    .and_then(|binding| self.memberships.get(&binding.membership_id))
+                    .is_some_and(|membership| &membership.subject == subject);
+                binding_ok && !repaired.contains(&passkey.added_through)
+                    && *ordinal > 0
                     && *ordinal < set.next_ordinal
                     && passkey.key.credential_id().as_deref() == Ok(&passkey.credential_id)
                     && credential_ids.insert(&passkey.credential_id)
