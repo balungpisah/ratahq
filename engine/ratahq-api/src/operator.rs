@@ -13,7 +13,7 @@
 //! | --- | --- |
 //! | `ratahq-api evidence admit --file bundle.json` | Admit a signed Phase 2 evidence bundle through `EvidenceIntake::admit_record`, the path the public evidence routes use, under the configured trusted signers. |
 //! | `ratahq-api evidence transition --file transitions.json` | Submit signed lifecycle transitions (including erasure) through `EvidenceIntake::submit_transition`, the path the public evidence routes use. |
-//! | `ratahq-api evidence retention --file query.json` | Read one record's retention/erasure disposition. |
+//! | `ratahq-api evidence retention --file query.json` | Check retention under the command lock. Opening the ledger can finish a pending erasure. |
 //! | `ratahq-api grouping sign --file content.json` | Sign a `RoomInfluenceGroupingContent` under the tenant's custody governor seed and emit the POST-ready wire (the request body's `grouping` field). |
 //! | `ratahq-api trust-release sign --file content.json` | Check a `TrustReleaseContent` (the engine's parameter admission plus the release bounds), sign it under the tenant's custody governor seed and emit the wire for the runtime catalog's `contextual_evidence.trust_releases`. |
 //! | `ratahq-api roster publish --file roster.json` | Resolve a roster's entries through the live identity register (tenant-checked), sign under custody, publish durably. |
@@ -568,11 +568,19 @@ async fn evidence_retention(runtime: LoadedRuntime, path: &Path) -> Result<(), S
     )?;
     let tenant = ratahq_tenancy::domain::TenantId::new(query.tenant_id.clone())
         .map_err(|_| "retention query tenant id is invalid".to_owned())?;
-    let store = connect_checked_store(&runtime.database_url).await?;
-    let ledger =
-        DurableEvidenceLedger::open(store, keys, tenant, ratahq_service::system_evidence_clock())
-            .await
-            .map_err(|_| "evidence ledger open refused".to_owned())?;
+    // Opening the ledger can complete an interrupted erasure. Keep the command
+    // lock through the query and settle any completion before reporting success.
+    let removals = runtime.removals_file.clone();
+    let mut started = open_started_service(runtime).await?;
+    let ledger = DurableEvidenceLedger::open(
+        started.store.clone(),
+        keys,
+        tenant,
+        ratahq_service::system_evidence_clock(),
+    )
+    .await
+    .map_err(|_| "evidence ledger open refused".to_owned())?;
+    settle(&mut started.service, removals.as_deref()).await?;
     let disposition = ledger
         .retention_disposition(&query.record)
         .await

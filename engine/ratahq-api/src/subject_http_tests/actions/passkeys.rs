@@ -546,3 +546,31 @@ async fn only_a_ratahq_sign_in_on_a_configured_site_has_passkeys() {
         REFUSED.1,
     );
 }
+
+#[tokio::test]
+async fn leaving_erases_the_passkey_row_across_service_restarts() {
+    async fn passkey_rows(world: &World) -> usize {
+        let service = world.service.lock().await;
+        let mut count = 0;
+        service
+            .service()
+            .identity()
+            .rows(&mut |row| {
+                if row.collection == "identity/passkeys" {
+                    count += 1;
+                }
+            })
+            .unwrap();
+        count
+    }
+
+    let world = world().await;
+    let (cookie, mut phone) = person_with_passkey(&world).await;
+    assert_eq!(passkey_rows(&world).await, 1);
+    let cookie = confirmed(&world, &cookie, "leave", &mut phone).await;
+    let (status, _, body) = leave(&world, &cookie, "leave-ratahq").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let after = world.store.detached_copy_for_test();
+    let (world, _) = served_from(world, after, None).await;
+    assert_eq!(passkey_rows(&world).await, 0);
+}

@@ -336,6 +336,12 @@ impl IdentityRegister {
             set.passkeys.insert(
                 ordinal,
                 PasskeyRecord {
+                    added_through: cap.binding().cloned().ok_or(
+                        IdentityError::SubjectMismatch {
+                            action: "add-passkey",
+                            reason: "a sign-in binding is required",
+                        },
+                    )?,
                     key: new.passkey().clone(),
                     credential_id: new.credential_id().to_owned(),
                     name: name.to_owned(),
@@ -659,6 +665,95 @@ mod tests {
     }
 
     #[test]
+    fn split_ends_only_passkeys_added_through_the_rebound_login() {
+        let mut register = core_register();
+        let alice = subject("alice");
+        let bob = subject("bob");
+        let login = |register: &IdentityRegister| {
+            register
+                .login_session_capability(fresh_login(register, APP_A, "sub-bob"), NOW)
+                .unwrap()
+        };
+        let original = login(&register).binding().unwrap().clone();
+        register
+            .open_resolution_case(
+                &adjudicator(),
+                &bob,
+                case("merge-case"),
+                DuplicateRiskDecision::SuspectedDuplicate,
+                "review",
+            )
+            .unwrap();
+        let merge = register
+            .merge_persons(
+                &adjudicator(),
+                MergeAuthorization {
+                    case: case("merge-case"),
+                    continuing: alice.clone(),
+                    duplicate: bob.clone(),
+                    rebind: BTreeSet::from([original]),
+                },
+            )
+            .unwrap();
+        let cap = register
+            .step_up(
+                login(&register),
+                fresh_login(&register, APP_A, "sub-bob"),
+                StepUpAction::AddPasskey,
+                STEP_UP_STARTED,
+                NOW,
+            )
+            .unwrap();
+        assert_eq!(cap.subject(), &alice);
+        let mut phone = device(1);
+        register
+            .add_passkey_when(true, &cap, &new_passkey(&mut phone, HANDLE), "phone", NOW)
+            .unwrap();
+        let mut laptop = device(2);
+        let retained = second(&mut register, &mut phone, &mut laptop, NOW);
+        register.register = rows_roundtrip(&register);
+        let before = register.passkeys.get(&alice).unwrap().clone();
+        let assignments = merge
+            .memberships
+            .into_iter()
+            .map(|entry| {
+                let subject = entry.origin_subject;
+                let assignment = if subject == alice {
+                    SplitAssignment::RemainsWith { subject }
+                } else {
+                    SplitAssignment::AssignTo { subject }
+                };
+                (entry.origin_membership, assignment)
+            })
+            .collect();
+        register
+            .split_merge(
+                &adjudicator(),
+                SplitAuthorization {
+                    case: case("split-case"),
+                    merge_case: merge.case,
+                    assignments,
+                },
+            )
+            .unwrap();
+        assert_eq!(numbers(&register, NOW), [retained]);
+        assert!(
+            register
+                .indexes
+                .passkey_holder(&phone.credential_id())
+                .is_none()
+        );
+        register.register = rows_roundtrip(&register);
+        confirm(&mut register, &mut laptop, StepUpAction::Leave, SETTLED).unwrap();
+        refused_with(
+            restore_forged(&register, |snapshot| {
+                snapshot["passkeys"]["alice"] = serde_json::to_value(before).unwrap();
+            }),
+            "passkey",
+        );
+    }
+
+    #[test]
     fn a_duplicate_person_with_passkeys_is_not_merged() {
         let mut register = core_register();
         first(&mut register, &mut device(1));
@@ -754,6 +849,43 @@ mod tests {
             );
             check(&older);
         }
+    }
+
+    #[test]
+    fn replaying_a_closed_departure_spares_the_returning_persons_passkeys() {
+        let mut register = core_register();
+        let alice = subject("alice");
+        let app = application(APP_A);
+        let mut phone = device(1);
+        first(&mut register, &mut phone);
+        let leave = confirm(&mut register, &mut phone, StepUpAction::Leave, SETTLED).unwrap();
+        let old = register.leave_application(&leave, &alice, &app).unwrap();
+        register.close_departure_as(&old).unwrap();
+
+        let (new, _) = register
+            .join_existing("alice", APP_A, "returned-user")
+            .unwrap();
+        assert_ne!(old, new);
+        let cap = register.cap_for(&alice, Some(&app), SubjectSessionClass::Ordinary);
+        let login = fresh_login(&register, APP_A, "sub-alice");
+        register
+            .link_binding_from_login(&cap, &alice, login, NOW)
+            .unwrap();
+        let mut laptop = device(2);
+        first(&mut register, &mut laptop);
+        register.register = rows_roundtrip(&register);
+        assert!(!register.departure_is_missing(&old, DepartureStage::Closed));
+        assert!(
+            !register
+                .reapply_departure(
+                    test_bootstrap(),
+                    ActorRef::new("removals-list").unwrap(),
+                    &old,
+                    DepartureStage::Closed,
+                )
+                .unwrap()
+        );
+        confirm(&mut register, &mut laptop, StepUpAction::Leave, SETTLED).unwrap();
     }
 
     #[test]
@@ -1193,6 +1325,7 @@ mod tests {
         for change in [
             (|sets| sets["mallory"] = sets["alice"].take()) as fn(&mut serde_json::Value),
             |sets| sets["bob"] = sets["alice"].clone(),
+            |sets| sets["bob"] = sets["alice"].take(),
             |sets| sets["alice"]["user_handle"] = "00".into(),
             |sets| sets["alice"]["next_ordinal"] = 2.into(),
             |sets| sets["alice"]["passkeys"]["1"]["key"] = "{}".into(),

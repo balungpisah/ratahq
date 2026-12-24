@@ -61,6 +61,20 @@ impl<S: Store + 'static> PersistedService<S> {
         let list = Arc::new(list);
         let mut settled = RemovalsSettled::default();
 
+        // Resolve every repair before considering any departure, including a split
+        // committed immediately before a crash that prevented its append.
+        let repairs: BTreeSet<_> = self
+            .service
+            .identity()
+            .repaired_merges()
+            .map(|merge| list.merge_tag(merge))
+            .collect();
+        let mut split = repairs.clone();
+        for entry in &removals {
+            if let Removal::Split { merge } = entry {
+                split.insert(merge.clone());
+            }
+        }
         // The furthest stage each listed person reached.
         let mut departures: BTreeMap<MembershipId, DepartureStage> = BTreeMap::new();
         let mut erasures = Vec::new();
@@ -74,10 +88,16 @@ impl<S: Store + 'static> PersistedService<S> {
                     stage,
                 } => {
                     let mut present = false;
-                    for listed in std::iter::once(&membership).chain(&earlier) {
-                        let Ok(id) = MembershipId::new(listed.membership_id.clone()) else {
-                            continue;
-                        };
+                    let applicable = earlier
+                        .iter()
+                        .filter(|origin| origin.through.iter().all(|merge| !split.contains(merge)))
+                        .map(|origin| &origin.membership);
+                    for listed in std::iter::once(&membership).chain(applicable) {
+                        let id = MembershipId::new(listed.membership_id.clone()).map_err(|_| {
+                            ServiceError::RemovalsRefused {
+                                detail: format!("invalid membership on line {}", index + 2),
+                            }
+                        })?;
                         if let Some(held) = self.service.identity().membership(&id) {
                             // Nothing is written yet. Skipping the entry could let a person
                             // back in who left; applying it could end somebody else's
@@ -102,6 +122,7 @@ impl<S: Store + 'static> PersistedService<S> {
                     }
                     settled.not_present += u64::from(!present);
                 }
+                Removal::Split { .. } => {}
                 Removal::Erasure {
                     tenant_id,
                     transition,
@@ -112,8 +133,11 @@ impl<S: Store + 'static> PersistedService<S> {
             self.commit(|owner| owner.retire_membership_id(&departed))
                 .await?;
         }
-        departures.retain(|id, stage| self.service.identity().departure_is_missing(id, *stage));
-        let missing: Vec<_> = departures.into_iter().collect();
+        let missing: Vec<_> = departures
+            .iter()
+            .filter(|(id, stage)| self.service.identity().departure_is_missing(id, **stage))
+            .map(|(id, stage)| (id.clone(), *stage))
+            .collect();
         for batch in missing.chunks(DEPARTURES_PER_COMMIT) {
             self.commit(|owner| {
                 for (membership, stage) in batch {
@@ -140,9 +164,21 @@ impl<S: Store + 'static> PersistedService<S> {
         }
 
         let listed_before = list.len();
+        for merge in repairs {
+            if !list.lists_split(&merge) {
+                list.append(Removal::Split { merge }).await?;
+            }
+        }
         let register = self.service.identity();
+        // A departure applied through a merge must never become an independent
+        // departure that would survive a later repair of that merge.
         let departures: Vec<_> = register
             .departures()
+            .filter(|(membership, stage)| {
+                departures
+                    .get(&membership.membership_id)
+                    .is_none_or(|covered| covered < stage)
+            })
             .map(|(membership, stage)| list.departure(register, membership, stage))
             .collect();
         for departure in departures {

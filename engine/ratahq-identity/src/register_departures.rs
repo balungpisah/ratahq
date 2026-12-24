@@ -18,8 +18,11 @@ impl DepartureStage {
         match membership.state {
             MembershipState::Leaving => Some(Self::Left),
             MembershipState::Terminated => Some(Self::Closed),
-            // A tombstone without a successor stands for a closed departure.
-            MembershipState::Tombstoned if membership.successor.is_none() => Some(Self::Closed),
+            MembershipState::Tombstoned
+                if membership.tombstoned_from == Some(MembershipState::Terminated) =>
+            {
+                Some(Self::Closed)
+            }
             _ => None,
         }
     }
@@ -52,6 +55,17 @@ impl IdentityRegister {
     /// A merge that a split repaired joined two people, so the way through its successor leads
     /// on only to memberships of this membership's own person.
     pub fn earlier_memberships(&self, membership_id: &MembershipId) -> Vec<&MembershipRecord> {
+        self.departure_origins(membership_id)
+            .into_iter()
+            .map(|(record, _)| record)
+            .collect()
+    }
+
+    /// The merges a departure depends on to reach each earlier membership.
+    pub fn departure_origins(
+        &self,
+        membership_id: &MembershipId,
+    ) -> Vec<(&MembershipRecord, Vec<&MergeRecord>)> {
         let Some(person) = self
             .memberships
             .get(membership_id)
@@ -61,9 +75,9 @@ impl IdentityRegister {
         };
         let mut earlier = Vec::new();
         let mut visited = BTreeSet::from([membership_id.clone()]);
-        let mut pending = vec![membership_id.clone()];
-        while let Some(id) = pending.pop() {
-            let mut origins: Vec<&MembershipId> = Vec::new();
+        let mut pending = vec![(membership_id.clone(), Vec::new())];
+        while let Some((id, path)) = pending.pop() {
+            let mut origins = Vec::new();
             let mut mistaken = false;
             for merge in self
                 .indexes
@@ -75,7 +89,8 @@ impl IdentityRegister {
                     .iter()
                     .filter(|entry| indexes::merge_target(&entry.outcome) == Some(&id));
                 if merge.split_repaired_by.is_none() {
-                    origins.extend(merged_into.map(|entry| &entry.origin_membership));
+                    origins
+                        .extend(merged_into.map(|entry| (&entry.origin_membership, Some(merge))));
                 } else {
                     mistaken |= merged_into.any(|entry| {
                         matches!(
@@ -92,16 +107,28 @@ impl IdentityRegister {
                 .and_then(|id| self.memberships.get(id))
                 .filter(|before| !mistaken || &before.subject == person)
                 .map(|before| &before.membership_id);
-            for origin in origins.into_iter().chain(predecessor) {
+            // The predecessor of a merge successor is also in the manifest. Visit
+            // the manifest first so the plain predecessor cannot bypass its condition.
+            for (origin, via) in origins.into_iter().chain(predecessor.map(|id| (id, None))) {
                 if visited.insert(origin.clone())
                     && let Some(membership) = self.memberships.get(origin)
                 {
-                    earlier.push(membership);
-                    pending.push(origin.clone());
+                    let mut through = path.clone();
+                    through.extend(via);
+                    earlier.push((membership, through.clone()));
+                    pending.push((origin.clone(), through));
                 }
             }
         }
         earlier
+    }
+
+    /// Repairs retained even after the corresponding journal entries expire.
+    pub fn repaired_merges(&self) -> impl Iterator<Item = &MergeRecord> {
+        self.merges
+            .sorted_iter()
+            .map(|(_, merge)| merge)
+            .filter(|merge| merge.split_repaired_by.is_some())
     }
 
     /// Whether `departed` is an id this register, restored from an older copy, would give out
@@ -261,6 +288,32 @@ mod tests {
             harness.register.retire_membership_id(&id).unwrap();
         }
         assert!(harness.register == settled);
+    }
+
+    #[test]
+    fn tombstones_preserve_the_difference_between_merging_and_leaving() {
+        let (mut harness, alice, _, duplicate) = merge_fixture();
+        merge(&mut harness, BTreeSet::new());
+        harness
+            .leave_as(&subject("alice"), &application(APP_A))
+            .unwrap();
+        harness.close_departure_as(&alice).unwrap();
+        for membership in [&duplicate, &alice] {
+            harness
+                .transition_membership(
+                    &adjudicator(),
+                    membership,
+                    MembershipTransition::Tombstone,
+                    "retention",
+                )
+                .unwrap();
+        }
+        let restored = rows_roundtrip(&harness);
+        let departures: Vec<_> = restored
+            .departures()
+            .map(|(record, stage)| (&record.membership_id, stage))
+            .collect();
+        assert_eq!(departures, [(&alice, DepartureStage::Closed)]);
     }
 
     #[test]

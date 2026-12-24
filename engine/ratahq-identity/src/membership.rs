@@ -205,6 +205,9 @@ pub struct MembershipRecord {
     pub tenant: TenantId,
     pub handle: MembershipHandle,
     pub state: MembershipState,
+    /// The terminal state a tombstone replaced. A merge can end without a successor id.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) tombstoned_from: Option<MembershipState>,
     pub membership_epoch: u64,
     pub binding_epoch: u64,
     pub creation_route: CreationRoute,

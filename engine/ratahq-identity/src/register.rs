@@ -1331,8 +1331,10 @@ impl IdentityRegister {
             checked_advance(membership.membership_epoch, "membership-epoch")?;
         let erase = matches!(
             after,
-            MembershipState::Leaving | MembershipState::Terminated | MembershipState::Tombstoned
-        ) && self.has_departing_passkeys(&membership);
+            MembershipState::Leaving | MembershipState::Terminated
+        ) || (after == MembershipState::Tombstoned
+            && membership.state == MembershipState::Terminated);
+        let erase = erase && self.has_departing_passkeys(&membership);
         self.require_sequence_headroom(1 + u64::from(erase))?;
         if erase {
             self.end_passkeys(cap, &membership.subject, reason_class)?;
@@ -1342,6 +1344,9 @@ impl IdentityRegister {
                 membership: membership_id.to_string(),
             }
         })?;
+        if after == MembershipState::Tombstoned {
+            membership_mut.tombstoned_from = Some(membership.state);
+        }
         membership_mut.state = after;
         membership_mut.membership_epoch = next_membership_epoch;
         let membership_epoch = membership_mut.membership_epoch;
@@ -1964,6 +1969,7 @@ impl IdentityRegister {
             tenant: tenant.clone(),
             handle,
             state,
+            tombstoned_from: None,
             membership_epoch: 1,
             binding_epoch: 1,
             creation_route: route,
