@@ -653,13 +653,22 @@ async fn approved_merge(store: &ratahq_store_postgres::PostgresStore, at: u64) -
             .await
             .unwrap();
     }
+    approve_merge_between(store, at, service, "case-7m1").await
+}
+
+async fn approve_merge_between(
+    store: &ratahq_store_postgres::PostgresStore,
+    at: u64,
+    service: PersistedService<ratahq_store_postgres::PostgresStore>,
+    case: &str,
+) -> Value {
     let app = consumer_router(ConsumerAppState::new(service, "https://api.ratahq.test").unwrap());
     let first = token(&app, ADJUDICATOR_CLIENT, ADJUDICATOR_KEY, ADJUDICATOR_SEED).await;
     let (status, _, opened) = send(
         &app,
         command_request(
             &person("subject-duplicate-1", "/resolution-cases"),
-            open_body("pg-open", "case-7m1", "suspected-duplicate"),
+            open_body(&format!("pg-open-{case}"), case, "suspected-duplicate"),
             &first,
         ),
     )
@@ -670,9 +679,9 @@ async fn approved_merge(store: &ratahq_store_postgres::PostgresStore, at: u64) -
         command_request(
             &format!("{IDENTITY}/merge-proposals"),
             json!({
-                "idempotency_key": "pg-file",
+                "idempotency_key": format!("pg-file-{case}"),
                 "created_at_unix_seconds": now(),
-                "case": "case-7m1",
+                "case": case,
                 "continuing": "subject-adjudication-1",
                 "duplicate": "subject-duplicate-1",
                 "rebind": [],
@@ -711,7 +720,7 @@ async fn approved_merge(store: &ratahq_store_postgres::PostgresStore, at: u64) -
         &app,
         command_request(
             &format!("{IDENTITY}/merge-proposals/{id}/approve"),
-            adjudication_body("pg-approve", "second-review-concurs"),
+            adjudication_body(&format!("pg-approve-{case}"), "second-review-concurs"),
             &second,
         ),
     )
@@ -801,6 +810,15 @@ async fn split_after_settlement(
 
 #[tokio::test]
 async fn restored_shared_application_preserves_the_departed_replacement() {
+    check_departed_replacement(false).await;
+}
+
+#[tokio::test]
+async fn restored_shared_application_follows_a_later_merge() {
+    check_departed_replacement(true).await;
+}
+
+async fn check_departed_replacement(later_merge: bool) {
     let (store, admin, schema) = postgres_store().await;
     let (backup, pool, copy) = postgres_store().await;
     let at = now();
@@ -854,11 +872,21 @@ async fn restored_shared_application_preserves_the_departed_replacement() {
         .unwrap()
         .membership_id
         .clone();
+    let departing = if later_merge {
+        approve_merge_between(&store, at, service, "case-8m2").await;
+        service = PersistedService::start(config(at), store.clone())
+            .await
+            .unwrap();
+        service.settle_removals(&path).await.unwrap();
+        &continuing
+    } else {
+        &duplicate
+    };
     let cap = service
         .service()
         .identity()
         .test_subject_capability(
-            &duplicate,
+            departing,
             Some(&application),
             ratahq_identity::SubjectSessionClass::Ordinary,
         )
@@ -875,31 +903,41 @@ async fn restored_shared_application_preserves_the_departed_replacement() {
     drop(service);
 
     split_after_settlement(&backup, at, &path, &assignments, 1).await;
-    let mut restarted = PersistedService::start(config(at), backup.clone())
-        .await
-        .unwrap();
-    assert_eq!(
-        restarted
-            .settle_removals(&path)
+    for _ in 0..2 {
+        let mut restarted = PersistedService::start(config(at), backup.clone())
             .await
-            .unwrap()
-            .splits_pending,
-        0
-    );
-    let identity = restarted.service().identity();
-    assert!(
-        identity
-            .pair_reserving_membership(&duplicate, &application)
-            .is_none()
-    );
-    assert_eq!(
-        identity
-            .pair_reserving_membership(&continuing, &application)
-            .unwrap()
-            .membership_id,
-        kept
-    );
-    drop(restarted);
+            .unwrap();
+        assert_eq!(
+            restarted
+                .settle_removals(&path)
+                .await
+                .unwrap()
+                .splits_pending,
+            0
+        );
+        let identity = restarted.service().identity();
+        assert!(
+            identity
+                .pair_reserving_membership(&duplicate, &application)
+                .is_none()
+        );
+        if later_merge {
+            assert!(
+                identity
+                    .pair_reserving_membership(&continuing, &application)
+                    .is_none()
+            );
+        } else {
+            assert_eq!(
+                identity
+                    .pair_reserving_membership(&continuing, &application)
+                    .unwrap()
+                    .membership_id,
+                kept
+            );
+        }
+    }
+
     std::fs::remove_file(path).unwrap();
     cleanup(store, admin, schema).await;
     cleanup(backup, pool, copy).await;
