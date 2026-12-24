@@ -1982,6 +1982,7 @@ impl IdentityRegister {
             handle,
             state,
             tombstoned_from: None,
+            departure_replayed: false,
             membership_epoch: 1,
             binding_epoch: 1,
             creation_route: route,

@@ -209,6 +209,10 @@ pub struct MembershipRecord {
     /// The terminal state a tombstone replaced. A merge can end without a successor id.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) tombstoned_from: Option<MembershipState>,
+    /// A replay started this departure. A listed split must preserve it even after
+    /// the event that recorded the replay has left the journal.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) departure_replayed: bool,
     pub membership_epoch: u64,
     pub binding_epoch: u64,
     pub creation_route: CreationRoute,

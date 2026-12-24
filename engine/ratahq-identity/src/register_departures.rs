@@ -206,6 +206,11 @@ impl IdentityRegister {
         }
         for transition in &transitions {
             self.transition_membership(&cap, membership_id, *transition, "departure-reapplied")?;
+            if *transition == MembershipTransition::Leave
+                && let Some(record) = self.memberships.get_mut(membership_id)
+            {
+                record.departure_replayed = true;
+            }
         }
         Ok(!transitions.is_empty())
     }

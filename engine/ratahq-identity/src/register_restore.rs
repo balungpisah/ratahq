@@ -336,6 +336,11 @@ impl RestoredRegisterView<'_> {
             }
         }
         for (membership_id, membership) in self.memberships {
+            if membership.departure_replayed && DepartureStage::of(membership).is_none() {
+                return Self::refuse_restore(format!(
+                    "membership {membership_id} records a replay without a departure"
+                ));
+            }
             let valid_origin = match membership.tombstoned_from {
                 Some(before) => {
                     membership.state == MembershipState::Tombstoned

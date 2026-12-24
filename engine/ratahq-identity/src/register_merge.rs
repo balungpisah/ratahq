@@ -629,6 +629,18 @@ impl IdentityRegister {
                         MergeMembershipOutcome::SupersededWithSuccessor {
                             successor_membership,
                         } => {
+                            // A departure after the original repair can replay onto its
+                            // predecessor. Separate the people without reopening that relation.
+                            if merge.rebound_access_ended
+                                && self.memberships.get(&successor_membership).is_some_and(
+                                    |record| {
+                                        record.departure_replayed
+                                            && DepartureStage::of(record).is_some()
+                                    },
+                                )
+                            {
+                                continue;
+                            }
                             self.transition_membership(
                                 cap,
                                 &successor_membership,
