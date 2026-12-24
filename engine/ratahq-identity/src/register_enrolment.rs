@@ -1397,7 +1397,15 @@ mod tests {
 
     #[test]
     fn a_split_suspends_a_membership_claimed_through_a_moved_sign_in() {
-        for recorded in [true, false] {
+        // With a record the time never matters; without one, only a claim known to be older
+        // than the merge stays.
+        for (recorded, merged_at, suspended) in [
+            (true, None, true),
+            (true, Some(tokens::NOW + 1), true),
+            (false, None, true),
+            (false, Some(tokens::NOW), true),
+            (false, Some(tokens::NOW + 1), false),
+        ] {
             let mut h = register();
             h.register_ratahq_core_provider_route(
                 &policy(),
@@ -1459,7 +1467,7 @@ mod tests {
                 });
             }
             register
-                .split_merge(
+                .split_merge_applied_at(
                     &adjudicator(),
                     SplitAuthorization {
                         case: case("case-split"),
@@ -1479,18 +1487,21 @@ mod tests {
                             ),
                         ]),
                     },
+                    merged_at,
                 )
                 .unwrap();
             let after = rows_roundtrip(&register);
             assert_eq!(
-                after.membership(&target).unwrap().state,
-                MembershipState::Suspended
+                after.membership(&target).unwrap().state == MembershipState::Suspended,
+                suspended
             );
             assert!(
-                after
-                    .indexes
-                    .bindings_of(&target)
-                    .all(|id| after.binding(id).unwrap().state != BindingState::Active)
+                !suspended
+                    || after.indexes.bindings_of(&target).all(|id| after
+                        .binding(id)
+                        .unwrap()
+                        .state
+                        != BindingState::Active)
             );
             assert_eq!(
                 after.membership(&own).unwrap().state,

@@ -553,9 +553,10 @@ impl RataHqService {
                 touched.push(subject.clone());
             }
         }
+        let merged_at = self.merge_applied_at(&payload.merge_case);
         for subject in &touched {
             // The split itself ends a recovery begun through a sign-in the merge moved.
-            if subject == &merge.continuing && self.identity().split_ends_hold(merge) {
+            if subject == &merge.continuing && self.identity().split_ends_hold(merge, merged_at) {
                 continue;
             }
             refuse_frozen(self.identity(), subject)?;
@@ -568,6 +569,19 @@ impl RataHqService {
             }
         }
         self.check_no_open_proposal_for(&payload.case, now)
+    }
+
+    /// When the merge under `case` was applied, while its approved proposal is retained.
+    pub(crate) fn merge_applied_at(&self, case: &ResolutionCaseId) -> Option<u64> {
+        self.core
+            .client_authority()
+            .identity_proposals()
+            .filter(|proposal| {
+                matches!(&proposal.payload, IdentityProposalPayload::Merge(merge) if &merge.case == case)
+            })
+            .filter_map(|proposal| proposal.decision.as_ref())
+            .find(|decision| decision.outcome == IdentityProposalOutcome::Approved)
+            .map(|decision| decision.decided_at_unix_seconds)
     }
 
     fn check_no_open_proposal_for(
@@ -773,6 +787,12 @@ impl RataHqService {
                 }
                 let proposer = ActorRef::new(proposal.proposer_client_id.clone())
                     .map_err(ServiceError::Identity)?;
+                let merged_at = match &proposal.payload {
+                    IdentityProposalPayload::Split(split) => {
+                        self.merge_applied_at(&split.merge_case)
+                    }
+                    IdentityProposalPayload::Merge(_) => None,
+                };
                 let (capability, identity) = self.identity_adjudication(&intent.workload)?;
                 identity
                     .record_dual_control_approval(
@@ -797,7 +817,7 @@ impl RataHqService {
                     }
                     IdentityProposalPayload::Split(split) => {
                         identity
-                            .split_merge(&capability, split)
+                            .split_merge_applied_at(&capability, split, merged_at)
                             .map_err(identity_refusal)?;
                     }
                 }

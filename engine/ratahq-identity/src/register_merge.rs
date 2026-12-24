@@ -492,10 +492,21 @@ impl IdentityRegister {
         cap: &RoleCapability,
         authorization: SplitAuthorization,
     ) -> Result<(), IdentityError> {
+        self.split_merge_applied_at(cap, authorization, None)
+    }
+
+    /// [`Self::split_merge`] where the caller knows when the merge was applied. The register
+    /// does not record it; it only decides which claims without a sign-in record are older.
+    pub fn split_merge_applied_at(
+        &mut self,
+        cap: &RoleCapability,
+        authorization: SplitAuthorization,
+        merged_at: Option<u64>,
+    ) -> Result<(), IdentityError> {
         self.preflighted(|register| {
             // All-or-nothing, like the merge it repairs: apply on a working clone and commit only
             // on full success, so a refusal during the mutation phase mutates nothing.
-            register.transact(|working| working.apply_split(cap, authorization))
+            register.transact(|working| working.apply_split(cap, authorization, merged_at))
         })
     }
 
@@ -503,6 +514,7 @@ impl IdentityRegister {
         &mut self,
         cap: &RoleCapability,
         authorization: SplitAuthorization,
+        merged_at: Option<u64>,
     ) -> Result<(), IdentityError> {
         require_capability(cap, &[IdentityActorRole::IdentityAdjudicator], "split")?;
         let SplitAuthorization {
@@ -516,7 +528,7 @@ impl IdentityRegister {
                 detail: "was never applied, so it cannot be split".to_owned(),
             }
         })?;
-        let access = self.split_access(&merge);
+        let access = self.split_access(&merge, merged_at);
         self.end_split_recoveries(cap, &access)?;
         // The same freeze holds for the repair: no person the split touches may be compromised
         // or recovery-held.
@@ -765,7 +777,7 @@ impl IdentityRegister {
 
     /// Whether splitting `merge` itself ends the continuing person's recovery hold, so the
     /// hold does not freeze that split. Never true for a compromise, answered or not.
-    pub fn split_ends_hold(&self, merge: &MergeRecord) -> bool {
+    pub fn split_ends_hold(&self, merge: &MergeRecord, merged_at: Option<u64>) -> bool {
         self.persons
             .get(&merge.continuing)
             .is_some_and(|person| person.control == ControlState::RecoveryHeld)
@@ -776,7 +788,7 @@ impl IdentityRegister {
                     attempt.contested_at.is_none()
                         && attempt.prior_control.is_current()
                         && self
-                            .split_access(merge)
+                            .split_access(merge, merged_at)
                             .ends_recovery(&merge.continuing, attempt)
                 })
     }
@@ -784,7 +796,7 @@ impl IdentityRegister {
     /// Follow `added_through` from the sign-ins `merge` moved. A moved sign-in without that
     /// record comes from a merge before it existed; from there on everything added to the
     /// person counts, by binding ordinal.
-    fn split_access(&self, merge: &MergeRecord) -> SplitAccess {
+    fn split_access(&self, merge: &MergeRecord, merged_at: Option<u64>) -> SplitAccess {
         let mut access = SplitAccess::default();
         for merged in &merge.memberships {
             access.invited.extend(match &merged.outcome {
@@ -862,12 +874,13 @@ impl IdentityRegister {
                             .filter(|id| since(id, first))
                             .cloned(),
                     );
-                    // A claim without a record may be older than the merge, unless the merge
-                    // itself already found the membership there.
+                    // A claim without a record stays only when it is known to be older than
+                    // the merge: by time, or because the merge found the membership there.
                     if membership.claimed_through.is_none()
                         && matches!(
                             self.membership_claim_state(&membership.membership_id),
-                            Some(crate::domain::MembershipClaimState::Claimed { .. })
+                            Some(crate::domain::MembershipClaimState::Claimed { claimed_at, .. })
+                                if merged_at.is_none_or(|merged_at| claimed_at >= merged_at)
                         )
                         && !merge
                             .memberships
