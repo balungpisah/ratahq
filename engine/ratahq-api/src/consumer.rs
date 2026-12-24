@@ -522,6 +522,12 @@ impl<S: Store> ConsumerAppState<S> {
         self.receiving.waiting.bodies()
     }
 
+    /// Take every place for a body in every room.
+    #[cfg(test)]
+    pub(crate) fn fill_every_room(&self) -> Vec<impl Sized + use<S>> {
+        self.receiving.fill()
+    }
+
     /// Take the whole room share of a client that is not sending anything itself.
     #[cfg(test)]
     pub(crate) fn fill_client_share(&self, client: &str) -> Vec<impl Sized + use<S>> {

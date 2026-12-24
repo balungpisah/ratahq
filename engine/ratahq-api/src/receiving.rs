@@ -183,6 +183,18 @@ impl Rooms {
     }
 }
 
+#[cfg(test)]
+impl Rooms {
+    pub(super) fn fill(&self) -> Vec<Place> {
+        [&self.token, &self.status, &self.subject, &self.clients]
+            .into_iter()
+            .flat_map(|room| {
+                (0..room.limit.bodies).filter_map(|index| room.enter(&index.to_string(), 0))
+            })
+            .collect()
+    }
+}
+
 /// End-person routes carry a session cookie. Checking it takes a database read, so their bodies
 /// are received as those of a route without a token.
 pub(super) fn is_subject_route(path: &str) -> bool {

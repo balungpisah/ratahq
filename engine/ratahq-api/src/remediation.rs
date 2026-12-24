@@ -770,6 +770,94 @@ async fn four_clients_can_fill_the_clients_room_together() {
     assert_eq!(status, StatusCode::OK, "{body}");
 }
 
+/// Everything that can happen to a request before its handler runs, on every operation of the
+/// published contract. `check-surface.sh` holds the contract's operations to the router's, and
+/// the conformance layer panics on an answer that an operation does not document.
+#[tokio::test]
+async fn every_operation_documents_its_admission_answers() {
+    let service = initialized_service_at(ORIGIN).await;
+    let state =
+        ConsumerAppState::for_test(service, PUBLIC_ISSUER, clock(ORIGIN), SERVICE_LOCK_WAIT)
+            .unwrap()
+            .with_body_read_timeout(Duration::from_millis(5));
+    let app = consumer_router(state.clone());
+    let token = exchange_token(&app, ORIGIN).await;
+    let contract = ratahq_contract_conformance::contract_root().join("openapi.json");
+    let contract: Value = serde_json::from_slice(&std::fs::read(contract).unwrap()).unwrap();
+    let too_large = || Body::from(vec![b' '; crate::consumer::MAX_COMMAND_BODY_BYTES + 1]);
+    let slow = || Body::new(StalledBody::new(1, &Arc::default()));
+    let mut undocumented = Vec::new();
+    let mut operations = 0;
+    for (path, item) in contract["paths"].as_object().unwrap() {
+        let uri = format!("/api/v1{}", path.replace(['{', '}'], ""));
+        for method in ["get", "post"] {
+            let Some(operation) = item.get(method) else {
+                continue;
+            };
+            operations += 1;
+            let open = !operation["security"][0]
+                .as_object()
+                .is_some_and(|scheme| scheme.contains_key("workloadBearer"));
+            let mut cases = vec![("no place", Body::empty(), Some(503))];
+            if method == "post" {
+                cases.extend([
+                    ("too large", too_large(), Some(413)),
+                    ("too slow", slow(), Some(503)),
+                    ("unreadable", Body::new(BrokenBody), Some(400)),
+                    ("no room", Body::from("{}"), Some(503)),
+                ]);
+            }
+            cases.push((
+                "unknown token",
+                Body::from("{}"),
+                (!open && method == "post").then_some(401),
+            ));
+            for (case, body, expected) in cases {
+                let _places = (case == "no place").then(|| {
+                    let all = u32::try_from(crate::consumer::MAX_IN_FLIGHT_REQUESTS).unwrap();
+                    state
+                        .in_flight_permits()
+                        .try_acquire_many_owned(all)
+                        .unwrap()
+                });
+                let _room = (case == "no room").then(|| state.fill_every_room());
+                let bearer = if case == "unknown token" {
+                    "unknown"
+                } else {
+                    token.as_str()
+                };
+                let request = request(&method.to_uppercase(), &uri, body, Some(bearer));
+                let app = app.clone();
+                let answer = tokio::spawn(async move { send(&app, request).await.0 }).await;
+                match (answer, expected) {
+                    (Err(_), _) => undocumented.push(format!("{method} {path}: {case}")),
+                    (Ok(status), Some(expected)) => {
+                        assert_eq!(status.as_u16(), expected, "{method} {path}: {case}");
+                    }
+                    (Ok(_), None) => {}
+                }
+            }
+        }
+    }
+    assert!(operations > 80, "only {operations} operations");
+    assert!(undocumented.is_empty(), "{undocumented:#?}");
+}
+
+/// A body whose connection breaks.
+struct BrokenBody;
+
+impl http_body::Body for BrokenBody {
+    type Data = axum::body::Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        _context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        std::task::Poll::Ready(Some(Err(std::io::ErrorKind::ConnectionReset.into())))
+    }
+}
+
 /// Requests on the end-person routes wait for the service lock with an unchecked session, so they
 /// get only part of the write slots.
 #[tokio::test]
