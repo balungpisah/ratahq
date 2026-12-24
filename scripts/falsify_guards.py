@@ -61,6 +61,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 
 from _gate_common import repo_root
 
@@ -978,6 +979,7 @@ def main() -> int:
         print(f"unknown guarantee(s): {', '.join(sorted(unknown))}", file=sys.stderr)
         return 2
 
+    started = time.monotonic()
     workspace: pathlib.Path | None = None
     # Digest the live tree BEFORE copying so the copy step itself is inside the guarantee.
     live_digest = _tree_digest(LIVE_ENGINE)
@@ -1025,6 +1027,8 @@ def main() -> int:
         if workspace is not None:
             shutil.rmtree(workspace, ignore_errors=True)
 
+    # Include isolation, compilation and cleanup when budgeting a CI job.
+    print(f"Elapsed: {time.monotonic() - started:.1f}s for {len(verdicts)}/{len(selected)} guarantees")
     if halted:
         print(f"\nRUN HALTED — HARNESS INTEGRITY LOST: {halted}", file=sys.stderr)
         print(
