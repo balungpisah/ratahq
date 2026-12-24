@@ -805,6 +805,35 @@ mod tests {
     }
 
     #[test]
+    fn replaying_a_closed_departure_spares_the_returning_persons_passkeys() {
+        let mut register = core_register();
+        let alice = subject("alice");
+        let app = application(APP_A);
+        let mut phone = device(1);
+        first(&mut register, &mut phone);
+        let leave = confirm(&mut register, &mut phone, StepUpAction::Leave, SETTLED).unwrap();
+        let old = register.leave_application(&leave, &alice, &app).unwrap();
+        register.close_departure_as(&old).unwrap();
+
+        let (new, _) = register.join_existing("alice", APP_A, "returned-user").unwrap();
+        assert_ne!(old, new);
+        let cap = register.cap_for(&alice, Some(&app), SubjectSessionClass::Ordinary);
+        let login = fresh_login(&register, APP_A, "sub-alice");
+        register.link_binding_from_login(&cap, &alice, login, NOW).unwrap();
+        let mut laptop = device(2);
+        first(&mut register, &mut laptop);
+        register.register = rows_roundtrip(&register);
+        assert!(!register.departure_is_missing(&old, DepartureStage::Closed));
+        assert!(!register.reapply_departure(
+            test_bootstrap(),
+            ActorRef::new("removals-list").unwrap(),
+            &old,
+            DepartureStage::Closed,
+        ).unwrap());
+        confirm(&mut register, &mut laptop, StepUpAction::Leave, SETTLED).unwrap();
+    }
+
+    #[test]
     fn another_passkey_needs_an_existing_one() {
         let mut register = core_register();
         let (mut phone, mut laptop) = (device(1), device(2));
