@@ -562,6 +562,13 @@ async fn a_person_who_left_stays_gone_after_an_older_copy_is_restored() {
     let cookie = step_up(&world, &before, "leave").await;
     let (status, headers, left) = leave(&world, &cookie, "bob-leaves").await;
     assert_eq!(status, StatusCode::OK, "{left}");
+    let check_closure = |path: &std::path::Path, replayed: bool| {
+        let text = std::fs::read_to_string(path).unwrap();
+        assert_eq!(text.lines().count(), 3);
+        let last: serde_json::Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+        assert_eq!(last["removal"]["stage"], "closed");
+        assert_eq!(last["removal"]["replayed_close"], replayed);
+    };
     let lines = || std::fs::read_to_string(&list).unwrap().lines().count();
     assert_eq!(lines(), 2, "the header and the departure");
     let only_left = std::fs::read(&list).unwrap();
@@ -569,7 +576,7 @@ async fn a_person_who_left_stays_gone_after_an_older_copy_is_restored() {
     let departure = step_up(&world, &departure, "leave").await;
     let (status, _, closed) = close(&world, &departure, "bob-closes").await;
     assert_eq!(status, StatusCode::OK, "{closed}");
-    assert_eq!(lines(), 3);
+    check_closure(&list, false);
     assert!(!std::fs::read_to_string(&list).unwrap().contains("bob"));
 
     // Without the list the older copy knows Bob, and his old session works again.
@@ -587,8 +594,13 @@ async fn a_person_who_left_stays_gone_after_an_older_copy_is_restored() {
     assert_eq!((settled.listed, settled.departures_applied), (1, 1));
     assert_eq!(session(&world, &before).await.0, StatusCode::UNAUTHORIZED);
     let (_, cookie) = login(&world, APP).await;
-    let (_, view) = session(&world, &cookie.unwrap()).await;
+    let departure = cookie.unwrap();
+    let (_, view) = session(&world, &departure).await;
     assert_eq!(view["class"], "departure");
+    let departure = step_up(&world, &departure, "leave").await;
+    let (status, _, closed) = close(&world, &departure, "close-after-replay").await;
+    assert_eq!(status, StatusCode::OK, "{closed}");
+    check_closure(&partial, true);
 
     // With the whole list the departure is closed, and he cannot sign in at all.
     let (world, settled) = served_from(world, older.clone(), Some(&list)).await;

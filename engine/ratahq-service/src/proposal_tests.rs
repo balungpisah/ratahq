@@ -2083,6 +2083,19 @@ async fn closing_a_replayed_departure_keeps_an_unknown_owner_undecided() {
     check_closed_replay(SplitDepartures::Before).await;
 }
 
+#[tokio::test]
+async fn closing_a_replayed_departure_keeps_mixed_evidence_across_restores() {
+    // A direct leave on the merged relation and an independent departure
+    // are replayed together. Close that leave, then restore the backup again.
+    // Only the duplicate's own departure resolves the disputed relation.
+    for scenario in [
+        SplitDepartures::WithContinuing,
+        SplitDepartures::WithDuplicate,
+    ] {
+        check_split_replay(scenario, ReplayClosure::RestoreBackup).await;
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReplayClosure {
     None,
@@ -2102,6 +2115,33 @@ async fn check_split_departures(scenario: SplitDepartures) {
 
 async fn check_split_replay(scenario: SplitDepartures, closure: ReplayClosure) {
     use ratahq_identity::{DepartureStage, MembershipId, MembershipState};
+
+    async fn depart_directly(
+        service: &mut PersistedService<InMemoryStore>,
+        continuing: &SubjectId,
+        app: &ratahq_identity::ApplicationId,
+        stage: DepartureStage,
+    ) {
+        let cap = service
+            .service()
+            .identity()
+            .test_subject_capability(
+                continuing,
+                Some(app),
+                ratahq_identity::SubjectSessionClass::Ordinary,
+            )
+            .unwrap();
+        let leaving = service
+            .commit(|owner| owner.subject_leave_application(cap))
+            .await
+            .unwrap();
+        if stage == DepartureStage::Closed {
+            service
+                .commit(|owner| owner.subject_close_departure(&leaving))
+                .await
+                .unwrap();
+        }
+    }
 
     async fn repair(
         service: &mut PersistedService<InMemoryStore>,
@@ -2313,10 +2353,7 @@ async fn check_split_replay(scenario: SplitDepartures, closure: ReplayClosure) {
                     PersistedService::start(config(), between.detached_copy_for_test())
                         .await
                         .unwrap();
-                earlier
-                    .commit(|owner| owner.reapply_departure(&created, stage))
-                    .await
-                    .unwrap();
+                depart_directly(&mut earlier, &merge.continuing, &app, stage).await;
                 earlier.settle_removals(&list).await.unwrap();
             }
 
@@ -2498,25 +2535,7 @@ async fn check_split_replay(scenario: SplitDepartures, closure: ReplayClosure) {
                 scenario,
                 SplitDepartures::Direct | SplitDepartures::ReplayedDirect
             ) {
-                let cap = restored
-                    .service()
-                    .identity()
-                    .test_subject_capability(
-                        &merge.continuing,
-                        Some(&app),
-                        ratahq_identity::SubjectSessionClass::Ordinary,
-                    )
-                    .unwrap();
-                let leaving = restored
-                    .commit(|owner| owner.subject_leave_application(cap))
-                    .await
-                    .unwrap();
-                if stage == DepartureStage::Closed {
-                    restored
-                        .commit(|owner| owner.subject_close_departure(&leaving))
-                        .await
-                        .unwrap();
-                }
+                depart_directly(&mut restored, &merge.continuing, &app, stage).await;
                 restored.settle_removals(&list).await.unwrap();
             }
             let stage = if close_replayed {
