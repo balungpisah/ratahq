@@ -329,7 +329,9 @@ restore_record=$scratch/restore-normal.json
     || { cat "$scratch/restore-normal.log" >&2; refuse "normal restore rehearsal failed"; }
 grep -q '^RESTORE_REHEARSAL_OK' "$scratch/restore-normal.log" || refuse "normal rehearsal did not print RESTORE_REHEARSAL_OK"
 [[ $(jq -r '.outcome' "$restore_record") == RESTORE_REHEARSAL_OK ]] || refuse "restore record outcome is not OK"
-grep -q 'removals' "$scratch/restore-normal.log" || refuse "normal rehearsal did not settle the removals list"
+# The console reports the outcome and recovery time. Step results are in the record.
+jq -e 'any(.steps[]; .step == "removals" and (.outcome | fromjson | .listed | type == "number"))' \
+    "$restore_record" >/dev/null || refuse "normal rehearsal did not settle the removals list"
 [[ $(jq -r '.target_destroyed' "$restore_record") == true ]] || refuse "normal rehearsal did not record destruction"
 [[ $(jq -r '.restored_row_counts.drill_writes' "$restore_record") == "$manifest_count" ]] \
     || refuse "restored drill_writes count differs from the manifest"
