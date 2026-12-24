@@ -1449,6 +1449,7 @@ mod tests {
             tenant_evidence_revision: 0,
             records: Vec::new(),
             expiries: Vec::new(),
+            areas: crate::trust_evidence::AreaIndex::default(),
             roster: Some(roster(&[
                 ("source-1", "control-1"),
                 ("source-2", "control-2"),

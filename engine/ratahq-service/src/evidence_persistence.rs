@@ -1347,6 +1347,8 @@ pub(crate) struct AuthenticatedDerivationCut {
     /// The distinct `expires_at` of `records`, ascending: the moments at which what the records
     /// say changes without a new journal entry.
     pub(crate) expiries: Vec<u64>,
+    /// The areas `records` are about.
+    pub(crate) areas: crate::trust_evidence::AreaIndex,
     pub(crate) roster: Option<CanonicalContinuityRosterWire>,
     pub(crate) manifest_digest: String,
 }
@@ -4415,7 +4417,13 @@ where
                 &deliveries,
                 &witnesses,
             )
-            .map(|(_, derived)| (distinct_expiries(&derived), derived));
+            .map(|(_, derived)| {
+                (
+                    distinct_expiries(&derived),
+                    crate::trust_evidence::AreaIndex::of(&derived),
+                    derived,
+                )
+            });
             (coordinates, rebuilt)
         })
         .await
@@ -4425,7 +4433,7 @@ where
             continue;
         }
         let (coordinates, rebuilt) = verified;
-        let (expiries, derived) = rebuilt?;
+        let (expiries, areas, derived) = rebuilt?;
         let coordinates = coordinates?;
         let mut manifest = EvidenceStateManifest {
             schema_version: EVIDENCE_STATE_MANIFEST_SCHEMA,
@@ -4445,6 +4453,7 @@ where
             tenant_id: tenant_id.clone(),
             tenant_evidence_revision: coordinates.tenant_evidence_revision,
             expiries,
+            areas,
             records: derived,
             roster,
             manifest_digest,

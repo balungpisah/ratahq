@@ -2439,3 +2439,502 @@ async fn a_source_applications_suspended_member_does_not_count() {
     .await;
     assert_eq!(answer(&world).await, before, "the author counts again");
 }
+
+/// One tenant of [`tenants_with_evidence`], with its own application and workload client.
+struct OwnTenant {
+    index: usize,
+    platform: Platform,
+    token: String,
+    author: String,
+    author_membership: String,
+    target: String,
+}
+
+impl OwnTenant {
+    fn tenant(&self) -> TenantId {
+        TenantId::new(format!("tenant-{}", self.index)).unwrap()
+    }
+
+    fn handle(&self) -> String {
+        let application = ApplicationId::new(self.platform.application).unwrap();
+        platform_handle_of(&self.tenant(), &application)
+            .as_str()
+            .to_owned()
+    }
+
+    fn id(&self, context: &str, fact: usize) -> String {
+        platform_id(self.platform, &format!("{context}-{fact:02}"))
+    }
+
+    fn envelope(&self, context: &str, id: &str, actor: &str) -> EvidenceEnvelope {
+        let mut envelope = platform_envelope(self.platform, actor, &key(id), AT);
+        envelope.tenant_id = self.tenant();
+        envelope.contexts = BTreeSet::from([EvidenceContextRef {
+            context_id: ContextId::new(context).unwrap(),
+            vocabulary_pack_id: VocabularyPackId::new("vocabulary-1").unwrap(),
+            vocabulary_pack_version: 1,
+        }]);
+        envelope
+    }
+
+    /// The observation `fact` in `context`; every fifth is adverse.
+    fn report(
+        &self,
+        context: &str,
+        fact: usize,
+        actor: &str,
+        about: &str,
+    ) -> EvidenceRecordRequest {
+        let id = self.id(context, fact);
+        let content = AssessmentContent {
+            assessment_id: AssessmentId::new(id.clone()).unwrap(),
+            envelope: self.envelope(context, &id, actor),
+            subject_handle: MembershipHandle::new(about).unwrap(),
+            meaning: AssessmentMeaning::Observation,
+            direction: if fact % 5 == 4 {
+                AssessmentDirection::Adverse
+            } else {
+                AssessmentDirection::Favorable
+            },
+            upstream_fact: UpstreamFactId::new(format!("{id}-fact")).unwrap(),
+        };
+        let (signature_sha256, content_digest, signature) = signed_by(self.platform, &content);
+        let wire = AssessmentWire {
+            schema_version: ASSESSMENT_SCHEMA.to_owned(),
+            content,
+            signature_sha256,
+            content_digest,
+        };
+        submission(SubmittedEvidenceRecord::Assessment { wire }, signature)
+    }
+
+    /// The platform's block of the target, a record no opinion reads.
+    fn block(&self, context: &str) -> EvidenceRecordRequest {
+        let id = self.id(context, 0);
+        let mut envelope = self.envelope(context, &id, &self.handle());
+        envelope.visibility = VisibilityDefault::Personal;
+        envelope.portability = PortabilityDefault::Personal;
+        let content = BoundaryActionContent {
+            boundary_action_id: BoundaryActionId::new(id).unwrap(),
+            envelope,
+            target_handle: MembershipHandle::new(self.target.clone()).unwrap(),
+            action: BoundaryActionKind::Block,
+        };
+        let (signature_sha256, content_digest, signature) = signed_by(self.platform, &content);
+        let wire = BoundaryActionWire {
+            schema_version: BOUNDARY_ACTION_SCHEMA.to_owned(),
+            content,
+            signature_sha256,
+            content_digest,
+        };
+        submission(SubmittedEvidenceRecord::BoundaryAction { wire }, signature)
+    }
+
+    async fn submit(
+        &self,
+        service: &PersistedService<InMemoryStore>,
+        request: EvidenceRecordRequest,
+    ) {
+        let delivery = crate::evidence_persistence::PersistedRecord::from(request.record.clone())
+            .envelope()
+            .idempotency_key
+            .as_str()
+            .to_owned();
+        service
+            .read_authority()
+            .prepare_evidence_record(&self.token, &delivery, request, NOW)
+            .unwrap()
+            .submit(service.read_authority_handle())
+            .await
+            .unwrap();
+    }
+
+    /// Erases an observation, on its subject's demand.
+    async fn erase(
+        &self,
+        service: &PersistedService<InMemoryStore>,
+        context: &str,
+        fact: usize,
+        erased: &EvidenceRecordRequest,
+    ) {
+        let delivery = key(&format!("erase-{}", self.id(context, fact)));
+        let content = EvidenceLifecycleTransitionContent {
+            transition_id: TransitionId::new(platform_id(self.platform, "erase")).unwrap(),
+            actor_handle: MembershipHandle::new(self.target.clone()).unwrap(),
+            idempotency_key: IdempotencyKey::new(delivery.clone()).unwrap(),
+            key_epoch: 1,
+            target: EvidenceRecordRef::Assessment(
+                AssessmentId::new(self.id(context, fact)).unwrap(),
+            ),
+            kind: TransitionKind::Erasure,
+            predecessor_digest: record_digest(erased),
+            justification: None,
+            successor: None,
+            occurred_at: NOW - 10,
+            expires_at: NOW + 1_000,
+        };
+        let (signature_sha256, content_digest, signature_hex) = signed_by(self.platform, &content);
+        let request = EvidenceTransitionRequest {
+            transition: EvidenceLifecycleTransitionWire {
+                schema_version: EVIDENCE_LIFECYCLE_TRANSITION_SCHEMA.to_owned(),
+                content,
+                signature_sha256,
+                content_digest,
+            },
+            signature_hex,
+            provenance: SubmittedProvenance {
+                channel: ProvenanceChannel::ConsumerDeclaration,
+                observation_opportunity_id: ObservationOpportunityId::new("opportunity-2").unwrap(),
+            },
+        };
+        service
+            .read_authority()
+            .prepare_evidence_transition(&self.token, &delivery, request, NOW)
+            .unwrap()
+            .submit(service.read_authority_handle())
+            .await
+            .unwrap();
+    }
+}
+
+const TENANT_CONTEXTS: [&str; 2] = ["context-review", "context-support"];
+const RESTRICTED_CONTEXT: &str = "context-restricted";
+
+/// Three tenants of one service, each with different evidence in both [`TENANT_CONTEXTS`]. The
+/// second tenant's author is suspended.
+async fn tenants_with_evidence(
+    config: crate::ServiceConfig,
+) -> (
+    PersistedService<InMemoryStore>,
+    InMemoryStore,
+    Vec<OwnTenant>,
+) {
+    let platforms: [Platform; 3] = [
+        ("application-of-tenant-0", 40),
+        ("application-of-tenant-1", 41),
+        ("application-of-tenant-2", 42),
+    ]
+    .map(|(application, seed)| Platform { application, seed });
+    let mut authority = initial_management_authority();
+    let template = authority.approved_packages[0].clone();
+    authority.approved_packages.clear();
+    for (index, platform) in platforms.iter().enumerate() {
+        let mut package = template.clone();
+        let tenant = TenantId::new(format!("tenant-{index}")).unwrap();
+        package.tenant_template.tenant = tenant.clone();
+        package.application_template.owning_tenant = tenant.clone();
+        package.application_template.application =
+            ApplicationId::new(platform.application).unwrap();
+        let credential = format!("credential-{index}");
+        package.application_template.credential_references = BTreeSet::from([
+            ratahq_tenancy::domain::CredentialReference::new(credential.clone()).unwrap(),
+        ]);
+        package.registration.client_id = format!("client-{index}");
+        package.registration.key_id = format!("key-{index}");
+        package.registration.verifying_key = signing_key(platform.seed).verifying_key().to_bytes();
+        package.registration.workload_id = format!("workload-{index}");
+        package.registration.application_id = platform.application.to_owned();
+        package.registration.tenant_id = tenant.as_str().to_owned();
+        package.registration.credential_reference = credential;
+        package.grant.client_id = package.registration.client_id.clone();
+        package.grant.workload_id = package.registration.workload_id.clone();
+        package.grant.application_id = platform.application.to_owned();
+        package.grant.tenant_id = tenant.as_str().to_owned();
+        authority.approved_packages.push(package);
+    }
+    let store = InMemoryStore::new();
+    let mut service = PersistedService::start(config, store.clone())
+        .await
+        .unwrap();
+    service
+        .genesis(
+            plan(),
+            ratahq_tenancy::domain::AttemptId::new(ATTEMPT).unwrap(),
+            ratahq_tenancy::domain::UnixSeconds(NOW),
+        )
+        .await
+        .unwrap();
+    service
+        .commit(|owner| owner.install_initial_management_authority(authority))
+        .await
+        .unwrap();
+    let manager = token(
+        &mut service,
+        MANAGEMENT_CLIENT,
+        MANAGEMENT_KEY,
+        MANAGEMENT_SEED,
+    )
+    .await;
+    set_clock(&mut service);
+    let mut tenants = Vec::new();
+    for (index, platform) in platforms.into_iter().enumerate() {
+        let tenant = TenantId::new(format!("tenant-{index}")).unwrap();
+        service
+            .onboard_workload(
+                &manager,
+                ManagementOnboardingCommand {
+                    idempotency_key: key(&format!("onboard-{index}")),
+                    created_at_unix_seconds: NOW,
+                    application_id: platform.application.to_owned(),
+                },
+                NOW,
+            )
+            .await
+            .unwrap();
+        let token = token(
+            &mut service,
+            &format!("client-{index}"),
+            &format!("key-{index}"),
+            platform.seed,
+        )
+        .await;
+        let mut members = Vec::new();
+        for role in ["author", "target"] {
+            members.push(
+                service
+                    .commit(|owner| {
+                        owner.provision_identity_membership(crate::IdentityMembershipProvisioning {
+                            application: platform.application.to_owned(),
+                            tenant: tenant.as_str().to_owned(),
+                            subject: format!("{role}-{index}"),
+                            participation_epoch: format!("epoch-{role}-{index}"),
+                            account_user: format!("user-{role}-{index}"),
+                        })
+                    })
+                    .await
+                    .unwrap(),
+            );
+        }
+        let [author, target] = [&members[0], &members[1]];
+        service
+            .register_owner_presentation_grant(
+                &token,
+                RegisterOwnerPresentationGrantCommand {
+                    idempotency_key: key(&format!("grant-{index}")),
+                    created_at_unix_seconds: NOW,
+                    owner_presentation_grant_id: format!("{GRANT}-{index}"),
+                    subject: target.handle.clone(),
+                    purpose: ContributionPurpose::StandingEvidence,
+                    recipient: RECIPIENT.to_owned(),
+                    period: ContributionPeriod {
+                        starts_at_unix_seconds: GRANT_PERIOD.0,
+                        ends_at_unix_seconds: GRANT_PERIOD.1,
+                    },
+                    expected_consent_revision: 0,
+                },
+                NOW,
+            )
+            .await
+            .unwrap();
+        let own = OwnTenant {
+            index,
+            platform,
+            token,
+            author: author.handle.clone(),
+            author_membership: author.membership.clone(),
+            target: target.handle.clone(),
+        };
+        let handle = own.handle();
+        for (context_index, context) in TENANT_CONTEXTS.into_iter().enumerate() {
+            // The platform vouches for the author; both report on the target.
+            let platform_reports = 8 + index;
+            for fact in 0..(platform_reports + 6 + context_index) {
+                let (actor, about) = if fact == 0 {
+                    (&handle, &own.author)
+                } else if fact <= platform_reports {
+                    (&handle, &own.target)
+                } else {
+                    (&own.author, &own.target)
+                };
+                own.submit(&service, own.report(context, fact, actor, about))
+                    .await;
+            }
+        }
+        if index == 1 {
+            service
+                .commit(|owner| {
+                    owner.transition_identity_membership(
+                        &author.membership,
+                        ratahq_identity::MembershipTransition::Suspend,
+                        "several-tenants-test",
+                    )
+                })
+                .await
+                .unwrap();
+        }
+        tenants.push(own);
+    }
+    (service, store, tenants)
+}
+
+/// Every view of every tenant's target, in both contexts, in one no evidence is about and in one
+/// that at most holds records no opinion reads.
+async fn opinions_of(
+    service: &PersistedService<InMemoryStore>,
+    tenants: &[OwnTenant],
+) -> Vec<Result<TrustOpinionAnswer, String>> {
+    let mut answers = Vec::new();
+    for context in [
+        TENANT_CONTEXTS[0],
+        "context-unknown",
+        RESTRICTED_CONTEXT,
+        TENANT_CONTEXTS[1],
+    ] {
+        for (index, tenant) in tenants.iter().enumerate() {
+            for viewer in [None, Some(tenant.author.clone())] {
+                let request = TrustOpinionRequest {
+                    subject: tenant.target.clone(),
+                    context_id: ContextId::new(context).unwrap(),
+                    view: if viewer.is_some() {
+                        TrustOpinionView::Personal
+                    } else {
+                        TrustOpinionView::Community
+                    },
+                    viewer,
+                    sources: Vec::new(),
+                    owner_presentation_grant_id: format!("{GRANT}-{index}"),
+                    purpose: ContributionPurpose::StandingEvidence,
+                    recipient: RECIPIENT.to_owned(),
+                    period: ContributionPeriod {
+                        starts_at_unix_seconds: GRANT_PERIOD.0,
+                        ends_at_unix_seconds: GRANT_PERIOD.1,
+                    },
+                    explain: true,
+                };
+                let authority = service.read_authority();
+                answers.push(
+                    match authority.prepare_trust_opinion(&tenant.token, request, NOW) {
+                        Ok(prepared) => authority
+                            .finalize_trust_opinion(prepared.fetch().await, NOW)
+                            .map_err(|error| error.to_string()),
+                        Err(error) => Err(error.to_string()),
+                    },
+                );
+            }
+        }
+    }
+    answers
+}
+
+fn tenants_config(entries: usize) -> crate::ServiceConfig {
+    let mut config = config_with(master_only(master(53)), Vec::new());
+    config.contextual_evidence.trust_area_cache_entries = Some(entries);
+    config
+}
+
+/// What the cache holds never changes an opinion: three tenants get the same answers from an
+/// empty cache, from a full one, and from one too small for their areas.
+#[tokio::test]
+async fn several_tenants_get_equal_opinions_cold_cached_and_after_eviction() {
+    let config = tenants_config;
+    let (service, store, tenants) = tenants_with_evidence(config(2)).await;
+    let cold = opinions_of(&service, &tenants).await;
+    let numbers = cold
+        .iter()
+        .filter(|answer| {
+            answer
+                .as_ref()
+                .is_ok_and(|answer| answer.distinct_dependencies.is_some_and(|count| count > 0))
+        })
+        .count();
+    assert!(numbers >= 6, "{cold:#?}");
+    assert_ne!(cold[0], cold[2], "each tenant has its own evidence");
+    assert_eq!(opinions_of(&service, &tenants).await, cold, "evicted");
+    drop(service);
+
+    let mut service = PersistedService::start(config(8), store).await.unwrap();
+    set_clock(&mut service);
+    assert_eq!(opinions_of(&service, &tenants).await, cold, "restarted");
+    let kept = || service.read_authority().trust_area_keys();
+    let areas = kept();
+    assert_eq!(
+        areas.len(),
+        6,
+        "one area per tenant and context with evidence"
+    );
+    assert_eq!(opinions_of(&service, &tenants).await, cold, "cached");
+    assert_eq!(kept(), areas);
+}
+
+/// The answers without the journal position they were read at.
+fn numbers_of(answers: &[Result<TrustOpinionAnswer, String>]) -> Vec<Result<Value, String>> {
+    let numbers = |answer: &TrustOpinionAnswer| {
+        let mut answer = serde_json::to_value(answer).unwrap();
+        answer.as_object_mut().unwrap().remove("lineage");
+        answer
+    };
+    answers
+        .iter()
+        .map(|answer| answer.as_ref().map(numbers).map_err(String::clone))
+        .collect()
+}
+
+/// One tenant's write, departure or erasure changes that tenant's opinions at once and nobody
+/// else's, whatever was cached before: a service that just started gives the same answers.
+#[tokio::test]
+async fn cached_opinions_follow_a_write_a_departure_and_an_erasure() {
+    let (mut service, store, tenants) = tenants_with_evidence(tenants_config(8)).await;
+    let [review, support] = TENANT_CONTEXTS;
+    let per_context = tenants.len() * 2;
+    let of_tenant = |answers: &[Result<TrustOpinionAnswer, String>], index: usize| {
+        answers
+            .chunks(per_context)
+            .flat_map(|context| context[index * 2..index * 2 + 2].to_vec())
+            .collect::<Vec<_>>()
+    };
+    let mut before = opinions_of(&service, &tenants).await;
+    for (step, changed) in [
+        ("write", Some(0)),
+        ("departure", Some(2)),
+        ("erasure", Some(0)),
+        ("restricted", None),
+    ] {
+        let [first, _, last] = &tenants[..] else {
+            unreachable!()
+        };
+        match step {
+            "write" => {
+                let report = first.report(review, 90, &first.handle(), &first.target);
+                first.submit(&service, report).await;
+            }
+            "departure" => {
+                let left =
+                    ratahq_identity::MembershipId::new(last.author_membership.clone()).unwrap();
+                let stage = ratahq_identity::DepartureStage::Closed;
+                let applied = service.commit(|owner| owner.reapply_departure(&left, stage));
+                assert!(applied.await.unwrap());
+            }
+            "erasure" => {
+                let erased = first.report(support, 3, &first.handle(), &first.target);
+                first.erase(&service, support, 3, &erased).await;
+            }
+            _ => {
+                for tenant in &tenants {
+                    let block = tenant.block(RESTRICTED_CONTEXT);
+                    tenant.submit(&service, block).await;
+                }
+            }
+        }
+        let after = opinions_of(&service, &tenants).await;
+        for index in 0..tenants.len() {
+            let same =
+                numbers_of(&of_tenant(&after, index)) == numbers_of(&of_tenant(&before, index));
+            assert_eq!(same, changed != Some(index), "{step}: tenant {index}");
+        }
+        assert_eq!(
+            opinions_of(&service, &tenants).await,
+            after,
+            "{step}: cached"
+        );
+        let mut fresh = PersistedService::start(tenants_config(1), store.clone())
+            .await
+            .unwrap();
+        set_clock(&mut fresh);
+        assert_eq!(opinions_of(&fresh, &tenants).await, after, "{step}: fresh");
+        before = after;
+    }
+    // Records that no opinion reads change no answer, and their area is not kept.
+    let kept = service.read_authority().trust_area_keys();
+    assert!(!kept.is_empty());
+    assert!(!format!("{kept:?}").contains(RESTRICTED_CONTEXT));
+}

@@ -495,6 +495,10 @@ impl ContextualEvidence {
         self.trust_areas.builds()
     }
 
+    pub(crate) fn trust_area_keys(&self) -> Vec<crate::trust_opinion::AreaKey> {
+        self.trust_areas.cached_keys()
+    }
+
     pub(crate) fn trust_community_runs(&self) -> u64 {
         self.trust_areas.community_runs()
     }

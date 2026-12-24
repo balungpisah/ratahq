@@ -6,10 +6,13 @@
 //!
 //! One [`AreaGraph<Interval64>`] per (tenant, application, context, governance — the release
 //! content digest or the defaults' version id —, decay bucket, tenant evidence journal head, the
-//! latest record expiry reached, the area's sources that are not currently admitted), built once on the trust compute pool with single flight per key, held in a cache
-//! of a configured number of entries ([`DEFAULT_CACHED_AREAS`], least recently used evicted
-//! first). A build runs in its own task: a caller that goes away does not stop it, the result is
-//! cached, and a retry joins it. An entry for a newer (bucket, journal head, expiry) of the same
+//! latest record expiry reached, the area's sources that are not currently admitted), built once on the
+//! trust compute pool with single flight per key, held in a cache of a configured number of
+//! entries ([`DEFAULT_CACHED_AREAS`]). A full cache evicts the least recently used area of the
+//! tenant that holds the most. Only an area with evidence is kept: a context no record is about is
+//! answered from no evidence, without a scan and without an entry. A build runs in its own task: a
+//! caller that goes away does not stop it, the result is cached, and a retry joins it. An entry
+//! for a newer (bucket, journal head, expiry) of the same
 //! scope evicts the older ones; a read older than a cached entry of its scope is computed and answered
 //! without being cached, so an older completion never displaces a newer one.
 //!
@@ -873,16 +876,26 @@ struct Slot {
     last_used: u64,
 }
 
-type SourcesScope = (TenantId, ApplicationId, ContextId);
-
 #[derive(Default)]
 struct CacheState {
     entries: BTreeMap<AreaKey, Slot>,
     tick: u64,
     builds: u64,
-    /// The sources of each served area at the newest journal head seen, so a read checks their
-    /// admission without scanning the cut again.
-    sources: BTreeMap<SourcesScope, (u64, Arc<Vec<MembershipHandle>>)>,
+}
+
+impl CacheState {
+    /// The entry that makes room for another: the least recently used of the tenants that hold
+    /// the most, so one tenant's reads never take the place of a tenant that holds fewer.
+    fn eviction(&self) -> Option<AreaKey> {
+        let mut held: BTreeMap<&TenantId, usize> = BTreeMap::new();
+        for key in self.entries.keys() {
+            *held.entry(&key.scope.tenant).or_insert(0) += 1;
+        }
+        self.entries
+            .iter()
+            .min_by_key(|(key, slot)| (std::cmp::Reverse(held[&key.scope.tenant]), slot.last_used))
+            .map(|(key, _)| key.clone())
+    }
 }
 
 /// The bounded, single-flight cache of area graphs (module docs). Clones share one cache.
@@ -933,10 +946,7 @@ impl TrustAreaCache {
     {
         match self.next(&key) {
             Next::Ready(area) => Ok(area),
-            Next::Uncached => {
-                self.count_build();
-                build().await
-            }
+            Next::Uncached => self.build_uncached(build).await,
             Next::Start(id, sender, receiver) => {
                 self.count_build();
                 let work = build();
@@ -952,6 +962,15 @@ impl TrustAreaCache {
             }
             Next::Wait(id, receiver) => self.wait(&key, id, receiver).await,
         }
+    }
+
+    /// Runs `build` without keeping its result.
+    pub(crate) async fn build_uncached<Fut>(&self, build: impl FnOnce() -> Fut) -> BuildOutcome
+    where
+        Fut: Future<Output = BuildOutcome>,
+    {
+        self.count_build();
+        build().await
     }
 
     fn next(&self, key: &AreaKey) -> Next {
@@ -987,15 +1006,10 @@ impl TrustAreaCache {
             },
         );
         while state.entries.len() > self.capacity {
-            let Some(oldest) = state
-                .entries
-                .iter()
-                .min_by_key(|(_, slot)| slot.last_used)
-                .map(|(key, _)| key.clone())
-            else {
+            let Some(evicted) = state.eviction() else {
                 break;
             };
-            state.entries.remove(&oldest);
+            state.entries.remove(&evicted);
         }
         Next::Start(tick, sender, receiver)
     }
@@ -1057,36 +1071,6 @@ impl TrustAreaCache {
         let gate = Arc::clone(lock(&self.cut_gates).entry(tenant.clone()).or_default());
         let _serial = gate.lock().await;
         open().await
-    }
-
-    /// The sources kept for `scope` at `head`.
-    pub(crate) fn sources(
-        &self,
-        scope: &SourcesScope,
-        head: u64,
-    ) -> Option<Arc<Vec<MembershipHandle>>> {
-        let state = lock(&self.state);
-        state
-            .sources
-            .get(scope)
-            .filter(|(kept, _)| *kept == head)
-            .map(|(_, sources)| Arc::clone(sources))
-    }
-
-    /// Keeps `sources` of `scope` at `head` unless those of a newer head are kept.
-    pub(crate) fn keep_sources(
-        &self,
-        scope: SourcesScope,
-        head: u64,
-        sources: Arc<Vec<MembershipHandle>>,
-    ) {
-        let mut state = lock(&self.state);
-        match state.sources.get(&scope) {
-            Some((kept, _)) if *kept > head => {}
-            _ => {
-                state.sources.insert(scope, (head, sources));
-            }
-        }
     }
 
     /// Builds started since the cache was created.

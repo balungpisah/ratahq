@@ -120,7 +120,10 @@
 //! distinct inputs give distinct messages. The mapping stays inside this module and its callers
 //! in the service; answers and explanations carry only the public handles ([`MemberIds`]).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use ratahq_engine::{
     Rational, SubjectId,
@@ -505,24 +508,51 @@ impl<'a> Verifier<'a> {
     }
 }
 
-/// The distinct actors of the Active input records of `application` in `context`: the members
-/// whose current admission decides which records a graph may read.
-pub(crate) fn area_sources(
-    records: &[DerivationLedgerRecord],
-    application: &ApplicationId,
-    context: &ContextId,
-) -> Vec<MembershipHandle> {
-    let sources: BTreeSet<&MembershipHandle> = records
-        .iter()
-        .filter(|record| {
-            record.status == LifecycleStatus::Active
-                && record.record.envelope().application_id == *application
-                && input_subject(&record.record).is_some()
-                && in_context(&record.record, context)
-        })
-        .map(|record| &record.record.envelope().actor_handle)
-        .collect();
-    sources.into_iter().cloned().collect()
+/// Who wrote the records of one tenant's areas, built once per cut: the members whose current
+/// admission decides which records a graph may read.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct AreaIndex {
+    /// The distinct actors of the Active input records of each area. An area with no entry has
+    /// no evidence, so nothing is kept for a context a caller merely names.
+    areas: BTreeMap<(ApplicationId, ContextId), Arc<Vec<MembershipHandle>>>,
+}
+
+impl AreaIndex {
+    pub(crate) fn of(records: &[DerivationLedgerRecord]) -> Self {
+        let mut areas: BTreeMap<_, BTreeSet<&MembershipHandle>> = BTreeMap::new();
+        for record in records {
+            if input_subject(&record.record).is_none() {
+                continue;
+            }
+            let envelope = record.record.envelope();
+            for reference in &envelope.contexts {
+                let sources = areas
+                    .entry((
+                        envelope.application_id.clone(),
+                        reference.context_id.clone(),
+                    ))
+                    .or_default();
+                if record.status == LifecycleStatus::Active {
+                    sources.insert(&envelope.actor_handle);
+                }
+            }
+        }
+        Self {
+            areas: areas
+                .into_iter()
+                .map(|(area, sources)| (area, Arc::new(sources.into_iter().cloned().collect())))
+                .collect(),
+        }
+    }
+
+    /// The sources of one area, `None` when no record of an input kind is about it.
+    pub(crate) fn sources(
+        &self,
+        application: &ApplicationId,
+        context: &ContextId,
+    ) -> Option<&Arc<Vec<MembershipHandle>>> {
+        self.areas.get(&(application.clone(), context.clone()))
+    }
 }
 
 /// Cross-application portable evidence source authorized for the target subject.
