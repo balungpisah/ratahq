@@ -37,7 +37,15 @@ impl IdentityRegister {
     /// Only completion of recovery keeps an empty set. A first enrolment
     /// has no set, and a pending removal still has a credential.
     pub fn replacement_after_recovery(&self, cap: &SubjectCapability) -> bool {
-        self.is_ratahq_core_session(cap)
+        self.is_ratahq_core_session(cap) && self.awaits_replacement(cap)
+    }
+
+    pub(super) fn awaits_replacement(&self, cap: &SubjectCapability) -> bool {
+        cap.class == SubjectSessionClass::Ordinary
+            && cap
+                .relation
+                .as_ref()
+                .is_some_and(|relation| self.is_ratahq_application(&relation.application))
             && self
                 .passkeys
                 .get(&cap.subject)
@@ -137,6 +145,9 @@ impl IdentityRegister {
         action: StepUpAction,
         now: u64,
     ) -> Result<(), IdentityError> {
+        if self.awaits_replacement(cap) {
+            self.require_core_session(cap, action.as_token())?;
+        }
         match action {
             StepUpAction::Leave
             | StepUpAction::Link
@@ -902,6 +913,98 @@ mod tests {
             Ok(1)
         );
         assert_eq!(numbers(&register, NOW), [1]);
+    }
+
+    #[test]
+    fn recovery_rule_requires_a_core_session_and_fresh_core_login() {
+        use crate::provider_verify::test_tokens as tokens;
+        let mut register = recovery_with_passkeys();
+        let alice = subject("alice");
+        register
+            .complete_recovery(&adjudicator(), &alice, AFTER_QUARANTINE)
+            .unwrap();
+        let mut route = route_config(APP_A, "application");
+        route.client_id = "application-client".to_owned();
+        route.keys = vec![tokens::ed_pinned("application-key", 22)];
+        register
+            .register_provider_route(&policy(), &tenant_one(), route)
+            .unwrap();
+        let login = |register: &IdentityRegister| {
+            let mut claims = tokens::claims("sub-other");
+            claims["aud"] = serde_json::json!("application-client");
+            register
+                .verify_provider_login(
+                    &application(APP_A),
+                    &ProviderRouteId::new("application").unwrap(),
+                    &tokens::ed_token(&tokens::ed_header("application-key"), &claims, 22),
+                    &login_expectation(),
+                )
+                .unwrap()
+        };
+        let link = alice_stepped_up(&register, StepUpAction::Link);
+        let other = login(&register);
+        register
+            .link_binding_from_login(&link, &alice, other, NOW)
+            .unwrap();
+        let before = register.register.clone();
+        let session = || {
+            register
+                .login_session_capability(login(&register), NOW)
+                .unwrap()
+        };
+        assert!(!register.is_ratahq_core_session(&session()));
+        for action in [
+            StepUpAction::Leave,
+            StepUpAction::Link,
+            StepUpAction::Unlink,
+            StepUpAction::RecoveryCodes,
+            StepUpAction::CreateGrant,
+            StepUpAction::AddPasskey,
+            StepUpAction::CancelPasskeyRemoval,
+        ] {
+            assert!(matches!(
+                register.check_sign_in_confirms(&session(), action, NOW),
+                Err(IdentityError::SubjectMismatch { .. })
+            ));
+            assert!(!register.step_up_counts(
+                &session(),
+                StepUp {
+                    action,
+                    authenticated_at: NOW,
+                    passkey: None
+                },
+                NOW
+            ));
+            assert!(
+                register
+                    .step_up(session(), login(&register), action, STEP_UP_STARTED, NOW)
+                    .is_err()
+            );
+            assert!(
+                register
+                    .step_up(
+                        session(),
+                        fresh_login(&register, APP_A, "sub-alice"),
+                        action,
+                        STEP_UP_STARTED,
+                        NOW
+                    )
+                    .is_err()
+            );
+            assert!(
+                register
+                    .step_up(
+                        alice_cap(&register),
+                        login(&register),
+                        action,
+                        STEP_UP_STARTED,
+                        NOW
+                    )
+                    .is_err()
+            );
+            alice_stepped_up(&register, action);
+        }
+        assert_whole_state_eq(&before, &register);
     }
 
     #[test]
