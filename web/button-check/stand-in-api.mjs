@@ -20,6 +20,7 @@ export function createStandInApi(contract, meStatic) {
     client: { client_epoch: 4, key_epoch: 7, grant_epoch: 5, enabled: true },
     renewed: false,
     application: "active",
+    applicationVersion: 0,
     session: null,
     passkeys: [],
     confirming: null,
@@ -158,6 +159,7 @@ export function createStandInApi(contract, meStatic) {
           key_id: "key-one",
           registration_status: "approved",
           application_state: state.application,
+          application_lifecycle_version: String(state.applicationVersion),
           access_ends_at_unix_seconds: now() + (state.renewed ? 365 : 30) * 24 * 60 * 60,
           renewal_due:
             !state.renewed && state.client.enabled && state.application === "active",
@@ -187,6 +189,7 @@ export function createStandInApi(contract, meStatic) {
         return problem(409, "application-lifecycle-conflict", `the application is ${next}`);
       }
       state.application = next;
+      state.applicationVersion += 1;
       const reply = contract.fixture("application-lifecycle-operation-response");
       Object.assign(reply.result, { application_id: params.application_id, state: next });
       return reply;
