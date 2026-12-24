@@ -346,6 +346,12 @@ impl IdentityRegister {
                     "{CLAIMED_ROLE_PREFIX}{now}.{ceremony_id}"
                 ))?;
                 let next_epoch = checked_advance(target.membership_epoch, "membership-epoch")?;
+                working.end_recovery_through(
+                    &cap.role,
+                    &target.subject,
+                    target_membership_id,
+                    "membership-claimed",
+                )?;
                 working.require_sequence_headroom(1)?;
 
                 let old_pair = pair_key(&target.subject, &target.application);
@@ -1448,6 +1454,59 @@ mod tests {
             .unwrap();
         h.claim_unclaimed_membership(&cap, target, "ceremony-001", now)
             .unwrap();
+    }
+
+    /// Whoever signs in to APP_A with `sub`, stepped up for `action`.
+    fn stepped(
+        h: &RegisterHarness,
+        sub: &str,
+        action: crate::subject::StepUpAction,
+    ) -> SubjectCapability {
+        let cap = h
+            .login_session_capability(fresh_login(h, APP_A, sub), tokens::NOW)
+            .unwrap();
+        h.step_up(
+            cap,
+            fresh_login(h, APP_A, sub),
+            action,
+            STEP_UP_STARTED,
+            tokens::NOW,
+        )
+        .unwrap()
+    }
+
+    fn enrol_codes(h: &mut RegisterHarness, sub: &str, seed: u8) -> Vec<String> {
+        let cap = stepped(h, sub, crate::subject::StepUpAction::RecoveryCodes);
+        let material = codes(seed);
+        h.enroll_recovery_codes(&cap, &material, tokens::NOW)
+            .unwrap();
+        material.expose_once()
+    }
+
+    #[test]
+    fn a_claim_settles_the_earlier_holders_recovery() {
+        for contested in [false, true] {
+            let (mut h, declared) = with_declared();
+            core_member(&mut h, "alice", "sub-alice");
+            let holder = h.membership(&declared).unwrap().subject.clone();
+            let control = h.person(&holder).unwrap().control;
+            let shown = enrol_codes(&mut h, "sub-declared", 23);
+            h.begin_recovery_with_code(&shown[0], tokens::NOW).unwrap();
+            if contested {
+                let cap = h
+                    .login_session_capability(fresh_login(&h, APP_A, "sub-declared"), tokens::NOW)
+                    .unwrap();
+                h.contest_recovery(&cap, tokens::NOW).unwrap();
+            }
+            claim(&mut h, "sub-alice", &declared, tokens::NOW);
+            let restarted = rows_roundtrip(&h);
+            assert!(!restarted.recovery_attempts.contains_key(&holder));
+            assert_eq!(restarted.person(&holder).unwrap().control, control);
+            assert_eq!(
+                restarted.membership(&declared).unwrap().subject,
+                subject("alice")
+            );
+        }
     }
 
     fn merge_into(

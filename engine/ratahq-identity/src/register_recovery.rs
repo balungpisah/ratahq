@@ -668,6 +668,50 @@ impl IdentityRegister {
         Ok(())
     }
 
+    /// End the attempt of `subject` that began through `membership`, because that membership is
+    /// about to change its owner. The person returns to the control held before the attempt, as
+    /// after a contest: without the attempt nobody could complete or contest it, and a recovery
+    /// they began for this membership must not hold their other ones.
+    pub(super) fn end_recovery_through(
+        &mut self,
+        cap: &RoleCapability,
+        subject: &SubjectId,
+        membership: &MembershipId,
+        reason_class: &str,
+    ) -> Result<(), IdentityError> {
+        let Some(attempt) = self
+            .recovery_attempts
+            .get(subject)
+            .filter(|attempt| &attempt.membership == membership)
+            .cloned()
+        else {
+            return Ok(());
+        };
+        self.recovery_attempts.remove(subject);
+        if attempt.contested_at.is_some() {
+            return Ok(());
+        }
+        self.require_sequence_headroom(1)?;
+        let person = self.person_mut(subject)?;
+        let person_epoch = checked_advance(person.person_epoch, "person-epoch")?;
+        person.control = attempt.prior_control;
+        person.person_epoch = person_epoch;
+        self.append(
+            cap,
+            IdentityEventKind::PersonControlChanged {
+                before: "recovery-held".to_owned(),
+                after: attempt.prior_control.as_token().to_owned(),
+            },
+            EventRefs {
+                subject: Some(subject.clone()),
+                person_epoch: Some(person_epoch),
+                ..EventRefs::default()
+            },
+            reason_class,
+            DependencyFence::EXHAUSTIVE,
+        )
+    }
+
     /// Install (or replace) one membership's recovery-code set and its lookups.
     fn install_recovery_codes(&mut self, set: crate::recovery::RecoveryCodeSet) {
         if let Some(replaced) = self.recovery_codes.remove(&set.membership) {
