@@ -342,7 +342,16 @@ impl IdentityRegister {
                 return refused(PasskeyRefusal::Name);
             }
             let user_handle = hex::encode(new.user_handle());
-            let replaces_after_recovery = set.is_some_and(|set| set.passkeys.is_empty());
+            // The confirming key may be retired before a later split.
+            // Carry its recovery origin along the chain of devices.
+            let replaces_after_recovery = set.is_some_and(|set| {
+                set.passkeys.is_empty()
+                    || cap
+                        .step_up
+                        .passkey()
+                        .and_then(|ordinal| set.passkeys.get(&ordinal))
+                        .is_some_and(|key| key.replaces_after_recovery)
+            });
             let mut set = set.cloned().unwrap_or_else(|| PasskeySet {
                 user_handle: user_handle.clone(),
                 next_ordinal: 1,
@@ -673,8 +682,20 @@ mod tests {
         action: StepUpAction,
         now: u64,
     ) -> Result<SubjectCapability, IdentityError> {
+        confirm_through(register, "sub-alice", device, action, now)
+    }
+
+    fn confirm_through(
+        register: &mut RegisterHarness,
+        sub: &str,
+        device: &mut SoftwarePasskey,
+        action: StepUpAction,
+        now: u64,
+    ) -> Result<SubjectCapability, IdentityError> {
         let site = PasskeySite::new(ORIGIN).unwrap();
-        let cap = alice_cap(register);
+        let cap = register
+            .login_session_capability(fresh_login(register, APP_A, sub), NOW)
+            .unwrap();
         let offered = register.passkeys_for(&cap, action, now)?;
         let (options, pending) = site.start_use(&offered).unwrap();
         let answer = device.get(&options);
@@ -1115,19 +1136,27 @@ mod tests {
     }
 
     fn merge_with_rebound_login(register: &mut RegisterHarness) -> SplitAuthorization {
+        merge_rebinding(register, "bob", "sub-bob")
+    }
+
+    fn merge_rebinding(
+        register: &mut RegisterHarness,
+        person: &str,
+        sub: &str,
+    ) -> SplitAuthorization {
         let alice = subject("alice");
-        let bob = subject("bob");
+        let duplicate = subject(person);
         let login = |register: &IdentityRegister| {
             register
-                .login_session_capability(fresh_login(register, APP_A, "sub-bob"), NOW)
+                .login_session_capability(fresh_login(register, APP_A, sub), NOW)
                 .unwrap()
         };
         let original = login(register).binding().unwrap().clone();
         register
             .open_resolution_case(
                 &adjudicator(),
-                &bob,
-                case("merge-case"),
+                &duplicate,
+                case(&format!("merge-{person}")),
                 DuplicateRiskDecision::SuspectedDuplicate,
                 "review",
             )
@@ -1136,9 +1165,9 @@ mod tests {
             .merge_persons(
                 &adjudicator(),
                 MergeAuthorization {
-                    case: case("merge-case"),
+                    case: case(&format!("merge-{person}")),
                     continuing: alice.clone(),
-                    duplicate: bob.clone(),
+                    duplicate,
                     rebind: BTreeSet::from([original]),
                 },
             )
@@ -1157,9 +1186,98 @@ mod tests {
             })
             .collect();
         SplitAuthorization {
-            case: case("split-case"),
+            case: case(&format!("split-{person}")),
             merge_case: merge.case,
             assignments,
+        }
+    }
+
+    #[test]
+    fn replacement_chain_survives_device_changes_and_splits() {
+        for next_login in ["sub-bob", "sub-carol", "sub-alice"] {
+            let mut register = recovery_with_passkeys();
+            let alice = subject("alice");
+            register
+                .complete_recovery(&adjudicator(), &alice, AFTER_QUARANTINE)
+                .unwrap();
+            let mut splits = vec![merge_with_rebound_login(&mut register)];
+            if next_login == "sub-carol" {
+                login_settled(&mut register, "carol", next_login);
+                splits.push(merge_rebinding(&mut register, "carol", next_login));
+            }
+            let login = || fresh_login(&register, APP_A, "sub-bob");
+            let session = register.login_session_capability(login(), NOW).unwrap();
+            let cap = register
+                .step_up(
+                    session,
+                    login(),
+                    StepUpAction::AddPasskey,
+                    STEP_UP_STARTED,
+                    NOW,
+                )
+                .unwrap();
+            let mut old = device(3);
+            let mut new = device(4);
+            let original = register
+                .add_passkey(&cap, &new_passkey(&mut old, HANDLE), "original", NOW)
+                .unwrap();
+            register.register = rows_roundtrip(&register);
+            let add = confirm_through(
+                &mut register,
+                next_login,
+                &mut old,
+                StepUpAction::AddPasskey,
+                NOW,
+            )
+            .unwrap();
+            let next = register
+                .add_passkey(&add, &new_passkey(&mut new, HANDLE), "next", NOW)
+                .unwrap();
+            let remove = confirm_through(
+                &mut register,
+                next_login,
+                &mut new,
+                StepUpAction::RemovePasskey,
+                SETTLED,
+            )
+            .unwrap();
+            let at = register
+                .request_passkey_removal(&remove, original, SETTLED)
+                .unwrap()
+                .effective_at;
+            assert_eq!(numbers(&register, at), [next]);
+            for listed in [false, true] {
+                let mut restored = rows_roundtrip(&register);
+                for (index, split) in splits.iter().enumerate() {
+                    if listed {
+                        restored
+                            .end_listed_split_access(&policy(), &split.merge_case, at)
+                            .unwrap();
+                    } else {
+                        restored
+                            .split_merge_at(&adjudicator(), split.clone(), at, None)
+                            .unwrap();
+                    }
+                    restored = rows_roundtrip(&restored);
+                    let add = alice_stepped_up(&restored, StepUpAction::AddPasskey);
+                    if next_login == "sub-alice" || index + 1 < splits.len() {
+                        assert!(!restored.replacement_after_recovery(&add));
+                        assert!(restored.passkey_addition(&add, NOW).is_err());
+                        assert_eq!(restored.subject_passkeys(&add, at).unwrap()[0].0, next);
+                    } else {
+                        assert!(restored.replacement_after_recovery(&add));
+                        assert_eq!(
+                            restored.add_passkey(
+                                &add,
+                                &new_passkey(&mut device(5), HANDLE),
+                                "replacement",
+                                NOW
+                            ),
+                            Ok(next + 1)
+                        );
+                    }
+                }
+            }
         }
     }
 

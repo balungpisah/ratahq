@@ -59,7 +59,7 @@ pub struct PasskeyRemoval {
 pub struct PasskeyRecord {
     /// The provider binding of the session that registered this credential.
     pub added_through: crate::domain::BindingId,
-    /// This registration used the replacement allowed by recovery.
+    /// This key was the replacement after recovery or descends from it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub replaces_after_recovery: bool,
     pub key: StoredPasskey,
