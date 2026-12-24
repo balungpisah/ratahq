@@ -2170,11 +2170,12 @@ async fn split_ends_moved_access<S: ratahq_store::Store + Clone>(store: S, recov
     assert!(service.subject_session(&session, NOW).await.is_err());
 }
 
-#[tokio::test]
-async fn a_split_dates_an_old_merge_by_its_approved_proposal() {
+/// The rows of an earlier version, which recorded none of this, are split after a restart. The
+/// approved proposal alone tells when the merge was.
+async fn split_dates_an_old_merge<S: ratahq_store::Store + Clone>(store: S) {
     use ratahq_identity::{BindingState, MembershipState, StepUpAction};
 
-    let mut service = two_adjudicators(InMemoryStore::new()).await;
+    let mut service = two_adjudicators(store.clone()).await;
     let first = token(&mut service, FIRST).await;
     let second = token(&mut service, SECOND).await;
     let moved = signed_up_ready(&mut service, &first).await;
@@ -2199,8 +2200,15 @@ async fn a_split_dates_an_old_merge_by_its_approved_proposal() {
         })
         .await
         .unwrap();
-    split_moved(&mut service, &first, &second, &record).await;
+    drop(service);
 
+    let mut service = two_adjudicators(store.clone()).await;
+    let first = token(&mut service, FIRST).await;
+    let second = token(&mut service, SECOND).await;
+    split_moved(&mut service, &first, &second, &record).await;
+    drop(service);
+
+    let service = two_adjudicators(store).await;
     let identity = service.service().identity();
     let state = |membership| identity.membership(membership).unwrap().state;
     assert_eq!(state(&kept), MembershipState::Active);
@@ -2216,6 +2224,11 @@ async fn a_split_dates_an_old_merge_by_its_approved_proposal() {
             .is_some()
     );
     assert!(signed_in(identity, "sub-bob").is_err());
+}
+
+#[tokio::test]
+async fn a_split_dates_an_old_merge_by_its_approved_proposal() {
+    split_dates_an_old_merge(InMemoryStore::new()).await;
 }
 
 #[tokio::test]
@@ -2237,21 +2250,27 @@ async fn a_split_ends_moved_access_across_a_postgres_restart() {
         return;
     };
     let admin = sqlx::PgPool::connect(&url).await.unwrap();
-    let schema = format!("split_{}", std::process::id());
-    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-        .execute(&admin)
-        .await
-        .unwrap();
-    let options = url
-        .parse::<sqlx::postgres::PgConnectOptions>()
-        .unwrap()
-        .options([("search_path", schema.as_str())]);
-    let store = ratahq_store_postgres::PostgresStore::connect_with_options(options)
-        .await
-        .unwrap();
-    split_ends_moved_access(store, false).await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
-        .await
-        .unwrap();
+    for (name, old) in [("split", false), ("split_old", true)] {
+        let schema = format!("{name}_{}", std::process::id());
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+            .execute(&admin)
+            .await
+            .unwrap();
+        let options = url
+            .parse::<sqlx::postgres::PgConnectOptions>()
+            .unwrap()
+            .options([("search_path", schema.as_str())]);
+        let store = ratahq_store_postgres::PostgresStore::connect_with_options(options)
+            .await
+            .unwrap();
+        if old {
+            split_dates_an_old_merge(store).await;
+        } else {
+            split_ends_moved_access(store, false).await;
+        }
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+            .execute(&admin)
+            .await
+            .unwrap();
+    }
 }
