@@ -922,6 +922,129 @@ mod tests {
     }
 
     #[test]
+    fn splitting_the_first_of_two_merges_ends_a_sign_in_the_second_moved_on() {
+        // With and without what the register records about a merge and its sign-ins today.
+        for recorded in [true, false] {
+            let mut register = core_register();
+            login_settled(&mut register, "carol", "sub-carol");
+            let binding = |register: &IdentityRegister, sub: &str| {
+                register
+                    .login_session_capability(fresh_login(register, APP_A, sub), NOW)
+                    .map(|cap| cap.binding().unwrap().clone())
+            };
+            let mut merge = |name: &str, continuing: &str, duplicate: &str| {
+                register
+                    .open_resolution_case(
+                        &adjudicator(),
+                        &subject(duplicate),
+                        case(name),
+                        DuplicateRiskDecision::SuspectedDuplicate,
+                        "review",
+                    )
+                    .unwrap();
+                let moved = binding(&register, "sub-bob").unwrap();
+                register
+                    .merge_persons(
+                        &adjudicator(),
+                        MergeAuthorization {
+                            case: case(name),
+                            continuing: subject(continuing),
+                            duplicate: subject(duplicate),
+                            rebind: BTreeSet::from([moved]),
+                        },
+                    )
+                    .unwrap()
+            };
+            let first = merge("case-first", "alice", "bob");
+            merge("case-second", "carol", "alice");
+            let twice = binding(&register, "sub-bob").unwrap();
+            let own = binding(&register, "sub-carol").unwrap();
+            let cap = register
+                .step_up(
+                    register
+                        .login_session_capability(fresh_login(&register, APP_A, "sub-bob"), NOW)
+                        .unwrap(),
+                    fresh_login(&register, APP_A, "sub-bob"),
+                    StepUpAction::AddPasskey,
+                    STEP_UP_STARTED,
+                    NOW,
+                )
+                .unwrap();
+            let carol = subject("carol");
+            assert_eq!(cap.subject(), &carol);
+            let mut phone = device(1);
+            register
+                .add_passkey_when(true, &cap, &new_passkey(&mut phone, HANDLE), "phone", NOW)
+                .unwrap();
+            if !recorded {
+                register.test_forget_added_through();
+            }
+
+            let split = SplitAuthorization {
+                case: case("case-split"),
+                merge_case: first.case,
+                assignments: first
+                    .memberships
+                    .into_iter()
+                    .map(|entry| {
+                        let subject = entry.origin_subject;
+                        let assignment = if subject.as_str() == "alice" {
+                            SplitAssignment::RemainsWith { subject }
+                        } else {
+                            SplitAssignment::AssignTo { subject }
+                        };
+                        (entry.origin_membership, assignment)
+                    })
+                    .collect(),
+            };
+            let ended = |register: &IdentityRegister| {
+                let register = rows_roundtrip(register);
+                assert_eq!(
+                    register.binding(&twice).unwrap().state,
+                    BindingState::Revoked
+                );
+                assert!(binding(&register, "sub-bob").is_err());
+                assert!(!register.passkeys.contains_key(&carol));
+                assert!(
+                    register
+                        .indexes
+                        .passkey_holder(&phone.credential_id())
+                        .is_none()
+                );
+                // Carol's own sign-in stays.
+                assert_eq!(binding(&register, "sub-carol").as_ref(), Ok(&own));
+                register
+            };
+            let mut once = rows_roundtrip(&register);
+            once.split_merge(&adjudicator(), split.clone()).unwrap();
+            ended(&once);
+
+            // The later merge still stands when the listed split is replayed and repeated.
+            let mut listed = rows_roundtrip(&register);
+            listed
+                .end_listed_split_access(&policy(), &split.merge_case, NOW, &BTreeMap::new())
+                .unwrap();
+            let mut listed = ended(&listed);
+            listed
+                .split_merge_at(
+                    &adjudicator(),
+                    split,
+                    NOW,
+                    Some(&BTreeMap::new()),
+                    &BTreeMap::new(),
+                )
+                .unwrap();
+            assert_eq!(
+                ended(&listed)
+                    .person(&subject("bob"))
+                    .unwrap()
+                    .disposition(),
+                &crate::person::PersonDisposition::Canonical
+            );
+        }
+    }
+
+    #[test]
     fn a_duplicate_person_with_passkeys_is_not_merged() {
         let mut register = core_register();
         first(&mut register, &mut device(1));
