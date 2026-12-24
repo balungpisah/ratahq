@@ -2177,7 +2177,7 @@ async fn an_application_suspended_while_the_write_waits_refuses_it() {
         CONSUMER_APPLICATION,
         TransitionKind::Erasure,
         "erase-waits",
-        &one,
+        &fixture.members[2],
         stored.record.clone(),
         &stored.content_digest,
         &key("erase-waits"),
