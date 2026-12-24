@@ -143,6 +143,7 @@ business_event_kinds! {
     IdentityInvitationIssued => "identity-invitation-issued",
     MembershipEnrolled => "membership-enrolled",
     SubjectLeft => "subject-left",
+    SubjectLeaveCancelled => "subject-leave-cancelled",
     SubjectBindingLinked => "subject-binding-linked",
     SubjectBindingUnlinked => "subject-binding-unlinked",
     SubjectRecoveryCodesEnrolled => "subject-recovery-codes-enrolled",

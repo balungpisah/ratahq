@@ -35,7 +35,7 @@ use std::{
 
 use ratahq_canonical::{encode_hex, signing_message};
 use ratahq_engine::{OperatorPrincipal, SubjectId};
-use ratahq_identity::domain::MembershipId;
+use ratahq_identity::domain::ResolutionCaseId;
 use ratahq_identity::{
     DepartureStage, IdentityRegister, MembershipRecord, MergeMembershipOutcome, MergeRecord,
     MergedMembership, SplitDepartureEvidence,
@@ -49,7 +49,7 @@ use crate::{
     authority_integrity::RemovalsKey, error::ServiceError, evidence_persistence::StoredErasure,
 };
 
-pub const REMOVALS_LIST_SCHEMA: &str = "ratahq-removals-list/5";
+pub const REMOVALS_LIST_SCHEMA: &str = "ratahq-removals-list/6";
 const HEADER_DOMAIN: &str = "ratahq:removals-list:header:v1";
 const LINE_DOMAIN: &str = "ratahq:removals-list:line:v1";
 const PERSON_DOMAIN: &str = "ratahq:removals-list:person:v1";
@@ -93,6 +93,9 @@ struct Line {
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub(crate) enum Removal {
     Departure {
+        leave: String,
+        starter: Option<ratahq_identity::domain::BindingId>,
+        notified: bool,
         /// The membership that was left.
         membership: ListedMembership,
         /// The memberships that were the same relation before it.
@@ -101,9 +104,17 @@ pub(crate) enum Removal {
         /// True only when this closure completed a leave replayed from the list.
         /// The earlier entries supply all evidence of who left.
         replayed_close: bool,
+        /// The splits decided, or listed and still to be repeated, when this open leave was
+        /// listed. None of them ends the sign-in it was begun with, so no repetition of them
+        /// may cancel it. Empty for a closure, which nothing cancels, and where that sign-in
+        /// is not known.
+        after_splits: BTreeSet<String>,
     },
     Split {
         merge: String,
+        cancelled: BTreeSet<String>,
+        /// The open leaves this split found and let stand.
+        kept: BTreeSet<String>,
     },
     Erasure {
         tenant_id: TenantId,
@@ -133,8 +144,8 @@ pub(crate) struct ListedMembership {
 /// What makes two entries the same removal.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 enum RemovalId {
-    Departure(String, DepartureStage),
-    Split(String),
+    Departure(String, String, DepartureStage),
+    Split(String, BTreeSet<String>, BTreeSet<String>),
     Erasure(TenantId, String),
 }
 
@@ -142,9 +153,16 @@ impl Removal {
     fn id(&self) -> RemovalId {
         match self {
             Self::Departure {
-                membership, stage, ..
-            } => RemovalId::Departure(membership.membership_id.clone(), *stage),
-            Self::Split { merge } => RemovalId::Split(merge.clone()),
+                leave,
+                membership,
+                stage,
+                ..
+            } => RemovalId::Departure(leave.clone(), membership.membership_id.clone(), *stage),
+            Self::Split {
+                merge,
+                cancelled,
+                kept,
+            } => RemovalId::Split(merge.clone(), cancelled.clone(), kept.clone()),
             Self::Erasure {
                 tenant_id,
                 transition,
@@ -154,8 +172,8 @@ impl Removal {
 }
 
 /// Rebuilt at settlement from authenticated entries for outstanding repairs.
-/// Keyed by merge id and then by the original relation.
-pub(crate) type SplitDepartures = BTreeMap<String, BTreeMap<MembershipId, SplitDepartureEvidence>>;
+/// Keyed by merge id.
+pub(crate) type SplitDepartures = BTreeMap<String, SplitDepartureEvidence>;
 
 /// The open list. Appends are serialized here and, between processes, by a lock on the file.
 #[derive(Debug)]
@@ -285,12 +303,6 @@ impl RemovalsList {
         self.state().next_sequence - 1
     }
 
-    pub(crate) fn lists_split(&self, merge: &str) -> bool {
-        self.state()
-            .known
-            .contains(&RemovalId::Split(merge.to_owned()))
-    }
-
     pub(crate) fn lists_erasure(&self, tenant: &TenantId, transition_id: &str) -> bool {
         self.state().known.contains(&RemovalId::Erasure(
             tenant.clone(),
@@ -305,8 +317,17 @@ impl RemovalsList {
         membership: &MembershipRecord,
         stage: DepartureStage,
         listed_leave: bool,
-    ) -> Removal {
-        Removal::Departure {
+        merged_at: &BTreeMap<ResolutionCaseId, u64>,
+    ) -> Result<Removal, ServiceError> {
+        let id = membership
+            .departure_id()
+            .ok_or_else(|| ServiceError::RemovalsRefused {
+                detail: "missing departure identity".to_owned(),
+            })?;
+        Ok(Removal::Departure {
+            leave: id.to_owned(),
+            starter: membership.departure_starter().cloned(),
+            notified: membership.departure_notified(),
             membership: self.listed(membership),
             earlier: register
                 .departure_origins(&membership.membership_id)
@@ -323,6 +344,20 @@ impl RemovalsList {
             replayed_close: stage == DepartureStage::Closed
                 && listed_leave
                 && membership.departure_was_replayed(),
+            after_splits: register
+                .splits_clear_of(membership, merged_at)
+                .into_iter()
+                .map(|merge| self.merge_tag(merge))
+                .collect(),
+        })
+    }
+
+    /// The entry of the split of `merge`.
+    pub(crate) fn split(&self, merge: &MergeRecord) -> Removal {
+        Removal::Split {
+            merge: self.merge_tag(merge),
+            cancelled: merge.cancelled_leaves.keys().cloned().collect(),
+            kept: merge.kept_leaves.clone(),
         }
     }
 
@@ -373,12 +408,23 @@ impl RemovalsList {
         )))
     }
 
+    /// Record what one listed leave says about the relation of `entry`: whom it names, or that
+    /// it names nobody.
     pub(crate) fn record_split_departure(
         &mut self,
         merge: &MergeRecord,
         entry: &MergedMembership,
+        leave: &str,
+        earlier: &[EarlierMembership],
         applicable: &[&ListedMembership],
     ) {
+        // While the merge stood, both people used the same memberships.
+        let tag = self.merge_tag(merge);
+        let stood = earlier.iter().any(|origin| origin.through.contains(&tag));
+        let own = self
+            .split_departures
+            .get(&merge.merge_id)
+            .is_some_and(|evidence| evidence.own.contains(leave));
         // The disputed rows identify the relation, never who
         // left after the repair. Look for independent evidence
         // anywhere along the applicable chain, including rows
@@ -396,20 +442,34 @@ impl RemovalsList {
                     MergeMembershipOutcome::RemainedCurrent => false,
                 }
         });
-        let owners = self.split_departure_owners(
-            witnesses,
-            entry.application.as_str(),
-            &merge.continuing,
-            &entry.origin_subject,
-        );
+        let mut owners = if stood && !own {
+            BTreeSet::new()
+        } else {
+            self.split_departure_owners(
+                witnesses,
+                entry.application.as_str(),
+                &merge.continuing,
+                &entry.origin_subject,
+            )
+        };
+        if owners.is_empty() && own {
+            // The separated person's own leaves always name them.
+            owners.insert(merge.continuing.clone());
+        }
         let evidence = self
             .split_departures
             .entry(merge.merge_id.clone())
-            .or_default()
-            .entry(entry.origin_membership.clone())
             .or_default();
-        evidence.undecided |= owners.is_empty();
-        evidence.owners.extend(owners);
+        if !owners.is_empty() {
+            evidence.own.insert(leave.to_owned());
+        }
+        evidence
+            .relations
+            .entry(entry.origin_membership.clone())
+            .or_default()
+            .entry(leave.to_owned())
+            .or_default()
+            .extend(owners);
     }
 
     /// Claims retain the declaring subject alongside the claimant. A later
@@ -508,6 +568,7 @@ impl State {
                         | "ratahq-removals-list/2"
                         | "ratahq-removals-list/3"
                         | "ratahq-removals-list/4"
+                        | "ratahq-removals-list/5"
                 ) && header.operator == operator
                     && mac_matches(&header_mac(key, &header.schema, operator), &header.mac)
                 {
@@ -529,6 +590,23 @@ impl State {
         for line in lines {
             let number = self.next_sequence + 1;
             let entry: Line = decode_line(line, number)?;
+            let valid_id =
+                |id: &String| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit());
+            match &entry.removal {
+                Removal::Departure {
+                    leave,
+                    after_splits,
+                    ..
+                } if !valid_id(leave) || !after_splits.iter().all(valid_id) => {
+                    return Err(RemovalsError::Invalid { line: number });
+                }
+                Removal::Split {
+                    cancelled, kept, ..
+                } if !cancelled.iter().chain(kept).all(valid_id) => {
+                    return Err(RemovalsError::Invalid { line: number });
+                }
+                _ => {}
+            }
             if matches!(
                 entry.removal,
                 Removal::Departure {
@@ -676,6 +754,9 @@ mod tests {
 
     fn departure(number: u32) -> Removal {
         Removal::Departure {
+            leave: format!("{number:064x}"),
+            starter: None,
+            notified: false,
             membership: ListedMembership {
                 membership_id: format!("mem-{number:012}"),
                 person_checks: vec!["00".repeat(32)],
@@ -683,6 +764,7 @@ mod tests {
             earlier: Vec::new(),
             stage: DepartureStage::Left,
             replayed_close: false,
+            after_splits: BTreeSet::new(),
         }
     }
 
@@ -697,7 +779,7 @@ mod tests {
         let path = directory.list();
         let key = removals_key(&custody()).unwrap();
         let operator = operator().as_str().to_owned();
-        for version in [1, 2, 3, 4, 6] {
+        for version in [1, 2, 3, 4, 5, 7] {
             let schema = format!("ratahq-removals-list/{version}");
             let header = Header {
                 mac: encode_hex(&key.tag(&signing_message(
@@ -709,7 +791,7 @@ mod tests {
             };
             std::fs::write(&path, encode_line(&header).unwrap()).unwrap();
             let error = open(&path).unwrap_err();
-            if version == 6 {
+            if version == 7 {
                 assert!(matches!(error, RemovalsError::Invalid { line: 1 }));
             } else {
                 let detail = error.to_string();
@@ -758,12 +840,12 @@ mod tests {
         list.append(closed).await.unwrap();
         assert_eq!(open(&path).unwrap().1, 1);
         let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.contains("ratahq-removals-list/5"));
+        assert!(text.contains("ratahq-removals-list/6"));
         let flag = r#","replayed_close":true"#;
         assert!(text.contains(flag));
         for (invalid, line) in [
             (
-                text.replace("ratahq-removals-list/5", "ratahq-removals-list/4"),
+                text.replace("ratahq-removals-list/6", "ratahq-removals-list/4"),
                 1,
             ),
             (text.replace(flag, ""), 2),

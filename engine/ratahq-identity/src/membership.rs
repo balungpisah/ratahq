@@ -194,6 +194,19 @@ impl CreationRoute {
     }
 }
 
+/// Departure facts survive journal retention. Later holds can only narrow restoration.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Departure {
+    pub id: String,
+    pub before: MembershipState,
+    /// An independent suspension during the leave survives recovery.
+    pub suspended_during_leave: bool,
+    pub bindings: std::collections::BTreeMap<BindingId, BindingState>,
+    pub starter: Option<BindingId>,
+    pub notified: bool,
+}
+
 /// One application membership. Every field the card requires a membership to record and that
 /// this wave models is present; the fields it does not model are listed in the crate docs.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -215,6 +228,10 @@ pub struct MembershipRecord {
     /// the event that recorded the replay has left the journal.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) departure_replayed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) departure: Option<Departure>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub leave_cancelled: bool,
     pub membership_epoch: u64,
     pub binding_epoch: u64,
     pub creation_route: CreationRoute,
@@ -249,6 +266,17 @@ pub struct ClaimRecord {
 }
 
 impl MembershipRecord {
+    /// Stable across restores, even if a membership leaves again after a repair.
+    pub fn departure_id(&self) -> Option<&str> {
+        self.departure.as_ref().map(|d| d.id.as_str())
+    }
+    pub fn departure_starter(&self) -> Option<&BindingId> {
+        self.departure.as_ref()?.starter.as_ref()
+    }
+    pub fn departure_notified(&self) -> bool {
+        self.departure.as_ref().is_some_and(|d| d.notified)
+    }
+
     /// Whether a list replay began this departure, even after it was closed.
     pub fn departure_was_replayed(&self) -> bool {
         self.departure_replayed
@@ -399,6 +427,7 @@ pub enum BindingCause {
     Rejoin,
     /// Rebound by an authorized merge under explicit per-binding authorization.
     MergeRebind,
+    LeaveCancelled,
 }
 
 impl BindingCause {
@@ -411,6 +440,7 @@ impl BindingCause {
             Self::Transfer => "transfer",
             Self::Rejoin => "rejoin",
             Self::MergeRebind => "merge-rebind",
+            Self::LeaveCancelled => "leave-cancelled",
         }
     }
 }

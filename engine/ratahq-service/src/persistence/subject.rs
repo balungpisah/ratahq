@@ -521,7 +521,7 @@ impl<S: Store> ReadAuthority<S> {
             .map_err(|_| subject_refused())?;
         // Owner decision 2026-10-26: only the membership this session signed in through —
         // never the person's memberships in another application or tenant.
-        let held: Vec<(String, String, String, bool, Option<String>)> = identity
+        let held: Vec<_> = identity
             .subject_memberships(&cap)
             .map_err(|_| subject_refused())?
             .into_iter()
@@ -532,12 +532,14 @@ impl<S: Store> ReadAuthority<S> {
                     membership.handle.as_str().to_owned(),
                     membership.state.as_token().to_owned(),
                     membership.membership_id == live.anchor.membership,
+                    membership.leave_cancelled,
                     (!membership.state.is_terminal()).then(|| self_view_scope_key(membership)),
                 )
             })
             .collect();
         let mut memberships = Vec::with_capacity(held.len());
-        for (application, membership_handle, state, current_session, scope) in held {
+        for (application, membership_handle, state, current_session, leave_cancelled, scope) in held
+        {
             let projection = match scope {
                 Some(scope) => {
                     let after = match after_claim_id {
@@ -558,6 +560,7 @@ impl<S: Store> ReadAuthority<S> {
                 membership_handle,
                 state,
                 current_session,
+                leave_cancelled,
                 projection,
             });
         }

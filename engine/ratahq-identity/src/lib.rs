@@ -232,11 +232,11 @@ pub use provider_verify::{
 };
 pub use register::DualControlApproval;
 pub use register::{
-    CeremonyBranch, CeremonyRecord, CreateOrBindRequest, DepartureStage, DuplicateRiskDecision,
-    Events, IDENTITY_COLLECTIONS, IdentityRegister, MergeAuthorization, MergeBindingOutcome,
-    MergeMembershipOutcome, MergeRecord, MergedBinding, MergedMembership, RegisterLoader,
-    ResolutionOutcome, RetainedEvents, SplitAssignment, SplitAuthorization, SplitDepartureEvidence,
-    required_membership_roles,
+    CancelledLeaves, CeremonyBranch, CeremonyRecord, CreateOrBindRequest, DepartureStage,
+    DuplicateRiskDecision, Events, IDENTITY_COLLECTIONS, IdentityRegister, ListedLeaves,
+    MergeAuthorization, MergeBindingOutcome, MergeMembershipOutcome, MergeRecord, MergedBinding,
+    MergedMembership, RegisterLoader, ResolutionOutcome, RetainedEvents, SplitAssignment,
+    SplitAuthorization, SplitDepartureEvidence, required_membership_roles,
 };
 pub use subject::{
     STEP_UP_MAX_AGE_SECONDS, StepUp, StepUpAction, SubjectCapability, SubjectSessionAnchor,

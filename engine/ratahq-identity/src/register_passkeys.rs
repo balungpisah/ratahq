@@ -1164,7 +1164,7 @@ mod tests {
                 &adjudicator(),
                 split.clone(),
                 NOW,
-                Some(&BTreeMap::new()),
+                Some(&SplitDepartureEvidence::default()),
                 &BTreeMap::new(),
             )
             .unwrap();
@@ -1280,7 +1280,7 @@ mod tests {
                 &adjudicator(),
                 split.clone(),
                 now,
-                Some(&BTreeMap::new()),
+                Some(&SplitDepartureEvidence::default()),
                 &BTreeMap::new(),
             )
             .unwrap();
@@ -1875,7 +1875,7 @@ mod tests {
                 &adjudicator(),
                 split,
                 NOW,
-                Some(&BTreeMap::new()),
+                Some(&SplitDepartureEvidence::default()),
                 &BTreeMap::new(),
             )
             .unwrap();
@@ -1991,7 +1991,7 @@ mod tests {
                     &adjudicator(),
                     split,
                     NOW,
-                    Some(&BTreeMap::new()),
+                    Some(&SplitDepartureEvidence::default()),
                     &BTreeMap::new(),
                 )
                 .unwrap();

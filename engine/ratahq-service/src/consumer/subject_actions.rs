@@ -125,6 +125,11 @@ macro_rules! subject_result {
     };
 }
 
+subject_result!(
+    CancellationResult,
+    "subject-leave-cancelled",
+    SubjectLeaveCancelled
+);
 subject_result!(SubjectLeftResult, "subject-leave", SubjectLeft);
 subject_result!(
     SubjectDepartureClosedResult,
@@ -159,6 +164,7 @@ subject_result!(
 
 fn history_state(state: &str) -> &'static str {
     match state {
+        "cancelled" => "cancelled",
         "leaving" => "leaving",
         "terminated" => "terminated",
         "linked" => "linked",
@@ -268,6 +274,71 @@ impl RataHqService {
         ))
     }
 
+    /// A repair publishes each correction under the original subject workload.
+    /// A listed repair has no approval receipt, so its first correction stages one.
+    pub(crate) fn record_leave_cancellations(
+        &mut self,
+        case: &ratahq_identity::domain::ResolutionCaseId,
+        already_recorded: &ratahq_identity::CancelledLeaves,
+        now: u64,
+    ) -> Result<(), ServiceError> {
+        let Some(merge) = self.identity().merge_record(case) else {
+            return Ok(());
+        };
+        let mut cancelled = merge.cancelled_leaves.clone();
+        for (leave, rows) in &mut cancelled {
+            if let Some(recorded) = already_recorded.get(leave) {
+                rows.retain(|id, _| !recorded.contains_key(id));
+            }
+        }
+        self.publish_leave_cancellations(cancelled, now)
+    }
+
+    /// Tell the product of each cancelled leave it was told of.
+    pub(crate) fn publish_leave_cancellations(
+        &mut self,
+        cancelled: ratahq_identity::CancelledLeaves,
+        now: u64,
+    ) -> Result<(), ServiceError> {
+        let told = cancelled.into_iter().flat_map(|(leave, rows)| {
+            rows.into_iter()
+                .filter(|(_, notified)| *notified)
+                .map(move |(id, _)| (leave.clone(), id))
+        });
+        for (leave, id) in told {
+            let prepared = self.core.prepare_subject_membership_action(
+                &id,
+                CancellationResult::OPERATION_KIND,
+                "leave",
+                &leave,
+                None,
+            )?;
+            let result = CancellationResult {
+                operation_id: prepared.intent.operation_id.clone(),
+                application: prepared.command.application,
+                membership_handle: prepared.command.membership_handle,
+                state: "cancelled".to_owned(),
+            };
+            if self.pending_history().is_none() {
+                store_view(self, prepared.intent, now, now, result)?;
+            } else {
+                let mut event = super::history::build_operation_history_event(
+                    self,
+                    &result.operation_id,
+                    &prepared.intent.key,
+                    result.history_descriptor(),
+                    now,
+                    None,
+                );
+                event.operation_id = None;
+                if let Some(history) = self.pending_history() {
+                    history.events.push(event);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Leave the session's membership with a fresh `Leave` step-up; returns the departure
     /// anchor that alone may close it.
     pub(crate) fn subject_leave_operation(
@@ -283,6 +354,7 @@ impl RataHqService {
             .stepped_up_capability_from_anchor(anchor, StepUpAction::Leave, now)
             .map_err(subject_action_refusal)?;
         let departure = self.subject_leave_application(cap)?;
+        self.note_subject_leave(&anchor.membership)?;
         let departure_anchor = self
             .identity()
             .session_anchor(&departure)
@@ -516,6 +588,8 @@ pub struct SubjectRecordMembership {
     pub state: String,
     /// Whether this is the membership the current session signed in through.
     pub current_session: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub leave_cancelled: bool,
     pub projection: Option<SubjectRecordProjection>,
 }
 

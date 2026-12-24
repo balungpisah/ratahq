@@ -3401,10 +3401,7 @@ impl<S: Store> PersistedService<S> {
                 .ok_or_else(|| ServiceError::RemovalsRefused {
                     detail: "the approved split has no merge record".to_owned(),
                 })?;
-            list.append(crate::removals::Removal::Split {
-                merge: list.merge_tag(merge),
-            })
-            .await?;
+            list.append(list.split(merge)).await?;
         }
         Ok(view)
     }

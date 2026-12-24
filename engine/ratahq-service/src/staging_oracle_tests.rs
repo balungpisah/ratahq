@@ -970,7 +970,11 @@ fn subject_departure_step(
         .test_subject_capability(&subject, Some(&application), class)?;
     match class {
         ratahq_identity::SubjectSessionClass::Ordinary => owner
-            .subject_leave_application(cap)
+            // The two writers must receive the same command entropy.
+            .subject_leave_with_id(
+                cap,
+                ratahq_identity::register::DepartureId::for_test([17; 32]),
+            )
             .map(|_| "leaving".to_owned()),
         _ => owner.subject_close_departure(&cap),
     }

@@ -375,6 +375,23 @@ a merge can be split only once. The proposal names that person in `not_restored`
 known to be theirs to them instead. Only where a restored database cannot tell who left does
 `ambiguous` separate the two people; the proposal then names that person in `left_without_sign_in`.
 
+A split cancels an unfinished leave started through access the split ends or
+whose starter cannot be established. The membership returns to its earlier
+state, including any restriction. Independent holds still apply. The owner's
+own leave stands, also when you repeat a split after a restore and only the
+removals list shows whose leave it is. A finished departure cannot be undone.
+Cancelling a leave does not restore any passkeys that the leave ended.
+
+Check the identity journal for `leave-cancelled` alongside the original leave.
+Where the application received the leave, its tenant management history also
+records `subject-leave-cancelled` against the original handle. The person sees
+a notice when they can sign in to the assigned membership. An ambiguous
+assignment keeps the notice on the suspended membership. If the person cannot
+receive it there, wait until ownership is settled and contact only the verified
+owner privately. Say that a request to leave this application was cancelled
+because an account merge was undone. To leave, they can choose **Leave this
+membership** and confirm their identity. Never identify another person or account.
+
 A compromised or recovery-held person cannot be merged or split. The identity register refuses
 it, and proposing it is refused up front, so a compromise (above) also freezes any pending merge
 or split that names the person until recovery is settled.

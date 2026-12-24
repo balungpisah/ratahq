@@ -381,6 +381,23 @@ impl RataHqService {
         Ok(())
     }
 
+    pub(crate) fn note_subject_leave(
+        &mut self,
+        membership: &ratahq_identity::MembershipId,
+    ) -> Result<(), ServiceError> {
+        let backup = self
+            .staging_backup
+            .as_deref_mut()
+            .map(|backup| &mut backup.components.identity);
+        Self::touch_component(&mut self.core.identity, &mut self.dirty.identity, backup)
+            .mark_departure_notified(&self.bootstrap, membership)?;
+        Ok(())
+    }
+
+    pub(crate) fn pending_history(&mut self) -> Option<&mut ratahq_store::BusinessHistoryWrite> {
+        self.pending_operation.as_mut().map(|op| &mut op.history)
+    }
+
     pub(crate) fn stage_registration_archive(
         &mut self,
         archive: ratahq_store::RegistrationArchiveRecord,
@@ -643,6 +660,14 @@ impl RataHqService {
         &mut self,
         cap: ratahq_identity::SubjectCapability,
     ) -> Result<ratahq_identity::SubjectCapability, ServiceError> {
+        self.subject_leave_with_id(cap, ratahq_identity::register::DepartureId::fresh()?)
+    }
+
+    pub(crate) fn subject_leave_with_id(
+        &mut self,
+        cap: ratahq_identity::SubjectCapability,
+        id: ratahq_identity::register::DepartureId,
+    ) -> Result<ratahq_identity::SubjectCapability, ServiceError> {
         let subject = cap.subject().clone();
         let application =
             cap.application()
@@ -652,7 +677,7 @@ impl RataHqService {
                     detail: "the subject capability names no membership".to_owned(),
                 })?;
         let identity = self.touch_identity();
-        identity.leave_application(&cap, &subject, &application)?;
+        identity.leave_application_with_id(&cap, &subject, &application, id)?;
         Ok(identity.departure_capability(cap)?)
     }
 
@@ -698,24 +723,54 @@ impl RataHqService {
         &mut self,
         case: &ratahq_identity::domain::ResolutionCaseId,
         now: u64,
+        leaves: &ratahq_identity::ListedLeaves,
     ) -> Result<(), ServiceError> {
         let actor = ratahq_identity::domain::ActorRef::new("removals-list")?;
         let cap = self
             .bootstrap
             .grant(IdentityActorRole::ConstitutionalPolicyAuthority, actor)?;
         let merged_at = self.merges_applied_at();
+        let recorded = self
+            .identity()
+            .merge_record(case)
+            .map(|merge| merge.cancelled_leaves.clone())
+            .unwrap_or_default();
         self.touch_identity()
-            .end_listed_split_access(&cap, case, now, &merged_at)?;
+            .settle_listed_split(&cap, case, now, &merged_at, leaves)?;
+        self.record_leave_cancellations(case, &recorded, now)?;
         Ok(())
+    }
+
+    /// Cancel leaves a listed split cancelled, where this copy lacks that split's merge.
+    pub(crate) fn cancel_listed_leaves(
+        &mut self,
+        leaves: &std::collections::BTreeSet<String>,
+        now: u64,
+    ) -> Result<(), ServiceError> {
+        let actor = ratahq_identity::domain::ActorRef::new("removals-list")?;
+        let cap = self
+            .bootstrap
+            .grant(IdentityActorRole::ConstitutionalPolicyAuthority, actor)?;
+        let cancelled = self.touch_identity().cancel_listed_leaves(&cap, leaves)?;
+        self.publish_leave_cancellations(cancelled, now)
     }
 
     /// Apply a departure again that this service, restored from an older backup, no longer has.
     /// Only the removals list calls this: it holds what the person already did. Grants are
     /// reclaimed exactly as when the person closes the departure.
+    #[cfg(test)]
     pub(crate) fn reapply_departure(
         &mut self,
         membership_id: &ratahq_identity::domain::MembershipId,
         stage: ratahq_identity::DepartureStage,
+    ) -> Result<bool, ServiceError> {
+        self.apply_recorded_departure(membership_id, stage, None)
+    }
+    pub(crate) fn apply_recorded_departure(
+        &mut self,
+        membership_id: &ratahq_identity::MembershipId,
+        stage: ratahq_identity::DepartureStage,
+        facts: Option<(&str, Option<&ratahq_identity::domain::BindingId>, bool)>,
     ) -> Result<bool, ServiceError> {
         let actor = ratahq_identity::domain::ActorRef::new("removals-list")?;
         let consent_scope = self.membership_consent_scope(membership_id);
@@ -724,9 +779,18 @@ impl RataHqService {
             .staging_backup
             .as_deref_mut()
             .map(|backup| &mut backup.components.identity);
-        let applied =
-            Self::touch_component(&mut self.core.identity, &mut self.dirty.identity, backup)
-                .reapply_departure(&self.bootstrap, actor, membership_id, stage)?;
+        let identity =
+            Self::touch_component(&mut self.core.identity, &mut self.dirty.identity, backup);
+        let applied = match facts {
+            Some(facts) => identity.replay_listed_departure(
+                &self.bootstrap,
+                actor,
+                membership_id,
+                stage,
+                facts,
+            )?,
+            None => identity.reapply_departure(&self.bootstrap, actor, membership_id, stage)?,
+        };
         if let Some(after) = self
             .core
             .identity

@@ -1851,6 +1851,17 @@ async fn merge_replacement(
     continuing: &str,
     duplicate: &str,
 ) -> ratahq_identity::MergeRecord {
+    merge_later(service, first, second, continuing, duplicate, Vec::new()).await
+}
+
+async fn merge_later(
+    service: &mut PersistedService<InMemoryStore>,
+    first: &str,
+    second: &str,
+    continuing: &str,
+    duplicate: &str,
+    rebind: Vec<String>,
+) -> ratahq_identity::MergeRecord {
     service
         .open_identity_resolution_case(
             first,
@@ -1871,6 +1882,7 @@ async fn merge_replacement(
     command.case = "case-8m2".to_owned();
     command.duplicate = duplicate.to_owned();
     command.continuing = continuing.to_owned();
+    command.rebind = rebind;
     let id = service
         .propose_identity_merge(first, command, NOW)
         .await
@@ -2912,7 +2924,7 @@ fn id_token(sub: &str) -> String {
 }
 
 fn login(identity: &IdentityRegister, sub: &str) -> ratahq_identity::VerifiedProviderLogin {
-    let route = if sub == INVITED {
+    let route = if sub.starts_with(INVITED) {
         INVITED_ROUTE
     } else {
         LOGIN_ROUTE
@@ -3011,6 +3023,19 @@ async fn signed_up_ready<S: ratahq_store::Store>(
     service: &mut PersistedService<S>,
     first: &str,
 ) -> ratahq_identity::domain::BindingId {
+    signed_up_with(service, first, true).await
+}
+
+/// As [`signed_up_ready`]; without `shared`, alice only has a membership in another application,
+/// so merging bob into her creates a successor.
+async fn signed_up_with<S: ratahq_store::Store>(
+    service: &mut PersistedService<S>,
+    first: &str,
+    shared: bool,
+) -> ratahq_identity::domain::BindingId {
+    if !shared {
+        provision_in(service, "application-management", "alice").await;
+    }
     let moved = service
         .commit(|owner| {
             let tenant = ratahq_identity::domain::TenantId::new("tenant-management").unwrap();
@@ -3053,7 +3078,9 @@ async fn signed_up_ready<S: ratahq_store::Store>(
                     .unwrap(),
                 )?;
             }
-            sign_up(owner, "alice", "sub-alice")?;
+            if shared {
+                sign_up(owner, "alice", "sub-alice")?;
+            }
             sign_up(owner, "bob", "sub-bob")
         })
         .await
@@ -3070,17 +3097,26 @@ fn test_actor() -> ratahq_identity::domain::ActorRef {
 
 /// Invite somebody to alice's membership, who redeems it.
 fn invite(owner: &mut RataHqService) -> Result<ratahq_identity::domain::BindingId, ServiceError> {
+    invite_as(owner, "alice", INVITED)
+}
+
+/// Invite `sub` to the membership of `who`, and redeem it.
+fn invite_as(
+    owner: &mut RataHqService,
+    who: &str,
+    sub: &str,
+) -> Result<ratahq_identity::domain::BindingId, ServiceError> {
     let provisioner = owner
         .bootstrap
         .grant(IdentityActorRole::IdentityProvisioner, test_actor())?;
     let membership = owner
         .identity()
-        .pair_reserving_membership(&SubjectId::new("alice").unwrap(), &consumer_application())
+        .pair_reserving_membership(&SubjectId::new(who).unwrap(), &consumer_application())
         .unwrap()
         .membership_id
         .clone();
     let secret = ratahq_identity::InvitationSecret::from_csprng_bytes([1; 32]);
-    let login = login(owner.identity(), INVITED);
+    let login = login(owner.identity(), sub);
     let identity = owner.touch_identity();
     identity.issue_invitation(&provisioner, &membership, &secret, NOW)?;
     Ok(identity
@@ -3157,13 +3193,12 @@ async fn merge_moving<S: ratahq_store::Store>(
 }
 
 /// Split that merge again under dual control: each relation back to its recorded origin.
-async fn split_moved<S: ratahq_store::Store>(
+async fn file_repair<S: ratahq_store::Store>(
     service: &mut PersistedService<S>,
-    first: &str,
     second: &str,
     record: &ratahq_identity::MergeRecord,
-) {
-    let split = service
+) -> String {
+    service
         .propose_identity_split(
             second,
             ProposeSplitCommand {
@@ -3194,7 +3229,16 @@ async fn split_moved<S: ratahq_store::Store>(
         .result
         .0
         .proposal
-        .proposal_id;
+        .proposal_id
+}
+
+async fn split_moved<S: ratahq_store::Store>(
+    service: &mut PersistedService<S>,
+    first: &str,
+    second: &str,
+    record: &ratahq_identity::MergeRecord,
+) {
+    let split = file_repair(service, second, record).await;
     service
         .approve_identity_proposal(
             first,
@@ -3384,6 +3428,8 @@ async fn split_ends_moved_access<S: ratahq_store::Store + Clone + 'static>(
             .unwrap();
         let entry = crate::removals::Removal::Split {
             merge: target.merge_tag(merge),
+            cancelled: BTreeSet::new(),
+            kept: BTreeSet::new(),
         };
         std::sync::Arc::new(target).append(entry).await.unwrap();
         let settled = service.settle_removals(&list).await.unwrap();
@@ -3616,7 +3662,11 @@ async fn an_upgrade_completes_a_listed_split<S: ratahq_store::Store + Clone + 's
             .unwrap(),
     );
     std::sync::Arc::new(target)
-        .append(crate::removals::Removal::Split { merge })
+        .append(crate::removals::Removal::Split {
+            merge,
+            cancelled: BTreeSet::new(),
+            kept: BTreeSet::new(),
+        })
         .await
         .unwrap();
     let shown = codes.expose_once();
@@ -3765,7 +3815,14 @@ async fn a_split_ends_moved_access_across_a_postgres_restart() {
         return;
     };
     let admin = sqlx::PgPool::connect(&url).await.unwrap();
-    for name in ["split", "split_listed", "split_upgrade", "split_old"] {
+    for name in [
+        "split",
+        "split_listed",
+        "split_upgrade",
+        "split_old",
+        "repair_first",
+        "close_first",
+    ] {
         let schema = format!("{name}_{}", std::process::id());
         sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
             .execute(&admin)
@@ -3778,7 +3835,9 @@ async fn a_split_ends_moved_access_across_a_postgres_restart() {
         let store = ratahq_store_postgres::PostgresStore::connect_with_options(options)
             .await
             .unwrap();
-        if name == "split_old" {
+        if matches!(name, "repair_first" | "close_first") {
+            repair_order(store, name == "close_first", true).await;
+        } else if name == "split_old" {
             split_dates_an_old_merge(store).await;
         } else if name == "split_upgrade" {
             an_upgrade_completes_a_listed_split(store).await;
@@ -3789,5 +3848,1456 @@ async fn a_split_ends_moved_access_across_a_postgres_restart() {
             .execute(&admin)
             .await
             .unwrap();
+    }
+}
+
+/// Both writers read the same revision. Exercise both orders at the commit fence.
+async fn repair_order<S: ratahq_store::Store + Clone + 'static>(
+    store: S,
+    close_first: bool,
+    notify: bool,
+) {
+    use ratahq_identity::{MembershipState, StepUpAction};
+    let mut service = two_adjudicators(store.clone()).await;
+    let first = token(&mut service, FIRST).await;
+    let second = token(&mut service, SECOND).await;
+    let moved = signed_up_ready(&mut service, &first).await;
+    let merge = merge_moving(&mut service, &first, &second, &moved).await;
+    let split = file_repair(&mut service, &second, &merge).await;
+    let cap = stepped_up(service.service().identity(), "sub-bob", StepUpAction::Leave).unwrap();
+    let id = cap.membership().unwrap().clone();
+    if notify {
+        let anchor = service.service().identity().session_anchor(&cap).unwrap();
+        let prepared = service
+            .service()
+            .core
+            .prepare_subject_action(
+                &anchor,
+                "subject-leave",
+                StepUpAction::Leave,
+                &key("leave-moved"),
+                None,
+            )
+            .unwrap();
+        service
+            .commit(|owner| owner.subject_leave_operation(prepared, &anchor, NOW))
+            .await
+            .unwrap();
+    } else {
+        service
+            .commit(|owner| owner.subject_leave_application(cap))
+            .await
+            .unwrap();
+    }
+    let mut other = PersistedService::start(config(), store.clone())
+        .await
+        .unwrap();
+    let close = stepped_up(other.service().identity(), "sub-bob", StepUpAction::Leave).unwrap();
+    let approve = || {
+        decide(
+            "approve-split-moved",
+            "split",
+            &split,
+            ProposalDecision::Approve,
+        )
+    };
+    if close_first {
+        other
+            .commit(|owner| owner.subject_close_departure(&close))
+            .await
+            .unwrap();
+        assert!(
+            service
+                .approve_identity_proposal(&first, approve(), NOW)
+                .await
+                .is_err()
+        );
+        service = PersistedService::start(config(), store.clone())
+            .await
+            .unwrap();
+        service
+            .approve_identity_proposal(&first, approve(), NOW)
+            .await
+            .unwrap();
+    } else {
+        service
+            .approve_identity_proposal(&first, approve(), NOW)
+            .await
+            .unwrap();
+        assert!(
+            other
+                .commit(|owner| owner.subject_close_departure(&close))
+                .await
+                .is_err()
+        );
+    }
+    for _ in 0..2 {
+        let mut reader = PersistedService::start(config(), store.clone())
+            .await
+            .unwrap();
+        let manager = token(
+            &mut reader,
+            (MANAGEMENT_CLIENT, MANAGEMENT_KEY, MANAGEMENT_SEED),
+        )
+        .await;
+        let page = reader
+            .read_authority_handle()
+            .management_business_history(&manager, crate::BusinessHistoryRequest::default(), NOW)
+            .await
+            .unwrap();
+        let events = |kind: &str| {
+            page.events
+                .iter()
+                .filter(|e| e.kind.as_str() == kind)
+                .collect::<Vec<_>>()
+        };
+        let left = events("subject-left");
+        let cancelled = events("subject-leave-cancelled");
+        assert_eq!(left.len(), usize::from(notify));
+        assert_eq!(cancelled.len(), usize::from(notify && !close_first));
+        if let Some(event) = cancelled.first() {
+            assert_eq!(event.scope, left[0].scope);
+            assert_eq!(event.target.resource_id, left[0].target.resource_id);
+            assert!(event.summary.adjudicator_client_id.is_none());
+        }
+        let row = reader.service().identity().membership(&id).unwrap();
+        assert_eq!(
+            row.state,
+            if close_first {
+                MembershipState::Terminated
+            } else {
+                MembershipState::Active
+            }
+        );
+    }
+}
+#[tokio::test]
+async fn repair_notifications_follow_the_committed_order() {
+    for close_first in [true, false] {
+        for notify in [true, false] {
+            repair_order(InMemoryStore::new(), close_first, notify).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn repair_list_survives_either_side_of_append() {
+    use ratahq_identity::{MembershipState, StepUpAction};
+    for attached in [true, false] {
+        let store = InMemoryStore::new();
+        let mut service = two_adjudicators(store.clone()).await;
+        let first = token(&mut service, FIRST).await;
+        let second = token(&mut service, SECOND).await;
+        let moved = signed_up_ready(&mut service, &first).await;
+        let merge = merge_moving(&mut service, &first, &second, &moved).await;
+        let before = store.detached_copy_for_test();
+        let path = std::env::temp_dir().join(format!("repair-{}-{attached}", std::process::id()));
+        service.create_removals(&path).unwrap();
+        let cap = stepped_up(service.service().identity(), "sub-bob", StepUpAction::Leave).unwrap();
+        let id = cap.membership().unwrap().clone();
+        let anchor = service.service().identity().session_anchor(&cap).unwrap();
+        let prepared = service
+            .service()
+            .core
+            .prepare_subject_action(
+                &anchor,
+                "subject-leave",
+                StepUpAction::Leave,
+                &key("leave-moved"),
+                None,
+            )
+            .unwrap();
+        service
+            .commit(|owner| owner.subject_leave_operation(prepared, &anchor, NOW))
+            .await
+            .unwrap();
+        service.settle_removals(&path).await.unwrap();
+        let during = store.detached_copy_for_test();
+        if !attached {
+            service = PersistedService::start(config(), store.clone())
+                .await
+                .unwrap();
+        }
+        split_moved(&mut service, &first, &second, &merge).await;
+        drop(service);
+        let mut original = PersistedService::start(config(), store.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            original.settle_removals(&path).await.unwrap().appended,
+            u64::from(!attached)
+        );
+        let reverse = path.with_extension("reverse");
+        original.create_removals(&reverse).unwrap();
+        let read = |file: &std::path::Path| {
+            crate::removals::RemovalsList::open(
+                file,
+                &config().operator,
+                original.service().core.custody(),
+            )
+            .unwrap()
+        };
+        let target = std::sync::Arc::new(read(&reverse).0);
+        for entry in read(&path).1.into_iter().rev() {
+            target.append(entry).await.unwrap();
+        }
+        for backup in [&before, &during, &store] {
+            let copy = backup.detached_copy_for_test();
+            for _ in 0..2 {
+                let mut reader = PersistedService::start(config(), copy.clone())
+                    .await
+                    .unwrap();
+                reader
+                    .settle_removals(if attached { &path } else { &reverse })
+                    .await
+                    .unwrap();
+                let identity = reader.service().identity();
+                assert_eq!(
+                    identity.membership(&id).unwrap().state,
+                    MembershipState::Active
+                );
+                assert!(signed_in(identity, "sub-alice").is_ok());
+                assert!(signed_in(identity, "sub-bob").is_err());
+                assert!(identity.membership(&id).unwrap().leave_cancelled);
+                // Startup uses wall time, well beyond the test token's expiry.
+                use ratahq_store::ServiceStateStore;
+                let query = ratahq_store::BusinessHistoryQuery {
+                    scope: ratahq_store::HistoryScope::Tenant {
+                        tenant_id: identity.membership(&id).unwrap().tenant.to_string(),
+                    },
+                    cursor_position: None,
+                    upper_revision: None,
+                    limit: 10,
+                    kind: Some(ratahq_store::BusinessEventKind::SubjectLeaveCancelled),
+                    state: None,
+                    from_unix_seconds: None,
+                    to_unix_seconds: None,
+                    identifier: None,
+                    retention_before_unix_seconds: 0,
+                };
+                let page = copy
+                    .business_history(&config().operator, &query)
+                    .await
+                    .unwrap();
+                assert_eq!(page.events.len(), 1);
+            }
+        }
+        // A closure in a different copy still wins over the cancellation.
+        let mut closed = PersistedService::start(config(), during.detached_copy_for_test())
+            .await
+            .unwrap();
+        let close =
+            stepped_up(closed.service().identity(), "sub-bob", StepUpAction::Leave).unwrap();
+        closed
+            .commit(|owner| owner.subject_close_departure(&close))
+            .await
+            .unwrap();
+        if attached {
+            // The database has the closure but the append was interrupted.
+            let result = closed.settle_removals(&reverse).await.unwrap();
+            assert_eq!(result.appended, 1);
+            let record = closed
+                .service()
+                .identity()
+                .merge_record(&merge.case)
+                .unwrap();
+            assert!(record.cancelled_leaves.is_empty());
+        } else {
+            target
+                .append(
+                    target
+                        .departure(
+                            closed.service().identity(),
+                            closed.service().identity().membership(&id).unwrap(),
+                            ratahq_identity::DepartureStage::Closed,
+                            true,
+                            &BTreeMap::new(),
+                        )
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+        }
+        let mut reader = PersistedService::start(config(), during.detached_copy_for_test())
+            .await
+            .unwrap();
+        reader.settle_removals(&reverse).await.unwrap();
+        assert_eq!(
+            reader.service().identity().membership(&id).unwrap().state,
+            MembershipState::Terminated
+        );
+        std::fs::remove_file(reverse).unwrap();
+        let cap = stepped_up(
+            original.service().identity(),
+            "sub-alice",
+            StepUpAction::Leave,
+        )
+        .unwrap();
+        original
+            .commit(|owner| owner.subject_leave_application(cap))
+            .await
+            .unwrap();
+        assert_eq!(original.settle_removals(&path).await.unwrap().appended, 1);
+        let mut reader = PersistedService::start(config(), during).await.unwrap();
+        reader.settle_removals(&path).await.unwrap();
+        assert_eq!(
+            reader.service().identity().membership(&id).unwrap().state,
+            MembershipState::Leaving
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn repair_fence_lists_both_replayed_closures() {
+    use ratahq_identity::{MembershipState, StepUpAction};
+    let store = InMemoryStore::new();
+    let mut service = two_adjudicators(store.clone()).await;
+    let first = token(&mut service, FIRST).await;
+    let second = token(&mut service, SECOND).await;
+    let moved = signed_up_ready(&mut service, &first).await;
+    let before = store.detached_copy_for_test();
+    let merge = merge_moving(&mut service, &first, &second, &moved).await;
+    let path = std::env::temp_dir().join(format!("two-closures-{}", std::process::id()));
+    service.create_removals(&path).unwrap();
+    let cap = stepped_up(
+        service.service().identity(),
+        "sub-alice",
+        StepUpAction::Leave,
+    )
+    .unwrap();
+    service
+        .commit(|owner| owner.subject_leave_application(cap))
+        .await
+        .unwrap();
+    service.settle_removals(&path).await.unwrap();
+    let copy = before.detached_copy_for_test();
+    let mut restored = PersistedService::start(config(), copy.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        restored
+            .settle_removals(&path)
+            .await
+            .unwrap()
+            .departures_applied,
+        2
+    );
+    for login in ["sub-alice", "sub-bob"] {
+        let cap = stepped_up(restored.service().identity(), login, StepUpAction::Leave).unwrap();
+        restored
+            .commit(|owner| owner.subject_close_departure(&cap))
+            .await
+            .unwrap();
+        restored = PersistedService::start(config(), copy.clone())
+            .await
+            .unwrap();
+        restored.settle_removals(&path).await.unwrap();
+    }
+    let mut reader = PersistedService::start(config(), before).await.unwrap();
+    reader.settle_removals(&path).await.unwrap();
+    std::fs::remove_file(path).unwrap();
+    for row in merge.memberships {
+        assert_eq!(
+            reader
+                .service()
+                .identity()
+                .membership(&row.origin_membership)
+                .unwrap()
+                .state,
+            MembershipState::Terminated
+        );
+    }
+}
+
+#[tokio::test]
+async fn repair_fence_lists_new_decisions_after_restore() {
+    use ratahq_identity::{MembershipState, StepUpAction};
+    for attached in [true, false] {
+        let store = InMemoryStore::new();
+        let mut service = two_adjudicators(store.clone()).await;
+        let first = token(&mut service, FIRST).await;
+        let second = token(&mut service, SECOND).await;
+        let moved = signed_up_ready(&mut service, &first).await;
+        let merge = merge_moving(&mut service, &first, &second, &moved).await;
+        let path = std::env::temp_dir().join(format!("repeat-{}-{attached}", std::process::id()));
+        service.create_removals(&path).unwrap();
+        let (target, _) = crate::removals::RemovalsList::open(
+            &path,
+            &config().operator,
+            service.service().core.custody(),
+        )
+        .unwrap();
+        let entry = crate::removals::Removal::Split {
+            merge: target.merge_tag(&merge),
+            cancelled: BTreeSet::new(),
+            kept: BTreeSet::new(),
+        };
+        std::sync::Arc::new(target).append(entry).await.unwrap();
+        service.settle_removals(&path).await.unwrap();
+        service.commit(invite).await.unwrap();
+        let cap = stepped_up(service.service().identity(), INVITED, StepUpAction::Leave).unwrap();
+        let id = cap.membership().unwrap().clone();
+        let anchor = service.service().identity().session_anchor(&cap).unwrap();
+        let prepared = service
+            .service()
+            .core
+            .prepare_subject_action(
+                &anchor,
+                "subject-leave",
+                StepUpAction::Leave,
+                &key("again"),
+                None,
+            )
+            .unwrap();
+        service
+            .commit(|owner| owner.subject_leave_operation(prepared, &anchor, NOW))
+            .await
+            .unwrap();
+        service.settle_removals(&path).await.unwrap();
+        let during = store.detached_copy_for_test();
+        let before_append = std::fs::metadata(&path).unwrap().len();
+        split_moved(&mut service, &first, &second, &merge).await;
+        use ratahq_store::ServiceStateStore;
+        let query = ratahq_store::BusinessHistoryQuery {
+            scope: ratahq_store::HistoryScope::Tenant {
+                tenant_id: service
+                    .service()
+                    .identity()
+                    .membership(&id)
+                    .unwrap()
+                    .tenant
+                    .to_string(),
+            },
+            cursor_position: None,
+            upper_revision: None,
+            limit: 100,
+            kind: None,
+            state: None,
+            from_unix_seconds: None,
+            to_unix_seconds: None,
+            identifier: None,
+            retention_before_unix_seconds: 0,
+        };
+        drop(service);
+        if !attached {
+            // Simulate a crash after the commit and before its append. Approval
+            // itself must run with a settled list on a restored database.
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_len(before_append)
+                .unwrap();
+        }
+        let count = |page: &ratahq_store::BusinessHistoryPage, kind: &str| {
+            page.events
+                .iter()
+                .filter(|e| e.kind.as_str() == kind)
+                .count()
+        };
+        for (backup, replay) in [(store, false), (during, true)] {
+            let page = backup
+                .business_history(&config().operator, &query)
+                .await
+                .unwrap();
+            assert_eq!(count(&page, "subject-left"), 1);
+            assert_eq!(
+                count(&page, "subject-leave-cancelled"),
+                usize::from(!replay)
+            );
+            for _ in 0..2 {
+                let mut reader = PersistedService::start(config(), backup.clone())
+                    .await
+                    .unwrap();
+                let result = reader.settle_removals(&path).await.unwrap();
+                assert_eq!(result.listed, 3);
+                assert_eq!(
+                    reader.service().identity().membership(&id).unwrap().state,
+                    MembershipState::Active
+                );
+                let page = backup
+                    .business_history(&config().operator, &query)
+                    .await
+                    .unwrap();
+                // Replaying the decision uses wall time, so that write expires
+                // history recorded at the fixture clock (2000 seconds after epoch).
+                assert_eq!(count(&page, "subject-left"), usize::from(!replay));
+                assert_eq!(count(&page, "subject-leave-cancelled"), 1);
+            }
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
+/// What the tests of a repeated split start from: bob, merged into alice by mistake with his
+/// sign-in, an attached list, and the copies a restore may use.
+struct Repeated {
+    service: PersistedService<InMemoryStore>,
+    store: InMemoryStore,
+    path: std::path::PathBuf,
+    first: String,
+    second: String,
+    merge: ratahq_identity::MergeRecord,
+    /// The relation as the merge left it.
+    joined: ratahq_identity::MembershipId,
+    before: InMemoryStore,
+    between: InMemoryStore,
+}
+
+const BOB: &str = "sub-invited-bob";
+
+impl Repeated {
+    async fn new(shared: bool) -> Self {
+        let store = InMemoryStore::new();
+        let mut service = two_adjudicators(store.clone()).await;
+        let path = std::env::temp_dir().join(format!(
+            "repeated-{}-{}",
+            std::process::id(),
+            ENTROPY.fetch_add(1, Ordering::Relaxed)
+        ));
+        service.create_removals(&path).unwrap();
+        service.settle_removals(&path).await.unwrap();
+        let first = token(&mut service, FIRST).await;
+        let second = token(&mut service, SECOND).await;
+        let moved = signed_up_with(&mut service, &first, shared).await;
+        let before = store.detached_copy_for_test();
+        let merge = merge_moving(&mut service, &first, &second, &moved).await;
+        let joined = held(&service, "alice").unwrap().0;
+        let between = store.detached_copy_for_test();
+        Self {
+            service,
+            store,
+            path,
+            first,
+            second,
+            merge,
+            joined,
+            before,
+            between,
+        }
+    }
+
+    async fn split(&mut self) {
+        split_moved(&mut self.service, &self.first, &self.second, &self.merge).await;
+    }
+
+    /// Go on with a copy of `backup`, settled with the list, as after a restore.
+    async fn restore(&mut self, backup: &InMemoryStore) {
+        self.store = backup.detached_copy_for_test();
+        self.restart().await;
+    }
+
+    async fn restart(&mut self) {
+        self.service = PersistedService::start(config(), self.store.clone())
+            .await
+            .unwrap();
+        self.service.settle_removals(&self.path).await.unwrap();
+    }
+
+    /// Leave without telling the application: a restore would tell it of the cancellation at
+    /// the real time, after which the fixture's clock is refused.
+    async fn leave_quietly(&mut self, sub: &str) -> String {
+        let action = ratahq_identity::StepUpAction::Leave;
+        let cap = stepped_up(self.service.service().identity(), sub, action).unwrap();
+        let id = cap.membership().unwrap().clone();
+        self.service
+            .commit(|owner| owner.subject_leave_application(cap))
+            .await
+            .unwrap();
+        self.service.list_departure(&id).await.unwrap();
+        self.leave_id(&id)
+    }
+
+    fn leave_id(&self, id: &ratahq_identity::MembershipId) -> String {
+        let row = self.service.service().identity().membership(id).unwrap();
+        row.departure_id().unwrap().to_owned()
+    }
+
+    async fn leave(&mut self, sub: &str) -> String {
+        let cap = stepped_up(
+            self.service.service().identity(),
+            sub,
+            ratahq_identity::StepUpAction::Leave,
+        )
+        .unwrap();
+        let id = cap.membership().unwrap().clone();
+        let anchor = self
+            .service
+            .service()
+            .identity()
+            .session_anchor(&cap)
+            .unwrap();
+        let prepared = self
+            .service
+            .service()
+            .core
+            .prepare_subject_action(
+                &anchor,
+                "subject-leave",
+                ratahq_identity::StepUpAction::Leave,
+                &key("leave-repeated"),
+                None,
+            )
+            .unwrap();
+        self.service
+            .commit(|owner| owner.subject_leave_operation(prepared, &anchor, NOW))
+            .await
+            .unwrap();
+        self.service.list_departure(&id).await.unwrap();
+        self.leave_id(&id)
+    }
+
+    async fn close(&mut self, sub: &str) {
+        let cap = stepped_up(
+            self.service.service().identity(),
+            sub,
+            ratahq_identity::StepUpAction::Leave,
+        )
+        .unwrap();
+        let id = cap.membership().unwrap().clone();
+        self.service
+            .commit(|owner| owner.subject_close_departure(&cap))
+            .await
+            .unwrap();
+        self.service.list_departure(&id).await.unwrap();
+    }
+
+    fn state(&self, id: &ratahq_identity::MembershipId) -> ratahq_identity::MembershipState {
+        self.service
+            .service()
+            .identity()
+            .membership(id)
+            .unwrap()
+            .state
+    }
+
+    fn cancelled(&self) -> Vec<String> {
+        self.service
+            .service()
+            .identity()
+            .merge_record(&self.merge.case)
+            .unwrap()
+            .cancelled_leaves
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    /// How many cancellations the application was told of.
+    async fn told(&self) -> usize {
+        self.told_of().await.len()
+    }
+}
+
+impl Drop for Repeated {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// A split leaves the separated person without control. They recover it, and their membership
+/// is opened again.
+fn regain_control(owner: &mut RataHqService, who: &str) -> Result<(), ServiceError> {
+    let subject = SubjectId::new(who).unwrap();
+    let membership = owner
+        .identity()
+        .pair_reserving_membership(&subject, &consumer_application())
+        .unwrap()
+        .membership_id
+        .clone();
+    let completes = owner.operator_for_test(IdentityActorRole::IdentityAdjudicator)?;
+    let records = owner.bootstrap.grant(
+        IdentityActorRole::IdentityAdjudicator,
+        ratahq_identity::domain::ActorRef::new("reviewer")?,
+    )?;
+    owner
+        .touch_identity()
+        .record_compromise(&records, &subject, "control-review")?;
+    let rights = owner.identity().test_subject_capability(
+        &subject,
+        None,
+        ratahq_identity::SubjectSessionClass::RightsRecovery,
+    )?;
+    let identity = owner.touch_identity();
+    identity.begin_recovery(&rights, &subject, NOW)?;
+    identity.complete_recovery(
+        &completes,
+        &subject,
+        NOW + ratahq_identity::recovery::RECOVERY_QUARANTINE_SECONDS,
+    )?;
+    owner.transition_identity_membership(
+        membership.as_str(),
+        ratahq_identity::MembershipTransition::Reactivate,
+        "approved",
+    )?;
+    Ok(())
+}
+
+/// The membership `who` holds in the consumer application, and its state.
+fn held(
+    service: &PersistedService<InMemoryStore>,
+    who: &str,
+) -> Option<(
+    ratahq_identity::MembershipId,
+    ratahq_identity::MembershipState,
+)> {
+    service
+        .service()
+        .identity()
+        .pair_reserving_membership(&SubjectId::new(who).unwrap(), &consumer_application())
+        .map(|row| (row.membership_id.clone(), row.state))
+}
+
+/// Bob gets a membership of his own back and leaves it. No restore and no repeated split may
+/// lose that, whether he also finished leaving or was correctly merged with carol before.
+#[tokio::test]
+async fn a_repeated_split_keeps_the_separated_persons_own_leave() {
+    keeps_the_separated_persons_leave(false, false, None).await;
+}
+
+#[tokio::test]
+async fn a_repeated_split_keeps_the_separated_persons_finished_leave() {
+    keeps_the_separated_persons_leave(true, false, None).await;
+}
+
+#[tokio::test]
+async fn a_repeated_split_keeps_their_leave_beside_a_cancelled_one() {
+    keeps_the_separated_persons_leave(false, true, None).await;
+}
+
+#[tokio::test]
+async fn a_repeated_split_keeps_their_leave_after_a_correct_merge() {
+    keeps_the_separated_persons_leave(false, false, Some("carol")).await;
+}
+
+/// The list then names both people for the one leave.
+#[tokio::test]
+async fn a_repeated_split_keeps_a_leave_that_names_both_people() {
+    keeps_the_separated_persons_leave(false, false, Some("alice")).await;
+}
+
+async fn keeps_the_separated_persons_leave(
+    finished: bool,
+    mistaken_first: bool,
+    later_merge: Option<&str>,
+) {
+    use ratahq_identity::MembershipState;
+    let label = format!("{finished} {mistaken_first} {later_merge:?}");
+    let mut run = Repeated::new(false).await;
+    let undone = if mistaken_first {
+        vec![run.leave_quietly("sub-bob").await]
+    } else {
+        Vec::new()
+    };
+    run.split().await;
+    assert_eq!(run.cancelled(), undone, "{label}");
+    let own = held(&run.service, "bob").unwrap().0;
+    let binding = run
+        .service
+        .commit(|owner| {
+            regain_control(owner, "bob")?;
+            invite_as(owner, "bob", BOB)
+        })
+        .await
+        .unwrap();
+    let after = run.store.detached_copy_for_test();
+    if let Some(continuing) = later_merge {
+        if continuing == "carol" {
+            run.service
+                .commit(|owner| sign_up(owner, "carol", "sub-carol"))
+                .await
+                .unwrap();
+        }
+        merge_later(
+            &mut run.service,
+            &run.first,
+            &run.second,
+            continuing,
+            "bob",
+            vec![binding.to_string()],
+        )
+        .await;
+    }
+    run.leave(BOB).await;
+    if finished {
+        run.close(BOB).await;
+    }
+    let left = if finished {
+        MembershipState::Terminated
+    } else {
+        MembershipState::Leaving
+    };
+
+    let (before, between) = (run.before.clone(), run.between.clone());
+    for _ in 0..2 {
+        run.restore(&between).await;
+        assert_eq!(run.state(&run.joined), left, "{label}");
+        let told = run.told().await;
+        run.split().await;
+        assert_eq!(run.cancelled(), undone, "{label}");
+        assert_eq!(run.told().await, told, "{label}");
+        for _ in 0..2 {
+            assert_eq!(
+                run.state(&run.joined),
+                if finished {
+                    left
+                } else {
+                    MembershipState::Superseded
+                },
+                "{label}"
+            );
+            assert_eq!(held(&run.service, "bob"), None, "{label}");
+            assert_eq!(held(&run.service, "alice"), None, "{label}");
+            run.restart().await;
+        }
+        // Bob stays gone in every other copy.
+        let origin = run
+            .merge
+            .memberships
+            .iter()
+            .find(|row| row.origin_subject.as_str() == "bob")
+            .unwrap()
+            .origin_membership
+            .clone();
+        for (backup, id) in [(&before, &origin), (&after, &own)] {
+            run.restore(backup).await;
+            assert_eq!(run.state(id), left, "{label}");
+        }
+    }
+}
+
+/// Alice's own leave stands although the copy lacks the sign-in she left with: made before the
+/// first split, which kept it, or after it.
+#[tokio::test]
+async fn a_repeated_split_keeps_the_continuing_persons_later_leave() {
+    keeps_the_continuing_persons_leave(true).await;
+}
+
+#[tokio::test]
+async fn a_repeated_split_keeps_a_leave_the_first_split_kept() {
+    keeps_the_continuing_persons_leave(false).await;
+}
+
+async fn keeps_the_continuing_persons_leave(split_first: bool) {
+    use ratahq_identity::MembershipState;
+    for reversed in [false, true] {
+        let label = format!("{split_first} {reversed}");
+        let mut run = Repeated::new(true).await;
+        if split_first {
+            run.split().await;
+        }
+        link_through(&mut run.service, "sub-alice", "sub-alice-later").await;
+        let leave = run.leave("sub-alice-later").await;
+        if !split_first {
+            run.split().await;
+        }
+        assert_eq!(run.state(&run.joined), MembershipState::Leaving, "{label}");
+        if reversed {
+            reverse_list(&run).await;
+        }
+        let between = run.between.clone();
+        for _ in 0..2 {
+            run.restore(&between).await;
+            let told = run.told().await;
+            run.split().await;
+            for _ in 0..2 {
+                assert!(!run.cancelled().contains(&leave), "{label}");
+                assert_eq!(run.told().await, told, "{label}");
+                assert_eq!(run.state(&run.joined), MembershipState::Leaving, "{label}");
+                assert!(signed_in(run.service.service().identity(), "sub-bob").is_err());
+                run.restart().await;
+            }
+        }
+        run.close("sub-alice").await;
+        run.restore(&between).await;
+        assert_eq!(
+            run.state(&run.joined),
+            MembershipState::Terminated,
+            "{label}"
+        );
+    }
+}
+
+/// Write the entries of the list in the opposite order.
+async fn reverse_list(run: &Repeated) {
+    let open = |path: &std::path::Path| {
+        crate::removals::RemovalsList::open(
+            path,
+            &config().operator,
+            run.service.service().core.custody(),
+        )
+        .unwrap()
+    };
+    let reverse = run.path.with_extension("reverse");
+    run.service.create_removals(&reverse).unwrap();
+    let target = std::sync::Arc::new(open(&reverse).0);
+    for entry in open(&run.path).1.into_iter().rev() {
+        target.append(entry).await.unwrap();
+    }
+    std::fs::rename(reverse, &run.path).unwrap();
+}
+
+/// A membership the merge did not touch: alice was later merged into carol, and an invitation
+/// let somebody in there. Carol's own leave after the split stands.
+#[tokio::test]
+async fn a_repeated_split_keeps_a_leave_of_a_later_merged_person() {
+    use ratahq_identity::MembershipState;
+    let mut run = Repeated::new(true).await;
+    run.service
+        .commit(|owner| sign_up(owner, "carol", "sub-carol"))
+        .await
+        .unwrap();
+    merge_later(
+        &mut run.service,
+        &run.first,
+        &run.second,
+        "carol",
+        "alice",
+        Vec::new(),
+    )
+    .await;
+    let carol = held(&run.service, "carol").unwrap().0;
+    run.service
+        .commit(|owner| invite_as(owner, "carol", INVITED))
+        .await
+        .unwrap();
+    let chained = run.store.detached_copy_for_test();
+    run.split().await;
+    link_through(&mut run.service, "sub-carol", "sub-carol-later").await;
+    run.leave("sub-carol-later").await;
+    run.restore(&chained).await;
+    run.split().await;
+    for _ in 0..2 {
+        assert_eq!(run.cancelled(), Vec::<String>::new());
+        assert_eq!(run.state(&carol), MembershipState::Leaving);
+        run.restart().await;
+    }
+}
+
+/// The wrong person comes in again after a restore ended his access, and leaves. The repeated
+/// split cancels it and gives bob his membership, restarted before that or not, and the
+/// proposal says so beforehand.
+#[tokio::test]
+async fn a_repeated_split_gives_a_membership_back_despite_a_leave_it_cancels() {
+    gives_back_despite_a_cancelled_leave(false, false).await;
+}
+
+#[tokio::test]
+async fn a_repeated_split_gives_a_membership_back_after_a_restart() {
+    gives_back_despite_a_cancelled_leave(true, false).await;
+}
+
+#[tokio::test]
+async fn a_repeated_split_gives_a_membership_back_after_a_restore() {
+    gives_back_despite_a_cancelled_leave(false, true).await;
+}
+
+async fn gives_back_despite_a_cancelled_leave(restarted: bool, lost: bool) {
+    use ratahq_identity::MembershipState;
+    let mut run = Repeated::new(false).await;
+    run.split().await;
+    let between = run.between.clone();
+    run.restore(&between).await;
+    let older = run.store.detached_copy_for_test();
+    run.service.commit(invite).await.unwrap();
+    let leave = run.leave_quietly(INVITED).await;
+    assert_eq!(run.state(&run.joined), MembershipState::Leaving);
+    if restarted {
+        run.restart().await;
+    }
+    if lost {
+        run.restore(&older).await;
+    }
+    run.split().await;
+    for _ in 0..2 {
+        assert_eq!(run.cancelled(), std::slice::from_ref(&leave));
+        assert_eq!(run.state(&run.joined), MembershipState::Superseded);
+        assert_eq!(
+            held(&run.service, "bob").unwrap().1,
+            MembershipState::Provisional
+        );
+        run.restart().await;
+    }
+    // The cancelled leave is not evidence after another restore either.
+    run.restore(&older).await;
+    assert_ne!(run.state(&run.joined), MembershipState::Leaving);
+    run.split().await;
+    assert!(held(&run.service, "bob").is_some());
+}
+
+/// Carol was correctly merged into alice, so alice's successor has a sign-in of hers. A leave
+/// begun with it after the listed ending is known to be alice's: it is no reason to refuse bob
+/// his membership, restarted before that or not.
+#[tokio::test]
+async fn a_repeated_split_knows_a_leave_begun_with_the_continuing_persons_sign_in() {
+    knows_the_continuing_persons_leave(false).await;
+}
+
+#[tokio::test]
+async fn a_repeated_split_knows_who_finished_a_leave() {
+    knows_the_continuing_persons_leave(true).await;
+}
+
+async fn knows_the_continuing_persons_leave(finished: bool) {
+    use ratahq_identity::MembershipState;
+    let (open, retired) = if finished {
+        (MembershipState::Terminated, MembershipState::Terminated)
+    } else {
+        (MembershipState::Leaving, MembershipState::Superseded)
+    };
+    for restarted in [false, true] {
+        let mut run = Repeated::new(false).await;
+        let carols = run
+            .service
+            .commit(|owner| sign_up(owner, "carol", "sub-carol"))
+            .await
+            .unwrap();
+        merge_later(
+            &mut run.service,
+            &run.first,
+            &run.second,
+            "alice",
+            "carol",
+            vec![carols.to_string()],
+        )
+        .await;
+        let joined = run.store.detached_copy_for_test();
+        run.split().await;
+        run.restore(&joined).await;
+        run.leave("sub-carol").await;
+        if finished {
+            run.close("sub-carol").await;
+        }
+        if restarted {
+            run.restart().await;
+        }
+        run.split().await;
+        for backup in [None, Some(&joined)] {
+            if let Some(backup) = backup {
+                run.restore(backup).await;
+                assert_eq!(run.state(&run.joined), open);
+                run.split().await;
+            }
+            assert_eq!(run.cancelled(), Vec::<String>::new());
+            assert_eq!(run.state(&run.joined), retired);
+            assert_eq!(held(&run.service, "alice"), None);
+            assert_eq!(
+                held(&run.service, "bob").unwrap().1,
+                MembershipState::Provisional
+            );
+        }
+    }
+}
+
+/// An ambiguous assignment gives bob nothing back once the split cancels the only leave, and
+/// both adjudicators are told so before and after the approval.
+#[tokio::test]
+async fn a_split_proposal_does_not_count_a_leave_it_will_cancel() {
+    use ratahq_identity::MembershipState;
+    for restarted in [false, true] {
+        let mut run = Repeated::new(false).await;
+        run.split().await;
+        let between = run.between.clone();
+        run.restore(&between).await;
+        run.service.commit(invite).await.unwrap();
+        let leave = run.leave_quietly(INVITED).await;
+        if restarted {
+            run.restart().await;
+        }
+        let assignments = run
+            .merge
+            .memberships
+            .iter()
+            .map(|row| {
+                let subject = row.origin_subject.clone();
+                let assignment = if subject.as_str() == "bob" {
+                    SplitAssignment::Ambiguous
+                } else {
+                    SplitAssignment::RemainsWith { subject }
+                };
+                (row.origin_membership.to_string(), assignment)
+            })
+            .collect();
+        let filed = run
+            .service
+            .propose_identity_split(
+                &run.second,
+                ProposeSplitCommand {
+                    idempotency_key: key("split-ambiguous"),
+                    created_at_unix_seconds: NOW,
+                    case: "case-7s1".to_owned(),
+                    merge_case: "case-7m1".to_owned(),
+                    assignments,
+                    reason_class: "erroneous-merge".to_owned(),
+                    operator_principal: String::new(),
+                },
+                NOW,
+            )
+            .await
+            .unwrap()
+            .result
+            .0
+            .proposal;
+        let approved = run
+            .service
+            .approve_identity_proposal(
+                &run.first,
+                decide(
+                    "approve-ambiguous",
+                    "split",
+                    &filed.proposal_id,
+                    ProposalDecision::Approve,
+                ),
+                NOW,
+            )
+            .await
+            .unwrap()
+            .result
+            .0
+            .proposal;
+        let bob = Some(SubjectId::new("bob").unwrap());
+        assert_eq!((&filed.not_restored, &approved.not_restored), (&bob, &bob));
+        assert_eq!(run.cancelled(), [leave]);
+        assert_eq!(run.state(&run.joined), MembershipState::Suspended);
+    }
+}
+
+impl Repeated {
+    /// Merge `duplicate` into `continuing` with the sign-ins `subs`.
+    async fn chain(
+        &mut self,
+        case: &str,
+        continuing: &str,
+        duplicate: &str,
+        subs: &[&str],
+    ) -> ratahq_identity::MergeRecord {
+        let rebind = subs
+            .iter()
+            .map(|sub| {
+                let session = signed_in(self.service.service().identity(), sub).unwrap();
+                session.binding().unwrap().to_string()
+            })
+            .collect();
+        self.service
+            .open_identity_resolution_case(
+                &self.first,
+                OpenResolutionCaseCommand {
+                    idempotency_key: key(&format!("open-{case}")),
+                    created_at_unix_seconds: NOW,
+                    subject: duplicate.to_owned(),
+                    case: case.to_owned(),
+                    decision: DuplicateRiskDecision::SuspectedDuplicate,
+                    reason_class: "duplicate-signal".to_owned(),
+                    operator_principal: String::new(),
+                },
+                NOW,
+            )
+            .await
+            .unwrap();
+        let mut command = propose_merge(&format!("merge-{case}"));
+        command.case = case.to_owned();
+        command.continuing = continuing.to_owned();
+        command.duplicate = duplicate.to_owned();
+        command.rebind = rebind;
+        let id = self
+            .service
+            .propose_identity_merge(&self.first, command, NOW)
+            .await
+            .unwrap()
+            .result
+            .0
+            .proposal
+            .proposal_id;
+        let approval = decide(
+            &format!("approve-{case}"),
+            "merge",
+            &id,
+            ProposalDecision::Approve,
+        );
+        self.service
+            .approve_identity_proposal(&self.second, approval, NOW)
+            .await
+            .unwrap()
+            .result
+            .0
+            .merge_record
+            .unwrap()
+    }
+
+    /// Undo `merge`: each relation goes back to its recorded origin.
+    async fn undo(&mut self, merge: &ratahq_identity::MergeRecord) {
+        let label = format!("undo-{}", merge.case);
+        let assignments = merge
+            .memberships
+            .iter()
+            .map(|row| {
+                let subject = row.origin_subject.clone();
+                let assignment = if subject == merge.continuing {
+                    SplitAssignment::RemainsWith { subject }
+                } else {
+                    SplitAssignment::AssignTo { subject }
+                };
+                (row.origin_membership.to_string(), assignment)
+            })
+            .collect();
+        let id = self
+            .service
+            .propose_identity_split(
+                &self.second,
+                ProposeSplitCommand {
+                    idempotency_key: key(&label),
+                    created_at_unix_seconds: NOW,
+                    case: format!("{}-undone", merge.case),
+                    merge_case: merge.case.to_string(),
+                    assignments,
+                    reason_class: "erroneous-merge".to_owned(),
+                    operator_principal: String::new(),
+                },
+                NOW,
+            )
+            .await
+            .unwrap()
+            .result
+            .0
+            .proposal
+            .proposal_id;
+        self.service
+            .approve_identity_proposal(
+                &self.first,
+                decide(
+                    &format!("approve-{label}"),
+                    "split",
+                    &id,
+                    ProposalDecision::Approve,
+                ),
+                NOW,
+            )
+            .await
+            .unwrap();
+    }
+
+    /// The memberships that carry `leave`.
+    fn carriers(&self, leave: &str) -> Vec<ratahq_identity::MembershipId> {
+        let identity = self.service.service().identity();
+        identity
+            .departures()
+            .filter(|(row, _)| row.departure_id() == Some(leave))
+            .map(|(row, _)| row.membership_id.clone())
+            .collect()
+    }
+
+    async fn told_of(&self) -> Vec<String> {
+        use ratahq_store::ServiceStateStore;
+        let query = ratahq_store::BusinessHistoryQuery {
+            scope: ratahq_store::HistoryScope::Tenant {
+                tenant_id: "tenant-management".to_owned(),
+            },
+            cursor_position: None,
+            upper_revision: None,
+            limit: 10,
+            kind: Some(ratahq_store::BusinessEventKind::SubjectLeaveCancelled),
+            state: None,
+            from_unix_seconds: None,
+            to_unix_seconds: None,
+            identifier: None,
+            retention_before_unix_seconds: 0,
+        };
+        let page = self
+            .store
+            .business_history(&config().operator, &query)
+            .await
+            .unwrap();
+        page.events
+            .iter()
+            .map(|event| event.target.resource_id.clone())
+            .collect()
+    }
+}
+
+/// Bob leaves the membership of carol, into whom alice was correctly merged. A copy from before
+/// that merge holds the leave on hers and on alice's. Undoing bob's merge there cancels it on
+/// both, and tells the application of the one it knew was left.
+#[tokio::test]
+async fn a_split_cancels_a_leave_on_every_membership_that_carries_it() {
+    use ratahq_identity::MembershipState;
+    for finished in [false, true] {
+        let mut run = Repeated::new(true).await;
+        run.service
+            .commit(|owner| sign_up(owner, "carol", "sub-carol"))
+            .await
+            .unwrap();
+        let backup = run.store.detached_copy_for_test();
+        let carols = held(&run.service, "carol").unwrap().0;
+        run.chain("case-8m2", "carol", "alice", &["sub-alice", "sub-bob"])
+            .await;
+        let leave = run.leave("sub-bob").await;
+        if finished {
+            run.close("sub-bob").await;
+        }
+        run.restore(&backup).await;
+        assert_eq!(run.carriers(&leave).len(), 2);
+        run.split().await;
+        let handle = run
+            .service
+            .service()
+            .identity()
+            .membership(&carols)
+            .unwrap()
+            .handle
+            .as_str()
+            .to_owned();
+        for _ in 0..3 {
+            if finished {
+                assert_eq!(run.cancelled(), Vec::<String>::new());
+                assert_eq!(run.state(&carols), MembershipState::Terminated);
+                assert_eq!(run.state(&run.joined), MembershipState::Terminated);
+                assert_eq!(run.told_of().await, Vec::<String>::new());
+            } else {
+                assert_eq!(run.cancelled(), std::slice::from_ref(&leave));
+                assert_eq!(run.carriers(&leave), []);
+                assert_eq!(run.told_of().await, std::slice::from_ref(&handle));
+                let identity = run.service.service().identity();
+                for (id, sub) in [(&carols, "sub-carol"), (&run.joined, "sub-alice")] {
+                    assert_eq!(run.state(id), MembershipState::Active);
+                    let session = signed_in(identity, sub).unwrap();
+                    assert_eq!(session.membership(), Some(id));
+                }
+                assert!(signed_in(identity, "sub-bob").is_err());
+            }
+            run.restart().await;
+        }
+    }
+}
+
+/// Alice links a sign-in on a restored copy that still waits for the repeated split, and leaves
+/// with it. The copy is restored once more, and lacks the sign-in.
+#[tokio::test]
+async fn a_repeated_split_keeps_a_leave_made_while_it_was_pending() {
+    use ratahq_identity::MembershipState;
+    let mut run = Repeated::new(true).await;
+    run.split().await;
+    let between = run.between.clone();
+    run.restore(&between).await;
+    link_through(&mut run.service, "sub-alice", "sub-alice-later").await;
+    let own = run.leave("sub-alice-later").await;
+    run.restore(&between).await;
+    run.split().await;
+    for _ in 0..2 {
+        assert_eq!(run.cancelled(), Vec::<String>::new());
+        assert_eq!(run.carriers(&own), std::slice::from_ref(&run.joined));
+        assert_eq!(run.state(&run.joined), MembershipState::Leaving);
+        run.restart().await;
+    }
+    // The wrong person's leave in the same place is still cancelled.
+    let mut run = Repeated::new(true).await;
+    run.split().await;
+    let between = run.between.clone();
+    run.restore(&between).await;
+    run.service.commit(invite).await.unwrap();
+    let mistaken = run.leave_quietly(INVITED).await;
+    run.restore(&between).await;
+    run.split().await;
+    assert_eq!(run.cancelled(), [mistaken]);
+    assert_eq!(run.state(&run.joined), MembershipState::Active);
+}
+
+/// Bob into alice, alice into carol, carol into dave, undone in either order with a restore
+/// between the steps. A leave stands until a merge is undone that brought its sign-in there,
+/// and is then cancelled on every membership of every copy.
+async fn undo_a_chain(starter: &str, forwards: bool, ends: &[usize]) {
+    let mut run = Repeated::new(true).await;
+    run.service
+        .commit(|owner| {
+            sign_up(owner, "carol", "sub-carol")?;
+            sign_up(owner, "dave", "sub-dave")
+        })
+        .await
+        .unwrap();
+    let single = run.store.detached_copy_for_test();
+    let second = run
+        .chain("case-8m2", "carol", "alice", &["sub-alice", "sub-bob"])
+        .await;
+    let double = run.store.detached_copy_for_test();
+    let third = run
+        .chain(
+            "case-9m3",
+            "dave",
+            "carol",
+            &["sub-carol", "sub-alice", "sub-bob"],
+        )
+        .await;
+    let full = run.store.detached_copy_for_test();
+    let left = held(&run.service, "dave").unwrap().0;
+    let leave = run.leave_quietly(starter).await;
+    // A backup of a copy the leave was already replayed on.
+    run.restore(&single).await;
+    let replayed = run.store.detached_copy_for_test();
+    assert_eq!(run.carriers(&leave).len(), 3);
+
+    let merges = [run.merge.clone(), second, third];
+    let mut order = [0, 1, 2];
+    if !forwards {
+        order.reverse();
+    }
+    let mut cancelled = false;
+    for (step, merge) in order.into_iter().enumerate() {
+        let label = format!("{starter} {forwards} {step}");
+        run.restore(&full).await;
+        // Repeat the earlier ones first on every other step.
+        if step == 2 {
+            for earlier in &order[..step] {
+                run.undo(&merges[*earlier]).await;
+            }
+        }
+        assert_eq!(run.carriers(&leave).is_empty(), cancelled, "{label}");
+        run.undo(&merges[merge]).await;
+        cancelled |= ends.contains(&merge);
+        for _ in 0..2 {
+            assert_eq!(run.carriers(&leave).is_empty(), cancelled, "{label}");
+            if !cancelled {
+                assert!(run.carriers(&leave).contains(&left), "{label}");
+            }
+            run.restart().await;
+        }
+        for (name, backup) in [
+            ("full", &full),
+            ("double", &double),
+            ("single", &single),
+            ("replayed", &replayed),
+        ] {
+            run.restore(backup).await;
+            let carriers = run.carriers(&leave);
+            assert_eq!(carriers.is_empty(), cancelled, "{label} {name}");
+            assert!(cancelled || carriers.contains(&left), "{label} {name}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_chain_undone_cancels_the_first_persons_leave_everywhere() {
+    for forwards in [true, false] {
+        undo_a_chain("sub-bob", forwards, &[0, 1, 2]).await;
+    }
+}
+
+#[tokio::test]
+async fn a_chain_undone_cancels_the_second_persons_leave_where_they_were_merged() {
+    for forwards in [true, false] {
+        undo_a_chain("sub-alice", forwards, &[1, 2]).await;
+    }
+}
+
+#[tokio::test]
+async fn a_chain_undone_cancels_the_third_persons_leave_with_the_last_merge() {
+    for forwards in [true, false] {
+        undo_a_chain("sub-carol", forwards, &[2]).await;
+    }
+}
+
+#[tokio::test]
+async fn a_chain_undone_keeps_the_last_persons_own_leave() {
+    for forwards in [true, false] {
+        undo_a_chain("sub-dave", forwards, &[]).await;
     }
 }

@@ -39,6 +39,53 @@ impl DepartureStage {
 }
 
 impl IdentityRegister {
+    /// Record the product event in the same commit as the subject action.
+    pub fn mark_departure_notified(
+        &mut self,
+        _authority: &ConstitutionalBootstrap,
+        id: &MembershipId,
+    ) -> Result<(), IdentityError> {
+        let d = self
+            .memberships
+            .get_mut(id)
+            .and_then(|row| row.departure.as_mut())
+            .ok_or_else(|| IdentityError::UnknownMembership {
+                membership: id.to_string(),
+            })?;
+        d.notified = true;
+        Ok(())
+    }
+
+    /// Reapply the original identity only to a departure this call begins.
+    pub fn replay_listed_departure(
+        &mut self,
+        authority: &ConstitutionalBootstrap,
+        actor: crate::domain::ActorRef,
+        membership: &MembershipId,
+        stage: DepartureStage,
+        facts: (&str, Option<&BindingId>, bool),
+    ) -> Result<bool, IdentityError> {
+        let begins = self
+            .memberships
+            .get(membership)
+            .is_some_and(|m| next_membership_state(m.state, MembershipTransition::Leave).is_some());
+        let changed = self.reapply_departure(authority, actor, membership, stage)?;
+        if begins
+            && let Some(d) = self
+                .memberships
+                .get_mut(membership)
+                .and_then(|row| row.departure.as_mut())
+        {
+            d.id = facts.0.to_owned();
+            d.starter = facts
+                .1
+                .filter(|id| d.bindings.get(*id) == Some(&BindingState::Active))
+                .cloned();
+            d.notified = facts.2;
+        }
+        Ok(changed)
+    }
+
     /// Every membership its person has left, in membership-id order, with the stage reached.
     pub fn departures(&self) -> impl Iterator<Item = (&MembershipRecord, DepartureStage)> {
         self.memberships

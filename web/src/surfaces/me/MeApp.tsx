@@ -64,6 +64,7 @@ interface SubjectMembershipRecord {
   membership_handle: string;
   state: string;
   current_session?: boolean;
+  leave_cancelled?: boolean;
   projection?: {
     claims: SubjectClaim[];
     truncated?: boolean;
@@ -848,6 +849,12 @@ export function MeApp() {
                   <p className="field-description">
                     Membership handle: <code>{m.membership_handle}</code>
                   </p>
+                  {m.leave_cancelled && (
+                    <p className="card-subtitle" role="status">
+                      A request to leave this application was cancelled because an account merge
+                      was undone. To leave, choose “Leave this membership” and confirm your identity.
+                    </p>
+                  )}
                   {!m.projection ? (
                     <p className="card-subtitle">Ended: no live record is shown.</p>
                   ) : m.projection.claims.length === 0 ? (
