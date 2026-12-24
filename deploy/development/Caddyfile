@@ -1,3 +1,28 @@
+# Retire idle upstream connections before the server's header deadline.
+(api_proxy) {
+	reverse_proxy ratahq:8791 {
+		transport http {
+			keepalive 8s
+		}
+	}
+}
+
+(shell_proxy) {
+	reverse_proxy shell:8890 {
+		transport http {
+			keepalive 8s
+		}
+	}
+}
+
+(operator_proxy) {
+	reverse_proxy ratahq:8890 {
+		transport http {
+			keepalive 8s
+		}
+	}
+}
+
 {$DEVELOPMENT_DOMAIN} {
 	# The development edge is intentionally a workload API, not a browser API. Caddy adds no
 	# CORS policy, never exposes management routes, and rejects bodies above the runtime ceiling.
@@ -33,10 +58,10 @@
 	}
 
 	handle /healthz {
-		reverse_proxy ratahq:8791
+		import api_proxy
 	}
 	handle /readyz {
-		reverse_proxy ratahq:8791
+		import api_proxy
 	}
 
 	@token_exchange {
@@ -44,7 +69,7 @@
 		path /api/v1/token
 	}
 	handle @token_exchange {
-		reverse_proxy ratahq:8791
+		import api_proxy
 	}
 
 	@typed_claim_submit {
@@ -52,7 +77,7 @@
 		path /api/v1/contribution/typed-claims
 	}
 	handle @typed_claim_submit {
-		reverse_proxy ratahq:8791
+		import api_proxy
 	}
 
 	# Registration filing is a workload-authenticated public write (submission scope),
@@ -63,7 +88,7 @@
 		path /api/v1/registration-requests
 	}
 	handle @registration_filing {
-		reverse_proxy ratahq:8791
+		import api_proxy
 	}
 
 	# Applicant status is a proof-only public read boundary. It does not reuse
@@ -73,7 +98,7 @@
 		path /api/v1/registration-status/challenge /api/v1/registration-status
 	}
 	handle @registration_status {
-		reverse_proxy ratahq:8791
+		import api_proxy
 	}
 
 	# Authenticated consumer history is a workload-scoped read. It stays on the
@@ -84,7 +109,7 @@
 		path /api/v1/history /api/v1/history/detail
 	}
 	handle @consumer_history {
-		reverse_proxy ratahq:8791
+		import api_proxy
 	}
 
 	@lifecycle_submit {
@@ -92,7 +117,7 @@
 		path /api/v1/contribution/lifecycle-events
 	}
 	handle @lifecycle_submit {
-		reverse_proxy ratahq:8791
+		import api_proxy
 	}
 
 	# Subject and claim identifiers are opaque UTF-8, including URI-shaped values. Clients percent-encode
@@ -104,7 +129,7 @@
 		path_regexp passport_projection ^/api/v1/passport/subjects/.+/projection$
 	}
 	handle @passport_projection {
-		reverse_proxy ratahq:8791
+		import api_proxy
 	}
 
 	@passport_commands {
@@ -112,7 +137,7 @@
 		path /api/v1/passport/grants /api/v1/passport/reliability-derivation /api/v1/passport/room-moderation-projection /api/v1/passport/trust-opinion
 	}
 	handle @passport_commands {
-		reverse_proxy ratahq:8791
+		import api_proxy
 	}
 
 	# Owner-presentation grant lifecycle (inspect, withdraw, supersede, narrow) is part of the
@@ -122,7 +147,7 @@
 		path_regexp passport_grant_inspect ^/api/v1/passport/grants/[^/]+$
 	}
 	handle @passport_grant_inspect {
-		reverse_proxy ratahq:8791
+		import api_proxy
 	}
 
 	@passport_grant_commands {
@@ -130,7 +155,7 @@
 		path_regexp passport_grant_commands ^/api/v1/passport/grants/[^/]+/(withdraw|supersede|narrow)$
 	}
 	handle @passport_grant_commands {
-		reverse_proxy ratahq:8791
+		import api_proxy
 	}
 
 	@claim_dispute {
@@ -138,7 +163,7 @@
 		path_regexp claim_dispute ^/api/v1/contribution/claims/.+/dispute-state$
 	}
 	handle @claim_dispute {
-		reverse_proxy ratahq:8791
+		import api_proxy
 	}
 
 	# Platform evidence intake: workload-authenticated (submission scope) writes into the
@@ -148,7 +173,7 @@
 		path /api/v1/evidence/records /api/v1/evidence/transitions
 	}
 	handle @evidence_intake {
-		reverse_proxy ratahq:8791
+		import api_proxy
 	}
 
 	# The calling application's platform handle (a derivation; reads nothing from the ledger).
@@ -157,7 +182,7 @@
 		path /api/v1/evidence/platform-handle
 	}
 	handle @evidence_platform_handle {
-		reverse_proxy ratahq:8791
+		import api_proxy
 	}
 
 	# When the calling application's access ends, and whether to ask for a renewal.
@@ -166,7 +191,7 @@
 		path /api/v1/access
 	}
 	handle @access_term {
-		reverse_proxy ratahq:8791
+		import api_proxy
 	}
 
 	# Workloads enrol and inspect only their own application's memberships.
@@ -175,7 +200,7 @@
 		path /api/v1/memberships
 	}
 	handle @membership_enrolment {
-		reverse_proxy ratahq:8791
+		import api_proxy
 	}
 
 	@membership_read {
@@ -183,7 +208,7 @@
 		path_regexp membership_read ^/api/v1/memberships/[^/]+$
 	}
 	handle @membership_read {
-		reverse_proxy ratahq:8791
+		import api_proxy
 	}
 
 	# First-binding invitations and two-sided claim links: the application's own workload credential.
@@ -192,7 +217,7 @@
 		path_regexp membership_invitation ^/api/v1/memberships/[^/]+/(invitations|claim-links)$
 	}
 	handle @membership_invitation {
-		reverse_proxy ratahq:8791
+		import api_proxy
 	}
 
 	handle {
@@ -229,7 +254,7 @@
 		path / /join /consumer /consumer/config /llms.txt /llms-full.txt /static/*
 	}
 	handle @public_read {
-		reverse_proxy shell:8890
+		import shell_proxy
 	}
 
 	@public_join_filing {
@@ -237,7 +262,7 @@
 		path /join/requests /join/status/challenge /join/status
 	}
 	handle @public_join_filing {
-		reverse_proxy shell:8890
+		import shell_proxy
 	}
 
 	@public_consumer_api {
@@ -245,7 +270,7 @@
 		path /consumer/verify /consumer/access /consumer/typed-claims /consumer/lifecycle-events /consumer/projection /consumer/dispute-state /consumer/history /consumer/history/detail /consumer/memberships /consumer/memberships/inspect /consumer/evidence/platform-handle /consumer/evidence/records /consumer/evidence/transitions /consumer/passport/grants /consumer/passport/trust-opinion
 	}
 	handle @public_consumer_api {
-		reverse_proxy shell:8890
+		import shell_proxy
 	}
 
 	# Friendly denial: same words for unknown paths and private surfaces, so
@@ -284,7 +309,7 @@
 		path /me /static/me.js /static/me.css /api/v1/subject/login/callback /api/v1/subject/session /api/v1/subject/record /api/v1/subject/bindings /api/v1/subject/grants /api/v1/subject/passkeys
 	}
 	handle @subject_document {
-		reverse_proxy ratahq:8791
+		import api_proxy
 	}
 
 	@subject_write {
@@ -292,7 +317,7 @@
 		path /api/v1/subject/login /api/v1/subject/invitations/redeem /api/v1/subject/logout /api/v1/subject/step-up /api/v1/subject/bindings/link /api/v1/subject/bindings/unlink /api/v1/subject/memberships/current/leave /api/v1/subject/memberships/current/close-departure /api/v1/subject/recovery-codes /api/v1/subject/recovery/attempts /api/v1/subject/recovery/contest /api/v1/subject/claims/accept /api/v1/subject/grants /api/v1/subject/passkeys /api/v1/subject/passkeys/start /api/v1/subject/passkeys/confirmation /api/v1/subject/passkeys/confirmation/start
 	}
 	handle @subject_write {
-		reverse_proxy ratahq:8791
+		import api_proxy
 	}
 
 	@subject_claim_contest {
@@ -300,7 +325,7 @@
 		path_regexp subject_claim_contest ^/api/v1/subject/claims/.+/contest$
 	}
 	handle @subject_claim_contest {
-		reverse_proxy ratahq:8791
+		import api_proxy
 	}
 
 	@subject_passkey_removal {
@@ -308,7 +333,7 @@
 		path_regexp subject_passkey_removal ^/api/v1/subject/passkeys/[^/]+/removal(/cancel)?$
 	}
 	handle @subject_passkey_removal {
-		reverse_proxy ratahq:8791
+		import api_proxy
 	}
 
 	@subject_grant_commands {
@@ -316,7 +341,7 @@
 		path_regexp subject_grant_commands ^/api/v1/subject/grants/[^/]+/(narrow|withdraw)$
 	}
 	handle @subject_grant_commands {
-		reverse_proxy ratahq:8791
+		import api_proxy
 	}
 
 	handle {
@@ -357,7 +382,7 @@ shell.{$DEVELOPMENT_DOMAIN} {
 		path / /workbench /join /consumer /consumer/config /llms.txt /llms-full.txt /static/* /healthz /readyz
 	}
 	handle @browser_read {
-		reverse_proxy shell:8890
+		import shell_proxy
 	}
 
 	@demo_submit {
@@ -365,7 +390,7 @@ shell.{$DEVELOPMENT_DOMAIN} {
 		path /demo/contribution/typed-claims
 	}
 	handle @demo_submit {
-		reverse_proxy shell:8890
+		import shell_proxy
 	}
 
 	@demo_lifecycle {
@@ -373,7 +398,7 @@ shell.{$DEVELOPMENT_DOMAIN} {
 		path /demo/contribution/lifecycle-events
 	}
 	handle @demo_lifecycle {
-		reverse_proxy shell:8890
+		import shell_proxy
 	}
 
 	# Self-service registration filing and proof-only status checks. The join page
@@ -384,7 +409,7 @@ shell.{$DEVELOPMENT_DOMAIN} {
 		path /join/requests /join/status/challenge /join/status
 	}
 	handle @join_filing {
-		reverse_proxy shell:8890
+		import shell_proxy
 	}
 
 	# Approved-consumer actions. Each carries a caller-signed assertion the
@@ -394,7 +419,7 @@ shell.{$DEVELOPMENT_DOMAIN} {
 		path /consumer/verify /consumer/access /consumer/typed-claims /consumer/lifecycle-events /consumer/projection /consumer/dispute-state /consumer/history /consumer/history/detail /consumer/memberships /consumer/memberships/inspect /consumer/evidence/platform-handle /consumer/evidence/records /consumer/evidence/transitions /consumer/passport/grants /consumer/passport/trust-opinion
 	}
 	handle @consumer_api {
-		reverse_proxy shell:8890
+		import shell_proxy
 	}
 
 	@demo_dispute {
@@ -402,7 +427,7 @@ shell.{$DEVELOPMENT_DOMAIN} {
 		path_regexp demo_dispute ^/demo/contribution/claims/.+/dispute-state$
 	}
 	handle @demo_dispute {
-		reverse_proxy shell:8890
+		import shell_proxy
 	}
 
 	@demo_passport {
@@ -410,7 +435,7 @@ shell.{$DEVELOPMENT_DOMAIN} {
 		path_regexp demo_passport ^/demo/passport/subjects/.+/projection$
 	}
 	handle @demo_passport {
-		reverse_proxy shell:8890
+		import shell_proxy
 	}
 
 	handle {
@@ -456,7 +481,7 @@ shell.{$DEVELOPMENT_DOMAIN} {
 	}
 
 	handle @operator_doc {
-		reverse_proxy ratahq:8890
+		import operator_proxy
 	}
 
 	@operator_session {
@@ -465,7 +490,7 @@ shell.{$DEVELOPMENT_DOMAIN} {
 	}
 
 	handle @operator_session {
-		reverse_proxy ratahq:8890
+		import operator_proxy
 	}
 
 	# SSO entry points. The shell answers only when OIDC is configured;
@@ -476,7 +501,7 @@ shell.{$DEVELOPMENT_DOMAIN} {
 	}
 
 	handle @operator_oidc {
-		reverse_proxy ratahq:8890
+		import operator_proxy
 	}
 
 	@operator_reads {
@@ -485,7 +510,7 @@ shell.{$DEVELOPMENT_DOMAIN} {
 	}
 
 	handle @operator_reads {
-		reverse_proxy ratahq:8890
+		import operator_proxy
 	}
 
 	@operator_operation {
@@ -494,7 +519,7 @@ shell.{$DEVELOPMENT_DOMAIN} {
 	}
 
 	handle @operator_operation {
-		reverse_proxy ratahq:8890
+		import operator_proxy
 	}
 
 	@operator_history {
@@ -503,7 +528,7 @@ shell.{$DEVELOPMENT_DOMAIN} {
 	}
 
 	handle @operator_history {
-		reverse_proxy ratahq:8890
+		import operator_proxy
 	}
 
 	@operator_onboard {
@@ -512,7 +537,7 @@ shell.{$DEVELOPMENT_DOMAIN} {
 	}
 
 	handle @operator_onboard {
-		reverse_proxy ratahq:8890
+		import operator_proxy
 	}
 
 	@operator_lifecycle {
@@ -521,7 +546,7 @@ shell.{$DEVELOPMENT_DOMAIN} {
 	}
 
 	handle @operator_lifecycle {
-		reverse_proxy ratahq:8890
+		import operator_proxy
 	}
 
 	@operator_application_lifecycle {
@@ -530,7 +555,7 @@ shell.{$DEVELOPMENT_DOMAIN} {
 	}
 
 	handle @operator_application_lifecycle {
-		reverse_proxy ratahq:8890
+		import operator_proxy
 	}
 
 	@operator_lifecycle_operation {
@@ -539,7 +564,7 @@ shell.{$DEVELOPMENT_DOMAIN} {
 	}
 
 	handle @operator_lifecycle_operation {
-		reverse_proxy ratahq:8890
+		import operator_proxy
 	}
 
 	@operator_dispute {
@@ -548,7 +573,7 @@ shell.{$DEVELOPMENT_DOMAIN} {
 	}
 
 	handle @operator_dispute {
-		reverse_proxy ratahq:8890
+		import operator_proxy
 	}
 
 	@operator_registration {
@@ -557,7 +582,7 @@ shell.{$DEVELOPMENT_DOMAIN} {
 	}
 
 	handle @operator_registration {
-		reverse_proxy ratahq:8890
+		import operator_proxy
 	}
 
 	@operator_registration_decision {
@@ -566,7 +591,7 @@ shell.{$DEVELOPMENT_DOMAIN} {
 	}
 
 	handle @operator_registration_decision {
-		reverse_proxy ratahq:8890
+		import operator_proxy
 	}
 
 	@operator_trust_advisor {
@@ -575,7 +600,7 @@ shell.{$DEVELOPMENT_DOMAIN} {
 	}
 
 	handle @operator_trust_advisor {
-		reverse_proxy ratahq:8890
+		import operator_proxy
 	}
 
 	handle {

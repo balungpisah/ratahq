@@ -155,7 +155,8 @@ def parse_site_blocks(text: str) -> list[tuple[str, str]]:
     for addr, inner in blocks:
         if addr.startswith("("):
             continue
-        for name, body in snippets.items():
+        # Caddy imports previously defined snippets, including inside operator_site.
+        for name, body in reversed(snippets.items()):
             inner = re.sub(rf"(?m)^\s*import\s+{re.escape(name)}\s*$", lambda _m, b=body: b, inner)
         if re.search(r"(?m)^\s*import\s", inner):
             fail(f"Caddy site {addr!r} imports an unknown snippet")
@@ -272,6 +273,25 @@ def request_cases(routes: list[tuple[str, str]] | tuple) -> list[tuple[str, str,
 
 def proxy_rules(inner: str, upstream: str) -> list[tuple[set[str], re.Pattern[str]]]:
     """Read this Caddyfile's explicit method/path matchers, not prose or script needles."""
+    # All sites use the shorter API deadline, including the shell proxies.
+    server = read(ROOT / "engine/ratahq-api/src/main.rs")
+    deadline = re.search(r"(?m)^const HEADER_READ_TIMEOUT: Duration = Duration::from_secs\((\d+)\);$", server)
+    if not deadline:
+        fail("cannot determine API header timeout")
+
+    def checked_proxy(match: re.Match[str]) -> str:
+        if int(match[2]) >= int(deadline[1]):
+            fail(f"upstream keepalive must be below {deadline[1]}s")
+        return f"reverse_proxy {match[1]}"
+
+    inner, count = re.subn(
+        r"(?m)^[ \t]*reverse_proxy[ \t]+(\S+)[ \t]+\{\s*"
+        r"transport\s+http\s+\{\s*keepalive\s+([1-9][0-9]*)s\s*\}\s*\}[ \t]*$",
+        checked_proxy,
+        inner,
+    )
+    if count != len(re.findall(r"\breverse_proxy\b", inner)):
+        fail("each reverse_proxy requires an explicit HTTP keepalive in seconds")
     matchers = dict(re.findall(r"(?m)^\s*@(\w+)\s*\{([^{}]*)\}", inner))
     rules = []
     handles = re.findall(r"handle(?:\s+([^\s{]+))?\s*\{([^{}]*)\}", inner)

@@ -24,6 +24,7 @@ grep -Fq 'GATE_REFERENCES_OK' "$TEST_ROOT/references.out"
 python3 scripts/test_check_gate_references.py >"$TEST_ROOT/references-tests.out" 2>&1
 
 # The proxy forwards exactly the routes that the API and shell routers serve.
+python3 scripts/development/test_edge_route_contract.py
 python3 scripts/development/check-edge-route-contract.py --static >"$TEST_ROOT/edge-routes.out"
 grep -Fxq 'DEVELOPMENT_EDGE_ROUTE_CONTRACT_STATIC_OK' "$TEST_ROOT/edge-routes.out"
 
