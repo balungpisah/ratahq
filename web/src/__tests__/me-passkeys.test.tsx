@@ -136,7 +136,7 @@ describe("Passkeys on the person's page", () => {
   it("removes a passkey after confirming with a passkey", async () => {
     await openTab(/Memberships/);
     await screen.findByText("Laptop");
-    press("Remove Laptop");
+    press("Confirm to remove Laptop");
     await screen.findByText(/You can now remove a passkey/);
     expect(paths()).toEqual([
       `${SUBJECT}/passkeys/confirmation/start`,
@@ -152,7 +152,7 @@ describe("Passkeys on the person's page", () => {
   it("adds another passkey under the name the person gives", async () => {
     await openTab(/Memberships/);
     await screen.findByText("Laptop");
-    press("Add another passkey");
+    press("Confirm to add another passkey");
     fireEvent.input(await screen.findByLabelText("Name of the new passkey"), {
       target: { value: " Tablet " },
     });
@@ -236,13 +236,13 @@ describe("Passkeys on the person's page", () => {
     passkeys = [PHONE, { ...LAPTOP, removal_effective_at_unix_seconds: 1_900_000_000 }];
     await openTab(/Memberships/);
     await screen.findByText("Phone");
-    expect(screen.queryByRole("button", { name: "Remove Phone" })).toBeNull();
+    expect(screen.queryByRole("button", { name: /remove phone/i })).toBeNull();
   });
 
   it("asks for a name the service accepts before the device makes a passkey", async () => {
     await openTab(/Memberships/);
     await screen.findByText("Laptop");
-    press("Add another passkey");
+    press("Confirm to add another passkey");
     const field = await screen.findByLabelText("Name of the new passkey");
     const create = () => screen.getByRole<HTMLButtonElement>("button", { name: "Create passkey" });
     for (const [name, accepted] of [
@@ -259,7 +259,7 @@ describe("Passkeys on the person's page", () => {
   it("says that the device already has a passkey", async () => {
     await openTab(/Memberships/);
     await screen.findByText("Laptop");
-    press("Add another passkey");
+    press("Confirm to add another passkey");
     fireEvent.input(await screen.findByLabelText("Name of the new passkey"), {
       target: { value: "Again" },
     });
@@ -290,7 +290,7 @@ describe("Passkeys on the person's page", () => {
     passkeys = [PHONE, { ...LAPTOP, removal_effective_at_unix_seconds: 1_900_000_000 }];
     await openTab(/Memberships/);
     await screen.findByText(/Will be removed on/);
-    press("Keep Laptop");
+    press("Sign in to keep Laptop");
     await waitFor(() => expect(paths()).toEqual([`${SUBJECT}/step-up`]));
     expect(writes[0].body).toMatchObject({ action: "cancel-passkey-removal" });
   });
@@ -313,7 +313,7 @@ describe("Passkeys on the person's page", () => {
     };
     await openTab(/Memberships/);
     await screen.findByText("Laptop");
-    press("Remove Laptop");
+    press("Confirm to remove Laptop");
     await screen.findByText(/You can now remove a passkey/);
     expect(paths()).toEqual([
       `${SUBJECT}/passkeys/confirmation/start`,

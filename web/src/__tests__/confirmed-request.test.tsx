@@ -267,11 +267,11 @@ describe("other surfaces", () => {
   });
 
   it.each([
-    [null, "Remove Phone", /passkey first; it does not yet remove passkey passkey-1, "Phone"/, "passkeys/confirmation/start"],
+    [null, "Confirm to remove Phone", /passkey first; it does not yet remove passkey passkey-1, "Phone"/, "passkeys/confirmation/start"],
     ["remove-passkey", "Remove Phone", /^Removes passkey passkey-1, "Phone", in 72 hours/, "passkeys/passkey-1/removal"],
-    [null, "Keep Tablet", /sign in again first; it does not yet cancel the removal of passkey passkey-3/, "step-up"],
+    [null, "Sign in to keep Tablet", /sign in again first; it does not yet cancel the removal of passkey passkey-3/, "step-up"],
     ["cancel-passkey-removal", "Keep Tablet", /^Cancels the removal of passkey passkey-3/, "passkeys/passkey-3/removal/cancel"],
-    [null, "Add another passkey", /passkey first; it does not yet add a passkey/, "passkeys/confirmation/start"],
+    [null, "Confirm to add another passkey", /passkey first; it does not yet add a passkey/, "passkeys/confirmation/start"],
     ["add-passkey", "Create passkey", /^Makes passkey "Watch" on this device/, "passkeys"],
   ])("me: confirmed for %s, %s says what that press does", async (step_up_action, name, says, path) => {
     replies["/api/v1/subject/session"] = {

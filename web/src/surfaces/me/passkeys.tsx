@@ -149,14 +149,14 @@ export function PasskeysPanel({ passkeys, confirmedFor, requests }: PasskeysPane
           </div>
           {passkey.removal_effective_at_unix_seconds ? (
             <Button size="sm" request={requests.keep(passkey)}>
-              Keep {passkey.name}
+              {confirmedFor("cancel-passkey-removal") ? "Keep" : "Sign in to keep"} {passkey.name}
             </Button>
           ) : passkeys.some(
               (other) =>
                 other.passkey !== passkey.passkey && !other.removal_effective_at_unix_seconds,
             ) ? (
             <Button size="sm" variant="danger" request={requests.remove(passkey)}>
-              Remove {passkey.name}
+              {confirmedFor("remove-passkey") ? "Remove" : "Confirm to remove"} {passkey.name}
             </Button>
           ) : null}
         </div>
@@ -180,7 +180,7 @@ export function PasskeysPanel({ passkeys, confirmedFor, requests }: PasskeysPane
         </div>
       ) : (
         <div>
-          <Button request={requests.addAnother}>Add another passkey</Button>
+          <Button request={requests.addAnother}>Confirm to add another passkey</Button>
         </div>
       )}
     </section>

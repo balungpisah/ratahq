@@ -455,8 +455,8 @@ async function me({ open, api }) {
   api.state.passkeys = api.contract.fixture("subject-passkeys-response").passkeys;
   page = await signIn({ class: "ordinary" });
   await page.tab("Memberships & Claim Link");
-  await page.press("Keep Laptop", stepUp);
-  await page.press("Add another passkey", [...confirmed, ...refresh]);
+  await page.press("Sign in to keep Laptop", stepUp);
+  await page.press("Confirm to add another passkey", [...confirmed, ...refresh]);
   await page.fill("Name of the new passkey", "Tablet");
   await page.press("Create passkey", [`POST ${passkeys}/start`, `POST ${passkeys}`, ...refresh]);
   // The last passkey that stays cannot be removed, so first there are two.
@@ -465,7 +465,7 @@ async function me({ open, api }) {
   api.state.passkeys = [phone, laptop];
   page = await signIn({ class: "ordinary" });
   await page.tab("Memberships & Claim Link");
-  await page.press("Remove Phone", [...confirmed, ...refresh]);
+  await page.press("Confirm to remove Phone", [...confirmed, ...refresh]);
   await page.press("Remove Phone", [`POST ${passkeys}/*/removal`, ...refresh]);
   for (const [tab, buttons] of [
     ["Memberships & Claim Link", ["Link another account", "Remove https://idp.example"]],
