@@ -4,7 +4,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -21,14 +21,15 @@ use ratahq_service::{
     ASSESSMENT_SCHEMA, AssessmentContent, AssessmentDirection, AssessmentId, AssessmentMeaning,
     AssessmentWire, CANONICAL_CONTINUITY_ROSTER_SCHEMA, CanonicalContinuityRosterContent,
     CanonicalContinuityRosterWire, ContextId, ContinuityDisposition, ContinuityEntry,
-    ControlGroupId, EvidenceContextRef, EvidenceEnvelope, EvidenceIdempotencyKey,
-    EvidenceKeyRegistry, EvidenceRecordRequest, EvidenceRetentionPolicy,
-    IdentityMembershipProvisioning, MembershipHandle, OUTCOME_SCHEMA, ObservationOpportunityId,
-    OutcomeContent, OutcomeId, OutcomeTypeId, OutcomeWire, PersistedService, PortabilityDefault,
-    ProvenanceChannel, RESOLUTION_SCHEMA, RecordAuthorityDeclaration, RegisteredPurposeId,
-    ResolutionBearing, ResolutionContent, ResolutionId, ResolutionWire, SubmittedEvidenceRecord,
-    SubmittedProtectedReference, SubmittedProvenance, TRUST_RELEASE_SCHEMA, TrustRelease,
-    TrustReleaseContent, UpstreamFactId, VisibilityDefault, VocabularyPackId,
+    ControlGroupId, EVIDENCE_LIFECYCLE_TRANSITION_SCHEMA, EvidenceContextRef, EvidenceEnvelope,
+    EvidenceIdempotencyKey, EvidenceKeyRegistry, EvidenceLifecycleTransitionContent,
+    EvidenceRecordRequest, EvidenceRetentionPolicy, IdentityMembershipProvisioning,
+    MembershipHandle, OUTCOME_SCHEMA, ObservationOpportunityId, OutcomeContent, OutcomeId,
+    OutcomeTypeId, OutcomeWire, PersistedService, PortabilityDefault, ProvenanceChannel,
+    RESOLUTION_SCHEMA, RecordAuthorityDeclaration, RegisteredPurposeId, ResolutionBearing,
+    ResolutionContent, ResolutionId, ResolutionWire, SubmittedEvidenceRecord,
+    SubmittedProtectedReference, SubmittedProvenance, TRUST_RELEASE_SCHEMA, TransitionKind,
+    TrustRelease, TrustReleaseContent, UpstreamFactId, VisibilityDefault, VocabularyPackId,
     publish_continuity_roster,
 };
 use ratahq_store::{EvidenceV2Store, InMemoryStore};
@@ -202,13 +203,29 @@ fn submission(record: SubmittedEvidenceRecord, signature_hex: String) -> Evidenc
 
 fn assessment(
     id: &str,
+    members: (&str, &str),
+    meaning: AssessmentMeaning,
+    direction: AssessmentDirection,
+) -> (String, EvidenceRecordRequest) {
+    assessment_in(CONTEXT, id, members, meaning, direction)
+}
+
+fn assessment_in(
+    context: &str,
+    id: &str,
     (actor, subject): (&str, &str),
     meaning: AssessmentMeaning,
     direction: AssessmentDirection,
 ) -> (String, EvidenceRecordRequest) {
+    let mut envelope = envelope(actor, id, NOW - 500);
+    envelope.contexts = BTreeSet::from([EvidenceContextRef {
+        context_id: ContextId::new(context).unwrap(),
+        vocabulary_pack_id: VocabularyPackId::new("vocabulary-1").unwrap(),
+        vocabulary_pack_version: 1,
+    }]);
     let content = AssessmentContent {
         assessment_id: AssessmentId::new(local(id)).unwrap(),
-        envelope: envelope(actor, id, NOW - 500),
+        envelope,
         subject_handle: MembershipHandle::new(subject).unwrap(),
         meaning,
         direction,
@@ -547,6 +564,256 @@ async fn a_published_opinion_answers_its_exact_body() {
             },
         }})
     );
+}
+
+/// The numbers one community opinion about the target publishes, and how many of the disputed
+/// records about it were left out.
+async fn target_numbers(fixture: &Fixture) -> (Value, Value) {
+    numbers_of(fixture, &fixture.members[2], CONTEXT).await
+}
+
+async fn numbers_of(fixture: &Fixture, subject: &str, context: &str) -> (Value, Value) {
+    let body = body(fixture, subject, None, context);
+    let (status, _, answer) = send(&fixture.app, post(Some(&fixture.consumer), &body)).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let answer = &answer["result"];
+    (
+        json!([answer["favourable"], answer["unfavourable"]]),
+        answer["disputed_excluded"].clone(),
+    )
+}
+
+/// One transition of the referee's first vouch for the target, signed by the platform: the
+/// status it leaves, or the refusal.
+async fn move_vouch(fixture: &Fixture, step: &str, kind: TransitionKind, actor: &str) -> String {
+    move_record(fixture, step, kind, actor, ("r-t-1", None)).await
+}
+
+/// One favourable vouch by the referee: the first one about the target, or a record to correct
+/// it with.
+fn vouch(
+    fixture: &Fixture,
+    record: &str,
+    subject: &str,
+    context: &str,
+) -> (String, EvidenceRecordRequest) {
+    assessment_in(
+        context,
+        record,
+        (&fixture.members[1], subject),
+        AssessmentMeaning::InferredCapability,
+        AssessmentDirection::Favorable,
+    )
+}
+
+/// Submits one record and answers its content digest.
+async fn submit(fixture: &Fixture, (key, record): (String, EvidenceRecordRequest)) -> String {
+    let record = serde_json::to_value(&record).unwrap();
+    let path = "/api/v1/evidence/records";
+    let request = command_request(path, record, &fixture.consumer, &key);
+    let (status, _, body) = send(&fixture.app, request).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body["result"]["content_digest"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+/// The same for any copy of that vouch, naming the record and digest of a successor if asked.
+async fn move_record(
+    fixture: &Fixture,
+    step: &str,
+    kind: TransitionKind,
+    actor: &str,
+    (record, successor): (&str, Option<(&str, &str)>),
+) -> String {
+    let (_, vouch) = vouch(fixture, record, &fixture.members[2], CONTEXT);
+    let SubmittedEvidenceRecord::Assessment { wire } = vouch.record else {
+        unreachable!()
+    };
+    let content: EvidenceLifecycleTransitionContent = serde_json::from_value(json!({
+        "transition_id": local(step),
+        "actor_handle": actor,
+        "idempotency_key": delivery(step),
+        "key_epoch": 1,
+        "target": {"kind": "assessment", "id": local(record)},
+        "kind": kind,
+        "predecessor_digest": wire.content_digest,
+        "successor": successor.map(|(id, digest)| json!({
+            "record": {"kind": "assessment", "id": local(id)}, "content_digest": digest,
+        })),
+        "occurred_at": NOW - 100,
+        "expires_at": NOW + 86_400,
+    }))
+    .unwrap();
+    let (signature_sha256, content_digest, signature_hex) = sign(&content);
+    let transition = json!({
+        "transition": {
+            "schema_version": EVIDENCE_LIFECYCLE_TRANSITION_SCHEMA,
+            "content": content,
+            "signature_sha256": signature_sha256,
+            "content_digest": content_digest,
+        },
+        "signature_hex": signature_hex,
+        "provenance": {"channel": "consumer-declaration", "observation_opportunity_id": "opportunity-1"},
+    });
+    let (_, _, answer) = send(
+        &fixture.app,
+        command_request(
+            "/api/v1/evidence/transitions",
+            transition,
+            &fixture.consumer,
+            &delivery(step),
+        ),
+    )
+    .await;
+    answer["result"]["lifecycle_status"]
+        .as_str()
+        .or(answer["code"].as_str())
+        .unwrap_or_else(|| panic!("{answer}"))
+        .to_owned()
+}
+
+/// The product signs for every member, so nothing it sends can end a member's dispute about the
+/// product's own record or make that record count again. It may still withdraw the record.
+#[tokio::test]
+async fn a_product_cannot_make_a_disputed_record_count_again() {
+    use TransitionKind::{Appeal, Dispute, ReEntry, Withdrawal};
+    const REFUSED: &str = "evidence-transition-forbidden";
+    let fixture = fixture().await;
+    let [_, referee, target, other, _] = fixture.members.each_ref().map(String::as_str);
+    let platform = ratahq_contract::platform_handle(TENANT, APPLICATION);
+    let counted = target_numbers(&fixture).await;
+
+    let answer = move_vouch(&fixture, "dispute", Dispute, target).await;
+    assert_eq!(answer, "disputed");
+    let disputed = target_numbers(&fixture).await;
+    assert_ne!(disputed.0, counted.0);
+    assert_eq!(disputed.1, 1);
+    for (step, actor) in [
+        ("appeal-other", other),
+        ("appeal-filer", target),
+        ("appeal-author", referee),
+        ("appeal-platform", platform.as_str()),
+    ] {
+        let answer = move_vouch(&fixture, step, Appeal, actor).await;
+        assert_eq!(answer, REFUSED, "{step}");
+    }
+    assert_eq!(target_numbers(&fixture).await, disputed);
+
+    let answer = move_vouch(&fixture, "withdraw", Withdrawal, referee).await;
+    assert_eq!(answer, "withdrawn");
+    let answer = move_vouch(&fixture, "re-enter", ReEntry, referee).await;
+    assert_eq!(answer, REFUSED);
+    // The product took the fact back, so it is no longer reported as left out.
+    assert_eq!(target_numbers(&fixture).await, (disputed.0, json!(0)));
+}
+
+/// A correction of a disputed record is accepted, but every record that replaces it, directly or
+/// in turn, stays out of the opinion and counts as left out. The order of the corrections does
+/// not matter. Without a dispute the last record counts.
+#[tokio::test]
+async fn a_dispute_also_holds_the_records_that_correct_the_disputed_one() {
+    use TransitionKind::{Correction, Dispute};
+    let first = ("r-t-1", "r-t-1-b");
+    let second = ("r-t-1-b", "r-t-1-c");
+    for (disputes, order) in [
+        (true, [first, second]),
+        (true, [second, first]),
+        (false, [first, second]),
+        (false, [second, first]),
+    ] {
+        let fixture = fixture().await;
+        let [_, referee, target, ..] = fixture.members.each_ref().map(String::as_str);
+        let counted = target_numbers(&fixture).await;
+        if disputes {
+            let answer = move_vouch(&fixture, "dispute", Dispute, target).await;
+            assert_eq!(answer, "disputed");
+        }
+        let expected = target_numbers(&fixture).await;
+        assert_eq!(expected == counted, !disputes);
+        let mut digests = BTreeMap::new();
+        for copy in ["r-t-1-b", "r-t-1-c"] {
+            digests.insert(
+                copy,
+                submit(&fixture, vouch(&fixture, copy, target, CONTEXT)).await,
+            );
+        }
+        for (old, new) in order {
+            let step = format!("correct-{old}");
+            let successor = Some((new, digests[new].as_str()));
+            let answer = move_record(&fixture, &step, Correction, referee, (old, successor)).await;
+            assert_eq!(answer, "corrected");
+        }
+        assert_eq!(
+            target_numbers(&fixture).await,
+            expected,
+            "{disputes} {order:?}"
+        );
+    }
+}
+
+/// A correction that names another member or another context takes the hold with it: the
+/// successor stays out there, and counts there as left out.
+#[tokio::test]
+async fn a_dispute_follows_a_correction_to_another_member_or_context() {
+    use TransitionKind::{Correction, Dispute};
+    const ELSEWHERE: &str = "context-http-elsewhere";
+    for (to_member, disputes) in [(true, true), (true, false), (false, true), (false, false)] {
+        let fixture = fixture().await;
+        let [_, referee, target, _, silent] = fixture.members.each_ref().map(String::as_str);
+        let (subject, context) = if to_member {
+            (silent, CONTEXT)
+        } else {
+            (target, ELSEWHERE)
+        };
+        // The defaults serve elsewhere, and answer only once the platform has spoken there.
+        let platform = ratahq_contract::platform_handle(TENANT, APPLICATION);
+        let attestation = assessment_in(
+            ELSEWHERE,
+            "platform-1",
+            (&platform, referee),
+            AssessmentMeaning::Observation,
+            AssessmentDirection::Favorable,
+        );
+        submit(&fixture, attestation).await;
+        let untouched = numbers_of(&fixture, subject, context).await;
+        assert_eq!(untouched.1, 0);
+        if disputes {
+            let answer = move_vouch(&fixture, "dispute", Dispute, target).await;
+            assert_eq!(answer, "disputed");
+        }
+        let left_out = target_numbers(&fixture).await.0;
+        let digest = submit(&fixture, vouch(&fixture, "r-t-1-b", subject, context)).await;
+        let correction = ("r-t-1", Some(("r-t-1-b", digest.as_str())));
+        let answer = move_record(&fixture, "correct", Correction, referee, correction).await;
+        assert_eq!(answer, "corrected");
+
+        let moved = numbers_of(&fixture, subject, context).await;
+        assert_eq!(moved.1, u64::from(disputes), "{to_member}");
+        if disputes {
+            assert_eq!(moved.0, untouched.0, "{to_member}");
+            // The record itself is gone from where it was, no longer left out there.
+            assert_eq!(target_numbers(&fixture).await, (left_out, json!(0)));
+        } else if to_member {
+            assert_ne!(moved.0, untouched.0);
+        }
+    }
+}
+
+/// A record nobody disputed can still be withdrawn and brought back by its author.
+#[tokio::test]
+async fn an_undisputed_record_can_be_withdrawn_and_brought_back() {
+    use TransitionKind::{ReEntry, Withdrawal};
+    let fixture = fixture().await;
+    let referee = fixture.members[1].as_str();
+    let counted = target_numbers(&fixture).await;
+    let answer = move_vouch(&fixture, "withdraw", Withdrawal, referee).await;
+    assert_eq!(answer, "withdrawn");
+    assert_ne!(target_numbers(&fixture).await, counted);
+    let answer = move_vouch(&fixture, "re-enter", ReEntry, referee).await;
+    assert_eq!(answer, "active");
+    assert_eq!(target_numbers(&fixture).await, counted);
 }
 
 #[tokio::test]

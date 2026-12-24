@@ -176,7 +176,7 @@ answer = {
         "abstentions": {"type": "array", "uniqueItems": True, "items": {"enum": ABSTENTIONS}},
         "disputed_excluded": {
             **COUNT,
-            "description": "Disputed records about this answer's subject that were left out.",
+            "description": "Disputed records about this answer's subject that were left out, including records that replace a disputed one, directly or in turn, while its dispute is open.",
         },
         "lineage": {
             "type": "object",

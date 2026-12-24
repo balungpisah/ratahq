@@ -12,12 +12,13 @@ use ratahq_service::{
     ASSESSMENT_SCHEMA, AssessmentContent, AssessmentDirection, AssessmentId, AssessmentMeaning,
     AssessmentWire, CANONICAL_CONTINUITY_ROSTER_SCHEMA, CanonicalContinuityRosterContent,
     CanonicalContinuityRosterWire, ContextDescriptorWire, ContextId, ContinuityDisposition,
-    ContinuityEntry, ControlGroupId, DerivationCaps, DurableEvidenceLedger, EvidenceClock,
-    EvidenceContextRef, EvidenceEnvelope, EvidenceKeyRegistry, EvidenceProvenance,
-    EvidenceRetentionPolicy, EvidenceSubmission, GovernedMapping, IdempotencyKey,
-    IdentityMembershipProvisioning, MAPPING_SET_SCHEMA, MappingId, MappingSetId, MappingSetWire,
-    MappingUse, MembershipHandle, ModerationWorkflow, NoticeVersion, OUTCOME_SCHEMA,
-    ObservationOpportunityId, OutcomeContent, OutcomeId, OutcomeWire,
+    ContinuityEntry, ControlGroupId, DerivationCaps, DurableEvidenceLedger,
+    EVIDENCE_LIFECYCLE_TRANSITION_SCHEMA, EvidenceClock, EvidenceContextRef, EvidenceEnvelope,
+    EvidenceKeyRegistry, EvidenceLifecycleTransitionContent, EvidenceLifecycleTransitionWire,
+    EvidenceProvenance, EvidenceRecordRef, EvidenceRetentionPolicy, EvidenceSubmission,
+    GovernedMapping, IdempotencyKey, IdentityMembershipProvisioning, MAPPING_SET_SCHEMA, MappingId,
+    MappingSetId, MappingSetWire, MappingUse, MembershipHandle, ModerationWorkflow, NoticeVersion,
+    OUTCOME_SCHEMA, ObservationOpportunityId, OutcomeContent, OutcomeId, OutcomeWire,
     PassportDerivationParameterSet, PassportDerivationParameterSetContent, PersistedService,
     PortabilityDefault, ProjectionPresentation, ProtectedContentReference, ProvenanceChannel,
     RESOLUTION_SCHEMA, ROOM_CONTEXT_DECLARATION_SCHEMA, ROOM_INFLUENCE_GROUPING_SCHEMA,
@@ -25,10 +26,11 @@ use ratahq_service::{
     ResolutionBearing, ResolutionContent, ResolutionId, ResolutionWire, RoomContextDeclarationWire,
     RoomDeclarationId, RoomDiscoverability, RoomId, RoomInfluenceGrouping,
     RoomInfluenceGroupingContent, RoomInfluenceGroupingEntry, RoomModerationPolicy,
-    RoomModerationPolicyContent, StewardId, TrialEligibilityDeclaration,
-    TrialEligibilityDeclarationContent, TrustedEvidenceSigner, UpstreamFactId, VisibilityDefault,
-    VocabularyConcept, VocabularyConceptId, VocabularyPackId, VocabularyPackKind,
-    VocabularyPackWire, VocabularyRelationKind, publish_continuity_roster,
+    RoomModerationPolicyContent, StewardId, SuccessorRef, TransitionId, TransitionKind,
+    TransitionSubmission, TrialEligibilityDeclaration, TrialEligibilityDeclarationContent,
+    TrustedEvidenceSigner, UpstreamFactId, VisibilityDefault, VocabularyConcept,
+    VocabularyConceptId, VocabularyPackId, VocabularyPackKind, VocabularyPackWire,
+    VocabularyRelationKind, publish_continuity_roster,
 };
 use ratahq_store::{EvidenceV2Store, InMemoryStore};
 use ratahq_tenancy::domain::{ApplicationId, TenantId};
@@ -597,6 +599,8 @@ struct Fixture {
     token: String,
     /// Identity-derived handle for the provisioned member; the request and roster both carry it.
     member_handle: String,
+    /// The ledger registry that verifies the seeded evidence.
+    keys: EvidenceKeyRegistry,
     /// The evidence-bound declaration for the seeded trial, when evidence custody is served.
     bound_declaration: Option<TrialEligibilityDeclaration>,
 }
@@ -652,14 +656,10 @@ async fn fixture_with_parameters(governed_parameters: PassportDerivationParamete
         (outcome_handle.as_str(), "control-2"),
         (resolver_handle.as_str(), "control-3"),
     ]);
-    publish_continuity_roster(
-        &store,
-        &record_keys(|subject| handles[subject].clone()),
-        roster_wire,
-        &roster_signature,
-    )
-    .await
-    .unwrap();
+    let keys = record_keys(|subject| handles[subject].clone());
+    publish_continuity_roster(&store, &keys, roster_wire, &roster_signature)
+        .await
+        .unwrap();
 
     // Restart over the seeded store with the complete catalog — trusted signers name the
     // provisioned handles. A restore rebuilds the evidence catalog identically from config.
@@ -670,7 +670,7 @@ async fn fixture_with_parameters(governed_parameters: PassportDerivationParamete
     )
     .await
     .unwrap();
-    finish_fixture(served, bound_declaration, member_handle, store).await
+    finish_fixture(served, bound_declaration, member_handle, store, keys).await
 }
 
 /// Build the bare fixture: one provisioned membership and a roster, no evidence custody or
@@ -696,7 +696,7 @@ async fn fixture_with_config(service_config: ratahq_service::ServiceConfig) -> F
     publish_continuity_roster(&store, &seed_keys(), roster_wire, &roster_signature)
         .await
         .unwrap();
-    finish_fixture(provisioning, None, member_handle, store).await
+    finish_fixture(provisioning, None, member_handle, store, seed_keys()).await
 }
 
 /// Mount the served service, onboard the consumer application, and exchange a bearer token.
@@ -705,6 +705,7 @@ async fn finish_fixture(
     bound_declaration: Option<TrialEligibilityDeclaration>,
     member_handle: String,
     store: InMemoryStore,
+    keys: EvidenceKeyRegistry,
 ) -> Fixture {
     let clock = Arc::new(AtomicU64::new(NOW));
     let state =
@@ -744,6 +745,7 @@ async fn finish_fixture(
         store,
         token: body["access_token"].as_str().unwrap().to_owned(),
         member_handle,
+        keys,
         bound_declaration,
     }
 }
@@ -885,6 +887,135 @@ async fn room_moderation_projection_accepts_governor_signed_grouping() {
     let bonus: Rational = serde_json::from_value(influence["reliability_bonus"].clone()).unwrap();
     assert!(bonus > Rational::zero(), "{body}");
     assert_eq!(influence["basis"], "prior-reliability", "{body}");
+}
+
+/// Store an earlier assessment by the trial's assessor, dispute it if asked, and correct it
+/// with the trial's assessment.
+async fn correct_an_earlier_assessment(fixture: &Fixture, disputes: bool) {
+    let signing = SigningKey::from_bytes(&SUBJECT_SEED);
+    let member = fixture.member_handle.as_str();
+    let mut ledger = DurableEvidenceLedger::open(
+        fixture.store.clone(),
+        fixture.keys.clone(),
+        consumer_tenant(),
+        Arc::new(|| NOW) as EvidenceClock,
+    )
+    .await
+    .unwrap();
+    let content = AssessmentContent {
+        assessment_id: AssessmentId::new("assessment-0").unwrap(),
+        envelope: evidence_envelope(member, "earlier-delivery", NOW - 400),
+        subject_handle: handle("target-http-1"),
+        meaning: AssessmentMeaning::Observation,
+        direction: AssessmentDirection::Favorable,
+        upstream_fact: UpstreamFactId::new("upstream-1").unwrap(),
+    };
+    let signature = signing
+        .sign(&serde_json::to_vec(&content).unwrap())
+        .to_bytes();
+    let earlier = AssessmentWire {
+        schema_version: ASSESSMENT_SCHEMA.into(),
+        content_digest: digest(&content),
+        content,
+        signature_sha256: digest_bytes(&signature),
+    };
+    let earlier_digest = earlier.content_digest.clone();
+    ledger
+        .admit(record_submission(earlier, hex(&signature), vec![]))
+        .await
+        .unwrap();
+    let successor = SuccessorRef {
+        record: EvidenceRecordRef::Assessment(AssessmentId::new("assessment-1").unwrap()),
+        content_digest: bound(fixture).content.assessment_digest.clone(),
+    };
+    let mut steps = vec![(TransitionKind::Correction, Some(successor))];
+    if disputes {
+        steps.insert(0, (TransitionKind::Dispute, None));
+    }
+    for (step, (kind, successor)) in steps.into_iter().enumerate() {
+        let content = EvidenceLifecycleTransitionContent {
+            transition_id: TransitionId::new(format!("earlier-step-{step}")).unwrap(),
+            actor_handle: handle(member),
+            idempotency_key: IdempotencyKey::new(format!("earlier-step-{step}")).unwrap(),
+            key_epoch: 1,
+            target: EvidenceRecordRef::Assessment(AssessmentId::new("assessment-0").unwrap()),
+            kind,
+            predecessor_digest: earlier_digest.clone(),
+            justification: None,
+            successor,
+            occurred_at: NOW - 50,
+            expires_at: NOW + 86_400,
+        };
+        let signature = signing
+            .sign(&serde_json::to_vec(&content).unwrap())
+            .to_bytes();
+        ledger
+            .submit_transition(TransitionSubmission {
+                wire: EvidenceLifecycleTransitionWire {
+                    schema_version: EVIDENCE_LIFECYCLE_TRANSITION_SCHEMA.into(),
+                    content_digest: digest(&content),
+                    content,
+                    signature_sha256: digest_bytes(&signature),
+                },
+                signature_hex: hex(&signature),
+                provenance: EvidenceProvenance {
+                    channel: ProvenanceChannel::DirectObservation,
+                    source_application_id: consumer_app(),
+                    observation_opportunity_id: ObservationOpportunityId::new("opportunity-1")
+                        .unwrap(),
+                },
+            })
+            .await
+            .unwrap();
+    }
+}
+
+/// An assessment that replaces a disputed one carries no reliability, and so no room influence:
+/// the derivation abstains and the projection falls back to the newcomer baseline. A snapshot
+/// saved before the evidence changed is refused either way.
+#[tokio::test]
+async fn a_replacement_of_a_disputed_assessment_carries_no_reliability_or_room_influence() {
+    for disputes in [false, true] {
+        let fixture = fixture().await;
+        let derivation = derivation_body(&fixture.member_handle, bound(&fixture));
+        let grouping = grouping(grouping_content(vec![grouping_entry(
+            &fixture.member_handle,
+        )]));
+        let derive = || {
+            post(
+                &fixture.app,
+                RELIABILITY_PATH,
+                &fixture.token,
+                derivation.clone(),
+            )
+        };
+        let project = |snapshot: Value| {
+            let input = room_input(&fixture.member_handle, vec![snapshot]);
+            let body = room_body(&grouping, input);
+            post(&fixture.app, ROOM_PATH, &fixture.token, body)
+        };
+        let (status, saved) = derive().await;
+        assert_eq!(status, StatusCode::OK, "{saved}");
+        assert_eq!(saved["content"]["reliability"]["state"], "published");
+
+        correct_an_earlier_assessment(&fixture, disputes).await;
+        let (status, refused) = project(saved).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+        assert_eq!(refused["code"], "projection-refused");
+
+        let (status, snapshot) = derive().await;
+        assert_eq!(status, StatusCode::OK, "{snapshot}");
+        let (state, basis) = if disputes {
+            ("abstained", "newcomer-baseline")
+        } else {
+            ("published", "prior-reliability")
+        };
+        assert_eq!(snapshot["content"]["reliability"]["state"], state);
+        let (status, projection) = project(snapshot).await;
+        assert_eq!(status, StatusCode::OK, "{projection}");
+        let influence = &projection["content"]["participant_influence"][0];
+        assert_eq!(influence["basis"], basis, "{projection}");
+    }
 }
 
 #[tokio::test]

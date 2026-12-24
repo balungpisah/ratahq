@@ -1431,7 +1431,7 @@ impl PersistedRecord {
             &others,
             authority,
         )?;
-        match self.clone() {
+        let outcome = match self.clone() {
             Self::Event { wire } => {
                 <TypedInteractionEventWire as EvidenceWire>::admit_into(view, wire, now, authority)
             }
@@ -1453,7 +1453,11 @@ impl PersistedRecord {
             Self::PortableClaim { wire } => {
                 <PortableClaimWire as EvidenceWire>::admit_into(view, wire, now, authority)
             }
+        }?;
+        if outcome == DeliveryOutcome::Accepted && authority == SubmissionAuthority::Workload {
+            view.set_submitter(&self.record_ref(), envelope.application_id.clone());
         }
+        Ok(outcome)
     }
 
     /// Resolutions are the only records grounded in other records, so within one ingestion
@@ -2796,6 +2800,19 @@ impl<S: EvidenceV2Store> DurableEvidenceLedger<S> {
             }
             None => {}
         }
+        if self
+            .view
+            .lifts_an_open_dispute(&wire.content.target, wire.content.kind)
+        {
+            return Err(EvidencePersistenceError::Contract(
+                EvidenceContractError::TransitionAuthorityMismatch,
+            ));
+        }
+        if self.view.corrects_past_a_dispute(&wire.content) {
+            return Err(EvidencePersistenceError::Contract(
+                EvidenceContractError::UnknownRecord,
+            ));
+        }
         let now = self.stamp_ingestion_time()?;
         let mut probe = self.view.clone();
         let next = probe.apply_transition_under(wire.clone(), now, signer.authority())?;
@@ -3842,10 +3859,13 @@ fn replay_loaded_rows_sync(
                         content_digest: tombstone.content_digest.clone(),
                         tenant_id: tombstone.tenant_id.clone(),
                         application_id: tombstone.application_id.clone(),
+                        submitted_by: tombstone.admitted_under.workload_application().cloned(),
                         actor_handle: tombstone.actor_handle.clone(),
                         expires_at: tombstone.expires_at,
                         re_entries: 0,
                         disputing_handle: None,
+                        corrected_by: None,
+                        replaces_disputed_of: BTreeSet::new(),
                         lifecycle_revision: 0,
                     },
                 );
@@ -4356,7 +4376,7 @@ fn crosscheck_and_derive_sync(
     for entry in admitted_entries {
         let reference = entry.record.record_ref();
         let status = view
-            .status(&reference)
+            .opinion_status(&reference)
             .ok_or(EvidencePersistenceError::LedgerViewDiverged)?;
         if status == LifecycleStatus::Erased {
             continue;
@@ -4684,7 +4704,7 @@ mod tests {
     };
     use crate::evidence_contracts::{
         EVIDENCE_LIFECYCLE_TRANSITION_SCHEMA, EventId, EvidenceContextRef,
-        EvidenceLifecycleTransitionContent, TYPED_INTERACTION_EVENT_SCHEMA,
+        EvidenceLifecycleTransitionContent, SuccessorRef, TYPED_INTERACTION_EVENT_SCHEMA,
         TypedInteractionEventContent,
     };
     use ed25519_dalek::{Signer, SigningKey};
@@ -6304,46 +6324,15 @@ mod tests {
             &digest,
             &eraser,
         );
-        let expected_lifecycle_revision = ledger
-            .view()
-            .lifecycle_revision(&event_ref("event-1"))
-            .unwrap();
-        let mut entry = PersistedTransitionEntry {
-            schema_version: EVIDENCE_TRANSITION_ENTRY_SCHEMA.to_owned(),
-            admitted_under: AdmittedUnder::TrustedActor,
-            application_id: app(),
-            ingested_at_unix_seconds: NOW,
-            signature_hex: tsig,
-            provenance: provenance(ProvenanceChannel::DirectObservation),
-            expected_lifecycle_revision,
-            resulting_lifecycle_revision: expected_lifecycle_revision + 1,
-            wire: twire,
-            attestation_mac: String::new(),
-        };
-        let attestation_bytes = transition_attestation_bytes(&entry).unwrap();
-        entry.attestation_mac = keys
-            .attestation_mac(
-                &tenant(),
-                &id("actor-2", MembershipHandle::new),
-                &attestation_bytes,
-            )
-            .unwrap();
-        let transition_bytes = serde_json::to_vec(&entry).unwrap();
-        store
-            .put_evidence_transition(&EvidenceTransitionEnvelope {
-                transition_id: "transition-erase".to_owned(),
-                target_kind: "typed-interaction-event".to_owned(),
-                target_id: "event-1".to_owned(),
-                delivery: EvidenceDeliveryKey {
-                    tenant_id: "tenant-1".to_owned(),
-                    key_epoch: 1,
-                    idempotency_key: "application-1:idem-erase".to_owned(),
-                },
-                expected_lifecycle_revision,
-                transition_bytes,
-            })
-            .await
-            .unwrap();
+        store_transition_row(
+            &store,
+            &keys,
+            &ledger,
+            twire,
+            tsig,
+            &EvidenceSigner::TrustedActor,
+        )
+        .await;
         // The record is still available before the rebuild finishes the erasure.
         assert!(matches!(
             store
@@ -6890,6 +6879,52 @@ mod tests {
         }
     }
 
+    /// Stores one transition signed by `signer` as a row, past the checks a new submission meets.
+    async fn store_transition_row(
+        store: &InMemoryStore,
+        keys: &EvidenceKeyRegistry,
+        ledger: &DurableEvidenceLedger<InMemoryStore>,
+        wire: EvidenceLifecycleTransitionWire,
+        signature_hex: String,
+        signer: &EvidenceSigner,
+    ) {
+        let transition_id = wire.content.transition_id.as_str().to_owned();
+        let actor = wire.content.actor_handle.clone();
+        let target = wire.content.target.clone();
+        let expected_lifecycle_revision = ledger.view().lifecycle_revision(&target).unwrap();
+        let channel = match signer {
+            EvidenceSigner::TrustedActor => ProvenanceChannel::DirectObservation,
+            EvidenceSigner::WorkloadClient(_) => ProvenanceChannel::ConsumerDeclaration,
+        };
+        let mut entry = PersistedTransitionEntry {
+            schema_version: EVIDENCE_TRANSITION_ENTRY_SCHEMA.to_owned(),
+            admitted_under: AdmittedUnder::of(signer),
+            application_id: app(),
+            ingested_at_unix_seconds: NOW,
+            signature_hex,
+            provenance: provenance(channel),
+            expected_lifecycle_revision,
+            resulting_lifecycle_revision: expected_lifecycle_revision + 1,
+            wire,
+            attestation_mac: String::new(),
+        };
+        let attestation_bytes = transition_attestation_bytes(&entry).unwrap();
+        entry.attestation_mac = keys
+            .entry_mac(&entry.admitted_under, &tenant(), &actor, &attestation_bytes)
+            .unwrap();
+        store
+            .put_evidence_transition(&EvidenceTransitionEnvelope {
+                transition_id,
+                target_kind: record_kind_of(&target).to_owned(),
+                target_id: record_id_of(&target),
+                delivery: transition_delivery_key("tenant-1", &entry),
+                expected_lifecycle_revision,
+                transition_bytes: serde_json::to_vec(&entry).unwrap(),
+            })
+            .await
+            .unwrap();
+    }
+
     /// C-A: same-second transitions replay in journal order, never by identifier. The live
     /// history dispute → appeal → withdrawal is legitimate; its identifiers are chosen so a
     /// lexicographic replay would run withdrawal first and then find dispute forbidden from
@@ -6957,6 +6992,27 @@ mod tests {
                 &digest,
                 signer,
             );
+            if kind == TransitionKind::Appeal {
+                // An appeal stored before appeals were refused.
+                assert!(matches!(
+                    ledger
+                        .submit_transition(transition_submission(twire.clone(), tsig.clone()))
+                        .await,
+                    Err(EvidencePersistenceError::Contract(
+                        EvidenceContractError::TransitionAuthorityMismatch
+                    ))
+                ));
+                store_transition_row(
+                    &store,
+                    &keys,
+                    &ledger,
+                    twire,
+                    tsig,
+                    &EvidenceSigner::TrustedActor,
+                )
+                .await;
+                continue;
+            }
             assert_eq!(
                 ledger
                     .submit_transition(transition_submission(twire, tsig))
@@ -6981,13 +7037,32 @@ mod tests {
         lexicographic.sort();
         assert_ne!(lexicographic, journaled);
 
-        let reopened = DurableEvidenceLedger::open(store.clone(), keys, tenant(), clock_at(NOW))
-            .await
-            .unwrap();
+        let mut reopened =
+            DurableEvidenceLedger::open(store.clone(), keys, tenant(), clock_at(NOW))
+                .await
+                .unwrap();
         assert_eq!(reopened.view(), ledger.view());
         assert_eq!(
             reopened.view().status(&event_ref("event-1")),
             Some(LifecycleStatus::Withdrawn)
+        );
+
+        // The stored appeal ended the dispute, so the author may still bring the record back.
+        let (twire, tsig) = signed_transition_wire(
+            "re-entry",
+            "actor-1",
+            "idem-r",
+            event_ref("event-1"),
+            TransitionKind::ReEntry,
+            &digest,
+            &signing,
+        );
+        assert_eq!(
+            reopened
+                .submit_transition(transition_submission(twire, tsig))
+                .await
+                .unwrap(),
+            LifecycleStatus::Active
         );
     }
 
@@ -10662,6 +10737,275 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(replay.outcome, DeliveryOutcome::DuplicateDelivery);
+        }
+    }
+
+    /// Events that workloads submitted, and the steps they take on them.
+    struct WorkloadEvents {
+        store: InMemoryStore,
+        keys: EvidenceKeyRegistry,
+        ledger: DurableEvidenceLedger<InMemoryStore>,
+        steps: usize,
+    }
+
+    impl WorkloadEvents {
+        /// Each `(event, application)` submitted by that application's workload.
+        async fn of(events: &[(&str, &str)]) -> Self {
+            let (store, keys) = (InMemoryStore::new(), attested_keys());
+            let mut ledger =
+                DurableEvidenceLedger::open(store.clone(), keys.clone(), tenant(), clock_at(NOW))
+                    .await
+                    .unwrap();
+            for (event, application) in events {
+                let (wire, sig) = Self::event(event, application);
+                let signer = workload_signer(WORKLOAD_SEED, application);
+                ledger
+                    .admit_signed(declared(wire, sig), &signer)
+                    .await
+                    .unwrap();
+            }
+            Self {
+                store,
+                keys,
+                ledger,
+                steps: 0,
+            }
+        }
+
+        fn event(event: &str, application: &str) -> (TypedInteractionEventWire, String) {
+            let mut envelope = envelope("actor-1", &format!("idem-{event}"));
+            envelope.application_id = id(application, ApplicationId::new);
+            signed_event_wire_in(envelope, event, "fact-1", &signing_key(WORKLOAD_SEED))
+        }
+
+        /// A transition of `event`, an event of `application-1`, signed by its workload.
+        fn step(
+            &mut self,
+            event: &str,
+            kind: TransitionKind,
+            successor: Option<(&str, &str)>,
+        ) -> (EvidenceLifecycleTransitionWire, String) {
+            self.steps += 1;
+            let step = format!("step-{}", self.steps);
+            let signing = signing_key(WORKLOAD_SEED);
+            let actor = if kind == TransitionKind::Erasure {
+                "actor-2"
+            } else {
+                "actor-1"
+            };
+            let digest = Self::event(event, "application-1").0.content_digest;
+            let (mut wire, _) = signed_transition_wire(
+                &step,
+                actor,
+                &step,
+                event_ref(event),
+                kind,
+                &digest,
+                &signing,
+            );
+            wire.content.successor = successor.map(|(event, application)| SuccessorRef {
+                record: event_ref(event),
+                content_digest: Self::event(event, application).0.content_digest,
+            });
+            let bytes = serde_json::to_vec(&wire.content).unwrap();
+            let signature = signing.sign(&bytes).to_bytes();
+            wire.content_digest = sha256_hex(&bytes);
+            wire.signature_sha256 = sha256_hex(&signature);
+            (wire, encode_hex(&signature))
+        }
+
+        async fn submit(
+            &mut self,
+            event: &str,
+            kind: TransitionKind,
+            successor: Option<(&str, &str)>,
+        ) -> Result<LifecycleStatus, EvidencePersistenceError> {
+            let (wire, signature_hex) = self.step(event, kind, successor);
+            let submission = TransitionSubmission {
+                provenance: provenance(ProvenanceChannel::ConsumerDeclaration),
+                ..transition_submission(wire, signature_hex)
+            };
+            let signer = workload_signer(WORKLOAD_SEED, "application-1");
+            let admitted = self
+                .ledger
+                .submit_transition_signed(submission, &signer)
+                .await?;
+            Ok(admitted.status)
+        }
+
+        async fn reopen(&mut self) {
+            let (store, keys) = (self.store.clone(), self.keys.clone());
+            self.ledger = DurableEvidenceLedger::open(store, keys, tenant(), clock_at(NOW))
+                .await
+                .unwrap();
+        }
+
+        /// The status a trust opinion, a reliability derivation or a room projection reads.
+        async fn derived_status(&self, event: &str) -> Option<LifecycleStatus> {
+            let records = self.ledger.derivation_records().await.unwrap();
+            let mut records = records.into_iter();
+            records
+                .find(|record| record.record.record_ref() == event_ref(event))
+                .map(|record| record.status)
+        }
+    }
+
+    /// Withdrawing and re-entering a held successor does not free it, and a reopened ledger
+    /// holds the same chain, also where one of its records was erased.
+    #[tokio::test]
+    async fn a_held_chain_survives_re_entry_erasure_and_reopening() {
+        use LifecycleStatus::{Active, Corrected, Disputed, Erased, Withdrawn};
+        use TransitionKind::{Correction, Dispute, Erasure, ReEntry, Withdrawal};
+        let own = "application-1";
+        let names = ["first", "second", "third", "erased", "other"];
+        let mut events = WorkloadEvents::of(&names.map(|name| (name, own))).await;
+        for (event, kind, successor, status) in [
+            ("first", Dispute, None, Disputed),
+            ("second", Correction, Some(("third", own)), Corrected),
+            ("first", Correction, Some(("second", own)), Corrected),
+            ("third", Withdrawal, None, Withdrawn),
+            ("third", ReEntry, None, Active),
+        ] {
+            let result = events.submit(event, kind, successor).await;
+            assert_eq!(result.unwrap(), status, "{event} {kind:?}");
+        }
+        assert_eq!(events.derived_status("third").await, Some(Disputed));
+        let live = events.ledger.view().clone();
+        events.reopen().await;
+        assert_eq!(events.ledger.view(), &live);
+        assert_eq!(events.derived_status("third").await, Some(Disputed));
+
+        // A record that was corrected already cannot be erased, so an erased record is only ever
+        // where a chain ends: erased while held, or named as a successor afterwards.
+        assert!(matches!(
+            events.submit("second", Erasure, None).await,
+            Err(EvidencePersistenceError::Contract(
+                EvidenceContractError::TransitionForbidden
+            ))
+        ));
+        for (event, kind, successor, status) in [
+            ("erased", Erasure, None, Erased),
+            ("other", Dispute, None, Disputed),
+            ("other", Correction, Some(("erased", own)), Corrected),
+            ("third", Erasure, None, Erased),
+        ] {
+            let result = events.submit(event, kind, successor).await;
+            assert_eq!(result.unwrap(), status, "{event} {kind:?}");
+        }
+        let live = events.ledger.view().clone();
+        events.reopen().await;
+        assert_eq!(events.ledger.view(), &live);
+        for event in names {
+            assert_ne!(events.derived_status(event).await, Some(Active), "{event}");
+        }
+    }
+
+    /// A dispute never takes another application's record out: not through a correction named
+    /// before the dispute reached the record it corrects, and not through one that a second
+    /// server stored without seeing that.
+    #[tokio::test]
+    async fn a_dispute_does_not_reach_a_record_another_application_submitted() {
+        use TransitionKind::{Correction, Dispute};
+        let (own, foreign) = ("application-1", "application-2");
+        let all = [("first", own), ("second", own), ("foreign", foreign)];
+        for raced in [false, true] {
+            let mut events = WorkloadEvents::of(&all).await;
+            events.submit("first", Dispute, None).await.unwrap();
+            if !raced {
+                let named = Some(("foreign", foreign));
+                events.submit("second", Correction, named).await.unwrap();
+            }
+            let named = Some(("second", own));
+            events.submit("first", Correction, named).await.unwrap();
+            if raced {
+                let refused = events.submit("second", Correction, Some(("foreign", foreign)));
+                assert!(matches!(
+                    refused.await,
+                    Err(EvidencePersistenceError::Contract(
+                        EvidenceContractError::UnknownRecord
+                    ))
+                ));
+                let (wire, sig) = events.step("second", Correction, Some(("foreign", foreign)));
+                let signer = workload_signer(WORKLOAD_SEED, own);
+                let WorkloadEvents {
+                    store,
+                    keys,
+                    ledger,
+                    ..
+                } = &events;
+                store_transition_row(store, keys, ledger, wire, sig, &signer).await;
+            }
+            events.reopen().await;
+            let status = |event| events.derived_status(event);
+            assert_eq!(status("first").await, Some(LifecycleStatus::Corrected));
+            assert_eq!(status("second").await, Some(LifecycleStatus::Corrected));
+            assert_eq!(status("foreign").await, Some(LifecycleStatus::Active));
+        }
+    }
+
+    /// The operator corrects a disputed or held record only to one of the same submitter, like a
+    /// workload does. A record nobody disputed may be corrected to any stored record.
+    #[tokio::test]
+    async fn an_operator_correction_does_not_pass_a_dispute_to_another_submitter() {
+        use LifecycleStatus::{Active, Corrected, Disputed};
+        let own = "application-1";
+        let signing = signing_key(WORKLOAD_SEED);
+        for (disputes, through_held) in [(false, false), (true, false), (true, true)] {
+            for product_first in [true, false] {
+                let mut events =
+                    WorkloadEvents::of(&[("product-1", own), ("product-2", own)]).await;
+                // The operator signs with the actor's registered key.
+                events
+                    .keys
+                    .establish_signer(
+                        tenant(),
+                        id("actor-1", MembershipHandle::new),
+                        verifying(&signing),
+                    )
+                    .unwrap();
+                events.reopen().await;
+                for name in ["operator-1", "operator-2"] {
+                    let (wire, sig) = WorkloadEvents::event(name, own);
+                    let submission = default_submission(wire, sig);
+                    events.ledger.admit(submission).await.unwrap();
+                }
+                let [first, same, other] = if product_first {
+                    ["product-1", "product-2", "operator-1"]
+                } else {
+                    ["operator-1", "operator-2", "product-1"]
+                };
+                let mut target = first;
+                let mut steps = Vec::new();
+                if disputes {
+                    steps.push((TransitionKind::Dispute, None, Disputed));
+                }
+                if through_held {
+                    steps.push((TransitionKind::Correction, Some((same, own)), Corrected));
+                    target = same;
+                }
+                for (kind, successor, status) in steps {
+                    let (wire, sig) = events.step(first, kind, successor);
+                    let submission = transition_submission(wire, sig);
+                    let result = events.ledger.submit_transition(submission).await;
+                    assert_eq!(result.unwrap(), status);
+                }
+                let (wire, sig) =
+                    events.step(target, TransitionKind::Correction, Some((other, own)));
+                let submission = transition_submission(wire, sig);
+                let result = events.ledger.submit_transition(submission).await;
+                if disputes {
+                    assert!(matches!(
+                        result,
+                        Err(EvidencePersistenceError::Contract(
+                            EvidenceContractError::UnknownRecord
+                        ))
+                    ));
+                    assert_eq!(events.derived_status(target).await, Some(Disputed));
+                } else {
+                    assert_eq!(result.unwrap(), Corrected);
+                }
+                assert_eq!(events.derived_status(other).await, Some(Active));
+            }
         }
     }
 
