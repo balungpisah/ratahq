@@ -157,7 +157,8 @@ impl IdentityRegister {
     /// - [`MembershipClaimState::Claimed`] when claimed by a human via the two-sided
     ///   RataHQ-core claim ceremony.
     /// - [`MembershipClaimState::Unclaimed`] when created by a workload declaration and not
-    ///   yet claimed via that ceremony (application-route logins and invitations never claim).
+    ///   yet claimed via that ceremony (application-route logins and invitations never claim),
+    ///   neither itself nor as an earlier membership of the same person.
     /// - [`MembershipClaimState::OperatorDeclared`] when provisioned directly by an operator.
     pub fn membership_claim_state(
         &self,
@@ -170,11 +171,29 @@ impl IdentityRegister {
                 ceremony_id: claim.ceremony_id.clone(),
             });
         }
-        if self.membership_claim(membership).is_some() {
+        if self.membership_claim(membership).is_some() && !self.follows_own_claim(record) {
             Some(MembershipClaimState::Unclaimed)
         } else {
             Some(MembershipClaimState::OperatorDeclared)
         }
+    }
+
+    /// Whether `membership` goes on with one its own person had claimed, as after a split.
+    fn follows_own_claim(&self, membership: &MembershipRecord) -> bool {
+        let mut current = membership;
+        while let Some(before) = current
+            .predecessor
+            .as_ref()
+            .filter(|before| **before < current.membership_id)
+            .and_then(|before| self.memberships.get(before))
+            .filter(|before| before.subject == membership.subject)
+        {
+            if before.claimed.is_some() {
+                return true;
+            }
+            current = before;
+        }
+        false
     }
 
     /// Register a RataHQ-core OIDC provider route (`ProviderScope::RataHqCore`), distinct from
@@ -2363,18 +2382,38 @@ mod tests {
 
     #[test]
     fn a_split_does_not_make_a_claimed_membership_look_unclaimed() {
-        let (mut h, target) = with_declared();
-        core_member(&mut h, "alice", "sub-alice");
-        core_member(&mut h, "alias", "sub-other");
-        claim(&mut h, "sub-other", &target, tokens::NOW);
-        merge_into(&mut h, "case-merge", "alice", "alias", None);
-        let after = repair(&h, true);
-        let restored = after
-            .pair_reserving_membership(&subject("alias"), &application(APP_A))
-            .unwrap();
-        assert_eq!(
-            after.membership_claim_state(&restored.membership_id),
-            Some(crate::domain::MembershipClaimState::OperatorDeclared)
-        );
+        // Alice has no membership in APP_A, or one of her own.
+        for joined in [false, true] {
+            let (mut h, target) = with_declared();
+            core_member(&mut h, "alice", "sub-alice");
+            core_member(&mut h, "alias", "sub-other");
+            core_member(&mut h, "dana", "sub-dana");
+            if joined {
+                h.join_existing("alice", APP_A, "alice-own").unwrap();
+            }
+            claim(&mut h, "sub-other", &target, tokens::NOW);
+            merge_into(&mut h, "case-merge", "alice", "alias", None);
+            let mut after = repair(&h, true);
+            let restored = after
+                .pair_reserving_membership(&subject("alias"), &application(APP_A))
+                .unwrap()
+                .membership_id
+                .clone();
+            let cap = after
+                .login_session_capability(fresh_login(&after, APP_B, "sub-dana"), tokens::NOW)
+                .unwrap();
+            assert!(
+                after
+                    .claim_unclaimed_membership(&cap, &restored, "ceremony-002", tokens::NOW)
+                    .is_err()
+            );
+            assert_eq!(
+                after.membership_claim_state(&restored),
+                Some(crate::domain::MembershipClaimState::OperatorDeclared),
+                "{joined}"
+            );
+            // Its application declared it, so it stays confined to that application.
+            assert_eq!(after.membership_claim(&restored).is_some(), joined);
+        }
     }
 }

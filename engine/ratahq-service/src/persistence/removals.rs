@@ -175,7 +175,7 @@ impl<S: Store + 'static> PersistedService<S> {
         for merge in self.service.identity().standing_merges() {
             if split.contains(&list.merge_tag(merge)) {
                 settled.splits_pending += 1;
-                if !merge.rebound_access_ended {
+                if !merge.added_access_ended {
                     pending.push(merge.case.clone());
                 }
             }

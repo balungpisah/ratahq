@@ -65,6 +65,11 @@ pub struct MergeRecord {
     /// The list records a later split. Rebound authority was ended on restore.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub rebound_access_ended: bool,
+    /// Everything added through that authority was ended with it. An earlier version ended the
+    /// moved sign-ins and their passkeys alone; the next start completes it, once: what comes
+    /// after it, the person added themselves.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub added_access_ended: bool,
     pub case: ResolutionCaseId,
     pub continuing: SubjectId,
     pub duplicate: SubjectId,
@@ -562,6 +567,7 @@ impl IdentityRegister {
         let record = MergeRecord {
             merge_id,
             rebound_access_ended: false,
+            added_access_ended: false,
             case: case.clone(),
             continuing: continuing.clone(),
             duplicate: duplicate.clone(),
@@ -1625,6 +1631,35 @@ impl IdentityRegister {
         }
     }
 
+    /// TEST SUPPORT ONLY — a listed split as a build without [`Self::split_access`] ended it:
+    /// the sign-ins the merge moved, and nothing added through them.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn test_end_moved_sign_ins_only(
+        &mut self,
+        cap: &RoleCapability,
+        case: &ResolutionCaseId,
+    ) -> Result<(), IdentityError> {
+        let moved: Vec<_> = self
+            .merges
+            .get(case)
+            .into_iter()
+            .flat_map(MergeRecord::rebound_bindings)
+            .cloned()
+            .collect();
+        for binding in moved {
+            self.transition_binding(
+                cap,
+                &binding,
+                BindingTransition::Revoke,
+                "listed-split-revoked-binding",
+            )?;
+        }
+        if let Some(record) = self.merges.get_mut(case) {
+            record.rebound_access_ended = true;
+        }
+        Ok(())
+    }
+
     /// End the access a listed split ended, as [`Self::split_merge_at`] does, without assigning
     /// any relation.
     /// The adjudicators must still repeat the split under dual control.
@@ -1648,7 +1683,7 @@ impl IdentityRegister {
                         detail: "was never applied".to_owned(),
                     }
                 })?;
-                if merge.rebound_access_ended || merge.split_repaired_by.is_some() {
+                if merge.added_access_ended || merge.split_repaired_by.is_some() {
                     return Ok(());
                 }
                 let access = working.split_access(&merge, merged_at);
@@ -1670,6 +1705,7 @@ impl IdentityRegister {
                 working.end_split_access(cap, &access, now)?;
                 if let Some(record) = working.merges.get_mut(case) {
                     record.rebound_access_ended = true;
+                    record.added_access_ended = true;
                 }
                 working.append(
                     cap,

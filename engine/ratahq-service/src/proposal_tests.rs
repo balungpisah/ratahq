@@ -3463,6 +3463,121 @@ async fn only_two_adjudicators_can_merge_a_separated_person_again() {
     assert!(superseded(&service));
 }
 
+/// An earlier version settled a listed split: it ended the moved sign-in alone. The next start
+/// ends the rest, and a later one nothing that alice has added since.
+async fn an_upgrade_completes_a_listed_split<S: ratahq_store::Store + Clone + 'static>(store: S) {
+    use ratahq_identity::{BindingState, MembershipState, StepUpAction};
+
+    let mut service = two_adjudicators(store.clone()).await;
+    let first = token(&mut service, FIRST).await;
+    let second = token(&mut service, SECOND).await;
+    let moved = signed_up_ready(&mut service, &first).await;
+    let record = merge_moving(&mut service, &first, &second, &moved).await;
+    let added = link_through(&mut service, "sub-bob", "sub-bob-second").await;
+    let codes = recovery_codes(0);
+    let (redeemed, claimed) = service
+        .commit(|owner| {
+            let cap = stepped_up(
+                owner.identity(),
+                "sub-bob-second",
+                StepUpAction::RecoveryCodes,
+            )?;
+            owner.subject_enroll_recovery_codes(&cap, &codes, NOW)?;
+            let redeemed = invite(owner)?;
+            let claimed = claim(owner, "sub-bob-second", DECLARED[0], NOW)?;
+            let actor = owner.bootstrap.grant(
+                IdentityActorRole::ConstitutionalPolicyAuthority,
+                test_actor(),
+            )?;
+            let identity = owner.touch_identity();
+            identity.test_forget_added_through();
+            identity.test_end_moved_sign_ins_only(&actor, &record.case)?;
+            Ok((redeemed, claimed))
+        })
+        .await
+        .unwrap();
+    let list = std::env::temp_dir().join(format!(
+        "ratahq-listed-upgrade-{}-{}",
+        std::process::id(),
+        ENTROPY.fetch_add(1, Ordering::Relaxed)
+    ));
+    service.create_removals(&list).unwrap();
+    let (target, _) = crate::removals::RemovalsList::open(
+        &list,
+        &config().operator,
+        service.service().core.custody(),
+    )
+    .unwrap();
+    let merge = target.merge_tag(
+        service
+            .service()
+            .identity()
+            .merge_record(&record.case)
+            .unwrap(),
+    );
+    std::sync::Arc::new(target)
+        .append(crate::removals::Removal::Split { merge })
+        .await
+        .unwrap();
+    let shown = codes.expose_once();
+    let open = |service: &PersistedService<S>| {
+        let identity = service.service().identity();
+        [
+            identity.binding(&added).unwrap().state == BindingState::Active,
+            identity.binding(&redeemed).unwrap().state == BindingState::Active,
+            identity.membership(&claimed).unwrap().state == MembershipState::Active,
+            identity.recovery_code_membership(&shown[0]).is_some(),
+        ]
+    };
+    assert!(signed_in(service.service().identity(), "sub-bob").is_err());
+    assert_eq!(open(&service), [true; 4]);
+    drop(service);
+
+    let mut service = two_adjudicators(store.clone()).await;
+    assert_eq!(
+        service.settle_removals(&list).await.unwrap().splits_pending,
+        1
+    );
+    assert_eq!(open(&service), [false; 4]);
+
+    // Alice is back on her own: a second sign-in, codes, a claim and an invitation.
+    let own = link_through(&mut service, "sub-alice", "sub-alice-second").await;
+    let codes = recovery_codes(100);
+    let (invited, kept) = service
+        .commit(|owner| {
+            let cap = stepped_up(owner.identity(), "sub-alice", StepUpAction::RecoveryCodes)?;
+            owner.subject_enroll_recovery_codes(&cap, &codes, NOW)?;
+            Ok((invite(owner)?, claim(owner, "sub-alice", DECLARED[1], NOW)?))
+        })
+        .await
+        .unwrap();
+    let shown = codes.expose_once();
+    let journal = service.service().identity().events().len();
+    drop(service);
+    for _ in 0..2 {
+        let mut service = two_adjudicators(store.clone()).await;
+        assert_eq!(
+            service.settle_removals(&list).await.unwrap().splits_pending,
+            1
+        );
+        assert_eq!(open(&service), [false; 4]);
+        let identity = service.service().identity();
+        assert_eq!(identity.events().len(), journal);
+        for binding in [&own, &invited] {
+            assert_eq!(
+                identity.binding(binding).unwrap().state,
+                BindingState::Active
+            );
+        }
+        assert_eq!(
+            identity.membership(&kept).unwrap().state,
+            MembershipState::Active
+        );
+        assert!(identity.recovery_code_membership(&shown[0]).is_some());
+    }
+    std::fs::remove_file(list).unwrap();
+}
+
 /// The rows of an earlier version, which recorded none of this, are split after a restart. The
 /// approved proposal alone tells when the merge was.
 async fn split_dates_an_old_merge<S: ratahq_store::Store + Clone>(store: S) {
@@ -3525,6 +3640,11 @@ async fn a_split_dates_an_old_merge_by_its_approved_proposal() {
 }
 
 #[tokio::test]
+async fn a_start_completes_a_listed_split_an_earlier_version_settled() {
+    an_upgrade_completes_a_listed_split(InMemoryStore::new()).await;
+}
+
+#[tokio::test]
 async fn a_split_ends_access_added_through_a_moved_sign_in() {
     for recovery in [false, true] {
         for listed in [false, true] {
@@ -3545,7 +3665,7 @@ async fn a_split_ends_moved_access_across_a_postgres_restart() {
         return;
     };
     let admin = sqlx::PgPool::connect(&url).await.unwrap();
-    for name in ["split", "split_listed", "split_old"] {
+    for name in ["split", "split_listed", "split_upgrade", "split_old"] {
         let schema = format!("{name}_{}", std::process::id());
         sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
             .execute(&admin)
@@ -3560,6 +3680,8 @@ async fn a_split_ends_moved_access_across_a_postgres_restart() {
             .unwrap();
         if name == "split_old" {
             split_dates_an_old_merge(store).await;
+        } else if name == "split_upgrade" {
+            an_upgrade_completes_a_listed_split(store).await;
         } else {
             split_ends_moved_access(store, false, name == "split_listed").await;
         }
