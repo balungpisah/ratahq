@@ -1942,6 +1942,69 @@ mod tests {
     }
 
     #[test]
+    fn a_split_finds_somebody_elses_claim_anywhere_along_later_merges() {
+        for recorded in [true, false] {
+            // Dana claims after the first later merge, or after the second one.
+            for first in [true, false] {
+                let (mut h, target) = with_declared();
+                core_member(&mut h, "alice", "sub-alice");
+                let (_, moved) = core_member(&mut h, "alias", "sub-other");
+                for (who, sub) in [
+                    ("carol", "sub-carol"),
+                    ("dana", "sub-dana"),
+                    ("eve", "sub-eve"),
+                ] {
+                    core_member(&mut h, who, sub);
+                }
+                let mut own = h
+                    .indexes
+                    .bindings_of(&target)
+                    .find(|id| {
+                        matches!(h.binding(id).unwrap().key, BindingKey::ExternalPrincipal(_))
+                    })
+                    .unwrap()
+                    .clone();
+                merge_into(&mut h, "case-merge", "alice", "alias", Some(&moved));
+                claim(&mut h, "sub-other", &target, tokens::NOW);
+                let mut let_in = invited(&mut h, &target, 2, "sub-invited");
+                let mut carried = target;
+                for (name, into, from, claimed) in [
+                    ("case-later", "carol", "alice", first),
+                    (
+                        "case-last",
+                        "eve",
+                        if first { "dana" } else { "carol" },
+                        !first,
+                    ),
+                ] {
+                    merge_into(&mut h, name, into, from, [&own, &let_in]);
+                    own = h.binding(&own).unwrap().successor.clone().unwrap();
+                    let_in = h.binding(&let_in).unwrap().successor.clone().unwrap();
+                    carried = h.binding(&own).unwrap().membership_id.clone();
+                    h.transition_membership(
+                        &provisioner(),
+                        &carried,
+                        MembershipTransition::Activate,
+                        "provisioning-activated",
+                    )
+                    .unwrap();
+                    if claimed {
+                        claim(&mut h, "sub-dana", &carried, tokens::NOW);
+                    }
+                }
+
+                let after = repair(&h, recorded);
+                let kept = after.membership(&carried).unwrap();
+                assert_eq!(kept.subject, subject(if first { "eve" } else { "dana" }));
+                assert_eq!(kept.state, MembershipState::Active, "{recorded} {first}");
+                let state = |id: &BindingId| after.binding(id).unwrap().state;
+                assert_eq!(state(&let_in), BindingState::Revoked);
+                assert_eq!(state(&own) == BindingState::Active, recorded);
+            }
+        }
+    }
+
+    #[test]
     fn a_split_ends_a_later_claim_made_through_a_moved_sign_in() {
         let (mut h, _) = with_declared();
         // A declared person of APP_B, whose membership there takes RataHQ-level sign-ins.
@@ -2208,5 +2271,59 @@ mod tests {
             IdentityError::MergeCaseRefused { .. }
         ));
         assert_whole_state_eq(&loaded, &split);
+    }
+
+    #[test]
+    fn a_split_keeps_an_account_an_operator_set_up_with_its_person() {
+        // Alice has no membership in APP_A, or one of her own.
+        for joined in [false, true] {
+            let mut h = register();
+            settled_person(&mut h, "alice", APP_B, "alice-user");
+            if joined {
+                h.join_existing("alice", APP_A, "alice-own").unwrap();
+            }
+            let name = ApplicationUserId::new("set-up").unwrap();
+            h.enrol_application_account(
+                &capability(EnrolmentOrigin::Operator),
+                name.clone(),
+                subject("alias"),
+                epoch("epoch-alias"),
+            )
+            .unwrap();
+            merge_into(&mut h, "case-merge", "alice", "alias", None);
+            let mut after = repair(&h, true);
+            let found = after.account_membership(&application(APP_A), &name);
+            assert_eq!(
+                found.map(|membership| membership.subject.clone()),
+                Some(subject("alias")),
+                "{joined}"
+            );
+            assert!(matches!(
+                after.enrol_application_account(
+                    &capability(EnrolmentOrigin::Operator),
+                    name,
+                    subject("alias-again"),
+                    epoch("epoch-again"),
+                ),
+                Err(IdentityError::BindingKeyReserved { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn a_split_does_not_make_a_claimed_membership_look_unclaimed() {
+        let (mut h, target) = with_declared();
+        core_member(&mut h, "alice", "sub-alice");
+        core_member(&mut h, "alias", "sub-other");
+        claim(&mut h, "sub-other", &target, tokens::NOW);
+        merge_into(&mut h, "case-merge", "alice", "alias", None);
+        let after = repair(&h, true);
+        let restored = after
+            .pair_reserving_membership(&subject("alias"), &application(APP_A))
+            .unwrap();
+        assert_eq!(
+            after.membership_claim_state(&restored.membership_id),
+            Some(crate::domain::MembershipClaimState::OperatorDeclared)
+        );
     }
 }

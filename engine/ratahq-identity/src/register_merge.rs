@@ -705,11 +705,16 @@ impl IdentityRegister {
                     )?;
                     // A declaration follows the relation's recorded origin, not the person
                     // mistakenly selected by the merge. No account-bearing binding is copied.
-                    let predecessor = if self.membership_claim(&merged.origin_membership).is_some()
-                    {
-                        merged.origin_membership.clone()
-                    } else {
+                    // So does an account an operator set up. A claimed membership has no open
+                    // declaration, and must not seem unclaimed by pointing to one.
+                    let claimed = self
+                        .memberships
+                        .get(&merged.origin_membership)
+                        .is_some_and(|origin| enrolment::parse_claimed_marker(origin).is_some());
+                    let predecessor = if claimed {
                         predecessor
+                    } else {
+                        merged.origin_membership.clone()
                     };
                     if let Some(record) = self.memberships.get_mut(&restored) {
                         record.predecessor = Some(predecessor);
