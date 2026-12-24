@@ -129,12 +129,15 @@ impl IdentityRegister {
     ) -> bool {
         self.memberships
             .get(membership_id)
-            .is_some_and(|membership| !stage.remaining(membership.state).is_empty())
+            .is_some_and(|membership| {
+                !stage.remaining(membership.state).is_empty()
+                    || (DepartureStage::of(membership).is_some()
+                        && self.has_departing_passkeys(membership))
+            })
     }
 
     /// Apply the departure of `membership_id` again, up to `stage`. Answers whether anything
-    /// changed: a membership that already reached the stage, or that ended another way, stays
-    /// as it is.
+    /// changed: an already recorded departure may still need its passkeys erased.
     ///
     /// Departure is the person's own act, so this is not a way for an operator to remove
     /// anybody: the caller must hold the record of a departure that person made and that this
@@ -147,15 +150,19 @@ impl IdentityRegister {
         membership_id: &MembershipId,
         stage: DepartureStage,
     ) -> Result<bool, IdentityError> {
-        let state = self
-            .memberships
-            .get(membership_id)
-            .map(|membership| membership.state)
-            .ok_or_else(|| IdentityError::UnknownMembership {
+        let membership = self.memberships.get(membership_id).ok_or_else(|| {
+            IdentityError::UnknownMembership {
                 membership: membership_id.to_string(),
-            })?;
-        let transitions = stage.remaining(state);
+            }
+        })?;
+        let transitions = stage.remaining(membership.state);
         let cap = RoleCapability::subject_controller(actor_ref);
+        if transitions.is_empty() && self.departure_is_missing(membership_id, stage) {
+            let subject = membership.subject.clone();
+            self.require_sequence_headroom(1)?;
+            self.end_passkeys(&cap, &subject, "departure-reapplied")?;
+            return Ok(true);
+        }
         for transition in &transitions {
             self.transition_membership(&cap, membership_id, *transition, "departure-reapplied")?;
         }

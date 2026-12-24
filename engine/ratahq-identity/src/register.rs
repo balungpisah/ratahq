@@ -148,16 +148,16 @@ where
     set
 }
 
-/// Every monotonic counter in this aggregate is bounded below `u64::MAX`. Restore refuses a
-/// counter parked at the ceiling, so producers refuse the advance that would publish
-/// unrestorable `MAX`. Every advance is `checked_add`-guarded and pre-validated before any
-/// mutation, so no command can panic, wrap to a reused value, leave a partial mutation behind
-/// on overflow, or commit rows that cannot restart.
 /// The counter value in an id this register issued; `None` for an id of another form.
 fn membership_ordinal(id: &MembershipId) -> Option<u64> {
     id.as_str().strip_prefix("mem-")?.parse().ok()
 }
 
+/// Every monotonic counter in this aggregate is bounded below `u64::MAX`. Restore refuses a
+/// counter parked at the ceiling, so producers refuse the advance that would publish
+/// unrestorable `MAX`. Every advance is `checked_add`-guarded and pre-validated before any
+/// mutation, so no command can panic, wrap to a reused value, leave a partial mutation behind
+/// on overflow, or commit rows that cannot restart.
 fn checked_advance(value: u64, counter: &'static str) -> Result<u64, IdentityError> {
     let next = value
         .checked_add(1)
@@ -277,9 +277,6 @@ pub struct IdentityRegister {
     #[serde(serialize_with = "crate::domain::serialize_handle_derivation_key")]
     handle_key: HandleDerivationKey,
     applications: CowMap<ApplicationId, TenantId>,
-    /// `provider_kind|canonical_issuer -> adapter`. Registered configuration: a login can only
-    /// name an adapter that a privileged actor put here, so the namespace scope kind, sector,
-    /// and canonicalization version are never a caller's choice.
     /// `application|route -> route`: per-application OIDC trust material registered by the
     /// owning tenant's administrator. The only source of verified provider logins.
     provider_routes: CowMap<String, ProviderRoute>,
@@ -1332,7 +1329,14 @@ impl IdentityRegister {
         // after the state has been written.
         let next_membership_epoch =
             checked_advance(membership.membership_epoch, "membership-epoch")?;
-        self.require_sequence_headroom(1)?;
+        let erase = matches!(
+            after,
+            MembershipState::Leaving | MembershipState::Terminated | MembershipState::Tombstoned
+        ) && self.has_departing_passkeys(&membership);
+        self.require_sequence_headroom(1 + u64::from(erase))?;
+        if erase {
+            self.end_passkeys(cap, &membership.subject, reason_class)?;
+        }
         let membership_mut = self.memberships.get_mut(membership_id).ok_or_else(|| {
             IdentityError::UnknownMembership {
                 membership: membership_id.to_string(),
@@ -1446,7 +1450,9 @@ impl IdentityRegister {
         let live = self.live_bindings_of(membership_id);
         checked_advance(membership.membership_epoch, "membership-epoch")?;
         self.preflight_revoke_bindings(membership_id)?;
-        self.require_sequence_headroom(1 + live.len() as u64)?;
+        self.require_sequence_headroom(
+            1 + live.len() as u64 + u64::from(self.has_departing_passkeys(&membership)),
+        )?;
         let after = if leaving {
             Some(self.apply_single_membership_transition(
                 cap,
