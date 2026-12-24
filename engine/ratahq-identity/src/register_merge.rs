@@ -1269,9 +1269,10 @@ impl IdentityRegister {
             let Some(binding) = self.bindings.get(id) else {
                 continue;
             };
-            // A claimed membership waits, suspended, for its claimant. Its logins are freed for
-            // their owner to prove again; the application's own account name stays reserved, as
-            // it is the application's only link to the membership.
+            // A claimed membership stays suspended with the person it was claimed for: no
+            // sign-in opens it, and it cannot be claimed a second time. Its logins are freed,
+            // so their owner can prove them again elsewhere. The application's own account name
+            // stays reserved and keeps naming this membership.
             let transition = if access.claimed.contains(&binding.membership_id)
                 && matches!(binding.key, BindingKey::ApplicationAccount(_))
             {
