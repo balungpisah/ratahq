@@ -159,10 +159,10 @@ struct SplitAccess {
     bindings: BTreeSet<BindingId>,
     /// Memberships claimed for the person through one of those sign-ins.
     claimed: BTreeSet<MembershipId>,
-    /// People such a sign-in reached through a merge from before `bindings_since` was
+    /// Memberships such a sign-in reached through a merge from before `bindings_since` was
     /// recorded, with the time of that merge where it is known. Nothing tells who added what
-    /// to them since, so everything added since ends.
-    unrecorded: BTreeMap<SubjectId, Option<u64>>,
+    /// there since, so everything added since ends.
+    unrecorded: BTreeMap<MembershipId, Option<u64>>,
     /// Memberships whose outstanding invitation is withdrawn: an invitation does not record
     /// who received it.
     invited: BTreeSet<MembershipId>,
@@ -173,21 +173,17 @@ impl SplitAccess {
         binding.is_some_and(|binding| self.bindings.contains(binding))
     }
 
-    fn ends_recovery(
-        &self,
-        subject: &SubjectId,
-        attempt: &crate::recovery::RecoveryAttempt,
-    ) -> bool {
-        self.unrecorded.contains_key(subject)
+    fn ends_recovery(&self, attempt: &crate::recovery::RecoveryAttempt) -> bool {
+        self.unrecorded.contains_key(&attempt.membership)
             || self.claimed.contains(&attempt.membership)
             || self.contains(attempt.added_through.as_ref())
             || self.contains(attempt.contested_through.as_ref())
     }
 
     /// Codes issued in the second of the merge count as issued since.
-    fn ends_codes(&self, subject: &SubjectId, set: &crate::recovery::RecoveryCodeSet) -> bool {
+    fn ends_codes(&self, set: &crate::recovery::RecoveryCodeSet) -> bool {
         self.unrecorded
-            .get(subject)
+            .get(&set.membership)
             .is_some_and(|merged_at| merged_at.is_none_or(|merged_at| set.issued_at >= merged_at))
             || self.claimed.contains(&set.membership)
             || self.contains(set.added_through.as_ref())
@@ -859,9 +855,7 @@ impl IdentityRegister {
                 .is_some_and(|attempt| {
                     attempt.contested_at.is_none()
                         && attempt.prior_control.is_current()
-                        && self
-                            .split_access(merge, merged_at)
-                            .ends_recovery(&merge.continuing, attempt)
+                        && self.split_access(merge, merged_at).ends_recovery(attempt)
                 })
     }
 
@@ -882,7 +876,8 @@ impl IdentityRegister {
 
     /// What splitting `merge` ends. It starts from the sign-ins the merge moved and those
     /// redeemed by invitation since, on every membership of the person it reached and of
-    /// whoever that person was merged into later, and follows `added_through` from there.
+    /// whoever that person was merged into later, and follows `added_through` from there. Of
+    /// a person who claimed one of those memberships since, it reaches that membership only.
     fn split_access(
         &self,
         merge: &MergeRecord,
@@ -907,6 +902,8 @@ impl IdentityRegister {
         }
         let mut rebound: BTreeMap<&BindingId, &MergeRecord> = BTreeMap::new();
         let mut merged_into: BTreeMap<&SubjectId, Vec<&MergeRecord>> = BTreeMap::new();
+        let mut carried_on: BTreeMap<&MembershipId, (&MergeRecord, &MembershipId)> =
+            BTreeMap::new();
         for (_, record) in self.merges.unordered_iter() {
             for merged in &record.bindings {
                 if let MergeBindingOutcome::Rebound { new_binding } = &merged.outcome {
@@ -918,6 +915,10 @@ impl IdentityRegister {
                     .entry(&record.duplicate)
                     .or_default()
                     .push(record);
+                carried_on.extend(record.memberships.iter().filter_map(|merged| {
+                    let target = indexes::merge_target(&merged.outcome)?;
+                    Some((&merged.origin_membership, (record, target)))
+                }));
             }
         }
 
@@ -929,42 +930,30 @@ impl IdentityRegister {
                 MergeBindingOutcome::Quarantined => None,
             })
             .collect();
+        let mut people = BTreeSet::from([&merge.continuing]);
         let mut reached = vec![merge];
         let mut seen = BTreeSet::new();
         while let Some(through) = reached.pop() {
             if !seen.insert(&through.case) {
                 continue;
             }
-            let first = through.first_binding_since();
-            let mut redeemed = Vec::new();
-            for membership in self.memberships_of(&through.continuing) {
-                access.invited.insert(membership.membership_id.clone());
-                // A redeemed invitation records no sign-in it came through.
-                redeemed.extend(
-                    self.bindings_since(&membership.membership_id, first)
-                        .filter(|binding| {
-                            binding.cause == BindingCause::Link
-                                && binding.proof_class == ProofClass::InvitationRedemption
-                        })
-                        .map(|binding| binding.binding_id.clone()),
-                );
+            people.insert(&through.continuing);
+            let claimed_away = self.claimed_away(through, merged_at);
+            let held = self.held_through(through, &claimed_away);
+            self.add_invited(&mut access, &mut pending, through, &held, merged_at);
+            // A claimed membership is followed into what later merges of its claimant made of
+            // it, but not to their other memberships.
+            for claimed in &claimed_away {
+                let mut line = BTreeSet::from([claimed]);
+                let mut next = carried_on.get(claimed);
+                while let Some((later, target)) = next.copied()
+                    && line.insert(target)
+                {
+                    let held = [target.clone()];
+                    self.add_invited(&mut access, &mut pending, later, &held, merged_at);
+                    next = carried_on.get(target);
+                }
             }
-            if through.bindings_since.is_none()
-                && let Some(from) = redeemed
-                    .iter()
-                    .map(|id| binding_ordinal(id).unwrap_or(0))
-                    .min()
-            {
-                self.add_unrecorded(
-                    &mut access,
-                    &mut pending,
-                    through,
-                    &through.continuing,
-                    from,
-                    merged_at,
-                );
-            }
-            pending.extend(redeemed);
             reached.extend(
                 merged_into
                     .get(&through.continuing)
@@ -981,24 +970,157 @@ impl IdentityRegister {
             for membership in claims.get(&id).into_iter().flatten().copied() {
                 self.add_claimed(&mut access, &mut pending, membership);
             }
-            if let Some(through) = rebound.get(&id)
+            if let Some(through) = rebound.get(&id).copied()
                 && through.bindings_since.is_none()
-                && let Some(holder) = self
-                    .bindings
-                    .get(&id)
-                    .and_then(|binding| self.memberships.get(&binding.membership_id))
+                && let Some(binding) = self.bindings.get(&id)
             {
+                // The merge that moved a sign-in of a claimed membership reached its claimant,
+                // of whose memberships only that one is the split's concern.
+                let held = if through.case == merge.case || people.contains(&through.duplicate) {
+                    people.insert(&through.continuing);
+                    self.held_through(through, &self.claimed_away(through, merged_at))
+                } else {
+                    vec![binding.membership_id.clone()]
+                };
                 self.add_unrecorded(
                     &mut access,
                     &mut pending,
                     through,
-                    &holder.subject,
+                    &held,
                     through.first_binding_since(),
                     merged_at,
                 );
             }
         }
         access
+    }
+
+    /// The memberships of the person `through` continued, and those `claimed_away` from them.
+    fn held_through(
+        &self,
+        through: &MergeRecord,
+        claimed_away: &[MembershipId],
+    ) -> Vec<MembershipId> {
+        self.indexes
+            .memberships_of(&through.continuing)
+            .chain(claimed_away)
+            .cloned()
+            .collect()
+    }
+
+    /// The memberships somebody else claimed from the person `through` continued, since that
+    /// merge.
+    ///
+    /// A claim from before `claimed_from` was recorded does not name the earlier holder. The
+    /// merge's own manifest, a later merge that opened the membership or its predecessor may
+    /// still do. Otherwise only a person whose enrolled membership is gone can have lost it to
+    /// a claim, and nothing tells which claimed one it was: every one that may be it counts,
+    /// unless its claim is known to be older than the merge.
+    fn claimed_away(
+        &self,
+        through: &MergeRecord,
+        merged_at: &BTreeMap<ResolutionCaseId, u64>,
+    ) -> Vec<MembershipId> {
+        let merged_at = merged_at.get(&through.case).copied();
+        let declared = |membership: &MembershipId| {
+            self.indexes
+                .bindings_of(membership)
+                .filter_map(|id| self.bindings.get(id))
+                .any(|binding| {
+                    binding.proof_class == ProofClass::ApplicationDeclaration
+                        && binding.predecessor.is_none()
+                })
+        };
+        let lost_its_own = through
+            .continuing
+            .as_str()
+            .starts_with(enrolment::ENROLLED_SUBJECT_PREFIX)
+            && !self
+                .indexes
+                .memberships_of(&through.continuing)
+                .any(declared);
+        let claimed_since = |membership: &MembershipRecord| {
+            if membership.subject == through.continuing {
+                return false;
+            }
+            let Some((claimed_at, _)) = enrolment::parse_claimed_marker(membership) else {
+                return false;
+            };
+            if let Some(from) = &membership.claimed_from {
+                return from.merges.contains(&through.case);
+            }
+            let id = &membership.membership_id;
+            let was_held = through.memberships.iter().any(|merged| {
+                (merged.outcome == MergeMembershipOutcome::RemainedCurrent
+                    && &merged.origin_membership == id)
+                    || indexes::merge_target(&merged.outcome) == Some(id)
+            });
+            // A merge with a record is later than every claim without one.
+            if was_held || through.bindings_since.is_some() {
+                return was_held;
+            }
+            if merged_at.is_some_and(|merged_at| claimed_at < merged_at) {
+                return false;
+            }
+            let opened_for = self
+                .indexes
+                .merges_of(id)
+                .filter_map(|case| self.merges.get(case))
+                .find(|merge| {
+                    merge
+                        .memberships
+                        .iter()
+                        .any(|merged| indexes::merge_target(&merged.outcome) == Some(id))
+                })
+                .map(|merge| &merge.continuing)
+                .or_else(|| {
+                    let predecessor = self.memberships.get(membership.predecessor.as_ref()?)?;
+                    Some(&predecessor.subject)
+                });
+            match opened_for {
+                Some(holder) => holder == &through.continuing,
+                None => lost_its_own && declared(id),
+            }
+        };
+        self.memberships
+            .sorted_iter()
+            .filter(|(_, membership)| claimed_since(membership))
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    /// The sign-ins redeemed by invitation on `memberships` since `through`, whose outstanding
+    /// invitations are withdrawn. Without a record of the merge, everything added since the
+    /// first of those sign-ins may have come through it.
+    fn add_invited(
+        &self,
+        access: &mut SplitAccess,
+        pending: &mut Vec<BindingId>,
+        through: &MergeRecord,
+        memberships: &[MembershipId],
+        merged_at: &BTreeMap<ResolutionCaseId, u64>,
+    ) {
+        let first = through.first_binding_since();
+        access.invited.extend(memberships.iter().cloned());
+        // A redeemed invitation records no sign-in it came through.
+        let redeemed: Vec<BindingId> = memberships
+            .iter()
+            .flat_map(|membership| self.bindings_since(membership, first))
+            .filter(|binding| {
+                binding.cause == BindingCause::Link
+                    && binding.proof_class == ProofClass::InvitationRedemption
+            })
+            .map(|binding| binding.binding_id.clone())
+            .collect();
+        if through.bindings_since.is_none()
+            && let Some(from) = redeemed
+                .iter()
+                .map(|id| binding_ordinal(id).unwrap_or(0))
+                .min()
+        {
+            self.add_unrecorded(access, pending, through, memberships, from, merged_at);
+        }
+        pending.extend(redeemed);
     }
 
     /// The bindings of `membership` from ordinal `first` on.
@@ -1013,36 +1135,40 @@ impl IdentityRegister {
             .filter_map(|id| self.bindings.get(id))
     }
 
-    /// Everything added to `person` from the binding ordinal `first` on, reached through
+    /// Everything added to `memberships` from the binding ordinal `first` on, reached through
     /// `through`, a merge without a record.
     fn add_unrecorded(
         &self,
         access: &mut SplitAccess,
         pending: &mut Vec<BindingId>,
         through: &MergeRecord,
-        person: &SubjectId,
+        memberships: &[MembershipId],
         first: u64,
         merged_at: &BTreeMap<ResolutionCaseId, u64>,
     ) {
         let merged_at = merged_at.get(&through.case).copied();
-        access
-            .unrecorded
-            .entry(person.clone())
-            .and_modify(|known| {
-                *known = known
-                    .zip(merged_at)
-                    .map(|(known, merged_at)| known.min(merged_at));
-            })
-            .or_insert(merged_at);
-        for membership in self.memberships_of(person) {
+        for membership in memberships
+            .iter()
+            .filter_map(|membership| self.memberships.get(membership))
+        {
+            access
+                .unrecorded
+                .entry(membership.membership_id.clone())
+                .and_modify(|known| {
+                    *known = known
+                        .zip(merged_at)
+                        .map(|(known, merged_at)| known.min(merged_at));
+                })
+                .or_insert(merged_at);
             access.invited.insert(membership.membership_id.clone());
             pending.extend(
                 self.bindings_since(&membership.membership_id, first)
                     .map(|binding| binding.binding_id.clone()),
             );
-            // A claim without a record stays only when it is known to be older than that
-            // merge: by time, or because the merge found the membership there.
-            if membership.claimed_through.is_none()
+            // A claim for that person without a record stays only when it is known to be older
+            // than that merge: by time, or because the merge found the membership there.
+            if membership.subject == through.continuing
+                && membership.claimed_through.is_none()
                 && matches!(
                     self.membership_claim_state(&membership.membership_id),
                     Some(crate::domain::MembershipClaimState::Claimed { claimed_at, .. })
@@ -1089,7 +1215,7 @@ impl IdentityRegister {
         let ended: Vec<SubjectId> = self
             .recovery_attempts
             .sorted_iter()
-            .filter(|(subject, attempt)| access.ends_recovery(subject, attempt))
+            .filter(|(_, attempt)| access.ends_recovery(attempt))
             .map(|(subject, _)| subject.clone())
             .collect();
         for subject in ended {
@@ -1169,7 +1295,7 @@ impl IdentityRegister {
             .filter_map(|(id, set)| {
                 let subject = &self.memberships.get(id)?.subject;
                 access
-                    .ends_codes(subject, set)
+                    .ends_codes(set)
                     .then(|| (id.clone(), subject.clone()))
             })
             .collect();
@@ -1279,6 +1405,7 @@ impl IdentityRegister {
         for id in memberships {
             if let Some(record) = self.memberships.get_mut(&id) {
                 record.claimed_through = None;
+                record.claimed_from = None;
             }
         }
         let codes: Vec<_> = self
@@ -2171,6 +2298,7 @@ mod tests {
                         "added_through",
                         "contested_through",
                         "claimed_through",
+                        "claimed_from",
                         "bindings_since",
                     ] {
                         fields.remove(field);

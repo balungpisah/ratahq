@@ -2119,6 +2119,7 @@ impl IdentityRegister {
             successor: None,
             rejoin_ordinal,
             claimed_through: None,
+            claimed_from: None,
         };
         self.indexes.record_membership(&record);
         self.memberships.insert(membership_id.clone(), record);

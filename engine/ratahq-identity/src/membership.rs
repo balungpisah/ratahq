@@ -35,7 +35,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     domain::{
         ApplicationId, ApplicationRole, BindingId, BindingKey, MembershipHandle, MembershipId,
-        ParticipationEpochId, PresentationAlias, ProofClass, TenantId,
+        ParticipationEpochId, PresentationAlias, ProofClass, ResolutionCaseId, TenantId,
     },
     person::ParticipationEpochStatus,
     provider_route::SignInRoute,
@@ -221,6 +221,19 @@ pub struct MembershipRecord {
     /// never claimed and on rows from before it was recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) claimed_through: Option<BindingId>,
+    /// Whose membership this was before it was claimed. Absent like `claimed_through`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) claimed_from: Option<ClaimedFrom>,
+}
+
+/// The earlier holder of a claimed membership.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ClaimedFrom {
+    pub(crate) subject: SubjectId,
+    /// The merges into that person before the claim: whoever they let in could use the
+    /// membership while it was still that person's.
+    pub(crate) merges: BTreeSet<ResolutionCaseId>,
 }
 
 impl MembershipRecord {

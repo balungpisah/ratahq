@@ -22,7 +22,7 @@ impl IdentityRegister {
                 });
             }
             if cap.origin == EnrolmentOrigin::Workload {
-                let suffix = subject.as_str().strip_prefix("enr-").unwrap_or("");
+                let suffix = subject.as_str().strip_prefix(ENROLLED_SUBJECT_PREFIX).unwrap_or("");
                 if suffix.len() != 32
                     || !suffix.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
                 {
@@ -134,6 +134,8 @@ impl IdentityRegister {
     }
 }
 
+/// What the id of every person created for a workload's declared account begins with.
+pub(super) const ENROLLED_SUBJECT_PREFIX: &str = "enr-";
 const CLAIMED_ROLE_PREFIX: &str = "ratahq.claimed.";
 
 pub(super) fn parse_claimed_marker(membership: &MembershipRecord) -> Option<(u64, String)> {
@@ -355,12 +357,22 @@ impl IdentityRegister {
                 working.require_sequence_headroom(1)?;
 
                 let old_pair = pair_key(&target.subject, &target.application);
+                let claimed_from = crate::membership::ClaimedFrom {
+                    merges: working
+                        .merges
+                        .sorted_iter()
+                        .filter(|(_, merge)| merge.continuing == target.subject)
+                        .map(|(case, _)| case.clone())
+                        .collect(),
+                    subject: target.subject.clone(),
+                };
                 let mut updated = target;
                 updated.subject = canonical_subject.clone();
                 updated.participation_epoch = canonical_epoch;
                 updated.membership_epoch = next_epoch;
                 updated.controller_confirmed = true;
                 updated.claimed_through = cap.binding().cloned();
+                updated.claimed_from = Some(claimed_from);
                 updated.application_asserted_roles.insert(claimed_marker);
 
                 working.pair_reservations.remove(&old_pair);
@@ -1514,7 +1526,7 @@ mod tests {
         name: &str,
         continuing: &str,
         duplicate: &str,
-        moved: &BindingId,
+        moved: Option<&BindingId>,
     ) {
         h.open_resolution_case(
             &adjudicator(),
@@ -1530,10 +1542,29 @@ mod tests {
                 case: case(name),
                 continuing: subject(continuing),
                 duplicate: subject(duplicate),
-                rebind: BTreeSet::from([moved.clone()]),
+                rebind: moved.into_iter().cloned().collect(),
             },
         )
         .unwrap();
+    }
+
+    /// The register as commands from before anything was recorded left it.
+    fn without_records(register: &IdentityRegister) -> IdentityRegister {
+        restore_patched(register, |snapshot| {
+            for collection in ["memberships", "bindings", "merges"] {
+                for (_, record) in snapshot[collection].as_object_mut().unwrap() {
+                    let record = record.as_object_mut().unwrap();
+                    for field in [
+                        "claimed_through",
+                        "claimed_from",
+                        "added_through",
+                        "bindings_since",
+                    ] {
+                        record.remove(field);
+                    }
+                }
+            }
+        })
     }
 
     /// Split `case-merge` (alias into alice, both in APP_B), across restarts.
@@ -1546,16 +1577,7 @@ mod tests {
     ) -> IdentityRegister {
         let mut register = rows_roundtrip(register);
         if !recorded {
-            register = restore_patched(&register, |snapshot| {
-                for collection in ["memberships", "bindings", "merges"] {
-                    for (_, record) in snapshot[collection].as_object_mut().unwrap() {
-                        let record = record.as_object_mut().unwrap();
-                        for field in ["claimed_through", "added_through", "bindings_since"] {
-                            record.remove(field);
-                        }
-                    }
-                }
-            });
+            register = without_records(&register);
         }
         let merged_at = merged_at
             .iter()
@@ -1588,12 +1610,246 @@ mod tests {
         rows_roundtrip(&register)
     }
 
+    fn invited(
+        h: &mut RegisterHarness,
+        membership: &MembershipId,
+        seed: u8,
+        sub: &str,
+    ) -> BindingId {
+        h.issue_invitation(&provisioner(), membership, &secret(seed), tokens::NOW)
+            .unwrap();
+        h.redeem_with(&secret(seed).expose_once(), APP_A, sub, tokens::NOW)
+            .unwrap()
+            .binding
+    }
+
+    /// Whoever signs in to APP_A with `from` links `to`.
+    fn link(h: &mut RegisterHarness, from: &str, to: &str) -> BindingId {
+        let cap = stepped(h, from, crate::subject::StepUpAction::Link);
+        let login = fresh_login(h, APP_A, to);
+        h.link_binding_from_login(&cap, &cap.subject().clone(), login, tokens::NOW)
+            .unwrap()
+    }
+
+    /// `who`, from their RataHQ-level session, links `to`.
+    fn link_core(h: &mut RegisterHarness, who: &str, from: &str, to: &str) -> BindingId {
+        let cap = h
+            .login_session_capability(fresh_login(h, APP_B, from), tokens::NOW)
+            .unwrap();
+        let cap = h
+            .step_up(
+                cap,
+                fresh_login(h, APP_B, from),
+                crate::subject::StepUpAction::Link,
+                STEP_UP_STARTED,
+                tokens::NOW,
+            )
+            .unwrap();
+        let login = fresh_login(h, APP_B, to);
+        h.link_binding_from_login(&cap, &subject(who), login, tokens::NOW)
+            .unwrap()
+    }
+
+    /// Alias, who signs in to `app`, is merged by mistake into the declared person who holds
+    /// `declared`. Returns alias's sign-in there afterwards, where it was moved.
+    fn merge_into_declared(
+        h: &mut RegisterHarness,
+        declared: &MembershipId,
+        app: &str,
+        moved: bool,
+    ) -> Option<BindingId> {
+        let holder = h.membership(declared).unwrap().subject.clone();
+        let sign_in = if app == APP_A {
+            let membership = login_settled(h, "alias", "sub-other");
+            alice_binding(h, &membership)
+        } else {
+            core_member(h, "alias", "sub-other").1
+        };
+        let sign_in = moved.then_some(sign_in);
+        merge_into(h, "case-merge", holder.as_str(), "alias", sign_in.as_ref());
+        sign_in.map(|id| h.binding(&id).unwrap().successor.clone().unwrap())
+    }
+
+    /// Split `case-merge` as its manifest records, across restarts.
+    fn repair(
+        register: &IdentityRegister,
+        recorded: bool,
+        merged_at: Option<u64>,
+    ) -> IdentityRegister {
+        let mut register = if recorded {
+            rows_roundtrip(register)
+        } else {
+            without_records(register)
+        };
+        let assignments = register
+            .merge_record(&case("case-merge"))
+            .unwrap()
+            .memberships
+            .iter()
+            .map(|merged| {
+                let subject = merged.origin_subject.clone();
+                let assignment = match merged.outcome {
+                    MergeMembershipOutcome::RemainedCurrent => {
+                        SplitAssignment::RemainsWith { subject }
+                    }
+                    _ => SplitAssignment::AssignTo { subject },
+                };
+                (merged.origin_membership.clone(), assignment)
+            })
+            .collect();
+        register
+            .split_merge_applied_at(
+                &adjudicator(),
+                SplitAuthorization {
+                    case: case("case-split"),
+                    merge_case: case("case-merge"),
+                    assignments,
+                },
+                &merged_at
+                    .map(|at| (case("case-merge"), at))
+                    .into_iter()
+                    .collect(),
+            )
+            .unwrap();
+        rows_roundtrip(&register)
+    }
+
+    /// Whether the merge names the declared membership (alias was in APP_A too) or not, moved
+    /// a sign-in or not, and is recorded or not.
+    fn every_merge() -> impl Iterator<Item = (&'static str, bool, bool)> {
+        [APP_A, APP_B].into_iter().flat_map(|app| {
+            [true, false]
+                .into_iter()
+                .flat_map(move |moved| [true, false].map(|recorded| (app, moved, recorded)))
+        })
+    }
+
+    #[test]
+    fn a_split_reaches_a_membership_somebody_claimed_since_the_merge() {
+        for (app, moved, recorded) in every_merge() {
+            let (mut h, declared) = with_declared();
+            core_member(&mut h, "dana", "sub-dana");
+            let moved = merge_into_declared(&mut h, &declared, app, moved);
+            let mut ended = vec![
+                invited(&mut h, &declared, 2, "sub-invited"),
+                link(&mut h, "sub-invited", "sub-linked"),
+            ];
+            ended.extend(moved);
+            enrol_codes(&mut h, "sub-linked", 23);
+            h.issue_invitation(&provisioner(), &declared, &secret(3), tokens::NOW)
+                .unwrap();
+            claim(&mut h, "sub-dana", &declared, tokens::NOW);
+            ended.push(link(&mut h, "sub-linked", "sub-later"));
+
+            let after = repair(&h, recorded, None);
+            for binding in &ended {
+                assert_eq!(after.binding(binding).unwrap().state, BindingState::Revoked);
+            }
+            assert!(!after.recovery_codes.contains_key(&declared));
+            assert!(!after.has_outstanding_invitation(&declared, tokens::NOW));
+            // The membership stays hers, with the sign-in from before the merge.
+            let kept = after.membership(&declared).unwrap();
+            assert_eq!(kept.subject, subject("dana"));
+            assert_eq!(kept.state, MembershipState::Active);
+            assert!(after.provider_principal_bound(&fresh_login(&after, APP_A, "sub-declared")));
+        }
+    }
+
+    #[test]
+    fn a_split_keeps_what_the_claimant_added_elsewhere() {
+        for (app, moved, recorded) in every_merge() {
+            let (mut h, declared) = with_declared();
+            let (own, first) = core_member(&mut h, "dana", "sub-dana");
+            merge_into_declared(&mut h, &declared, app, moved);
+            invited(&mut h, &declared, 2, "sub-invited");
+            claim(&mut h, "sub-dana", &declared, tokens::NOW);
+            let second = link_core(&mut h, "dana", "sub-dana", "sub-dana-second");
+            h.issue_invitation(&provisioner(), &own, &secret(3), tokens::NOW)
+                .unwrap();
+
+            let after = repair(&h, recorded, None);
+            for binding in [&first, &second] {
+                assert_eq!(after.binding(binding).unwrap().state, BindingState::Active);
+            }
+            assert!(after.has_outstanding_invitation(&own, tokens::NOW));
+        }
+    }
+
+    #[test]
+    fn a_split_follows_a_claimed_membership_through_a_merge_of_its_claimant() {
+        for recorded in [true, false] {
+            let (mut h, declared) = with_declared();
+            core_member(&mut h, "dana", "sub-dana");
+            core_member(&mut h, "eve", "sub-eve");
+            merge_into_declared(&mut h, &declared, APP_A, true);
+            let let_in = invited(&mut h, &declared, 2, "sub-invited");
+            claim(&mut h, "sub-dana", &declared, tokens::NOW);
+            merge_into(&mut h, "case-later", "eve", "dana", Some(&let_in));
+            let carried = h.binding(&let_in).unwrap().successor.clone().unwrap();
+            let successor = h.binding(&carried).unwrap().membership_id.clone();
+            let again = invited(&mut h, &successor, 3, "sub-again");
+            let own = link_core(&mut h, "eve", "sub-eve", "sub-eve-second");
+
+            let after = repair(&h, recorded, None);
+            for binding in [&carried, &again] {
+                assert_eq!(after.binding(binding).unwrap().state, BindingState::Revoked);
+            }
+            assert_eq!(after.binding(&own).unwrap().state, BindingState::Active);
+        }
+    }
+
+    #[test]
+    fn a_split_leaves_a_membership_claimed_before_the_merge() {
+        for (recorded, merged_at) in [(true, None), (false, Some(tokens::NOW + 1))] {
+            let (mut h, declared) = with_declared();
+            core_member(&mut h, "dana", "sub-dana");
+            let holder = h.membership(&declared).unwrap().subject.clone();
+            claim(&mut h, "sub-dana", &declared, tokens::NOW);
+            let (_, sign_in) = core_member(&mut h, "alias", "sub-other");
+            merge_into(
+                &mut h,
+                "case-merge",
+                holder.as_str(),
+                "alias",
+                Some(&sign_in),
+            );
+            let own = invited(&mut h, &declared, 2, "sub-dana-invited");
+            let after = repair(&h, recorded, merged_at);
+            assert_eq!(after.binding(&own).unwrap().state, BindingState::Active);
+        }
+    }
+
+    #[test]
+    fn restore_refuses_an_earlier_holder_a_membership_cannot_have_had() {
+        let (mut h, declared) = with_declared();
+        let (own, _) = core_member(&mut h, "dana", "sub-dana");
+        merge_into_declared(&mut h, &declared, APP_A, true);
+        claim(&mut h, "sub-dana", &declared, tokens::NOW);
+        let from = |membership: &MembershipId, subject: &str, merges: &[&str]| {
+            restore_forged(&h, |snapshot| {
+                snapshot["memberships"][membership.as_str()]["claimed_from"] =
+                    serde_json::json!({ "subject": subject, "merges": merges });
+            })
+        };
+        let holder = "enr-0123456789abcdef0123456789abcdef";
+        from(&declared, holder, &["case-merge"]).unwrap();
+        for (membership, subject, merges) in [
+            (&own, holder, &["case-merge"][..]),
+            (&declared, "dana", &[][..]),
+            (&declared, "nobody", &[][..]),
+            (&declared, "alias", &["case-merge"][..]),
+            (&declared, holder, &["case-unknown"][..]),
+        ] {
+            refused_with(from(membership, subject, merges), "cannot have had");
+        }
+    }
+
     #[test]
     fn a_split_suspends_a_membership_claimed_through_a_moved_sign_in() {
         let (mut h, target) = with_declared();
         let (own, _) = core_member(&mut h, "alice", "sub-alice");
         let (other, moved) = core_member(&mut h, "alias", "sub-other");
-        merge_into(&mut h, "case-merge", "alice", "alias", &moved);
+        merge_into(&mut h, "case-merge", "alice", "alias", Some(&moved));
         claim(&mut h, "sub-other", &target, tokens::NOW);
         // With a record the time never matters; without one, only a claim known to be older
         // than the merge stays.
@@ -1641,12 +1897,12 @@ mod tests {
             let (own, _) = core_member(&mut h, "alice", "sub-alice");
             let (other, moved) = core_member(&mut h, "alias", "sub-other");
             core_member(&mut h, "carol", "sub-carol");
-            merge_into(&mut h, "case-merge", "alice", "alias", &moved);
+            merge_into(&mut h, "case-merge", "alice", "alias", Some(&moved));
             if !suspended {
                 claim(&mut h, "sub-carol", &target, claimed_at);
             }
             let moved = h.bindings.get(&moved).unwrap().successor.clone().unwrap();
-            merge_into(&mut h, "case-later", "carol", "alice", &moved);
+            merge_into(&mut h, "case-later", "carol", "alice", Some(&moved));
             if suspended {
                 claim(&mut h, "sub-carol", &target, claimed_at);
             }

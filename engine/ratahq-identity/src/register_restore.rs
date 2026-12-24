@@ -71,6 +71,7 @@ impl RestoredRegisterView<'_> {
         self.check_merge_repairs()?;
         self.check_merge_ordinals()?;
         self.check_added_through()?;
+        self.check_claimed_from()?;
         self.check_binding_fences()?;
         self.check_provider_adapters()?;
         self.check_provider_routes()?;
@@ -225,6 +226,31 @@ impl RestoredRegisterView<'_> {
                     .is_some_and(|source| !signs_in(source, person))
             {
                 return refuse(format!("the recovery of {person}"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Only a claimed membership has an earlier holder: another known person, into whom each
+    /// recorded merge went.
+    fn check_claimed_from(&self) -> Result<(), IdentityError> {
+        for membership in self.memberships.values() {
+            let Some(from) = &membership.claimed_from else {
+                continue;
+            };
+            if enrolment::parse_claimed_marker(membership).is_none()
+                || from.subject == membership.subject
+                || !self.persons.contains_key(&from.subject)
+                || !from.merges.iter().all(|case| {
+                    self.merges
+                        .get(case)
+                        .is_some_and(|merge| merge.continuing == from.subject)
+                })
+            {
+                return Self::refuse_restore(format!(
+                    "membership {} records an earlier holder it cannot have had",
+                    membership.membership_id
+                ));
             }
         }
         Ok(())
