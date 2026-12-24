@@ -22,7 +22,29 @@ API_ROUTERS = (
 HTTP_METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE")
 OPERATOR_PREFIX = "/operator"
 PROBE_PATHS = ("/healthz", "/readyz")
-ROUTE_CALL = re.compile(r'\.route\((?=\s*["A-Z])')
+ROUTE_CALL = re.compile(
+    r"\.\s*(route|route_service|nest|nest_service|merge|fallback|fallback_service)\b(?=\s*(?:\(|::))"
+    r"|(?<![.\w])register_post_read\s*\("
+)
+# Only these compositions are accounted for in the route inventory. In particular,
+# a second merge or a different fallback could serve paths outside that inventory.
+COMPOSITION = {
+    SHELL_ROUTER: [
+        ("nest", "OPERATOR_PREFIX, operator_routes"),
+        ("nest", '"/demo", demo_routes'),
+        ("nest", '"/join", join_routes'),
+        ("nest", '"/join", join_status_routes'),
+        ("nest", '"/consumer", consumer_routes'),
+        ("fallback", "fallback"),
+    ],
+    API_ROUTERS[0][0]: [
+        ("nest", '"/api/v1", token.merge(protected).merge(status)'),
+        ("merge", "protected"),
+        ("merge", "status"),
+        ("merge", "crate::subject_page::router()"),
+        ("fallback", '|| async { ApiError::NotFound { resource: "route".to_owned(), } }'),
+    ],
+}
 
 
 def refuse(message: str) -> NoReturn:
@@ -127,18 +149,46 @@ def api_routes() -> list[tuple[str, str]]:
     return routes
 
 
+def check_composition(path: Path, body: str) -> None:
+    composition = []
+    for call in ROUTE_CALL.finditer(body):
+        method = call[1]
+        if method is None:
+            if path != API_ROUTERS[0][0] or call[0] != "register_post_read(":
+                refuse(f"unsupported registration in {path.name}")
+            continue
+        if not body.startswith(f".{method}(", call.start()):
+            refuse(f"unreadable .{method} in {path.name}")
+        if method != "route":
+            args = call_arguments(body, call.end())
+            composition.append((method, " ".join(args.split())))
+    if composition != COMPOSITION.get(path, []):
+        refuse(f"unsupported router composition in {path.name}: {composition}")
+
+
 def check_no_other_router() -> None:
     """A route registered outside the functions above would not be compared."""
     known = {SHELL_ROUTER: "pub fn build_router", **{path: name for path, name, _ in API_ROUTERS}}
     for crate in ("ratahq-api", "ratahq-shell"):
-        for path in sorted((ENGINE / crate / "src").rglob("*.rs")):
-            if "test" in path.stem or any("test" in part for part in path.parent.parts[-2:]):
+        src = ENGINE / crate / "src"
+        for path in sorted(src.rglob("*.rs")):
+            if path.name == "tests.rs" or "tests" in path.relative_to(src).parts[:-1]:
                 continue
             text = path.read_text(encoding="utf-8")
-            production = re.split(r"(?m)^#\[cfg\(test\)\]\n(?:pub\S* )?mod \w+ \{", text)[0]
-            count = len(ROUTE_CALL.findall(production))
-            inside = 0
+            production = re.sub(
+                r"(?ms)^#\[cfg\(test\)\]\n(?:pub\S* )?mod \w+ \{.*?^\}$", "", text
+            )
+            production = re.sub(r"(?m)^\s*//.*$|\s//\s.*$", "", production)
+            if path == API_ROUTERS[0][0]:
+                # One helper implements the register_post_read calls read above.
+                production = production.replace("router.route(path, route)", "", 1)
+                production = production.replace("fn register_post_read(", "", 1)
+            if path == src / "console.rs":
+                # These are single-argument route observations.
+                production = production.replace(".route(route)", "")
             if path in known:
-                inside = len(ROUTE_CALL.findall(function_body(path, known[path])))
-            if count != inside:
+                body = function_body(path, known[path])
+                check_composition(path, body)
+                production = production.replace(body, "", 1)
+            if ROUTE_CALL.search(production):
                 refuse(f"{path.relative_to(ROOT)} registers a route outside a known router function")
