@@ -2,15 +2,19 @@
 //! the published read authority, fetched without it (cut, cached graph, engine run on the
 //! trust compute pool), released only after reauthorization by the same instance.
 
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use ratahq_store::Store;
+use ratahq_tenancy::domain::ApplicationId;
 
 use super::{ReadAuthority, compute_trust, trust_admission};
 use crate::{
     ServiceError,
     consumer::{ReleaseCheck, TrustOpinionPlan, TrustServing},
-    evidence_contracts::MembershipHandle,
+    evidence_contracts::{MembershipHandle, platform_handle_of},
     service::ReadCore,
     trust_evidence::{
         AreaSelection, CrossAppSource, all_established, area_sources, declares_unknown_control,
@@ -18,8 +22,8 @@ use crate::{
     },
     trust_opinion::{
         AreaKey, AreaScope, CachedArea, ParameterSource, TRUST_OPINION_METHOD_ID, TrustAbstention,
-        TrustLineage, TrustOpinionAnswer, TrustOpinionRequest, ViewRequest, build_area,
-        evaluation_time, opinion,
+        TrustComputeError, TrustLineage, TrustOpinionAnswer, TrustOpinionRequest, ViewRequest,
+        build_area, evaluation_time, opinion,
     },
     trust_release::TRUST_DEFAULTS_ID,
 };
@@ -117,6 +121,14 @@ impl<S: Store + Clone> PreparedTrustOpinion<S> {
     }
 }
 
+/// The authors of an application whose evidence would be read were not checked: refused, never
+/// read as "exclude nobody".
+fn unchecked_application() -> ServiceError {
+    ServiceError::DurableStateUnreadable {
+        detail: "the authors of a trust source application were not checked".to_owned(),
+    }
+}
+
 async fn answer<S: Store>(
     store: &S,
     plan: &TrustOpinionPlan,
@@ -197,38 +209,75 @@ async fn answer<S: Store>(
             let cut = Arc::clone(&cut);
             let application = parts.application.clone();
             let context = parts.context.clone();
-            let sources = Arc::new(
-                compute_trust(move || area_sources(&cut.records, &application, &context))
-                    .await
-                    .map_err(compute_refused)?,
-            );
+            let governance = Arc::clone(&governance);
+            let sources = compute_trust(move || {
+                area_sources(
+                    &cut.records,
+                    &application,
+                    &context,
+                    &governance.parameters().set().area_mapping,
+                )
+            })
+            .await
+            .map_err(compute_refused)?
+            .map_err(TrustComputeError::from)?;
+            let sources = Arc::new(sources);
             parts
                 .areas
                 .keep_sources(sources_scope, head, Arc::clone(&sources));
             sources
         }
     };
-    // The platform handle is admitted for its own application by recomputation, never by an
-    // identity lookup (`docs/plans/2026-11-10-platform-trust-api.md` §4).
-    let excluded_sources: Vec<MembershipHandle> = {
+    // Every author is checked against its own application: the requesting one and each source
+    // application. A platform handle is admitted for its own application by recomputation, never
+    // by an identity lookup (`docs/plans/2026-11-10-platform-trust-api.md` §4).
+    let mut excluded: BTreeMap<ApplicationId, BTreeSet<MembershipHandle>> = {
         let core = core.clone();
-        let workload = plan.workload.clone();
-        let platform = parts.platform.clone();
+        let cut = Arc::clone(&cut);
+        let tenant = parts.tenant.clone();
+        let application = parts.application.clone();
+        let context = parts.context.clone();
+        let foreign: BTreeSet<ApplicationId> = plan
+            .cross_app_sources
+            .iter()
+            .map(|(application, _)| application.clone())
+            .collect();
         compute_trust(move || {
-            sources
-                .iter()
-                .filter(|source| {
-                    **source != platform
-                        && core
-                            .admit_membership_subject(&workload, source.as_str())
-                            .is_err()
-                })
-                .cloned()
-                .collect()
+            let mut checked = vec![(application, sources)];
+            for application in foreign {
+                let sources = area_sources(&cut.records, &application, &context, &[])?;
+                checked.push((application, Arc::new(sources)));
+            }
+            Ok::<_, TrustComputeError>(
+                checked
+                    .into_iter()
+                    .map(|(application, sources)| {
+                        let platform = platform_handle_of(&tenant, &application);
+                        let excluded = sources
+                            .iter()
+                            .filter(|source| {
+                                **source != platform
+                                    && core
+                                        .admitted_membership(
+                                            tenant.as_str(),
+                                            application.as_str(),
+                                            source.as_str(),
+                                        )
+                                        .is_none()
+                            })
+                            .cloned()
+                            .collect();
+                        (application, excluded)
+                    })
+                    .collect(),
+            )
         })
         .await
-        .map_err(compute_refused)?
+        .map_err(compute_refused)??
     };
+    let excluded_sources = excluded
+        .remove(&parts.application)
+        .ok_or_else(unchecked_application)?;
 
     let cross_app_sources = plan.cross_app_sources.clone();
     let key = AreaKey {
@@ -240,11 +289,33 @@ async fn answer<S: Store>(
         },
         bucket,
         journal_head: head,
-        excluded_sources: excluded_sources.clone(),
+        excluded_sources: excluded_sources.iter().cloned().collect(),
+        excluded_cross_app_sources: excluded
+            .iter()
+            .flat_map(|(application, sources)| {
+                sources
+                    .iter()
+                    .map(|source| (application.clone(), source.clone()))
+            })
+            .collect(),
         cross_app_sources: cross_app_sources.clone(),
     };
     let local_subject = frame.subject.clone();
     let cross_app_sources_for_build = cross_app_sources.clone();
+    let cross_sources = cross_app_sources
+        .iter()
+        .map(|(application, subject)| {
+            Ok(CrossAppSource {
+                application: application.clone(),
+                source_subject: subject.clone(),
+                local_subject: local_subject.clone(),
+                excluded_sources: excluded
+                    .get(application)
+                    .cloned()
+                    .ok_or_else(unchecked_application)?,
+            })
+        })
+        .collect::<Result<Vec<_>, ServiceError>>()?;
     let area = parts
         .areas
         .get_or_build(key, || {
@@ -255,16 +326,6 @@ async fn answer<S: Store>(
             let platform = parts.platform.clone();
             async move {
                 let built = compute_trust(move || {
-                    let excluded: BTreeSet<MembershipHandle> =
-                        excluded_sources.into_iter().collect();
-                    let cross_sources: Vec<CrossAppSource> = cross_app_sources_for_build
-                        .iter()
-                        .map(|(src_app, src_subject)| CrossAppSource {
-                            application: src_app.clone(),
-                            source_subject: src_subject.clone(),
-                            local_subject: local_subject.clone(),
-                        })
-                        .collect();
                     let mapped = map_area_with_cross_app(
                         &cut.records,
                         cut.roster.as_ref(),
@@ -274,7 +335,7 @@ async fn answer<S: Store>(
                             platform: &platform,
                             anchors: governance.anchor_handles(),
                             verifiers: governance.verifier_handles().into_iter().collect(),
-                            excluded_sources: &excluded,
+                            excluded_sources: &excluded_sources,
                             cutoff: now,
                         },
                         &governance.parameters().set().area_mapping,

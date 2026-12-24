@@ -817,6 +817,8 @@ pub(crate) struct AreaKey {
     pub journal_head: u64,
     /// The area's sources that are not currently admitted members, sorted.
     pub excluded_sources: Vec<MembershipHandle>,
+    /// The same for each source application, sorted.
+    pub excluded_cross_app_sources: Vec<(ApplicationId, MembershipHandle)>,
     /// Authorized cross-application source scopes `(source_app, source_subject_handle)`, sorted.
     pub cross_app_sources: Vec<(ApplicationId, MembershipHandle)>,
 }
@@ -1222,6 +1224,7 @@ mod scope_watermark_tests {
             bucket: Some(0),
             journal_head: 5,
             excluded_sources: Vec::new(),
+            excluded_cross_app_sources: Vec::new(),
             cross_app_sources: Vec::new(),
         };
         let built_a = make_area(&app_a, &ctx_a, &platform_a);

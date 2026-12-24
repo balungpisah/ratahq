@@ -2,8 +2,10 @@
 //! area (`docs/plans/2026-11-10-platform-trust-api.md` §3).
 //!
 //! Input: the tenant's authenticated derivation cut (erased records are already absent) and its
-//! governor-authenticated continuity roster. Only records whose envelope names the requesting
-//! application and whose contexts include the area's `context_id` are read.
+//! governor-authenticated continuity roster. The records read are the requesting application's own
+//! in the area's `context_id` or in a context the parameters map into it, and, for each source
+//! application the person's grant authorizes, its assessments and portable claims about that
+//! person in the same `context_id`, at a discount and through one bridge member.
 //!
 //! | Record (lifecycle Active) | Engine input |
 //! | --- | --- |
@@ -492,24 +494,37 @@ impl<'a> Verifier<'a> {
     }
 }
 
-/// The distinct actors of the Active input records of `application` in `context`: the members
-/// whose current admission decides which records a graph may read.
+/// The positive factors of the contexts `area_mapping` maps into `area`.
+fn incoming_factors(area: &AreaId, area_mapping: &[AreaMapping]) -> BTreeMap<AreaId, Rational> {
+    area_mapping
+        .iter()
+        .filter(|mapping| mapping.to == *area && !mapping.factor.is_zero())
+        .map(|mapping| (mapping.from.clone(), mapping.factor.clone()))
+        .collect()
+}
+
+/// The distinct actors of the Active input records of `application` that enter `context`,
+/// directly or through `area_mapping`: the members whose current admission decides which records
+/// a graph may read.
 pub(crate) fn area_sources(
     records: &[DerivationLedgerRecord],
     application: &ApplicationId,
     context: &ContextId,
-) -> Vec<MembershipHandle> {
-    let sources: BTreeSet<&MembershipHandle> = records
-        .iter()
-        .filter(|record| {
-            record.status == LifecycleStatus::Active
-                && record.record.envelope().application_id == *application
-                && input_subject(&record.record).is_some()
-                && in_context(&record.record, context)
-        })
-        .map(|record| &record.record.envelope().actor_handle)
-        .collect();
-    sources.into_iter().cloned().collect()
+    area_mapping: &[AreaMapping],
+) -> Result<Vec<MembershipHandle>, MappingDefect> {
+    let area = engine_area_id(context)?;
+    let incoming_factors = incoming_factors(&area, area_mapping);
+    let mut sources: BTreeSet<&MembershipHandle> = BTreeSet::new();
+    for record in records {
+        if record.status == LifecycleStatus::Active
+            && record.record.envelope().application_id == *application
+            && input_subject(&record.record).is_some()
+            && resolve_record_area(&record.record, context, &area, &incoming_factors)?.is_some()
+        {
+            sources.insert(&record.record.envelope().actor_handle);
+        }
+    }
+    Ok(sources.into_iter().cloned().collect())
 }
 
 /// Derive engine [`AreaMapping`] entries from a governed [`MappingSet`] with bounded hop
@@ -608,6 +623,9 @@ pub(crate) struct CrossAppSource {
     pub application: ApplicationId,
     pub source_subject: MembershipHandle,
     pub local_subject: MembershipHandle,
+    /// Actors that are not currently admitted members of `application`: a source application's
+    /// evidence counts under the rule of the requesting application's own.
+    pub excluded_sources: BTreeSet<MembershipHandle>,
 }
 
 const CROSS_APP_AREA_DOMAIN: &str = "ratahq-trust-cross-app-area/1";
@@ -747,11 +765,7 @@ pub(crate) fn map_area_with_cross_app(
     cross_app_sources: &[CrossAppSource],
 ) -> Result<MappedArea, MappingDefect> {
     let area = engine_area_id(selection.context)?;
-    let incoming_factors: BTreeMap<AreaId, Rational> = area_mapping
-        .iter()
-        .filter(|mapping| mapping.to == area && !mapping.factor.is_zero())
-        .map(|mapping| (mapping.from.clone(), mapping.factor.clone()))
-        .collect();
+    let incoming_factors = incoming_factors(&area, area_mapping);
     let own: Vec<&DerivationLedgerRecord> = records
         .iter()
         .filter(|record| record.record.envelope().application_id == *selection.application)
@@ -921,7 +935,9 @@ pub(crate) fn map_area_with_cross_app(
             {
                 continue;
             }
-            if envelope.occurred_at > selection.cutoff {
+            if envelope.occurred_at > selection.cutoff
+                || source.excluded_sources.contains(&envelope.actor_handle)
+            {
                 continue;
             }
             let (polarity, class, dependency) = match &record.record {
@@ -1264,6 +1280,19 @@ mod ontology_and_hearsay_tests {
                 .iter()
                 .any(|a| a.area == source_area && a.class == EvidenceClass::Vouch)
         );
+
+        // The sources to admit are exactly those the mapping reads, by the same mappings.
+        let sources =
+            |mappings: &[AreaMapping]| area_sources(&records, &app, &target_ctx, mappings).unwrap();
+        let actor = |digit: &str| MembershipHandle::new(digit.repeat(32)).unwrap();
+        assert_eq!(sources(&[]), vec![actor("1")]);
+        assert_eq!(sources(&mappings), vec![actor("1"), actor("3")]);
+        let elsewhere = vec![AreaMapping {
+            from: source_area,
+            to: engine_area_id(&ContextId::new("ctx-other").unwrap()).unwrap(),
+            factor: Rational::one(),
+        }];
+        assert_eq!(sources(&elsewhere), vec![actor("1")]);
     }
 
     #[test]
