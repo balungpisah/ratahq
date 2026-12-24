@@ -4,6 +4,7 @@ import { OperatorApp } from "../surfaces/operator/OperatorApp";
 
 const DIGEST = `sha256:${"a".repeat(64)}`;
 const PROPOSAL = "b".repeat(64);
+const OTHER = "e".repeat(64);
 const CLIENT = {
   client_id: "client-one",
   application_id: "app-alpha",
@@ -33,6 +34,30 @@ const REPLIES: Record<string, unknown> = {
   [`/operator/identity/merge-proposals/${PROPOSAL}`]: {
     proposal_id: PROPOSAL,
     payload_digest: DIGEST,
+  },
+  [`/operator/identity/merge-proposals/${OTHER}`]: {
+    proposal_id: PROPOSAL,
+    payload_digest: DIGEST,
+  },
+  [`/operator/identity/split-proposals/${OTHER}`]: {
+    proposal_id: OTHER,
+    payload_digest: DIGEST,
+    not_restored: "subject-sam",
+    payload: {
+      kind: "split",
+      payload: {
+        assignments: {
+          "mem-owner": { assignment: "ambiguous" },
+          "mem-kept": { assignment: "remains-with", subject: "subject-alex" },
+          "mem-merged": { assignment: "ambiguous" },
+        },
+      },
+    },
+  },
+  [`/operator/identity/split-proposals/${PROPOSAL}`]: {
+    proposal_id: PROPOSAL,
+    payload_digest: DIGEST,
+    left_without_sign_in: ["subject-sam"],
   },
 };
 
@@ -82,19 +107,29 @@ async function choose(label: string, option: string) {
 }
 
 describe("identity decisions", () => {
-  it("cannot approve a proposal without the digest of the evidence that was read", async () => {
+  const approvalHint = () =>
+    document.getElementById(button("Approve proposal").getAttribute("aria-describedby") ?? "")
+      ?.textContent;
+
+  it("approves a proposal only after it was read", async () => {
     await openTab("Identity & Recovery");
     type("Reason class", "same-human-evidence");
     type("Proposal ID", PROPOSAL);
-    expect(isDisabled("Approve proposal")).toBe(true);
-    press("Approve proposal");
-    type("Expected payload digest", "sha256:short");
-    expect(isDisabled("Approve proposal")).toBe(true);
-    press("Approve proposal");
+    // Neither without a digest nor with the right one from elsewhere.
+    for (const digest of ["", DIGEST]) {
+      type("Expected payload digest", digest);
+      expect(isDisabled("Approve proposal")).toBe(true);
+      expect(approvalHint()).toContain("read the proposal first");
+      press("Approve proposal");
+    }
+    // It can still be reached with the keyboard, which reads out why.
+    button("Approve proposal").focus();
+    expect(document.activeElement).toBe(button("Approve proposal"));
     expect(writes).toEqual([]);
 
     press("Read proposal");
     await waitFor(() => expect(isDisabled("Approve proposal")).toBe(false));
+    expect(approvalHint()).toContain("can be approved");
     expect(button("Approve proposal").getAttribute("data-agent-confirm")).toContain(PROPOSAL);
     press("Approve proposal");
     await waitFor(() => expect(writes).toHaveLength(1));
@@ -102,6 +137,49 @@ describe("identity decisions", () => {
       path: `/operator/identity/merge-proposals/${PROPOSAL}/approve`,
       body: { reason_class: "same-human-evidence", expected_payload_digest: DIGEST },
     });
+  });
+
+  it("needs the proposal read again after its digest changed", async () => {
+    await openTab("Identity & Recovery");
+    type("Reason class", "same-human-evidence");
+    type("Proposal ID", PROPOSAL);
+    press("Read proposal");
+    await waitFor(() => expect(isDisabled("Approve proposal")).toBe(false));
+    // Putting the same digest back is not reading it.
+    for (const digest of [`sha256:${"d".repeat(64)}`, DIGEST]) {
+      type("Expected payload digest", digest);
+      expect(isDisabled("Approve proposal")).toBe(true);
+      expect(approvalHint()).toContain("read it again");
+      press("Approve proposal");
+    }
+    expect(writes).toEqual([]);
+    press("Read proposal");
+    await waitFor(() => expect(isDisabled("Approve proposal")).toBe(false));
+  });
+
+  it("does not approve what was read before when reading it again fails", async () => {
+    await openTab("Identity & Recovery");
+    type("Reason class", "same-human-evidence");
+    type("Proposal ID", PROPOSAL);
+    press("Read proposal");
+    await waitFor(() => expect(isDisabled("Approve proposal")).toBe(false));
+    refusals = [{ target: `/operator/identity/merge-proposals/${PROPOSAL}`, status: 503 }];
+    press("Read proposal");
+    await waitFor(() => expect(refusals).toHaveLength(0));
+    await waitFor(() => expect(isDisabled("Read proposal")).toBe(false));
+    expect(isDisabled("Approve proposal")).toBe(true);
+    expect(approvalHint()).toContain("read the proposal first");
+    press("Approve proposal");
+    expect(writes).toEqual([]);
+  });
+
+  it("does not approve when the answer names another proposal", async () => {
+    await openTab("Identity & Recovery");
+    type("Reason class", "same-human-evidence");
+    type("Proposal ID", OTHER);
+    press("Read proposal");
+    await screen.findByText(new RegExp(PROPOSAL));
+    expect(isDisabled("Approve proposal")).toBe(true);
   });
 
   it("forgets the digest when another proposal is named", async () => {
@@ -118,6 +196,42 @@ describe("identity decisions", () => {
     await waitFor(() => expect(isDisabled("Approve proposal")).toBe(false));
     await choose("Proposal type", "Split proposal");
     expect(isDisabled("Approve proposal")).toBe(true);
+  });
+
+  it("tells who a split leaves without a sign-in before it can be approved", async () => {
+    await openTab("Identity & Recovery");
+    type("Reason class", "same-human-evidence");
+    type("Proposal ID", PROPOSAL);
+    press("Read proposal");
+    await waitFor(() => expect(isDisabled("Approve proposal")).toBe(false));
+    expect(screen.queryByText(/without any sign-in/)).toBeNull();
+    expect(button("Approve proposal").getAttribute("data-agent-confirm")).not.toContain("sign-in");
+
+    await choose("Proposal type", "Split proposal");
+    press("Read proposal");
+    const notice = await screen.findByText(/without any sign-in/);
+    expect(notice.parentElement?.textContent).toContain("subject-sam");
+    expect(button("Approve proposal").getAttribute("data-agent-confirm")).toContain(
+      "leaving subject-sam without any sign-in",
+    );
+  });
+
+  it("tells who gets no account back and which memberships stay undecided", async () => {
+    await openTab("Identity & Recovery");
+    type("Reason class", "same-human-evidence");
+    await choose("Proposal type", "Split proposal");
+    type("Proposal ID", OTHER);
+    press("Read proposal");
+    const lost = (await screen.findByText(/does not get their account back/)).parentElement;
+    expect(lost?.textContent).toContain("subject-sam");
+    expect(lost?.textContent).toContain("cannot be undone again");
+    const held = screen.getByText(/marked ambiguous/).parentElement;
+    expect(held?.textContent).toContain("mem-owner, mem-merged.");
+    expect(held?.textContent).toContain("its sign-ins are held");
+    expect(screen.queryByText(/without any sign-in/)).toBeNull();
+    const confirm = button("Approve proposal").getAttribute("data-agent-confirm");
+    expect(confirm).toContain("giving subject-sam no account back for good");
+    expect(confirm).toContain("leaving the owner of mem-owner, mem-merged undecided");
   });
 
   it("drops the digest of a proposal that is no longer named when it arrives", async () => {

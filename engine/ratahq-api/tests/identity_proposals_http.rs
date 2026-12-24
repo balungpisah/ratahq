@@ -656,6 +656,10 @@ async fn two_adjudicators_merge_and_split_over_http_without_subject_ids_in_histo
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{split}");
+        assert_eq!(
+            split["result"]["proposal"]["left_without_sign_in"],
+            json!(["subject-duplicate-1"])
+        );
         split["result"]["proposal"]["proposal_id"]
             .as_str()
             .unwrap()
@@ -686,6 +690,7 @@ async fn two_adjudicators_merge_and_split_over_http_without_subject_ids_in_histo
         assert_eq!(status, StatusCode::OK, "{view}");
         assert_eq!(view["state"], state);
         assert_eq!(view["payload"]["kind"], "split");
+        assert_eq!(view["left_without_sign_in"], json!(["subject-duplicate-1"]));
     }
     let split_id = file_split("split-file").await;
     let (status, _, applied) = send(

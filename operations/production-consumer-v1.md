@@ -871,9 +871,11 @@ left, so closing the departure neither identifies an unknown person nor
 overrides a known one. A direct departure has the flag set to false even if it
 was already closed when the service first recorded it in the list.
 
-If a backup contains the merge but lacks its listed split, startup revokes rebound
-sign-ins and their passkeys and journals the action. It leaves the assignments to
-the adjudicators. A warning on `startup-removals-settled` reports `splits_pending`.
+If a backup contains the merge but lacks its listed split, startup ends the same access
+as the split did and journals the action: the rebound sign-ins and every sign-in,
+passkey, recovery code, recovery, claim and invitation that came through them since the
+merge. The next start completes a listed split that an earlier version ended only in part.
+It leaves the assignments to the adjudicators. A warning on `startup-removals-settled` reports `splits_pending`.
 On `RataHQListedSplitPending`, have two adjudicators repeat each outstanding split
 using the original evidence. Restart after approval to refresh the startup gauge
 `ratahq_startup_splits_pending` and confirm that it is zero.

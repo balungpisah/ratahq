@@ -35,7 +35,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     domain::{
         ApplicationId, BindingId, BindingKey, MembershipHandle, MembershipId, ParticipationEpochId,
-        PresentationAlias, ProofClass, TenantId,
+        PresentationAlias, ProofClass, ResolutionCaseId, TenantId,
     },
     person::ParticipationEpochStatus,
     provider_route::SignInRoute,
@@ -227,6 +227,14 @@ pub struct MembershipRecord {
     /// Ordinal of this relation in the (subject, application) history. Every post-terminal
     /// rejoin or successor increments it, so no handle is ever derived twice.
     pub rejoin_ordinal: u64,
+    /// The sign-in whose session claimed this membership for its person. Absent when it was
+    /// never claimed and on rows from before it was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) claimed_through: Option<BindingId>,
+    /// The merges into the declared person before the claim: whoever they let in could use
+    /// the membership while it was still that person's. Absent like `claimed_through`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) claimed_after: Option<BTreeSet<ResolutionCaseId>>,
 }
 
 /// How and when a person claimed one membership.
@@ -407,14 +415,16 @@ impl BindingCause {
     }
 }
 
-/// Why a binding was fenced, where a later decision depends on the cause. Only the departure
-/// fence is recorded: a sign-in through a binding a leave revoked earns a departure session,
-/// and no other revocation does.
+/// Why a binding was fenced, where a later decision depends on the cause: a sign-in through a
+/// binding a leave revoked earns a departure session, unless a split ended that sign-in, and
+/// no other revocation does.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum BindingFence {
     /// Revoked by the leave or close of its own membership.
     Departure,
+    /// Revoked by the leave of its membership, then ended by a split of an erroneous merge.
+    Split,
 }
 
 impl BindingFence {
@@ -422,6 +432,7 @@ impl BindingFence {
     pub fn reason_class(self) -> &'static str {
         match self {
             Self::Departure => "departure-fence",
+            Self::Split => "split-ended-departure-sign-in",
         }
     }
 }
@@ -447,6 +458,10 @@ pub struct BindingRecord {
     pub successor: Option<BindingId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fenced_by: Option<BindingFence>,
+    /// The sign-in whose session linked this one, or the one a merge moved here. Absent on a
+    /// first sign-in, on an invitation's and on rows from before it was recorded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) added_through: Option<BindingId>,
     /// The provider route that verified the login this binding was made from. Absent for an
     /// application account, and for a binding stored before routes were recorded; it is never
     /// filled in afterwards.
@@ -473,6 +488,8 @@ pub(crate) struct StoredBindingRecord {
     #[serde(default)]
     fenced_by: Option<BindingFence>,
     #[serde(default)]
+    added_through: Option<BindingId>,
+    #[serde(default)]
     sign_in_route: Option<SignInRoute>,
 }
 
@@ -490,6 +507,7 @@ impl StoredBindingRecord {
             predecessor: self.predecessor,
             successor: self.successor,
             fenced_by: self.fenced_by,
+            added_through: self.added_through,
             sign_in_route: self.sign_in_route,
         }
     }

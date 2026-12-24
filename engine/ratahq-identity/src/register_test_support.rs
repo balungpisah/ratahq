@@ -312,6 +312,14 @@ pub(super) fn load_rows(
     loader.finish()
 }
 
+/// Whether somebody holds an invitation to `membership`.
+pub(super) fn invited_to(register: &IdentityRegister, membership: &MembershipId) -> bool {
+    register
+        .invitations
+        .sorted_iter()
+        .any(|(_, invitation)| &invitation.membership == membership)
+}
+
 /// The register written to rows and loaded back, as a restart does.
 pub(super) fn rows_roundtrip(register: &IdentityRegister) -> IdentityRegister {
     load_rows(register, stored_rows(register)).unwrap()

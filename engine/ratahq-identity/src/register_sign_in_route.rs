@@ -54,9 +54,10 @@ impl IdentityRegister {
                 .as_ref()
                 .is_some_and(|used| &used.route == route)
         };
+        // A member who is leaving finishes through a method the leave fenced.
+        let finishes = |binding: &BindingRecord| binding.fenced_by == Some(BindingFence::Departure);
         let live_elsewhere = |binding: &BindingRecord| {
-            // A member who is leaving finishes through a fenced method.
-            (binding.state == BindingState::Active || binding.fenced_by.is_some())
+            (binding.state == BindingState::Active || finishes(binding))
                 && binding.sign_in_route.as_ref().is_some_and(|used| {
                     &used.route != route
                         && (!core || used.scope.is_ratahq_core())
@@ -68,7 +69,7 @@ impl IdentityRegister {
         // Order-insensitive `any`.
         self.bindings.unordered_iter().any(|(_, binding)| {
             recorded_on(binding)
-                && (binding.state.holds_reservation() || binding.fenced_by.is_some())
+                && (binding.state.holds_reservation() || finishes(binding))
                 && self
                     .memberships
                     .get(&binding.membership_id)

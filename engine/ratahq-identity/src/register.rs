@@ -1314,7 +1314,7 @@ impl IdentityRegister {
                     && merge.memberships.iter().any(|entry| {
                         matches!(&entry.outcome,
                             MergeMembershipOutcome::SupersededWithSuccessor { successor_membership }
-                            if successor_membership == membership_id)
+                            if self.latest_successor(successor_membership) == *membership_id)
                     })
             }) {
             MembershipState::Superseded
@@ -1649,7 +1649,7 @@ impl IdentityRegister {
         authenticated: &AuthenticatedPrincipal,
     ) -> Result<BindingId, IdentityError> {
         let membership_id = self.link_target(cap, subject, application, authenticated)?;
-        self.attach_binding(
+        let id = self.attach_binding(
             &cap.role,
             &membership_id,
             authenticated.key().clone(),
@@ -1657,7 +1657,11 @@ impl IdentityRegister {
             authenticated.proof_class(),
             BindingCause::Link,
             BindingState::Active,
-        )
+        )?;
+        if let Some(record) = self.bindings.get_mut(&id) {
+            record.added_through = cap.binding().cloned();
+        }
+        Ok(id)
     }
 
     /// Every refusal a link can make, without writing: the subject, relation, step-up and
@@ -2019,6 +2023,8 @@ impl IdentityRegister {
             predecessor,
             successor: None,
             rejoin_ordinal,
+            claimed_through: None,
+            claimed_after: None,
         };
         self.indexes.record_membership(&record);
         self.memberships.insert(membership_id.clone(), record);
@@ -2154,6 +2160,7 @@ impl IdentityRegister {
             predecessor: None,
             successor: None,
             fenced_by: None,
+            added_through: None,
             sign_in_route,
         };
         self.indexes.record_binding(&record);

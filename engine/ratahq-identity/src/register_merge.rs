@@ -65,6 +65,11 @@ pub struct MergeRecord {
     /// The list records a later split. Rebound authority was ended on restore.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub rebound_access_ended: bool,
+    /// Everything added through that authority was ended with it. An earlier version ended the
+    /// moved sign-ins and their passkeys alone; the next start completes it, once: what comes
+    /// after it, the person added themselves.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub added_access_ended: bool,
     pub case: ResolutionCaseId,
     pub continuing: SubjectId,
     pub duplicate: SubjectId,
@@ -72,6 +77,38 @@ pub struct MergeRecord {
     pub bindings: Vec<MergedBinding>,
     /// Protected lineage between the erroneous merge and its repair.
     pub split_repaired_by: Option<ResolutionCaseId>,
+    /// The ordinal of the next binding when the merge was applied: every binding from it on
+    /// was made since. Absent on a merge from before it was recorded, and on the copy
+    /// [`IdentityRegister::merge_persons`] returns: only the register uses it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) bindings_since: Option<u64>,
+}
+
+impl MergeRecord {
+    /// The ordinal from which a binding counts as made since the merge. Without a record it is
+    /// that of the first sign-in the merge moved; a merge that moved none is only known to be
+    /// later than the sign-ins it found.
+    fn first_binding_since(&self) -> u64 {
+        self.bindings_since
+            .or_else(|| {
+                self.bindings
+                    .iter()
+                    .filter_map(|merged| match &merged.outcome {
+                        MergeBindingOutcome::Rebound { new_binding } => {
+                            Some(binding_ordinal(new_binding).unwrap_or(0))
+                        }
+                        MergeBindingOutcome::Quarantined => None,
+                    })
+                    .min()
+            })
+            .unwrap_or_else(|| {
+                self.bindings
+                    .iter()
+                    .filter_map(|merged| binding_ordinal(&merged.origin_binding))
+                    .max()
+                    .map_or(0, |last| last.saturating_add(1))
+            })
+    }
 }
 
 impl MergeRecord {
@@ -141,6 +178,56 @@ pub struct DualControlApproval<'a> {
     pub case: &'a ResolutionCaseId,
     pub proposer: &'a ActorRef,
     pub proposer_reason_class: &'a str,
+}
+
+/// Everything one split ends: what was added through the sign-ins the merge moved, and what
+/// came in by an invitation since.
+#[derive(Default)]
+struct SplitAccess {
+    /// The moved sign-ins, the sign-ins redeemed by invitation since, and every sign-in added
+    /// through one of them, directly or through a chain.
+    bindings: BTreeSet<BindingId>,
+    /// Memberships claimed for the person through one of those sign-ins.
+    claimed: BTreeSet<MembershipId>,
+    /// Memberships such a sign-in reached through a merge from before `bindings_since` was
+    /// recorded, with the time of that merge where it is known. Nothing tells who added what
+    /// there since, so everything added since ends unless its own source is recorded.
+    unrecorded: BTreeMap<MembershipId, Option<u64>>,
+    /// Memberships whose outstanding invitation is withdrawn: an invitation does not record
+    /// who received it.
+    invited: BTreeSet<MembershipId>,
+}
+
+impl SplitAccess {
+    fn contains(&self, binding: Option<&BindingId>) -> bool {
+        binding.is_some_and(|binding| self.bindings.contains(binding))
+    }
+
+    fn ends_recovery(&self, attempt: &crate::recovery::RecoveryAttempt) -> bool {
+        self.unrecorded.contains_key(&attempt.membership)
+            || self.claimed.contains(&attempt.membership)
+            || self.contains(attempt.added_through.as_ref())
+            || self.contains(attempt.contested_through.as_ref())
+    }
+
+    /// Codes with a recorded source end with it. Of the others, those issued in the second of
+    /// the merge count as issued since.
+    fn ends_codes(&self, set: &crate::recovery::RecoveryCodeSet) -> bool {
+        (set.added_through.is_none()
+            && self
+                .unrecorded
+                .get(&set.membership)
+                .is_some_and(|merged_at| {
+                    merged_at.is_none_or(|merged_at| set.issued_at >= merged_at)
+                }))
+            || self.claimed.contains(&set.membership)
+            || self.contains(set.added_through.as_ref())
+    }
+}
+
+/// The ordinal of a binding id. Ordinals only grow, so a later binding has a higher one.
+pub(super) fn binding_ordinal(id: &BindingId) -> Option<u64> {
+    id.as_str().strip_prefix("bnd-")?.parse().ok()
 }
 
 impl IdentityRegister {
@@ -300,6 +387,7 @@ impl IdentityRegister {
             });
         }
 
+        let bindings_since = Some(self.next_binding_ordinal);
         let mut memberships = Vec::new();
         let mut bindings = Vec::new();
         for source in duplicate_memberships {
@@ -402,6 +490,7 @@ impl IdentityRegister {
                     )?;
                     if let Some(new_record) = self.bindings.get_mut(&new_binding) {
                         new_record.predecessor = Some(binding_id.clone());
+                        new_record.added_through = Some(binding_id.clone());
                     }
                     if let Some(old_record) = self.bindings.get_mut(&binding_id) {
                         old_record.successor = Some(new_binding.clone());
@@ -478,12 +567,14 @@ impl IdentityRegister {
         let record = MergeRecord {
             merge_id,
             rebound_access_ended: false,
+            added_access_ended: false,
             case: case.clone(),
             continuing: continuing.clone(),
             duplicate: duplicate.clone(),
             memberships,
             bindings,
             split_repaired_by: None,
+            bindings_since,
         };
         self.indexes.record_merge(&record);
         self.merges.insert(case.clone(), record.clone());
@@ -498,7 +589,10 @@ impl IdentityRegister {
             "adjudicated-same-human",
             DependencyFence::EXHAUSTIVE,
         )?;
-        Ok(record)
+        Ok(MergeRecord {
+            bindings_since: None,
+            ..record
+        })
     }
 
     #[cfg(test)]
@@ -507,7 +601,7 @@ impl IdentityRegister {
         cap: &RoleCapability,
         authorization: SplitAuthorization,
     ) -> Result<(), IdentityError> {
-        self.split_merge_at(cap, authorization, 0, None)
+        self.split_merge_at(cap, authorization, 0, None, &BTreeMap::new())
     }
 
     /// Repair an erroneous merge that joined two actual humans.
@@ -521,17 +615,24 @@ impl IdentityRegister {
     /// For a listed repair, pass the evidence from startup by original membership.
     /// When a departure cannot be attributed and the duplicate has no known departure,
     /// only an ambiguous assignment may separate the people. It grants no membership.
+    ///
+    /// `merged_at` holds when merges were applied, by case, where the caller knows it: the
+    /// register does not record it. It only decides which claims and recovery codes without a
+    /// sign-in record are older than the merge that reached their person.
     pub fn split_merge_at(
         &mut self,
         cap: &RoleCapability,
         authorization: SplitAuthorization,
         now: u64,
         departures: Option<&BTreeMap<MembershipId, SplitDepartureEvidence>>,
+        merged_at: &BTreeMap<ResolutionCaseId, u64>,
     ) -> Result<(), IdentityError> {
         self.preflighted(|register| {
             // All-or-nothing, like the merge it repairs: apply on a working clone and commit only
             // on full success, so a refusal during the mutation phase mutates nothing.
-            register.transact(|working| working.apply_split(cap, authorization, now, departures))
+            register.transact(|working| {
+                working.apply_split(cap, authorization, now, departures, merged_at)
+            })
         })
     }
 
@@ -541,6 +642,7 @@ impl IdentityRegister {
         authorization: SplitAuthorization,
         now: u64,
         departures: Option<&BTreeMap<MembershipId, SplitDepartureEvidence>>,
+        merged_at: &BTreeMap<ResolutionCaseId, u64>,
     ) -> Result<(), IdentityError> {
         require_capability(cap, &[IdentityActorRole::IdentityAdjudicator], "split")?;
         let SplitAuthorization {
@@ -560,6 +662,8 @@ impl IdentityRegister {
                 detail: "listed split requires settled departure records".to_owned(),
             });
         }
+        let access = self.split_access(&merge, merged_at);
+        self.end_split_recoveries(cap, &access)?;
         // The same freeze holds for the repair: no person the split touches may be compromised
         // or recovery-held.
         let mut touched = vec![merge.continuing.clone(), merge.duplicate.clone()];
@@ -600,7 +704,8 @@ impl IdentityRegister {
                 });
             }
         }
-        let mut separate_without_membership = BTreeSet::new();
+        // The undecided relations are ambiguous, or the split is refused.
+        let undecided = self.split_undecided(&merge, departures);
         // Validate every assignment against the recorded origin BEFORE mutating anything, so
         // a laundering attempt cannot leave a half-applied repair behind.
         for merged in &merge.memberships {
@@ -631,30 +736,10 @@ impl IdentityRegister {
                     detail: "a retained membership requires remains-with or ambiguous".to_owned(),
                 });
             }
-            if merge.rebound_access_ended {
-                let evidence = departures.and_then(|rows| rows.get(&merged.origin_membership));
-                // The list may not yet include a departure made in this process.
-                // A direct departure names the membership, not which person left.
-                let direct = match &merged.outcome {
-                    MergeMembershipOutcome::SupersededWithSuccessor {
-                        successor_membership,
-                    } => self
-                        .memberships
-                        .get(successor_membership)
-                        .is_some_and(|record| {
-                            DepartureStage::of(record).is_some()
-                                && (!record.departure_replayed || evidence.is_none())
-                        }),
-                    _ => false,
-                };
-                if (direct || evidence.is_some_and(|row| row.undecided))
-                    && !evidence.is_some_and(|row| row.owners.contains(&merge.duplicate))
-                {
-                    if !matches!(assignment, SplitAssignment::Ambiguous) {
-                        return Err(IdentityError::SplitDepartureUndecided);
-                    }
-                    separate_without_membership.insert(merged.origin_membership.clone());
-                }
+            if undecided.contains(&merged.origin_membership)
+                && !matches!(assignment, SplitAssignment::Ambiguous)
+            {
+                return Err(IdentityError::SplitDepartureUndecided);
             }
             if matches!(assignment, SplitAssignment::RemainsWith { .. })
                 && !matches!(merged.outcome, MergeMembershipOutcome::RemainedCurrent)
@@ -672,29 +757,27 @@ impl IdentityRegister {
                     membership: merged.origin_membership.to_string(),
                 }
             })?;
-            let separate = separate_without_membership.contains(&merged.origin_membership);
-            let departed = if let MergeMembershipOutcome::SupersededWithSuccessor {
+            let separate = undecided.contains(&merged.origin_membership);
+            if let MergeMembershipOutcome::SupersededWithSuccessor {
                 successor_membership,
             } = &merged.outcome
                 && merge.rebound_access_ended
-                && let Some(record) = self.memberships.get(successor_membership)
-                && let Some(stage) = DepartureStage::of(record)
             {
-                if stage == DepartureStage::Left {
+                let current = self.latest_successor(successor_membership);
+                if self.memberships.get(&current).and_then(DepartureStage::of)
+                    == Some(DepartureStage::Left)
+                {
                     // Only the person can close a departure. Retire the mistaken
                     // successor even if the relation must remain unassigned.
                     self.apply_single_membership_transition(
                         cap,
-                        successor_membership,
+                        &current,
                         MembershipTransition::Supersede,
                         "split-listed-departure",
                         Some(&merge),
                     )?;
                 }
-                true
-            } else {
-                false
-            };
+            }
             match (assignment, merged.outcome.clone()) {
                 (SplitAssignment::RemainsWith { .. }, MergeMembershipOutcome::RemainedCurrent) => {
                     self.advance_epochs(cap, &merged.origin_membership, "split-advanced-epochs")?;
@@ -703,7 +786,7 @@ impl IdentityRegister {
                     let ambiguous = match outcome {
                         MergeMembershipOutcome::SupersededWithSuccessor {
                             successor_membership,
-                        } => successor_membership,
+                        } => self.latest_successor(&successor_membership),
                         _ => merged.origin_membership.clone(),
                     };
                     if self.memberships.get(&ambiguous).is_some_and(|record| {
@@ -742,10 +825,15 @@ impl IdentityRegister {
                         MergeMembershipOutcome::SupersededWithSuccessor {
                             successor_membership,
                         } => {
-                            if !departed {
+                            // A departure since the merge, pending or closed, stands.
+                            let current = self.latest_successor(&successor_membership);
+                            if self.memberships.get(&current).is_some_and(|record| {
+                                next_membership_state(record.state, MembershipTransition::Supersede)
+                                    .is_some()
+                            }) {
                                 self.transition_membership(
                                     cap,
-                                    &successor_membership,
+                                    &current,
                                     MembershipTransition::Supersede,
                                     "erroneous-merge-repair",
                                 )?;
@@ -820,8 +908,7 @@ impl IdentityRegister {
                 // Ordinary ambiguity keeps the reservation. When a listed departure
                 // ends the relation, release it just as for a named assignment.
                 MergeBindingOutcome::Quarantined => {
-                    let release = separate_without_membership
-                        .contains(&merged_binding.origin_membership)
+                    let release = undecided.contains(&merged_binding.origin_membership)
                         || matches!(
                             assignments.get(&merged_binding.origin_membership),
                             Some(
@@ -846,9 +933,7 @@ impl IdentityRegister {
             }
         }
 
-        // The split journal entry covers the removal of authority derived from
-        // rebound sign-ins. Keep the continuing person's own credentials intact.
-        self.end_rebound_passkeys(&merge, now);
+        self.end_split_access(cap, &access, now)?;
 
         if let Some(record) = self.merges.get_mut(&merge_case) {
             record.split_repaired_by = Some(case.clone());
@@ -867,13 +952,728 @@ impl IdentityRegister {
         Ok(())
     }
 
-    /// Revoke the access covered by a listed split without assigning any relation.
+    /// Whether splitting `merge` itself ends the continuing person's recovery hold, so the
+    /// hold does not freeze that split. Never true for a compromise, answered or not.
+    pub fn split_ends_hold(
+        &self,
+        merge: &MergeRecord,
+        merged_at: &BTreeMap<ResolutionCaseId, u64>,
+    ) -> bool {
+        self.persons
+            .get(&merge.continuing)
+            .is_some_and(|person| person.control == ControlState::RecoveryHeld)
+            && self
+                .recovery_attempts
+                .get(&merge.continuing)
+                .is_some_and(|attempt| {
+                    attempt.contested_at.is_none()
+                        && attempt.prior_control.is_current()
+                        && self.split_access(merge, merged_at).ends_recovery(attempt)
+                })
+    }
+
+    /// The relations of a listed `merge` that somebody left while nothing tells who. Only an
+    /// ambiguous assignment settles one: it separates the two people without a membership.
+    pub fn split_undecided(
+        &self,
+        merge: &MergeRecord,
+        departures: Option<&BTreeMap<MembershipId, SplitDepartureEvidence>>,
+    ) -> BTreeSet<MembershipId> {
+        if !merge.rebound_access_ended {
+            return BTreeSet::new();
+        }
+        merge
+            .memberships
+            .iter()
+            .filter(|merged| {
+                let evidence = departures.and_then(|rows| rows.get(&merged.origin_membership));
+                // The list may not yet include a departure made in this process.
+                // A direct departure names the membership, not which person left.
+                let direct = match &merged.outcome {
+                    MergeMembershipOutcome::SupersededWithSuccessor {
+                        successor_membership,
+                    } => self
+                        .memberships
+                        .get(&self.latest_successor(successor_membership))
+                        .is_some_and(|record| {
+                            DepartureStage::of(record).is_some()
+                                && (!record.departure_replayed || evidence.is_none())
+                        }),
+                    _ => false,
+                };
+                (direct || evidence.is_some_and(|row| row.undecided))
+                    && !evidence.is_some_and(|row| row.owners.contains(&merge.duplicate))
+            })
+            .map(|merged| merged.origin_membership.clone())
+            .collect()
+    }
+
+    /// Whether `split`, the split of `merge` it was or would be, gives the merged-away person
+    /// their own account back. The answer is the same before and after it is applied.
+    pub fn split_restores_duplicate(
+        &self,
+        split: &SplitAuthorization,
+        merge: &MergeRecord,
+        departures: Option<&BTreeMap<MembershipId, SplitDepartureEvidence>>,
+    ) -> bool {
+        if merge.split_repaired_by.as_ref() == Some(&split.case) {
+            return self.persons.get(&merge.duplicate).is_some_and(|person| {
+                // Merged again since, into the same person or another, it was still restored.
+                person.restored_by_split.as_ref() == Some(&split.case)
+                    || person.disposition
+                        != PersonDisposition::Superseded {
+                            continuing: merge.continuing.clone(),
+                        }
+            });
+        }
+        let undecided = self.split_undecided(merge, departures);
+        split
+            .assignments
+            .iter()
+            .any(|(membership, assignment)| match assignment {
+                SplitAssignment::AssignTo { subject } => subject == &merge.duplicate,
+                SplitAssignment::Ambiguous => undecided.contains(membership),
+                SplitAssignment::RemainsWith { .. } => false,
+            })
+    }
+
+    /// The membership that carries `id` on after later merges, or `id` itself. A successor is
+    /// always a later membership, so the walk ends.
+    pub(super) fn latest_successor(&self, id: &MembershipId) -> MembershipId {
+        let mut latest = id;
+        while let Some(next) = self
+            .memberships
+            .get(latest)
+            .and_then(|record| record.successor.as_ref())
+            .filter(|next| *next > latest)
+        {
+            latest = next;
+        }
+        latest.clone()
+    }
+
+    /// What splitting `merge` ends. It starts from the sign-ins the merge moved and those
+    /// redeemed by invitation since, on every membership of the person it reached and of
+    /// whoever that person was merged into later, and follows `added_through` from there. Of
+    /// a person who claimed one of those memberships since, it reaches that membership only.
+    fn split_access(
+        &self,
+        merge: &MergeRecord,
+        merged_at: &BTreeMap<ResolutionCaseId, u64>,
+    ) -> SplitAccess {
+        let mut access = SplitAccess::default();
+        let mut added: BTreeMap<&BindingId, Vec<&BindingId>> = BTreeMap::new();
+        for (id, binding) in self.bindings.unordered_iter() {
+            if let Some(source) = binding
+                .added_through
+                .as_ref()
+                .or(binding.predecessor.as_ref())
+            {
+                added.entry(source).or_default().push(id);
+            }
+        }
+        let mut claims: BTreeMap<&BindingId, Vec<&MembershipId>> = BTreeMap::new();
+        for (id, membership) in self.memberships.unordered_iter() {
+            if let Some(source) = &membership.claimed_through {
+                claims.entry(source).or_default().push(id);
+            }
+        }
+        let mut rebound: BTreeMap<&BindingId, &MergeRecord> = BTreeMap::new();
+        let mut merged_into: BTreeMap<&SubjectId, Vec<&MergeRecord>> = BTreeMap::new();
+        let mut carried_on: BTreeMap<&MembershipId, (&MergeRecord, &MembershipId)> =
+            BTreeMap::new();
+        for (_, record) in self.merges.unordered_iter() {
+            for merged in &record.bindings {
+                if let MergeBindingOutcome::Rebound { new_binding } = &merged.outcome {
+                    rebound.insert(new_binding, record);
+                }
+            }
+            if record.split_repaired_by.is_none() {
+                merged_into
+                    .entry(&record.duplicate)
+                    .or_default()
+                    .push(record);
+                carried_on.extend(record.memberships.iter().filter_map(|merged| {
+                    let target = indexes::merge_target(&merged.outcome)?;
+                    Some((&merged.origin_membership, (record, target)))
+                }));
+            }
+        }
+
+        let mut pending: Vec<BindingId> = merge
+            .bindings
+            .iter()
+            .filter_map(|merged| match &merged.outcome {
+                MergeBindingOutcome::Rebound { new_binding } => Some(new_binding.clone()),
+                MergeBindingOutcome::Quarantined => None,
+            })
+            .collect();
+        let mut people = BTreeSet::from([&merge.continuing]);
+        let mut reached = vec![merge];
+        let mut seen = BTreeSet::new();
+        while let Some(through) = reached.pop() {
+            if !seen.insert(&through.case) {
+                continue;
+            }
+            people.insert(&through.continuing);
+            let claimed_away = self.claimed_away(through, merged_at);
+            let held = self.held_through(through, &claimed_away);
+            self.add_invited(&mut access, &mut pending, through, &held, merged_at);
+            // A claimed membership is followed into what later merges of its claimant made of
+            // it, but not to their other memberships.
+            for claimed in &claimed_away {
+                let mut line = BTreeSet::from([claimed]);
+                let mut next = carried_on.get(claimed);
+                while let Some((later, target)) = next.copied()
+                    && line.insert(target)
+                {
+                    let held = [target.clone()];
+                    self.add_invited(&mut access, &mut pending, later, &held, merged_at);
+                    next = carried_on.get(target);
+                }
+            }
+            reached.extend(
+                merged_into
+                    .get(&through.continuing)
+                    .into_iter()
+                    .flatten()
+                    .copied(),
+            );
+        }
+        while let Some(id) = pending.pop() {
+            if !access.bindings.insert(id.clone()) {
+                continue;
+            }
+            pending.extend(added.get(&id).into_iter().flatten().copied().cloned());
+            for membership in claims.get(&id).into_iter().flatten().copied() {
+                self.add_claimed(&mut access, &mut pending, membership);
+            }
+            if let Some(through) = rebound.get(&id).copied()
+                && through.bindings_since.is_none()
+                && let Some(binding) = self.bindings.get(&id)
+            {
+                // The merge that moved a sign-in of a claimed membership reached its claimant,
+                // of whose memberships only that one is the split's concern.
+                let held = if through.case == merge.case || people.contains(&through.duplicate) {
+                    people.insert(&through.continuing);
+                    self.held_through(through, &self.claimed_away(through, merged_at))
+                } else {
+                    vec![binding.membership_id.clone()]
+                };
+                self.add_unrecorded(
+                    &mut access,
+                    &mut pending,
+                    through,
+                    &held,
+                    through.first_binding_since(),
+                    merged_at,
+                );
+            }
+        }
+        access
+    }
+
+    /// The memberships of the person `through` continued, and those `claimed_away` from them.
+    fn held_through(
+        &self,
+        through: &MergeRecord,
+        claimed_away: &[MembershipId],
+    ) -> Vec<MembershipId> {
+        self.indexes
+            .memberships_of(&through.continuing)
+            .chain(claimed_away)
+            .cloned()
+            .collect()
+    }
+
+    /// The memberships somebody else claimed from the person `through` continued, since that
+    /// merge.
+    ///
+    /// A claim from before `claimed_after` was recorded counts as made since, unless it is
+    /// known to be older: by time, or because the merge has a record and did not find the
+    /// membership there.
+    fn claimed_away(
+        &self,
+        through: &MergeRecord,
+        merged_at: &BTreeMap<ResolutionCaseId, u64>,
+    ) -> Vec<MembershipId> {
+        let merged_at = merged_at.get(&through.case).copied();
+        let claimed_since = |membership: &MembershipRecord| {
+            let Some(claim) = &membership.claimed else {
+                return false;
+            };
+            if claim.declared_subject != through.continuing
+                || membership.subject == through.continuing
+            {
+                return false;
+            }
+            if let Some(merges) = &membership.claimed_after {
+                return merges.contains(&through.case);
+            }
+            let id = &membership.membership_id;
+            let was_held = through.memberships.iter().any(|merged| {
+                (merged.outcome == MergeMembershipOutcome::RemainedCurrent
+                    && &merged.origin_membership == id)
+                    || indexes::merge_target(&merged.outcome) == Some(id)
+            });
+            // A merge with a record is later than every claim without one.
+            if was_held || through.bindings_since.is_some() {
+                return was_held;
+            }
+            merged_at.is_none_or(|merged_at| claim.claimed_at >= merged_at)
+        };
+        self.memberships
+            .sorted_iter()
+            .filter(|(_, membership)| claimed_since(membership))
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    /// The sign-ins redeemed by invitation on `memberships` since `through`, whose outstanding
+    /// invitations are withdrawn. Without a record of the merge, everything added since the
+    /// first of those sign-ins may have come through it.
+    fn add_invited(
+        &self,
+        access: &mut SplitAccess,
+        pending: &mut Vec<BindingId>,
+        through: &MergeRecord,
+        memberships: &[MembershipId],
+        merged_at: &BTreeMap<ResolutionCaseId, u64>,
+    ) {
+        let first = through.first_binding_since();
+        access.invited.extend(memberships.iter().cloned());
+        // A redeemed invitation records no sign-in it came through.
+        let redeemed: Vec<BindingId> = memberships
+            .iter()
+            .flat_map(|membership| self.bindings_since(membership, first))
+            .filter(|binding| {
+                binding.cause == BindingCause::Link
+                    && binding.proof_class == ProofClass::InvitationRedemption
+            })
+            .map(|binding| binding.binding_id.clone())
+            .collect();
+        if through.bindings_since.is_none()
+            && let Some(from) = redeemed
+                .iter()
+                .map(|id| binding_ordinal(id).unwrap_or(0))
+                .min()
+        {
+            self.add_unrecorded(access, pending, through, memberships, from, merged_at);
+        }
+        pending.extend(redeemed);
+    }
+
+    /// The bindings of `membership` from ordinal `first` on.
+    fn bindings_since(
+        &self,
+        membership: &MembershipId,
+        first: u64,
+    ) -> impl Iterator<Item = &BindingRecord> {
+        self.indexes
+            .bindings_of(membership)
+            .filter(move |id| binding_ordinal(id).is_none_or(|ordinal| ordinal >= first))
+            .filter_map(|id| self.bindings.get(id))
+    }
+
+    /// Everything added to `memberships` from the binding ordinal `first` on, reached through
+    /// `through`, a merge without a record. A sign-in that records its source is left to
+    /// [`Self::split_access`], which ends it with that source: one that came through a sign-in
+    /// older than the merge is the owner's.
+    fn add_unrecorded(
+        &self,
+        access: &mut SplitAccess,
+        pending: &mut Vec<BindingId>,
+        through: &MergeRecord,
+        memberships: &[MembershipId],
+        first: u64,
+        merged_at: &BTreeMap<ResolutionCaseId, u64>,
+    ) {
+        let merged_at = merged_at.get(&through.case).copied();
+        for membership in memberships
+            .iter()
+            .filter_map(|membership| self.memberships.get(membership))
+        {
+            access
+                .unrecorded
+                .entry(membership.membership_id.clone())
+                .and_modify(|known| {
+                    *known = known
+                        .zip(merged_at)
+                        .map(|(known, merged_at)| known.min(merged_at));
+                })
+                .or_insert(merged_at);
+            access.invited.insert(membership.membership_id.clone());
+            pending.extend(
+                self.bindings_since(&membership.membership_id, first)
+                    .filter(|binding| binding.added_through.is_none())
+                    .map(|binding| binding.binding_id.clone()),
+            );
+            // A claim for that person without a record stays only when it is known to be older
+            // than that merge: by time, or because the merge found the membership there.
+            if membership.subject == through.continuing
+                && membership.claimed_through.is_none()
+                && matches!(
+                    self.membership_claim_state(&membership.membership_id),
+                    Some(crate::domain::MembershipClaimState::Claimed { claimed_at, .. })
+                        if merged_at.is_none_or(|merged_at| claimed_at >= merged_at)
+                )
+                && !through
+                    .memberships
+                    .iter()
+                    .any(|merged| merged.origin_membership == membership.membership_id)
+            {
+                self.add_claimed(access, pending, &membership.membership_id);
+            }
+        }
+    }
+
+    /// A claimed membership and what later merges made of it, with every sign-in there. Where
+    /// somebody else has claimed what they made of it, it is theirs: of its sign-ins only those
+    /// end that [`Self::split_access`] reaches itself.
+    fn add_claimed(
+        &self,
+        access: &mut SplitAccess,
+        pending: &mut Vec<BindingId>,
+        membership: &MembershipId,
+    ) {
+        let mut line = BTreeSet::from([membership]);
+        let mut last = membership;
+        while let Some(next) = self
+            .memberships
+            .get(last)
+            .and_then(|record| record.successor.as_ref())
+            .filter(|next| line.insert(*next))
+        {
+            if self
+                .memberships
+                .get(next)
+                .is_some_and(|record| record.claimed.is_some())
+            {
+                return;
+            }
+            last = next;
+        }
+        for id in line {
+            access.claimed.insert(id.clone());
+            access.invited.insert(id.clone());
+            pending.extend(self.indexes.bindings_of(id).cloned());
+        }
+    }
+
+    /// Close every recovery begun or contested through what the split ends. A hold it leaves
+    /// behind returns to the control it replaced.
+    fn end_split_recoveries(
+        &mut self,
+        cap: &RoleCapability,
+        access: &SplitAccess,
+    ) -> Result<(), IdentityError> {
+        let ended: Vec<SubjectId> = self
+            .recovery_attempts
+            .sorted_iter()
+            .filter(|(_, attempt)| access.ends_recovery(attempt))
+            .map(|(subject, _)| subject.clone())
+            .collect();
+        for subject in ended {
+            let Some(attempt) = self.recovery_attempts.remove(&subject) else {
+                continue;
+            };
+            let person = self.person_mut(&subject)?;
+            if attempt.contested_at.is_some() || person.control != ControlState::RecoveryHeld {
+                continue;
+            }
+            person.control = attempt.prior_control;
+            person.person_epoch = checked_advance(person.person_epoch, "person-epoch")?;
+            let person_epoch = person.person_epoch;
+            self.append(
+                cap,
+                IdentityEventKind::PersonControlChanged {
+                    before: ControlState::RecoveryHeld.as_token().to_owned(),
+                    after: attempt.prior_control.as_token().to_owned(),
+                },
+                EventRefs {
+                    subject: Some(subject),
+                    person_epoch: Some(person_epoch),
+                    ..EventRefs::default()
+                },
+                "split-ended-recovery",
+                DependencyFence::EXHAUSTIVE,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// End the sign-ins, claims, recovery codes, passkeys and invitations in `access`.
+    /// Sessions, with their pending confirmations, and owner grants are anchored to the epochs
+    /// this advances, so they end with them.
+    fn end_split_access(
+        &mut self,
+        cap: &RoleCapability,
+        access: &SplitAccess,
+        now: u64,
+    ) -> Result<(), IdentityError> {
+        for id in &access.bindings {
+            let Some(binding) = self.bindings.get(id) else {
+                continue;
+            };
+            // A claimed membership stays suspended with the person it was claimed for: no
+            // sign-in opens it, and it cannot be claimed a second time. Its logins are freed,
+            // so their owner can prove them again elsewhere. The application's own account name
+            // stays reserved and keeps naming this membership.
+            let transition = if access.claimed.contains(&binding.membership_id)
+                && matches!(binding.key, BindingKey::ApplicationAccount(_))
+            {
+                BindingTransition::Quarantine
+            } else {
+                BindingTransition::Revoke
+            };
+            if next_binding_state(binding.state, transition).is_some() {
+                self.transition_binding(cap, id, transition, "split-ended-binding")?;
+            } else if binding.fenced_by == Some(BindingFence::Departure) {
+                self.end_departure_sign_in(cap, id)?;
+            }
+        }
+        for id in &access.claimed {
+            if self.memberships.get(id).is_some_and(|membership| {
+                next_membership_state(membership.state, MembershipTransition::Suspend).is_some()
+            }) {
+                self.transition_membership(
+                    cap,
+                    id,
+                    MembershipTransition::Suspend,
+                    "split-ended-claim",
+                )?;
+            }
+        }
+        let codes: Vec<(MembershipId, SubjectId)> = self
+            .recovery_codes
+            .sorted_iter()
+            .filter_map(|(id, set)| {
+                let subject = &self.memberships.get(id)?.subject;
+                access
+                    .ends_codes(set)
+                    .then(|| (id.clone(), subject.clone()))
+            })
+            .collect();
+        for (membership, subject) in codes {
+            self.remove_recovery_codes(&membership);
+            self.append(
+                cap,
+                IdentityEventKind::RecoveryCodesRevoked,
+                EventRefs {
+                    subject: Some(subject),
+                    membership: Some(membership),
+                    ..EventRefs::default()
+                },
+                "split-ended-codes",
+                DependencyFence::NONE,
+            )?;
+        }
+        self.end_split_passkeys(access, now);
+        let withdrawn: Vec<(String, InvitationRecord)> = self
+            .invitations
+            .sorted_iter()
+            .filter(|(_, invitation)| access.invited.contains(&invitation.membership))
+            .map(|(verifier, invitation)| (verifier.clone(), invitation.clone()))
+            .collect();
+        for (verifier, invitation) in withdrawn {
+            self.invitations.remove(&verifier);
+            let membership = self.memberships.get(&invitation.membership);
+            let refs = EventRefs {
+                subject: membership.map(|membership| membership.subject.clone()),
+                application: Some(invitation.application),
+                tenant: membership.map(|membership| membership.tenant.clone()),
+                membership: Some(invitation.membership),
+                ..EventRefs::default()
+            };
+            self.append(
+                cap,
+                IdentityEventKind::InvitationWithdrawn,
+                refs,
+                "split-withdrew-invitation",
+                DependencyFence::NONE,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// End the passkeys added through a sign-in in `access`, whoever's they are. Every passkey
+    /// records its sign-in, so one added through a person's own stays. Where this ends the
+    /// replacement after a recovery, or a key that descends from it, and leaves no usable one,
+    /// the person may add a replacement again. The caller's journal entry covers them.
+    fn end_split_passkeys(&mut self, access: &SplitAccess, now: u64) {
+        let ended = |key: &crate::passkey::PasskeyRecord| access.contains(Some(&key.added_through));
+        let people: Vec<SubjectId> = self
+            .passkeys
+            .sorted_iter()
+            .filter(|(_, set)| set.passkeys.values().any(ended))
+            .map(|(subject, _)| subject.clone())
+            .collect();
+        for subject in people {
+            let Some(mut set) = self.passkeys.remove(&subject) else {
+                continue;
+            };
+            self.indexes.forget_passkeys(&set);
+            let ends_replacement = set
+                .passkeys
+                .values()
+                .any(|key| key.replaces_after_recovery && key.is_live(now) && ended(key));
+            // Never revive expired credentials.
+            set.passkeys
+                .retain(|_, key| !ended(key) && key.is_live(now));
+            if set.passkeys.is_empty() && !ends_replacement {
+                continue;
+            }
+            // Keep a last usable key when the removal request relied on a now-ended
+            // replacement.
+            if set.passkeys.values().all(|key| key.removal.is_some()) {
+                for key in set.passkeys.values_mut() {
+                    key.removal = None;
+                }
+            }
+            self.indexes.record_passkeys(&subject, &set);
+            self.passkeys.insert(subject, set);
+        }
+    }
+
+    /// A sign-in the leave of its membership revoked could still finish that departure. Where
+    /// the split ends the sign-in, it no longer can; the departure itself stands.
+    fn end_departure_sign_in(
+        &mut self,
+        cap: &RoleCapability,
+        id: &BindingId,
+    ) -> Result<(), IdentityError> {
+        let Some(membership) = self
+            .bindings
+            .get(id)
+            .and_then(|binding| self.memberships.get(&binding.membership_id))
+            .filter(|membership| membership.state == MembershipState::Leaving)
+            .cloned()
+        else {
+            return Ok(());
+        };
+        let binding_epoch = checked_advance(membership.binding_epoch, "binding-epoch")?;
+        if let Some(record) = self.memberships.get_mut(&membership.membership_id) {
+            record.binding_epoch = binding_epoch;
+        }
+        if let Some(record) = self.bindings.get_mut(id) {
+            record.fenced_by = Some(BindingFence::Split);
+            record.binding_epoch = binding_epoch;
+        }
+        self.append(
+            cap,
+            IdentityEventKind::MembershipBindingEpochFenced {
+                state: membership.state.as_token().to_owned(),
+            },
+            EventRefs {
+                subject: Some(membership.subject),
+                application: Some(membership.application),
+                tenant: Some(membership.tenant),
+                membership: Some(membership.membership_id),
+                membership_epoch: Some(membership.membership_epoch),
+                binding: Some(id.clone()),
+                binding_epoch: Some(binding_epoch),
+                ..EventRefs::default()
+            },
+            BindingFence::Split.reason_class(),
+            DependencyFence::BINDING_ONLY,
+        )
+    }
+
+    /// TEST SUPPORT ONLY — the register as a build from before sources were recorded left it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn test_forget_added_through(&mut self) {
+        let bindings: Vec<_> = self
+            .bindings
+            .sorted_iter()
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in bindings {
+            if let Some(record) = self.bindings.get_mut(&id) {
+                record.added_through = None;
+            }
+        }
+        let memberships: Vec<_> = self
+            .memberships
+            .sorted_iter()
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in memberships {
+            if let Some(record) = self.memberships.get_mut(&id) {
+                record.claimed_through = None;
+                record.claimed_after = None;
+            }
+        }
+        let codes: Vec<_> = self
+            .recovery_codes
+            .sorted_iter()
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in codes {
+            if let Some(record) = self.recovery_codes.get_mut(&id) {
+                record.added_through = None;
+            }
+        }
+        let attempts: Vec<_> = self
+            .recovery_attempts
+            .sorted_iter()
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in attempts {
+            if let Some(record) = self.recovery_attempts.get_mut(&id) {
+                record.added_through = None;
+                record.contested_through = None;
+            }
+        }
+        let merges: Vec<_> = self
+            .merges
+            .sorted_iter()
+            .map(|(case, _)| case.clone())
+            .collect();
+        for case in merges {
+            if let Some(record) = self.merges.get_mut(&case) {
+                record.bindings_since = None;
+            }
+        }
+    }
+
+    /// TEST SUPPORT ONLY — a listed split as a build without [`Self::split_access`] ended it:
+    /// the sign-ins the merge moved, and nothing added through them.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn test_end_moved_sign_ins_only(
+        &mut self,
+        cap: &RoleCapability,
+        case: &ResolutionCaseId,
+    ) -> Result<(), IdentityError> {
+        let moved: Vec<_> = self
+            .merges
+            .get(case)
+            .into_iter()
+            .flat_map(MergeRecord::rebound_bindings)
+            .cloned()
+            .collect();
+        for binding in moved {
+            self.transition_binding(
+                cap,
+                &binding,
+                BindingTransition::Revoke,
+                "listed-split-revoked-binding",
+            )?;
+        }
+        if let Some(record) = self.merges.get_mut(case) {
+            record.rebound_access_ended = true;
+        }
+        Ok(())
+    }
+
+    /// End the access a listed split ended, as [`Self::split_merge_at`] does, without assigning
+    /// any relation.
     /// The adjudicators must still repeat the split under dual control.
     pub fn end_listed_split_access(
         &mut self,
         cap: &RoleCapability,
         case: &ResolutionCaseId,
         now: u64,
+        merged_at: &BTreeMap<ResolutionCaseId, u64>,
     ) -> Result<(), IdentityError> {
         require_capability(
             cap,
@@ -888,9 +1688,11 @@ impl IdentityRegister {
                         detail: "was never applied".to_owned(),
                     }
                 })?;
-                if merge.rebound_access_ended || merge.split_repaired_by.is_some() {
+                if merge.added_access_ended || merge.split_repaired_by.is_some() {
                     return Ok(());
                 }
+                let access = working.split_access(&merge, merged_at);
+                working.end_split_recoveries(cap, &access)?;
                 for binding in merge.rebound_bindings() {
                     if working
                         .bindings
@@ -905,9 +1707,10 @@ impl IdentityRegister {
                         )?;
                     }
                 }
-                working.end_rebound_passkeys(&merge, now);
+                working.end_split_access(cap, &access, now)?;
                 if let Some(record) = working.merges.get_mut(case) {
                     record.rebound_access_ended = true;
+                    record.added_access_ended = true;
                 }
                 working.append(
                     cap,
@@ -922,40 +1725,6 @@ impl IdentityRegister {
                 Ok(())
             })
         })
-    }
-
-    fn end_rebound_passkeys(&mut self, merge: &MergeRecord, now: u64) {
-        let rebound: BTreeSet<_> = merge.rebound_bindings().collect();
-        if !self.passkeys.get(&merge.continuing).is_some_and(|set| {
-            set.passkeys
-                .values()
-                .any(|key| rebound.contains(&key.added_through))
-        }) {
-            return;
-        }
-        if let Some(mut set) = self.passkeys.remove(&merge.continuing) {
-            self.indexes.forget_passkeys(&set);
-            // Undo the use of the replacement only when this split ends it.
-            let ends_replacement = set.passkeys.values().any(|key| {
-                key.replaces_after_recovery
-                    && key.is_live(now)
-                    && rebound.contains(&key.added_through)
-            });
-            set.passkeys
-                .retain(|_, key| !rebound.contains(&key.added_through) && key.is_live(now));
-            if set.passkeys.is_empty() && !ends_replacement {
-                return;
-            }
-            // Never revive expired credentials. Keep a last usable key when
-            // the removal request relied on a now-revoked replacement.
-            if set.passkeys.values().all(|key| key.removal.is_some()) {
-                for key in set.passkeys.values_mut() {
-                    key.removal = None;
-                }
-            }
-            self.indexes.record_passkeys(&merge.continuing, &set);
-            self.passkeys.insert(merge.continuing.clone(), set);
-        }
     }
 
     fn restore_person_for_split(
@@ -1301,6 +2070,711 @@ mod tests {
         ));
     }
 
+    /// Alice and alias each sign in through APP_A. Returns their memberships.
+    fn two_people(h: &mut RegisterHarness) -> (MembershipId, MembershipId) {
+        (
+            login_settled_alice(h),
+            login_settled(h, "alias", "sub-other"),
+        )
+    }
+
+    fn merge_into(
+        h: &mut RegisterHarness,
+        name: &str,
+        continuing: &str,
+        duplicate: &str,
+        rebind: BTreeSet<BindingId>,
+    ) -> MergeRecord {
+        h.open_resolution_case(
+            &adjudicator(),
+            &subject(duplicate),
+            case(name),
+            DuplicateRiskDecision::SuspectedDuplicate,
+            "identity-resolution-case-opened",
+        )
+        .unwrap();
+        h.merge_persons(
+            &adjudicator(),
+            MergeAuthorization {
+                case: case(name),
+                continuing: subject(continuing),
+                duplicate: subject(duplicate),
+                rebind,
+            },
+        )
+        .unwrap()
+    }
+
+    /// Merge alias into alice, with its sign-in moved or not. Returns the repairing split.
+    fn merge_by_mistake(
+        h: &mut RegisterHarness,
+        own: &MembershipId,
+        other: MembershipId,
+        moved: bool,
+    ) -> SplitAuthorization {
+        let rebind = moved
+            .then(|| alice_binding(h, &other))
+            .into_iter()
+            .collect();
+        merge_into(h, "case-merge", "alice", "alias", rebind);
+        SplitAuthorization {
+            case: case("case-split"),
+            merge_case: case("case-merge"),
+            assignments: BTreeMap::from([
+                (
+                    own.clone(),
+                    SplitAssignment::RemainsWith {
+                        subject: subject("alice"),
+                    },
+                ),
+                (
+                    other,
+                    SplitAssignment::AssignTo {
+                        subject: subject("alias"),
+                    },
+                ),
+            ]),
+        }
+    }
+
+    /// Alias is merged into alice by mistake with its sign-in moved. Returns alice's
+    /// membership and the split that repairs the merge.
+    fn mistaken_merge(h: &mut RegisterHarness) -> (MembershipId, SplitAuthorization) {
+        let (own, other) = two_people(h);
+        let split = merge_by_mistake(h, &own, other, true);
+        (own, split)
+    }
+
+    fn session(register: &IdentityRegister, sub: &str) -> SubjectCapability {
+        register
+            .login_session_capability(fresh_login(register, APP_A, sub), tokens::NOW)
+            .unwrap()
+    }
+
+    fn stepped(register: &IdentityRegister, sub: &str, action: StepUpAction) -> SubjectCapability {
+        register
+            .step_up(
+                session(register, sub),
+                fresh_login(register, APP_A, sub),
+                action,
+                STEP_UP_STARTED,
+                tokens::NOW,
+            )
+            .unwrap()
+    }
+
+    /// Whoever signs in with `from` links `to` to alice's account.
+    fn link(register: &mut IdentityRegister, from: &str, to: &str) -> BindingId {
+        link_to(register, "alice", from, to)
+    }
+
+    fn link_to(register: &mut IdentityRegister, who: &str, from: &str, to: &str) -> BindingId {
+        let cap = stepped(register, from, StepUpAction::Link);
+        let login = fresh_login(register, APP_A, to);
+        register
+            .link_binding_from_login(&cap, &subject(who), login, tokens::NOW)
+            .unwrap()
+    }
+
+    fn enrol(register: &mut IdentityRegister, sub: &str, seed: u8) -> Vec<String> {
+        let cap = stepped(register, sub, StepUpAction::RecoveryCodes);
+        let material = codes(seed);
+        register
+            .enroll_recovery_codes(&cap, &material, tokens::NOW)
+            .unwrap();
+        material.expose_once()
+    }
+
+    /// Split a register loaded back from its rows, and load the result back again.
+    fn split_across_restarts(
+        register: &IdentityRegister,
+        split: &SplitAuthorization,
+    ) -> IdentityRegister {
+        split_knowing(register, split, None)
+    }
+
+    /// [`split_across_restarts`] where the time of the merge is known.
+    fn split_knowing(
+        register: &IdentityRegister,
+        split: &SplitAuthorization,
+        merged_at: Option<u64>,
+    ) -> IdentityRegister {
+        let merged_at = merged_at
+            .map(|merged_at| (split.merge_case.clone(), merged_at))
+            .into_iter()
+            .collect();
+        let mut restarted = rows_roundtrip(register);
+        restarted
+            .split_merge_at(&adjudicator(), split.clone(), tokens::NOW, None, &merged_at)
+            .unwrap();
+        rows_roundtrip(&restarted)
+    }
+
+    /// Invite somebody to `membership`, redeemed with `sub`'s login.
+    fn invited(
+        h: &mut RegisterHarness,
+        membership: &MembershipId,
+        app: &str,
+        seed: u8,
+        sub: &str,
+    ) -> BindingId {
+        h.issue_invitation(&provisioner(), membership, &secret(seed), tokens::NOW)
+            .unwrap();
+        h.redeem_with(&secret(seed).expose_once(), app, sub, tokens::NOW)
+            .unwrap()
+            .binding
+    }
+
+    fn unbound(register: &IdentityRegister, app: &str, sub: &str) -> bool {
+        !register.provider_principal_bound(&fresh_login(register, app, sub))
+    }
+
+    fn state(register: &IdentityRegister, binding: &BindingId) -> BindingState {
+        register.binding(binding).unwrap().state
+    }
+
+    #[test]
+    fn a_split_ends_sign_ins_linked_through_a_moved_one() {
+        let mut h = register();
+        let (_, split) = mistaken_merge(&mut h);
+        let first = link(&mut h, "sub-other", "sub-first");
+        let second = link(&mut h, "sub-first", "sub-second");
+        let own = link(&mut h, "sub-alice", "sub-alice-second");
+        let anchor = h.session_anchor(&session(&h, "sub-second")).unwrap();
+        // An unlinked sign-in in the middle does not hide what was linked through it.
+        let mut gap = rows_roundtrip(&h);
+        let cap = stepped(&gap, "sub-second", StepUpAction::Unlink);
+        gap.unlink_binding(&cap, &first).unwrap();
+
+        for register in [rows_roundtrip(&h), gap] {
+            let after = split_across_restarts(&register, &split);
+            assert_eq!(state(&after, &first), BindingState::Revoked);
+            assert_eq!(state(&after, &second), BindingState::Revoked);
+            assert!(after.capability_from_anchor(&anchor).is_err());
+            assert!(
+                after
+                    .login_session_capability(fresh_login(&after, APP_A, "sub-second"), tokens::NOW)
+                    .is_err()
+            );
+            // What alice linked herself still signs her in.
+            assert_eq!(state(&after, &own), BindingState::Active);
+            assert_eq!(
+                session(&after, "sub-alice-second").class(),
+                SubjectSessionClass::Ordinary
+            );
+        }
+    }
+
+    #[test]
+    fn a_split_follows_links_through_a_later_merge() {
+        let mut h = register();
+        let (own, split) = mistaken_merge(&mut h);
+        let carol = login_settled(&mut h, "carol", "sub-carol");
+        let first = link(&mut h, "sub-other", "sub-first");
+        let rebind = BTreeSet::from([first, alice_binding(&h, &own)]);
+        let later = merge_into(&mut h, "case-later", "carol", "alice", rebind);
+        assert_eq!(session(&h, "sub-first").membership(), Some(&carol));
+        let after = split_across_restarts(&h, &split);
+        assert!(
+            after
+                .login_session_capability(fresh_login(&after, APP_A, "sub-first"), tokens::NOW)
+                .is_err()
+        );
+        // Alice's own sign-in, moved by the later merge, is not touched by this split.
+        assert_eq!(later.bindings.len(), 3);
+        assert_eq!(session(&after, "sub-alice").membership(), Some(&carol));
+    }
+
+    #[test]
+    fn a_split_ends_only_the_recovery_codes_enrolled_through_a_moved_sign_in() {
+        let mut h = register();
+        let (membership, split) = mistaken_merge(&mut h);
+        link(&mut h, "sub-other", "sub-first");
+        enrol(&mut h, "sub-first", 23);
+        let after = split_across_restarts(&h, &split);
+        assert!(!after.recovery_codes.contains_key(&membership));
+        let own = enrol(&mut h, "sub-alice", 29);
+        let mut after = split_across_restarts(&h, &split);
+        after
+            .begin_recovery_with_code(&own[0], tokens::NOW)
+            .unwrap();
+    }
+
+    #[test]
+    fn a_split_ends_a_recovery_begun_or_contested_through_a_moved_sign_in() {
+        // Who enrolled the codes that began it, and who contested it.
+        for (began, contested) in [
+            ("sub-other", None),
+            ("sub-other", Some("sub-other")),
+            ("sub-other", Some("sub-alice")),
+            ("sub-alice", Some("sub-other")),
+        ] {
+            let mut h = register();
+            let (_, split) = mistaken_merge(&mut h);
+            let shown = enrol(&mut h, began, 23);
+            h.begin_recovery_with_code(&shown[0], tokens::NOW).unwrap();
+            if let Some(contested) = contested {
+                let cap = session(&h, contested);
+                h.contest_recovery(&cap, tokens::NOW).unwrap();
+            }
+            let after = split_across_restarts(&h, &split);
+            assert!(!after.recovery_attempts.contains_key(&subject("alice")));
+            assert_eq!(
+                session(&after, "sub-alice").class(),
+                SubjectSessionClass::Ordinary
+            );
+        }
+        // Alice's own pending recovery still holds the split.
+        let mut h = register();
+        let (_, split) = mistaken_merge(&mut h);
+        let shown = enrol(&mut h, "sub-alice", 23);
+        h.begin_recovery_with_code(&shown[0], tokens::NOW).unwrap();
+        assert!(matches!(
+            h.split_merge(&adjudicator(), split).unwrap_err(),
+            IdentityError::ControlNotCurrent { .. }
+        ));
+    }
+
+    #[test]
+    fn a_compromise_recorded_during_a_recovery_holds_a_split_and_outlasts_a_listed_one() {
+        let alice = subject("alice");
+        let refused = |register: &IdentityRegister, split: &SplitAuthorization| {
+            let mut tried = rows_roundtrip(register);
+            assert!(matches!(
+                tried
+                    .split_merge(&adjudicator(), split.clone())
+                    .unwrap_err(),
+                IdentityError::ControlNotCurrent {
+                    control: "compromised",
+                    ..
+                }
+            ));
+            assert_whole_state_eq(&tried, register);
+        };
+        let listed = |register: &IdentityRegister| {
+            let mut ended = rows_roundtrip(register);
+            ended
+                .end_listed_split_access(
+                    &policy(),
+                    &case("case-merge"),
+                    tokens::NOW,
+                    &BTreeMap::new(),
+                )
+                .unwrap();
+            let ended = rows_roundtrip(&ended);
+            assert_eq!(
+                ended.person(&alice).unwrap().control(),
+                ControlState::Compromised
+            );
+            assert!(!ended.recovery_attempts.contains_key(&alice));
+            ended
+        };
+        // Who enrolled the codes that began the recovery, and whether it answers a compromise.
+        for (own, answers) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut h = register();
+            let (_, split) = mistaken_merge(&mut h);
+            let binding = |sub| session(&h, sub).binding().unwrap().clone();
+            let (hers, moved) = (binding("sub-alice"), binding("sub-other"));
+            let shown = enrol(&mut h, if own { "sub-alice" } else { "sub-other" }, 23);
+            if answers {
+                h.record_compromise(&adjudicator(), &alice, "account-takeover")
+                    .unwrap();
+            }
+            h.begin_recovery_with_code(&shown[0], tokens::NOW).unwrap();
+            let pending = rows_roundtrip(&h);
+            if answers && !own {
+                // Ending the recovery leaves the compromise it was to answer.
+                refused(&pending, &split);
+                listed(&pending);
+            }
+            h.record_compromise(&adjudicator(), &alice, "account-takeover")
+                .unwrap();
+            let held = rows_roundtrip(&h);
+            assert!(!held.recovery_attempts.contains_key(&alice));
+            refused(&held, &split);
+            listed(&held);
+
+            if !(answers && own) {
+                continue;
+            }
+            // Alice's own recovery ends the compromise, and the split goes through.
+            let quarantined = tokens::NOW + crate::recovery::RECOVERY_QUARANTINE_SECONDS;
+            let mut recovered = pending;
+            recovered
+                .complete_recovery(&other_adjudicator(), &alice, quarantined)
+                .unwrap();
+            let after = split_across_restarts(&recovered, &split);
+            assert!(after.person(&alice).unwrap().control().is_current());
+            // Her sign-in waits, as before the split, for the adjudicators to restore it.
+            assert_eq!(state(&after, &hers), BindingState::Quarantined);
+            assert_eq!(state(&after, &moved), BindingState::Revoked);
+        }
+    }
+
+    #[test]
+    fn a_merge_whose_added_access_ended_before_its_own_is_refused() {
+        let mut h = register();
+        mistaken_merge(&mut h);
+        h.end_listed_split_access(
+            &policy(),
+            &case("case-merge"),
+            tokens::NOW,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let mut snapshot = serde_json::to_value(&h.register).unwrap();
+        IdentityRegister::restore(&serde_json::to_vec(&snapshot).unwrap()).unwrap();
+        let merge = snapshot["merges"]["case-merge"].as_object_mut().unwrap();
+        assert_eq!(
+            merge.remove("rebound_access_ended"),
+            Some(serde_json::Value::Bool(true))
+        );
+        let refused = IdentityRegister::restore(&serde_json::to_vec(&snapshot).unwrap());
+        assert!(
+            refused
+                .unwrap_err()
+                .to_string()
+                .contains("ended what was added through access it did not end")
+        );
+    }
+
+    #[test]
+    fn a_split_ends_invitations_issued_or_redeemed_since_the_merge() {
+        let mut h = register();
+        let (membership, split) = mistaken_merge(&mut h);
+        h.issue_invitation(&provisioner(), &membership, &secret(1), tokens::NOW)
+            .unwrap();
+        let redeemed = h
+            .redeem_with(&secret(1).expose_once(), APP_A, "sub-invited", tokens::NOW)
+            .unwrap();
+        h.issue_invitation(&provisioner(), &membership, &secret(2), tokens::NOW)
+            .unwrap();
+        let after = split_across_restarts(&h, &split);
+        assert_eq!(state(&after, &redeemed.binding), BindingState::Revoked);
+        assert!(!invited_to(&after, &membership));
+        assert_eq!(
+            session(&after, "sub-alice").class(),
+            SubjectSessionClass::Ordinary
+        );
+        // The withdrawal is journalled, once, for its membership.
+        let withdrawn: Vec<_> = after
+            .events()
+            .iter()
+            .filter(|event| event.kind == IdentityEventKind::InvitationWithdrawn)
+            .map(|event| event.membership.clone())
+            .collect();
+        assert_eq!(withdrawn, vec![Some(membership)]);
+    }
+
+    #[test]
+    fn a_split_of_a_merge_that_moved_no_sign_in_ends_what_an_invitation_let_in() {
+        for recorded in [true, false] {
+            let mut h = register();
+            let (own, other) = two_people(&mut h);
+            let earlier = invited(&mut h, &own, APP_A, 2, "sub-earlier");
+            let split = merge_by_mistake(&mut h, &own, other, false);
+            let redeemed = invited(&mut h, &own, APP_A, 1, "sub-invited");
+            let linked = link(&mut h, "sub-invited", "sub-first");
+            enrol(&mut h, "sub-first", 23);
+            let later = link(&mut h, "sub-alice", "sub-alice-second");
+            let before = if recorded {
+                rows_roundtrip(&h)
+            } else {
+                without_records(&h)
+            };
+            let after = split_across_restarts(&before, &split);
+            assert_eq!(state(&after, &redeemed), BindingState::Revoked);
+            assert_eq!(state(&after, &linked), BindingState::Revoked);
+            assert!(!after.recovery_codes.contains_key(&own));
+            assert_eq!(
+                session(&after, "sub-alice").class(),
+                SubjectSessionClass::Ordinary
+            );
+            // Without a record nothing tells that alice linked the one herself and redeemed the
+            // other before the merge.
+            for binding in [&later, &earlier] {
+                assert_eq!(state(&after, binding) == BindingState::Active, recorded);
+            }
+        }
+        // Nobody came in, so an old merge that moved no sign-in ends nothing.
+        let mut h = register();
+        let (own, other) = two_people(&mut h);
+        let split = merge_by_mistake(&mut h, &own, other, false);
+        let linked = link(&mut h, "sub-alice", "sub-alice-second");
+        let after = split_across_restarts(&without_records(&h), &split);
+        assert_eq!(state(&after, &linked), BindingState::Active);
+    }
+
+    #[test]
+    fn a_split_ends_invited_sign_ins_on_every_membership_and_through_a_later_merge() {
+        let mut h = register();
+        let (own, other) = two_people(&mut h);
+        with_route(&mut h, APP_B);
+        let (elsewhere, _) = h.join_existing("alice", APP_B, "user-1b").unwrap();
+        let split = merge_by_mistake(&mut h, &own, other, true);
+        let on_other_app = invited(&mut h, &elsewhere, APP_B, 1, "sub-invited");
+        h.issue_invitation(&provisioner(), &elsewhere, &secret(2), tokens::NOW)
+            .unwrap();
+        let after = split_across_restarts(&h, &split);
+        assert_eq!(state(&after, &on_other_app), BindingState::Revoked);
+        assert!(!invited_to(&after, &elsewhere));
+
+        let carol = login_settled(&mut h, "carol", "sub-carol");
+        let own_invitation = invited(&mut h, &carol, APP_A, 3, "sub-carol-second");
+        merge_into(&mut h, "case-later", "carol", "alice", BTreeSet::new());
+        let on_carol = invited(&mut h, &carol, APP_A, 4, "sub-invited");
+        let linked = link_to(&mut h, "carol", "sub-invited", "sub-first");
+        h.issue_invitation(&provisioner(), &carol, &secret(5), tokens::NOW)
+            .unwrap();
+        let after = split_across_restarts(&h, &split);
+        assert_eq!(state(&after, &on_carol), BindingState::Revoked);
+        assert_eq!(state(&after, &linked), BindingState::Revoked);
+        assert!(!invited_to(&after, &carol));
+        // Carol's sign-ins from before the later merge stay.
+        assert_eq!(state(&after, &own_invitation), BindingState::Active);
+        assert_eq!(session(&after, "sub-carol").membership(), Some(&carol));
+    }
+
+    /// Whoever signs in with `sub` leaves alice's membership.
+    fn leave(register: &mut IdentityRegister, sub: &str) {
+        let cap = stepped(register, sub, StepUpAction::Leave);
+        register
+            .leave_application(&cap, &subject("alice"), &application(APP_A))
+            .unwrap();
+    }
+
+    /// Sign in with `sub`, whose membership was left, and close the departure.
+    fn finish_leaving(
+        register: &mut IdentityRegister,
+        sub: &str,
+        membership: &MembershipId,
+    ) -> Result<(), IdentityError> {
+        let cap =
+            register.login_session_capability(fresh_login(register, APP_A, sub), tokens::NOW)?;
+        assert_eq!(cap.class(), SubjectSessionClass::Departure);
+        let cap = register.step_up(
+            cap,
+            fresh_login(register, APP_A, sub),
+            StepUpAction::Leave,
+            STEP_UP_STARTED,
+            tokens::NOW,
+        )?;
+        register.close_departure(&cap, membership)
+    }
+
+    #[test]
+    fn a_split_stands_beside_a_departure_only_the_owner_can_still_finish() {
+        let mut h = register();
+        let (own, split) = mistaken_merge(&mut h);
+        let resumable = h.session_anchor(&session(&h, "sub-other")).unwrap();
+        leave(&mut h, "sub-other");
+        let departing = h
+            .login_session_capability(fresh_login(&h, APP_A, "sub-other"), tokens::NOW)
+            .unwrap();
+        let anchor = h.session_anchor(&departing).unwrap();
+        h.resume_departure(&resumable).unwrap();
+
+        let mut after = split_across_restarts(&h, &split);
+        assert_eq!(
+            after.membership(&own).unwrap().state,
+            MembershipState::Leaving
+        );
+        assert!(after.capability_from_anchor(&anchor).is_err());
+        assert!(after.resume_departure(&resumable).is_err());
+        assert!(finish_leaving(&mut after, "sub-other", &own).is_err());
+        finish_leaving(&mut after, "sub-alice", &own).unwrap();
+        assert_eq!(
+            after.membership(&own).unwrap().state,
+            MembershipState::Terminated
+        );
+
+        // A departure closed before the split stays closed.
+        finish_leaving(&mut h, "sub-other", &own).unwrap();
+        let after = split_across_restarts(&h, &split);
+        assert_eq!(
+            after.membership(&own).unwrap().state,
+            MembershipState::Terminated
+        );
+    }
+
+    #[test]
+    fn a_split_repairs_a_relation_that_left_or_moved_on_since_the_merge() {
+        for since in ["leaving", "terminated", "superseded"] {
+            let mut h = register();
+            with_route(&mut h, APP_A);
+            settled_person(&mut h, "alice", APP_B, "user-1b");
+            let other = login_settled(&mut h, "alias", "sub-other");
+            settled_person(&mut h, "carol", APP_B, "user-3b");
+            let moved = BTreeSet::from([alice_binding(&h, &other)]);
+            merge_into(&mut h, "case-merge", "alice", "alias", moved);
+            let successor = h
+                .pair_reserving_membership(&subject("alice"), &application(APP_A))
+                .unwrap()
+                .membership_id
+                .clone();
+            let expected = match since {
+                "superseded" => {
+                    merge_into(&mut h, "case-later", "carol", "alice", BTreeSet::new());
+                    MembershipState::Superseded
+                }
+                _ => {
+                    leave(&mut h, "sub-other");
+                    if since == "terminated" {
+                        finish_leaving(&mut h, "sub-other", &successor).unwrap();
+                        MembershipState::Terminated
+                    } else {
+                        MembershipState::Leaving
+                    }
+                }
+            };
+            let carried_on = h
+                .pair_reserving_membership(&subject("carol"), &application(APP_A))
+                .map(|membership| membership.membership_id.clone());
+            assert_eq!(carried_on.is_some(), since == "superseded");
+            let split = SplitAuthorization {
+                case: case("case-split"),
+                merge_case: case("case-merge"),
+                assignments: BTreeMap::from([(
+                    other,
+                    SplitAssignment::AssignTo {
+                        subject: subject("alias"),
+                    },
+                )]),
+            };
+            let after = split_across_restarts(&h, &split);
+            assert_eq!(after.membership(&successor).unwrap().state, expected);
+            // What a later merge made of the relation ends with it.
+            if let Some(carried_on) = carried_on {
+                assert_eq!(
+                    after.membership(&carried_on).unwrap().state,
+                    MembershipState::Superseded
+                );
+            }
+            assert!(
+                after
+                    .login_session_capability(fresh_login(&after, APP_A, "sub-other"), tokens::NOW)
+                    .is_err()
+            );
+            assert!(unbound(&after, APP_A, "sub-other"));
+            assert_eq!(
+                after
+                    .pair_reserving_membership(&subject("alias"), &application(APP_A))
+                    .unwrap()
+                    .state,
+                MembershipState::Provisional
+            );
+        }
+    }
+
+    #[test]
+    fn splitting_an_unrecorded_merge_keeps_codes_known_to_be_older() {
+        for (merged_at, kept) in [
+            (Some(tokens::NOW + 1), true),
+            (Some(tokens::NOW), false),
+            (None, false),
+        ] {
+            let mut h = register();
+            let (own, other) = two_people(&mut h);
+            enrol(&mut h, "sub-alice", 23);
+            let split = merge_by_mistake(&mut h, &own, other, true);
+            let after = split_knowing(&without_records(&h), &split, merged_at);
+            assert_eq!(after.recovery_codes.contains_key(&own), kept);
+        }
+    }
+
+    #[test]
+    fn splitting_an_unrecorded_merge_keeps_what_an_earlier_sign_in_is_known_to_have_added() {
+        // Alice's own sign-in, or the moved one, adds sign-ins and codes after the upgrade.
+        for (source, kept) in [("sub-alice", true), ("sub-other", false)] {
+            let mut h = register();
+            let (own, split) = mistaken_merge(&mut h);
+            let mut register = without_records(&h);
+            let second = link(&mut register, source, "sub-second");
+            let third = link(&mut register, "sub-second", "sub-third");
+            enrol(&mut register, "sub-third", 23);
+            let after = split_across_restarts(&register, &split);
+            for binding in [&second, &third] {
+                assert_eq!(state(&after, binding) == BindingState::Active, kept);
+            }
+            assert_eq!(after.recovery_codes.contains_key(&own), kept);
+        }
+    }
+
+    /// The register as a merge from before `added_through` was recorded left it.
+    fn without_records(register: &IdentityRegister) -> IdentityRegister {
+        fn strip(value: &mut serde_json::Value) {
+            match value {
+                serde_json::Value::Object(fields) => {
+                    for field in [
+                        "added_through",
+                        "contested_through",
+                        "claimed_through",
+                        "claimed_after",
+                        "bindings_since",
+                    ] {
+                        fields.remove(field);
+                    }
+                    fields.values_mut().for_each(strip);
+                }
+                serde_json::Value::Array(items) => items.iter_mut().for_each(strip),
+                _ => {}
+            }
+        }
+        restore_patched(register, strip)
+    }
+
+    #[test]
+    fn splitting_an_unrecorded_merge_ends_everything_added_since_and_leaves_a_way_back() {
+        let mut h = register();
+        let (membership, split) = mistaken_merge(&mut h);
+        let mut added = vec![
+            link(&mut h, "sub-other", "sub-first"),
+            link(&mut h, "sub-alice", "sub-alice-second"),
+        ];
+        // The other person also removes alice's only earlier sign-in.
+        let cap = stepped(&h, "sub-first", StepUpAction::Unlink);
+        let own = alice_binding(&h, &membership);
+        h.unlink_binding(&cap, &own).unwrap();
+        enrol(&mut h, "sub-first", 23);
+        h.issue_invitation(&provisioner(), &membership, &secret(1), tokens::NOW)
+            .unwrap();
+        let mut unrecorded = without_records(&h);
+        // Added after the upgrade, with a record: it still ends.
+        added.push(link(&mut unrecorded, "sub-alice-second", "sub-alice-third"));
+
+        let mut after = split_across_restarts(&unrecorded, &split);
+        for binding in &added {
+            assert_eq!(state(&after, binding), BindingState::Revoked);
+        }
+        assert!(!after.recovery_codes.contains_key(&membership));
+        assert!(!invited_to(&after, &membership));
+        // A new invitation to alice's kept membership lets her prove her sign-in again.
+        after
+            .issue_invitation(&provisioner(), &membership, &secret(2), tokens::NOW)
+            .unwrap();
+        let login = fresh_login(&after, APP_A, "sub-alice");
+        after
+            .redeem_invitation(&secret(2).expose_once(), login, tokens::NOW)
+            .unwrap();
+        let cap = session(&after, "sub-alice");
+        assert_eq!(cap.subject(), &subject("alice"));
+        assert_eq!(cap.class(), SubjectSessionClass::Ordinary);
+    }
+
+    #[test]
+    fn splitting_an_unrecorded_merge_ends_a_pending_recovery_and_keeps_earlier_sign_ins() {
+        let mut h = register();
+        let (_, split) = mistaken_merge(&mut h);
+        let shown = enrol(&mut h, "sub-other", 23);
+        h.begin_recovery_with_code(&shown[0], tokens::NOW).unwrap();
+        let after = split_across_restarts(&without_records(&h), &split);
+        assert!(!after.recovery_attempts.contains_key(&subject("alice")));
+        assert_eq!(
+            session(&after, "sub-alice").class(),
+            SubjectSessionClass::Ordinary
+        );
+    }
+
     #[test]
     fn an_erroneous_merge_splits_back_to_the_humans_it_joined() {
         let (mut register, _alice_a, alice_b, alias_b) = merge_fixture();
@@ -1553,7 +3027,7 @@ mod tests {
         let record = merge(&mut register, BTreeSet::new());
         let before = register.person(&record.duplicate).unwrap().person_epoch();
         register
-            .end_listed_split_access(&policy(), &record.case, 1)
+            .end_listed_split_access(&policy(), &record.case, 1, &BTreeMap::new())
             .unwrap();
         for app in [APP_B, "unknown"] {
             let successor = register
@@ -1605,6 +3079,7 @@ mod tests {
                 },
                 1,
                 Some(&evidence),
+                &BTreeMap::new(),
             )
             .unwrap();
         let loaded = rows_roundtrip(&register);
@@ -1674,10 +3149,16 @@ mod tests {
         };
         let mut listed = rows_roundtrip(&register);
         listed
-            .end_listed_split_access(&policy(), &split.merge_case, 1)
+            .end_listed_split_access(&policy(), &split.merge_case, 1, &BTreeMap::new())
             .unwrap();
         listed
-            .split_merge_at(&adjudicator(), split.clone(), 1, Some(&BTreeMap::new()))
+            .split_merge_at(
+                &adjudicator(),
+                split.clone(),
+                1,
+                Some(&BTreeMap::new()),
+                &BTreeMap::new(),
+            )
             .unwrap();
         assert_eq!(
             listed.membership(&successor).unwrap().state,
@@ -1696,6 +3177,68 @@ mod tests {
             register.membership(&successor).unwrap().state,
             MembershipState::Suspended
         );
+    }
+
+    /// A later merge carried the mistaken relation on, and somebody left it there before the
+    /// listed split was repeated. It is as unknown who left as without that merge.
+    #[test]
+    fn a_listed_split_settles_a_departure_after_a_later_merge() {
+        let mut h = register();
+        settled_person(&mut h, "alice", APP_A, "user-1");
+        settled_person(&mut h, "carol", APP_A, "user-3");
+        let relation = settled_person(&mut h, "alias", APP_B, "user-2b");
+        merge_into(&mut h, "case-merge", "alice", "alias", BTreeSet::new());
+        merge_into(&mut h, "case-later", "carol", "alice", BTreeSet::new());
+        h.end_listed_split_access(&policy(), &case("case-merge"), 1, &BTreeMap::new())
+            .unwrap();
+        let carried = h
+            .pair_reserving_membership(&subject("carol"), &application(APP_B))
+            .unwrap()
+            .membership_id
+            .clone();
+        h.transition_membership(
+            &controller(),
+            &carried,
+            MembershipTransition::Leave,
+            "authorized-departure",
+        )
+        .unwrap();
+        let mut repeat = |assignment| {
+            h.split_merge_at(
+                &adjudicator(),
+                SplitAuthorization {
+                    case: case("case-split"),
+                    merge_case: case("case-merge"),
+                    assignments: BTreeMap::from([(relation.clone(), assignment)]),
+                },
+                1,
+                Some(&BTreeMap::new()),
+                &BTreeMap::new(),
+            )
+        };
+        assert_eq!(
+            repeat(SplitAssignment::AssignTo {
+                subject: subject("alias"),
+            }),
+            Err(IdentityError::SplitDepartureUndecided)
+        );
+        repeat(SplitAssignment::Ambiguous).unwrap();
+        let after = rows_roundtrip(&h);
+        assert_eq!(
+            after.person(&subject("alias")).unwrap().disposition(),
+            &PersonDisposition::Canonical
+        );
+        assert_eq!(
+            after.membership(&carried).unwrap().state,
+            MembershipState::Superseded
+        );
+        for who in ["alias", "carol"] {
+            assert!(
+                after
+                    .pair_reserving_membership(&subject(who), &application(APP_B))
+                    .is_none()
+            );
+        }
     }
 
     /// A merge that refuses PARTWAY THROUGH must leave the register byte-identical.

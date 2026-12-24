@@ -168,6 +168,8 @@ pub(crate) struct ReadCore {
     custody: Arc<ServiceCustody>,
     contextual_evidence: Option<Arc<crate::contextual_evidence::ContextualEvidence>>,
     history_retention_seconds: u64,
+    /// Who left the relations of listed splits, once the removals list is settled.
+    pub(crate) split_departures: Option<Arc<crate::removals::SplitDepartures>>,
     /// Whether a read may include another application's records. Sharing between applications
     /// is not published yet, so this is `false` in every build; only tests of the unpublished
     /// path change it (`PersistedService::publish_sharing_for_test`).
@@ -290,6 +292,7 @@ impl RataHqService {
                 custody: Arc::new(custody),
                 contextual_evidence: contextual_evidence.map(Arc::new),
                 history_retention_seconds,
+                split_departures: None,
                 sharing_published: false,
             },
             bootstrap,
@@ -700,8 +703,9 @@ impl RataHqService {
         let cap = self
             .bootstrap
             .grant(IdentityActorRole::ConstitutionalPolicyAuthority, actor)?;
+        let merged_at = self.merges_applied_at();
         self.touch_identity()
-            .end_listed_split_access(&cap, case, now)?;
+            .end_listed_split_access(&cap, case, now, &merged_at)?;
         Ok(())
     }
 
@@ -1681,6 +1685,10 @@ mod adjudication_tests;
 mod proposal_tests;
 
 impl ReadCore {
+    pub(crate) fn split_departures(&self) -> Option<&crate::removals::SplitDepartures> {
+        self.split_departures.as_deref()
+    }
+
     pub(crate) fn sharing_published(&self) -> bool {
         self.sharing_published
     }

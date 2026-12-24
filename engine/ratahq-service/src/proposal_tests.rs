@@ -2,7 +2,7 @@
 //! (`docs/plans/identity-adjudication-api.md`, "Phase C: merge and split under dual control").
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use super::*;
@@ -63,10 +63,10 @@ fn adjudicator((client_id, key_id, seed): (&str, &str, u8)) -> InitialAdjudicati
     }
 }
 
-async fn seeded_with(
-    store: InMemoryStore,
+async fn seeded_with<S: ratahq_store::Store>(
+    store: S,
     adjudicators: Vec<InitialAdjudicationAuthority>,
-) -> PersistedService<InMemoryStore> {
+) -> PersistedService<S> {
     let mut service = PersistedService::start(config(), store).await.unwrap();
     service
         .genesis(
@@ -87,12 +87,12 @@ async fn seeded_with(
     service
 }
 
-async fn two_adjudicators(store: InMemoryStore) -> PersistedService<InMemoryStore> {
+async fn two_adjudicators<S: ratahq_store::Store>(store: S) -> PersistedService<S> {
     seeded_with(store, vec![adjudicator(FIRST), adjudicator(SECOND)]).await
 }
 
-async fn try_token(
-    service: &mut PersistedService<InMemoryStore>,
+async fn try_token<S: ratahq_store::Store>(
+    service: &mut PersistedService<S>,
     (client, kid, seed): (&str, &str, u8),
 ) -> Result<String, ServiceError> {
     let entropy = ENTROPY.fetch_add(1, Ordering::Relaxed);
@@ -118,16 +118,22 @@ async fn try_token(
         .map(|outcome| outcome.access_token)
 }
 
-async fn token(service: &mut PersistedService<InMemoryStore>, who: (&str, &str, u8)) -> String {
+async fn token<S: ratahq_store::Store>(
+    service: &mut PersistedService<S>,
+    who: (&str, &str, u8),
+) -> String {
     try_token(service, who).await.unwrap()
 }
 
-async fn provision(service: &mut PersistedService<InMemoryStore>, subject: &str) -> String {
+async fn provision<S: ratahq_store::Store>(
+    service: &mut PersistedService<S>,
+    subject: &str,
+) -> String {
     provision_in(service, CONSUMER_APPLICATION, subject).await
 }
 
-async fn provision_in(
-    service: &mut PersistedService<InMemoryStore>,
+async fn provision_in<S: ratahq_store::Store>(
+    service: &mut PersistedService<S>,
     application: &str,
     subject: &str,
 ) -> String {
@@ -158,21 +164,29 @@ fn refusal_code(error: ServiceError) -> &'static str {
 }
 
 /// Alice (continuing) and Bob (duplicate) with Bob's suspected-duplicate case `case-7m1` open.
-async fn merge_ready(service: &mut PersistedService<InMemoryStore>, first: &str) {
+async fn merge_ready<S: ratahq_store::Store>(service: &mut PersistedService<S>, first: &str) {
     provision(service, "alice").await;
     provision(service, "bob").await;
     open_bobs_case(service, first).await;
 }
 
-async fn open_bobs_case(service: &mut PersistedService<InMemoryStore>, first: &str) {
+async fn open_bobs_case<S: ratahq_store::Store>(service: &mut PersistedService<S>, first: &str) {
+    open_bobs_case_as(service, first, "case-7m1").await;
+}
+
+async fn open_bobs_case_as<S: ratahq_store::Store>(
+    service: &mut PersistedService<S>,
+    first: &str,
+    case: &str,
+) {
     service
         .open_identity_resolution_case(
             first,
             OpenResolutionCaseCommand {
-                idempotency_key: key("open-bob"),
+                idempotency_key: key(&format!("open-{case}")),
                 created_at_unix_seconds: NOW,
                 subject: "bob".to_owned(),
-                case: "case-7m1".to_owned(),
+                case: case.to_owned(),
                 decision: DuplicateRiskDecision::SuspectedDuplicate,
                 reason_class: "duplicate-signal".to_owned(),
                 operator_principal: String::new(),
@@ -350,6 +364,28 @@ async fn two_adjudicators_merge_and_then_split_the_merge_under_dual_control() {
         .0
         .proposal;
     assert_eq!(split.kind, "split");
+    // Both adjudicators are told who the split leaves without a sign-in, before it is applied:
+    // the proposer in the answer to filing it, the approver on reading it.
+    assert_eq!(
+        split.left_without_sign_in,
+        BTreeSet::from([SubjectId::new("bob").unwrap()])
+    );
+    let read = service
+        .read_authority()
+        .identity_proposal(&first, "split", &split.proposal_id, NOW)
+        .unwrap();
+    assert_eq!(read, split);
+    assert!(split.not_restored.is_none());
+    let read = service
+        .read_authority()
+        .identity_proposal(&first, "merge", &proposal.proposal_id, NOW)
+        .unwrap();
+    assert!(
+        serde_json::to_value(read)
+            .unwrap()
+            .get("left_without_sign_in")
+            .is_none()
+    );
     // A split proposal is unknown on the merge route.
     assert_eq!(
         refusal_code(
@@ -2163,7 +2199,14 @@ async fn check_split_replay(scenario: SplitDepartures, closure: ReplayClosure) {
             .result
             .0
             .proposal;
-        service
+        let read = |service: &PersistedService<InMemoryStore>| {
+            service
+                .read_authority()
+                .identity_proposal(first, "split", &proposal.proposal_id, NOW)
+                .unwrap()
+        };
+        assert_eq!(read(service), proposal);
+        let approved = service
             .approve_identity_proposal(
                 first,
                 decide(
@@ -2174,8 +2217,17 @@ async fn check_split_replay(scenario: SplitDepartures, closure: ReplayClosure) {
                 ),
                 NOW,
             )
-            .await
-            .map(|_| ())
+            .await?
+            .result
+            .0
+            .proposal;
+        // Both people are separated here, by name or because it is unknown who left.
+        for view in [&proposal, &approved, &read(service)] {
+            assert_eq!(view.not_restored, None);
+            assert_eq!(view.left_without_sign_in, proposal.left_without_sign_in);
+            assert!(!view.left_without_sign_in.is_empty());
+        }
+        Ok(())
     }
 
     let existing = matches!(
@@ -2815,5 +2867,927 @@ async fn check_split_replay(scenario: SplitDepartures, closure: ReplayClosure) {
             }
         }
         std::fs::remove_dir_all(directory).unwrap();
+    }
+}
+
+const LOGIN_ROUTE: &str = "primary";
+/// A second route of the same application, not RataHQ-level: an invitation takes no
+/// RataHQ-level login.
+const INVITED_ROUTE: &str = "product";
+const INVITED: &str = "sub-invited";
+const LOGIN_NONCE: &str = "nonce-0123456789abcdef";
+const LOGIN_SEED: u8 = 77;
+
+fn consumer_application() -> ratahq_identity::domain::ApplicationId {
+    ratahq_identity::domain::ApplicationId::new(CONSUMER_APPLICATION).unwrap()
+}
+
+fn base64url(bytes: &[u8]) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+/// An ID token of `sub` for the consumer application's login route.
+fn id_token(sub: &str) -> String {
+    use ed25519_dalek::Signer as _;
+    let input = format!(
+        "{}.{}",
+        base64url(br#"{"alg":"EdDSA","kid":"login-key","typ":"JWT"}"#),
+        base64url(
+            serde_json::json!({
+                "iss": "https://issuer.example",
+                "aud": "client-1",
+                "sub": sub,
+                "iat": NOW - 5,
+                "exp": NOW + 300,
+                "auth_time": NOW - 10,
+                "nonce": LOGIN_NONCE,
+            })
+            .to_string()
+            .as_bytes()
+        )
+    );
+    let signature = signing_key(LOGIN_SEED).sign(input.as_bytes());
+    format!("{input}.{}", base64url(&signature.to_bytes()))
+}
+
+fn login(identity: &IdentityRegister, sub: &str) -> ratahq_identity::VerifiedProviderLogin {
+    let route = if sub == INVITED {
+        INVITED_ROUTE
+    } else {
+        LOGIN_ROUTE
+    };
+    identity
+        .verify_provider_login(
+            &consumer_application(),
+            &ratahq_identity::domain::ProviderRouteId::new(route).unwrap(),
+            &id_token(sub),
+            &ratahq_identity::LoginExpectation {
+                nonce: LOGIN_NONCE,
+                now_unix_seconds: NOW,
+                max_age_seconds: None,
+            },
+        )
+        .unwrap()
+}
+
+fn signed_in(
+    identity: &IdentityRegister,
+    sub: &str,
+) -> Result<ratahq_identity::SubjectCapability, ServiceError> {
+    Ok(identity.login_session_capability(login(identity, sub), NOW)?)
+}
+
+fn stepped_up(
+    identity: &IdentityRegister,
+    sub: &str,
+    action: ratahq_identity::StepUpAction,
+) -> Result<ratahq_identity::SubjectCapability, ServiceError> {
+    let session = signed_in(identity, sub)?;
+    Ok(identity.step_up(session, login(identity, sub), action, NOW - 60, NOW)?)
+}
+
+fn login_route(route: &str) -> ratahq_identity::ProviderRouteConfig {
+    use ratahq_identity::domain::{NamespaceScopeKind, NamespaceVersion, ProviderRouteId};
+    ratahq_identity::ProviderRouteConfig {
+        route: ProviderRouteId::new(route).unwrap(),
+        application: consumer_application(),
+        issuer: "https://issuer.example".to_owned(),
+        client_id: "client-1".to_owned(),
+        redirect_uri: "https://app.example/me/callback".to_owned(),
+        authorization_endpoint: "https://issuer.example/authorize".to_owned(),
+        token_endpoint: "https://issuer.example/token".to_owned(),
+        namespace_scope_kind: NamespaceScopeKind::Application,
+        namespace_version: NamespaceVersion::new("v1").unwrap(),
+        keys: vec![ratahq_identity::PinnedKey::Okp {
+            kid: "login-key".to_owned(),
+            crv: "Ed25519".to_owned(),
+            x: base64url(signing_key(LOGIN_SEED).verifying_key().as_bytes()),
+        }],
+        key_source: None,
+        token_endpoint_auth_method: Default::default(),
+    }
+}
+
+/// `who` signs up through the RataHQ-level route. Returns the sign-in.
+fn sign_up(
+    owner: &mut RataHqService,
+    who: &str,
+    sub: &str,
+) -> Result<ratahq_identity::domain::BindingId, ServiceError> {
+    let grant = |role| owner.bootstrap.grant(role, test_actor());
+    let provisioner = grant(IdentityActorRole::IdentityProvisioner)?;
+    let policy = grant(IdentityActorRole::ConstitutionalPolicyAuthority)?;
+    let adjudicator = grant(IdentityActorRole::IdentityAdjudicator)?;
+    let subject = SubjectId::new(who).unwrap();
+    let login = login(owner.identity(), sub);
+    let identity = owner.touch_identity();
+    let signed_up = identity.create_or_bind_from_login(
+        login,
+        NOW,
+        ratahq_identity::CreationRoute::Oauth,
+        ratahq_identity::CeremonyBranch::CreateProvisionalPerson {
+            subject: subject.clone(),
+            participation_epoch: ratahq_identity::domain::ParticipationEpochId::new(format!(
+                "epoch-{who}"
+            ))
+            .unwrap(),
+        },
+    )?;
+    identity.activate_participation_epoch(&policy, &subject)?;
+    identity.canonicalize_person(&adjudicator, &subject, "duplicate-review-complete")?;
+    identity.transition_membership(
+        &provisioner,
+        &signed_up.membership.unwrap(),
+        ratahq_identity::MembershipTransition::Activate,
+        "provisioning-activated",
+    )?;
+    Ok(signed_up.binding.unwrap())
+}
+
+/// Alice and Bob as in [`merge_ready`], each signed up through a RataHQ-level route. Two
+/// memberships are declared in further applications, for them to claim. Returns bob's sign-in.
+async fn signed_up_ready<S: ratahq_store::Store>(
+    service: &mut PersistedService<S>,
+    first: &str,
+) -> ratahq_identity::domain::BindingId {
+    let moved = service
+        .commit(|owner| {
+            let tenant = ratahq_identity::domain::TenantId::new("tenant-management").unwrap();
+            let operator = owner.bootstrap.grant(
+                IdentityActorRole::ConstitutionalPolicyAuthority,
+                test_actor(),
+            )?;
+            let administrator = owner
+                .bootstrap
+                .grant(IdentityActorRole::TenantAdministrator, test_actor())?;
+            let identity = owner.touch_identity();
+            identity.register_application(
+                &administrator,
+                consumer_application(),
+                tenant.clone(),
+            )?;
+            identity.register_ratahq_core_provider_route(
+                &operator,
+                &tenant,
+                login_route(LOGIN_ROUTE),
+            )?;
+            identity.register_provider_route(&operator, &tenant, login_route(INVITED_ROUTE))?;
+            for (index, declared) in DECLARED.into_iter().enumerate() {
+                let application = ratahq_identity::domain::ApplicationId::new(declared).unwrap();
+                let enrolment = owner.bootstrap.grant_enrolment(
+                    tenant.clone(),
+                    application.clone(),
+                    test_actor(),
+                    ratahq_identity::EnrolmentOrigin::Workload,
+                );
+                let identity = owner.touch_identity();
+                identity.register_application(&administrator, application, tenant.clone())?;
+                identity.enrol_application_account(
+                    &enrolment,
+                    ratahq_identity::domain::ApplicationUserId::new("declared").unwrap(),
+                    SubjectId::new(format!("enr-{index:032x}")).unwrap(),
+                    ratahq_identity::domain::ParticipationEpochId::new(format!(
+                        "epoch-declared-{index}"
+                    ))
+                    .unwrap(),
+                )?;
+            }
+            sign_up(owner, "alice", "sub-alice")?;
+            sign_up(owner, "bob", "sub-bob")
+        })
+        .await
+        .unwrap();
+    open_bobs_case(service, first).await;
+    moved
+}
+
+const DECLARED: [&str; 2] = ["application-declared-one", "application-declared-two"];
+
+fn test_actor() -> ratahq_identity::domain::ActorRef {
+    ratahq_identity::domain::ActorRef::new("test-operator").unwrap()
+}
+
+/// Invite somebody to alice's membership, who redeems it.
+fn invite(owner: &mut RataHqService) -> Result<ratahq_identity::domain::BindingId, ServiceError> {
+    let provisioner = owner
+        .bootstrap
+        .grant(IdentityActorRole::IdentityProvisioner, test_actor())?;
+    let membership = owner
+        .identity()
+        .pair_reserving_membership(&SubjectId::new("alice").unwrap(), &consumer_application())
+        .unwrap()
+        .membership_id
+        .clone();
+    let secret = ratahq_identity::InvitationSecret::from_csprng_bytes([1; 32]);
+    let login = login(owner.identity(), INVITED);
+    let identity = owner.touch_identity();
+    identity.issue_invitation(&provisioner, &membership, &secret, NOW)?;
+    Ok(identity
+        .redeem_invitation(&secret.expose_once(), login, NOW)?
+        .binding)
+}
+
+/// Whoever signs in with `sub` claims the membership declared in `application`.
+fn claim(
+    owner: &mut RataHqService,
+    sub: &str,
+    application: &str,
+    now: u64,
+) -> Result<ratahq_identity::domain::MembershipId, ServiceError> {
+    let cap = signed_in(owner.identity(), sub)?;
+    let index = DECLARED
+        .iter()
+        .position(|declared| *declared == application)
+        .unwrap();
+    let declared = owner
+        .identity()
+        .pair_reserving_membership(
+            &SubjectId::new(format!("enr-{index:032x}")).unwrap(),
+            &ratahq_identity::domain::ApplicationId::new(application).unwrap(),
+        )
+        .unwrap()
+        .membership_id
+        .clone();
+    owner.subject_claim_membership(&cap, &declared, "ceremony-001", now)?;
+    Ok(declared)
+}
+
+fn recovery_codes(seed: u8) -> ratahq_identity::recovery::RecoveryCodeMaterial {
+    ratahq_identity::recovery::RecoveryCodeMaterial::from_csprng_bytes(
+        (0..10).map(|index| [seed + index; 32]).collect(),
+    )
+    .unwrap()
+}
+
+/// Bob is merged into alice by mistake with his sign-in `moved`, under dual control.
+async fn merge_moving<S: ratahq_store::Store>(
+    service: &mut PersistedService<S>,
+    first: &str,
+    second: &str,
+    moved: &ratahq_identity::domain::BindingId,
+) -> ratahq_identity::MergeRecord {
+    let merge = service
+        .propose_identity_merge(
+            first,
+            ProposeMergeCommand {
+                rebind: vec![moved.to_string()],
+                ..propose_merge("merge-moved")
+            },
+            NOW,
+        )
+        .await
+        .unwrap()
+        .result
+        .0
+        .proposal
+        .proposal_id;
+    service
+        .approve_identity_proposal(
+            second,
+            decide("approve-moved", "merge", &merge, ProposalDecision::Approve),
+            NOW,
+        )
+        .await
+        .unwrap()
+        .result
+        .0
+        .merge_record
+        .unwrap()
+}
+
+/// Split that merge again under dual control: each relation back to its recorded origin.
+async fn split_moved<S: ratahq_store::Store>(
+    service: &mut PersistedService<S>,
+    first: &str,
+    second: &str,
+    record: &ratahq_identity::MergeRecord,
+) {
+    let split = service
+        .propose_identity_split(
+            second,
+            ProposeSplitCommand {
+                idempotency_key: key("split-moved"),
+                created_at_unix_seconds: NOW,
+                case: "case-7s1".to_owned(),
+                merge_case: "case-7m1".to_owned(),
+                assignments: record
+                    .memberships
+                    .iter()
+                    .map(|merged| {
+                        let subject = merged.origin_subject.clone();
+                        let assignment = if subject.as_str() == "alice" {
+                            SplitAssignment::RemainsWith { subject }
+                        } else {
+                            SplitAssignment::AssignTo { subject }
+                        };
+                        (merged.origin_membership.to_string(), assignment)
+                    })
+                    .collect(),
+                reason_class: "erroneous-merge".to_owned(),
+                operator_principal: String::new(),
+            },
+            NOW,
+        )
+        .await
+        .unwrap()
+        .result
+        .0
+        .proposal
+        .proposal_id;
+    service
+        .approve_identity_proposal(
+            first,
+            decide(
+                "approve-split-moved",
+                "split",
+                &split,
+                ProposalDecision::Approve,
+            ),
+            NOW,
+        )
+        .await
+        .unwrap();
+}
+
+async fn link_through<S: ratahq_store::Store>(
+    service: &mut PersistedService<S>,
+    from: &str,
+    to: &str,
+) -> ratahq_identity::domain::BindingId {
+    service
+        .commit(|owner| {
+            let cap = stepped_up(owner.identity(), from, ratahq_identity::StepUpAction::Link)?;
+            let login = login(owner.identity(), to);
+            Ok(owner.subject_link_binding(&cap, login, NOW)?)
+        })
+        .await
+        .unwrap()
+}
+
+/// Bob is merged into alice by mistake with his sign-in moved. There he links another sign-in,
+/// enrols codes, claims a membership and grants a read, and somebody redeems an invitation. The
+/// split ends all of it and keeps what alice linked, each side of a restart. Nothing else would
+/// end it: the split is refused on no other ground, unless he also begins a recovery. Where the
+/// database is a copy from before the split, the removals list ends the same.
+async fn split_ends_moved_access<S: ratahq_store::Store + Clone + 'static>(
+    store: S,
+    recovery: bool,
+    listed: bool,
+) {
+    use crate::owner_grants::{
+        OwnerPresentationGrantQuery, StoredGrantIdentityBinding, StoredOwnerPresentationGrant,
+    };
+    use ratahq_identity::{BindingState, MembershipState, StepUpAction, SubjectSessionClass};
+
+    let mut service = two_adjudicators(store.clone()).await;
+    let first = token(&mut service, FIRST).await;
+    let second = token(&mut service, SECOND).await;
+    let moved = signed_up_ready(&mut service, &first).await;
+    let record = merge_moving(&mut service, &first, &second, &moved).await;
+    // The register's own bookkeeping never reaches the response.
+    assert!(
+        serde_json::to_value(&record)
+            .unwrap()
+            .get("bindings_since")
+            .is_none()
+    );
+
+    let own = link_through(&mut service, "sub-alice", "sub-alice-second").await;
+    let added = link_through(&mut service, "sub-bob", "sub-bob-second").await;
+    let codes = recovery_codes(0);
+    let (redeemed, claimed) = service
+        .commit(|owner| {
+            let cap = stepped_up(
+                owner.identity(),
+                "sub-bob-second",
+                StepUpAction::RecoveryCodes,
+            )?;
+            owner.subject_enroll_recovery_codes(&cap, &codes, NOW)?;
+            let redeemed = invite(owner)?;
+            let claimed = claim(owner, "sub-bob-second", DECLARED[0], NOW)?;
+            let membership = owner
+                .identity()
+                .membership(cap.membership().unwrap())
+                .unwrap()
+                .clone();
+            owner.owner_grants_mut().insert_owner_presentation_grant(
+                StoredOwnerPresentationGrant {
+                    grant_id: key("grant-moved"),
+                    tenant_id: membership.tenant.to_string(),
+                    application_id: membership.application.to_string(),
+                    subject: membership.handle.as_str().to_owned(),
+                    purpose: crate::consumer::ContributionPurpose::LivingRecord,
+                    recipient: "recipient".to_owned(),
+                    period_start: NOW - 100,
+                    period_end: NOW + 100,
+                    registered_at_unix_seconds: NOW,
+                    identity: StoredGrantIdentityBinding {
+                        membership_epoch: membership.membership_epoch,
+                        binding_epoch: membership.binding_epoch,
+                    },
+                },
+                0,
+            )?;
+            Ok((redeemed, claimed))
+        })
+        .await
+        .unwrap();
+    let granted = |service: &PersistedService<S>| {
+        let owner = service.service();
+        let membership = owner
+            .identity()
+            .pair_reserving_membership(&SubjectId::new("alice").unwrap(), &consumer_application())
+            .unwrap();
+        owner
+            .core
+            .owner_grants()
+            .matches_owner_presentation_grant(OwnerPresentationGrantQuery {
+                tenant_id: membership.tenant.as_str(),
+                application_id: membership.application.as_str(),
+                subject: membership.handle.as_str(),
+                grant_id: &key("grant-moved"),
+                purpose: crate::consumer::ContributionPurpose::LivingRecord,
+                recipient: "recipient",
+                period: (NOW, NOW),
+                membership_epoch: membership.membership_epoch,
+                binding_epoch: membership.binding_epoch,
+            })
+    };
+    let shown = codes.expose_once();
+    let open = |service: &PersistedService<S>| {
+        let identity = service.service().identity();
+        [
+            signed_in(identity, "sub-bob").is_ok(),
+            signed_in(identity, "sub-bob-second").is_ok(),
+            identity.binding(&added).unwrap().state == BindingState::Active,
+            signed_in(identity, INVITED).is_ok(),
+            identity.binding(&redeemed).unwrap().state == BindingState::Active,
+            identity.membership(&claimed).unwrap().state == MembershipState::Active,
+            granted(service),
+        ]
+    };
+    let codes_open = |service: &PersistedService<S>| {
+        service
+            .service()
+            .identity()
+            .recovery_code_membership(&shown[0])
+            .is_some()
+    };
+    assert_eq!(open(&service), [true; 7]);
+    assert!(codes_open(&service));
+    if recovery {
+        service
+            .begin_subject_recovery(CONSUMER_APPLICATION, &shown[0], None, NOW)
+            .await
+            .unwrap();
+    }
+    let session = service
+        .complete_subject_login(
+            CONSUMER_APPLICATION,
+            LOGIN_ROUTE,
+            &id_token("sub-bob-second"),
+            LOGIN_NONCE,
+            None,
+            NOW,
+        )
+        .await
+        .unwrap()
+        .handle;
+    drop(service);
+
+    let mut service = two_adjudicators(store.clone()).await;
+    service
+        .read_authority()
+        .subject_session(&session, NOW)
+        .await
+        .unwrap();
+    assert_eq!(open(&service), [true; 7]);
+    assert_eq!(codes_open(&service), !recovery);
+    if listed {
+        let list = std::env::temp_dir().join(format!(
+            "ratahq-listed-access-{}-{}",
+            std::process::id(),
+            ENTROPY.fetch_add(1, Ordering::Relaxed)
+        ));
+        service.create_removals(&list).unwrap();
+        let (target, _) = crate::removals::RemovalsList::open(
+            &list,
+            &config().operator,
+            service.service().core.custody(),
+        )
+        .unwrap();
+        let merge = service
+            .service()
+            .identity()
+            .merge_record(&record.case)
+            .unwrap();
+        let entry = crate::removals::Removal::Split {
+            merge: target.merge_tag(merge),
+        };
+        std::sync::Arc::new(target).append(entry).await.unwrap();
+        let settled = service.settle_removals(&list).await.unwrap();
+        assert_eq!(settled.splits_pending, 1);
+        assert_eq!(open(&service), [false; 7]);
+        assert!(!codes_open(&service));
+        std::fs::remove_file(list).unwrap();
+    }
+    let first = token(&mut service, FIRST).await;
+    let second = token(&mut service, SECOND).await;
+    split_moved(&mut service, &first, &second, &record).await;
+    assert_eq!(open(&service), [false; 7]);
+    assert!(!codes_open(&service));
+    drop(service);
+
+    let service = two_adjudicators(store).await;
+    assert_eq!(open(&service), [false; 7]);
+    assert!(!codes_open(&service));
+    let identity = service.service().identity();
+    assert_eq!(identity.binding(&own).unwrap().state, BindingState::Active);
+    for kept in ["sub-alice", "sub-alice-second"] {
+        assert_eq!(
+            signed_in(identity, kept).unwrap().class(),
+            SubjectSessionClass::Ordinary
+        );
+    }
+    assert!(
+        service
+            .read_authority()
+            .subject_session(&session, NOW)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn a_split_proposal_names_who_it_gives_no_account_back() {
+    let mut service = two_adjudicators(InMemoryStore::new()).await;
+    let first = token(&mut service, FIRST).await;
+    let second = token(&mut service, SECOND).await;
+    let moved = signed_up_ready(&mut service, &first).await;
+    let record = merge_moving(&mut service, &first, &second, &moved).await;
+    let split = |label: &str, case: &str| ProposeSplitCommand {
+        idempotency_key: key(label),
+        created_at_unix_seconds: NOW,
+        case: case.to_owned(),
+        merge_case: "case-7m1".to_owned(),
+        assignments: record
+            .memberships
+            .iter()
+            .map(|merged| {
+                (
+                    merged.origin_membership.to_string(),
+                    SplitAssignment::Ambiguous,
+                )
+            })
+            .collect(),
+        reason_class: "erroneous-merge".to_owned(),
+        operator_principal: String::new(),
+    };
+    let bob = SubjectId::new("bob").unwrap();
+
+    // The proposer in the answer to filing it, the approver on reading it and in the answer to
+    // approving it.
+    let filed = service
+        .propose_identity_split(&first, split("split-ambiguous", "case-7s1"), NOW)
+        .await
+        .unwrap()
+        .result
+        .0
+        .proposal;
+    let read = service
+        .read_authority()
+        .identity_proposal(&second, "split", &filed.proposal_id, NOW)
+        .unwrap();
+    assert_eq!(read, filed);
+    let approved = service
+        .approve_identity_proposal(
+            &second,
+            decide(
+                "approve-ambiguous",
+                "split",
+                &filed.proposal_id,
+                ProposalDecision::Approve,
+            ),
+            NOW,
+        )
+        .await
+        .unwrap()
+        .result
+        .0
+        .proposal;
+    for view in [&filed, &approved] {
+        assert_eq!(view.not_restored.as_ref(), Some(&bob));
+        assert!(view.left_without_sign_in.is_empty());
+    }
+
+    // As it says: he has no account, and the merge cannot be split again.
+    let identity = service.service().identity();
+    assert!(matches!(
+        identity.person(&bob).unwrap().disposition(),
+        ratahq_identity::PersonDisposition::Superseded { .. }
+    ));
+    assert_eq!(
+        refusal_code(
+            service
+                .propose_identity_split(&first, split("split-again", "case-7s2"), NOW)
+                .await
+                .unwrap_err()
+        ),
+        "identity-transition-refused"
+    );
+}
+
+#[tokio::test]
+async fn only_two_adjudicators_can_merge_a_separated_person_again() {
+    let mut service = two_adjudicators(InMemoryStore::new()).await;
+    let first = token(&mut service, FIRST).await;
+    let second = token(&mut service, SECOND).await;
+    let moved = signed_up_ready(&mut service, &first).await;
+    let record = merge_moving(&mut service, &first, &second, &moved).await;
+    split_moved(&mut service, &first, &second, &record).await;
+    let bob = SubjectId::new("bob").unwrap();
+    let person = |service: &PersistedService<InMemoryStore>| {
+        service.service().identity().person(&bob).unwrap().clone()
+    };
+    let superseded = |service: &PersistedService<InMemoryStore>| {
+        matches!(
+            person(service).disposition(),
+            ratahq_identity::PersonDisposition::Superseded { .. }
+        )
+    };
+
+    open_bobs_case_as(&mut service, &first, "case-7m2").await;
+    let merge = |label: &str| ProposeMergeCommand {
+        case: "case-7m2".to_owned(),
+        ..propose_merge(label)
+    };
+    // Nobody but an adjudicator files it, and the one who filed it cannot approve it.
+    let manager = token(
+        &mut service,
+        (MANAGEMENT_CLIENT, MANAGEMENT_KEY, MANAGEMENT_SEED),
+    )
+    .await;
+    assert!(matches!(
+        service
+            .propose_identity_merge(&manager, merge("again-manager"), NOW)
+            .await
+            .unwrap_err(),
+        ServiceError::ClientAuth(ClientAuthError::InsufficientScope)
+    ));
+    let before = person(&service);
+    let id = service
+        .propose_identity_merge(&first, merge("again-file"), NOW)
+        .await
+        .unwrap()
+        .result
+        .0
+        .proposal
+        .proposal_id;
+    let approve = |label: &str| decide(label, "merge", &id, ProposalDecision::Approve);
+    assert_eq!(
+        refusal_code(
+            service
+                .approve_identity_proposal(&first, approve("again-self"), NOW)
+                .await
+                .unwrap_err()
+        ),
+        "identity-proposal-self-approval"
+    );
+    assert_eq!(person(&service), before);
+    assert!(!superseded(&service));
+    service
+        .approve_identity_proposal(&second, approve("again-second"), NOW)
+        .await
+        .unwrap();
+    assert!(superseded(&service));
+}
+
+/// An earlier version settled a listed split: it ended the moved sign-in alone. The next start
+/// ends the rest, and a later one nothing that alice has added since.
+async fn an_upgrade_completes_a_listed_split<S: ratahq_store::Store + Clone + 'static>(store: S) {
+    use ratahq_identity::{BindingState, MembershipState, StepUpAction};
+
+    let mut service = two_adjudicators(store.clone()).await;
+    let first = token(&mut service, FIRST).await;
+    let second = token(&mut service, SECOND).await;
+    let moved = signed_up_ready(&mut service, &first).await;
+    let record = merge_moving(&mut service, &first, &second, &moved).await;
+    let added = link_through(&mut service, "sub-bob", "sub-bob-second").await;
+    let codes = recovery_codes(0);
+    let (redeemed, claimed) = service
+        .commit(|owner| {
+            let cap = stepped_up(
+                owner.identity(),
+                "sub-bob-second",
+                StepUpAction::RecoveryCodes,
+            )?;
+            owner.subject_enroll_recovery_codes(&cap, &codes, NOW)?;
+            let redeemed = invite(owner)?;
+            let claimed = claim(owner, "sub-bob-second", DECLARED[0], NOW)?;
+            let actor = owner.bootstrap.grant(
+                IdentityActorRole::ConstitutionalPolicyAuthority,
+                test_actor(),
+            )?;
+            let identity = owner.touch_identity();
+            identity.test_forget_added_through();
+            identity.test_end_moved_sign_ins_only(&actor, &record.case)?;
+            Ok((redeemed, claimed))
+        })
+        .await
+        .unwrap();
+    let list = std::env::temp_dir().join(format!(
+        "ratahq-listed-upgrade-{}-{}",
+        std::process::id(),
+        ENTROPY.fetch_add(1, Ordering::Relaxed)
+    ));
+    service.create_removals(&list).unwrap();
+    let (target, _) = crate::removals::RemovalsList::open(
+        &list,
+        &config().operator,
+        service.service().core.custody(),
+    )
+    .unwrap();
+    let merge = target.merge_tag(
+        service
+            .service()
+            .identity()
+            .merge_record(&record.case)
+            .unwrap(),
+    );
+    std::sync::Arc::new(target)
+        .append(crate::removals::Removal::Split { merge })
+        .await
+        .unwrap();
+    let shown = codes.expose_once();
+    let open = |service: &PersistedService<S>| {
+        let identity = service.service().identity();
+        [
+            identity.binding(&added).unwrap().state == BindingState::Active,
+            identity.binding(&redeemed).unwrap().state == BindingState::Active,
+            identity.membership(&claimed).unwrap().state == MembershipState::Active,
+            identity.recovery_code_membership(&shown[0]).is_some(),
+        ]
+    };
+    assert!(signed_in(service.service().identity(), "sub-bob").is_err());
+    assert_eq!(open(&service), [true; 4]);
+    drop(service);
+
+    let mut service = two_adjudicators(store.clone()).await;
+    assert_eq!(
+        service.settle_removals(&list).await.unwrap().splits_pending,
+        1
+    );
+    assert_eq!(open(&service), [false; 4]);
+
+    // Alice is back on her own: a second sign-in, codes, a claim and an invitation.
+    let own = link_through(&mut service, "sub-alice", "sub-alice-second").await;
+    let codes = recovery_codes(100);
+    let (invited, kept) = service
+        .commit(|owner| {
+            let cap = stepped_up(owner.identity(), "sub-alice", StepUpAction::RecoveryCodes)?;
+            owner.subject_enroll_recovery_codes(&cap, &codes, NOW)?;
+            Ok((invite(owner)?, claim(owner, "sub-alice", DECLARED[1], NOW)?))
+        })
+        .await
+        .unwrap();
+    let shown = codes.expose_once();
+    let journal = service.service().identity().events().len();
+    drop(service);
+    for _ in 0..2 {
+        let mut service = two_adjudicators(store.clone()).await;
+        assert_eq!(
+            service.settle_removals(&list).await.unwrap().splits_pending,
+            1
+        );
+        assert_eq!(open(&service), [false; 4]);
+        let identity = service.service().identity();
+        assert_eq!(identity.events().len(), journal);
+        for binding in [&own, &invited] {
+            assert_eq!(
+                identity.binding(binding).unwrap().state,
+                BindingState::Active
+            );
+        }
+        assert_eq!(
+            identity.membership(&kept).unwrap().state,
+            MembershipState::Active
+        );
+        assert!(identity.recovery_code_membership(&shown[0]).is_some());
+    }
+    std::fs::remove_file(list).unwrap();
+}
+
+/// The rows of an earlier version, which recorded none of this, are split after a restart. The
+/// approved proposal alone tells when the merge was.
+async fn split_dates_an_old_merge<S: ratahq_store::Store + Clone>(store: S) {
+    use ratahq_identity::{BindingState, MembershipState, StepUpAction};
+
+    let mut service = two_adjudicators(store.clone()).await;
+    let first = token(&mut service, FIRST).await;
+    let second = token(&mut service, SECOND).await;
+    let moved = signed_up_ready(&mut service, &first).await;
+    // Alice's own, from before the merge.
+    let codes = recovery_codes(0);
+    let own = link_through(&mut service, "sub-alice", "sub-alice-second").await;
+    let kept = service
+        .commit(|owner| {
+            let cap = stepped_up(owner.identity(), "sub-alice", StepUpAction::RecoveryCodes)?;
+            owner.subject_enroll_recovery_codes(&cap, &codes, NOW - 1)?;
+            claim(owner, "sub-alice", DECLARED[0], NOW - 1)
+        })
+        .await
+        .unwrap();
+    let record = merge_moving(&mut service, &first, &second, &moved).await;
+    let added = link_through(&mut service, "sub-bob", "sub-bob-second").await;
+    let ended = service
+        .commit(|owner| {
+            let ended = claim(owner, "sub-bob-second", DECLARED[1], NOW)?;
+            owner.touch_identity().test_forget_added_through();
+            Ok(ended)
+        })
+        .await
+        .unwrap();
+    drop(service);
+
+    let mut service = two_adjudicators(store.clone()).await;
+    let first = token(&mut service, FIRST).await;
+    let second = token(&mut service, SECOND).await;
+    split_moved(&mut service, &first, &second, &record).await;
+    drop(service);
+
+    let service = two_adjudicators(store).await;
+    let identity = service.service().identity();
+    let state = |membership| identity.membership(membership).unwrap().state;
+    assert_eq!(state(&kept), MembershipState::Active);
+    assert_eq!(state(&ended), MembershipState::Suspended);
+    assert_eq!(identity.binding(&own).unwrap().state, BindingState::Active);
+    assert_eq!(
+        identity.binding(&added).unwrap().state,
+        BindingState::Revoked
+    );
+    assert!(
+        identity
+            .recovery_code_membership(&codes.expose_once()[0])
+            .is_some()
+    );
+    assert!(signed_in(identity, "sub-bob").is_err());
+}
+
+#[tokio::test]
+async fn a_split_dates_an_old_merge_by_its_approved_proposal() {
+    split_dates_an_old_merge(InMemoryStore::new()).await;
+}
+
+#[tokio::test]
+async fn a_start_completes_a_listed_split_an_earlier_version_settled() {
+    an_upgrade_completes_a_listed_split(InMemoryStore::new()).await;
+}
+
+#[tokio::test]
+async fn a_split_ends_access_added_through_a_moved_sign_in() {
+    for recovery in [false, true] {
+        for listed in [false, true] {
+            split_ends_moved_access(InMemoryStore::new(), recovery, listed).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_split_ends_moved_access_across_a_postgres_restart() {
+    // postgres-gate.sh runs this by name with a database and refuses the skip below.
+    let Ok(url) = std::env::var("RATAHQ_TEST_DATABASE_URL") else {
+        assert!(
+            std::env::var_os("RATAHQ_REQUIRE_POSTGRES").is_none(),
+            "RATAHQ_REQUIRE_POSTGRES is set without RATAHQ_TEST_DATABASE_URL"
+        );
+        eprintln!("skipped: RATAHQ_TEST_DATABASE_URL unset");
+        return;
+    };
+    let admin = sqlx::PgPool::connect(&url).await.unwrap();
+    for name in ["split", "split_listed", "split_upgrade", "split_old"] {
+        let schema = format!("{name}_{}", std::process::id());
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+            .execute(&admin)
+            .await
+            .unwrap();
+        let options = url
+            .parse::<sqlx::postgres::PgConnectOptions>()
+            .unwrap()
+            .options([("search_path", schema.as_str())]);
+        let store = ratahq_store_postgres::PostgresStore::connect_with_options(options)
+            .await
+            .unwrap();
+        if name == "split_old" {
+            split_dates_an_old_merge(store).await;
+        } else if name == "split_upgrade" {
+            an_upgrade_completes_a_listed_split(store).await;
+        } else {
+            split_ends_moved_access(store, false, name == "split_listed").await;
+        }
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+            .execute(&admin)
+            .await
+            .unwrap();
     }
 }

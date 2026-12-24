@@ -207,7 +207,7 @@ export function createStandInApi(contract, meStatic) {
     getIdentityPersonState: () => contract.fixture("identity-person-state-response"),
     completeIdentityRecovery: () => contract.fixture("identity-adjudication-operation-response"),
     getMergeProposal: () => contract.fixture("identity-proposal-response"),
-    getSplitProposal: () => contract.fixture("identity-proposal-response"),
+    getSplitProposal: () => contract.fixture("identity-proposal-response-split"),
     approveMergeProposal: proposalDecision,
     refuseMergeProposal: proposalDecision,
     approveSplitProposal: proposalDecision,

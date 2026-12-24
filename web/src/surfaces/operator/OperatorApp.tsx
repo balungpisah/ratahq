@@ -81,6 +81,15 @@ export interface GovernanceGate {
   auto_apply_permitted: boolean;
 }
 
+/** The parts of an identity proposal this page acts on; it shows the whole answer. */
+interface IdentityProposal {
+  proposal_id?: string;
+  payload_digest?: string;
+  left_without_sign_in?: string[];
+  not_restored?: string;
+  payload?: { payload?: { assignments?: Record<string, { assignment?: string }> } };
+}
+
 export interface ShadowDiffReport {
   schema_version: string;
   proposal_id: string;
@@ -239,7 +248,7 @@ export function OperatorApp() {
   const [proposalId, setProposalId] = useState("");
   const [proposalKind, setProposalKind] = useState<"merge" | "split">("merge");
   const [reasonClass, setReasonClass] = useState("");
-  const [proposalResult, setProposalResult] = useState<unknown>(null);
+  const [proposalResult, setProposalResult] = useState<IdentityProposal | null>(null);
   const [expectedDigest, setExpectedDigest] = useState("");
   const [identityOutput, setIdentityOutput] = useState<unknown>(null);
 
@@ -499,22 +508,44 @@ export function OperatorApp() {
 
   const handleReadProposal = async () => {
     forgetProposal();
-    const res = await opGet<{ payload_digest?: string }>(proposalPath);
+    const res = await opGet<IdentityProposal>(proposalPath);
     // Another proposal may have been named while this one was being read.
     if (!res || namedProposal.current !== proposalPath) return;
     setProposalResult(res);
     setExpectedDigest(res.payload_digest ?? "");
   };
 
+  // Only what was read and is still shown can be approved, so nobody misses its warning.
+  const proposalShown =
+    proposalResult !== null &&
+    proposalResult.proposal_id === proposalId.trim() &&
+    proposalResult.payload_digest === expectedDigest.trim() &&
+    PAYLOAD_DIGEST.test(expectedDigest.trim());
+  const ambiguous = Object.entries(proposalResult?.payload?.payload?.assignments ?? {})
+    .filter(([, { assignment }]) => assignment === "ambiguous")
+    .map(([membership]) => membership);
+  const approvalHint = !proposalShown
+    ? "Not available yet: read the proposal first. After a change to its type, ID or digest, read it again."
+    : !reasonClass.trim()
+      ? "Not available yet: enter a reason class."
+      : "The proposal shown above can be approved.";
+
   const proposalRequest =
     (decision: "approve" | "refuse"): PrepareRequest =>
     () => {
       const digest = expectedDigest.trim();
-      if (decision === "approve" && !PAYLOAD_DIGEST.test(digest)) {
-        return cannotSend("Read the proposal first: approving needs its payload digest.");
+      if (decision === "approve" && !proposalShown) {
+        return cannotSend("Read the proposal first: only the proposal shown can be approved.");
       }
+      const separated = proposalResult?.left_without_sign_in ?? [];
+      const notice = [
+        separated.length > 0 && `, leaving ${separated.join(", ")} without any sign-in`,
+        proposalResult?.not_restored &&
+          `, giving ${proposalResult.not_restored} no account back for good`,
+        ambiguous.length > 0 && `, leaving the owner of ${ambiguous.join(", ")} undecided`,
+      ];
       return operatorRequest(
-        `${decision === "approve" ? "Approves" : "Refuses"} ${proposalKind} proposal ${named(proposalId.trim())}`,
+        `${decision === "approve" ? "Approves" : "Refuses"} ${proposalKind} proposal ${named(proposalId.trim())}${decision === "approve" ? notice.filter(Boolean).join("") : ""}`,
         `${proposalPath}/${decision}`,
         {
           reason_class: reasonClass.trim(),
@@ -1080,23 +1111,50 @@ export function OperatorApp() {
                     Read proposal
                   </Button>
                   {proposalResult ? <pre>{JSON.stringify(proposalResult, null, 2)}</pre> : null}
+                  {proposalResult?.left_without_sign_in?.length ? (
+                    <Notice tone="warn" role="status">
+                      <strong>This split leaves people without any sign-in:</strong>{" "}
+                      <code>{proposalResult.left_without_sign_in.join(", ")}</code>. There is no way
+                      yet to give one back.
+                    </Notice>
+                  ) : null}
+                  {proposalResult?.not_restored ? (
+                    <Notice tone="danger" role="status">
+                      <strong>This person does not get their account back:</strong>{" "}
+                      <code>{proposalResult.not_restored}</code>. This merge cannot be undone again.
+                    </Notice>
+                  ) : null}
+                  {ambiguous.length > 0 ? (
+                    <Notice tone="warn" role="status">
+                      <strong>Memberships marked ambiguous:</strong>{" "}
+                      <code>{ambiguous.join(", ")}</code>. Each one, or the one the merge made from
+                      it, is suspended if it is still open, and its sign-ins are held. After a
+                      restore, one that nobody knows who left is closed instead.
+                    </Notice>
+                  ) : null}
                   <Field>
                     <FieldLabel>Expected payload digest</FieldLabel>
-                    <Input value={expectedDigest} onValueChange={setExpectedDigest} />
+                    <Input
+                      value={expectedDigest}
+                      onValueChange={(v) => {
+                        setProposalResult(null);
+                        setExpectedDigest(v);
+                      }}
+                    />
                     <FieldDescription>
-                      Required to approve. Filled in from the proposal you read.
+                      Filled in from the proposal you read. After a change, read the proposal again.
                     </FieldDescription>
                   </Field>
+                  <p id="approval-hint" className="card-subtitle" role="status">
+                    {approvalHint}
+                  </p>
                   <div className="row">
                     <Button
                       size="sm"
                       variant="primary"
-                      disabled={
-                        busy ||
-                        !proposalId.trim() ||
-                        !reasonClass.trim() ||
-                        !PAYLOAD_DIGEST.test(expectedDigest.trim())
-                      }
+                      focusableWhenDisabled
+                      aria-describedby="approval-hint"
+                      disabled={busy || !proposalShown || !reasonClass.trim()}
                       request={proposalRequest("approve")}
                     >
                       Approve proposal

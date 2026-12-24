@@ -362,7 +362,9 @@ operator role, or one that reuses the process credential's client id or key.
   person id).
 - `POST /operator/identity/persons/{subject}/recovery/complete`
   `{reason_class, created_at_unix_seconds, idempotency_key}`.
-- `GET /operator/identity/{merge,split}-proposals/{proposal_id}`.
+- `GET /operator/identity/{merge,split}-proposals/{proposal_id}`. The console warns above the
+  decision when a split would leave people without any sign-in (`left_without_sign_in`), would give
+  a person no account back (`not_restored`), or marks memberships as ambiguous.
 - `POST /operator/identity/{merge,split}-proposals/{proposal_id}/{approve,refuse}`
   `{reason_class, created_at_unix_seconds, idempotency_key, expected_payload_digest?}`.
 
@@ -380,7 +382,8 @@ journaled in the operations ring under the proposal id, or `identity-person` for
 recovery. The canonical person id is never journaled, and request logs carry route templates only.
 The console page shows person state to the logged-in operator, because it is an adjudicator tool.
 Approval needs the `payload_digest` of the proposal that was read, sent as
-`expected_payload_digest`; a refusal sends it when it is known.
+`expected_payload_digest`; a refusal sends it when it is known. The page approves only the proposal
+it has read and still shows; after a change to its type, id or digest it must be read again.
 
 One console holds one adjudicator credential. Dual control (merge and split) therefore needs two
 adjudicator credentials: one files the proposal through the API, and an operator whose console

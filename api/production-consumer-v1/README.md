@@ -69,6 +69,15 @@ with a frozen payload (`sha256:` `payload_digest`); nothing changes until a **di
 currently enabled adjudicator approves it. The approval applies exactly that payload in the
 same command that journals the dual control (proposer, approver, both reasons). The proposer
 may withdraw; any other adjudicator may refuse. A proposal expires seven days after filing.
+A split proposal names in `left_without_sign_in` each person it separates again, in the answer
+to filing it, to reading it and to deciding it. Approval leaves them without any sign-in: there
+is no way yet to give one back, and no application invitation, recovery or claim does. This is a
+notice for both adjudicators, not a refusal; it is absent when a split separates nobody. When a
+split marks everything of the merged person `ambiguous`, nobody restores them: `not_restored` names
+them, they get no account back, and the merge cannot be split a second time. The exception is the
+split of a restored database where it is unknown who left: `ambiguous` separates the two people
+there, so `left_without_sign_in` names the person. A client must show both fields to the approver
+before it approves.
 A refused approval, including one the identity register refuses because a precondition
 changed, leaves the proposal pending. A proposal whose proposer was revoked after filing is
 `409 identity-proposal-closed`, even if the proposer was later rotated back in. Other refusals:

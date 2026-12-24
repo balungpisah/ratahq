@@ -132,11 +132,44 @@ pub struct IdentityProposalView {
     pub decided_by_client_id: Option<String>,
     pub decision_reason_class: Option<String>,
     pub decided_at_unix_seconds: Option<u64>,
+    /// The people a split separates again, also where an ambiguous assignment does. Its approval leaves each of them without any
+    /// sign-in, and nothing they or an application can do gives one back.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub left_without_sign_in: BTreeSet<SubjectId>,
+    /// The person a merge took in whom its split gives no account back, because it neither
+    /// assigns anything to them nor separates them. A merge is split only once, so its approval is final for them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_restored: Option<SubjectId>,
 }
 
 impl IdentityProposalView {
-    fn of(proposal: &StoredIdentityProposal, now: u64) -> Self {
+    fn of(proposal: &StoredIdentityProposal, core: &ReadCore, now: u64) -> Self {
+        let identity = core.identity();
+        let departures = core.split_departures();
         let decision = proposal.decision.as_ref();
+        let (left_without_sign_in, not_restored) = match &proposal.payload {
+            IdentityProposalPayload::Merge(_) => (BTreeSet::new(), None),
+            IdentityProposalPayload::Split(split) => {
+                let mut restored: BTreeSet<_> = split
+                    .assignments
+                    .values()
+                    .filter_map(|assignment| match assignment {
+                        SplitAssignment::AssignTo { subject } => Some(subject.clone()),
+                        SplitAssignment::RemainsWith { .. } | SplitAssignment::Ambiguous => None,
+                    })
+                    .collect();
+                let mut not_restored = None;
+                if let Some(merge) = identity.merge_record(&split.merge_case) {
+                    let departures = departures.and_then(|merges| merges.get(&merge.merge_id));
+                    if identity.split_restores_duplicate(split, merge, departures) {
+                        restored.insert(merge.duplicate.clone());
+                    } else {
+                        not_restored = Some(merge.duplicate.clone());
+                    }
+                }
+                (restored, not_restored)
+            }
+        };
         Self {
             proposal_id: proposal.proposal_id.clone(),
             kind: proposal.payload.kind().to_owned(),
@@ -151,6 +184,8 @@ impl IdentityProposalView {
             decided_by_client_id: decision.map(|decision| decision.decided_by_client_id.clone()),
             decision_reason_class: decision.map(|decision| decision.reason_class.clone()),
             decided_at_unix_seconds: decision.map(|decision| decision.decided_at_unix_seconds),
+            left_without_sign_in,
+            not_restored,
         }
     }
 }
@@ -460,7 +495,7 @@ impl ReadCore {
         self.client_authority()
             .identity_proposal(proposal_id)
             .filter(|proposal| proposal.payload.kind() == kind)
-            .map(|proposal| IdentityProposalView::of(proposal, now))
+            .map(|proposal| IdentityProposalView::of(proposal, self, now))
             .ok_or_else(unknown_proposal)
     }
 }
@@ -554,7 +589,12 @@ impl RataHqService {
                 touched.push(subject.clone());
             }
         }
+        let merged_at = self.merges_applied_at();
         for subject in &touched {
+            // The split itself ends a recovery begun through a sign-in the merge moved.
+            if subject == &merge.continuing && self.identity().split_ends_hold(merge, &merged_at) {
+                continue;
+            }
             refuse_frozen(self.identity(), subject)?;
         }
         for subject in [&merge.continuing, &merge.duplicate] {
@@ -565,6 +605,24 @@ impl RataHqService {
             }
         }
         self.check_no_open_proposal_for(&payload.case, now)
+    }
+
+    /// When each merge was applied, by its case, while its approved proposal is retained.
+    pub(crate) fn merges_applied_at(&self) -> BTreeMap<ResolutionCaseId, u64> {
+        self.core
+            .client_authority()
+            .identity_proposals()
+            .filter_map(|proposal| {
+                let IdentityProposalPayload::Merge(merge) = &proposal.payload else {
+                    return None;
+                };
+                proposal
+                    .decision
+                    .as_ref()
+                    .filter(|decision| decision.outcome == IdentityProposalOutcome::Approved)
+                    .map(|decision| (merge.case.clone(), decision.decided_at_unix_seconds))
+            })
+            .collect()
     }
 
     fn check_no_open_proposal_for(
@@ -623,7 +681,7 @@ impl RataHqService {
             expires_at_unix_seconds: now.saturating_add(IDENTITY_PROPOSAL_TTL_SECONDS),
             decision: None,
         };
-        let view = IdentityProposalView::of(&proposal, now);
+        let view = IdentityProposalView::of(&proposal, &self.core, now);
         self.client_authority_mut()
             .insert_identity_proposal(proposal, now)
             .map_err(|_| ServiceError::ConsumerRefused {
@@ -689,7 +747,6 @@ impl RataHqService {
         intent: &ConsumerOperationIntent,
         command: &DecideProposalCommand,
         now: u64,
-        departures: Option<&crate::removals::SplitDepartures>,
     ) -> Result<(IdentityProposalResult, IdentityProposalOutcome), ServiceError> {
         self.client_authority_mut().observe_service_time(now)?;
         let proposal = self
@@ -771,6 +828,8 @@ impl RataHqService {
                 }
                 let proposer = ActorRef::new(proposal.proposer_client_id.clone())
                     .map_err(ServiceError::Identity)?;
+                let merged_at = self.merges_applied_at();
+                let departures = self.core.split_departures.clone();
                 let (capability, identity) = self.identity_adjudication(&intent.workload)?;
                 identity
                     .record_dual_control_approval(
@@ -804,9 +863,9 @@ impl RataHqService {
                     IdentityProposalPayload::Split(split) => {
                         let owners = identity
                             .merge_record(&split.merge_case)
-                            .and_then(|merge| departures?.get(&merge.merge_id));
+                            .and_then(|merge| departures.as_ref()?.get(&merge.merge_id));
                         identity
-                            .split_merge_at(&capability, split, now, owners)
+                            .split_merge_at(&capability, split, now, owners, &merged_at)
                             .map_err(identity_refusal)?;
                     }
                 }
@@ -828,7 +887,7 @@ impl RataHqService {
             .core
             .client_authority()
             .identity_proposal(&proposal.proposal_id)
-            .map(|proposal| IdentityProposalView::of(proposal, now))
+            .map(|proposal| IdentityProposalView::of(proposal, &self.core, now))
             .ok_or_else(|| ServiceError::DurableStateUnreadable {
                 detail: "a decided proposal was pruned in its own command".to_owned(),
             })?;
@@ -867,12 +926,11 @@ impl RataHqService {
         &mut self,
         prepared: PreparedConsumerOperation<DecideProposalCommand>,
         now: u64,
-        departures: Option<&crate::removals::SplitDepartures>,
     ) -> Result<OperationView<IdentityProposalApprovedResult>, ServiceError> {
         let PreparedConsumerOperation {
             command, intent, ..
         } = prepared;
-        let (result, _) = self.decide_identity_proposal(&intent, &command, now, departures)?;
+        let (result, _) = self.decide_identity_proposal(&intent, &command, now)?;
         store_view(
             self,
             intent,
@@ -890,7 +948,7 @@ impl RataHqService {
         let PreparedConsumerOperation {
             command, intent, ..
         } = prepared;
-        let (result, _) = self.decide_identity_proposal(&intent, &command, now, None)?;
+        let (result, _) = self.decide_identity_proposal(&intent, &command, now)?;
         store_view(
             self,
             intent,
@@ -908,7 +966,7 @@ impl RataHqService {
         let PreparedConsumerOperation {
             command, intent, ..
         } = prepared;
-        let (result, _) = self.decide_identity_proposal(&intent, &command, now, None)?;
+        let (result, _) = self.decide_identity_proposal(&intent, &command, now)?;
         store_view(
             self,
             intent,

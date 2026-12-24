@@ -195,6 +195,8 @@ pub enum IdentityEventKind {
     },
     /// An invitation was redeemed with a fresh verified login; the binding event follows.
     InvitationRedeemed,
+    /// An outstanding invitation was withdrawn unredeemed.
+    InvitationWithdrawn,
     /// A recovery-code set was enrolled (or replaced) for the membership. Records the
     /// generation only; no code, lookup or verifier enters the journal.
     RecoveryCodesEnrolled {

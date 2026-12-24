@@ -172,6 +172,7 @@ impl<S: Store + 'static> PersistedService<S> {
                 } => erasures.push((tenant_id, transition)),
             }
         }
+        let split_departures = Arc::new(std::mem::take(&mut list.split_departures));
         let list = Arc::new(list);
         // The list proves that rebound authority ended. Only adjudicators may
         // assign the relations again, so keep reporting the case until they do.
@@ -179,7 +180,7 @@ impl<S: Store + 'static> PersistedService<S> {
         for merge in self.service.identity().standing_merges() {
             if split.contains(&list.merge_tag(merge)) {
                 settled.splits_pending += 1;
-                if !merge.rebound_access_ended {
+                if !merge.added_access_ended {
                     pending.push(merge.case.clone());
                 }
             }
@@ -274,6 +275,8 @@ impl<S: Store + 'static> PersistedService<S> {
         self.evidence.list_removals(Arc::clone(&list));
         self.health.watch_removals(Arc::clone(&list));
         self.removals = Some(list);
+        self.service.core.split_departures = Some(split_departures);
+        self.publish_read_authority();
         Ok(settled)
     }
 }
