@@ -1413,7 +1413,16 @@ mod tests {
 
     /// A person who signs up in APP_B through its RataHQ-level route.
     fn core_member(h: &mut RegisterHarness, who: &str, sub: &str) -> (MembershipId, BindingId) {
-        let login = fresh_login(h, APP_B, sub);
+        core_member_of(h, APP_B, who, sub)
+    }
+
+    fn core_member_of(
+        h: &mut RegisterHarness,
+        app: &str,
+        who: &str,
+        sub: &str,
+    ) -> (MembershipId, BindingId) {
+        let login = fresh_login(h, app, sub);
         let signed_up = h
             .create_or_bind_from_login(
                 login,
@@ -1519,12 +1528,12 @@ mod tests {
         }
     }
 
-    fn merge_into(
+    fn merge_into<'a>(
         h: &mut RegisterHarness,
         name: &str,
         continuing: &str,
         duplicate: &str,
-        moved: Option<&BindingId>,
+        moved: impl IntoIterator<Item = &'a BindingId>,
     ) {
         h.open_resolution_case(
             &adjudicator(),
@@ -1885,6 +1894,129 @@ mod tests {
                 assert_eq!(binding.state, expected);
             }
         }
+    }
+
+    #[test]
+    fn a_split_leaves_a_membership_somebody_claimed_after_it_moved_on() {
+        for recorded in [true, false] {
+            // The moved sign-in claims the membership for alice, who is merged into carol.
+            let (mut h, target) = with_declared();
+            core_member(&mut h, "alice", "sub-alice");
+            let (_, moved) = core_member(&mut h, "alias", "sub-other");
+            core_member(&mut h, "carol", "sub-carol");
+            core_member(&mut h, "dana", "sub-dana");
+            let own = h
+                .indexes
+                .bindings_of(&target)
+                .find(|id| matches!(h.binding(id).unwrap().key, BindingKey::ExternalPrincipal(_)))
+                .unwrap()
+                .clone();
+            merge_into(&mut h, "case-merge", "alice", "alias", Some(&moved));
+            claim(&mut h, "sub-other", &target, tokens::NOW);
+            let let_in = invited(&mut h, &target, 2, "sub-invited");
+            merge_into(&mut h, "case-later", "carol", "alice", [&own, &let_in]);
+            let next = |id: &BindingId| h.binding(id).unwrap().successor.clone().unwrap();
+            let (own, let_in) = (next(&own), next(&let_in));
+            let carried = h.binding(&own).unwrap().membership_id.clone();
+            h.transition_membership(
+                &provisioner(),
+                &carried,
+                MembershipTransition::Activate,
+                "provisioning-activated",
+            )
+            .unwrap();
+            let linked = link(&mut h, "sub-invited", "sub-linked");
+            claim(&mut h, "sub-dana", &carried, tokens::NOW);
+
+            let after = repair(&h, recorded);
+            let kept = after.membership(&carried).unwrap();
+            assert_eq!(kept.subject, subject("dana"));
+            assert_eq!(kept.state, MembershipState::Active);
+            let state = |id: &BindingId| after.binding(id).unwrap().state;
+            // What the mistaken merge let in before her claim still ends.
+            assert_eq!(state(&let_in), BindingState::Revoked);
+            assert_eq!(state(&linked), BindingState::Revoked);
+            // Without a record nothing tells that this one is older.
+            assert_eq!(state(&own) == BindingState::Active, recorded);
+        }
+    }
+
+    #[test]
+    fn a_split_ends_a_later_claim_made_through_a_moved_sign_in() {
+        let (mut h, _) = with_declared();
+        // A declared person of APP_B, whose membership there takes RataHQ-level sign-ins.
+        let holder = "enr-1123456789abcdef0123456789abcdef";
+        let elsewhere = application("app-three");
+        h.register_application(&registry(), elsewhere.clone(), tenant_one())
+            .unwrap();
+        let mut declare = |app: &str, who: &str| {
+            let cap = test_bootstrap().grant_enrolment(
+                tenant_one(),
+                application(app),
+                crate::domain::ActorRef::new("workload").unwrap(),
+                EnrolmentOrigin::Workload,
+            );
+            h.enrol_application_account(
+                &cap,
+                ApplicationUserId::new("declared-later").unwrap(),
+                subject(who),
+                epoch(&format!("epoch-{app}")),
+            )
+            .unwrap()
+            .membership
+            .unwrap()
+        };
+        let own = declare(APP_B, holder);
+        let target = declare("app-three", "enr-2123456789abcdef0123456789abcdef");
+        let (_, moved) = core_member(&mut h, "alias", "sub-other");
+        merge_into(&mut h, "case-merge", holder, "alias", Some(&moved));
+        claim(&mut h, "sub-other", &target, tokens::NOW);
+        // Dana takes over the membership the moved sign-in is on, so it now signs in as her.
+        h.register_application(&registry(), application("app-four"), tenant_one())
+            .unwrap();
+        h.register_ratahq_core_provider_route(
+            &policy(),
+            &tenant_one(),
+            tokens::route_config("app-four", "primary"),
+        )
+        .unwrap();
+        let (dana, _) = core_member_of(&mut h, "app-four", "dana", "sub-dana");
+        assert_eq!(h.membership(&dana).unwrap().subject, subject("dana"));
+        let cap = h
+            .login_session_capability(fresh_login(&h, "app-four", "sub-dana"), tokens::NOW)
+            .unwrap();
+        h.claim_unclaimed_membership(&cap, &own, "ceremony-002", tokens::NOW)
+            .unwrap();
+        core_member_of(&mut h, "app-four", "carol", "sub-carol");
+        merge_into(&mut h, "case-later", "carol", holder, []);
+        let carried = h
+            .pair_reserving_membership(&subject("carol"), &elsewhere)
+            .unwrap()
+            .membership_id
+            .clone();
+        h.transition_membership(
+            &provisioner(),
+            &carried,
+            MembershipTransition::Activate,
+            "provisioning-activated",
+        )
+        .unwrap();
+        claim(&mut h, "sub-other", &carried, tokens::NOW);
+        assert_eq!(h.membership(&carried).unwrap().subject, subject("dana"));
+
+        let after = repair(&h, true);
+        assert_eq!(
+            after.membership(&carried).unwrap().state,
+            MembershipState::Suspended
+        );
+        assert_eq!(
+            after.membership(&own).unwrap().state,
+            MembershipState::Active
+        );
+        assert_eq!(
+            after.membership(&dana).unwrap().state,
+            MembershipState::Active
+        );
     }
 
     #[test]

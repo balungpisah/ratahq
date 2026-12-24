@@ -1160,24 +1160,36 @@ impl IdentityRegister {
         }
     }
 
-    /// A claimed membership and what later merges made of it, with every sign-in there.
+    /// A claimed membership and what later merges made of it, with every sign-in there. Where
+    /// somebody else has claimed what they made of it, it is theirs: of its sign-ins only those
+    /// end that [`Self::split_access`] reaches itself.
     fn add_claimed(
         &self,
         access: &mut SplitAccess,
         pending: &mut Vec<BindingId>,
         membership: &MembershipId,
     ) {
-        let mut next = Some(membership);
-        while let Some(id) = next {
-            if !access.claimed.insert(id.clone()) {
-                break;
+        let mut line = BTreeSet::from([membership]);
+        let mut last = membership;
+        while let Some(next) = self
+            .memberships
+            .get(last)
+            .and_then(|record| record.successor.as_ref())
+            .filter(|next| line.insert(*next))
+        {
+            if self
+                .memberships
+                .get(next)
+                .is_some_and(|record| enrolment::parse_claimed_marker(record).is_some())
+            {
+                return;
             }
+            last = next;
+        }
+        for id in line {
+            access.claimed.insert(id.clone());
             access.invited.insert(id.clone());
             pending.extend(self.indexes.bindings_of(id).cloned());
-            next = self
-                .memberships
-                .get(id)
-                .and_then(|record| record.successor.as_ref());
         }
     }
 
