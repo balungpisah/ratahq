@@ -802,7 +802,7 @@ def resolve_probe(guarantee: Guarantee) -> str | None:
 
 
 def run_probe(guarantee: Guarantee, resolved: str) -> tuple[bool, bool]:
-    """Run the probe by exact name. Returns (compiled, passed)."""
+    """Run the probe by exact name. Returns (ran, passed)."""
     result = subprocess.run(
         ["cargo", "test", "-p", guarantee.crate, *guarantee.target, "--", "--exact", resolved],
         cwd=_require_work_engine(),
@@ -813,9 +813,10 @@ def run_probe(guarantee: Guarantee, resolved: str) -> tuple[bool, bool]:
     combined = result.stdout + result.stderr
     if "error[E" in combined or "error: could not compile" in combined:
         return False, False
-    # `--exact` against a name that matches nothing runs zero tests and "passes". Not a pass.
+    # `--exact` against a name that matches nothing runs zero tests and "passes", and Cargo can stop
+    # before any test starts. Neither is a pass, and under a mutation neither is a caught guard.
     if "running 1 test" not in combined:
-        return True, False
+        return False, False
     return True, result.returncode == 0
 
 
@@ -866,9 +867,9 @@ def falsify(guarantee: Guarantee) -> Verdict:
             "BASELINE",
             f"probe {guarantee.probe!r} did not resolve to exactly one test",
         )
-    compiled, passed = run_probe(guarantee, resolved)
-    if not compiled:
-        return Verdict(guarantee.name, guarantee.kind, "BASELINE", "does not compile unmutated")
+    ran, passed = run_probe(guarantee, resolved)
+    if not ran:
+        return Verdict(guarantee.name, guarantee.kind, "BASELINE", "does not compile or run unmutated")
     if not passed:
         return Verdict(
             guarantee.name,
@@ -879,13 +880,13 @@ def falsify(guarantee: Guarantee) -> Verdict:
 
     # The oracle check: under the break set the probe MUST fail, or it proves nothing.
     breaks = guarantee.breaks or guarantee.guards
-    compiled, passed = mutated_probe_run(guarantee, resolved, breaks)
-    if not compiled:
+    ran, passed = mutated_probe_run(guarantee, resolved, breaks)
+    if not ran:
         return Verdict(
             guarantee.name,
             guarantee.kind,
             "UNCOMPILABLE",
-            "the break set does not compile; rewrite it",
+            "the break set does not compile or its probe did not run; rewrite it",
         )
     if passed:
         return Verdict(
@@ -900,15 +901,15 @@ def falsify(guarantee: Guarantee) -> Verdict:
     labels: dict[str, str] = {}
     for guard in guarantee.guards:
         if oracle_was_single_guard:
-            solo_compiled, solo_passed = True, False  # the oracle run WAS this solo run
+            solo_ran, solo_passed = True, False  # the oracle run WAS this solo run
         else:
-            solo_compiled, solo_passed = mutated_probe_run(guarantee, resolved, (guard,))
-        if not solo_compiled:
+            solo_ran, solo_passed = mutated_probe_run(guarantee, resolved, (guard,))
+        if not solo_ran:
             return Verdict(
                 guarantee.name,
                 guarantee.kind,
                 "UNCOMPILABLE",
-                f"disabling {guard.name!r} alone does not compile; rewrite the mutation",
+                f"disabling {guard.name!r} alone does not compile or its probe did not run; rewrite the mutation",
             )
         if guarantee.kind == "error-contract":
             if solo_passed:
