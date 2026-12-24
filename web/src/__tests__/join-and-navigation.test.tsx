@@ -1,7 +1,9 @@
 import { webcrypto } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { SurfaceNav } from "../components/SurfaceNav";
+import { ConsumerApp } from "../surfaces/consumer/ConsumerApp";
+import { LandingApp } from "../surfaces/landing/LandingApp";
 import { JoinApp } from "../surfaces/join/JoinApp";
 
 beforeEach(() => {
@@ -32,6 +34,25 @@ describe("navigation", () => {
     render(<SurfaceNav current="Home" />);
     expect(links()).toContain("/consumer");
     expect(links()).not.toContain("/operator");
+  });
+
+  it.each([
+    ["landing", LandingApp],
+    ["join", JoinApp],
+    ["console", ConsumerApp],
+  ])("links the %s page to the workbench only where it is served", async (_, Page) => {
+    const asked = vi.fn(async (_path: string) => new Response("", { status: 404 }));
+    vi.stubGlobal("fetch", asked);
+    render(<Page />);
+    await waitFor(() => expect(asked).toHaveBeenCalledWith("/workbench", expect.anything()));
+    await Promise.allSettled(asked.mock.results.map((result) => result.value));
+    expect(links()).not.toContain("/workbench");
+    expect(links()).toContain("/");
+    cleanup();
+
+    asked.mockImplementation(async () => new Response("", { status: 200 }));
+    render(<Page />);
+    await waitFor(() => expect(links()).toContain("/workbench"));
   });
 });
 

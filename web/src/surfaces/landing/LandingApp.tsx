@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { SurfaceNav } from "../../components/SurfaceNav";
+import { useWorkbenchServed } from "../../lib/workbench";
 import { AgentStatusPill } from "../../lib/agent-bridge";
 import {
   Badge,
@@ -100,6 +101,7 @@ const SURFACES = [
 ];
 
 export function LandingApp() {
+  const workbench = useWorkbenchServed();
   const [sdk, setSdk] = useState<SdkLanguage>("typescript");
   const [copiedPrompt, setCopiedPrompt] = useState(false);
   const [copiedSkill, setCopiedSkill] = useState(false);
@@ -123,7 +125,7 @@ export function LandingApp() {
 
   return (
     <div className="app-shell">
-      <SurfaceNav current="Home" rightSlot={<AgentStatusPill />} />
+      <SurfaceNav current="Home" workbench={workbench} rightSlot={<AgentStatusPill />} />
       <main className="main-container stack-lg">
         <section className="card stack-md">
           <div className="stack-xs">
@@ -139,10 +141,12 @@ export function LandingApp() {
             </p>
           </div>
           <div className="row">
-            <a className="btn btn-primary" href="/workbench">
-              Open Demo Workbench
-            </a>
-            <a className="btn" href="/join">
+            {workbench ? (
+              <a className="btn btn-primary" href="/workbench">
+                Open Demo Workbench
+              </a>
+            ) : null}
+            <a className={workbench ? "btn" : "btn btn-primary"} href="/join">
               Register a Workload
             </a>
             <a className="btn btn-ghost" href="/llms-full.txt">
@@ -236,7 +240,7 @@ export function LandingApp() {
             Product Surfaces
           </h2>
           <div className="grid-2">
-            {SURFACES.map((surface) => (
+            {SURFACES.filter((surface) => workbench || surface.href !== "/workbench").map((surface) => (
               <article key={surface.href} className="card stack-sm">
                 <div className="row-between">
                   <h3 className="card-title">{surface.title}</h3>
@@ -270,7 +274,7 @@ export function LandingApp() {
           <div className="row">
             <a href="/llms.txt">llms.txt</a>
             <a href="/llms-full.txt">llms-full.txt</a>
-            <a href="/workbench">Workbench</a>
+            {workbench ? <a href="/workbench">Workbench</a> : null}
             <a href="/join">Join</a>
           </div>
         </div>

@@ -1,5 +1,6 @@
 import React, { useState } from "react";
 import { SurfaceNav } from "../../components/SurfaceNav";
+import { useWorkbenchServed } from "../../lib/workbench";
 import { AgentStatusPill } from "../../lib/agent-bridge";
 import { type ApiResponse, apiFetch, formatProblemSummary } from "../../lib/api";
 import {
@@ -9,6 +10,7 @@ import {
   type PrepareRequest,
   type UnpreparedRequest,
 } from "../../lib/confirmed-request";
+import { accessEnd } from "../../lib/access-end";
 import { usePendingWrites } from "../../lib/pending-write";
 import { wholeNumber } from "../../lib/whole-number";
 import {
@@ -214,6 +216,12 @@ function parseObject(text: string): Record<string, unknown> | null {
   }
 }
 
+interface WorkloadAccess {
+  access_ends_at_unix_seconds: number;
+  /** The service sets it in the last 60 days. */
+  renewal_due: boolean;
+}
+
 interface UnlockedCredential {
   clientId: string;
   keyId: string;
@@ -221,9 +229,28 @@ interface UnlockedCredential {
   audience: string;
   scope?: string[];
   expiresAt?: number;
+  /** When access ends, or why that could not be read. */
+  access: WorkloadAccess | string;
+}
+
+/** Until when the application may use RataHQ, with a warning while a renewal is due. */
+function AccessTerm({ access }: { access: WorkloadAccess | string }) {
+  if (typeof access === "string") {
+    return <Notice tone="warn">When access ends could not be read: {access}</Notice>;
+  }
+  const day = accessEnd(access.access_ends_at_unix_seconds);
+  return access.renewal_due ? (
+    <Notice tone="warn" role="status">
+      <strong>Access ends on {day} (UTC).</strong> Ask the RataHQ operator to renew it before that
+      day. After it, every request of this application is refused.
+    </Notice>
+  ) : (
+    <p className="field-description">Access ends on {day} (UTC).</p>
+  );
 }
 
 export function ConsumerApp() {
+  const workbench = useWorkbenchServed();
   // Credential unlock state (seed stays in memory only)
   const [credentialJsonInput, setCredentialJsonInput] = useState("");
   const [credential, setCredential] = useState<UnlockedCredential | null>(null);
@@ -288,7 +315,7 @@ export function ConsumerApp() {
   const [lastError, setLastError] = useState("");
   const writes = usePendingWrites();
 
-  const signFreshAssertion = async (cred: UnlockedCredential) =>
+  const signFreshAssertion = async (cred: Omit<UnlockedCredential, "access">) =>
     signClientAssertion({
       clientId: cred.clientId,
       keyId: cred.keyId,
@@ -349,13 +376,26 @@ export function ConsumerApp() {
         setUnlockNotice({ tone: "danger", text: formatProblemSummary(verifyRes) });
         return;
       }
-      setCredential({
+      const unlocked = {
         clientId: parsed.client_id,
         keyId: parsed.key_id,
         seed,
         audience,
         scope: verifyRes.data?.scope,
         expiresAt: verifyRes.data?.expires_at,
+      };
+      const accessRes = await apiFetch<{ result?: WorkloadAccess }>("/consumer/access", {
+        method: "POST",
+        body: {
+          client_id: unlocked.clientId,
+          client_assertion: await signFreshAssertion(unlocked),
+        },
+      });
+      setCredential({
+        ...unlocked,
+        access:
+          accessRes.data?.result ??
+          (accessRes.ok ? "the answer has no date" : formatProblemSummary(accessRes)),
       });
       setCredentialJsonInput("");
       setUnlockNotice({
@@ -730,7 +770,7 @@ export function ConsumerApp() {
 
   return (
     <div className="app-shell">
-      <SurfaceNav current="Console" rightSlot={<AgentStatusPill />} />
+      <SurfaceNav current="Console" workbench={workbench} rightSlot={<AgentStatusPill />} />
       <main className="main-container stack-lg">
         <div className="page-header">
           <p className="page-eyebrow">Platform Developer Console</p>
@@ -750,6 +790,7 @@ export function ConsumerApp() {
             </Badge>
           </div>
           {unlockNotice ? <Notice tone={unlockNotice.tone}>{unlockNotice.text}</Notice> : null}
+          {credential ? <AccessTerm access={credential.access} /> : null}
           {!credential ? (
             <div className="stack-sm">
               <div className="grid-2">

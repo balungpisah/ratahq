@@ -17,6 +17,8 @@ const SHELL_NAV_ITEMS: ReadonlyArray<{ name: SurfaceName; href: string }> = [
 
 export interface SurfaceNavProps {
   current: SurfaceName;
+  /** Link to the workbench: only where `useWorkbenchServed` found it. */
+  workbench?: boolean;
   rightSlot?: React.ReactNode;
 }
 
@@ -25,8 +27,11 @@ export interface SurfaceNavProps {
  * Renders `<span aria-current="page">` for the active surface and `<a href>` for siblings.
  * `/me` (on `ratahq-api`) and `/operator` (a shell without the public pages) name only themselves.
  */
-export function SurfaceNav({ current, rightSlot }: SurfaceNavProps) {
+export function SurfaceNav({ current, workbench = false, rightSlot }: SurfaceNavProps) {
   const lone = LONE_SURFACES[current];
+  const items = SHELL_NAV_ITEMS.filter(
+    (item) => item.name !== "Workbench" || workbench || current === "Workbench",
+  );
   return (
     <header className="topbar">
       <div className="topbar-inner">
@@ -43,7 +48,7 @@ export function SurfaceNav({ current, rightSlot }: SurfaceNavProps) {
             </nav>
           ) : (
             <nav className="surface-nav" aria-label="Primary surfaces">
-              {SHELL_NAV_ITEMS.map((item) =>
+              {items.map((item) =>
                 item.name === current ? (
                   <span key={item.name} aria-current="page">
                     {item.name}

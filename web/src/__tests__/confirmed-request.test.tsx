@@ -266,6 +266,51 @@ describe("other surfaces", () => {
     expect(writes[0]).toEqual({ path: asked.path, body: asked.body });
   });
 
+  it.each([
+    [null, "Remove Phone", /passkey first; it does not yet remove passkey passkey-1, "Phone"/, "passkeys/confirmation/start"],
+    ["remove-passkey", "Remove Phone", /^Removes passkey passkey-1, "Phone", in 72 hours/, "passkeys/passkey-1/removal"],
+    [null, "Keep Tablet", /sign in again first; it does not yet cancel the removal of passkey passkey-3/, "step-up"],
+    ["cancel-passkey-removal", "Keep Tablet", /^Cancels the removal of passkey passkey-3/, "passkeys/passkey-3/removal/cancel"],
+    [null, "Add another passkey", /passkey first; it does not yet add a passkey/, "passkeys/confirmation/start"],
+    ["add-passkey", "Create passkey", /^Makes passkey "Watch" on this device/, "passkeys"],
+  ])("me: confirmed for %s, %s says what that press does", async (step_up_action, name, says, path) => {
+    replies["/api/v1/subject/session"] = {
+      class: "ordinary",
+      application: "app",
+      csrf_token: "csrf",
+      absolute_expires_at_unix_seconds: 2_000_000_000,
+      step_up_action,
+      step_up_expires_at_unix_seconds: 2_000_000_000,
+    };
+    const passkey = (id: string, called: string, more = {}) => ({
+      passkey: id,
+      name: called,
+      added_at_unix_seconds: 1_700_000_000,
+      manages_from_unix_seconds: 1_700_000_000,
+      synced: false,
+      ...more,
+    });
+    replies["/api/v1/subject/passkeys"] = {
+      passkeys: [
+        passkey("passkey-1", "Phone"),
+        passkey("passkey-2", "Laptop"),
+        passkey("passkey-3", "Tablet", { removal_effective_at_unix_seconds: 1_900_000_000 }),
+      ],
+    };
+    render(<MeApp />);
+    await screen.findByText("Signed in");
+    openTab("Memberships & Claim Link");
+    await screen.findByText("Phone");
+    if (name === "Create passkey") type("Name of the new passkey", "Watch");
+    const mark = screen.getByRole("button", { name }).getAttribute("data-agent-confirm");
+    expect(mark).toMatch(says);
+    const asked = await agentPresses(name);
+    expect(asked.text).toContain(mark);
+    expect(asked.path).toBe(`/api/v1/subject/${path}`);
+    asked.answer("Cancel");
+    expect(writes).toEqual([]);
+  });
+
   it("me and operator: stay up while an id cannot be encoded", async () => {
     replies["/operator/session"] = { csrf_token: "csrf" };
     render(<MeApp />);

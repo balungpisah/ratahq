@@ -117,6 +117,27 @@ pub async fn verify(
     upstream_response(result, None, &request_id)
 }
 
+/// When the caller's access ends, and whether a renewal is due.
+pub async fn access(
+    State(state): State<ShellState>,
+    request_id: RequestId,
+    headers: HeaderMap,
+    ShellBody(body): ShellBody,
+) -> Response {
+    let parsed = match parse_json::<VerifyBody>(&headers, &body, &request_id) {
+        Ok(parsed) => parsed,
+        Err(response) => return *response,
+    };
+    let Ok(_permit) = state.try_upstream_permit() else {
+        return capacity_problem(&request_id);
+    };
+    let result = state
+        .assertion_client()
+        .get_access(&parsed.client_id, &parsed.client_assertion)
+        .await;
+    upstream_response(result, None, &request_id)
+}
+
 pub async fn submit_claim(
     State(state): State<ShellState>,
     request_id: RequestId,

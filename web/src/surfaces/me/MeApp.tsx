@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { AgentStatusPill } from "../../lib/agent-bridge";
 import { apiFetch, formatProblemSummary } from "../../lib/api";
 import {
+  MADE_WHEN_SENT,
   named,
   pathSegment,
   type PreparedRequest,
@@ -28,8 +29,10 @@ import {
   type DeviceEnd,
   type SubjectPasskey,
   PasskeysPanel,
+  type PasskeysPanelProps,
   addPasskey,
   confirmWithPasskey,
+  validName,
 } from "./passkeys";
 
 interface SubjectSession {
@@ -397,6 +400,18 @@ export function MeApp() {
     },
   });
 
+  /** Confirms with the sign-in provider, and does nothing else. */
+  const signInRequest = (action: string, before: string): PreparedRequest => {
+    const path = "/api/v1/subject/step-up";
+    const body = { route: routeId.trim(), action };
+    return {
+      summary: `Sends you to sign in again first; it does not yet ${before}`,
+      path,
+      body,
+      send: () => beginRedirectFlow(path, body, true),
+    };
+  };
+
   /** A protected action is confirmed first, the way [`confirm`] does it, and does nothing else. */
   const stepUpRequest = (action: string, before: string): PreparedRequest | UnpreparedRequest => {
     if (passkeysUnread) {
@@ -410,14 +425,43 @@ export function MeApp() {
         send: () => confirm(action),
       };
     }
-    const path = "/api/v1/subject/step-up";
-    const body = { route: routeId.trim(), action };
-    return {
-      summary: `Sends you to sign in again first; it does not yet ${before}`,
-      path,
-      body,
-      send: () => beginRedirectFlow(path, body, true),
-    };
+    return signInRequest(action, before);
+  };
+
+  // Two passkeys may have one name, so the question also says the id.
+  const thePasskey = ({ passkey, name }: SubjectPasskey) => `passkey ${passkey}, ${named(name)}`;
+  const passkeyRequests: PasskeysPanelProps["requests"] = {
+    addAnother: () => stepUpRequest("add-passkey", "add a passkey"),
+    create: (name, onAdded) => () =>
+      validName(name)
+        ? {
+            summary: `Makes passkey ${named(name)} on this device and adds it to this account`,
+            path: "/api/v1/subject/passkeys",
+            body: { ceremony: MADE_WHEN_SENT, name, credential: MADE_WHEN_SENT },
+            send: async () => {
+              if (await handleAddPasskey(name)) onAdded();
+            },
+          }
+        : cannotSend("Enter a name for the new passkey, at most 64 characters."),
+    remove: (passkey) => () =>
+      steppedUpFor("remove-passkey")
+        ? subjectRequest(
+            `Removes ${thePasskey(passkey)}, in 72 hours; until then you can keep it`,
+            `/api/v1/subject/passkeys/${passkey.passkey}/removal`,
+            undefined,
+            () => say("The passkey will be removed in 72 hours. Until then you can keep it.", "ok"),
+          )
+        : stepUpRequest("remove-passkey", `remove ${thePasskey(passkey)}`),
+    // A passkey cannot save another one: this is confirmed by signing in.
+    keep: (passkey) => () =>
+      steppedUpFor("cancel-passkey-removal")
+        ? subjectRequest(
+            `Cancels the removal of ${thePasskey(passkey)}`,
+            `/api/v1/subject/passkeys/${passkey.passkey}/removal/cancel`,
+            undefined,
+            () => say("The passkey stays.", "ok"),
+          )
+        : signInRequest("cancel-passkey-removal", `cancel the removal of ${thePasskey(passkey)}`),
   };
 
   const acceptClaimRequest: PrepareRequest = () => {
@@ -948,19 +992,7 @@ export function MeApp() {
               <PasskeysPanel
                 passkeys={passkeys}
                 confirmedFor={steppedUpFor}
-                confirm={confirm}
-                confirmBySignIn={confirmBySignIn}
-                add={handleAddPasskey}
-                remove={async (passkey) => {
-                  if (await act(`/api/v1/subject/passkeys/${passkey}/removal`)) {
-                    say("The passkey will be removed in 72 hours. Until then you can keep it.", "ok");
-                  }
-                }}
-                cancelRemoval={async (passkey) => {
-                  if (await act(`/api/v1/subject/passkeys/${passkey}/removal/cancel`)) {
-                    say("The passkey stays.", "ok");
-                  }
-                }}
+                requests={passkeyRequests}
               />
             ) : null}
           </TabsPanel>

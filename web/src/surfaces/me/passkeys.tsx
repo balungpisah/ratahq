@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { type ApiResponse, apiFetch } from "../../lib/api";
+import type { PrepareRequest } from "../../lib/confirmed-request";
 import { newIdempotencyKey } from "../../crypto/signing";
 import { Badge, Button, Field, FieldDescription, FieldLabel, Input } from "../../lib/ui";
 
@@ -33,7 +34,7 @@ const supported = () =>
 
 const MAX_NAME = 64;
 /** What the service accepts, checked before the device makes a passkey. */
-const validName = (name: string) =>
+export const validName = (name: string) =>
   name !== "" && [...name].length <= MAX_NAME && !/\p{Cc}/u.test(name);
 
 const PATH = "/api/v1/subject/passkeys";
@@ -104,18 +105,17 @@ const when = (seconds: number) => new Date(seconds * 1000).toLocaleString();
 export interface PasskeysPanelProps {
   passkeys: SubjectPasskey[];
   confirmedFor: (action: string) => boolean;
-  /** Confirm with a passkey. */
-  confirm: (action: string) => Promise<void>;
-  /** Confirm with the sign-in provider: another method than a passkey. */
-  confirmBySignIn: (action: string) => Promise<void>;
-  add: (name: string) => Promise<boolean>;
-  remove: (passkey: string) => Promise<void>;
-  cancelRemoval: (passkey: string) => Promise<void>;
+  /** What each press sends now: the change itself, or first the confirmation it needs. */
+  requests: {
+    addAnother: PrepareRequest;
+    create: (name: string, onAdded: () => void) => PrepareRequest;
+    remove: (passkey: SubjectPasskey) => PrepareRequest;
+    keep: (passkey: SubjectPasskey) => PrepareRequest;
+  };
 }
 
-export function PasskeysPanel(props: PasskeysPanelProps) {
+export function PasskeysPanel({ passkeys, confirmedFor, requests }: PasskeysPanelProps) {
   const [name, setName] = useState("");
-  const { passkeys, confirmedFor } = props;
   const now = Date.now() / 1000;
   return (
     <section className="card stack-sm" aria-label="Passkeys">
@@ -148,31 +148,14 @@ export function PasskeysPanel(props: PasskeysPanelProps) {
             </span>
           </div>
           {passkey.removal_effective_at_unix_seconds ? (
-            <Button
-              size="sm"
-              data-agent-confirm={`Keeps passkey ${passkey.name}`}
-              onPress={() =>
-                void (confirmedFor("cancel-passkey-removal")
-                  ? props.cancelRemoval(passkey.passkey)
-                  : props.confirmBySignIn("cancel-passkey-removal"))
-              }
-            >
+            <Button size="sm" request={requests.keep(passkey)}>
               Keep {passkey.name}
             </Button>
           ) : passkeys.some(
               (other) =>
                 other.passkey !== passkey.passkey && !other.removal_effective_at_unix_seconds,
             ) ? (
-            <Button
-              size="sm"
-              variant="danger"
-              data-agent-confirm={`Removes passkey ${passkey.name} after 72 hours`}
-              onPress={() =>
-                void (confirmedFor("remove-passkey")
-                  ? props.remove(passkey.passkey)
-                  : props.confirm("remove-passkey"))
-              }
-            >
+            <Button size="sm" variant="danger" request={requests.remove(passkey)}>
               Remove {passkey.name}
             </Button>
           ) : null}
@@ -189,10 +172,7 @@ export function PasskeysPanel(props: PasskeysPanelProps) {
             <Button
               variant="primary"
               disabled={!validName(name.trim())}
-              data-agent-confirm="Adds a passkey to this account"
-              onPress={async () => {
-                if (await props.add(name.trim())) setName("");
-              }}
+              request={requests.create(name.trim(), () => setName(""))}
             >
               Create passkey
             </Button>
@@ -200,7 +180,7 @@ export function PasskeysPanel(props: PasskeysPanelProps) {
         </div>
       ) : (
         <div>
-          <Button onPress={() => void props.confirm("add-passkey")}>Add another passkey</Button>
+          <Button request={requests.addAnother}>Add another passkey</Button>
         </div>
       )}
     </section>
