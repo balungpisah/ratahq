@@ -49,7 +49,7 @@ use crate::{
     authority_integrity::RemovalsKey, error::ServiceError, evidence_persistence::StoredErasure,
 };
 
-pub const REMOVALS_LIST_SCHEMA: &str = "ratahq-removals-list/4";
+pub const REMOVALS_LIST_SCHEMA: &str = "ratahq-removals-list/5";
 const HEADER_DOMAIN: &str = "ratahq:removals-list:header:v1";
 const LINE_DOMAIN: &str = "ratahq:removals-list:line:v1";
 const PERSON_DOMAIN: &str = "ratahq:removals-list:person:v1";
@@ -96,6 +96,9 @@ pub(crate) enum Removal {
         /// The memberships that were the same relation before it.
         earlier: Vec<EarlierMembership>,
         stage: DepartureStage,
+        /// True only when this closure completed a leave replayed from the list.
+        /// The earlier entries supply all evidence of who left.
+        replayed_close: bool,
     },
     Split {
         merge: String,
@@ -299,6 +302,7 @@ impl RemovalsList {
         register: &IdentityRegister,
         membership: &MembershipRecord,
         stage: DepartureStage,
+        listed_leave: bool,
     ) -> Removal {
         Removal::Departure {
             membership: self.listed(membership),
@@ -314,6 +318,9 @@ impl RemovalsList {
                 })
                 .collect(),
             stage,
+            replayed_close: stage == DepartureStage::Closed
+                && listed_leave
+                && membership.departure_was_replayed(),
         }
     }
 
@@ -507,6 +514,16 @@ impl State {
         for line in lines {
             let number = self.next_sequence + 1;
             let entry: Line = decode_line(line, number)?;
+            if matches!(
+                entry.removal,
+                Removal::Departure {
+                    stage: DepartureStage::Left,
+                    replayed_close: true,
+                    ..
+                }
+            ) {
+                return Err(RemovalsError::Invalid { line: number });
+            }
             let mac = line_mac(key, &self.last_mac, self.next_sequence, &entry.removal)?;
             if entry.sequence != self.next_sequence || !mac_matches(&mac, &entry.mac) {
                 return Err(RemovalsError::Invalid { line: number });
@@ -650,12 +667,51 @@ mod tests {
             },
             earlier: Vec::new(),
             stage: DepartureStage::Left,
+            replayed_close: false,
         }
     }
 
     fn open(path: &Path) -> Result<(Arc<RemovalsList>, usize), RemovalsError> {
         RemovalsList::open(path, &operator(), &custody())
             .map(|(list, removals)| (Arc::new(list), removals.len()))
+    }
+
+    #[tokio::test]
+    async fn a_closed_departure_requires_an_authenticated_replay_flag() {
+        let directory = Directory::new();
+        let path = directory.list();
+        RemovalsList::create(&path, &operator(), &custody()).unwrap();
+        let (list, _) = open(&path).unwrap();
+        let mut closed = departure(1);
+        let Removal::Departure {
+            stage,
+            replayed_close,
+            ..
+        } = &mut closed
+        else {
+            unreachable!()
+        };
+        *stage = DepartureStage::Closed;
+        *replayed_close = true;
+        list.append(closed).await.unwrap();
+        assert_eq!(open(&path).unwrap().1, 1);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("ratahq-removals-list/5"));
+        let flag = r#","replayed_close":true"#;
+        assert!(text.contains(flag));
+        for (invalid, line) in [
+            (
+                text.replace("ratahq-removals-list/5", "ratahq-removals-list/4"),
+                1,
+            ),
+            (text.replace(flag, ""), 2),
+            (text.replace(flag, r#","replayed_close":false"#), 2),
+        ] {
+            std::fs::write(&path, invalid).unwrap();
+            assert!(
+                matches!(open(&path), Err(RemovalsError::Invalid { line: actual }) if actual == line)
+            );
+        }
     }
 
     #[test]

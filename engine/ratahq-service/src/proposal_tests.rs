@@ -2068,7 +2068,39 @@ enum SplitDepartures {
     Both,
 }
 
+#[tokio::test]
+async fn closing_a_replayed_departure_keeps_the_continuing_owner() {
+    check_closed_replay(SplitDepartures::LaterJoin).await;
+}
+
+#[tokio::test]
+async fn closing_a_replayed_departure_keeps_the_duplicate_owner() {
+    check_closed_replay(SplitDepartures::Replacement).await;
+}
+
+#[tokio::test]
+async fn closing_a_replayed_departure_keeps_an_unknown_owner_undecided() {
+    check_closed_replay(SplitDepartures::Before).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReplayClosure {
+    None,
+    Restart,
+    RestoreBackup,
+}
+
+async fn check_closed_replay(scenario: SplitDepartures) {
+    for mode in [ReplayClosure::Restart, ReplayClosure::RestoreBackup] {
+        check_split_replay(scenario, mode).await;
+    }
+}
+
 async fn check_split_departures(scenario: SplitDepartures) {
+    check_split_replay(scenario, ReplayClosure::None).await;
+}
+
+async fn check_split_replay(scenario: SplitDepartures, closure: ReplayClosure) {
     use ratahq_identity::{DepartureStage, MembershipId, MembershipState};
 
     async fn repair(
@@ -2113,15 +2145,18 @@ async fn check_split_departures(scenario: SplitDepartures) {
             | SplitDepartures::Continuing
             | SplitDepartures::ReassignCurrent
     );
-    let cases = if scenario == SplitDepartures::Original {
-        [(false, None), (true, None)]
+    let close_replayed = closure != ReplayClosure::None;
+    let cases: &[_] = if close_replayed {
+        &[(true, Some(DepartureStage::Left))]
+    } else if scenario == SplitDepartures::Original {
+        &[(false, None), (true, None)]
     } else {
-        [
+        &[
             (true, Some(DepartureStage::Closed)),
             (true, Some(DepartureStage::Left)),
         ]
     };
-    for (split_first, replay) in cases {
+    for &(split_first, replay) in cases {
         let directory = std::env::temp_dir().join(format!(
             "ratahq-split-departure-{}-{}",
             std::process::id(),
@@ -2443,7 +2478,9 @@ async fn check_split_departures(scenario: SplitDepartures) {
             };
             drop(service);
 
-            let initial = if scenario == SplitDepartures::ReplayedDirect {
+            let initial = if scenario == SplitDepartures::ReplayedDirect
+                || closure == ReplayClosure::RestoreBackup
+            {
                 between.detached_copy_for_test()
             } else {
                 between.clone()
@@ -2482,7 +2519,38 @@ async fn check_split_departures(scenario: SplitDepartures) {
                 }
                 restored.settle_removals(&list).await.unwrap();
             }
+            let stage = if close_replayed {
+                let cap = restored
+                    .service()
+                    .identity()
+                    .test_subject_capability(
+                        &merge.continuing,
+                        Some(&app),
+                        ratahq_identity::SubjectSessionClass::Departure,
+                    )
+                    .unwrap();
+                restored
+                    .commit(|owner| owner.subject_close_departure(&cap))
+                    .await
+                    .unwrap();
+                assert_eq!(restored.settle_removals(&list).await.unwrap().appended, 1);
+                DepartureStage::Closed
+            } else {
+                stage
+            };
             let listed = std::fs::read_to_string(&list).unwrap();
+            if close_replayed
+                || (stage == DepartureStage::Closed
+                    && matches!(
+                        scenario,
+                        SplitDepartures::Direct | SplitDepartures::ReplayedDirect
+                    ))
+            {
+                let last: serde_json::Value =
+                    serde_json::from_str(listed.lines().last().unwrap()).unwrap();
+                assert_eq!(last["removal"]["stage"], "closed");
+                assert_eq!(last["removal"]["replayed_close"], close_replayed);
+            }
             assert_eq!(
                 DepartureStage::of(restored.service().identity().membership(&created).unwrap()),
                 (!claimed
@@ -2498,7 +2566,20 @@ async fn check_split_departures(scenario: SplitDepartures) {
                 restored = PersistedService::start(config(), between.clone())
                     .await
                     .unwrap();
-                restored.settle_removals(&list).await.unwrap();
+                let settled = restored.settle_removals(&list).await.unwrap();
+                if close_replayed {
+                    assert_eq!(settled.splits_pending, 1);
+                    assert_eq!(settled.appended, 0);
+                    assert_eq!(
+                        restored
+                            .service()
+                            .identity()
+                            .membership(&created)
+                            .unwrap()
+                            .state,
+                        MembershipState::Terminated
+                    );
+                }
             }
             let mut refusal = None;
             let mut repair_command = repair_command;
