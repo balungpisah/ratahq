@@ -354,6 +354,8 @@ pub struct ClientInventoryRow {
     pub enabled: bool,
     pub registration_status: String,
     pub application_state: ApplicationLifecycleState,
+    /// Opaque retry discriminator. A transition always advances the effective time.
+    pub application_lifecycle_version: String,
     pub access_ends_at_unix_seconds: u64,
     pub renewal_due: bool,
 }

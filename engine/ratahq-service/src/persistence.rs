@@ -1226,6 +1226,10 @@ impl<S: Store> ReadAuthority<S> {
                     .client_authority()
                     .grant(&registration.client_id)?;
                 let access = self.core.access_term(registration, now)?;
+                let application =
+                    ratahq_tenancy::domain::ApplicationId::new(registration.application_id.clone())
+                        .ok()?;
+                let registry = self.core.registry();
                 Some(ClientInventoryRow {
                     access_ends_at_unix_seconds: access.ends_at,
                     renewal_due: access.renewal_due,
@@ -1247,12 +1251,10 @@ impl<S: Store> ReadAuthority<S> {
                     } else {
                         "configured".to_owned()
                     },
-                    application_state: self.core.registry().lifecycle_state(
-                        &ratahq_tenancy::domain::ApplicationId::new(
-                            registration.application_id.clone(),
-                        )
-                        .ok()?,
-                    )?,
+                    application_state: registry.lifecycle_state(&application)?,
+                    application_lifecycle_version: registry
+                        .last_transition_at(&application)
+                        .map_or_else(|| "initial".to_owned(), |at| at.0.to_string()),
                 })
             })
             .collect::<Vec<_>>();

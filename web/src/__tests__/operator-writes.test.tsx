@@ -225,13 +225,41 @@ describe("client access", () => {
 });
 
 describe("application lifecycle", () => {
-  const list = (application_state: string) => {
+  const list = (application_state: string, application_lifecycle_version = "1") => {
     REPLIES["/operator/clients"] = {
-      clients: [{ ...CLIENT, application_id: "app-alpha", application_state }],
+      clients: [{ ...CLIENT, application_state, application_lifecycle_version }],
     };
   };
   afterEach(() => {
     REPLIES["/operator/clients"] = { clients: [CLIENT] };
+  });
+
+  it("retries only the observed lifecycle and checks the refreshed state", async () => {
+    const target = "/operator/applications/app-alpha/lifecycle";
+    refusals = [{ target, status: 503 }, { target, status: 503 }];
+    list("active");
+    await openTab("Onboarding & Clients");
+    const refresh = "Refresh registrations, clients & operations";
+    const suspend = "Suspend app-alpha";
+    press(refresh);
+    await screen.findByRole("button", { name: suspend });
+    for (const count of [1, 2]) {
+      await waitFor(() => expect(isDisabled(suspend)).toBe(false));
+      press(suspend);
+      await waitFor(() => expect(writes).toHaveLength(count));
+    }
+    expect(writes[1].body).toEqual(writes[0].body);
+
+    // Another operator suspended and reactivated it before the next refresh.
+    list("active", "3");
+    await waitFor(() => expect(isDisabled(refresh)).toBe(false));
+    press(refresh);
+    await waitFor(() => expect(isDisabled(suspend)).toBe(false));
+    press(suspend);
+    await waitFor(() => expect(writes).toHaveLength(3));
+    expect(writes[2].body.idempotency_key).not.toBe(writes[0].body.idempotency_key);
+    await screen.findByText(/Could not confirm that app-alpha is suspended/);
+    expect(screen.queryByText(/submitted/)).toBeNull();
   });
 
   it("suspends an active application and reactivates a suspended one", async () => {

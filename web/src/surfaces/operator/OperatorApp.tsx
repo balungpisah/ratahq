@@ -344,6 +344,7 @@ export function OperatorApp() {
     if (regs) setRegistrations(regs.requests ?? []);
     if (cls) setClients(cls.clients ?? []);
     if (ops) setOperations(ops.operations ?? []);
+    return cls?.clients;
   };
 
   const cannotSend = (problem: string): UnpreparedRequest => ({
@@ -361,8 +362,9 @@ export function OperatorApp() {
     input: Record<string, unknown>,
     onDone: (res: unknown) => unknown,
     dated = false,
+    observedVersion?: unknown,
   ): PreparedRequest => {
-    const write = writes.prepare(path, input);
+    const write = writes.prepare(path, { input, observedVersion });
     const body = {
       ...input,
       idempotency_key: write.key,
@@ -373,6 +375,7 @@ export function OperatorApp() {
       path,
       body,
       send: async () => {
+        setAuthNotice(null);
         writes.sent(write);
         const res = await postOperator<unknown>(path, body);
         writes.settle(write, res);
@@ -436,18 +439,30 @@ export function OperatorApp() {
       true,
     );
 
-  const applicationRequest = (applicationId: string, action: "suspend" | "reactivate") =>
+  const applicationRequest = (
+    applicationId: string,
+    action: "suspend" | "reactivate",
+    version: unknown,
+  ) =>
     operatorRequest(
       action === "suspend"
         ? `Suspends the application ${applicationId}: RataHQ refuses it until it is reactivated`
         : `Reactivates the application ${applicationId}: its unexpired tokens work again`,
       `/operator/applications/${encodeURIComponent(applicationId)}/lifecycle`,
       { action },
-      () => {
-        setAuthNotice({ tone: "ok", text: `Application lifecycle action (${action}) submitted.` });
-        return refreshOnboarding();
+      async () => {
+        const rows = await refreshOnboarding();
+        const current = rows?.find((row) => row.application_id === applicationId);
+        const expected = action === "suspend" ? "suspended" : "active";
+        if (current?.application_state !== expected) {
+          setAuthNotice({
+            tone: "warn",
+            text: `Could not confirm that ${applicationId} is ${expected}. Refresh before retrying.`,
+          });
+        }
       },
       true,
+      version,
     );
 
   const clientLifecycleRequest: PrepareRequest = () => {
@@ -839,7 +854,11 @@ export function OperatorApp() {
                             variant={suspended ? "default" : "danger"}
                             disabled={busy}
                             request={() =>
-                              applicationRequest(applicationId, suspended ? "reactivate" : "suspend")
+                              applicationRequest(
+                                applicationId,
+                                suspended ? "reactivate" : "suspend",
+                                client.application_lifecycle_version,
+                              )
                             }
                           >
                             {suspended ? "Reactivate" : "Suspend"} {applicationId}
