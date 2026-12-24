@@ -726,15 +726,56 @@ mod tests {
                 (entry.origin_membership, assignment)
             })
             .collect();
+        let split = SplitAuthorization {
+            case: case("split-case"),
+            merge_case: merge.case,
+            assignments,
+        };
+        let cap = confirm(
+            &mut register,
+            &mut phone,
+            StepUpAction::RemovePasskey,
+            SETTLED,
+        )
+        .unwrap();
+        let mut pending = rows_roundtrip(&register);
+        let removal = pending
+            .request_passkey_removal(&cap, retained, SETTLED)
+            .unwrap();
+        let mut fenced = rows_roundtrip(&pending);
+        fenced
+            .end_listed_split_access(&policy(), &split.merge_case, SETTLED)
+            .unwrap();
+        let fenced = rows_roundtrip(&fenced);
+        assert!(
+            fenced
+                .login_session_capability(fresh_login(&fenced, APP_A, "sub-bob"), NOW)
+                .is_err()
+        );
+        assert_eq!(fenced.passkeys.get(&alice).unwrap().passkeys.len(), 1);
+        assert!(
+            fenced
+                .passkeys
+                .get(&alice)
+                .unwrap()
+                .passkeys
+                .contains_key(&retained)
+        );
+        let mut expired = rows_roundtrip(&pending);
+        pending
+            .split_merge_at(&adjudicator(), split.clone(), removal.effective_at - 1)
+            .unwrap();
+        assert!(
+            pending.passkeys.get(&alice).unwrap().passkeys[&retained]
+                .removal
+                .is_none()
+        );
+        expired
+            .split_merge_at(&adjudicator(), split.clone(), removal.effective_at)
+            .unwrap();
+        assert!(!expired.passkeys.contains_key(&alice));
         register
-            .split_merge(
-                &adjudicator(),
-                SplitAuthorization {
-                    case: case("split-case"),
-                    merge_case: merge.case,
-                    assignments,
-                },
-            )
+            .split_merge_at(&adjudicator(), split, SETTLED)
             .unwrap();
         assert_eq!(numbers(&register, NOW), [retained]);
         assert!(

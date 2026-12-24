@@ -60,6 +60,11 @@ pub struct MergedBinding {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct MergeRecord {
+    /// Fresh for each application, even if a restored database reuses the case.
+    pub merge_id: String,
+    /// The list records a later split. Rebound authority was ended on restore.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rebound_access_ended: bool,
     pub case: ResolutionCaseId,
     pub continuing: SubjectId,
     pub duplicate: SubjectId,
@@ -133,8 +138,8 @@ pub struct DualControlApproval<'a> {
 impl IdentityRegister {
     /// Journal that a second, distinct adjudicator approved a frozen dual-control proposal.
     ///
-    /// The owning service calls this in the same command as the [`Self::merge_persons`] or
-    /// [`Self::split_merge`] it authorizes, so a refusal of either rolls both back. The
+    /// The owning service calls this in the same command as the [`Self::merge_persons_with_id`] or
+    /// [`Self::split_merge_at`] it authorizes, so a refusal of either rolls both back. The
     /// approver is the capability's actor; this crate cannot authenticate either party, so
     /// the distinctness of proposer and approver is the owning service's obligation, and it is
     /// only re-checked here as far as the recorded references allow.
@@ -181,16 +186,28 @@ impl IdentityRegister {
         })
     }
 
+    #[cfg(test)]
+    pub fn merge_persons(
+        &mut self,
+        cap: &RoleCapability,
+        authorization: MergeAuthorization,
+    ) -> Result<MergeRecord, IdentityError> {
+        let mut id = [0; 32];
+        id[..8].copy_from_slice(&self.next_sequence.to_be_bytes());
+        self.merge_persons_with_id(cap, authorization, id)
+    }
+
     /// Merge two canonical records adjudicated to be one actual human.
     ///
     /// A merge is a case disposition: the duplicate must have an open resolution case with
     /// exactly this identifier. Nothing is bulk copied — each membership and binding moves
     /// through an individually authorized, conflict-checked transition, and the complete
     /// before/after manifest is retained as a [`MergeRecord`] so the merge is repairable.
-    pub fn merge_persons(
+    pub fn merge_persons_with_id(
         &mut self,
         cap: &RoleCapability,
         authorization: MergeAuthorization,
+        random_id: [u8; 32],
     ) -> Result<MergeRecord, IdentityError> {
         self.preflighted(|register| {
             // All-or-nothing. The merge threads many individually authorized transitions together;
@@ -198,7 +215,7 @@ impl IdentityRegister {
             // conflict). Applying to a working clone and committing only on full success guarantees
             // that a refusal partway through mutates nothing, rather than leaving a membership
             // superseded and its pair reservation dropped with no MergeRecord to repair from.
-            register.transact(|working| working.apply_merge(cap, authorization))
+            register.transact(|working| working.apply_merge(cap, authorization, random_id))
         })
     }
 
@@ -206,6 +223,7 @@ impl IdentityRegister {
         &mut self,
         cap: &RoleCapability,
         authorization: MergeAuthorization,
+        random_id: [u8; 32],
     ) -> Result<MergeRecord, IdentityError> {
         require_capability(cap, &[IdentityActorRole::IdentityAdjudicator], "merge")?;
         let MergeAuthorization {
@@ -436,7 +454,21 @@ impl IdentityRegister {
                 person.resolution = ResolutionState::Settled;
             }
         }
+        let merge_id = hex::encode(random_id);
+        if random_id == [0; 32]
+            || self
+                .merges
+                .unordered_iter()
+                .any(|(_, merge)| merge.merge_id == merge_id)
+        {
+            return Err(IdentityError::MergeCaseRefused {
+                case: case.to_string(),
+                detail: "invalid or repeated merge identifier".to_owned(),
+            });
+        }
         let record = MergeRecord {
+            merge_id,
+            rebound_access_ended: false,
             case: case.clone(),
             continuing: continuing.clone(),
             duplicate: duplicate.clone(),
@@ -460,6 +492,15 @@ impl IdentityRegister {
         Ok(record)
     }
 
+    #[cfg(test)]
+    pub fn split_merge(
+        &mut self,
+        cap: &RoleCapability,
+        authorization: SplitAuthorization,
+    ) -> Result<(), IdentityError> {
+        self.split_merge_at(cap, authorization, 0)
+    }
+
     /// Repair an erroneous merge that joined two actual humans.
     ///
     /// Every relation the merge recorded must be individually assigned, and a relation may be
@@ -468,15 +509,16 @@ impl IdentityRegister {
     /// suspended and their bindings quarantined until the proper claimant is established.
     /// Nothing favourable moves merely because it was present on the merged record: a
     /// restored person comes back uncontrolled and provisional in every application.
-    pub fn split_merge(
+    pub fn split_merge_at(
         &mut self,
         cap: &RoleCapability,
         authorization: SplitAuthorization,
+        now: u64,
     ) -> Result<(), IdentityError> {
         self.preflighted(|register| {
             // All-or-nothing, like the merge it repairs: apply on a working clone and commit only
             // on full success, so a refusal during the mutation phase mutates nothing.
-            register.transact(|working| working.apply_split(cap, authorization))
+            register.transact(|working| working.apply_split(cap, authorization, now))
         })
     }
 
@@ -484,6 +526,7 @@ impl IdentityRegister {
         &mut self,
         cap: &RoleCapability,
         authorization: SplitAuthorization,
+        now: u64,
     ) -> Result<(), IdentityError> {
         require_capability(cap, &[IdentityActorRole::IdentityAdjudicator], "split")?;
         let SplitAuthorization {
@@ -725,16 +768,7 @@ impl IdentityRegister {
 
         // The split journal entry covers the removal of authority derived from
         // rebound sign-ins. Keep the continuing person's own credentials intact.
-        if let Some(mut set) = self.passkeys.remove(&merge.continuing) {
-            let rebound: BTreeSet<_> = merge.rebound_bindings().collect();
-            self.indexes.forget_passkeys(&set);
-            set.passkeys
-                .retain(|_, key| !rebound.contains(&key.added_through));
-            if !set.passkeys.is_empty() {
-                self.indexes.record_passkeys(&merge.continuing, &set);
-                self.passkeys.insert(merge.continuing.clone(), set);
-            }
-        }
+        self.end_rebound_passkeys(&merge, now);
 
         if let Some(record) = self.merges.get_mut(&merge_case) {
             record.split_repaired_by = Some(case.clone());
@@ -751,6 +785,91 @@ impl IdentityRegister {
             DependencyFence::EXHAUSTIVE,
         )?;
         Ok(())
+    }
+
+    /// Revoke the access covered by a listed split without assigning any relation.
+    /// The adjudicators must still repeat the split under dual control.
+    pub fn end_listed_split_access(
+        &mut self,
+        cap: &RoleCapability,
+        case: &ResolutionCaseId,
+        now: u64,
+    ) -> Result<(), IdentityError> {
+        require_capability(
+            cap,
+            &[IdentityActorRole::ConstitutionalPolicyAuthority],
+            "listed-split",
+        )?;
+        self.preflighted(|register| {
+            register.transact(|working| {
+                let merge = working.merges.get(case).cloned().ok_or_else(|| {
+                    IdentityError::MergeCaseRefused {
+                        case: case.to_string(),
+                        detail: "was never applied".to_owned(),
+                    }
+                })?;
+                if merge.rebound_access_ended || merge.split_repaired_by.is_some() {
+                    return Ok(());
+                }
+                for binding in merge.rebound_bindings() {
+                    if working
+                        .bindings
+                        .get(binding)
+                        .is_some_and(|record| !record.state.is_terminal())
+                    {
+                        working.transition_binding(
+                            cap,
+                            binding,
+                            BindingTransition::Revoke,
+                            "listed-split-revoked-binding",
+                        )?;
+                    }
+                }
+                working.end_rebound_passkeys(&merge, now);
+                if let Some(record) = working.merges.get_mut(case) {
+                    record.rebound_access_ended = true;
+                }
+                working.append(
+                    cap,
+                    IdentityEventKind::ListedSplitAccessEnded { case: case.clone() },
+                    EventRefs {
+                        subject: Some(merge.continuing),
+                        ..EventRefs::default()
+                    },
+                    "listed-split-access-ended",
+                    DependencyFence::EXHAUSTIVE,
+                )?;
+                Ok(())
+            })
+        })
+    }
+
+    fn end_rebound_passkeys(&mut self, merge: &MergeRecord, now: u64) {
+        let rebound: BTreeSet<_> = merge.rebound_bindings().collect();
+        if !self.passkeys.get(&merge.continuing).is_some_and(|set| {
+            set.passkeys
+                .values()
+                .any(|key| rebound.contains(&key.added_through))
+        }) {
+            return;
+        }
+        if let Some(mut set) = self.passkeys.remove(&merge.continuing) {
+            self.indexes.forget_passkeys(&set);
+            set.passkeys
+                .retain(|_, key| !rebound.contains(&key.added_through) && key.is_live(now));
+            if set.passkeys.is_empty() {
+                return;
+            }
+            // Never revive expired credentials. Keep a last usable key when
+            // the removal request relied on a now-revoked replacement.
+            if set.passkeys.values().all(|key| key.removal.is_some()) {
+                for key in set.passkeys.values_mut() {
+                    key.removal = None;
+                }
+            }
+            self.indexes.record_passkeys(&merge.continuing, &set);
+            self.passkeys.insert(merge.continuing.clone(), set);
+        }
     }
 
     fn restore_person_for_split(

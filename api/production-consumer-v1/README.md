@@ -84,10 +84,16 @@ the opaque proposal id, the case id, the actor and its reason, and on decisions
 A departure covers earlier memberships connected by a merge only while that merge stands.
 After the adjudicators approve a split, restoring an older database with the current
 removals list preserves the other person's membership. The split does not reverse a
-departure that person made independently.
+departure that person made independently. A split revokes passkeys added through
+rebound sign-ins. If all remaining live passkeys are pending removal, it cancels
+those removals. Expired passkeys stay expired. When a backup predates a listed
+split but contains its merge, startup ends rebound access immediately. Two
+adjudicators must repeat the split to assign memberships again.
 
 The merge approval's operation result carries the merge record, which names the membership ids a
-split must assign. A deployment with one adjudicator can propose but never approve. The
+split must assign. Its `merge_id` is a fresh random identifier of 64 lowercase hexadecimal
+characters. Approving the same case again after a restore creates a new merge id.
+A deployment with one adjudicator can propose but never approve. The
 service enforces distinct adjudicator *clients* and *keys*: pairwise distinct among
 adjudicators and distinct from every other client. No client may register or be rotated onto a key an
 adjudicator currently holds, or a rotated-away or revoked adjudicator key (remembered, at most

@@ -75,8 +75,8 @@ impl IdentityRegister {
         };
         let mut earlier = Vec::new();
         let mut visited = BTreeSet::from([membership_id.clone()]);
-        let mut pending = vec![(membership_id.clone(), Vec::new())];
-        while let Some((id, path)) = pending.pop() {
+        let mut pending = vec![(membership_id.clone(), person, Vec::new())];
+        while let Some((id, from_owner, path)) = pending.pop() {
             let mut origins = Vec::new();
             let mut mistaken = false;
             for merge in self
@@ -105,7 +105,7 @@ impl IdentityRegister {
                 .get(&id)
                 .and_then(|membership| membership.predecessor.as_ref())
                 .and_then(|id| self.memberships.get(id))
-                .filter(|before| !mistaken || &before.subject == person)
+                .filter(|before| !mistaken || &before.subject == from_owner)
                 .map(|before| &before.membership_id);
             // The predecessor of a merge successor is also in the manifest. Visit
             // the manifest first so the plain predecessor cannot bypass its condition.
@@ -116,11 +116,25 @@ impl IdentityRegister {
                     let mut through = path.clone();
                     through.extend(via);
                     earlier.push((membership, through.clone()));
-                    pending.push((origin.clone(), through));
+                    // A repaired successor may have belonged to the wrong person.
+                    // Follow the owner of the relation entering that successor.
+                    let owner = self
+                        .memberships
+                        .get(&id)
+                        .map_or(from_owner, |record| &record.subject);
+                    pending.push((origin.clone(), owner, through));
                 }
             }
         }
         earlier
+    }
+
+    /// Merges for which adjudicators have not yet assigned the relations again.
+    pub fn standing_merges(&self) -> impl Iterator<Item = &MergeRecord> {
+        self.merges
+            .sorted_iter()
+            .map(|(_, merge)| merge)
+            .filter(|merge| merge.split_repaired_by.is_none())
     }
 
     /// Repairs retained even after the corresponding journal entries expire.
@@ -396,10 +410,39 @@ mod tests {
         split(&mut harness, &record);
         assert_eq!(
             earlier(&harness, &held(&harness, "alias")),
-            [alias_b, successor.clone()]
+            [alias_b.clone(), successor.clone()]
         );
         let (joined, _) = harness.join_existing("alice", APP_B, "alice-own").unwrap();
         assert_eq!(earlier(&harness, &joined), [successor]);
+
+        // A later correct merge changes the final owner, but not the owner
+        // whose relation continued through the repaired successor.
+        let current = settled_person(&mut harness, "continuing", APP_B, "another-account");
+        harness
+            .open_resolution_case(
+                &adjudicator(),
+                &subject("alias"),
+                case("later-merge"),
+                DuplicateRiskDecision::SuspectedDuplicate,
+                "review",
+            )
+            .unwrap();
+        harness
+            .merge_persons(
+                &adjudicator(),
+                MergeAuthorization {
+                    case: case("later-merge"),
+                    continuing: subject("continuing"),
+                    duplicate: subject("alias"),
+                    rebind: BTreeSet::new(),
+                },
+            )
+            .unwrap();
+        harness
+            .leave_as(&subject("continuing"), &application(APP_B))
+            .unwrap();
+        harness.register = rows_roundtrip(&harness);
+        assert!(earlier(&harness, &current).contains(&alias_b));
     }
 
     #[test]

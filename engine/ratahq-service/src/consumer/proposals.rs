@@ -2,7 +2,7 @@
 //!
 //! One adjudicator files a proposal with a frozen payload (nothing in the register changes);
 //! a second, distinct, currently enabled adjudicator approves it, which applies exactly that
-//! payload through `merge_persons` / `split_merge` in the same command that journals the dual
+//! payload through `merge_persons_with_id` / `split_merge` in the same command that journals the dual
 //! control. The proposer may withdraw it; any other adjudicator may refuse it. Proposals expire
 //! after [`crate::client_auth::IDENTITY_PROPOSAL_TTL_SECONDS`].
 //!
@@ -786,15 +786,23 @@ impl RataHqService {
                     .map_err(identity_refusal)?;
                 match proposal.payload.clone() {
                     IdentityProposalPayload::Merge(merge) => {
+                        let mut random_id = [0; 32];
+                        getrandom::fill(&mut random_id).map_err(|error| {
+                            ServiceError::PersistenceFailed {
+                                detail: format!(
+                                    "operating-system randomness unavailable for merge: {error}"
+                                ),
+                            }
+                        })?;
                         merge_record = Some(
                             identity
-                                .merge_persons(&capability, merge)
+                                .merge_persons_with_id(&capability, merge, random_id)
                                 .map_err(identity_refusal)?,
                         );
                     }
                     IdentityProposalPayload::Split(split) => {
                         identity
-                            .split_merge(&capability, split)
+                            .split_merge_at(&capability, split, now)
                             .map_err(identity_refusal)?;
                     }
                 }

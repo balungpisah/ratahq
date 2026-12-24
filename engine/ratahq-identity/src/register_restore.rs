@@ -232,7 +232,7 @@ impl RestoredRegisterView<'_> {
         let repaired: BTreeSet<_> = self
             .merges
             .values()
-            .filter(|merge| merge.split_repaired_by.is_some())
+            .filter(|merge| merge.split_repaired_by.is_some() || merge.rebound_access_ended)
             .flat_map(MergeRecord::rebound_bindings)
             .collect();
         let mut credential_ids = BTreeSet::new();
@@ -330,7 +330,31 @@ impl RestoredRegisterView<'_> {
                 ));
             }
         }
+        let mut ids = BTreeSet::new();
         for (case, merge) in self.merges {
+            if merge.merge_id.len() != 64
+                || !merge
+                    .merge_id
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+                || merge.merge_id.bytes().all(|b| b == b'0')
+                || !ids.insert(&merge.merge_id)
+            {
+                return Self::refuse_restore(format!(
+                    "invalid or repeated merge identifier for {case}"
+                ));
+            }
+            if merge.rebound_access_ended
+                && merge.rebound_bindings().any(|id| {
+                    self.bindings
+                        .get(id)
+                        .is_none_or(|record| !record.state.is_terminal())
+                })
+            {
+                return Self::refuse_restore(format!(
+                    "merge {case} retains rebound access after a listed split"
+                ));
+            }
             if &merge.case != case {
                 return Self::refuse_restore(format!(
                     "merge record filed under {case} carries case {}",

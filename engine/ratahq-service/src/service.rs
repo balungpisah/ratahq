@@ -691,6 +691,20 @@ impl RataHqService {
         Ok(self.touch_identity().retire_membership_id(departed)?)
     }
 
+    pub(crate) fn end_listed_split_access(
+        &mut self,
+        case: &ratahq_identity::domain::ResolutionCaseId,
+        now: u64,
+    ) -> Result<(), ServiceError> {
+        let actor = ratahq_identity::domain::ActorRef::new("removals-list")?;
+        let cap = self
+            .bootstrap
+            .grant(IdentityActorRole::ConstitutionalPolicyAuthority, actor)?;
+        self.touch_identity()
+            .end_listed_split_access(&cap, case, now)?;
+        Ok(())
+    }
+
     /// Apply a departure again that this service, restored from an older backup, no longer has.
     /// Only the removals list calls this: it holds what the person already did. Grants are
     /// reclaimed exactly as when the person closes the departure.

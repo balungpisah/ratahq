@@ -1772,6 +1772,7 @@ async fn a_split_keeps_a_departure_with_its_owner_across_restore() {
             .0
             .merge_record
             .unwrap();
+        let between = store.detached_copy_for_test();
         for split in [split_first, !split_first] {
             if split {
                 let proposal = service
@@ -1818,6 +1819,40 @@ async fn a_split_keeps_a_departure_with_its_owner_across_restore() {
                     )
                     .await
                     .unwrap();
+                if split_first {
+                    // Roll back to the open case while retaining its cancellation.
+                    let retry = directory.join("same-case");
+                    std::fs::copy(&list, &retry).unwrap();
+                    let mut again =
+                        PersistedService::start(config(), backup.detached_copy_for_test())
+                            .await
+                            .unwrap();
+                    again.settle_removals(&retry).await.unwrap();
+                    let proposal = file_merge(&mut again, &first, "merge-then-split").await;
+                    again
+                        .approve_identity_proposal(
+                            &second,
+                            decide("approve", "merge", &proposal, ProposalDecision::Approve),
+                            NOW,
+                        )
+                        .await
+                        .unwrap();
+                    again
+                        .commit(|owner| owner.reapply_departure(&alice, DepartureStage::Closed))
+                        .await
+                        .unwrap();
+                    again.settle_removals(&retry).await.unwrap();
+                    assert_eq!(std::fs::read_to_string(&retry).unwrap().lines().count(), 3);
+                    let mut older =
+                        PersistedService::start(config(), backup.detached_copy_for_test())
+                            .await
+                            .unwrap();
+                    older.settle_removals(&retry).await.unwrap();
+                    assert_eq!(
+                        older.service().identity().membership(&bob).unwrap().state,
+                        MembershipState::Terminated
+                    );
+                }
             } else {
                 service
                     .commit(|owner| owner.reapply_departure(&alice, DepartureStage::Closed))
@@ -1830,6 +1865,29 @@ async fn a_split_keeps_a_departure_with_its_owner_across_restore() {
         assert_eq!(complete.lines().count(), 3);
         assert!(!complete.contains("case-7m1"));
         drop(service);
+        for _ in 0..2 {
+            let mut restored = PersistedService::start(config(), between.clone())
+                .await
+                .unwrap();
+            let settled = restored.settle_removals(&list).await.unwrap();
+            let identity = restored.service().identity();
+            assert_eq!(
+                identity
+                    .events()
+                    .iter()
+                    .filter(|event| event.reason_class == "listed-split-access-ended")
+                    .count(),
+                1
+            );
+            assert!(
+                identity
+                    .merge_record(&merge.case)
+                    .unwrap()
+                    .split_repaired_by
+                    .is_none()
+            );
+            assert_eq!(settled.splits_pending, 1);
+        }
         for copy in [backup.detached_copy_for_test(), backup] {
             let mut restored = PersistedService::start(config(), copy).await.unwrap();
             let settled = restored.settle_removals(&list).await.unwrap();

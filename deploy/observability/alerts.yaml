@@ -19,6 +19,14 @@ groups:
           summary: "RataHQ process is not scrapeable"
           runbook: operations/production-consumer-v1.md#steady-state-operation
 
+      - alert: RataHQListedSplitPending
+        expr: ratahq_startup_splits_pending > 0
+        labels:
+          severity: page
+        annotations:
+          summary: "A restored merge needs a repeat split by two adjudicators"
+          runbook: operations/production-consumer-v1.md#steady-state-operation
+
       - alert: RataHQNotAccepting
         expr: ratahq_readiness{component="accepting"} == 0
         for: 2m

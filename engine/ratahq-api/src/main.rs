@@ -416,11 +416,17 @@ async fn serve(runtime: LoadedRuntime) -> Result<(), &'static str> {
                 .settle_removals(path)
                 .await
                 .map_err(removals_refused)?;
+            telemetry::metrics().set_splits_pending(settled.splits_pending);
             telemetry::log(
-                Level::Info,
+                if settled.splits_pending > 0 {
+                    Level::Warn
+                } else {
+                    Level::Info
+                },
                 "startup-removals-settled",
                 &[
                     ("listed", Value::from(settled.listed)),
+                    ("splits_pending", Value::from(settled.splits_pending)),
                     (
                         "departures_applied",
                         Value::from(settled.departures_applied),
