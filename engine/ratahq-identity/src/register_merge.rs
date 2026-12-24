@@ -237,6 +237,14 @@ impl IdentityRegister {
                 detail: "is not the duplicate's open identity-resolution case".to_owned(),
             });
         }
+        // Passkeys stay with the person they were added for. A merge can neither move them nor
+        // end them without the person.
+        if self.passkeys.contains_key(&duplicate) {
+            return Err(IdentityError::MergeCaseRefused {
+                case: case.to_string(),
+                detail: "cannot run while the duplicate person has passkeys".to_owned(),
+            });
+        }
 
         let duplicate_memberships: Vec<MembershipRecord> = self
             .memberships_of(&duplicate)

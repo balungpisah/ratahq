@@ -90,7 +90,10 @@ adjudicator currently holds, or a rotated-away or revoked adjudicator key (remem
 verify that two adjudicators are different *humans*; that is the operator's custody duty. A
 `compromised` or `recovery-held` person takes part in no merge or split (the emergency fence and
 high-risk recovery freeze them): proposing is `422 identity-transition-refused`, and so is
-approving if the person became frozen after the proposal, which then stays pending. Refusals use `identity-subject-unknown` (404),
+approving if the person became frozen after the proposal, which then stays pending. A merge also returns
+`422 identity-transition-refused` if the duplicate has passkeys. The merge and split
+authorizations cover bindings but cannot assign passkeys. The last passkey cannot be
+removed on its own. Refusals use `identity-subject-unknown` (404),
 `identity-case-already-open` and `identity-case-absent` (409), `identity-transition-refused`
 (422) and `identity-authority-insufficient` (403). Malformed `{subject}` or `{case}` path ids are `400
 malformed-request`. Each write's business-history entry carries `reason_class` and

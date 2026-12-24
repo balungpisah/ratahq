@@ -620,6 +620,44 @@ mod tests {
     }
 
     #[test]
+    fn a_duplicate_person_with_passkeys_is_not_merged() {
+        let mut register = core_register();
+        first(&mut register, &mut device(1));
+        let other = settled_person(&mut register, "carol", APP_B, "user-carol");
+        register
+            .open_resolution_case(
+                &adjudicator(),
+                &subject("alice"),
+                case("case-merge"),
+                DuplicateRiskDecision::SuspectedDuplicate,
+                "identity-resolution-case-opened",
+            )
+            .unwrap();
+        let authorization = MergeAuthorization {
+            case: case("case-merge"),
+            continuing: subject("carol"),
+            duplicate: subject("alice"),
+            rebind: std::collections::BTreeSet::new(),
+        };
+        assert!(matches!(
+            register
+                .merge_persons(&adjudicator(), authorization.clone())
+                .unwrap_err(),
+            IdentityError::MergeCaseRefused { .. }
+        ));
+        // It is the passkeys that stop it.
+        let set = register.passkeys.remove(&subject("alice")).unwrap();
+        register.indexes.forget_passkeys(&set);
+        register
+            .merge_persons(&adjudicator(), authorization)
+            .unwrap();
+        assert_eq!(
+            register.membership(&other).unwrap().subject,
+            subject("carol")
+        );
+    }
+
+    #[test]
     fn another_passkey_needs_an_existing_one() {
         let mut register = core_register();
         let (mut phone, mut laptop) = (device(1), device(2));
