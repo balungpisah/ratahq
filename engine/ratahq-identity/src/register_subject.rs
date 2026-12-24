@@ -73,13 +73,14 @@ fn rights_admits(
 }
 
 /// A departure session lives only while its membership is `leaving`; the binding it names is
-/// the one the leave revoked.
+/// the one the leave revoked, unless a split has ended it since.
 fn departure_admits(
     binding: &BindingRecord,
     membership: &MembershipRecord,
     person: &PersonRecord,
 ) -> bool {
     binding.membership_id == membership.membership_id
+        && binding.fenced_by != Some(BindingFence::Split)
         && membership.state == MembershipState::Leaving
         && person.admits_relation()
 }

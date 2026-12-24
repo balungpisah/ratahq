@@ -660,7 +660,18 @@ impl IdentityRegister {
             })?;
             match (assignment, merged.outcome.clone()) {
                 (SplitAssignment::RemainsWith { .. }, MergeMembershipOutcome::RemainedCurrent) => {
-                    self.advance_epochs(cap, &merged.origin_membership, "split-advanced-epochs")?;
+                    // A relation that ended since the merge has nothing left to fence.
+                    if self
+                        .memberships
+                        .get(&merged.origin_membership)
+                        .is_none_or(|record| !record.state.is_terminal())
+                    {
+                        self.advance_epochs(
+                            cap,
+                            &merged.origin_membership,
+                            "split-advanced-epochs",
+                        )?;
+                    }
                 }
                 (SplitAssignment::AssignTo { subject }, outcome) => {
                     self.restore_person_for_split(cap, subject, &case)?;
@@ -668,12 +679,19 @@ impl IdentityRegister {
                         MergeMembershipOutcome::SupersededWithSuccessor {
                             successor_membership,
                         } => {
-                            self.transition_membership(
-                                cap,
-                                &successor_membership,
-                                MembershipTransition::Supersede,
-                                "erroneous-merge-repair",
-                            )?;
+                            // A departure since the merge, pending or closed, stands.
+                            let current = self.latest_successor(&successor_membership);
+                            if self.memberships.get(&current).is_some_and(|record| {
+                                next_membership_state(record.state, MembershipTransition::Supersede)
+                                    .is_some()
+                            }) {
+                                self.transition_membership(
+                                    cap,
+                                    &current,
+                                    MembershipTransition::Supersede,
+                                    "erroneous-merge-repair",
+                                )?;
+                            }
                             successor_membership
                         }
                         _ => merged.origin_membership.clone(),
@@ -711,7 +729,7 @@ impl IdentityRegister {
                     let ambiguous = match outcome {
                         MergeMembershipOutcome::SupersededWithSuccessor {
                             successor_membership,
-                        } => successor_membership,
+                        } => self.latest_successor(&successor_membership),
                         _ => merged.origin_membership.clone(),
                     };
                     if self.memberships.get(&ambiguous).is_some_and(|record| {
@@ -845,6 +863,21 @@ impl IdentityRegister {
                             .split_access(merge, merged_at)
                             .ends_recovery(&merge.continuing, attempt)
                 })
+    }
+
+    /// The membership that carries `id` on after later merges, or `id` itself. A successor is
+    /// always a later membership, so the walk ends.
+    fn latest_successor(&self, id: &MembershipId) -> MembershipId {
+        let mut latest = id;
+        while let Some(next) = self
+            .memberships
+            .get(latest)
+            .and_then(|record| record.successor.as_ref())
+            .filter(|next| *next > latest)
+        {
+            latest = next;
+        }
+        latest.clone()
     }
 
     /// What splitting `merge` ends. It starts from the sign-ins the merge moved and those
@@ -1111,6 +1144,8 @@ impl IdentityRegister {
             };
             if next_binding_state(binding.state, transition).is_some() {
                 self.transition_binding(cap, id, transition, "split-ended-binding")?;
+            } else if binding.fenced_by == Some(BindingFence::Departure) {
+                self.end_departure_sign_in(cap, id)?;
             }
         }
         for id in &access.claimed {
@@ -1152,6 +1187,50 @@ impl IdentityRegister {
         self.invitations
             .retain(|_, invitation| !access.invited.contains(&invitation.membership));
         Ok(())
+    }
+
+    /// A sign-in the leave of its membership revoked could still finish that departure. Where
+    /// the split ends the sign-in, it no longer can; the departure itself stands.
+    fn end_departure_sign_in(
+        &mut self,
+        cap: &RoleCapability,
+        id: &BindingId,
+    ) -> Result<(), IdentityError> {
+        let Some(membership) = self
+            .bindings
+            .get(id)
+            .and_then(|binding| self.memberships.get(&binding.membership_id))
+            .filter(|membership| membership.state == MembershipState::Leaving)
+            .cloned()
+        else {
+            return Ok(());
+        };
+        let binding_epoch = checked_advance(membership.binding_epoch, "binding-epoch")?;
+        if let Some(record) = self.memberships.get_mut(&membership.membership_id) {
+            record.binding_epoch = binding_epoch;
+        }
+        if let Some(record) = self.bindings.get_mut(id) {
+            record.fenced_by = Some(BindingFence::Split);
+            record.binding_epoch = binding_epoch;
+        }
+        self.append(
+            cap,
+            IdentityEventKind::MembershipBindingEpochFenced {
+                state: membership.state.as_token().to_owned(),
+            },
+            EventRefs {
+                subject: Some(membership.subject),
+                application: Some(membership.application),
+                tenant: Some(membership.tenant),
+                membership: Some(membership.membership_id),
+                membership_epoch: Some(membership.membership_epoch),
+                binding: Some(id.clone()),
+                binding_epoch: Some(binding_epoch),
+                ..EventRefs::default()
+            },
+            BindingFence::Split.reason_class(),
+            DependencyFence::BINDING_ONLY,
+        )
     }
 
     /// TEST SUPPORT ONLY — the register as a build from before sources were recorded left it.
@@ -1901,6 +1980,137 @@ mod tests {
         // Carol's sign-ins from before the later merge stay.
         assert_eq!(state(&after, &own_invitation), BindingState::Active);
         assert_eq!(session(&after, "sub-carol").membership(), Some(&carol));
+    }
+
+    /// Whoever signs in with `sub` leaves alice's membership.
+    fn leave(register: &mut IdentityRegister, sub: &str) {
+        let cap = stepped(register, sub, StepUpAction::Leave);
+        register
+            .leave_application(&cap, &subject("alice"), &application(APP_A))
+            .unwrap();
+    }
+
+    /// Sign in with `sub`, whose membership was left, and close the departure.
+    fn finish_leaving(
+        register: &mut IdentityRegister,
+        sub: &str,
+        membership: &MembershipId,
+    ) -> Result<(), IdentityError> {
+        let cap =
+            register.login_session_capability(fresh_login(register, APP_A, sub), tokens::NOW)?;
+        assert_eq!(cap.class(), SubjectSessionClass::Departure);
+        let cap = register.step_up(
+            cap,
+            fresh_login(register, APP_A, sub),
+            StepUpAction::Leave,
+            STEP_UP_STARTED,
+            tokens::NOW,
+        )?;
+        register.close_departure(&cap, membership)
+    }
+
+    #[test]
+    fn a_split_stands_beside_a_departure_only_the_owner_can_still_finish() {
+        let mut h = register();
+        let (own, split) = mistaken_merge(&mut h);
+        let resumable = h.session_anchor(&session(&h, "sub-other")).unwrap();
+        leave(&mut h, "sub-other");
+        let departing = h
+            .login_session_capability(fresh_login(&h, APP_A, "sub-other"), tokens::NOW)
+            .unwrap();
+        let anchor = h.session_anchor(&departing).unwrap();
+        h.resume_departure(&resumable).unwrap();
+
+        let mut after = split_across_restarts(&h, &split);
+        assert_eq!(
+            after.membership(&own).unwrap().state,
+            MembershipState::Leaving
+        );
+        assert!(after.capability_from_anchor(&anchor).is_err());
+        assert!(after.resume_departure(&resumable).is_err());
+        assert!(finish_leaving(&mut after, "sub-other", &own).is_err());
+        finish_leaving(&mut after, "sub-alice", &own).unwrap();
+        assert_eq!(
+            after.membership(&own).unwrap().state,
+            MembershipState::Terminated
+        );
+
+        // A departure closed before the split stays closed.
+        finish_leaving(&mut h, "sub-other", &own).unwrap();
+        let after = split_across_restarts(&h, &split);
+        assert_eq!(
+            after.membership(&own).unwrap().state,
+            MembershipState::Terminated
+        );
+    }
+
+    #[test]
+    fn a_split_repairs_a_relation_that_left_or_moved_on_since_the_merge() {
+        for since in ["leaving", "terminated", "superseded"] {
+            let mut h = register();
+            with_route(&mut h, APP_A);
+            settled_person(&mut h, "alice", APP_B, "user-1b");
+            let other = login_settled(&mut h, "alias", "sub-other");
+            settled_person(&mut h, "carol", APP_B, "user-3b");
+            let moved = BTreeSet::from([alice_binding(&h, &other)]);
+            merge_into(&mut h, "case-merge", "alice", "alias", moved);
+            let successor = h
+                .pair_reserving_membership(&subject("alice"), &application(APP_A))
+                .unwrap()
+                .membership_id
+                .clone();
+            let expected = match since {
+                "superseded" => {
+                    merge_into(&mut h, "case-later", "carol", "alice", BTreeSet::new());
+                    MembershipState::Superseded
+                }
+                _ => {
+                    leave(&mut h, "sub-other");
+                    if since == "terminated" {
+                        finish_leaving(&mut h, "sub-other", &successor).unwrap();
+                        MembershipState::Terminated
+                    } else {
+                        MembershipState::Leaving
+                    }
+                }
+            };
+            let carried_on = h
+                .pair_reserving_membership(&subject("carol"), &application(APP_A))
+                .map(|membership| membership.membership_id.clone());
+            assert_eq!(carried_on.is_some(), since == "superseded");
+            let split = SplitAuthorization {
+                case: case("case-split"),
+                merge_case: case("case-merge"),
+                assignments: BTreeMap::from([(
+                    other,
+                    SplitAssignment::AssignTo {
+                        subject: subject("alias"),
+                    },
+                )]),
+            };
+            let after = split_across_restarts(&h, &split);
+            assert_eq!(after.membership(&successor).unwrap().state, expected);
+            // What a later merge made of the relation ends with it.
+            if let Some(carried_on) = carried_on {
+                assert_eq!(
+                    after.membership(&carried_on).unwrap().state,
+                    MembershipState::Superseded
+                );
+            }
+            assert!(
+                after
+                    .login_session_capability(fresh_login(&after, APP_A, "sub-other"), tokens::NOW)
+                    .is_err()
+            );
+            assert!(unbound(&after, APP_A, "sub-other"));
+            assert_eq!(
+                after
+                    .pair_reserving_membership(&subject("alias"), &application(APP_A))
+                    .unwrap()
+                    .state,
+                MembershipState::Provisional
+            );
+        }
     }
 
     #[test]

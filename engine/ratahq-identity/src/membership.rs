@@ -379,14 +379,16 @@ impl BindingCause {
     }
 }
 
-/// Why a binding was fenced, where a later decision depends on the cause. Only the departure
-/// fence is recorded: a sign-in through a binding a leave revoked earns a departure session,
-/// and no other revocation does.
+/// Why a binding was fenced, where a later decision depends on the cause: a sign-in through a
+/// binding a leave revoked earns a departure session, unless a split ended that sign-in, and
+/// no other revocation does.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum BindingFence {
     /// Revoked by the leave or close of its own membership.
     Departure,
+    /// Revoked by the leave of its membership, then ended by a split of an erroneous merge.
+    Split,
 }
 
 impl BindingFence {
@@ -394,6 +396,7 @@ impl BindingFence {
     pub fn reason_class(self) -> &'static str {
         match self {
             Self::Departure => "departure-fence",
+            Self::Split => "split-ended-departure-sign-in",
         }
     }
 }
