@@ -21,6 +21,27 @@ SUBSTANTIVE_ROOT_GATES = {
 }
 
 
+FALSIFICATION_JOB = "readiness"  # A required check; a job that is not required cannot stop a merge.
+FALSIFICATION_COMMAND = "python3 scripts/falsify_guards.py"  # No names: every guarantee runs.
+
+
+def falsification_errors(workflow: str) -> list[str]:
+    """Why Verification could pass without falsifying every security guard."""
+    job = re.search(
+        rf"^  {FALSIFICATION_JOB}:\n((?:(?:    .*| *)\n)*)", workflow + "\n", flags=re.MULTILINE
+    )
+    if job is None:
+        return [f"verification.yml has no {FALSIFICATION_JOB} job"]
+    errors = []
+    step = rf"^      - name: .+\n        run: {re.escape(FALSIFICATION_COMMAND)}\n(?!        )"
+    if len(re.findall(step, job[1], flags=re.MULTILINE)) != 1:
+        errors.append(f"the {FALSIFICATION_JOB} job must have one plain step `{FALSIFICATION_COMMAND}`")
+    # GitHub reports a skipped required job as passed, and `needs` skips a job when another fails.
+    for key in sorted(set(re.findall(r"^ +(?:- )?(if|needs|continue-on-error) *:", job[1], flags=re.MULTILINE))):
+        errors.append(f"`{key}` in the {FALSIFICATION_JOB} job could skip or ignore guard falsification")
+    return errors
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--wiring-only", action="store_true")
@@ -49,6 +70,10 @@ def main() -> int:
         errors.append("aggregate runner does not verify final review evidence")
     if "CHECK: python3 scripts/check_final_review.py review-evidence.json" not in root_text:
         errors.append("G19 does not verify final review evidence")
+
+    errors += falsification_errors(
+        (repo / ".github/workflows/verification.yml").read_text(encoding="utf-8")
+    )
 
     if args.current_status:
         states = {

@@ -280,6 +280,9 @@ pub enum IdentityEventKind {
     MembershipBindingEpochFenced {
         state: String,
     },
+    LeaveCancelled {
+        after: String,
+    },
     MembershipTransitioned {
         transition: MembershipTransition,
         before: String,

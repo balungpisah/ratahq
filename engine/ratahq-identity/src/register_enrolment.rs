@@ -1793,6 +1793,45 @@ mod tests {
     }
 
     #[test]
+    fn a_pending_departure_refuses_a_claim_before_either_repair() {
+        for listed in [true, false] {
+            let (mut h, id) = with_declared();
+            core_member(&mut h, "dana", "sub-dana");
+            merge_into_declared(&mut h, &id, APP_A, true);
+            let cap = stepped(&h, "sub-other", crate::subject::StepUpAction::Leave);
+            let holder = cap.subject().clone();
+            h.leave_application(&cap, &holder, &application(APP_A))
+                .unwrap();
+            let cap = h
+                .login_session_capability(fresh_login(&h, APP_B, "sub-dana"), tokens::NOW)
+                .unwrap();
+            assert!(matches!(
+                h.claim_unclaimed_membership(&cap, &id, "ceremony-001", tokens::NOW),
+                Err(IdentityError::SubjectCapabilityRefused {
+                    reason: "target membership is not active"
+                })
+            ));
+            let after = if listed {
+                let mut copy = rows_roundtrip(&h);
+                copy.end_listed_split_access(
+                    &policy(),
+                    &case("case-merge"),
+                    tokens::NOW,
+                    &BTreeMap::new(),
+                )
+                .unwrap();
+                rows_roundtrip(&copy)
+            } else {
+                repair(&h, true)
+            };
+            let row = after.membership(&id).unwrap();
+            assert_eq!(row.subject, holder);
+            assert_eq!(row.state, MembershipState::Active);
+            assert!(after.provider_principal_bound(&fresh_login(&after, APP_A, "sub-declared")));
+        }
+    }
+
+    #[test]
     fn a_split_reaches_a_membership_somebody_claimed_since_the_merge() {
         for (app, moved, recorded) in every_merge() {
             let (mut h, declared) = with_declared();

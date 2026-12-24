@@ -75,9 +75,9 @@ use indexes::RegisterIndexes;
 #[path = "register_merge.rs"]
 mod merge;
 pub use merge::{
-    DualControlApproval, MergeAuthorization, MergeBindingOutcome, MergeMembershipOutcome,
-    MergeRecord, MergedBinding, MergedMembership, SplitAssignment, SplitAuthorization,
-    SplitDepartureEvidence,
+    CancelledLeaves, DualControlApproval, ListedLeaves, MergeAuthorization, MergeBindingOutcome,
+    MergeMembershipOutcome, MergeRecord, MergedBinding, MergedMembership, SplitAssignment,
+    SplitAuthorization, SplitDepartureEvidence,
 };
 #[path = "register_journal.rs"]
 mod journal;
@@ -325,6 +325,30 @@ fn revalidate_membership_tenant(
     }
     Ok(())
 }
+/// A fresh command input consumed by exactly one departure. Restoring an
+/// older database must never issue an identifier from a discarded timeline.
+pub struct DepartureId([u8; 32]);
+
+impl DepartureId {
+    pub fn fresh() -> Result<Self, IdentityError> {
+        use ring::rand::{SecureRandom, SystemRandom};
+        let mut id = [0; 32];
+        SystemRandom::new()
+            .fill(&mut id)
+            .map_err(|_| IdentityError::InvalidIdentifier {
+                field: "departure",
+                reason: "random source unavailable".into(),
+            })?;
+        Ok(Self(id))
+    }
+
+    /// Deterministic input for comparing two executions of one command.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn for_test(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+}
+
 impl IdentityRegister {
     /// Apply a command to a working copy of the whole register and install it only after the
     /// command succeeds. Used only by merge and split, whose chains of individually authorized
@@ -1273,7 +1297,13 @@ impl IdentityRegister {
                 transition,
                 MembershipTransition::Leave | MembershipTransition::CloseTermination
             ) {
-                return register.apply_leave_or_close(cap, membership_id, transition, reason_class);
+                return register.apply_leave_or_close(
+                    cap,
+                    membership_id,
+                    transition,
+                    reason_class,
+                    None,
+                );
             }
             register.apply_single_membership_transition(
                 cap,
@@ -1454,6 +1484,7 @@ impl IdentityRegister {
         membership_id: &MembershipId,
         transition: MembershipTransition,
         reason_class: &str,
+        departure_id: Option<DepartureId>,
     ) -> Result<MembershipState, IdentityError> {
         require_capability(
             cap,
@@ -1487,6 +1518,25 @@ impl IdentityRegister {
         self.require_sequence_headroom(
             1 + live.len() as u64 + u64::from(self.has_departing_passkeys(&membership)),
         )?;
+        let departure = if leaving {
+            let id = match departure_id {
+                Some(id) => id,
+                None => DepartureId::fresh()?,
+            };
+            Some(crate::membership::Departure {
+                id: hex::encode(id.0),
+                before: membership.state,
+                suspended_during_leave: false,
+                bindings: live
+                    .iter()
+                    .filter_map(|id| self.bindings.get(id).map(|row| (id.clone(), row.state)))
+                    .collect(),
+                starter: None,
+                notified: false,
+            })
+        } else {
+            None
+        };
         let after = if leaving {
             Some(self.apply_single_membership_transition(
                 cap,
@@ -1508,7 +1558,14 @@ impl IdentityRegister {
             )?;
         }
         match after {
-            Some(after) => Ok(after),
+            Some(after) => {
+                if let Some(record) = self.memberships.get_mut(membership_id) {
+                    record.departure = departure;
+                    record.leave_cancelled = false;
+                    record.departure_replayed = false;
+                }
+                Ok(after)
+            }
             None => self.apply_single_membership_transition(
                 cap,
                 membership_id,
@@ -1531,6 +1588,18 @@ impl IdentityRegister {
         subject: &SubjectId,
         application: &ApplicationId,
     ) -> Result<MembershipId, IdentityError> {
+        self.leave_application_with_id(cap, subject, application, DepartureId::fresh()?)
+    }
+
+    /// Same checks as [`Self::leave_application`], with the command's entropy
+    /// already supplied by its caller.
+    pub fn leave_application_with_id(
+        &mut self,
+        cap: &SubjectCapability,
+        subject: &SubjectId,
+        application: &ApplicationId,
+        id: DepartureId,
+    ) -> Result<MembershipId, IdentityError> {
         self.preflighted(|register| {
             register.require_subject(cap, "leave", subject)?;
             let membership_id = register
@@ -1547,12 +1616,20 @@ impl IdentityRegister {
                 SubjectSessionClass::Ordinary,
             )?;
             register.require_step_up(cap, crate::subject::StepUpAction::Leave)?;
-            register.transition_membership(
+            register.apply_leave_or_close(
                 &cap.role,
                 &membership_id,
                 MembershipTransition::Leave,
                 "authorized-departure",
+                Some(id),
             )?;
+            if let Some(departure) = register
+                .memberships
+                .get_mut(&membership_id)
+                .and_then(|row| row.departure.as_mut())
+            {
+                departure.starter = cap.binding().cloned();
+            }
             Ok(membership_id)
         })
     }
@@ -2014,6 +2091,8 @@ impl IdentityRegister {
             state,
             tombstoned_from: None,
             departure_replayed: false,
+            departure: None,
+            leave_cancelled: false,
             membership_epoch: 1,
             binding_epoch: 1,
             creation_route: route,
@@ -2243,6 +2322,16 @@ impl IdentityRegister {
                 self.quarantine_active_bindings_of(cap, membership_id, reason_class)?;
             }
         }
+        // Leaving has already fenced every binding. Remember the independent
+        // hold even if control is recovered before the departure is reversed.
+        let leaving: Vec<_> = self
+            .memberships_of(subject)
+            .filter(|m| m.state == MembershipState::Leaving)
+            .map(|m| m.membership_id.clone())
+            .collect();
+        for id in leaving {
+            self.hold_departure(&id);
+        }
         if quarantine_bindings {
             // Every live binding of the person, whatever its membership's state: a membership
             // that was already suspended (so not re-suspended above) keeps no login-resolving
@@ -2257,6 +2346,15 @@ impl IdentityRegister {
             }
         }
         Ok(())
+    }
+
+    fn hold_departure(&mut self, id: &MembershipId) {
+        if let Some(row) = self.memberships.get_mut(id)
+            && row.state == MembershipState::Leaving
+            && let Some(d) = &mut row.departure
+        {
+            d.suspended_during_leave = true;
+        }
     }
 
     fn quarantine_active_bindings_of(

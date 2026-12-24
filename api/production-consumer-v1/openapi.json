@@ -2851,7 +2851,7 @@
     "/subject/memberships/current/leave": {
       "post": {
         "operationId": "leaveSubjectMembership",
-        "description": "Leave the session's membership: ordinary session and a fresh leave step-up (401 subject-step-up-required). Every session of the membership is revoked and every binding fenced; the response sets a departure-class session (without step-up) that alone may close the departure. An exact replay from a live session returns the original receipt and no new session; a replay from the session this leave revoked (same x-csrf-token and Idempotency-Key, within 300 s) returns the original receipt with a fresh departure session. Tenant history records subject-left (leaving) by handle.",
+        "description": "Leave the session's membership: ordinary session and a fresh leave step-up (401 subject-step-up-required). Every session of the membership is revoked and every binding fenced; the response sets a departure-class session (without step-up) that alone may close the departure. An exact replay from a live session returns the original receipt and no new session; a replay from the session this leave revoked (same x-csrf-token and Idempotency-Key, within 300 s) returns the original receipt with a fresh departure session. Tenant history records subject-left (leaving) by handle. Readers must handle subject-leave-cancelled for that handle and refresh the membership.",
         "security": [
           {
             "subjectSession": []

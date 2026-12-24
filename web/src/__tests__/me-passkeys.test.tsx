@@ -427,6 +427,18 @@ describe("The person's page", () => {
     ],
   });
 
+  it("explains a cancelled leave only when the membership says so", async () => {
+    const current = membership([], null).memberships[0]!;
+    record = { "": { memberships: [{ ...current, leave_cancelled: true }] } };
+    render(<MeApp />);
+    await screen.findByText(/account merge was undone.*Leave this membership/);
+    cleanup();
+    record = { "": membership([], null) };
+    render(<MeApp />);
+    await screen.findByText("Nothing recorded yet.");
+    expect(screen.queryByText(/account merge was undone/)).toBeNull();
+  });
+
   it("adds older records to the account they belong to", async () => {
     record = { "": membership(["claim-2"], "claim-2"), "claim-2": membership(["claim-1"], null) };
     render(<MeApp />);

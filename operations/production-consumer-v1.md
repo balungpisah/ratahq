@@ -909,10 +909,31 @@ departure and every erasure. At each start, before the service answers anybody, 
 the database lacks. `seed` and the offline commands that write do the same before they write.
 Without a list the service does not start.
 
-The file format is `ratahq-removals-list/5`. When startup reports an older
-version and the required version, stop and keep the database and list together.
-In a disposable development setup, recreate both the database and the list
-with the current release.
+The file format is `ratahq-removals-list/6`. Each leave has its own identifier.
+The opening and closure share it. A split records the identifiers it cancelled
+in the same authenticated entry. On restore a closure takes precedence, a
+cancelled opening stays cancelled and a later departure has a new identifier.
+The split's entry also names the open leaves it let stand, and an open leave
+names the splits that leave its sign-in alone, both those decided when it was
+listed and those still waiting to be repeated. A repeated split never
+cancels those leaves, even when the backup lacks the sign-in they were begun
+with. It cancels an open leave only when it was begun through the access the
+split ends, or when neither the database nor the list shows whose it is.
+A copy from before a merge can hold one leave on several memberships. Cancelling
+it cancels it on all of them, unless it was finished on one. The application's
+history names only the membership it was told was left.
+If a restored copy lacks the membership the application was told about, no
+cancellation event is sent, so the application must read the current state after
+a restore. If a copy from before a merge lacks the sign-in a person left with,
+and that merge is then undone for the first time, their leave is cancelled. The
+person sees the notice and can leave again.
+A leave that the repeated split cancels does not count as evidence of who left,
+so it is no reason to refuse a named assignment.
+Startup refuses both open and closed departures that lack their identifier
+or prior state. This can appear as `authority rows refuse start (loader)`
+before the list is read. For this error or a list version mismatch, stop
+and keep the database and list together. Only in a disposable development
+setup, recreate both the database and the list with the current release.
 
 **Never rebuild the list from a database that holds real data.** Doing so loses
 every entry absent from that database, including departures and erasures since

@@ -7,7 +7,7 @@ use std::{
     sync::Arc,
 };
 
-use ratahq_identity::{DepartureStage, MergeMembershipOutcome, domain::MembershipId};
+use ratahq_identity::{DepartureStage, ListedLeaves, MergeMembershipOutcome, domain::MembershipId};
 use ratahq_store::Store;
 
 use super::PersistedService;
@@ -28,6 +28,15 @@ fn settle_refusal(error: EvidencePersistenceError) -> ServiceError {
                 .to_owned(),
         },
         error => evidence_refusal(error),
+    }
+}
+
+fn settlement_time() -> Result<u64, ServiceError> {
+    match crate::evidence_persistence::system_evidence_clock()() {
+        0 => Err(ServiceError::RemovalsRefused {
+            detail: "clock unavailable for listed split".to_owned(),
+        }),
+        now => Ok(now),
     }
 }
 
@@ -63,28 +72,80 @@ impl<S: Store + 'static> PersistedService<S> {
 
         // Resolve every repair before considering any departure, including a split
         // committed immediately before a crash that prevented its append.
-        let repairs: BTreeSet<_> = self
+        let repairs: Vec<_> = self
             .service
             .identity()
             .repaired_merges()
-            .map(|merge| list.merge_tag(merge))
+            .map(|merge| list.split(merge))
             .collect();
-        let mut split = repairs.clone();
-        for entry in &removals {
-            if let Removal::Split { merge } = entry {
-                split.insert(merge.clone());
+        let mut cancellations = BTreeMap::<String, BTreeSet<String>>::new();
+        // By split, the leaves shown not to have come through what it ended.
+        let mut own = BTreeMap::<String, BTreeSet<String>>::new();
+        // A terminal commit may have reached disk before its list append.
+        let mut closed: BTreeSet<_> = self
+            .service
+            .identity()
+            .departures()
+            .filter(|(_, stage)| *stage == DepartureStage::Closed)
+            .filter_map(|(row, _)| row.departure_id().map(str::to_owned))
+            .collect();
+        for entry in repairs.iter().chain(&removals) {
+            if let Removal::Departure {
+                leave,
+                after_splits,
+                ..
+            } = entry
+            {
+                for merge in after_splits {
+                    own.entry(merge.clone()).or_default().insert(leave.clone());
+                }
+            }
+            match entry {
+                Removal::Split {
+                    merge,
+                    cancelled,
+                    kept,
+                } => {
+                    cancellations
+                        .entry(merge.clone())
+                        .or_default()
+                        .extend(cancelled.iter().cloned());
+                    own.entry(merge.clone())
+                        .or_default()
+                        .extend(kept.iter().cloned());
+                }
+                Removal::Departure {
+                    stage: DepartureStage::Closed,
+                    leave,
+                    ..
+                } => {
+                    closed.insert(leave.clone());
+                }
+                _ => {}
             }
         }
+        let split: BTreeSet<_> = cancellations.keys().cloned().collect();
+        let cancelled: BTreeSet<_> = cancellations
+            .values()
+            .flatten()
+            .filter(|id| !closed.contains(*id))
+            .cloned()
+            .collect();
+        let mut notices = BTreeMap::new();
+        let mut facts = BTreeMap::new();
         // A replacement may name a merge successor or an already superseded
         // origin. The latter never changes state during departure replay.
         let mut relations = BTreeMap::<_, Vec<_>>::new();
         for merge in self.service.identity().standing_merges() {
-            if !split.contains(&list.merge_tag(merge)) {
+            let tag = list.merge_tag(merge);
+            if !split.contains(&tag) {
                 continue;
             }
             list.split_departures
                 .entry(merge.merge_id.clone())
-                .or_default();
+                .or_default()
+                .own
+                .extend(own.get(&tag).into_iter().flatten().cloned());
             for entry in &merge.memberships {
                 match &entry.outcome {
                     MergeMembershipOutcome::RemainedCurrent => continue,
@@ -112,11 +173,27 @@ impl<S: Store + 'static> PersistedService<S> {
         for (index, removal) in removals.into_iter().enumerate() {
             match removal {
                 Removal::Departure {
+                    leave,
+                    starter,
+                    notified,
                     membership,
                     earlier,
                     stage,
                     replayed_close,
+                    after_splits: _,
                 } => {
+                    if cancelled.contains(&leave) {
+                        let id = MembershipId::new(membership.membership_id.clone())?;
+                        if let Some(held) = self.service.identity().membership(&id)
+                            && list.is_listed(&membership, held)
+                        {
+                            notices.insert(leave, BTreeMap::from([(id, notified)]));
+                        }
+                        continue;
+                    }
+                    // Where two open leaves meet on one membership of an older copy, it
+                    // takes the one a repeated split still has to judge.
+                    let judged = own.values().any(|leaves| leaves.contains(&leave));
                     let mut present = false;
                     let applicable = std::iter::once(&membership)
                         .chain(
@@ -152,11 +229,26 @@ impl<S: Store + 'static> PersistedService<S> {
                             // replayed, only its original entries identify who left.
                             if !replayed_close {
                                 for (merge, entry) in relations.get(&id).into_iter().flatten() {
-                                    list.record_split_departure(merge, entry, &applicable);
+                                    list.record_split_departure(
+                                        merge,
+                                        entry,
+                                        &leave,
+                                        &earlier,
+                                        &applicable,
+                                    );
                                 }
                             }
                             present = true;
                             let furthest = departures.entry(id.clone()).or_insert(stage);
+                            // The product knows of the membership that was left, not of others
+                            // the leave is applied to here.
+                            let told = notified && *listed == &membership;
+                            let candidate = (stage, !judged, leave.clone(), starter.clone(), told);
+                            let current =
+                                facts.entry(id.clone()).or_insert_with(|| candidate.clone());
+                            if candidate > *current {
+                                *current = candidate;
+                            }
                             *furthest = (*furthest).max(stage);
                         }
                         if self.service.identity().would_reissue(&id) {
@@ -180,19 +272,39 @@ impl<S: Store + 'static> PersistedService<S> {
         for merge in self.service.identity().standing_merges() {
             if split.contains(&list.merge_tag(merge)) {
                 settled.splits_pending += 1;
-                if !merge.added_access_ended {
-                    pending.push(merge.case.clone());
+                let listed: BTreeMap<_, _> = cancellations[&list.merge_tag(merge)]
+                    .iter()
+                    .filter(|id| !merge.cancelled_leaves.contains_key(*id))
+                    .filter_map(|id| notices.get(id).map(|row| (id.clone(), row.clone())))
+                    .collect();
+                if !merge.added_access_ended || !listed.is_empty() {
+                    let leaves = ListedLeaves {
+                        closed: closed.clone(),
+                        cancelled: listed,
+                        own: split_departures
+                            .get(&merge.merge_id)
+                            .map(|evidence| evidence.own.clone())
+                            .unwrap_or_default(),
+                    };
+                    pending.push((merge.case.clone(), leaves));
                 }
             }
         }
-        for case in pending {
-            let now = crate::evidence_persistence::system_evidence_clock()();
-            if now == 0 {
-                return Err(ServiceError::RemovalsRefused {
-                    detail: "clock unavailable for listed split".to_owned(),
-                });
-            }
-            self.commit(|owner| owner.end_listed_split_access(&case, now))
+        for (case, leaves) in pending {
+            let now = settlement_time()?;
+            self.commit(|owner| owner.end_listed_split_access(&case, now, &leaves))
+                .await?;
+        }
+        // A backup can hold a cancelled leave open without the merge whose split cancelled it.
+        let stale = self.service.identity().departures().any(|(row, stage)| {
+            stage == DepartureStage::Left
+                && row
+                    .departure_id()
+                    .is_some_and(|leave| cancelled.contains(leave))
+        });
+        if stale {
+            let now = settlement_time()?;
+            self.commit(|owner| owner.cancel_listed_leaves(&cancelled, now))
                 .await?;
         }
         if let Some(departed) = reissuable {
@@ -207,7 +319,12 @@ impl<S: Store + 'static> PersistedService<S> {
         for batch in missing.chunks(DEPARTURES_PER_COMMIT) {
             self.commit(|owner| {
                 for (membership, stage) in batch {
-                    owner.reapply_departure(membership, *stage)?;
+                    let (_, _, id, starter, notified) = &facts[membership];
+                    owner.apply_recorded_departure(
+                        membership,
+                        *stage,
+                        Some((id, starter.as_ref(), *notified)),
+                    )?;
                 }
                 Ok(())
             })
@@ -230,26 +347,29 @@ impl<S: Store + 'static> PersistedService<S> {
         }
 
         let listed_before = list.len();
-        for merge in repairs {
-            if !list.lists_split(&merge) {
-                list.append(Removal::Split { merge }).await?;
-            }
+        for repair in repairs {
+            // The same case may have cancelled another leave on a restored copy.
+            // Append deduplicates the complete decision, including its leaves.
+            list.append(repair).await?;
         }
         let register = self.service.identity();
+        let merged_at = self.service.merges_applied_at();
         // A departure applied through a merge must never become an independent
         // departure that would survive a later repair of that merge.
         let departures: Vec<_> = register
             .departures()
             .filter_map(|(membership, stage)| {
                 let covered = departures.get(&membership.membership_id);
-                if covered.is_some_and(|prior| *prior >= stage) {
+                if membership.departure_was_replayed()
+                    && covered.is_some_and(|prior| *prior >= stage)
+                {
                     return None;
                 }
-                Some(list.departure(register, membership, stage, covered.is_some()))
+                Some(list.departure(register, membership, stage, covered.is_some(), &merged_at))
             })
             .collect();
         for departure in departures {
-            list.append(departure).await?;
+            list.append(departure?).await?;
         }
         let mut tenants: BTreeSet<_> = self.service.registry().tenant_ids().cloned().collect();
         if let Some(catalog) = self.service.core.contextual_evidence() {
@@ -284,7 +404,7 @@ impl<S: Store + 'static> PersistedService<S> {
 impl<S: Store> PersistedService<S> {
     /// List the departure just committed for `membership`. A failure is reported by
     /// [`super::PersistenceHealth`], which stops the process.
-    pub(super) async fn list_departure(
+    pub(crate) async fn list_departure(
         &self,
         membership: &MembershipId,
     ) -> Result<(), ServiceError> {
@@ -292,13 +412,14 @@ impl<S: Store> PersistedService<S> {
             return Ok(());
         };
         let register = self.service.identity();
+        let merged_at = self.service.merges_applied_at();
         let departure = register.membership(membership).and_then(|membership| {
             // Settlement has already listed the leave of any replayed membership.
             DepartureStage::of(membership)
-                .map(|stage| list.departure(register, membership, stage, true))
+                .map(|stage| list.departure(register, membership, stage, true, &merged_at))
         });
         if let Some(departure) = departure {
-            list.append(departure).await?;
+            list.append(departure?).await?;
         }
         Ok(())
     }

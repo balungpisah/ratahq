@@ -161,7 +161,8 @@ impl IdentityProposalView {
                 let mut not_restored = None;
                 if let Some(merge) = identity.merge_record(&split.merge_case) {
                     let departures = departures.and_then(|merges| merges.get(&merge.merge_id));
-                    if identity.split_restores_duplicate(split, merge, departures) {
+                    let merged_at = core.merges_applied_at();
+                    if identity.split_restores_duplicate(split, merge, departures, &merged_at) {
                         restored.insert(merge.duplicate.clone());
                     } else {
                         not_restored = Some(merge.duplicate.clone());
@@ -410,6 +411,23 @@ fn prepared<C: Serialize>(
 }
 
 impl ReadCore {
+    /// When each merge was applied, by its case, while its approved proposal is retained.
+    pub(crate) fn merges_applied_at(&self) -> BTreeMap<ResolutionCaseId, u64> {
+        self.client_authority()
+            .identity_proposals()
+            .filter_map(|proposal| {
+                let IdentityProposalPayload::Merge(merge) = &proposal.payload else {
+                    return None;
+                };
+                proposal
+                    .decision
+                    .as_ref()
+                    .filter(|decision| decision.outcome == IdentityProposalOutcome::Approved)
+                    .map(|decision| (merge.case.clone(), decision.decided_at_unix_seconds))
+            })
+            .collect()
+    }
+
     pub(crate) fn prepare_propose_merge(
         &self,
         presented_token: &str,
@@ -607,22 +625,8 @@ impl RataHqService {
         self.check_no_open_proposal_for(&payload.case, now)
     }
 
-    /// When each merge was applied, by its case, while its approved proposal is retained.
     pub(crate) fn merges_applied_at(&self) -> BTreeMap<ResolutionCaseId, u64> {
-        self.core
-            .client_authority()
-            .identity_proposals()
-            .filter_map(|proposal| {
-                let IdentityProposalPayload::Merge(merge) = &proposal.payload else {
-                    return None;
-                };
-                proposal
-                    .decision
-                    .as_ref()
-                    .filter(|decision| decision.outcome == IdentityProposalOutcome::Approved)
-                    .map(|decision| (merge.case.clone(), decision.decided_at_unix_seconds))
-            })
-            .collect()
+        self.core.merges_applied_at()
     }
 
     fn check_no_open_proposal_for(
@@ -930,14 +934,30 @@ impl RataHqService {
         let PreparedConsumerOperation {
             command, intent, ..
         } = prepared;
+        let recorded = self
+            .core
+            .client_authority()
+            .identity_proposal(&command.proposal_id)
+            .and_then(|proposal| match &proposal.payload {
+                IdentityProposalPayload::Split(split) => {
+                    self.identity().merge_record(&split.merge_case)
+                }
+                _ => None,
+            })
+            .map(|merge| merge.cancelled_leaves.clone())
+            .unwrap_or_default();
         let (result, _) = self.decide_identity_proposal(&intent, &command, now)?;
-        store_view(
+        let view = store_view(
             self,
             intent,
             command.created_at_unix_seconds,
             now,
             IdentityProposalApprovedResult(result),
-        )
+        )?;
+        if let IdentityProposalPayload::Split(split) = &view.result.0.proposal.payload {
+            self.record_leave_cancellations(&split.merge_case, &recorded, now)?;
+        }
+        Ok(view)
     }
 
     pub(crate) fn withdraw_identity_proposal(

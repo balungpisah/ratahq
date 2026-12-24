@@ -195,6 +195,11 @@ jobs:
           echo "$PWD/.ci-python/bin" >> "$GITHUB_PATH"
       - name: Implemented readiness-row gates
         run: bash scripts/test_readiness_gates.sh
+      # Breaks each security guard in a disposable copy and requires its test to notice. It is a step
+      # of this required job because a failed job that is not required would not stop a merge;
+      # check_gate_wiring.py refuses a workflow in which this step is absent or can be skipped.
+      - name: Security guards fail when their code is broken
+        run: python3 scripts/falsify_guards.py
 
   coverage:
     runs-on: ubuntu-24.04
