@@ -36,7 +36,10 @@ NAME_LISTS = (
     re.compile(r'^\s*(?:required_)?tests="(?:\$\w+\s)?([\w:\s]+)"$', re.MULTILINE),
     re.compile(r'\bgrep -Eq "test ([\w:]+)\('),
 )
-FILTERED_TEST = re.compile(r"\bcargo test [^\n]*--lib ([\w:]+)")
+PACKAGE = r"(?:-p|--package)(?:=|[ \t]+)[\"']?([\w-]+)[\"']?"
+FILTERED_TEST = re.compile(
+    rf"\bcargo test\b[^\n;|&)]+?--lib[ \t]+(?:{PACKAGE}[ \t]+)?(?P<part>[\w:]+)[^\n;|&)]*"
+)
 REPOSITORY_PATH = re.compile(
     r"(?<![\w/.-])(?:scripts|engine|deploy|operations|docs|knowledge|api|web|sdk|gates|audit"
     r"|readiness-evidence|skills|\.github|\.cargo)/[\w./-]*\w\.\w+"
@@ -67,8 +70,15 @@ def names_in_shell(text: str, tests: list[RustTest]) -> list[tuple[str, bool]]:
             and test.name == name
         ])
         found.append((f"{package} {lib or f'{kind} {target}'} {name}", exists))
-    for part in FILTERED_TEST.findall(text):
-        found.append((part, unique([test for test in tests if test.kind == "lib" and part in test.name])))
+    for match in FILTERED_TEST.finditer(text):
+        part = match["part"]
+        options = match[0].split(" -- ", 1)[0]
+        packages = re.findall(r"(?<!\S)" + PACKAGE, options)
+        found.append((part, unique([
+            test for test in tests
+            if test.kind == "lib" and part in test.name
+            and (not packages or test.package in packages)
+        ])))
     return found
 
 

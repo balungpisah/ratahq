@@ -59,6 +59,13 @@ class ShellNameTests(unittest.TestCase):
             self.assertEqual(self.missing(template.format("present")), [])
             self.assertEqual(self.missing(template.format("absent")), ["absent"])
 
+    def test_library_filter_uses_the_selected_package(self):
+        for option in ("-p other", "--package=other", "--package other"):
+            self.assertEqual(self.missing(f"cargo test {option} --lib present"), ["present"])
+        tests = self.TESTS + [RustTest("other", "lib", "other", "tests::present", False)]
+        self.assertEqual(names_in_shell("cargo test -p demo --lib present", tests), [("present", True)])
+        self.assertEqual(self.missing("cargo test --lib -p other present"), ["present"])
+
     def test_list_entries_identify_one_runnable_test(self):
         tests = self.TESTS + [
             RustTest("demo", "lib", "demo", "other::present", False),
