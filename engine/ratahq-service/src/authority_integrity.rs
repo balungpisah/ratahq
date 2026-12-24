@@ -36,6 +36,7 @@ pub(crate) const TOKEN_KEY_INFO: &[u8] = b"ratahq:authority-integrity:token-key:
 pub(crate) const WITNESS_KEY_INFO: &[u8] = b"ratahq:authority-integrity:witness-key:v1";
 pub(crate) const RECEIPT_KEY_INFO: &[u8] = b"ratahq:authority:receipt-mac:v1";
 pub(crate) const HISTORY_KEY_INFO: &[u8] = b"ratahq:authority:history-mac:v1";
+pub(crate) const REMOVALS_KEY_INFO: &[u8] = b"ratahq:removals-list:mac:v1";
 
 pub(crate) const ENTITY_ROW_DOMAIN: &str = "ratahq:authority:entity-row:v1";
 pub(crate) const SET_TERM_DOMAIN: &str = "ratahq:authority:set-term:v1";
@@ -46,20 +47,16 @@ pub(crate) const WITNESS_INDEX_DOMAIN: &str = "ratahq:authority:witness-index:v1
 pub(crate) const RECEIPT_MAC_DOMAIN: &str = "ratahq:authority:receipt-mac:v1";
 pub(crate) const HISTORY_MAC_DOMAIN: &str = "ratahq:authority:history-mac:v1";
 
-/// The head row's `format_version`. Format 10 is the legacy sealed composite.
+/// The head row's `format_version`.
 pub(crate) const AUTHORITY_HEAD_FORMAT_VERSION: u32 = 11;
-const LEGACY_COMPOSITE_FORMAT_VERSION: u32 = 10;
 /// The format as the tag and the signature cover it.
 const HEAD_FORMAT_FIELD: &[u8] = b"format:11";
 /// Every row this service writes is schema version 1 (JSON through the stored codecs).
 pub(crate) const ENTITY_SCHEMA_VERSION: u16 = 1;
-/// The reserved collection of the phase-4 head row. Phase 5 no longer writes it; a store that
-/// still holds it is a phase-4 store, which start-up refuses and names re-initialisation.
-pub(crate) const AUTHORITY_HEAD_COLLECTION: &str = "authority/head";
-
 type Mac = [u8; AUTHORITY_ROW_MAC_BYTES];
 
 /// HMAC-SHA-256 with the key's inner and outer pad blocks absorbed once.
+#[derive(Clone)]
 struct PrecomputedHmac {
     inner: Sha256,
     outer: Sha256,
@@ -103,6 +100,7 @@ pub(crate) struct AuthorityIntegrityKeys {
     witness: PrecomputedHmac,
     receipt: PrecomputedHmac,
     history: PrecomputedHmac,
+    removals: PrecomputedHmac,
     /// Only [`Self::process_local`], a unit-test constructor, sets this: production keys always
     /// come from the configured custody secret.
     ephemeral: bool,
@@ -118,7 +116,27 @@ impl std::fmt::Debug for AuthorityIntegrityKeys {
     }
 }
 
+/// The key of the removals list ([`crate::removals`]). `Debug` redacts.
+#[derive(Clone)]
+pub(crate) struct RemovalsKey(PrecomputedHmac);
+
+impl RemovalsKey {
+    pub(crate) fn tag(&self, message: &[u8]) -> [u8; 32] {
+        self.0.tag(message)
+    }
+}
+
+impl std::fmt::Debug for RemovalsKey {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("RemovalsKey(<redacted>)")
+    }
+}
+
 impl AuthorityIntegrityKeys {
+    pub(crate) fn removals_key(&self) -> RemovalsKey {
+        RemovalsKey(self.removals.clone())
+    }
+
     pub(crate) fn from_secret(secret: &[u8; 32]) -> Self {
         let derive = |info: &[u8]| PrecomputedHmac::new(&crate::custody::hmac_sha256(secret, info));
         Self {
@@ -129,6 +147,7 @@ impl AuthorityIntegrityKeys {
             witness: derive(WITNESS_KEY_INFO),
             receipt: derive(RECEIPT_KEY_INFO),
             history: derive(HISTORY_KEY_INFO),
+            removals: derive(REMOVALS_KEY_INFO),
             ephemeral: false,
         }
     }
@@ -716,19 +735,12 @@ pub(crate) enum IntegrityError {
     EntityCountExhausted,
     #[error("authority rows keyed with a process-local key are never written")]
     EphemeralKey,
-    #[error("the authority head row is invalid: {detail}")]
-    HeadRowInvalid { detail: String },
     #[error("the authority head does not decode: {detail}")]
     HeadMalformed { detail: String },
     #[error(
         "authority head format {found} is unsupported; expected {AUTHORITY_HEAD_FORMAT_VERSION}"
     )]
     HeadFormatUnsupported { found: u32 },
-    #[error(
-        "the stored head is a format-10 sealed composite; re-initialise the deployment to adopt \
-         authority rows"
-    )]
-    HeadIsLegacyComposite,
     #[error("the authority head names another operator")]
     HeadOperatorMismatch,
     #[error("the authority head signature does not verify")]
@@ -923,7 +935,6 @@ impl AuthorityHead {
         let format: Format = serde_json::from_slice(bytes).map_err(malformed)?;
         match format.format_version {
             AUTHORITY_HEAD_FORMAT_VERSION => {}
-            LEGACY_COMPOSITE_FORMAT_VERSION => return Err(IntegrityError::HeadIsLegacyComposite),
             found => return Err(IntegrityError::HeadFormatUnsupported { found }),
         }
         let wire: AuthorityHeadWire = serde_json::from_slice(bytes).map_err(malformed)?;
@@ -1421,10 +1432,7 @@ impl IntegrityError {
             Self::DeleteWithoutWitness { .. } | Self::WitnessDisagreesWithBase { .. } => "witness",
             Self::EntityCountExhausted => "entity-count",
             Self::EphemeralKey => "ephemeral-key",
-            Self::HeadRowInvalid { .. } => "head-row",
-            Self::HeadMalformed { .. }
-            | Self::HeadFormatUnsupported { .. }
-            | Self::HeadIsLegacyComposite => "head-format",
+            Self::HeadMalformed { .. } | Self::HeadFormatUnsupported { .. } => "head-format",
             Self::HeadOperatorMismatch => "head-operator",
             Self::HeadSignatureInvalid => "head-signature",
             Self::StaleHead { .. } => "head-revision",

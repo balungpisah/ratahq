@@ -9,7 +9,6 @@
 use std::{
     collections::BTreeMap,
     fmt::Write as _,
-    io::Write as _,
     sync::{
         LazyLock, Mutex,
         atomic::{AtomicI64, AtomicU64, Ordering},
@@ -25,14 +24,11 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use ratahq_service::AccessEnds;
+pub use ratahq_telemetry::log::{Level, log};
 use ratahq_telemetry::metrics::{
     EVIDENCE_CUT_CACHE_HITS, EVIDENCE_CUT_CACHE_MISSES, STORE_SSI_RETRIES,
 };
-use serde_json::{Map, Value};
-
-/// Longest string value a log field may carry. Longer values are truncated, never dropped
-/// silently, so a diagnostic stays recognisable without becoming a payload channel.
-const MAX_FIELD_CHARS: usize = 256;
+use serde_json::Value;
 
 /// Problem bodies are small; anything larger is not one of ours and is left untouched.
 const MAX_PROBLEM_BYTES: usize = 64 * 1024;
@@ -64,48 +60,23 @@ impl Component {
     const ALL: [Self; 4] = [Self::Accepting, Self::Database, Self::Service, Self::Clock];
 }
 
+/// What one refresh of a provider route's keys did.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Level {
-    Info,
-    Warn,
-    Error,
+pub enum ProviderKeyRefreshOutcome {
+    Changed,
+    Unchanged,
+    Failed,
 }
 
-impl Level {
-    fn label(self) -> &'static str {
+impl ProviderKeyRefreshOutcome {
+    const ALL: [Self; 3] = [Self::Changed, Self::Unchanged, Self::Failed];
+
+    pub fn label(self) -> &'static str {
         match self {
-            Self::Info => "info",
-            Self::Warn => "warn",
-            Self::Error => "error",
+            Self::Changed => "changed",
+            Self::Unchanged => "unchanged",
+            Self::Failed => "failed",
         }
-    }
-}
-
-/// Emit one structured log line. `event` is a static, closed identifier; fields are bounded.
-pub fn log(level: Level, event: &'static str, fields: &[(&'static str, Value)]) {
-    let mut object = Map::new();
-    object.insert("ts".to_owned(), Value::from(unix_seconds_f64()));
-    object.insert("level".to_owned(), Value::from(level.label()));
-    object.insert("event".to_owned(), Value::from(event));
-    for (name, value) in fields {
-        object.insert((*name).to_owned(), bound_value(value));
-    }
-    let line = Value::Object(object).to_string();
-    let stderr = std::io::stderr();
-    let mut handle = stderr.lock();
-    let _ = handle.write_all(line.as_bytes());
-    let _ = handle.write_all(b"\n");
-}
-
-fn bound_value(value: &Value) -> Value {
-    match value {
-        Value::String(text) if text.chars().count() > MAX_FIELD_CHARS => {
-            let mut truncated: String = text.chars().take(MAX_FIELD_CHARS).collect();
-            truncated.push_str("...[truncated]");
-            Value::String(truncated)
-        }
-        Value::Array(_) | Value::Object(_) => Value::String("[unsupported]".to_owned()),
-        other => other.clone(),
     }
 }
 
@@ -275,13 +246,25 @@ pub struct Metrics {
     evidence_intake: [[AtomicU64; EvidenceIntakeOutcome::ALL.len()]; EvidenceIntakeKind::ALL.len()],
     trust_opinion: [[AtomicU64; TrustOpinionOutcome::ALL.len()]; TrustOpinionView::ALL.len()],
     subject_rate_limited: AtomicU64,
+    provider_key_refresh: [AtomicU64; ProviderKeyRefreshOutcome::ALL.len()],
+    splits_pending: AtomicU64,
+    provider_key_routes_failing: AtomicU64,
+    provider_key_routes_expired: AtomicU64,
     process_start_seconds: f64,
 }
 
 impl Metrics {
     fn new() -> Self {
         Self {
-            tables: Mutex::new(RequestTables::default()),
+            tables: Mutex::new(RequestTables {
+                problems: ratahq_contract::problem::CONSUMER_PROBLEM_CODES
+                    .iter()
+                    .map(|(code, _)| *code)
+                    .chain(["unregistered"])
+                    .map(|code| (code.to_owned(), 0))
+                    .collect(),
+                ..RequestTables::default()
+            }),
             readiness: Default::default(),
             clock_drift_millis: AtomicI64::new(0),
             clock_steps_backward: AtomicU64::new(0),
@@ -289,6 +272,10 @@ impl Metrics {
             evidence_intake: Default::default(),
             trust_opinion: Default::default(),
             subject_rate_limited: AtomicU64::new(0),
+            provider_key_refresh: Default::default(),
+            splits_pending: AtomicU64::new(0),
+            provider_key_routes_failing: AtomicU64::new(0),
+            provider_key_routes_expired: AtomicU64::new(0),
             process_start_seconds: unix_seconds_f64(),
         }
     }
@@ -331,6 +318,22 @@ impl Metrics {
 
     pub fn record_trust_opinion(&self, view: TrustOpinionView, outcome: TrustOpinionOutcome) {
         self.trust_opinion[view as usize][outcome as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_provider_key_refresh(&self, outcome: ProviderKeyRefreshOutcome) {
+        self.provider_key_refresh[outcome as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn set_splits_pending(&self, count: u64) {
+        self.splits_pending.store(count, Ordering::Relaxed);
+    }
+
+    /// Provider routes whose last key refresh failed, and those whose keys ran out.
+    pub fn set_provider_key_status(&self, failing: u64, expired: u64) {
+        self.provider_key_routes_failing
+            .store(failing, Ordering::Relaxed);
+        self.provider_key_routes_expired
+            .store(expired, Ordering::Relaxed);
     }
 
     pub fn record_subject_rate_limited(&self) {
@@ -385,7 +388,7 @@ impl Metrics {
         }
         let _ = writeln!(
             out,
-            "# HELP ratahq_clock_drift_seconds Last observed wall-clock drift relative to the monotonic clock since start.\n# TYPE ratahq_clock_drift_seconds gauge\nratahq_clock_drift_seconds {}",
+            "# HELP ratahq_clock_drift_seconds Wall-clock movement relative to the monotonic clock over the last half-second sample.\n# TYPE ratahq_clock_drift_seconds gauge\nratahq_clock_drift_seconds {}",
             self.clock_drift_millis.load(Ordering::Acquire) as f64 / 1000.0
         );
         let _ = writeln!(
@@ -497,6 +500,29 @@ impl Metrics {
             out,
             "# HELP ratahq_subject_rate_limited_total End-person subject requests rejected by rate limiting.\n# TYPE ratahq_subject_rate_limited_total counter\nratahq_subject_rate_limited_total {}",
             self.subject_rate_limited.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "# HELP ratahq_startup_splits_pending Listed splits still requiring adjudication at startup.\n# TYPE ratahq_startup_splits_pending gauge\nratahq_startup_splits_pending {}",
+            self.splits_pending.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "# HELP ratahq_provider_key_refresh_total Refreshes of sign-in provider keys by outcome.\n# TYPE ratahq_provider_key_refresh_total counter"
+        );
+        for outcome in ProviderKeyRefreshOutcome::ALL {
+            let _ = writeln!(
+                out,
+                "ratahq_provider_key_refresh_total{{outcome=\"{}\"}} {}",
+                outcome.label(),
+                self.provider_key_refresh[outcome as usize].load(Ordering::Relaxed)
+            );
+        }
+        let _ = writeln!(
+            out,
+            "# HELP ratahq_provider_key_routes Sign-in provider routes whose last key refresh failed, and those whose keys reached their time limit.\n# TYPE ratahq_provider_key_routes gauge\nratahq_provider_key_routes{{state=\"failing\"}} {}\nratahq_provider_key_routes{{state=\"expired\"}} {}",
+            self.provider_key_routes_failing.load(Ordering::Relaxed),
+            self.provider_key_routes_expired.load(Ordering::Relaxed)
         );
         out
     }
@@ -671,21 +697,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn log_fields_are_bounded_and_flat() {
-        let long = "x".repeat(MAX_FIELD_CHARS + 10);
-        assert!(matches!(
-            bound_value(&Value::from(long)),
-            Value::String(text) if text.ends_with("...[truncated]")
-                && text.chars().count() == MAX_FIELD_CHARS + "...[truncated]".len()
-        ));
-        assert_eq!(
-            bound_value(&serde_json::json!({"nested": true})),
-            Value::from("[unsupported]")
-        );
-        assert_eq!(bound_value(&Value::from(7)), Value::from(7));
-    }
-
-    #[test]
     fn histogram_is_cumulative() {
         let mut histogram = Histogram::default();
         let observations = [0.003, 0.3, 9.0];
@@ -731,6 +742,18 @@ mod tests {
         assert!(rendered.contains("ratahq_http_problems_total{code=\"invalid-client\"} 1"));
         assert!(rendered.contains("ratahq_http_problems_total{code=\"unregistered\"} 2"));
         assert!(!rendered.contains("caller-chosen-junk"));
+    }
+
+    /// `increase()` sees no change in a series that first appears at 1, so an alert on the first
+    /// refusal of a kind needs every series from the start.
+    #[test]
+    fn every_problem_code_is_exported_at_zero_from_the_start() {
+        let rendered = Metrics::new().render();
+        for (code, _) in ratahq_contract::problem::CONSUMER_PROBLEM_CODES {
+            let series = format!("ratahq_http_problems_total{{code=\"{code}\"}} 0");
+            assert!(rendered.contains(&series), "{code}");
+        }
+        assert!(rendered.contains("ratahq_http_problems_total{code=\"unregistered\"} 0"));
     }
 
     #[test]
@@ -835,6 +858,14 @@ mod tests {
         registry.record_trust_opinion(TrustOpinionView::Personal, TrustOpinionOutcome::Computed);
         registry.record_subject_rate_limited();
         registry.record_subject_rate_limited();
+        registry.record_provider_key_refresh(ProviderKeyRefreshOutcome::Failed);
+        registry.set_provider_key_status(2, 1);
+        registry.set_splits_pending(2);
+        assert!(
+            registry
+                .render()
+                .contains("ratahq_startup_splits_pending 2")
+        );
 
         let rendered = registry.render();
         assert!(
@@ -859,6 +890,10 @@ mod tests {
         );
         assert!(rendered.contains("ratahq_store_ssi_retries_total "));
         assert!(rendered.contains("ratahq_subject_rate_limited_total 2"));
+        assert!(rendered.contains("ratahq_provider_key_refresh_total{outcome=\"changed\"} 0"));
+        assert!(rendered.contains("ratahq_provider_key_refresh_total{outcome=\"failed\"} 1"));
+        assert!(rendered.contains("ratahq_provider_key_routes{state=\"failing\"} 2"));
+        assert!(rendered.contains("ratahq_provider_key_routes{state=\"expired\"} 1"));
     }
 
     #[test]

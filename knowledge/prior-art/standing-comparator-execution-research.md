@@ -15,6 +15,8 @@ evidence_level: reasoned
 
 # Standing comparator execution research
 
+> **Historical, 2026-12-24.** The code, fixtures, commands and evidence files this card names were removed from the repository together with the rejected candidate. They remain in git history up to commit `e7e885c`. No command below can be run from a current checkout.
+
 ## Mode and decision packet
 
 **Brownfield decision:** add narrow comparator and world modules behind one shared typed evidence interface in the existing Rust oracle; do not rewrite the oracle or modify pilot 1. Success means seven exact deterministic baselines, independently generated synthetic truth/outcomes, explicit missingness and uncertainty, and ordered quarantined artifacts. Non-goals are learned thresholds, field validation, real-person ranking, service/persistence work, production selection or authorization, and held-out execution before a successor preregistration is frozen.

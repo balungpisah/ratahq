@@ -17,11 +17,11 @@ struct RegisterSnapshot {
     #[serde(deserialize_with = "crate::domain::deserialize_handle_derivation_key")]
     handle_key: HandleDerivationKey,
     applications: BTreeMap<ApplicationId, TenantId>,
-    provider_adapters: BTreeMap<String, StoredProviderAdapter>,
     provider_routes: BTreeMap<String, StoredProviderRoute>,
     invitations: BTreeMap<String, InvitationRecord>,
     recovery_codes: BTreeMap<MembershipId, crate::recovery::RecoveryCodeSet>,
     recovery_attempts: BTreeMap<SubjectId, crate::recovery::RecoveryAttempt>,
+    passkeys: BTreeMap<SubjectId, crate::passkey::PasskeySet>,
     persons: BTreeMap<SubjectId, StoredPersonRecord>,
     memberships: BTreeMap<MembershipId, MembershipRecord>,
     pair_reservations: BTreeMap<String, MembershipId>,
@@ -40,11 +40,11 @@ struct RegisterSnapshot {
 /// that must pass before an `IdentityRegister` may be constructed.
 struct RestoredRegisterView<'a> {
     applications: &'a BTreeMap<ApplicationId, TenantId>,
-    provider_adapters: &'a BTreeMap<String, ProviderAdapter>,
     provider_routes: &'a BTreeMap<String, ProviderRoute>,
     invitations: &'a BTreeMap<String, InvitationRecord>,
     recovery_codes: &'a BTreeMap<MembershipId, crate::recovery::RecoveryCodeSet>,
     recovery_attempts: &'a BTreeMap<SubjectId, crate::recovery::RecoveryAttempt>,
+    passkeys: &'a BTreeMap<SubjectId, crate::passkey::PasskeySet>,
     persons: &'a BTreeMap<SubjectId, PersonRecord>,
     memberships: &'a BTreeMap<MembershipId, MembershipRecord>,
     pair_reservations: &'a BTreeMap<String, MembershipId>,
@@ -70,11 +70,11 @@ impl RestoredRegisterView<'_> {
         self.check_counter_ceilings()?;
         self.check_merge_repairs()?;
         self.check_binding_fences()?;
-        self.check_provider_adapters()?;
         self.check_provider_routes()?;
         self.check_sign_in_routes()?;
         self.check_invitations()?;
         self.check_recovery()?;
+        self.check_passkeys()?;
         self.check_pair_reservations()?;
         self.check_key_reservations()?;
         self.check_membership_handles()?;
@@ -227,6 +227,47 @@ impl RestoredRegisterView<'_> {
         Ok(())
     }
 
+    /// Every passkey set belongs to a known person, every passkey is one this service would have
+    /// stored under its own credential id, and no two passkeys share one.
+    fn check_passkeys(&self) -> Result<(), IdentityError> {
+        let repaired: BTreeSet<_> = self
+            .merges
+            .values()
+            .filter(|merge| merge.split_repaired_by.is_some() || merge.rebound_access_ended)
+            .flat_map(MergeRecord::rebound_bindings)
+            .collect();
+        let mut credential_ids = BTreeSet::new();
+        for (subject, set) in self.passkeys {
+            let handle_ok = hex::decode(&set.user_handle).is_ok_and(|handle| handle.len() == 16);
+            let passkeys_ok = set.passkeys.iter().all(|(ordinal, passkey)| {
+                let binding_ok = self
+                    .bindings
+                    .get(&passkey.added_through)
+                    .filter(|binding| matches!(binding.key, BindingKey::ExternalPrincipal(_)))
+                    .and_then(|binding| self.memberships.get(&binding.membership_id))
+                    .is_some_and(|membership| &membership.subject == subject);
+                binding_ok
+                    && !repaired.contains(&passkey.added_through)
+                    && *ordinal > 0
+                    && *ordinal < set.next_ordinal
+                    && passkey.key.credential_id().as_deref() == Ok(&passkey.credential_id)
+                    && credential_ids.insert(&passkey.credential_id)
+                    && crate::passkey::valid_name(&passkey.name)
+                    && passkey
+                        .removal
+                        .is_none_or(|removal| removal.requested_at <= removal.effective_at)
+            });
+            if !self.persons.contains_key(subject)
+                || !handle_ok
+                || !passkeys_ok
+                || set.next_ordinal == u64::MAX
+            {
+                return Self::refuse_restore("passkey state fails revalidation".to_owned());
+            }
+        }
+        Ok(())
+    }
+
     /// Every route is filed under its own `application|route` key and belongs to a
     /// registered application whose owning tenant is the route's tenant.
     fn check_provider_routes(&self) -> Result<(), IdentityError> {
@@ -284,7 +325,7 @@ impl RestoredRegisterView<'_> {
     // `alice`'s person record under the key `mallory` would make every later lookup answer
     // with a record naming a different subject, membership, binding, or case than the one
     // asked for, so every keyed map is checked here, not only the ones whose keys are derived
-    // strings (`pair_reservations`, `key_reservations`, `provider_adapters`, checked below).
+    // strings (`pair_reservations`, `key_reservations`, checked below).
     fn check_keyed_map_identities(&self) -> Result<(), IdentityError> {
         for (subject, person) in self.persons {
             if &person.subject != subject {
@@ -295,6 +336,24 @@ impl RestoredRegisterView<'_> {
             }
         }
         for (membership_id, membership) in self.memberships {
+            if membership.departure_replayed && DepartureStage::of(membership).is_none() {
+                return Self::refuse_restore(format!(
+                    "membership {membership_id} records a replay without a departure"
+                ));
+            }
+            let valid_origin = match membership.tombstoned_from {
+                Some(before) => {
+                    membership.state == MembershipState::Tombstoned
+                        && next_membership_state(before, MembershipTransition::Tombstone)
+                            == Some(membership.state)
+                }
+                None => membership.state != MembershipState::Tombstoned,
+            };
+            if !valid_origin {
+                return Self::refuse_restore(format!(
+                    "membership {membership_id} has an invalid tombstone origin"
+                ));
+            }
             if &membership.membership_id != membership_id {
                 return Self::refuse_restore(format!(
                     "membership filed under {membership_id} carries membership {}",
@@ -310,7 +369,31 @@ impl RestoredRegisterView<'_> {
                 ));
             }
         }
+        let mut ids = BTreeSet::new();
         for (case, merge) in self.merges {
+            if merge.merge_id.len() != 64
+                || !merge
+                    .merge_id
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+                || merge.merge_id.bytes().all(|b| b == b'0')
+                || !ids.insert(&merge.merge_id)
+            {
+                return Self::refuse_restore(format!(
+                    "invalid or repeated merge identifier for {case}"
+                ));
+            }
+            if merge.rebound_access_ended
+                && merge.rebound_bindings().any(|id| {
+                    self.bindings
+                        .get(id)
+                        .is_none_or(|record| !record.state.is_terminal())
+                })
+            {
+                return Self::refuse_restore(format!(
+                    "merge {case} retains rebound access after a listed split"
+                ));
+            }
             if &merge.case != case {
                 return Self::refuse_restore(format!(
                     "merge record filed under {case} carries case {}",
@@ -338,12 +421,7 @@ impl RestoredRegisterView<'_> {
             }
         }
         for membership in self.memberships.values() {
-            let ordinal = membership
-                .membership_id
-                .as_str()
-                .strip_prefix("mem-")
-                .and_then(|digits| digits.parse::<u64>().ok());
-            if let Some(ordinal) = ordinal
+            if let Some(ordinal) = super::membership_ordinal(&membership.membership_id)
                 && ordinal >= self.next_membership_ordinal
             {
                 return Self::refuse_restore(format!(
@@ -420,36 +498,6 @@ impl RestoredRegisterView<'_> {
                         binding.binding_id
                     ));
                 }
-            }
-        }
-        Ok(())
-    }
-
-    // Every registered adapter must be filed under its own identity, so a snapshot cannot
-    // present an adapter under a key that names a different provider and have a login for
-    // that provider mint keys in this one's namespace.
-    fn check_provider_adapters(&self) -> Result<(), IdentityError> {
-        for (key, adapter) in self.provider_adapters {
-            if &adapter.own_registry_key() != key {
-                return Self::refuse_restore(format!(
-                    "provider adapter filed under {key} identifies itself as {}",
-                    adapter.own_registry_key()
-                ));
-            }
-            // Re-run the registration validator: a snapshot cannot install a declaration the
-            // authorized registration command would have refused.
-            if ProviderAdapter::from_config(ProviderAdapterConfig {
-                provider_kind: adapter.provider_kind().clone(),
-                canonical_issuer: adapter.canonical_issuer().clone(),
-                namespace_scope_kind: adapter.namespace_scope_kind(),
-                namespace_version: adapter.namespace_version().clone(),
-                sector: adapter.sector().cloned(),
-            })
-            .is_err()
-            {
-                return Self::refuse_restore(format!(
-                    "provider adapter {key} would be refused by its own registration validator"
-                ));
             }
         }
         Ok(())
@@ -621,11 +669,11 @@ pub(super) struct RegisterParts {
     pub(super) operator: OperatorPrincipal,
     pub(super) handle_key: HandleDerivationKey,
     pub(super) applications: BTreeMap<ApplicationId, TenantId>,
-    pub(super) provider_adapters: BTreeMap<String, ProviderAdapter>,
     pub(super) provider_routes: BTreeMap<String, ProviderRoute>,
     pub(super) invitations: BTreeMap<String, InvitationRecord>,
     pub(super) recovery_codes: BTreeMap<MembershipId, crate::recovery::RecoveryCodeSet>,
     pub(super) recovery_attempts: BTreeMap<SubjectId, crate::recovery::RecoveryAttempt>,
+    pub(super) passkeys: BTreeMap<SubjectId, crate::passkey::PasskeySet>,
     pub(super) persons: BTreeMap<SubjectId, PersonRecord>,
     pub(super) memberships: BTreeMap<MembershipId, MembershipRecord>,
     pub(super) pair_reservations: BTreeMap<String, MembershipId>,
@@ -647,11 +695,11 @@ impl RegisterParts {
         // violates an invariant can never produce even a transiently invalid register.
         RestoredRegisterView {
             applications: &self.applications,
-            provider_adapters: &self.provider_adapters,
             provider_routes: &self.provider_routes,
             invitations: &self.invitations,
             recovery_codes: &self.recovery_codes,
             recovery_attempts: &self.recovery_attempts,
+            passkeys: &self.passkeys,
             persons: &self.persons,
             memberships: &self.memberships,
             pair_reservations: &self.pair_reservations,
@@ -671,17 +719,18 @@ impl RegisterParts {
             self.memberships.values(),
             self.bindings.values(),
             self.recovery_codes.values(),
+            &self.passkeys,
             self.merges.values(),
         );
         Ok(IdentityRegister {
             operator: self.operator,
             handle_key: self.handle_key,
             applications: base_map(depths::APPLICATIONS, self.applications),
-            provider_adapters: base_map(depths::PROVIDER_ADAPTERS, self.provider_adapters),
             provider_routes: base_map(depths::PROVIDER_ROUTES, self.provider_routes),
             invitations: base_map(depths::INVITATIONS, self.invitations),
             recovery_codes: base_map(depths::RECOVERY_CODES, self.recovery_codes),
             recovery_attempts: base_map(depths::RECOVERY_ATTEMPTS, self.recovery_attempts),
+            passkeys: base_map(depths::PASSKEYS, self.passkeys),
             persons: base_map(depths::POPULATION, self.persons),
             memberships: base_map(depths::POPULATION, self.memberships),
             pair_reservations: base_map(depths::POPULATION, self.pair_reservations),
@@ -721,15 +770,11 @@ impl IdentityRegister {
             operator: snapshot.operator,
             handle_key: snapshot.handle_key,
             applications: snapshot.applications,
-            provider_adapters: snapshot
-                .provider_adapters
-                .into_iter()
-                .map(|(key, adapter)| (key, adapter.into_adapter()))
-                .collect(),
             provider_routes,
             invitations: snapshot.invitations,
             recovery_codes: snapshot.recovery_codes,
             recovery_attempts: snapshot.recovery_attempts,
+            passkeys: snapshot.passkeys,
             persons: snapshot
                 .persons
                 .into_iter()
@@ -1111,6 +1156,7 @@ mod tests {
             restore_forged(&register, |snapshot| {
                 let mut copy = snapshot["merges"]["case-merge"].clone();
                 copy["case"] = serde_json::json!("case-merge-copy");
+                copy["merge_id"] = serde_json::json!("ab".repeat(32));
                 snapshot["merges"]["case-merge-copy"] = copy;
             }),
             "more than one merge",

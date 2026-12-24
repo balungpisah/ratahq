@@ -131,6 +131,10 @@ export function listControls(webRoot) {
         const acts = element.attributes.properties.some(
           (property) => ts.isJsxAttribute(property) && ACTIONS.test(property.name.getText()),
         );
+        // A mark without a request behind it is one the agent bridge always refuses.
+        if (attribute(element, "data-agent-confirm") !== null) {
+          problems.push(`${at}: <${tag}> writes its own data-agent-confirm; give it a request`);
+        }
         if (kind) {
           const label =
             attribute(element, "aria-label") ??

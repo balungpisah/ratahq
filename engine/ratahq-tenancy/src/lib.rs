@@ -14,7 +14,7 @@
 //!   as bytes is as validated as one built in code.
 //! - [`lifecycle`] — the transition machine over
 //!   [`domain::ApplicationLifecycleState`]. Pure: it holds no records and no credentials.
-//! - [`credential`] — credential epochs by reference, rotation, and revocation. It stores no
+//! - [`credential`] — the one credential of each application, by reference. It stores no
 //!   secret and returns none.
 //! - [`genesis`] — the one checked, non-reopenable tenancy transition that installs the exact
 //!   first management tenant/application pair and records its complete-plan digest and durable
@@ -27,20 +27,15 @@
 //! refusal rather than a convention:
 //!
 //! - An application has exactly one owning tenant, immutable for the whole lifetime of its
-//!   identifier. There is no code path that mutates it; a tenant change registers a successor.
-//! - A tombstoned identifier is never reassigned. The tombstone outlives the record it replaced.
-//! - A system-created singleton tenant gets exactly one application over its whole lifetime:
-//!   at most one at any instant, one eventually, and never a second — not even after the
-//!   first is tombstoned. The brief in-memory window between the tenant's creation and its
+//!   identifier. There is no code path that mutates it, and an application is never removed.
+//! - A system-created singleton tenant gets exactly one application over its whole lifetime.
+//!   The brief in-memory window between the tenant's creation and its
 //!   application's registration is legal in memory and is closed only at the persistence
 //!   boundary: no commit captures rows while a singleton tenant still awaits its application.
-//! - A successor inherits nothing — not credentials, not attempt coordinates. The predecessor
-//!   link is provenance and confers no authority.
-//! - A credential reference is bound to one application and one environment, for all time, and
-//!   the binding survives revocation so the reference can never be recycled.
-//! - Suspension revokes the live credential. Revocation is final, so reactivation must mint a
-//!   fresh epoch — the registry mints it, records the minted epoch number on the lifecycle
-//!   signal, and restore re-checks that name against the ledger.
+//! - A credential reference is bound to one application and one environment, for all time.
+//! - An application has one credential, which is never replaced; its expiry only moves later.
+//! - A suspended application does not resolve. Suspension leaves the credential as it is, so
+//!   reactivation makes the same one resolve again.
 //! - Registry administration reaches no subject or evidence data.
 //!   [`domain::RegistryRole::may_reach_subject_data`] is `false` for every role.
 //!
@@ -62,7 +57,7 @@
 //!   This crate makes no claim about external custody, independent approval, or cross-owner
 //!   atomicity.
 //! - **Nothing is persisted.** One process's memory. The contract promises strong consistency
-//!   on the owned aggregate and that identifiers and tombstones survive restore; both are
+//!   on the owned aggregate and that identifiers survive restore; both are
 //!   properties of a store, and there is no store here. No revision race, no concurrency.
 //! - **Quotas are declared, never metered.** Ceilings are recorded and readable. Nothing counts
 //!   against them, so nothing returns a limit outcome.

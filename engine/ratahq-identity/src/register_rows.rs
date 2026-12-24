@@ -18,16 +18,19 @@ use subtle::ConstantTimeEq;
 
 use super::restore::RegisterParts;
 use super::*;
-use crate::recovery::{RecoveryAttempt, RecoveryCodeSet};
+use crate::{
+    passkey::PasskeySet,
+    recovery::{RecoveryAttempt, RecoveryCodeSet},
+};
 
 pub(super) const META: &str = "identity/meta";
 pub(super) const COUNTERS: &str = "identity/counters";
 pub(super) const APPLICATION: &str = "identity/application";
-pub(super) const PROVIDER_ADAPTER: &str = "identity/provider-adapter";
 pub(super) const PROVIDER_ROUTE: &str = "identity/provider-route";
 pub(super) const INVITATION: &str = "identity/invitation";
 pub(super) const RECOVERY_CODES: &str = "identity/recovery-codes";
 pub(super) const RECOVERY_ATTEMPT: &str = "identity/recovery-attempt";
+pub(super) const PASSKEYS: &str = "identity/passkeys";
 pub(super) const PERSON: &str = "identity/person";
 pub(super) const MEMBERSHIP: &str = "identity/membership";
 pub(super) const BINDING: &str = "identity/binding";
@@ -39,11 +42,11 @@ pub const IDENTITY_COLLECTIONS: [&str; 13] = [
     META,
     COUNTERS,
     APPLICATION,
-    PROVIDER_ADAPTER,
     PROVIDER_ROUTE,
     INVITATION,
     RECOVERY_CODES,
     RECOVERY_ATTEMPT,
+    PASSKEYS,
     PERSON,
     MEMBERSHIP,
     BINDING,
@@ -160,11 +163,11 @@ enum Entry<'a> {
     Meta(MetaRow),
     Counters(CountersRow),
     Application(&'a TenantId),
-    ProviderAdapter(&'a ProviderAdapter),
     ProviderRoute(&'a ProviderRoute),
     Invitation(&'a InvitationRecord),
     RecoveryCodes(&'a RecoveryCodeSet),
     RecoveryAttempt(&'a RecoveryAttempt),
+    Passkeys(&'a PasskeySet),
     Person(&'a PersonRecord),
     Membership(&'a MembershipRecord),
     Binding(&'a BindingRecord),
@@ -178,11 +181,11 @@ impl Entry<'_> {
             Self::Meta(meta) => encode(meta),
             Self::Counters(counters) => encode(counters),
             Self::Application(tenant) => encode(tenant),
-            Self::ProviderAdapter(adapter) => encode(adapter),
             Self::ProviderRoute(route) => encode(route),
             Self::Invitation(invitation) => encode(invitation),
             Self::RecoveryCodes(set) => encode(set),
             Self::RecoveryAttempt(attempt) => encode(attempt),
+            Self::Passkeys(set) => encode(set),
             Self::Person(person) => encode(person),
             Self::Membership(membership) => encode(membership),
             Self::Binding(binding) => encode(binding),
@@ -256,14 +259,6 @@ impl IdentityRegister {
                 Entry::Application(tenant),
             )?;
         }
-        for (key, adapter) in self.provider_adapters.sorted_iter() {
-            visit(
-                PROVIDER_ADAPTER,
-                key.clone(),
-                None,
-                Entry::ProviderAdapter(adapter),
-            )?;
-        }
         for (key, route) in self.provider_routes.sorted_iter() {
             visit(
                 PROVIDER_ROUTE,
@@ -295,6 +290,9 @@ impl IdentityRegister {
                 None,
                 Entry::RecoveryAttempt(attempt),
             )?;
+        }
+        for (subject, set) in self.passkeys.sorted_iter() {
+            visit(PASSKEYS, subject.to_string(), None, Entry::Passkeys(set))?;
         }
         for (subject, person) in self.persons.sorted_iter() {
             visit(PERSON, subject.to_string(), None, Entry::Person(person))?;
@@ -392,21 +390,6 @@ impl IdentityRegister {
                 ),
             }
         }
-        for change in self
-            .provider_adapters
-            .changes_against(&base.provider_adapters)
-        {
-            match change {
-                Change::Upsert(key, adapter) => rows.upsert(
-                    PROVIDER_ADAPTER,
-                    key.clone(),
-                    None,
-                    adapter,
-                    base.provider_adapters.contains_key(&key),
-                )?,
-                Change::Delete(key) => rows.delete(PROVIDER_ADAPTER, key, None),
-            }
-        }
         for change in self.provider_routes.changes_against(&base.provider_routes) {
             match change {
                 Change::Upsert(key, route) => rows.upsert(
@@ -485,6 +468,20 @@ impl IdentityRegister {
                     )?;
                 }
                 Change::Delete(subject) => rows.delete(RECOVERY_ATTEMPT, subject.to_string(), None),
+            }
+        }
+        for change in self.passkeys.changes_against(&base.passkeys) {
+            match change {
+                Change::Upsert(subject, set) => {
+                    rows.upsert(
+                        PASSKEYS,
+                        subject.to_string(),
+                        None,
+                        set,
+                        base.passkeys.contains_key(&subject),
+                    )?;
+                }
+                Change::Delete(subject) => rows.delete(PASSKEYS, subject.to_string(), None),
             }
         }
         for change in self.persons.changes_against(&base.persons) {
@@ -592,11 +589,11 @@ pub struct RegisterLoader {
     meta: Option<MetaRow>,
     counters: Option<CountersRow>,
     applications: BTreeMap<ApplicationId, TenantId>,
-    provider_adapters: BTreeMap<String, ProviderAdapter>,
     provider_routes: BTreeMap<String, ProviderRoute>,
     invitations: BTreeMap<String, InvitationRecord>,
     recovery_codes: BTreeMap<MembershipId, RecoveryCodeSet>,
     recovery_attempts: BTreeMap<SubjectId, RecoveryAttempt>,
+    passkeys: BTreeMap<SubjectId, PasskeySet>,
     persons: BTreeMap<SubjectId, PersonRecord>,
     memberships: BTreeMap<MembershipId, MembershipRecord>,
     bindings: BTreeMap<BindingId, BindingRecord>,
@@ -663,11 +660,11 @@ impl RegisterLoader {
             meta: None,
             counters: None,
             applications: BTreeMap::new(),
-            provider_adapters: BTreeMap::new(),
             provider_routes: BTreeMap::new(),
             invitations: BTreeMap::new(),
             recovery_codes: BTreeMap::new(),
             recovery_attempts: BTreeMap::new(),
+            passkeys: BTreeMap::new(),
             persons: BTreeMap::new(),
             memberships: BTreeMap::new(),
             bindings: BTreeMap::new(),
@@ -707,11 +704,6 @@ impl RegisterLoader {
                 let application = parse_key(&row)?;
                 insert_once(&mut self.applications, &row, application, tenant)?;
             }
-            PROVIDER_ADAPTER => {
-                expect_tenant(&row, None)?;
-                let adapter = decode::<StoredProviderAdapter>(&row, value)?.into_adapter();
-                insert_once(&mut self.provider_adapters, &row, row.key.clone(), adapter)?;
-            }
             PROVIDER_ROUTE => {
                 let route = decode::<StoredProviderRoute>(&row, value)?
                     .into_route()
@@ -739,6 +731,12 @@ impl RegisterLoader {
                 let attempt = decode(&row, value)?;
                 let subject = parse_key(&row)?;
                 insert_once(&mut self.recovery_attempts, &row, subject, attempt)?;
+            }
+            PASSKEYS => {
+                expect_tenant(&row, None)?;
+                let set = decode(&row, value)?;
+                let subject = parse_key(&row)?;
+                insert_once(&mut self.passkeys, &row, subject, set)?;
             }
             PERSON => {
                 expect_tenant(&row, None)?;
@@ -883,11 +881,11 @@ impl RegisterLoader {
             operator: meta.operator,
             handle_key: self.handle_key,
             applications: self.applications,
-            provider_adapters: self.provider_adapters,
             provider_routes: self.provider_routes,
             invitations: self.invitations,
             recovery_codes: self.recovery_codes,
             recovery_attempts: self.recovery_attempts,
+            passkeys: self.passkeys,
             persons: self.persons,
             memberships: self.memberships,
             pair_reservations,
@@ -961,11 +959,11 @@ pub(super) type RowSet = BTreeMap<(&'static str, String), (Option<String>, Vec<u
 impl IdentityRegister {
     pub(super) fn stored_row_count(&self) -> usize {
         2 + self.applications.len()
-            + self.provider_adapters.len()
             + self.provider_routes.len()
             + self.invitations.len()
             + self.recovery_codes.len()
             + self.recovery_attempts.len()
+            + self.passkeys.len()
             + self.persons.len()
             + self.memberships.len()
             + self.bindings.len()
@@ -987,11 +985,11 @@ impl IdentityRegister {
     /// Whether any collection, derived ones and indexes included, holds a touched key.
     pub(super) fn has_touches(&self) -> bool {
         self.applications.has_dirty()
-            || self.provider_adapters.has_dirty()
             || self.provider_routes.has_dirty()
             || self.invitations.has_dirty()
             || self.recovery_codes.has_dirty()
             || self.recovery_attempts.has_dirty()
+            || self.passkeys.has_dirty()
             || self.persons.has_dirty()
             || self.memberships.has_dirty()
             || self.pair_reservations.has_dirty()
@@ -1652,7 +1650,7 @@ mod tests {
                 }
                 4 if !people.is_empty() => {
                     let (who, app, _) = people[random.gen_range(0..people.len())].clone();
-                    let principal = oauth_login(&register, app, &format!("provider-{step}"));
+                    let principal = oauth_login(app, &format!("provider-{step}"));
                     let _ = register.link_as(&subject(&who), &application(app), &principal);
                 }
                 5 if !people.is_empty() => {

@@ -2165,17 +2165,13 @@ pub async fn check_authority_start_probe_reports_the_highest_retained_receipt_re
     Ok(())
 }
 
-/// A stored head over [`MAX_AUTHORITY_HEAD_BYTES`] (a row an earlier build wrote) is refused on
-/// read by kind, from its length and a bounded prefix, and the read writes nothing. A realistic
-/// format-10 composite is [`StoreError::LegacyCompositeHead`] carrying its stored length; any
-/// other oversized value, including one that only resembles the composite's first bytes, is
-/// `RecordRefused`. A composite within the bound is returned verbatim: the store never judges
-/// a transferable head, the service's format check does.
+/// A stored head over [`MAX_AUTHORITY_HEAD_BYTES`] is refused on read as `RecordRefused`, from
+/// its length alone, and the read writes nothing.
 ///
 /// Commits cannot write such a head, so `overwrite(operator, bytes)` is the adapter's own
 /// test seam: it replaces the stored head bytes in place, keeping the revision and journalling
 /// nothing.
-pub async fn check_oversized_stored_heads_are_refused_by_kind<S, F, Fut>(
+pub async fn check_oversized_stored_heads_are_refused<S, F, Fut>(
     store: &S,
     overwrite: F,
 ) -> Result<(), String>
@@ -2185,68 +2181,19 @@ where
     Fut: std::future::Future<Output = Result<(), String>>,
 {
     let principal = operator("oversized-stored-head")?;
-    let revision = publish_head(store, &principal, &sealed(b"small"), None)
+    publish_head(store, &principal, &sealed(b"small"), None)
         .await
         .ctx("seed head")?;
     let journal = journal_witness(store).await?;
-
-    let composite = super::support::legacy_format_10_composite(16 * 1024);
-    ensure!(
-        composite.len() > 4 * MAX_AUTHORITY_HEAD_BYTES,
-        "the composite fixture must be realistic: {} bytes",
-        composite.len()
-    );
-    overwrite(principal.clone(), composite.clone()).await?;
+    let stored_bytes = MAX_AUTHORITY_HEAD_BYTES + 1;
+    overwrite(principal.clone(), vec![0xaa; stored_bytes]).await?;
     let read = store.get_service_snapshot(&principal).await;
-    ensure_eq!(
-        read,
-        Err(StoreError::LegacyCompositeHead {
-            stored_bytes: composite.len() as u64
-        }),
-        "an oversized format-10 composite"
-    );
-
-    let mut resembling = composite.clone();
-    // `"format_version":11` in place of `10`: same length, same shape, not a composite.
-    resembling[19] = b'1';
-    let not_composite = [
-        (
-            "a value of 0xaa bytes",
-            vec![0xaa; MAX_AUTHORITY_HEAD_BYTES + 1],
-        ),
-        ("a format-11-looking value", resembling),
-        (
-            "the composite prefix alone, padded",
-            [
-                crate::LEGACY_COMPOSITE_PREFIX[..crate::LEGACY_COMPOSITE_PREFIX.len() - 1].to_vec(),
-                vec![b' '; MAX_AUTHORITY_HEAD_BYTES],
-            ]
-            .concat(),
-        ),
-    ];
-    for (name, bytes) in not_composite {
-        overwrite(principal.clone(), bytes).await?;
-        let read = store.get_service_snapshot(&principal).await;
-        ensure!(
-            matches!(read, Err(StoreError::RecordRefused { .. })),
-            "{name} over the head bound must be RecordRefused, got {read:?}"
-        );
-    }
-
-    let small = super::support::legacy_format_10_composite(3);
+    let expected =
+        format!("exceeds {MAX_AUTHORITY_HEAD_BYTES} bytes ({stored_bytes} bytes stored)");
     ensure!(
-        small.len() <= MAX_AUTHORITY_HEAD_BYTES,
-        "small composite fixture is {} bytes",
-        small.len()
+        matches!(&read, Err(StoreError::RecordRefused { reason }) if reason.contains(&expected)),
+        "a head over the bound must be RecordRefused naming both lengths, got {read:?}"
     );
-    overwrite(principal.clone(), small.clone()).await?;
-    let read = store
-        .get_service_snapshot(&principal)
-        .await
-        .ctx("a composite within the bound")?
-        .ok_or("a composite within the bound read as absent")?;
-    ensure_eq!(read.snapshot.snapshot_bytes, small, "small composite bytes");
-    ensure_eq!(read.revision, revision, "small composite revision");
     ensure_eq!(
         journal_witness(store).await?,
         journal,
@@ -2255,8 +2202,7 @@ where
     Ok(())
 }
 
-/// The revision ceiling: a commit may assign at most [`crate::MAX_AUTHORITY_REVISION`], one
-/// below the reserved pre-0011 receipt stamp [`crate::UNVERSIONED_OPERATION_REVISION`]. A head at
+/// The revision ceiling: a commit may assign at most [`crate::MAX_AUTHORITY_REVISION`]. A head at
 /// one below the ceiling still advances to it; a head at the ceiling refuses the next commit as
 /// exhausted numbering and writes nothing, with or without an operation.
 ///
@@ -2272,11 +2218,6 @@ where
     Fut: std::future::Future<Output = Result<(), String>>,
 {
     let ceiling = crate::MAX_AUTHORITY_REVISION;
-    ensure_eq!(
-        ceiling + 1,
-        crate::UNVERSIONED_OPERATION_REVISION,
-        "the ceiling is one below the reserved stamp"
-    );
     let principal = operator("operator-revision-ceiling")?;
     publish_head(store, &principal, &sealed(b"ceiling-1"), None)
         .await

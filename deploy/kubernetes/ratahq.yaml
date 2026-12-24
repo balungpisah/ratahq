@@ -1,8 +1,11 @@
 # Operator-supplied prerequisites (not defined here): ConfigMaps ratahq-config (keys
-# production-consumer-v1.json and optional trusted-proxy for RATAHQ_API_TRUSTED_PROXY behind
-# ingress) and ratahq-genesis-plan (key genesis-plan.json); Secrets ratahq-custody (keys
+# production-consumer-v1.json, optional trusted-proxy for RATAHQ_API_TRUSTED_PROXY behind
+# ingress, and optional subject-origin for RATAHQ_API_SUBJECT_ORIGIN) and ratahq-genesis-plan (key genesis-plan.json); Secrets ratahq-custody (keys
 # custody-bundle.json and management-bootstrap.json) and ratahq-database. See the runbook for
 # exact keys and custody boundaries.
+#
+# The removals list lives on its own volume claim, apart from the database and its backups. The
+# configuration must name it: "removals_file": "/var/lib/ratahq/removals/removals.jsonl".
 #
 # `ratahq:v1-local-build` is a placeholder. A governed deployment replaces both image fields with
 # the signed digest reference recorded by `.github/workflows/release-image.yml`
@@ -46,6 +49,18 @@ spec:
             capabilities:
               drop: ["ALL"]
             readOnlyRootFilesystem: true
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: ratahq-removals
+  labels:
+    app.kubernetes.io/name: ratahq
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 1Gi
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -94,9 +109,25 @@ spec:
                   name: ratahq-config
                   key: trusted-proxy
                   optional: true
+            # The https address of the person's page. Passkeys belong to it; absent, they are off.
+            - name: RATAHQ_API_SUBJECT_ORIGIN
+              valueFrom:
+                configMapKeyRef:
+                  name: ratahq-config
+                  key: subject-origin
+                  optional: true
           ports:
             - name: http
               containerPort: 8791
+          # A start checks every stored authority row and settles the removals list before it
+          # listens. The liveness probe waits until then, at most ten minutes.
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 120
           readinessProbe:
             httpGet:
               path: /readyz
@@ -142,6 +173,8 @@ spec:
               mountPath: /run/secrets/ratahq/management-bootstrap.json
               subPath: management-bootstrap.json
               readOnly: true
+            - name: removals
+              mountPath: /var/lib/ratahq/removals
             - name: tmp
               mountPath: /tmp
       volumes:
@@ -160,6 +193,9 @@ spec:
                 path: custody-bundle.json
               - key: management-bootstrap.json
                 path: management-bootstrap.json
+        - name: removals
+          persistentVolumeClaim:
+            claimName: ratahq-removals
         - name: tmp
           emptyDir:
             sizeLimit: 16Mi

@@ -17,8 +17,8 @@ SHA256_DIGEST_STRING_LEN = len(SHA256_PREFIX) + 64
 PLATFORM_HANDLE_DOMAIN = "ratahq-platform-handle/1"
 
 _MAX_U64 = (1 << 64) - 1
-_LOWER_HEX_RE = re.compile(r"^[0-9a-f]*$")
-_IDEMPOTENCY_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{22,128}$")
+_LOWER_HEX_RE = re.compile(r"[0-9a-f]*")
+_IDEMPOTENCY_KEY_RE = re.compile(r"[A-Za-z0-9_-]{22,128}")
 
 
 class CanonicalError(ValueError):
@@ -72,7 +72,7 @@ def decode_hex(text: str) -> bytes:
         raise CanonicalError("hex text must be a string")
     if len(text) % 2 != 0:
         raise CanonicalError(f"hex text of length {len(text)} has the wrong length")
-    if not _LOWER_HEX_RE.match(text):
+    if not _LOWER_HEX_RE.fullmatch(text):
         raise CanonicalError("hex text contains a non-lowercase-hex character")
     return bytes.fromhex(text)
 
@@ -472,7 +472,7 @@ def _extract_delivery_key(route: str, canonical: dict[str, Any]) -> str:
         key = canonical["idempotency_key"]
     if not isinstance(key, str):
         raise InvalidEvidenceError(f"`{path}` must be a string")
-    if not _IDEMPOTENCY_KEY_RE.match(key):
+    if not _IDEMPOTENCY_KEY_RE.fullmatch(key):
         raise InvalidEvidenceError(
             f"`{path}` must be 22 to 128 URL-safe characters (it is the Idempotency-Key)"
         )

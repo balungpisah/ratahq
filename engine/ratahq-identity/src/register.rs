@@ -23,20 +23,19 @@
 //!
 //! # Create is disjoint from reactivate
 //!
-//! The create-or-bind ceremony ([`IdentityRegister::create_or_bind`] for operator
-//! provisioning, [`IdentityRegister::create_or_bind_from_login`] for a verified login) only
-//! creates: a provisional person with its first membership and binding, a quarantined
-//! possible duplicate, or a recorded refusal. It refuses a subject that already has a person
-//! and a key that is already reserved, and it never binds into an existing person. An
-//! existing person enters a further application through [`IdentityRegister::join_application`],
-//! which refuses with [`IdentityError::PairReservationHeld`], naming the held relation's state,
-//! while the pair holds a membership; it adds a principal to its own membership through
-//! [`IdentityRegister::link_binding`]. Reactivation is
+//! [`IdentityRegister::enrol_application_account`] creates a person and their first
+//! membership, then activates that membership. [`IdentityRegister::join_application`]
+//! refuses an existing pair reservation with [`IdentityError::PairReservationHeld`].
+//! A holder can add a verified provider login to their own membership through
+//! [`IdentityRegister::link_binding_from_login`]. Reactivation requires
 //! [`IdentityRegister::transition_membership`] with [`MembershipTransition::Reactivate`],
 //! which exists only for `suspended` and requires the adjudicator role.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
+#[path = "register_departures.rs"]
+mod departures;
+pub use departures::DepartureStage;
 #[path = "register_enrolment.rs"]
 mod enrolment;
 
@@ -49,8 +48,7 @@ use crate::{
     domain::{
         ApplicationAccountRef, ApplicationId, AuthenticatedPrincipal, BindingId, BindingKey,
         HandleDerivationKey, MembershipHandle, MembershipId, NamespaceVersion,
-        ParticipationEpochId, ProofClass, ProviderAdapter, ProviderAdapterConfig, ProviderIssuer,
-        ProviderKind, ProviderRouteId, ResolutionCaseId, StoredProviderAdapter, TenantId,
+        ParticipationEpochId, ProofClass, ProviderRouteId, ResolutionCaseId, TenantId,
     },
     error::IdentityError,
     event::{DependencyFence, IdentityActorRole, IdentityEvent, IdentityEventKind},
@@ -79,6 +77,7 @@ mod merge;
 pub use merge::{
     DualControlApproval, MergeAuthorization, MergeBindingOutcome, MergeMembershipOutcome,
     MergeRecord, MergedBinding, MergedMembership, SplitAssignment, SplitAuthorization,
+    SplitDepartureEvidence,
 };
 #[path = "register_journal.rs"]
 mod journal;
@@ -88,6 +87,8 @@ mod rows;
 pub use rows::{IDENTITY_COLLECTIONS, RegisterLoader};
 #[path = "register_invitations.rs"]
 mod invitations;
+#[path = "register_passkeys.rs"]
+mod passkeys;
 #[path = "register_recovery.rs"]
 mod recovery;
 #[path = "register_restore.rs"]
@@ -101,6 +102,7 @@ mod subject_commands;
 #[cfg(test)]
 #[path = "register_test_support.rs"]
 mod test_support;
+#[cfg(any(test, feature = "test-support"))]
 use subject_commands::login_actor_ref;
 
 /// How many of the newest identity events the register keeps, stored with it, for a store
@@ -115,11 +117,11 @@ mod depths {
 
     pub(super) const POPULATION: Depth = Depth::Three;
     pub(super) const APPLICATIONS: Depth = Depth::Two;
-    pub(super) const PROVIDER_ADAPTERS: Depth = Depth::One;
     pub(super) const PROVIDER_ROUTES: Depth = Depth::Two;
     pub(super) const INVITATIONS: Depth = Depth::Three;
     pub(super) const RECOVERY_CODES: Depth = Depth::Three;
     pub(super) const RECOVERY_ATTEMPTS: Depth = Depth::Two;
+    pub(super) const PASSKEYS: Depth = Depth::Three;
     pub(super) const MERGES: Depth = Depth::Two;
 }
 
@@ -147,6 +149,11 @@ where
     }
     set.take_dirty();
     set
+}
+
+/// The counter value in an id this register issued; `None` for an id of another form.
+fn membership_ordinal(id: &MembershipId) -> Option<u64> {
+    id.as_str().strip_prefix("mem-")?.parse().ok()
 }
 
 /// Every monotonic counter in this aggregate is bounded below `u64::MAX`. Restore refuses a
@@ -178,14 +185,11 @@ pub enum DuplicateRiskDecision {
     Contested,
 }
 
-/// The one create-or-bind ceremony both OAuth and direct signup enter.
+/// The branch recorded by the creation ceremony. Account enrolment uses
+/// [`Self::CreateProvisionalPerson`]. Adding a provider binding to a membership instead
+/// requires [`IdentityRegister::link_binding_from_login`].
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields, tag = "branch", rename_all = "kebab-case")]
-///
-/// An existing person joins a further application through [`IdentityRegister::join_application`]
-/// and adds a principal to its own membership through [`IdentityRegister::link_binding`]; no
-/// ceremony binds a principal into an existing person, because a login through one
-/// application's route would then carry identity authority into another tenant's application.
 pub enum CeremonyBranch {
     /// The participant represents that they have no RataHQ person and policy permits
     /// creation. The person, its first participation epoch, and the first membership are
@@ -276,10 +280,6 @@ pub struct IdentityRegister {
     #[serde(serialize_with = "crate::domain::serialize_handle_derivation_key")]
     handle_key: HandleDerivationKey,
     applications: CowMap<ApplicationId, TenantId>,
-    /// `provider_kind|canonical_issuer -> adapter`. Registered configuration: a login can only
-    /// name an adapter that a privileged actor put here, so the namespace scope kind, sector,
-    /// and canonicalization version are never a caller's choice.
-    provider_adapters: CowMap<String, ProviderAdapter>,
     /// `application|route -> route`: per-application OIDC trust material registered by the
     /// owning tenant's administrator. The only source of verified provider logins.
     provider_routes: CowMap<String, ProviderRoute>,
@@ -289,6 +289,8 @@ pub struct IdentityRegister {
     recovery_codes: CowMap<MembershipId, crate::recovery::RecoveryCodeSet>,
     /// `person -> begun recovery attempt`.
     recovery_attempts: CowMap<SubjectId, crate::recovery::RecoveryAttempt>,
+    /// `person -> passkeys of the RataHQ account` (public keys only).
+    passkeys: CowMap<SubjectId, crate::passkey::PasskeySet>,
     persons: CowMap<SubjectId, PersonRecord>,
     memberships: CowMap<MembershipId, MembershipRecord>,
     /// `subject|application -> membership`, holding the pair reservation.
@@ -373,11 +375,11 @@ impl IdentityRegister {
             operator,
             handle_key,
             applications: CowMap::with_depth(depths::APPLICATIONS),
-            provider_adapters: CowMap::with_depth(depths::PROVIDER_ADAPTERS),
             provider_routes: CowMap::with_depth(depths::PROVIDER_ROUTES),
             invitations: CowMap::with_depth(depths::INVITATIONS),
             recovery_codes: CowMap::with_depth(depths::RECOVERY_CODES),
             recovery_attempts: CowMap::with_depth(depths::RECOVERY_ATTEMPTS),
+            passkeys: CowMap::with_depth(depths::PASSKEYS),
             persons: CowMap::with_depth(depths::POPULATION),
             memberships: CowMap::with_depth(depths::POPULATION),
             pair_reservations: CowMap::with_depth(depths::POPULATION),
@@ -504,159 +506,8 @@ impl IdentityRegister {
     }
 
     // -----------------------------------------------------------------------------------
-    // Provider adapters: registered, validated configuration
-    // -----------------------------------------------------------------------------------
-
-    /// Register one versioned provider adapter from a declared configuration.
-    ///
-    /// This is the ONLY way a [`ProviderAdapter`] comes into existence, and only the tenant
-    /// administrator or the constitutional policy authority may do it. A caller cannot declare
-    /// its own namespace scope kind, sector, canonical issuer, or canonicalization version and
-    /// then mint a key in it: it can only use an adapter someone with that authority already
-    /// put here. Re-registering the same (kind, issuer) is refused — a namespace change is a
-    /// version advance through [`Self::advance_provider_namespace_version`], never a silent
-    /// overwrite that would retarget every key minted under the old declaration.
-    pub fn register_provider_adapter(
-        &mut self,
-        cap: &RoleCapability,
-        config: ProviderAdapterConfig,
-    ) -> Result<(), IdentityError> {
-        self.preflighted(|register| {
-            require_capability(
-                cap,
-                &[
-                    IdentityActorRole::TenantAdministrator,
-                    IdentityActorRole::ConstitutionalPolicyAuthority,
-                ],
-                "register-provider-adapter",
-            )?;
-            let adapter = ProviderAdapter::from_config(config)?;
-            let key = adapter.own_registry_key();
-            if register.provider_adapters.contains_key(&key) {
-                return Err(IdentityError::ProviderAdapterAlreadyRegistered {
-                    provider_kind: adapter.provider_kind().to_string(),
-                    canonical_issuer: adapter.canonical_issuer().to_string(),
-                });
-            }
-            // Journal budget proved BEFORE the declaration is installed: a sequence-ceiling
-            // refusal must not leave an adapter registered that was never journalled.
-            register.require_sequence_headroom(1)?;
-            let kind = IdentityEventKind::ProviderAdapterRegistered {
-                provider_kind: adapter.provider_kind().clone(),
-                canonical_issuer: adapter.canonical_issuer().clone(),
-                namespace_scope_kind: adapter.namespace_scope_kind(),
-                namespace_version: adapter.namespace_version().clone(),
-                sector: adapter.sector().cloned(),
-            };
-            register.provider_adapters.insert(key, adapter);
-            register.append(
-                cap,
-                kind,
-                EventRefs::default(),
-                "provider-adapter-registered",
-                DependencyFence::NONE,
-            )?;
-            Ok(())
-        })
-    }
-
-    /// Advance a registered adapter's canonicalization version, as provider-subject recycling
-    /// or a namespace change requires. Keys minted before and after are different keys, so the
-    /// old reservation is never silently reused by a new controller.
-    pub fn advance_provider_namespace_version(
-        &mut self,
-        cap: &RoleCapability,
-        provider_kind: &ProviderKind,
-        canonical_issuer: &ProviderIssuer,
-        namespace_version: NamespaceVersion,
-    ) -> Result<(), IdentityError> {
-        self.preflighted(|register| {
-            require_capability(
-                cap,
-                &[
-                    IdentityActorRole::TenantAdministrator,
-                    IdentityActorRole::ConstitutionalPolicyAuthority,
-                ],
-                "advance-provider-namespace-version",
-            )?;
-            let key = ProviderAdapter::registry_key(provider_kind, canonical_issuer);
-            let adapter = register.provider_adapters.get(&key).ok_or_else(|| {
-                IdentityError::ProviderAdapterNotRegistered {
-                    provider_kind: provider_kind.to_string(),
-                    canonical_issuer: canonical_issuer.to_string(),
-                }
-            })?;
-            // Journal budget proved BEFORE the version advances: a sequence-ceiling refusal must
-            // not leave a re-versioned adapter that was never journalled.
-            register.require_sequence_headroom(1)?;
-            let before = adapter.namespace_version().clone();
-            let advanced = adapter.with_namespace_version(namespace_version.clone());
-            register.provider_adapters.insert(key, advanced);
-            register.append(
-                cap,
-                IdentityEventKind::ProviderNamespaceVersionAdvanced {
-                    provider_kind: provider_kind.clone(),
-                    canonical_issuer: canonical_issuer.clone(),
-                    before,
-                    after: namespace_version,
-                },
-                EventRefs::default(),
-                "provider-namespace-version-advanced",
-                DependencyFence::NONE,
-            )?;
-            Ok(())
-        })
-    }
-
-    /// The registered adapter for one provider, if any. Read-only: a caller can look at the
-    /// declaration but cannot construct, mutate, or re-version one through this handle.
-    pub fn provider_adapter(
-        &self,
-        provider_kind: &ProviderKind,
-        canonical_issuer: &ProviderIssuer,
-    ) -> Option<&ProviderAdapter> {
-        self.provider_adapters.get(&ProviderAdapter::registry_key(
-            provider_kind,
-            canonical_issuer,
-        ))
-    }
-
-    #[cfg(test)]
-    fn require_provider_adapter(
-        &self,
-        provider_kind: &ProviderKind,
-        canonical_issuer: &ProviderIssuer,
-    ) -> Result<&ProviderAdapter, IdentityError> {
-        self.provider_adapter(provider_kind, canonical_issuer)
-            .ok_or_else(|| IdentityError::ProviderAdapterNotRegistered {
-                provider_kind: provider_kind.to_string(),
-                canonical_issuer: canonical_issuer.to_string(),
-            })
-    }
-
-    // -----------------------------------------------------------------------------------
     // Authentication mints: the only public way to obtain an AuthenticatedPrincipal
     // -----------------------------------------------------------------------------------
-
-    /// Test-only: mint a provider principal in the namespace the REGISTERED adapter declares,
-    /// with no token. Production provider logins come only from
-    /// the crate-private `authenticate_provider_login`, which consumes a verified ID token.
-    #[cfg(test)]
-    pub(crate) fn test_provider_assertion(
-        &self,
-        provider_kind: &ProviderKind,
-        canonical_issuer: &ProviderIssuer,
-        application: &ApplicationId,
-        provider_subject: crate::domain::ProviderSubject,
-    ) -> Result<AuthenticatedPrincipal, IdentityError> {
-        let tenant = self.owning_tenant(application)?;
-        let adapter = self.require_provider_adapter(provider_kind, canonical_issuer)?;
-        let principal = adapter.principal(&tenant, application, provider_subject)?;
-        Ok(AuthenticatedPrincipal::from_provider_assertion(
-            principal,
-            application.clone(),
-        ))
-    }
 
     /// Verify one ID token offline against the application's registered route. Every
     /// refusal is [`IdentityError::ProviderLoginRefused`] with a fixed reason class.
@@ -718,6 +569,9 @@ impl IdentityRegister {
     /// The residual trust assumption is the mirror of the provider one: this crate performs no
     /// credential check, no recovery challenge, and no invitation redemption. It records the
     /// class of check a caller asserts it performed.
+    ///
+    /// TEST SUPPORT ONLY: no service command reaches it.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn authenticate_account_login(
         &self,
         cap: &RoleCapability,
@@ -839,6 +693,9 @@ impl IdentityRegister {
     /// The one create-or-bind ceremony. OAuth and direct signup both enter here and exactly
     /// one branch is recorded. Key availability plus every ordinal, epoch, revision, and event
     /// budget is proved before the first mutation, so a refusal leaves nothing behind.
+    ///
+    /// TEST SUPPORT ONLY: no service command reaches it.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn create_or_bind(
         &mut self,
         cap: &RoleCapability,
@@ -876,6 +733,9 @@ impl IdentityRegister {
     ///
     /// Consumes the verified login and rechecks it at `now` (route, key-set version, tenant,
     /// age). The ceremony's application is the login's own.
+    ///
+    /// TEST SUPPORT ONLY: no service command reaches it.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn create_or_bind_from_login(
         &mut self,
         verified: VerifiedProviderLogin,
@@ -1420,6 +1280,7 @@ impl IdentityRegister {
                 membership_id,
                 transition,
                 reason_class,
+                None,
             )
         })
     }
@@ -1430,6 +1291,7 @@ impl IdentityRegister {
         membership_id: &MembershipId,
         transition: MembershipTransition,
         reason_class: &str,
+        listed_split: Option<&MergeRecord>,
     ) -> Result<MembershipState, IdentityError> {
         require_capability(
             cap,
@@ -1443,13 +1305,28 @@ impl IdentityRegister {
                 membership: membership_id.to_string(),
             })?
             .clone();
-        let after = next_membership_state(membership.state, transition).ok_or({
-            IdentityError::InvalidMembershipTransition {
-                membership: membership_id.to_string(),
-                from: membership.state.as_token(),
-                transition: transition.as_token(),
-            }
-        })?;
+        // A listed split can retire its own mistaken successor after a departure.
+        // Ordinary commands have no merge manifest and cannot take this edge.
+        let after = if transition == MembershipTransition::Supersede
+            && membership.state == MembershipState::Leaving
+            && listed_split.is_some_and(|merge| {
+                merge.rebound_access_ended
+                    && merge.memberships.iter().any(|entry| {
+                        matches!(&entry.outcome,
+                            MergeMembershipOutcome::SupersededWithSuccessor { successor_membership }
+                            if successor_membership == membership_id)
+                    })
+            }) {
+            MembershipState::Superseded
+        } else {
+            next_membership_state(membership.state, transition).ok_or({
+                IdentityError::InvalidMembershipTransition {
+                    membership: membership_id.to_string(),
+                    from: membership.state.as_token(),
+                    transition: transition.as_token(),
+                }
+            })?
+        };
         self.revalidate_tenant(&membership)?;
         let person = self
             .persons
@@ -1474,12 +1351,27 @@ impl IdentityRegister {
         // after the state has been written.
         let next_membership_epoch =
             checked_advance(membership.membership_epoch, "membership-epoch")?;
-        self.require_sequence_headroom(1)?;
+        let erase = matches!(
+            after,
+            MembershipState::Leaving | MembershipState::Terminated
+        ) || (after == MembershipState::Tombstoned
+            && membership.state == MembershipState::Terminated);
+        let erase = erase && self.has_departing_passkeys(&membership);
+        self.require_sequence_headroom(1 + u64::from(erase))?;
+        if erase {
+            self.end_passkeys(cap, &membership.subject, reason_class)?;
+        }
         let membership_mut = self.memberships.get_mut(membership_id).ok_or_else(|| {
             IdentityError::UnknownMembership {
                 membership: membership_id.to_string(),
             }
         })?;
+        if after == MembershipState::Tombstoned {
+            membership_mut.tombstoned_from = Some(membership.state);
+        }
+        if after == MembershipState::Superseded {
+            membership_mut.departure_replayed = false;
+        }
         membership_mut.state = after;
         membership_mut.membership_epoch = next_membership_epoch;
         let membership_epoch = membership_mut.membership_epoch;
@@ -1588,13 +1480,16 @@ impl IdentityRegister {
         let live = self.live_bindings_of(membership_id);
         checked_advance(membership.membership_epoch, "membership-epoch")?;
         self.preflight_revoke_bindings(membership_id)?;
-        self.require_sequence_headroom(1 + live.len() as u64)?;
+        self.require_sequence_headroom(
+            1 + live.len() as u64 + u64::from(self.has_departing_passkeys(&membership)),
+        )?;
         let after = if leaving {
             Some(self.apply_single_membership_transition(
                 cap,
                 membership_id,
                 transition,
                 reason_class,
+                None,
             )?)
         } else {
             None
@@ -1615,6 +1510,7 @@ impl IdentityRegister {
                 membership_id,
                 transition,
                 reason_class,
+                None,
             ),
         }
     }
@@ -1720,6 +1616,9 @@ impl IdentityRegister {
     /// For an application-local account principal (minted by provisioning). A login-derived
     /// principal is refused here: it must arrive as a consumed
     /// [`VerifiedProviderLogin`] through [`Self::link_binding_from_login`].
+    ///
+    /// TEST SUPPORT ONLY: no service command reaches it.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn link_binding(
         &mut self,
         cap: &SubjectCapability,
@@ -2105,11 +2004,13 @@ impl IdentityRegister {
             tenant: tenant.clone(),
             handle,
             state,
+            tombstoned_from: None,
+            departure_replayed: false,
             membership_epoch: 1,
             binding_epoch: 1,
             creation_route: route,
             controller_confirmed: true,
-            application_asserted_roles: BTreeSet::new(),
+            claimed: None,
             presentation_aliases: BTreeSet::new(),
             predecessor,
             successor: None,
@@ -2518,7 +2419,7 @@ struct MembershipPlan {
     predecessor: Option<MembershipId>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct EventRefs {
     subject: Option<SubjectId>,
     application: Option<ApplicationId>,
@@ -2645,7 +2546,7 @@ mod tests {
         let mut register = register();
         let record = register
             .create_or_bind(CreateOrBindRequest {
-                authenticated: oauth_login(&register, APP_A, "provider-sub-1"),
+                authenticated: oauth_login(APP_A, "provider-sub-1"),
                 application: application(APP_A),
                 route: CreationRoute::Oauth,
                 branch: CeremonyBranch::CreateProvisionalPerson {
@@ -2666,10 +2567,7 @@ mod tests {
             .membership_view(&subject("alice"), &application(APP_A))
             .unwrap();
         assert_eq!(
-            register.resolve(
-                &oauth_key(&register, APP_A, "provider-sub-1"),
-                &application(APP_A)
-            ),
+            register.resolve(&oauth_key(APP_A, "provider-sub-1"), &application(APP_A)),
             Ok(ResolutionOutcome::Provisional { view })
         );
     }
@@ -3107,7 +3005,7 @@ mod tests {
         let mut register = register();
         let record = register
             .create_or_bind(CreateOrBindRequest {
-                authenticated: oauth_login(&register, APP_A, "provider-sub-2"),
+                authenticated: oauth_login(APP_A, "provider-sub-2"),
                 application: application(APP_A),
                 route: CreationRoute::Oauth,
                 branch: CeremonyBranch::QuarantinePossibleDuplicate {
@@ -3140,10 +3038,7 @@ mod tests {
         );
         // Resolution discloses the state and nothing about the possible existing record.
         assert_eq!(
-            register.resolve(
-                &oauth_key(&register, APP_A, "provider-sub-2"),
-                &application(APP_A)
-            ),
+            register.resolve(&oauth_key(APP_A, "provider-sub-2"), &application(APP_A)),
             Ok(ResolutionOutcome::SuspectedDuplicate)
         );
         // Exit is an adjudicated case closure, never a timeout or an activity signal.
@@ -3221,16 +3116,13 @@ mod tests {
     fn link_adds_a_binding_and_unlink_revokes_only_that_principal() {
         let mut register = register();
         let membership = settled_person(&mut register, "alice", APP_A, "user-1");
-        let oauth = oauth_login(&register, APP_A, "provider-sub-1");
+        let oauth = oauth_login(APP_A, "provider-sub-1");
         let linked = register
             .link_as(&subject("alice"), &application(APP_A), &oauth)
             .unwrap();
         assert_eq!(register.binding(&linked).unwrap().cause, BindingCause::Link);
         assert!(matches!(
-            register.resolve(
-                &oauth_key(&register, APP_A, "provider-sub-1"),
-                &application(APP_A)
-            ),
+            register.resolve(&oauth_key(APP_A, "provider-sub-1"), &application(APP_A)),
             Ok(ResolutionOutcome::ResolvedMembership { .. })
         ));
         let epoch_before = register.membership(&membership).unwrap().binding_epoch;
@@ -3246,10 +3138,7 @@ mod tests {
         );
         assert!(register.membership(&membership).unwrap().binding_epoch > epoch_before);
         assert_eq!(
-            register.resolve(
-                &oauth_key(&register, APP_A, "provider-sub-1"),
-                &application(APP_A)
-            ),
+            register.resolve(&oauth_key(APP_A, "provider-sub-1"), &application(APP_A)),
             Ok(ResolutionOutcome::Unbound)
         );
         assert!(matches!(
@@ -3264,7 +3153,7 @@ mod tests {
         settled_person(&mut register, "alice", APP_B, "user-1b");
         settled_person(&mut register, "bob", APP_B, "user-2b");
         // Alice holds the reservation for one exact adapter-minted external key.
-        let shared = oauth_login(&register, APP_B, "provider-sub-shared");
+        let shared = oauth_login(APP_B, "provider-sub-shared");
         register
             .link_as(&subject("alice"), &application(APP_B), &shared)
             .unwrap();
@@ -3827,11 +3716,7 @@ mod tests {
         );
         assert!(
             !implements_deserialize!(crate::domain::ExternalPrincipalRef),
-            "an external key must be mintable only by the provider adapter"
-        );
-        assert!(
-            !implements_deserialize!(ProviderAdapter),
-            "the external key mint's own input — the adapter — must be registered, not parsed"
+            "an external key must be mintable only by a verified route login"
         );
         assert!(
             !implements_deserialize!(AuthenticatedPrincipal),
@@ -3853,132 +3738,12 @@ mod tests {
         assert!(!implements_deserialize!(IdentityRegister));
         assert!(!implements_deserialize!(CreateOrBindRequest));
         // Control: plain value types and plain configuration still round-trip through serde.
-        // `ProviderAdapterConfig` is deliberately parseable BECAUSE it is not in a mint
+        // `ProviderRouteConfig` is deliberately parseable BECAUSE it is not in a mint
         // position: holding one mints nothing until a privileged actor registers it.
         assert!(implements_deserialize!(MembershipState));
-        assert!(implements_deserialize!(ProviderAdapterConfig));
-    }
-
-    #[test]
-    fn registering_a_provider_adapter_journals_its_declaration() {
-        let mut register = register();
-        let before = register.events().len();
-        let config = ProviderAdapterConfig {
-            provider_kind: provider_kind(),
-            canonical_issuer: ProviderIssuer::new("second-issuer.example").unwrap(),
-            namespace_scope_kind: NamespaceScopeKind::Tenant,
-            namespace_version: NamespaceVersion::new("v1").unwrap(),
-            sector: None,
-        };
-        register
-            .register_provider_adapter(&policy(), config.clone())
-            .unwrap();
-        assert_eq!(register.events().len(), before + 1);
-        let event = register.events().last().unwrap().clone();
-        assert_eq!(
-            event.kind,
-            IdentityEventKind::ProviderAdapterRegistered {
-                provider_kind: provider_kind(),
-                canonical_issuer: ProviderIssuer::new("second-issuer.example").unwrap(),
-                namespace_scope_kind: NamespaceScopeKind::Tenant,
-                namespace_version: NamespaceVersion::new("v1").unwrap(),
-                sector: None,
-            }
-        );
-        assert_eq!(
-            event.actor,
-            IdentityActor::new(
-                IdentityActorRole::ConstitutionalPolicyAuthority,
-                ActorRef::new(TEST_ACTOR_REF).unwrap()
-            )
-        );
-        assert_eq!(event.reason_class, "provider-adapter-registered");
-        assert_eq!(event.dependency_fence, DependencyFence::NONE);
-        assert_eq!(event.subject, None);
-
-        // Refusals journal nothing: neither an unauthorized role nor a re-declaration.
-        let journalled = register.events().len();
-        assert!(matches!(
-            register
-                .register_provider_adapter(&controller(), config.clone())
-                .unwrap_err(),
-            IdentityError::AuthorityInsufficient { .. }
+        assert!(implements_deserialize!(
+            crate::provider_route::ProviderRouteConfig
         ));
-        assert!(matches!(
-            register
-                .register_provider_adapter(&registry(), config)
-                .unwrap_err(),
-            IdentityError::ProviderAdapterAlreadyRegistered { .. }
-        ));
-        assert_eq!(register.events().len(), journalled);
-
-        // The journalled declaration survives a reload from rows unchanged.
-        let restored = rows_roundtrip(&register);
-        assert_eq!(restored.events(), register.events());
-    }
-
-    #[test]
-    fn advancing_a_provider_namespace_version_journals_before_and_after() {
-        let mut register = register();
-        let before = register.events().len();
-        register
-            .advance_provider_namespace_version(
-                &registry(),
-                &provider_kind(),
-                &provider_issuer(),
-                NamespaceVersion::new("v2").unwrap(),
-            )
-            .unwrap();
-        assert_eq!(register.events().len(), before + 1);
-        let event = register.events().last().unwrap().clone();
-        assert_eq!(
-            event.kind,
-            IdentityEventKind::ProviderNamespaceVersionAdvanced {
-                provider_kind: provider_kind(),
-                canonical_issuer: provider_issuer(),
-                before: NamespaceVersion::new("v1").unwrap(),
-                after: NamespaceVersion::new("v2").unwrap(),
-            }
-        );
-        assert_eq!(event.actor.role, IdentityActorRole::TenantAdministrator);
-        assert_eq!(event.reason_class, "provider-namespace-version-advanced");
-
-        // Refusals journal nothing: an unauthorized role and an unregistered adapter.
-        let journalled = register.events().len();
-        assert!(matches!(
-            register
-                .advance_provider_namespace_version(
-                    &controller(),
-                    &provider_kind(),
-                    &provider_issuer(),
-                    NamespaceVersion::new("v3").unwrap(),
-                )
-                .unwrap_err(),
-            IdentityError::AuthorityInsufficient { .. }
-        ));
-        assert!(matches!(
-            register
-                .advance_provider_namespace_version(
-                    &registry(),
-                    &provider_kind(),
-                    &ProviderIssuer::new("unregistered.example").unwrap(),
-                    NamespaceVersion::new("v3").unwrap(),
-                )
-                .unwrap_err(),
-            IdentityError::ProviderAdapterNotRegistered { .. }
-        ));
-        assert_eq!(register.events().len(), journalled);
-
-        // The event JSON is the closed kebab-case vocabulary and round-trips exactly.
-        let encoded = serde_json::to_value(&event).unwrap();
-        assert_eq!(
-            encoded["kind"]["kind"],
-            "provider-namespace-version-advanced"
-        );
-        assert_eq!(
-            serde_json::from_value::<IdentityEvent>(encoded).unwrap(),
-            event
-        );
     }
 
     #[test]
@@ -4022,156 +3787,28 @@ mod tests {
         );
     }
 
-    /// BLOCKER 2. `ProviderAdapter` derived `Deserialize` with all fields public, so a caller
-    /// picked its own namespace scope kind, issuer, and version, called `principal`, and fed
-    /// the result to the public `from_provider_assertion` mint. `from_account_login` likewise
-    /// took a caller-chosen credential class over a caller-built key with no register-held
-    /// input at all.
-    ///
-    /// Both mints are now `pub(crate)` behind register methods that require register-held
-    /// state: a REGISTERED adapter, and the registry-consumed `ApplicationId -> TenantId` fact.
+    /// The account login takes the owning tenant from the register, never from the caller, and
+    /// an account key can carry neither another application nor a provider assertion.
     #[test]
-    fn both_login_mints_require_state_only_the_register_holds() {
-        let mut register = register();
-
-        // An unregistered provider mints nothing, however well-formed the request looks.
-        assert_eq!(
-            register
-                .test_provider_assertion(
-                    &ProviderKind::new("oidc").unwrap(),
-                    &ProviderIssuer::new("attacker.example").unwrap(),
-                    &application(APP_A),
-                    ProviderSubject::new("provider-sub-1").unwrap(),
-                )
-                .unwrap_err(),
-            IdentityError::ProviderAdapterNotRegistered {
-                provider_kind: "oidc".into(),
-                canonical_issuer: "attacker.example".into(),
-            }
-        );
-        // Nor does an unregistered application, on either route.
-        for error in [
-            register
-                .test_provider_assertion(
-                    &provider_kind(),
-                    &provider_issuer(),
-                    &application("app-three"),
-                    ProviderSubject::new("provider-sub-1").unwrap(),
-                )
-                .unwrap_err(),
-            register
-                .authenticate_account_login(
-                    &provisioner(),
-                    account_ref("app-three", "user-1"),
-                    &application("app-three"),
-                    ProofClass::ApplicationCredential,
-                )
-                .unwrap_err(),
-        ] {
-            assert!(matches!(
-                error,
-                IdentityError::ApplicationNotRegistered { .. }
-            ));
-        }
-
-        // Registration is privileged. An ordinary subject controller cannot declare a namespace
-        // into existence and then mint in it.
-        let attacker_config = ProviderAdapterConfig {
-            provider_kind: provider_kind(),
-            canonical_issuer: ProviderIssuer::new("attacker.example").unwrap(),
-            namespace_scope_kind: NamespaceScopeKind::ProviderPublic,
-            namespace_version: NamespaceVersion::new("v1").unwrap(),
-            sector: None,
+    fn an_account_login_requires_state_only_the_register_holds() {
+        let register = register();
+        let login = |owner: &str, scoped: &str, proof| {
+            register.authenticate_account_login(
+                &provisioner(),
+                account_ref(owner, "user-1"),
+                &application(scoped),
+                proof,
+            )
         };
         assert!(matches!(
-            register
-                .register_provider_adapter(&controller(), attacker_config.clone())
-                .unwrap_err(),
-            IdentityError::AuthorityInsufficient { .. }
-        ));
-
-        // The registered declaration — not the caller — decides the namespace. The caller named
-        // only a provider and a subject, yet the key is application-scoped at v1 because that is
-        // what the operator registered.
-        let key = oauth_login(&register, APP_A, "provider-sub-1")
-            .key()
-            .clone();
-        assert_eq!(
-            key.canonical(),
-            "external|oidc|issuer.example|application|app-one|provider-sub-1|v1"
-        );
-
-        // A registered adapter cannot be silently re-declared out from under the keys minted in
-        // its namespace; re-registration refuses and re-versioning is an explicit command.
-        assert!(matches!(
-            register
-                .register_provider_adapter(
-                    &registry(),
-                    ProviderAdapterConfig {
-                        provider_kind: provider_kind(),
-                        canonical_issuer: provider_issuer(),
-                        namespace_scope_kind: NamespaceScopeKind::ProviderPublic,
-                        namespace_version: NamespaceVersion::new("v9").unwrap(),
-                        sector: None,
-                    },
-                )
-                .unwrap_err(),
-            IdentityError::ProviderAdapterAlreadyRegistered { .. }
+            login("app-three", "app-three", ProofClass::ApplicationCredential).unwrap_err(),
+            IdentityError::ApplicationNotRegistered { .. }
         ));
         assert!(matches!(
-            register
-                .advance_provider_namespace_version(
-                    &controller(),
-                    &provider_kind(),
-                    &provider_issuer(),
-                    NamespaceVersion::new("v2").unwrap(),
-                )
-                .unwrap_err(),
-            IdentityError::AuthorityInsufficient { .. }
-        ));
-        register
-            .advance_provider_namespace_version(
-                &registry(),
-                &provider_kind(),
-                &provider_issuer(),
-                NamespaceVersion::new("v2").unwrap(),
-            )
-            .unwrap();
-        // The same provider subject after the advance is a DIFFERENT key, so the old
-        // reservation is never silently reused by a new controller.
-        let advanced = oauth_login(&register, APP_A, "provider-sub-1")
-            .key()
-            .clone();
-        assert_ne!(advanced.canonical(), key.canonical());
-        assert_eq!(
-            advanced.canonical(),
-            "external|oidc|issuer.example|application|app-one|provider-sub-1|v2"
-        );
-
-        // The account route's own register-held input: the account must belong to the
-        // application the login is scoped to, so one application's account is not another's.
-        assert!(matches!(
-            register
-                .authenticate_account_login(
-                    &provisioner(),
-                    account_ref(APP_A, "user-1"),
-                    &application(APP_B),
-                    ProofClass::ApplicationCredential,
-                )
-                .unwrap_err(),
+            login(APP_A, APP_B, ProofClass::ApplicationCredential).unwrap_err(),
             IdentityError::ApplicationScopeMismatch { .. }
         ));
-        // And a provider-assertion class still cannot be laundered over an account key.
-        assert!(
-            register
-                .authenticate_account_login(
-                    &provisioner(),
-                    account_ref(APP_A, "user-1"),
-                    &application(APP_A),
-                    ProofClass::ProviderAssertion,
-                )
-                .is_err()
-        );
+        assert!(login(APP_A, APP_A, ProofClass::ProviderAssertion).is_err());
     }
 
     // Finding 5: `ReactivateRestricted` must run the same fresh-control/lifecycle predicate as
@@ -4531,7 +4168,7 @@ mod tests {
     fn remediation_idten_01_departure_epoch_exhaustion_is_atomic_with_multiple_bindings() {
         let mut register = register();
         let membership = settled_person(&mut register, "alice", APP_A, "user-1");
-        let oauth = oauth_login(&register, APP_A, "provider-sub-1");
+        let oauth = oauth_login(APP_A, "provider-sub-1");
         let second = register
             .link_as(&subject("alice"), &application(APP_A), &oauth)
             .unwrap();
@@ -4557,7 +4194,7 @@ mod tests {
 
         let mut epoch_register = RegisterHarness::new();
         let epoch_membership = settled_person(&mut epoch_register, "alice", APP_A, "user-1");
-        let oauth = oauth_login(&epoch_register, APP_A, "provider-sub-1");
+        let oauth = oauth_login(APP_A, "provider-sub-1");
         epoch_register
             .link_as(&subject("alice"), &application(APP_A), &oauth)
             .unwrap();
@@ -4589,7 +4226,7 @@ mod tests {
             MembershipState::Leaving
         );
         let before = register.register.clone();
-        let oauth = oauth_login(&register, APP_A, "provider-sub-leave");
+        let oauth = oauth_login(APP_A, "provider-sub-leave");
         assert!(matches!(
             register
                 .link_as(&subject("alice"), &application(APP_A), &oauth)
@@ -4620,7 +4257,7 @@ mod tests {
         let mut register = register();
         let membership = settled_person(&mut register, "alice", APP_A, "user-1");
         let original_key = account_key(APP_A, "user-1");
-        let oauth = oauth_login(&register, APP_A, "provider-sub-close");
+        let oauth = oauth_login(APP_A, "provider-sub-close");
         register
             .link_as(&subject("alice"), &application(APP_A), &oauth)
             .unwrap();
@@ -4656,7 +4293,7 @@ mod tests {
             !register
                 .register
                 .key_reservations
-                .contains_key(&oauth_key(&register, APP_A, "provider-sub-close").canonical())
+                .contains_key(&oauth_key(APP_A, "provider-sub-close").canonical())
         );
 
         let mut leftover = serde_json::to_value(&*register).unwrap();

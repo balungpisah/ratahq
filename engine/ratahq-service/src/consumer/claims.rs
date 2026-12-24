@@ -1310,7 +1310,6 @@ mod lifecycle_wire_tests {
             request_id: "request-replay".to_owned(),
             decision: RegistrationDecision::Approve,
             reason: None,
-            operator_principal: "operator-replay".to_owned(),
         }
     }
 

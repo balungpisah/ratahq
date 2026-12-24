@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { SurfaceNav } from "../../components/SurfaceNav";
+import { useWorkbenchServed } from "../../lib/workbench";
 import { AgentStatusPill } from "../../lib/agent-bridge";
 import {
   Badge,
@@ -37,7 +38,7 @@ Integrate our Python 3.12+ service using \`sdk/python\`:
     prompt: `Read /llms-full.txt on this RataHQ instance (or install the skill with \`npx skills add balungpisah/ratahq --skill ratahq\`).
 Integrate our Elixir/Phoenix application using \`sdk/elixir\`:
 1. Start \`RatahqConsumer.Session\` with our 0600 Ed25519 credential file.
-2. Submit typed claims via \`Session.submit_typed_claim/2\` and lifecycle transitions via \`Session.submit_lifecycle_event/2\`.
+2. Submit typed claims via \`Session.submit_typed_claim/4\` and lifecycle transitions via \`Session.submit_lifecycle_event/3\`.
 3. Submit canonical signed evidence via \`Session.submit_evidence_record/2\` and read contextual opinions with \`Session.get_trust_opinion/2\`.
 4. Handle \`abstentions\` explicitly — never coerce withheld values to 0 or merge opinions into a universal score.`,
   },
@@ -46,7 +47,7 @@ Integrate our Elixir/Phoenix application using \`sdk/elixir\`:
     install: "npx skills add balungpisah/ratahq --skill ratahq",
     prompt: `Read /llms-full.txt on this RataHQ instance (or install the skill with \`npx skills add balungpisah/ratahq --skill ratahq\`).
 Integrate our Rust service using \`engine/ratahq-consumer-client\`:
-1. Load our 0600 Ed25519 credential via \`Credential::from_file(path)\` and construct \`ConsumerClient\`.
+1. Load our 0600 Ed25519 credential via \`Credential::load(path)\` and construct \`ConsumerClient\`.
 2. Call \`submit_typed_claim\`, \`submit_lifecycle_event\`, \`get_passport_projection\`, and \`submit_evidence_record\` with canonical signing (\`sign_evidence_content\`).
 3. Call \`get_trust_opinion\` and render \`abstentions\` before any numeric value; preserve \`is_platform\` lineage.`,
   },
@@ -97,16 +98,10 @@ const SURFACES = [
     description:
       "Unlock your approved workload credential to submit claims, sign canonical evidence, inspect contextual trust opinions, manage memberships, and reconcile history.",
   },
-  {
-    title: "Operator Console",
-    href: "/operator",
-    badge: "Authority",
-    description:
-      "Monitor system readiness, adjudicate registrations and identity recovery, and run the offline LLM Parameter Advisor & Adversarial Simulation Lab.",
-  },
 ];
 
 export function LandingApp() {
+  const workbench = useWorkbenchServed();
   const [sdk, setSdk] = useState<SdkLanguage>("typescript");
   const [copiedPrompt, setCopiedPrompt] = useState(false);
   const [copiedSkill, setCopiedSkill] = useState(false);
@@ -130,7 +125,7 @@ export function LandingApp() {
 
   return (
     <div className="app-shell">
-      <SurfaceNav current="Home" rightSlot={<AgentStatusPill />} />
+      <SurfaceNav current="Home" workbench={workbench} rightSlot={<AgentStatusPill />} />
       <main className="main-container stack-lg">
         <section className="card stack-md">
           <div className="stack-xs">
@@ -146,10 +141,12 @@ export function LandingApp() {
             </p>
           </div>
           <div className="row">
-            <a className="btn btn-primary" href="/workbench">
-              Open Demo Workbench
-            </a>
-            <a className="btn" href="/join">
+            {workbench ? (
+              <a className="btn btn-primary" href="/workbench">
+                Open Demo Workbench
+              </a>
+            ) : null}
+            <a className={workbench ? "btn" : "btn btn-primary"} href="/join">
               Register a Workload
             </a>
             <a className="btn btn-ghost" href="/llms-full.txt">
@@ -243,7 +240,7 @@ export function LandingApp() {
             Product Surfaces
           </h2>
           <div className="grid-2">
-            {SURFACES.map((surface) => (
+            {SURFACES.filter((surface) => workbench || surface.href !== "/workbench").map((surface) => (
               <article key={surface.href} className="card stack-sm">
                 <div className="row-between">
                   <h3 className="card-title">{surface.title}</h3>
@@ -277,7 +274,7 @@ export function LandingApp() {
           <div className="row">
             <a href="/llms.txt">llms.txt</a>
             <a href="/llms-full.txt">llms-full.txt</a>
-            <a href="/workbench">Workbench</a>
+            {workbench ? <a href="/workbench">Workbench</a> : null}
             <a href="/join">Join</a>
           </div>
         </div>

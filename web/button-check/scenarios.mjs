@@ -107,7 +107,11 @@ async function consumer({ open, contract, credential }) {
   const page = await open("/consumer");
   await inspectAgent(page);
   await page.fill("Or paste credential JSON", json(credential("client-console")));
-  await page.press("Unlock & verify credential", ["GET /consumer/config", "POST /consumer/verify"]);
+  await page.press("Unlock & verify credential", [
+    "GET /consumer/config",
+    "POST /consumer/verify",
+    "POST /consumer/access",
+  ]);
 
   await page.fill("Owner presentation grant ID", GRANT);
   await page.fill(
@@ -140,7 +144,9 @@ async function consumer({ open, contract, credential }) {
     const { record, signature_hex: _signature, ...draft } = contract.fixture(
       `evidence-record-request${fixtures[kind]}`,
     );
-    await page.fill("Evidence record draft JSON", json({ content: record.wire.content, ...draft }));
+    // A person may write the members in any order.
+    const content = Object.fromEntries(Object.entries(record.wire.content).reverse());
+    await page.fill("Evidence record draft JSON", json({ content, ...draft }));
     await page.press("Sign & submit evidence record", ["POST /consumer/evidence/records"]);
   }
   const { transition, provenance } = contract.fixture("evidence-transition-request");
@@ -191,6 +197,7 @@ async function consumer({ open, contract, credential }) {
 
   await page.tab("History & Reconcile");
   await page.press("Load business history", ["POST /consumer/history"]);
+  await page.press("Load more history", ["POST /consumer/history"]);
   await page.press(`Inspect ${EVENT.slice(0, 8)}`, ["POST /consumer/history/detail"]);
   await page.press("Load event detail", ["POST /consumer/history/detail"]);
   await page.tab("Claims & Lifecycle");
@@ -230,6 +237,10 @@ async function operator({ open, operatorSecret, repoRoot, api }) {
   await page.press("Onboard application", ["POST /operator/applications", ...ONBOARDING]);
 
   const lifecycle = ["POST /operator/clients/*/lifecycle", ...ONBOARDING];
+  await page.press(`Renew access of ${CLIENT}`, lifecycle);
+  const suspension = ["POST /operator/applications/*/lifecycle", ...ONBOARDING];
+  await page.press("Suspend app-alpha", suspension);
+  await page.press("Reactivate app-alpha", suspension);
   await page.fill("Client ID", CLIENT);
   const actions = await page.options("Lifecycle action");
   if (!actions.includes("disable-authority")) {
@@ -261,6 +272,7 @@ async function operator({ open, operatorSecret, repoRoot, api }) {
 
   await page.tab("Ledger & Disputes");
   await page.press("Load operator history", ["GET /operator/history"]);
+  await page.press("Load more history", ["GET /operator/history"]);
   await page.press(`Detail ${EVENT.slice(0, 8)}`, ["GET /operator/history/*"]);
   await page.fill("Application ID", "app-alpha");
   await page.fill("Claim ID", "claim-1");
@@ -270,7 +282,7 @@ async function operator({ open, operatorSecret, repoRoot, api }) {
 
   await page.tab("Identity & Recovery");
   await page.press("Check adjudicator status", ["GET /operator/identity"]);
-  await page.fill("Subject / membership handle", "subject-demo-alex");
+  await page.fill("Canonical person ID", "subject-demo-alex");
   await page.fill("Reason class", "same-human-evidence");
   await page.press("Look up person", ["GET /operator/identity/persons/*"]);
   await page.press("Complete recovery", ["POST /operator/identity/persons/*/recovery/complete"]);
@@ -319,7 +331,7 @@ async function operator({ open, operatorSecret, repoRoot, api }) {
   );
   await page.press("Evaluate proposal shadow-diff", ["POST /operator/trust-advisor/shadow-diff"]);
   await page.tab("System Overview");
-  await page.press("Sign out operator", ["DELETE /operator/session"]);
+  await page.press("Sign out operator", ["DELETE /operator/session", "GET /operator/session"]);
 
   // The same button pressed by a browser agent waits for the person's answer.
   const agentPage = await open("/operator");
@@ -362,6 +374,7 @@ async function me({ open, api }) {
     `GET ${subject}/record`,
     `GET ${subject}/grants`,
     `GET ${subject}/bindings`,
+    `GET ${subject}/passkeys`,
   ];
   const stepUp = [`POST ${subject}/step-up`];
 
@@ -435,6 +448,41 @@ async function me({ open, api }) {
     `POST ${subject}/memberships/current/close-departure`,
     session,
   ]);
+
+  // An account with passkeys: one of them confirms. The page uses the sign-in to keep one being removed.
+  const passkeys = `${subject}/passkeys`;
+  const confirmed = [`POST ${passkeys}/confirmation/start`, `POST ${passkeys}/confirmation`];
+  api.state.passkeys = api.contract.fixture("subject-passkeys-response").passkeys;
+  page = await signIn({ class: "ordinary" });
+  await page.tab("Memberships & Claim Link");
+  await page.press("Sign in to keep Laptop", stepUp);
+  await page.press("Confirm to add another passkey", [...confirmed, ...refresh]);
+  await page.fill("Name of the new passkey", "Tablet");
+  await page.press("Create passkey", [`POST ${passkeys}/start`, `POST ${passkeys}`, ...refresh]);
+  // The last passkey that stays cannot be removed, so first there are two.
+  const [phone, { removal_effective_at_unix_seconds: _pending, ...laptop }] = api.state.passkeys;
+  const pending = api.state.passkeys;
+  api.state.passkeys = [phone, laptop];
+  page = await signIn({ class: "ordinary" });
+  await page.tab("Memberships & Claim Link");
+  await page.press("Confirm to remove Phone", [...confirmed, ...refresh]);
+  await page.press("Remove Phone", [`POST ${passkeys}/*/removal`, ...refresh]);
+  for (const [tab, buttons] of [
+    ["Memberships & Claim Link", ["Link another account", "Remove https://idp.example"]],
+    ["Presentation Grants", ["Create presentation grant"]],
+    ["Recovery Codes", ["Generate recovery codes", "Leave this membership"]],
+  ]) {
+    for (const button of buttons) {
+      page = await signIn({ class: "ordinary" });
+      await page.tab(tab);
+      await page.press(button, [...confirmed, ...refresh]);
+    }
+  }
+  api.state.passkeys = pending;
+  page = await signIn(steppedUp("cancel-passkey-removal"));
+  await page.tab("Memberships & Claim Link");
+  await page.press("Keep Laptop", [`POST ${passkeys}/*/removal/cancel`, ...refresh]);
+  api.state.passkeys = [];
 
   page = await signIn({
     class: "ordinary",

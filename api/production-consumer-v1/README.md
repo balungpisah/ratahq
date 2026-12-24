@@ -24,6 +24,16 @@ and open tokens keep working. Earlier than that, after the end or for a disabled
 refused with `access-renewal-refused`. No request renews the operator's own client: that is refused with
 `client-lifecycle-self-refused`, and it is done with a command on the server.
 An identity adjudicator is renewed in the startup configuration, so its row never sets `renewal_due`. Ed25519 public keys use exactly 43 characters of canonical unpadded base64url.
+One application of the manager's tenant is suspended or reactivated at
+`/api/v1/management/applications/{application_id}/lifecycle` with `action` `suspend` or
+`reactivate`. While it is suspended its client gets `422 application-not-active` with every token,
+whenever issued, and `401 invalid-client` at the token exchange. Its keys, epochs and expiry times
+do not change, so after reactivation a token that has not expired works again. An action the current
+state does not allow gets `409 application-lifecycle-conflict`. An application that holds management
+or identity adjudication authority cannot be suspended. Suspension does not stop the access term:
+`renewal_due` still turns true, and `renew-access` for its client works and leaves it suspended.
+Access that ends during the suspension is not renewed, also not after reactivation, and the
+`application_id` stays taken.
 This slice has no public events or webhooks, so it publishes no empty AsyncAPI contract.
 
 Management dispute reads require the application explicitly:
@@ -71,8 +81,19 @@ proposer so one adjudicator cannot lock the others out). A decision may carry
 idempotency fingerprint, so the same key with a different digest is `idempotency-conflict`. History entries carry
 the opaque proposal id, the case id, the actor and its reason, and on decisions
 `summary.proposer_client_id` and `summary.proposer_reason_class`; never a canonical person id.
+A departure covers earlier memberships connected by a merge only while that merge stands.
+After the adjudicators approve a split, restoring an older database with the current
+removals list preserves the other person's membership. The split does not reverse a
+departure that person made independently. A split revokes passkeys added through
+rebound sign-ins. If all remaining live passkeys are pending removal, it cancels
+those removals. Expired passkeys stay expired. When a backup predates a listed
+split but contains its merge, startup ends rebound access immediately. Two
+adjudicators must repeat the split to assign memberships again.
+
 The merge approval's operation result carries the merge record, which names the membership ids a
-split must assign. A deployment with one adjudicator can propose but never approve. The
+split must assign. Its `merge_id` is a fresh random identifier of 64 lowercase hexadecimal
+characters. Approving the same case again after a restore creates a new merge id.
+A deployment with one adjudicator can propose but never approve. The
 service enforces distinct adjudicator *clients* and *keys*: pairwise distinct among
 adjudicators and distinct from every other client. No client may register or be rotated onto a key an
 adjudicator currently holds, or a rotated-away or revoked adjudicator key (remembered, at most
@@ -80,7 +101,11 @@ adjudicator currently holds, or a rotated-away or revoked adjudicator key (remem
 verify that two adjudicators are different *humans*; that is the operator's custody duty. A
 `compromised` or `recovery-held` person takes part in no merge or split (the emergency fence and
 high-risk recovery freeze them): proposing is `422 identity-transition-refused`, and so is
-approving if the person became frozen after the proposal, which then stays pending. Refusals use `identity-subject-unknown` (404),
+approving if the person became frozen after the proposal, which then stays pending. A merge also returns
+`422 identity-transition-refused` if the duplicate has passkeys. The merge and split
+authorizations cover bindings but cannot assign passkeys. A person who loses the device holding
+their last passkey has no way to remove that passkey. The duplicate account
+therefore remains ineligible for a merge. Refusals use `identity-subject-unknown` (404),
 `identity-case-already-open` and `identity-case-absent` (409), `identity-transition-refused`
 (422) and `identity-authority-insufficient` (403). Malformed `{subject}` or `{case}` path ids are `400
 malformed-request`. Each write's business-history entry carries `reason_class` and
@@ -99,9 +124,25 @@ namespaces are refused) and 1–8 public keys (`OKP`/`Ed25519` for `EdDSA`, `RSA
 `RS256`; the algorithm is implied by the key type). Rotation advances `key_set_version`; withdrawal
 is terminal. Responses and business history carry key ids, never key material. Refusals:
 `identity-provider-route-unknown` (404, also for an application of another tenant),
-`identity-provider-route-conflict` (409: route id taken, route withdrawn, key set unchanged) and
+`identity-provider-route-conflict` (409: route id taken, route withdrawn, key set unchanged on a route without `jwks_uri`) and
 `identity-provider-route-invalid` (422). A route also pins its exact `authorization_endpoint` and
 `token_endpoint`; the token endpoint is the only URL a code exchange is ever sent to.
+A route may also name the provider's `jwks_uri`, fixed at registration. The service then keeps the
+keys current itself, from that address only: every hour, and at a sign-in whose token names a key
+it does not hold. It takes over the published Ed25519 and RS256 signing keys that have a `kid`; an
+answer with none, more than eight, or a repeated `kid` changes nothing. A changed set advances
+`key_set_version`. When a refresh fails the current keys keep working until
+`keys_valid_until_unix_seconds`, seven days after the last recorded confirmation (recorded
+at most once a day, so six to seven days after the last successful refresh). Setting the keys, even
+unchanged ones, starts a new limit. A key change by the provider ends no session. Keys the administrator sets on such a route last
+until the next successful refresh. A current key they leave out is dropped and stays dropped: no
+refresh takes over that key again, under its id or another, until the administrator sets it. Another
+key under its id is refused too, until the administrator sets a key with that id. `dropped_key_ids`
+lists the ids of the dropped keys. A refresh that finds only refused keys has failed. A route without `jwks_uri` changes only through its keys operation and has no
+time limit.
+`token_endpoint_auth_method` is `none` (the default) or `client_secret_basic`, for a provider that
+issues RataHQ a client secret. The secret never travels in this contract: the operator holds it in
+the custody bundle, and it is sent only to the route's own token endpoint.
 
 Platform membership enrolment (owner decision A): `POST /api/v1/memberships` accepts exactly
 `{"account_ref":"<stable application-local id>"}` from a workload with the `trust-submit`
@@ -117,8 +158,8 @@ returns the same receipt. Capacity exhaustion returns the existing typed retry-l
 `503 registration-capacity-exhausted` with `Retry-After`. This capacity refusal applies to
 general authority mutations that would exceed the sealed snapshot budget, not only enrolment.
 
-Each committed enrolment operation emits `membership-enrolled` history: `created-unclaimed`
-for a new member and `existing-unclaimed` for an existing member under a new key. The latter
+Each committed enrolment operation emits `membership-enrolled` history: `created`
+for a new member and `existing` for an existing member under a new key. The latter
 records a completed operation, not a second creation. Exact receipt replay emits no new event.
 Historical declared account keys remain reserved after departure or an ambiguous split. If no
 current membership resolves, the platform cannot enrol that account again in this step; no
@@ -143,13 +184,15 @@ The POST and GET response shapes are in `schemas/membership-enrolment-response.s
 `schemas/membership-response.schema.json`.
 
 `POST /api/v1/memberships/{handle}/claim-links` (`Idempotency-Key`, no body) gives the
-application's own workload (`trust-submit`) a single-use claim link for one `unclaimed`, `active`
+application's own workload (`trust-submit`) a claim link for one `unclaimed`, `active`
 membership: `{"result":{"membership_handle","claim_token","ceremony_id","expires_at_unix_seconds"}}`,
-valid for 15 minutes. It is held in memory only, so every request, a repeated one included, issues a
+valid for 15 minutes. It stops working once the membership is claimed. It is held in memory only, so every request, a repeated one included, issues a
 new link and a restart ends it. The person accepts it while signed in to RataHQ itself with
 `POST /api/v1/subject/claims/accept` (`{claim_token}`, `x-csrf-token`, `Idempotency-Key`); a
 session from the platform's own provider is refused with `403 subject-session-class-insufficient`.
-The receipt reports `state: "claimed"` under the same membership handle. This release has no
+The receipt reports `state: "claimed"` under the same membership handle. A refused accept leaves the
+link usable; repeating an accepted one under its `Idempotency-Key` returns the receipt, for as long as
+the link is valid. This release has no
 supported way to register a RataHQ sign-in route, so a deployment cannot complete a claim yet.
 
 First-binding invitations (owner decision 1): `POST /api/v1/memberships/{handle}/invitations`
@@ -194,9 +237,8 @@ that membership is still `leaving`, earns only a `departure` session (so a lost 
 can still be closed); an ended membership earns none.
 Leave, close-departure, link, unlink, recovery-codes enrolment and creating a presentation
 grant (`POST /subject/grants`) need a **step-up** for exactly that action:
-`POST /subject/step-up` (`{route, action}`, `action` one of `leave | link | unlink | recovery-codes |
-create-grant`, with
-`x-csrf-token`) starts a sign-in with `prompt=login&max_age=0` bound to the live session; the
+`POST /subject/step-up` (`{route, action}`, `action` one of `leave | link | unlink |
+recovery-codes | create-grant | cancel-passkey-removal`, with `x-csrf-token`) starts a sign-in with `prompt=login&max_age=0` bound to the live session; the
 callback requires `auth_time` present and no earlier than that start, answers
 `303 /me?stepup=<action>|failed` and rotates the session cookie. A step-up is **single use**
 and expires after 300 s (`GET /subject/session` shows `step_up_action` and
@@ -208,7 +250,9 @@ Without one the action is `401 subject-step-up-required`; the wrong session clas
 departure session steps up again with the account that left.
 
 - `POST /subject/memberships/current/leave` (ordinary, `x-csrf-token`, `Idempotency-Key`):
-  every session of the membership is revoked and its bindings fenced; the response sets a
+  leaving RataHQ removes its passkeys immediately, including those pending removal. Leaving
+  a product keeps the RataHQ passkeys. Every session of the membership is revoked and its
+  bindings fenced. The response sets a
   `departure` session, which alone may `POST /subject/memberships/current/close-departure`
   (`terminated`; every session ends) after its own `leave` step-up (the departure re-proves the
   account it was issued for). Both write `subject-left` by handle (`leaving`, then
@@ -246,12 +290,49 @@ departure session steps up again with the account that left.
   a claim about this membership and returns the lifecycle receipt platforms get. A claim that is not
   about this membership is `404 claim-not-found`.
 - `GET /subject/grants` lists the membership's presentation grants with the current
-  `consent_revision`. `POST /subject/grants` creates one (it needs a fresh step-up and rotates the
-  session), `POST /subject/grants/{grant_id}/narrow` shortens its `period`, and
+  `consent_revision`. `POST /subject/grants` creates one (it needs a fresh step-up, not
+  one for a passkey action, and rotates the session), `POST /subject/grants/{grant_id}/narrow` shortens its `period`, and
   `POST /subject/grants/{grant_id}/withdraw` ends it. Each change takes `x-csrf-token`,
   `Idempotency-Key` and `expected_consent_revision`; a stale revision is
   `409 owner-presentation-revision`. The period is a nested object here
   (`"period":{"starts_at_unix_seconds","ends_at_unix_seconds"}`).
+
+Passkeys belong to the person's RataHQ account, so only an ordinary session signed in to RataHQ
+itself has them (any other is `403 subject-session-class-insufficient`). RataHQ accepts ES256
+keys, needs the device to verify the person, and keeps the public key only.
+
+Once the account has a passkey, a passkey confirms what the account does: `leave`, `link`,
+`unlink`, `recovery-codes` and a grant. `POST /subject/step-up` then answers
+`422 passkey-refused` for these actions. A provider sign-in still confirms closing a departure
+and cancelling a passkey removal. A confirmation made with a passkey ends when that passkey is
+removed. Sessions of a product's application keep the provider step-up. A session of RataHQ's own
+application that did not begin with a RataHQ sign-in can use neither, and signs in to RataHQ
+first.
+
+- `GET /subject/passkeys` lists them with the person's own names. At most ten.
+- To confirm an action with a passkey:
+  `POST /subject/passkeys/confirmation/start` (`{action}`) returns `{ceremony, options}`; give
+  `options.publicKey` to `navigator.credentials.get()` and send the result to
+  `POST /subject/passkeys/confirmation` (`{ceremony, credential}`). This is the step-up for that
+  action: the session cookie is rotated, and the step-up is single use and expires after 300 s. A
+  ceremony belongs to one session, is used once and ends after 300 s.
+- Adding one: an `add-passkey` step-up with a passkey the account already has, then
+  `POST /subject/passkeys/start` and `navigator.credentials.create()`, then
+  `POST /subject/passkeys` (`{ceremony, name, credential}`, `Idempotency-Key`). The first passkey
+  is added when the account is created.
+- Removing one: a `remove-passkey` step-up, then `POST /subject/passkeys/{passkey}/removal`
+  (`Idempotency-Key`). The removal takes effect after 72 hours, and the passkey works until then.
+  The last passkey cannot be removed. Any other sign-in method can cancel it before that, with a
+  `cancel-passkey-removal` step-up and `POST /subject/passkeys/{passkey}/removal/cancel`
+  (`Idempotency-Key`). For its first 72 hours a new passkey can neither ask for a removal nor
+  cancel one.
+- A device's use counter must go forward. A use whose counter went back is refused and recorded; a
+  device that always reports zero keeps working.
+
+Each call that changes something takes `x-csrf-token`. A refused answer or change is
+`422 passkey-refused`; an unknown passkey is `404 not-found`. History records
+`subject-passkey-added`, `subject-passkey-removal-requested` and
+`subject-passkey-removal-cancelled` by handle.
 
 Recovery (P4). From an ordinary session with a `recovery-codes` step-up,
 `POST /subject/recovery-codes` (`x-csrf-token`, `Idempotency-Key`) enrols ten codes
@@ -423,7 +504,7 @@ A platform supplies a record this way:
    unbound signature is `evidence-signature-refused`; a disabled client's token no longer
    authorizes at all. The key is checked once more when the write holds the tenant's ledger, so a
    key rotated or a client disabled while the write waited refuses it the same way and nothing is
-   written. Operator-configured trusted signers are used only by the offline operator tool,
+   written. An application suspended while the write waited gets `application-not-active`. Operator-configured trusted signers are used only by the offline operator tool,
    through the same intake.
 4. The envelope's signed `idempotency_key` (a transition's `idempotency_key`) is the delivery key,
    and the `Idempotency-Key` header must equal it byte for byte, otherwise `400
@@ -456,8 +537,9 @@ the dispute ends, whatever it changes, and counts in `disputed_excluded` for its
 `successor` that corrects a disputed record, or a record held this way, must be one this
 application submitted, or the answer is `404 evidence-record-not-found`. A dispute about
 one submitter's record never holds a record that another submitter stored. An `appeal` or re-entry
-stored earlier keeps its effect. A record's `expires_at` ends its validity period, not the right to
-contest or repair it: an expired record can still be disputed, corrected, withdrawn, revoked and
+stored earlier keeps its effect. A record's `expires_at` ends its validity period: from that second
+on it [no longer counts in a trust opinion](#what-enters). It does not end the right to contest or
+repair the record: an expired record can still be disputed, corrected, withdrawn, revoked and
 erased under the same rules. Its re-entry is refused, with `422
 evidence-record-invalid`. A new resolution still needs an unexpired, active assessment and
 outcome. A target that does not exist, a target another application
@@ -690,9 +772,10 @@ Decimal strings are on the parameter set's grid, rounded in the direction that c
   no evidence, it falls as evidence accumulates.
 - `band`: `none` | `weak` | `moderate` | `strong`, from the amount of evidence alone.
 - `contributing_referees`, `distinct_dependencies`, `disputed_excluded`: how many reporters
-  carried weight, how many distinct facts they reported, and how many disputed records about
-  this subject were left out, including records that replace a disputed one. When `resource-budget-exceeded` stopped the computation the first
-  two are absent: nothing was counted.
+  carried weight, how many distinct facts they reported, and how many disputed, unexpired
+  records about this subject were left out, including records that replace a disputed one. When
+  `resource-budget-exceeded` stopped the computation the first two are absent: nothing was
+  counted.
 
 `abstentions` explain an answer that is not (fully) given: `no-evidence`,
 `insufficient-evidence` (less evidence than the publication floor), `no-reachable-referee`
@@ -711,8 +794,10 @@ release's `release_digest`; the `parameter_digest`; and the evidence journal hea
 built at — a new admitted record advances the head and the opinion with it. When the parameter
 set configures time decay (the defaults do), the graph is evaluated at the last second of the
 current decay bucket (bucket start + `bucket_seconds` − 1), reported as
-`evaluated_at_unix_seconds`: ages, and so opinions, change at bucket boundaries, not
-continuously, while a record observed at any time up to serving counts as soon as it is admitted.
+`evaluated_at_unix_seconds`: ages change at bucket boundaries, not continuously, while a record
+observed at any time up to serving counts as soon as it is admitted. Expiry follows the serving
+time itself, not the bucket: an opinion can change at a record's `expires_at` with the same
+journal head and the same `evaluated_at_unix_seconds`.
 
 ### What enters
 
@@ -723,6 +808,11 @@ enter as attested activity (as outcome-verified when the platform handle authore
 assessments and portable claims as vouches, typed interaction events as interactions. Safety
 reports and boundary actions never enter; disputed, corrected, withdrawn, revoked and erased
 records never enter; nothing about the platform handle as a subject enters.
+
+A record counts while the serving time is before its `expires_at`, and not from that second on.
+This holds for every kind of record, in both views; an expired outcome or resolution no longer
+verifies an assessment. When all evidence has expired the answer abstains, as it does without
+evidence. No field counts expired records.
 
 Verification is governance, like anchoring. A resolution counts for an observation assessment
 only when its actor is one of the verifiers (the platform handle under the defaults), is neither
@@ -743,7 +833,8 @@ tenant is ever inferable. This is revisited before evidence from other platforms
 The checker requires Python `jsonschema` 4.26 or newer. It checks every schema under Draft
 2020-12, recursively rejects network, escaping, or missing references, validates positive and
 boundary fixtures, proves negative fixtures fail, compares the runtime problem allowlist exactly
-to `problem-types.json`, refuses retired contribution names, and verifies `SHA256SUMS`.
+to `problem-types.json`, refuses retired contribution names, and verifies `SHA256SUMS`,
+which must list every file here.
 
 Run `scripts/production-consumer/check-public-contract.sh` and the `consumer_api` conformance
 tests after any public transport change.

@@ -15,14 +15,15 @@ use axum::{
 use serde::{Deserialize, Serialize};
 
 use ratahq_service::{
-    AffectedParties, ClientLifecycleAction, ClientLifecycleCommand, ContributionClaimType,
-    ContributionDomain, ContributionIncentiveContext, ContributionLifecycleEvent,
-    ContributionOrigin, ContributionPeriod, ContributionPurpose, ContributionSensitivity,
-    ManagementOnboardingCommand, NarrowOwnerPresentationGrantCommand,
-    OwnerPresentedProjectionRequest, RegisterOwnerPresentationGrantCommand, RegistrationDecision,
-    RegistrationDecisionCommand, RegistrationFilingCommand, SubmitLifecycleEventCommand,
-    SubmitTypedClaimCommand, SupersedeOwnerPresentationGrantCommand, TestimonyVantage,
-    UnstampedContributionClaimEnvelope, UnstampedTypedClaim, WithdrawOwnerPresentationGrantCommand,
+    AffectedParties, ApplicationLifecycleAction, ApplicationLifecycleCommand,
+    ClientLifecycleAction, ClientLifecycleCommand, ContributionClaimType, ContributionDomain,
+    ContributionIncentiveContext, ContributionLifecycleEvent, ContributionOrigin,
+    ContributionPeriod, ContributionPurpose, ContributionSensitivity, ManagementOnboardingCommand,
+    NarrowOwnerPresentationGrantCommand, OwnerPresentedProjectionRequest,
+    RegisterOwnerPresentationGrantCommand, RegistrationDecision, RegistrationDecisionCommand,
+    RegistrationFilingCommand, SubmitLifecycleEventCommand, SubmitTypedClaimCommand,
+    SupersedeOwnerPresentationGrantCommand, TestimonyVantage, UnstampedContributionClaimEnvelope,
+    UnstampedTypedClaim, WithdrawOwnerPresentationGrantCommand,
 };
 
 /// History filters are deliberately separate from operation commands. A cursor is an opaque
@@ -245,8 +246,6 @@ impl RegistrationDecisionRequest {
             request_id,
             decision,
             reason: self.reason,
-            // The persistence layer fills the service operator; the request never carries it.
-            operator_principal: String::new(),
         }
     }
 }
@@ -296,6 +295,13 @@ pub struct RegisterProviderRouteRequest {
     pub redirect_uri: String,
     pub authorization_endpoint: String,
     pub token_endpoint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jwks_uri: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "ratahq_identity::TokenEndpointAuthMethod::is_none"
+    )]
+    pub token_endpoint_auth_method: ratahq_identity::TokenEndpointAuthMethod,
     pub namespace_scope_kind: ratahq_identity::NamespaceScopeKind,
     #[serde(deserialize_with = "consumer_identifier::deserialize")]
     pub namespace_version: String,
@@ -318,6 +324,8 @@ impl RegisterProviderRouteRequest {
             redirect_uri: self.redirect_uri,
             authorization_endpoint: self.authorization_endpoint,
             token_endpoint: self.token_endpoint,
+            jwks_uri: self.jwks_uri,
+            token_endpoint_auth_method: self.token_endpoint_auth_method,
             namespace_scope_kind: self.namespace_scope_kind,
             namespace_version: self.namespace_version,
             keys: self.keys,
@@ -660,6 +668,28 @@ impl ClientLifecycleRequest {
             expected_key_epoch: self.expected_key_epoch,
             expected_grant_epoch: self.expected_grant_epoch,
             action: self.action.into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApplicationLifecycleRequest {
+    pub created_at_unix_seconds: u64,
+    pub action: ApplicationLifecycleAction,
+}
+
+impl ApplicationLifecycleRequest {
+    pub fn into_command(
+        self,
+        idempotency_key: String,
+        application_id: String,
+    ) -> ApplicationLifecycleCommand {
+        ApplicationLifecycleCommand {
+            idempotency_key,
+            created_at_unix_seconds: self.created_at_unix_seconds,
+            application_id,
+            action: self.action,
         }
     }
 }

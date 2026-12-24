@@ -25,6 +25,10 @@ const handle = enrolled.result.membership_handle;
 // Fetch the application's derived platform handle
 const { result } = await client.getPlatformHandle();
 
+// Ask the operator to renew when your access is in its last 60 days
+const { result: access } = await client.getAccess();
+if (access.renewal_due) console.warn('access ends at', access.access_ends_at_unix_seconds);
+
 // Read a live trust opinion (read-only POST, no Idempotency-Key)
 const opinion = await client.getTrustOpinion({
   subject: handle,
@@ -39,6 +43,15 @@ const opinion = await client.getTrustOpinion({
   },
 });
 ```
+
+## Scope
+
+This client covers members, consent and grants, typed claims, signed evidence,
+history, trust opinions and passport projections. It does not cover the
+reliability derivation, the room moderation projection, claim links, or filing an
+application registration and reading its status; nor the management routes and the
+person's own `/subject` routes. For those, use the
+[contract](../../api/production-consumer-v1/README.md) directly.
 
 ## Contract guarantees
 

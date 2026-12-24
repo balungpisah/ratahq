@@ -28,32 +28,24 @@
 //! # What the types themselves enforce
 //!
 //! - **Authentication is never proof of uniqueness, truth, or authorization.**
-//!   [`domain::AuthenticatedPrincipal`] is the whole result of a login and has no accessor
-//!   that yields a subject, a membership, or an authority. The only route from it to a
-//!   canonical person is [`register::IdentityRegister::create_or_bind`], which records which
-//!   of the four ceremony branches was taken.
-//! - **A login result cannot be constructed at all outside this crate.**
-//!   [`domain::AuthenticatedPrincipal`] has no public constructor and no `Deserialize`. Its
-//!   only public entry points are
-//!   [`register::IdentityRegister::login_session_capability`] and the other login entries, which consume an ID token
-//!   verified offline against a tenant-registered [`provider_route::ProviderRoute`], and
-//!   [`register::IdentityRegister::authenticate_account_login`], which only the operator
-//!   provisioning role may call and which requires the registry-consumed
-//!   `ApplicationId -> TenantId` fact.
+//!   [`domain::AuthenticatedPrincipal`] identifies a principal in one application. It carries
+//!   no canonical subject, membership or authority. To start a session,
+//!   [`register::IdentityRegister::login_session_capability`] checks a verified provider
+//!   login against the register's bindings.
+//! - **Only the register constructs authenticated principals.** Provider logins require an
+//!   ID token verified against a registered [`provider_route::ProviderRoute`]. Account
+//!   enrolment through [`register::IdentityRegister::enrol_application_account`] requires
+//!   an enrolment capability for the application's owning tenant.
 //! - **Person-mediated commands are bound to one subject.** Leave, close-departure, link,
 //!   unlink and begin-recovery take a [`subject::SubjectCapability`], minted only by
 //!   [`register::IdentityRegister::login_session_capability`] from a verified provider login and
 //!   refused for any other person, membership, binding or moved epoch. The constitutional
 //!   bootstrap cannot grant the subject-controller role.
 //! - **Callers cannot choose an external namespace.** [`domain::ExternalPrincipalRef`] has no
-//!   public constructor; only [`domain::ProviderAdapter`] mints one, and an adapter itself has
-//!   no public constructor and no `Deserialize`. An adapter exists only because a tenant
-//!   administrator or the constitutional policy authority registered a
-//!   [`domain::ProviderAdapterConfig`] through
-//!   [`register::IdentityRegister::register_provider_adapter`]. The scope kind, sector,
-//!   issuer, and canonicalization version are that operator's declaration, never a per-login
-//!   input, and the tenant a `tenant`-scoped namespace uses is the register's own resolved
-//!   owning tenant.
+//!   public constructor: only an ID token verified against a tenant-registered
+//!   [`provider_route::ProviderRoute`] mints one. The scope kind, issuer and canonicalization
+//!   version are that route's declaration, never a per-login input, and the tenant a
+//!   `tenant`-scoped namespace uses is the register's own resolved owning tenant.
 //! - **Invalid lifecycle transitions do not exist.** [`membership::next_membership_state`]
 //!   and [`membership::next_binding_state`] are total functions over the card's tables; an
 //!   edge that is not in the table returns `None` and the command refuses. A binding
@@ -61,7 +53,7 @@
 //!   binding hangs off, so a binding can never be more alive than its relation.
 //! - **A false merge is repairable without claim laundering.**
 //!   [`register::MergeRecord`] retains, per relation, the human it belonged to before the
-//!   merge, and [`register::IdentityRegister::split_merge`] refuses to assign a relation to
+//!   merge, and [`register::IdentityRegister::split_merge_at`] refuses to assign a relation to
 //!   any other human. A split releases the reservation of every definitively reattributed
 //!   binding that still holds one, in whatever legal state it is in.
 //! - **No counter wraps and no command half-applies.** Every monotonic counter — ordinals,
@@ -88,9 +80,7 @@
 //! per-record epoch against its ceiling; every pair reservation and key reservation in both
 //! directions; that every membership names a known person; that every membership handle is exactly the one the
 //! register's own deriver produces from that membership's key, that no two memberships share
-//! one, and that the issued-handle set is exactly the set of membership handles; and that every
-//! registered provider adapter is filed under its own identity and would still pass its
-//! registration validator; that every membership's stored tenant still matches the
+//! one, and that the issued-handle set is exactly the set of membership handles; that every membership's stored tenant still matches the
 //! consumed `ApplicationId -> TenantId` map, using the same validator live commands use; that
 //! the retained journal is within its bound and strictly increasing; that the split set is
 //! exactly the set of repairs the merge records name, each named once; and that a recorded
@@ -148,8 +138,8 @@
 //!   another application. Resolution reports that as `unbound` rather than disclosing the
 //!   other application, but the subsequent create then refuses with a conflict, so a
 //!   determined caller can distinguish "never seen" from "reserved elsewhere" behaviourally.
-//!   Closing that channel requires application-scoped provider namespaces, which the adapter
-//!   contract supports and this crate does not mandate;
+//!   Closing that channel requires application-scoped provider namespaces, which a provider
+//!   route supports and this crate does not mandate;
 //! - timing, error-shape, log, metric, support-tool, and export channels are outside a
 //!   library and are not evidenced here at all. The row's paired privacy tests against a real
 //!   deployment remain open.
@@ -174,10 +164,8 @@
 //!   audience, `azp`, expiry, `iat`, nonce and (when requested) `auth_time`. It does NOT run
 //!   the authorization-code exchange, PKCE, redirect binding, discovery or JWKS refresh;
 //!   those belong to the code-flow transaction of the owning service and are not in this
-//!   crate. Application-local logins remain unverified: a caller holding the provisioning
-//!   role can still assert an arbitrary application account through
-//!   [`register::IdentityRegister::authenticate_account_login`], and this crate claims
-//!   nothing about that credential.
+//!   crate. Enrolment distinguishes operator provisioning from a workload's account
+//!   declaration. The register does not verify the application's local credentials.
 //! - **Concurrency and storage.** Every command here is a single-threaded mutation of an
 //!   in-memory aggregate. Serializable reservation under real concurrency, crash/retry, and
 //!   restore reconciliation are store-adapter obligations and are not evidenced.
@@ -196,7 +184,9 @@ pub mod error;
 pub mod event;
 pub mod invitation;
 pub mod membership;
+pub mod passkey;
 pub mod person;
+pub mod provider_keys;
 pub mod provider_route;
 pub mod provider_verify;
 pub mod recovery;
@@ -207,11 +197,11 @@ pub use capability::{
     ConstitutionalBootstrap, EnrolmentCapability, EnrolmentOrigin, RoleCapability,
 };
 pub use domain::{
-    AccountNamespace, ActorRef, ApplicationAccountRef, ApplicationId, ApplicationRole,
-    ApplicationUserId, AuthenticatedPrincipal, BindingId, BindingKey, ExternalPrincipalRef,
-    HandleDerivationKey, MembershipHandle, MembershipId, NamespaceScopeKind, NamespaceVersion,
-    ParticipationEpochId, PresentationAlias, ProofClass, ProviderAdapter, ProviderAdapterConfig,
-    ProviderIssuer, ProviderKind, ProviderRouteId, ProviderSubject, ResolutionCaseId, TenantId,
+    AccountNamespace, ActorRef, ApplicationAccountRef, ApplicationId, ApplicationUserId,
+    AuthenticatedPrincipal, BindingId, BindingKey, ExternalPrincipalRef, HandleDerivationKey,
+    MembershipHandle, MembershipId, NamespaceScopeKind, NamespaceVersion, ParticipationEpochId,
+    PresentationAlias, ProofClass, ProviderIssuer, ProviderKind, ProviderRouteId, ProviderSubject,
+    ResolutionCaseId, TenantId,
 };
 pub use error::IdentityError;
 pub use event::{
@@ -220,23 +210,32 @@ pub use event::{
 pub use invitation::{InvitationRecord, InvitationRedemption, InvitationSecret};
 pub use membership::{
     ApplicationMembershipView, BindingCause, BindingFence, BindingRecord, BindingState,
-    BindingTransition, BoundedParticipationStatus, CreationRoute, MembershipRecord,
+    BindingTransition, BoundedParticipationStatus, ClaimRecord, CreationRoute, MembershipRecord,
     MembershipState, MembershipTransition, next_binding_state, next_membership_state,
+};
+pub use passkey::{
+    MAX_PASSKEY_NAME_CHARS, NEW_PASSKEY_WAIT_SECONDS, PASSKEY_REMOVAL_WAIT_SECONDS,
+    PasskeyAddition, PasskeyRecord, PasskeyRefusal, PasskeyRemoval, PasskeySet,
 };
 pub use person::{
     ControlState, ParticipationEpochRecord, ParticipationEpochStatus, PersonDisposition,
     PersonRecord, ResolutionState, UncertaintyState,
 };
-pub use provider_route::{PinnedKey, ProviderRoute, ProviderRouteConfig, SignInRoute};
+pub use provider_keys::{
+    KEY_SET_MAX_AGE_SECONDS, ProviderKeyRefresh, ProviderKeySource, published_keys,
+};
+pub use provider_route::{
+    PinnedKey, ProviderRoute, ProviderRouteConfig, SignInRoute, TokenEndpointAuthMethod,
+};
 pub use provider_verify::{
     LoginExpectation, ProviderLoginRejection, VerifiedProviderLogin, verify_id_token,
 };
 pub use register::DualControlApproval;
 pub use register::{
-    CeremonyBranch, CeremonyRecord, CreateOrBindRequest, DuplicateRiskDecision, Events,
-    IDENTITY_COLLECTIONS, IdentityRegister, MergeAuthorization, MergeBindingOutcome,
+    CeremonyBranch, CeremonyRecord, CreateOrBindRequest, DepartureStage, DuplicateRiskDecision,
+    Events, IDENTITY_COLLECTIONS, IdentityRegister, MergeAuthorization, MergeBindingOutcome,
     MergeMembershipOutcome, MergeRecord, MergedBinding, MergedMembership, RegisterLoader,
-    ResolutionOutcome, RetainedEvents, SplitAssignment, SplitAuthorization,
+    ResolutionOutcome, RetainedEvents, SplitAssignment, SplitAuthorization, SplitDepartureEvidence,
     required_membership_roles,
 };
 pub use subject::{

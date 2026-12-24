@@ -22,19 +22,21 @@ boundaries:
 - `ratahq-state` — copy-on-write `CowMap` / `CowSet` (O(1) clone, per-key change
   capture against a base copy) behind the identity register and the tenancy
   registry ([authority-rows design](plans/2026-11-10-authority-rows-design.md) §2)
-- `ratahq-engine` — the first-party engine: exact roster, admission, pipeline,
-  attribution and revocation; `trust` (evidence-flow trust — signals, area graph,
+- `ratahq-engine` — the first-party engine: `trust` (evidence-flow trust — signals, area graph,
   referral chain, community and personal views, opinions, explanations, generic
   over exact `Rational` and deterministic `Interval64`) and `beta` (certified
   regularized incomplete Beta and its quantile). Specification:
   [trust math v2](plans/2026-11-10-trust-math-v2.md); the concept is
   [evidence-flow trust](../knowledge/trust/evidence-flow-trust.md)
-- `ratahq-cli` — the engine's offline file adapter (manifests, rosters, scores,
-  and `trust --input <file> [--exact] [--explain]`); it stores and publishes nothing
+- `ratahq-cli` — the engine's offline file adapter (`trust --input <file>
+  [--exact] [--explain]`, `trust-health`, `trust-simulate`, `trust-shadow-diff`);
+  it stores and publishes nothing
 - `ratahq-tenancy` — owns `TenantId`, `ApplicationId`, and `PolicyVersion`, plus
   the tenant/application registry every other crate consumes
 - `ratahq-identity` — the key register; every authenticated fact flows through
   here
+- `ratahq-passkey` — adding and using a passkey of the RataHQ account: the one list
+  of accepted key types and the one site address around `webauthn-rs`; keeps no state
 - `ratahq-service` `client_auth` — workload EdDSA assertion verification and the
   `rt1_` scoped bearer token it mints; there is no separate authentication crate
 - `ratahq-service` evidence and trust — `evidence_intake` (the one admission path
@@ -91,11 +93,7 @@ boundaries:
   custody secret is mandatory.
   `Store` composes `ServiceStateStore`, `ContributionLedgerStore`,
   and `EvidenceV2Store`; both adapters implement all three, and every method is required
-  (no trait answers "unsupported" on an adapter's behalf). The engine-artifact store
-  (rosters, observation snapshots, manifests, artifacts) and the store-global journal were
-  deleted in R8 phase 6; migration `0012_retire_engine_artifacts_and_global_journal.sql`
-  drops their tables, deletes tenant-less journal rows and makes `journal.tenant_id` and
-  `tenant_sequence` NOT NULL. Each method belongs to one domain trait; concrete adapter
+  (no trait answers "unsupported" on an adapter's behalf). Each method belongs to one domain trait; concrete adapter
   callers import the trait they use. Contribution, service-state/history and
   evidence contracts have matching private modules in the reference adapter,
   behind the existing root exports and one shared state, mutex and journal.
@@ -107,14 +105,12 @@ boundaries:
   setup; database and schema access policy remains with each environment.
   Shared adapter conformance suites live in
   `ratahq_store::conformance`, compiled only under `cfg(test)` or the non-default
-  `conformance` feature. Migration `0009_authority_rows.sql` adds `authority_entities`
-  and `authority_tokens`; `0010_authority_head_bound.sql` adds a `NOT VALID` CHECK that
-  holds every later `service_snapshots` write to 4,096 bytes, the bound
-  (`MAX_AUTHORITY_HEAD_BYTES`) the store also checks before writing;
-  `0011_operation_service_revision.sql` stamps every operation receipt with the revision of
-  the commit that wrote it (rows written before it take the maximum `BIGINT`, a value reserved
-  for them: commits stop one revision below it, and start-up refuses such a receipt whatever
-  the head) and indexes `(operator_principal, service_revision)` for the start probe.
+  `conformance` feature. The PostgreSQL schema is one baseline migration,
+  `0001_schema.sql`. It holds `authority_entities` and `authority_tokens`; bounds the
+  `service_snapshots` head at 4,096 bytes (`MAX_AUTHORITY_HEAD_BYTES`, which the store also
+  checks before writing); requires the integrity MAC on every operation receipt and history
+  event; and stamps every receipt with the revision of the commit that wrote it, indexed
+  with the history revision for the start probe.
   `ServiceStateStore::commit_authority` applies exact entity inserts, replaces and deletes
   (replaces and deletes checked against the expected old row MAC), token rows and the head
   under the revision fence, in the operation's serializable transaction; it journals
@@ -204,7 +200,12 @@ boundaries:
   cannot apply; both cases retain snapshot locking and whole-transaction rollback.
   Dispute and operation single-row reads retain no store-revision fence; their fetched row
   may precede or follow an overlapping write, with current authority checked at release.
-- **Startup**: start-up is the only restore. Without the `authority_integrity` secret it
+- **Startup**: start-up is the only restore. With `removals_file` configured it also applies
+  every departure and erasure that an older restored database lacks, and so do `seed` and the
+  offline commands that write
+  (`ratahq-service/src/removals.rs`). A departure is recognised in a copy from before a
+  claim or a merge too; when the database holds a listed membership id for another person,
+  start-up refuses. Without the `authority_integrity` secret it
   refuses (`integrity-secret`) before reading the store. It reads the store's start probe, then
   the head (format 11, operator, signature, revision), then the entity and token rows in
   pages: every page must report the verified head's revision; a page at another revision
@@ -222,15 +223,16 @@ boundaries:
   The history and receipt checks (`history-revision`, `operation-revision`) refuse a
   head-and-rows rollback that left newer history or receipts untouched (a partial restore, or
   tampering that does not rewrite those tables). They are not proof against an attacker who
-  can write those tables. Every receipt and history row written since migration 0013 carries a
+  can write those tables. Every receipt and history row carries a
   MAC under a key derived from `authority_integrity`, checked when the row is read to answer a request or a replay: a
-  missing or wrong one refuses (`receipt-mac`, `history-mac`), so an older row refuses too. A receipt's revision stamp is
+  missing or wrong one refuses (`receipt-mac`, `history-mac`). A receipt's revision stamp is
   outside its MAC, so such an attacker can still lower a stamp.
   Without a head, any entity row, token row, contribution record, operation receipt or
   history row refuses the start; there too the deciding probe is read last, after the
-  emptiness reads, and a refusal re-reads the head (a head that appeared is loaded instead). A format-10 composite or an earlier row store refuses and
-  names re-initialisation; nothing is migrated. Each refusal names its check (for example
-  `head-format`, `head-signature`, `head-revision`, `row-mac`, `set-count`, `set-digest`,
+  emptiness reads, and a refusal re-reads the head (a head that appeared is loaded instead).
+  A database made by an earlier build is refused before this, because its applied migrations
+  differ. A head in another format is refused as `head-format`. Nothing is migrated: the
+  operator re-initialises. Each refusal names its check (for example `head-format`, `head-signature`, `head-revision`, `row-mac`, `set-count`, `set-digest`,
   `history-revision`, `operation-revision`).
   Registration archives and business history are written atomically with each
   live operation, never reconstructed at boot.
@@ -293,15 +295,15 @@ boundaries:
   start; a configured release that cannot serve answers `release-unavailable`, without
   falling back to defaults.
   [`trust_evidence.rs`](../engine/ratahq-service/src/trust_evidence.rs) maps the cut's
-  own-application Active records in the context, from currently admitted sources only, to
-  engine inputs, with control from the continuity roster; only the selected verifiers
+  own-application Active, unexpired records in the context, from currently admitted
+  sources only, to engine inputs, with control from the continuity roster; only the selected verifiers
   (outside the author's and subject's control groups) make resolutions count. One
   `AreaGraph<Interval64>` per (tenant, application, context, release digest, decay
-  bucket, tenant journal head, non-admitted sources) is built in its own task on the trust
-  compute pool (two slots, separate from the passport pool; the tenant cut is opened
+  bucket, tenant journal head, latest record expiry reached, non-admitted sources) is built
+  in its own task on the trust compute pool (two slots, separate from the passport pool; the tenant cut is opened
   single-flight while holding a slot), single flight per key, in an LRU cache of
-  `trust_area_cache_entries` areas (default 8, at most 256); a newer bucket or head evicts
-  older entries of its scope. The community view's chain run is kept beside its graph and
+  `trust_area_cache_entries` areas (default 8, at most 256); a newer bucket, head or
+  expiry evicts older entries of its scope. The community view's chain run is kept beside its graph and
   up to 1,024 finished community opinions are memoized per entry; a personal view runs the
   sparse chain from the viewer per request. The default and release selection is specified in
   ([platform trust API](plans/2026-11-10-platform-trust-api.md) §4, §4a).

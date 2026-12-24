@@ -6,6 +6,8 @@ Seven features and two packages are forbidden from every release binary graph:
   which mints a subject capability with no verified login; `[dev-dependencies]` only,
   docs/plans/end-person-authentication.md P1)
 - `ratahq-identity` feature `loopback-routes` (dev-only loopback provider routes / token endpoints)
+- `ratahq-identity` feature `first-passkey-by-sign-in` (test-only: a provider sign-in adds the first
+  passkey of an account)
 - `ratahq-api` feature `dev-identity` (dev-only identity routes and operator invitations)
 - `ratahq-service` feature `authority-shadow-oracle` (R8 phase 3 shadow oracle test hook)
 - `ratahq-api` feature `contract-conformance` (test-only response check that panics on a mismatch)
@@ -14,9 +16,9 @@ Seven features and two packages are forbidden from every release binary graph:
 - `ratahq-test-idp` (dev/test OpenID provider crate)
 - `ratahq-contract-conformance` (test-only public-contract evaluator)
 
-This guard resolves the normal and build feature graphs of every release binary crate and
-verifies the Dockerfile build invocation, refusing if any forbidden feature or package is
-reachable.
+This guard resolves the normal and build feature graph of the release crates as the one build the
+Dockerfile runs, because cargo unifies features across every package it builds together. It also
+checks that the Dockerfile builds exactly those packages and binaries.
 """
 import re
 import subprocess
@@ -30,6 +32,8 @@ FORBIDDEN = (
     # Development-only loopback provider routes / token endpoints and operator invitations.
     'ratahq-identity feature "loopback-routes"',
     'ratahq-api feature "dev-identity"',
+    # Test-only: a provider sign-in alone adds the first passkey of an account.
+    'ratahq-identity feature "first-passkey-by-sign-in"',
     # The test-only response check: it panics when an answer leaves the published contract.
     'ratahq-api feature "contract-conformance"',
     # The R8 phase 3 authority-row shadow oracle: a test hook that panics on divergence.
@@ -60,7 +64,10 @@ def dockerfile_offending(dockerfile: str) -> list[str]:
     if len(builds) != 1:
         return ["the Dockerfile must have exactly one cargo build"]
     named = set(re.findall(r"--bin\s+(\S+)", builds[0]))
+    packages = set(re.findall(r"\s-p\s+(\S+)", builds[0]))
     problems = []
+    if packages != set(RELEASE_CRATES):
+        problems.append(f"the Dockerfile builds packages {sorted(packages)}, not {sorted(RELEASE_CRATES)}")
     if named != set(RELEASE_BINARIES):
         problems.append(f"the Dockerfile builds {sorted(named)}, not {sorted(RELEASE_BINARIES)}")
     if "--workspace" in builds[0] or "--all" in builds[0].split():
@@ -73,10 +80,12 @@ def dockerfile_offending(dockerfile: str) -> list[str]:
     return problems
 
 
-def release_tree(crate: str, manifest: Path) -> str:
+def release_tree(crates: list[str], manifest: Path) -> str:
+    # Not `--offline`: `--target all` names crates this platform may never have fetched.
+    packages = [part for crate in crates for part in ("-p", crate)]
     return subprocess.run(
-        ["cargo", "tree", "--locked", "--offline", "--manifest-path", str(manifest),
-         "-p", crate, "-e", "normal,build,features", "--prefix", "none", "--target", "all"],
+        ["cargo", "tree", "--locked", "--manifest-path", str(manifest),
+         *packages, "-e", "normal,build,features", "--prefix", "none", "--target", "all"],
         check=True, capture_output=True, text=True,
     ).stdout
 
@@ -91,17 +100,15 @@ def main(
     if not crates:
         print("RELEASE_FEATURES_REFUSED: no release crate found", file=sys.stderr)
         return 1
-    for crate in crates:
-        try:
-            tree = release_tree(crate, manifest)
-        except subprocess.CalledProcessError as error:
-            print(f"RELEASE_FEATURES_REFUSED: cargo tree failed for {crate}: {error.stderr.strip()}",
-                  file=sys.stderr)
-            return 1
-        if not tree.strip():
-            print(f"RELEASE_FEATURES_REFUSED: empty feature graph for {crate}", file=sys.stderr)
-            return 1
-        failures += [f"{crate}: {node}" for node in offending(tree)]
+    try:
+        tree = release_tree(crates, manifest)
+    except subprocess.CalledProcessError as error:
+        print(f"RELEASE_FEATURES_REFUSED: cargo tree failed: {error.stderr.strip()}", file=sys.stderr)
+        return 1
+    if not tree.strip():
+        print("RELEASE_FEATURES_REFUSED: empty feature graph", file=sys.stderr)
+        return 1
+    failures += offending(tree)
     if failures:
         print("RELEASE_FEATURES_REFUSED: test-only code in a release graph: "
               + "; ".join(failures), file=sys.stderr)

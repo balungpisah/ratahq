@@ -6,7 +6,6 @@ publish.workspace = true
 description = "First-party (Level A) trust engine implementing the decided algorithm register"
 
 [dependencies]
-ed25519-dalek.workspace = true
 ratahq-canonical.workspace = true
 ratahq-identifiers.workspace = true
 num-bigint.workspace = true

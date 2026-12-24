@@ -14,7 +14,8 @@ use std::{
 };
 
 use ratahq_api::security::ProblemTypeBase;
-use ratahq_engine::{AdmissionPolicySet, FirstPartyControlRoster, OperatorPrincipal};
+use ratahq_canonical::sha256_hex;
+use ratahq_engine::OperatorPrincipal;
 use ratahq_identity::domain::HandleDerivationKey;
 use ratahq_service::{
     ApplicationActivationDecision, ApprovedConsumerPackage, InitialAdjudicationAuthority,
@@ -29,7 +30,6 @@ use ratahq_tenancy::{
     record::{ApplicationRecordWire, TenantRecordWire},
 };
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 const CONFIG_MAX_BYTES: u64 = 32 * 1024;
 const CUSTODY_MAX_BYTES: u64 = 32 * 1024;
@@ -74,6 +74,9 @@ pub(crate) struct LoadedRuntime {
     /// The separately accountable identity adjudicators installed after management (empty
     /// when none is configured).
     pub adjudication_bootstrap: Vec<InitialAdjudicationAuthority>,
+    /// The removals list, kept apart from the database backups. `None` only when the
+    /// configuration set `development_without_removals_list`.
+    pub removals_file: Option<PathBuf>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -95,6 +98,15 @@ pub(crate) struct RuntimeConfigFile {
     /// matching evidence custody below.
     #[serde(default)]
     pub(crate) contextual_evidence: ratahq_service::ContextualEvidenceCatalog,
+    /// Absolute path of the removals list: every departure and erasure, applied again after a
+    /// restore before the service opens. Its directory must be writable and must not be part of
+    /// the database backups. Required unless the next field is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) removals_file: Option<PathBuf>,
+    /// For a development setup without real people only: run without a removals list, so that a
+    /// restore can undo a removal.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) development_without_removals_list: bool,
 }
 pub(crate) struct BootstrapReferences {
     pub(crate) custody_bundle: FileReference,
@@ -109,6 +121,7 @@ impl RuntimeConfigFile {
         operator_id: String,
         instance_id: String,
         references: BootstrapReferences,
+        removals_file: PathBuf,
     ) -> Self {
         Self {
             config_version: 1,
@@ -123,6 +136,8 @@ impl RuntimeConfigFile {
             max_request_bytes: MAX_REQUEST_BYTES,
             shutdown_grace_seconds: 10,
             contextual_evidence: ratahq_service::ContextualEvidenceCatalog::default(),
+            removals_file: Some(removals_file),
+            development_without_removals_list: false,
         }
     }
 }
@@ -180,6 +195,20 @@ pub(crate) struct CustodyBundle {
     /// service refuses to start without it (`integrity-secret`).
     #[serde(default)]
     pub(crate) authority_integrity: Option<String>,
+    /// Client secrets that sign-in providers issued, at most one per provider route.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) provider_client_secrets: Vec<ProviderClientSecretEntry>,
+}
+
+/// One provider client secret and exactly where it may be sent.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ProviderClientSecretEntry {
+    pub(crate) application: String,
+    pub(crate) route: String,
+    pub(crate) client_id: String,
+    pub(crate) token_endpoint: String,
+    pub(crate) client_secret: String,
 }
 
 /// Evidence custody: one service-held attestation secret plus per-tenant signing seeds for
@@ -211,12 +240,8 @@ pub(crate) struct ManagementBootstrap {
     pub(crate) approved_packages: Vec<ApprovedConsumerPackageWire>,
     pub(crate) management_activation: ApplicationActivationDecision,
     pub(crate) retention_policy: RetentionPolicy,
-    /// Optional identity adjudicator client (`identity-adjudication` scope only). Absent unless
-    /// the operator provisioned one; omitted from the file when absent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) adjudicator: Option<AdjudicatorBootstrap>,
-    /// Further identity adjudicators, each its own client, key and lifecycle. Dual-control
-    /// merge and split need at least two adjudicators in total. Omitted when empty.
+    /// The identity adjudicators (`identity-adjudication` scope only), each its own client, key
+    /// and lifecycle. Dual-control merge and split need at least two. Omitted when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) adjudicators: Vec<AdjudicatorBootstrap>,
 }
@@ -250,7 +275,6 @@ impl From<&InitialManagementAuthority> for ManagementBootstrap {
                 .collect(),
             management_activation: value.management_activation.clone(),
             retention_policy: value.retention_policy.clone(),
-            adjudicator: None,
             adjudicators: Vec::new(),
         }
     }
@@ -263,8 +287,6 @@ pub(crate) struct ApprovedConsumerPackageWire {
     pub(crate) application_template: ApplicationRecordWire,
     pub(crate) registration: RegisteredWorkloadClient,
     pub(crate) grant: WorkloadGrant,
-    pub(crate) roster: FirstPartyControlRoster,
-    pub(crate) admission_policies: AdmissionPolicySet,
     pub(crate) activation: ApplicationActivationDecision,
     pub(crate) application_registration_at: u64,
     pub(crate) application_credential_expires_at: u64,
@@ -277,8 +299,6 @@ impl From<&ApprovedConsumerPackage> for ApprovedConsumerPackageWire {
             application_template: value.application_template.clone(),
             registration: value.registration.clone(),
             grant: value.grant.clone(),
-            roster: value.roster.clone(),
-            admission_policies: value.admission_policies.clone(),
             activation: value.activation.clone(),
             application_registration_at: value.application_registration_at,
             application_credential_expires_at: value.application_credential_expires_at,
@@ -293,8 +313,6 @@ impl From<ApprovedConsumerPackageWire> for ApprovedConsumerPackage {
             application_template: value.application_template,
             registration: value.registration,
             grant: value.grant,
-            roster: value.roster,
-            admission_policies: value.admission_policies,
             activation: value.activation,
             application_registration_at: value.application_registration_at,
             application_credential_expires_at: value.application_credential_expires_at,
@@ -360,7 +378,7 @@ fn load(config_path: &Path, database_url: String) -> Result<LoadedRuntime, Runti
     validate_config(&config)?;
 
     let custody_bytes = read_verified(&config.custody_bundle, CUSTODY_MAX_BYTES, "custody bundle")?;
-    let custody = parse_custody(&custody_bytes)?;
+    let custody: CustodyBundle = parse_json(&custody_bytes, "custody bundle")?;
     let genesis_bytes = read_verified_genesis(&config.genesis_plan)?;
     let genesis_plan: GenesisRegistryPlan = parse_json(&genesis_bytes, "genesis plan")?;
     let bootstrap_bytes = read_verified(
@@ -369,13 +387,11 @@ fn load(config_path: &Path, database_url: String) -> Result<LoadedRuntime, Runti
         "management bootstrap",
     )?;
     let mut management: ManagementBootstrap = parse_json(&bootstrap_bytes, "management bootstrap")?;
-    let adjudication_bootstrap: Vec<InitialAdjudicationAuthority> = management
-        .adjudicator
-        .take()
-        .into_iter()
-        .chain(std::mem::take(&mut management.adjudicators))
-        .map(InitialAdjudicationAuthority::from)
-        .collect();
+    let adjudication_bootstrap: Vec<InitialAdjudicationAuthority> =
+        std::mem::take(&mut management.adjudicators)
+            .into_iter()
+            .map(InitialAdjudicationAuthority::from)
+            .collect();
     if management.approved_packages.is_empty()
         || management.approved_packages.len() > MAX_APPROVED_ONBOARDING_PACKAGES
     {
@@ -506,6 +522,7 @@ fn load(config_path: &Path, database_url: String) -> Result<LoadedRuntime, Runti
             .map_err(|_| RuntimeConfigError::new("listen_address is invalid"))?,
         public_issuer: config.public_issuer,
         max_request_bytes: config.max_request_bytes,
+        removals_file: config.removals_file,
         shutdown_grace: Duration::from_secs(config.shutdown_grace_seconds),
         database_url,
         service_config: ServiceConfig {
@@ -525,6 +542,22 @@ fn load(config_path: &Path, database_url: String) -> Result<LoadedRuntime, Runti
                     .as_deref()
                     .map(|hex| decode_secret(hex, "authority integrity"))
                     .transpose()?,
+                provider_client_secrets: custody
+                    .provider_client_secrets
+                    .into_iter()
+                    .map(|entry| {
+                        ratahq_service::ProviderClientSecret::new(
+                            entry.application,
+                            entry.route,
+                            entry.client_id,
+                            entry.token_endpoint,
+                            entry.client_secret,
+                        )
+                        .map_err(|_| {
+                            RuntimeConfigError::new("custody provider client secret is invalid")
+                        })
+                    })
+                    .collect::<Result<_, _>>()?,
             },
             contextual_evidence: config.contextual_evidence,
         },
@@ -562,7 +595,20 @@ fn validate_config(config: &RuntimeConfigFile) -> Result<(), RuntimeConfigError>
         "genesis plan",
     )?;
     check_reference(&config.management_bootstrap, "management bootstrap")?;
-    Ok(())
+    match (
+        &config.removals_file,
+        config.development_without_removals_list,
+    ) {
+        (Some(path), false) if path.is_absolute() => Ok(()),
+        (Some(_), false) => Err(RuntimeConfigError::new(
+            "removals_file path must be absolute",
+        )),
+        (None, true) => Ok(()),
+        (None, false) => Err(RuntimeConfigError::new("removals_file is required")),
+        (Some(_), true) => Err(RuntimeConfigError::new(
+            "removals_file and development_without_removals_list exclude each other",
+        )),
+    }
 }
 
 fn check_reference(
@@ -646,33 +692,6 @@ fn parse_json<T: for<'de> Deserialize<'de>>(
     })
 }
 
-/// The custody secrets the sealed composite needed. R8 phase 6 retired them; the bundle is
-/// `deny_unknown_fields`, so a bundle that still names one is refused, by the secret's name
-/// (never its value).
-const RETIRED_CUSTODY_SECRETS: [(&str, &str); 2] = [
-    (
-        "identity_snapshot",
-        "custody bundle names the retired identity_snapshot secret; remove it and repin the custody bundle digest",
-    ),
-    (
-        "registry_snapshot",
-        "custody bundle names the retired registry_snapshot secret; remove it and repin the custody bundle digest",
-    ),
-];
-
-fn parse_custody(bytes: &[u8]) -> Result<CustodyBundle, RuntimeConfigError> {
-    parse_json(bytes, "custody bundle").map_err(|invalid| {
-        serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(bytes)
-            .ok()
-            .and_then(|fields| {
-                RETIRED_CUSTODY_SECRETS
-                    .iter()
-                    .find(|(name, _)| fields.contains_key(*name))
-            })
-            .map_or(invalid, |(_, detail)| RuntimeConfigError::new(detail))
-    })
-}
-
 fn file_error(label: &'static str) -> RuntimeConfigError {
     match label {
         "runtime config" => RuntimeConfigError::new("runtime config could not be read"),
@@ -692,43 +711,17 @@ fn size_error(label: &'static str) -> RuntimeConfigError {
 }
 
 fn decode_secret(value: &str, label: &'static str) -> Result<[u8; 32], RuntimeConfigError> {
-    if value.len() != 64 {
-        return Err(secret_error(label));
-    }
-    let mut output = [0_u8; 32];
-    let (chunks, _) = value.as_bytes().as_chunks::<2>();
-    for (index, pair) in chunks.iter().enumerate() {
-        let high = decode_nibble(pair[0]).ok_or_else(|| secret_error(label))?;
-        let low = decode_nibble(pair[1]).ok_or_else(|| secret_error(label))?;
-        output[index] = (high << 4) | low;
-    }
-    Ok(output)
-}
-
-fn decode_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        _ => None,
-    }
+    ratahq_canonical::decode_hex_fixed(value).map_err(|_| secret_error(label))
 }
 
 fn secret_error(label: &'static str) -> RuntimeConfigError {
     match label {
-        "authn snapshot" => RuntimeConfigError::new("authn snapshot key is invalid"),
-        "authz snapshot" => RuntimeConfigError::new("authz snapshot key is invalid"),
-        "session signing" => RuntimeConfigError::new("session signing key is invalid"),
-        "directory snapshot" => RuntimeConfigError::new("directory snapshot key is invalid"),
         "evidence attestation" => RuntimeConfigError::new("evidence attestation key is invalid"),
         "evidence governor seed" => RuntimeConfigError::new("evidence governor seed is invalid"),
         "evidence master" => RuntimeConfigError::new("evidence master secret is invalid"),
         "authority integrity" => RuntimeConfigError::new("authority integrity key is invalid"),
         _ => RuntimeConfigError::new("custody secret is invalid"),
     }
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    crate::hex::encode(&Sha256::digest(bytes))
 }
 
 #[cfg(test)]
@@ -820,6 +813,39 @@ mod tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
 
+    #[test]
+    fn a_configuration_names_a_removals_list_or_opts_out_for_development() {
+        let directory = temporary_directory("removals");
+        initialize(&directory, false);
+        let path = directory.join("runtime.json");
+        let original: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let load_with = |file: Option<&str>, opt_out: bool| {
+            let mut runtime = original.clone();
+            let fields = runtime.as_object_mut().unwrap();
+            fields.remove("removals_file");
+            if let Some(file) = file {
+                fields.insert("removals_file".to_owned(), file.into());
+            }
+            if opt_out {
+                fields.insert("development_without_removals_list".to_owned(), true.into());
+            }
+            std::fs::write(&path, serde_json::to_vec(&runtime).unwrap()).unwrap();
+            load(&path, "postgres://unused.invalid/ratahq".to_owned())
+                .map(|loaded| loaded.removals_file)
+                .map_err(|error| error.to_string())
+        };
+        assert_eq!(load_with(Some("/list"), false), Ok(Some("/list".into())));
+        assert_eq!(load_with(None, true), Ok(None));
+        assert_eq!(
+            load_with(None, false),
+            Err("removals_file is required".to_owned())
+        );
+        assert!(load_with(Some("list"), false).is_err());
+        assert!(load_with(Some("/list"), true).is_err());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
     /// Rewrite the adjudicator entry of an initialized management bootstrap and repin it.
     fn patch_adjudicator(directory: &Path, patch: impl FnOnce(&mut serde_json::Value)) {
         let path = directory.join("management-bootstrap.json");
@@ -840,17 +866,17 @@ mod tests {
         type Patch = fn(&mut serde_json::Value);
         let cases: [(&str, Patch); 3] = [
             ("management key", |bootstrap| {
-                bootstrap["adjudicator"]["registration"]["verifying_key"] =
+                bootstrap["adjudicators"][0]["registration"]["verifying_key"] =
                     bootstrap["registration"]["verifying_key"].clone();
             }),
             ("package key", |bootstrap| {
-                bootstrap["adjudicator"]["registration"]["verifying_key"] =
+                bootstrap["adjudicators"][0]["registration"]["verifying_key"] =
                     bootstrap["approved_packages"][0]["registration"]["verifying_key"].clone();
             }),
             ("package client id", |bootstrap| {
                 let id = bootstrap["approved_packages"][0]["registration"]["client_id"].clone();
-                bootstrap["adjudicator"]["registration"]["client_id"] = id.clone();
-                bootstrap["adjudicator"]["grant"]["client_id"] = id;
+                bootstrap["adjudicators"][0]["registration"]["client_id"] = id.clone();
+                bootstrap["adjudicators"][0]["grant"]["client_id"] = id;
             }),
         ];
         for (label, patch) in cases {
@@ -891,7 +917,7 @@ mod tests {
             &loaded.adjudication_bootstrap[0],
             &loaded.adjudication_bootstrap[1],
         ];
-        // The first keeps the Phase A names exactly; the second is suffixed.
+        // The first has the plain names; the second is suffixed.
         assert_eq!(first.registration.client_id, "client-local-adjudicator");
         assert_eq!(second.registration.client_id, "client-local-adjudicator-2");
         assert_ne!(
@@ -914,12 +940,11 @@ mod tests {
             &std::fs::read(directory.join("management-bootstrap.json")).unwrap(),
         )
         .unwrap();
-        assert!(bootstrap["adjudicator"].is_object());
-        assert_eq!(bootstrap["adjudicators"].as_array().unwrap().len(), 1);
+        assert_eq!(bootstrap["adjudicators"].as_array().unwrap().len(), 2);
         // Two configured adjudicators with one key refuse to load.
         patch_adjudicator(&directory, |bootstrap| {
-            bootstrap["adjudicators"][0]["registration"]["verifying_key"] =
-                bootstrap["adjudicator"]["registration"]["verifying_key"].clone();
+            bootstrap["adjudicators"][1]["registration"]["verifying_key"] =
+                bootstrap["adjudicators"][0]["registration"]["verifying_key"].clone();
         });
         assert!(
             load(
@@ -944,6 +969,45 @@ mod tests {
             serde_json::from_slice(&std::fs::read(&runtime_path).unwrap()).unwrap();
         runtime["custody_bundle"]["sha256"] = serde_json::json!(sha256_hex(&bytes));
         std::fs::write(&runtime_path, serde_json::to_vec(&runtime).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn the_loader_admits_provider_client_secrets_and_never_echoes_a_refused_one() {
+        let directory = temporary_directory("provider-client-secret");
+        initialize(&directory, false);
+        let entry = |secret: &str| {
+            serde_json::json!([{
+                "application": "app-one",
+                "route": "primary",
+                "client_id": "client",
+                "token_endpoint": "https://idp.example/token",
+                "client_secret": secret,
+            }])
+        };
+        let read = || {
+            load(
+                &directory.join("runtime.json"),
+                "postgres://unused.invalid/ratahq".to_owned(),
+            )
+        };
+        patch_custody(&directory, |custody| {
+            custody["provider_client_secrets"] = entry("issued-by-the-provider");
+        });
+        let held = &read()
+            .unwrap()
+            .service_config
+            .custody
+            .provider_client_secrets;
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].expose(), b"issued-by-the-provider");
+        patch_custody(&directory, |custody| {
+            custody["provider_client_secrets"] = entry("has a space");
+        });
+        assert_eq!(
+            read().err().unwrap().to_string(),
+            "custody provider client secret is invalid"
+        );
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     /// `init` writes the evidence master, so a tenant onboarded later has evidence custody
@@ -1011,14 +1075,11 @@ mod tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
 
-    /// R8 phase 6 retired the two composite snapshot secrets. A custody bundle that still
-    /// carries either is refused by the secret's name, never echoing its value; with both
-    /// removed the same bundle loads and establishes custody.
     #[test]
-    fn a_custody_bundle_naming_a_retired_snapshot_secret_is_refused_by_name() {
-        let directory = temporary_directory("retired-custody-secret");
+    fn a_custody_bundle_with_an_unknown_member_is_refused_without_echoing_it() {
+        let directory = temporary_directory("unknown-custody-member");
         initialize(&directory, false);
-        let load_error = |directory: &Path| {
+        let load_error = || {
             load(
                 &directory.join("runtime.json"),
                 "postgres://unused.invalid/ratahq".to_owned(),
@@ -1026,42 +1087,12 @@ mod tests {
             .err()
             .map(|error| error.to_string())
         };
-        assert_eq!(load_error(&directory), None);
-        let retired_value = "ab".repeat(32);
-        for name in ["identity_snapshot", "registry_snapshot"] {
-            patch_custody(&directory, |custody| {
-                custody[name] = serde_json::json!(retired_value);
-            });
-            let detail = load_error(&directory).unwrap();
-            assert_eq!(
-                detail,
-                format!(
-                    "custody bundle names the retired {name} secret; remove it and repin the custody bundle digest"
-                )
-            );
-            assert!(!detail.contains(&retired_value), "{detail}");
-            patch_custody(&directory, |custody| {
-                custody.as_object_mut().unwrap().remove(name);
-            });
-        }
-        // Any other unknown member is still refused, as before, without naming a secret.
+        assert_eq!(load_error(), None);
         patch_custody(&directory, |custody| {
-            custody["unrelated_member"] = serde_json::json!(retired_value);
+            custody["unrelated_member"] = serde_json::json!("ab".repeat(32));
         });
-        assert_eq!(
-            load_error(&directory).unwrap(),
-            "custody bundle JSON is invalid"
-        );
-        patch_custody(&directory, |custody| {
-            custody.as_object_mut().unwrap().remove("unrelated_member");
-        });
-        let loaded = load(
-            &directory.join("runtime.json"),
-            "postgres://unused.invalid/ratahq".to_owned(),
-        )
-        .unwrap();
-        ratahq_service::custody::ServiceCustody::establish(loaded.service_config.custody).unwrap();
-        std::fs::remove_dir_all(directory).unwrap();
+        assert_eq!(load_error().unwrap(), "custody bundle JSON is invalid");
+        std::fs::remove_dir_all(&directory).unwrap();
     }
 
     #[test]

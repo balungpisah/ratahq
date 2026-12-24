@@ -35,16 +35,12 @@ fn operation_row(
     let result_sha256: String = row.try_get("result_sha256").map_err(read_failed)?;
     verify_bytes_digest(&result_bytes, &result_sha256, "operation result")?;
     let receipt_mac = row
-        .try_get::<Option<Vec<u8>>, _>("receipt_mac")
+        .try_get::<Vec<u8>, _>("receipt_mac")
         .map_err(read_failed)?
-        .map(|bytes| {
-            bytes
-                .try_into()
-                .map_err(|bytes: Vec<u8>| StoreError::Backend {
-                    reason: format!("stored operation receipt MAC is {} bytes", bytes.len()),
-                })
-        })
-        .transpose()?;
+        .try_into()
+        .map_err(|bytes: Vec<u8>| StoreError::Backend {
+            reason: format!("stored operation receipt MAC is {} bytes", bytes.len()),
+        })?;
     let operation = OperationRecord {
         key,
         operation_id: row.try_get("operation_id").map_err(read_failed)?,
@@ -59,7 +55,7 @@ fn operation_row(
             reason: "stored operation creation time is negative".to_owned(),
         })?,
         result_bytes,
-        receipt_mac,
+        receipt_mac: Some(receipt_mac),
     };
     check_operation(&operation).map_err(|error| StoreError::Backend {
         reason: format!("stored operation row is invalid: {error}"),
@@ -184,11 +180,6 @@ async fn read_operation_disposition(
             }));
         }
         let existing = operation_row(&disposition, key.clone())?;
-        if operation.receipt_mac.is_some() && existing.receipt_mac.is_none() {
-            return Err(AttemptError::Refused(StoreError::Backend {
-                reason: "stored operation receipt is missing its integrity MAC".to_owned(),
-            }));
-        }
         let revision = current.ok_or_else(|| StoreError::Backend {
             reason: "operation exists without an operator service revision".to_owned(),
         })?;
@@ -777,24 +768,19 @@ impl PostgresStore {
 
 /// The head row, verified against its digest witness. One MVCC statement that never transfers
 /// a row over [`MAX_AUTHORITY_HEAD_BYTES`](ratahq_store::MAX_AUTHORITY_HEAD_BYTES): for such a
-/// row it returns only the stored length and the first
-/// [`LEGACY_COMPOSITE_PREFIX`](ratahq_store::LEGACY_COMPOSITE_PREFIX)`.len()` bytes, so an
-/// earlier build's format-10 composite is refused as
-/// [`StoreError::LegacyCompositeHead`] and any other oversized row as `RecordRefused`
-/// ([`ratahq_store::refuse_oversized_stored_head`]), both before transfer.
+/// row it returns only the stored length, and the read is refused
+/// ([`ratahq_store::refuse_oversized_stored_head`]).
 pub(crate) async fn read_service_snapshot<'e, E: sqlx::PgExecutor<'e>>(
     executor: E,
     operator: &str,
 ) -> Result<Option<StoredServiceSnapshot>, StoreError> {
     let row = sqlx::query(
         "SELECT CASE WHEN octet_length(snapshot_bytes) <= $2 THEN snapshot_bytes END AS snapshot_bytes, \
-         CASE WHEN octet_length(snapshot_bytes) > $2 THEN substring(snapshot_bytes FROM 1 FOR $3) END \
-         AS oversized_prefix, octet_length(snapshot_bytes)::bigint AS stored_bytes, \
+         octet_length(snapshot_bytes)::bigint AS stored_bytes, \
          snapshot_sha256, revision FROM service_snapshots WHERE operator_principal = $1",
     )
     .bind(operator)
     .bind(ratahq_store::MAX_AUTHORITY_HEAD_BYTES as i64)
-    .bind(ratahq_store::LEGACY_COMPOSITE_PREFIX.len() as i32)
     .fetch_optional(executor)
     .await
     .map_err(read_failed)?;
@@ -803,11 +789,9 @@ pub(crate) async fn read_service_snapshot<'e, E: sqlx::PgExecutor<'e>>(
     };
     let bytes: Option<Vec<u8>> = row.try_get("snapshot_bytes").map_err(read_failed)?;
     let Some(bytes) = bytes else {
-        let prefix: Option<Vec<u8>> = row.try_get("oversized_prefix").map_err(read_failed)?;
         let stored_bytes: i64 = row.try_get("stored_bytes").map_err(read_failed)?;
         return Err(ratahq_store::refuse_oversized_stored_head(
             u64::try_from(stored_bytes).unwrap_or(0),
-            prefix.as_deref().unwrap_or_default(),
         ));
     };
     let digest: String = row.try_get("snapshot_sha256").map_err(read_failed)?;

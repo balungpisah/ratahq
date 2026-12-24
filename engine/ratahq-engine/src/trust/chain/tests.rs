@@ -825,3 +825,219 @@ fn interval_chain_scales_to_a_generated_graph() {
         assert!(output.referee_weight[member].upper() <= Rational::one());
     }
 }
+
+/// One run whose expected values were computed by a second, independently written
+/// implementation of the clipped-restart iteration (the retired research oracle, last
+/// present at commit `e7e885c`), not by this module.
+struct Vector {
+    edges: &'static [(Member, Member, i64, i64)],
+    seeds: &'static [(Member, Member, i64)],
+    restart: (i64, i64),
+    decay: (i64, i64),
+    depth: u32,
+    clip_cap: (i64, i64),
+    /// Every member and its standing `π`.
+    standing: &'static [(Member, &'static str)],
+    /// Every nonzero group share `(group, member, value)`; all others must be zero.
+    group_standing: &'static [(Member, Member, &'static str)],
+    /// `mass, distance sink, row sink, clip sink` for each depth from 0.
+    steps: &'static [[&'static str; 4]],
+}
+
+fn assert_vector(vector: &Vector) {
+    let members: Vec<Member> = vector.standing.iter().map(|(member, _)| *member).collect();
+    let mut rows = std::collections::BTreeMap::<Member, Vec<(Member, Rational)>>::new();
+    for (source, target, numerator, denominator) in vector.edges {
+        rows.entry(source)
+            .or_default()
+            .push((target, r(*numerator, *denominator)));
+    }
+    let output = run(
+        &input(
+            &members,
+            rows.iter()
+                .map(|(source, entries)| row(source, entries))
+                .collect(),
+            vector
+                .seeds
+                .iter()
+                .map(|(member, group, weight)| seed(member, group, *weight))
+                .collect(),
+        ),
+        &parameters(
+            r(vector.restart.0, vector.restart.1),
+            r(vector.decay.0, vector.decay.1),
+            vector.depth,
+            r(vector.clip_cap.0, vector.clip_cap.1),
+            1,
+        ),
+    );
+    let exact = |value: &str| value.parse::<Rational>().unwrap();
+    for (member, expected) in vector.standing {
+        assert_eq!(standing(&output, member), &exact(expected), "π_{member}");
+    }
+    for group in &output.groups {
+        for member in &members {
+            let expected = vector
+                .group_standing
+                .iter()
+                .find(|(in_group, of, _)| in_group == group && of == member)
+                .map_or_else(Rational::zero, |(_, _, value)| exact(value));
+            assert_eq!(
+                group_standing(&output, group, member),
+                &expected,
+                "π^({group})_{member}"
+            );
+        }
+    }
+    let steps: Vec<[Rational; 4]> = output
+        .steps
+        .iter()
+        .map(|step| {
+            [
+                step.mass.clone(),
+                step.distance_sink.clone(),
+                step.row_sink.clone(),
+                step.clip_sink.clone(),
+            ]
+        })
+        .collect();
+    let expected: Vec<[Rational; 4]> = vector.steps.iter().map(|step| step.map(exact)).collect();
+    assert_eq!(steps, expected);
+}
+
+#[test]
+fn independent_vector_for_a_chain() {
+    assert_vector(&Vector {
+        edges: &[("A", "B", 1, 2), ("B", "C", 2, 3), ("C", "D", 1, 3)],
+        seeds: &[("A", "g", 1)],
+        restart: (1, 3),
+        decay: (9, 10),
+        depth: 4,
+        clip_cap: (1, 1),
+        standing: &[("A", "1/3"), ("B", "1/10"), ("C", "1/25"), ("D", "1/125")],
+        group_standing: &[
+            ("g", "A", "1/3"),
+            ("g", "B", "1/10"),
+            ("g", "C", "1/25"),
+            ("g", "D", "1/125"),
+        ],
+        steps: &[
+            ["1/3", "0", "0", "0"],
+            ["13/30", "1/45", "1/10", "0"],
+            ["71/150", "13/450", "3/25", "0"],
+            ["361/750", "71/2250", "17/125", "0"],
+            ["361/750", "361/11250", "88/625", "0"],
+        ],
+    });
+}
+
+/// The clip binds at `Z` in every step: `ρ·a = 1/9 = C` and `y_Z = 1/6 > C`.
+#[test]
+fn independent_vector_for_fan_in_with_a_binding_clip() {
+    assert_vector(&Vector {
+        edges: &[
+            ("S1", "Z", 1, 1),
+            ("S2", "Z", 3, 4),
+            ("S3", "Z", 1, 2),
+            ("Z", "W", 1, 2),
+        ],
+        seeds: &[("S1", "g1", 1), ("S2", "g2", 1), ("S3", "g3", 1)],
+        restart: (1, 3),
+        decay: (1, 1),
+        depth: 3,
+        clip_cap: (1, 9),
+        standing: &[
+            ("S1", "1/9"),
+            ("S2", "1/9"),
+            ("S3", "1/9"),
+            ("W", "1/27"),
+            ("Z", "1/9"),
+        ],
+        group_standing: &[
+            ("g1", "S1", "1/9"),
+            ("g2", "S2", "1/9"),
+            ("g3", "S3", "1/9"),
+            ("g1", "W", "4/243"),
+            ("g2", "W", "1/81"),
+            ("g3", "W", "2/243"),
+            ("g1", "Z", "4/81"),
+            ("g2", "Z", "1/27"),
+            ("g3", "Z", "2/81"),
+        ],
+        steps: &[
+            ["1/3", "0", "0", "0"],
+            ["4/9", "0", "1/18", "1/18"],
+            ["13/27", "0", "5/54", "1/18"],
+            ["13/27", "0", "19/162", "1/18"],
+        ],
+    });
+}
+
+#[test]
+fn independent_vector_for_a_cycle() {
+    assert_vector(&Vector {
+        edges: &[("A", "B", 1, 2), ("B", "A", 1, 3), ("B", "C", 1, 3)],
+        seeds: &[("A", "g", 1)],
+        restart: (1, 4),
+        decay: (1, 1),
+        depth: 5,
+        clip_cap: (1, 1),
+        standing: &[("A", "1129/4096"), ("B", "3387/32768"), ("C", "105/4096")],
+        group_standing: &[
+            ("g", "A", "1129/4096"),
+            ("g", "B", "3387/32768"),
+            ("g", "C", "105/4096"),
+        ],
+        steps: &[
+            ["1/4", "0", "0", "0"],
+            ["11/32", "0", "3/32", "0"],
+            ["25/64", "0", "15/128", "0"],
+            ["409/1024", "0", "147/1024", "0"],
+            ["827/2048", "0", "597/4096", "0"],
+            ["13259/32768", "0", "4857/32768", "0"],
+        ],
+    });
+}
+
+/// Group `gb` holds two seeds and both groups reach `M` and `N`.
+#[test]
+fn independent_vector_for_two_groups_with_shared_reach() {
+    assert_vector(&Vector {
+        edges: &[
+            ("A", "M", 1, 2),
+            ("B", "M", 1, 2),
+            ("B2", "N", 1, 1),
+            ("M", "N", 1, 4),
+            ("N", "M", 1, 4),
+        ],
+        seeds: &[("A", "ga", 2), ("B", "gb", 1), ("B2", "gb", 1)],
+        restart: (1, 2),
+        decay: (4, 5),
+        depth: 4,
+        clip_cap: (1, 4),
+        standing: &[
+            ("A", "1/4"),
+            ("B", "1/8"),
+            ("B2", "1/8"),
+            ("M", "101/1250"),
+            ("N", "2323/40000"),
+        ],
+        group_standing: &[
+            ("ga", "A", "1/4"),
+            ("gb", "B", "1/8"),
+            ("gb", "B2", "1/8"),
+            ("ga", "M", "101/2000"),
+            ("gb", "M", "303/10000"),
+            ("ga", "N", "101/20000"),
+            ("gb", "N", "2121/40000"),
+        ],
+        steps: &[
+            ["1/2", "0", "0", "0"],
+            ["5/8", "1/20", "3/40", "0"],
+            ["51/80", "1/16", "9/80", "0"],
+            ["511/800", "51/800", "93/800", "0"],
+            ["5111/8000", "511/8000", "933/8000", "0"],
+        ],
+    });
+}

@@ -2,7 +2,7 @@
 //!
 //! Reads never touch upstream, so they assert full bodies. Mutations run
 //! through the gate and then fail at the dead upstream with 502
-//! `upstream-unavailable`, which proves the gate passed without a mock.
+//! `dependency-unavailable`, which proves the gate passed without a mock.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 

@@ -258,8 +258,11 @@ pub const BODY_READ_TIMEOUT: Duration = Duration::from_secs(15);
 pub const MAX_IN_FLIGHT_REQUESTS: usize = 64;
 pub const DEFAULT_HISTORY_LIMIT: u16 = ratahq_store::DEFAULT_BUSINESS_HISTORY_PAGE;
 
+#[path = "provider_keys.rs"]
+mod provider_keys;
 #[path = "subject.rs"]
 mod subject;
+pub use subject::passkeys::Passkeys;
 pub use subject::{
     CSRF_HEADER as SUBJECT_CSRF_HEADER, LOGIN_COOKIE as SUBJECT_LOGIN_COOKIE,
     SESSION_COOKIE as SUBJECT_SESSION_COOKIE,
@@ -297,6 +300,7 @@ pub struct ConsumerAppState<S: Store> {
         ratahq_service::persistence::registration_status::RegistrationStatusAuthority<S>,
     reads: ReadAuthorityHandle<S>,
     subject: Arc<subject::SubjectLogins>,
+    passkeys: Option<Arc<Passkeys>>,
     #[cfg(test)]
     test_unix_now: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
@@ -371,6 +375,7 @@ impl<S: Store> ConsumerAppState<S> {
             registration_status,
             reads,
             subject: Arc::new(subject::SubjectLogins::new()?),
+            passkeys: None,
             #[cfg(test)]
             test_unix_now,
         })
@@ -383,6 +388,12 @@ impl<S: Store> ConsumerAppState<S> {
     ) -> Result<Self, &'static str> {
         self.subject = Arc::new(subject::SubjectLogins::with_trusted_proxy(trusted)?);
         Ok(self)
+    }
+
+    /// The site passkeys belong to; `None` leaves them switched off.
+    pub fn with_passkeys(mut self, passkeys: Option<Passkeys>) -> Self {
+        self.passkeys = passkeys.map(Arc::new);
+        self
     }
 
     /// Test-only: a different per-route start bucket for subject logins.
@@ -690,6 +701,7 @@ impl<S: Store> Clone for ConsumerAppState<S> {
             registration_status: self.registration_status.clone(),
             reads: self.reads.clone(),
             subject: Arc::clone(&self.subject),
+            passkeys: self.passkeys.clone(),
             #[cfg(test)]
             test_unix_now: self.test_unix_now.clone(),
         }
@@ -726,6 +738,10 @@ fn build_consumer_router<S: Store + Clone + 'static>(
         ));
     let mut protected = Router::new()
         .route("/management/applications", post(onboard_application::<S>))
+        .route(
+            "/management/applications/{application_id}/lifecycle",
+            post(manage_application_lifecycle::<S>),
+        )
         .route(
             "/management/clients/{client_id}/lifecycle",
             post(manage_client_lifecycle::<S>),
@@ -943,6 +959,30 @@ fn build_consumer_router<S: Store + Clone + 'static>(
             "/subject/recovery/contest",
             post(subject::contest_recovery::<S>),
         )
+        .route(
+            "/subject/passkeys",
+            get(subject::passkeys::list::<S>).post(subject::passkeys::add::<S>),
+        )
+        .route(
+            "/subject/passkeys/start",
+            post(subject::passkeys::start_addition::<S>),
+        )
+        .route(
+            "/subject/passkeys/confirmation/start",
+            post(subject::passkeys::start_confirmation::<S>),
+        )
+        .route(
+            "/subject/passkeys/confirmation",
+            post(subject::passkeys::confirm::<S>),
+        )
+        .route(
+            "/subject/passkeys/{passkey}/removal",
+            post(subject::passkeys::request_removal::<S>),
+        )
+        .route(
+            "/subject/passkeys/{passkey}/removal/cancel",
+            post(subject::passkeys::cancel_removal::<S>),
+        )
         .route("/contribution/typed-claims", post(submit_typed_claim::<S>))
         .route(
             "/contribution/lifecycle-events",
@@ -989,10 +1029,6 @@ fn build_consumer_router<S: Store + Clone + 'static>(
         .route(
             "/passport/grants/{grant_id}/narrow",
             post(narrow_owner_presentation_grant::<S>),
-        )
-        .route(
-            "/management/applications/{application_id}/roster",
-            get(get_application_roster::<S>),
         );
     protected = register_post_read(
         protected,
@@ -1911,17 +1947,6 @@ async fn narrow_owner_presentation_grant<S: Store + 'static>(
         .await
 }
 
-async fn get_application_roster<S: Store>(
-    State(state): State<ConsumerAppState<S>>,
-    token: BearerToken,
-    ApiPath(application_id): ApiPath<String>,
-) -> Result<Json<ratahq_service::ApplicationRosterView>, ApiError> {
-    let (read, now) = state.read_for_authorized_now()?;
-    read.management_application_roster(token.expose_to_service(), &application_id, now)
-        .map(Json)
-        .map_err(map_protected_error)
-}
-
 /// A served reliability-derivation request. The body names only the evidence key, the trial
 /// declarations, and the requested mapping hops: the parameter set, context digests, cutoff,
 /// ledger keys, and governor all come from governed configuration — the request can never
@@ -2092,6 +2117,30 @@ async fn manage_client_lifecycle<S: Store + 'static>(
                 let token = token.expose_to_service();
                 service
                     .manage_client_lifecycle(token, command, now)
+                    .await
+                    .map(CanonicalOperationResponse::from)
+                    .map_err(map_protected_error)
+            })
+        })
+        .await
+}
+
+async fn manage_application_lifecycle<S: Store + 'static>(
+    State(state): State<ConsumerAppState<S>>,
+    axum::Extension(admission): axum::Extension<Admission>,
+    token: BearerToken,
+    ApiPath(application_id): ApiPath<String>,
+    idempotency_key: IdempotencyKey,
+    StrictJson(request): StrictJson<crate::dto::ApplicationLifecycleRequest>,
+) -> Result<CanonicalOperationResponse, ApiError> {
+    let command = request.into_command(idempotency_key.into_inner(), application_id);
+    state
+        .run_mutation(move |service, now| {
+            Box::pin(async move {
+                let _admission = admission;
+                let token = token.expose_to_service();
+                service
+                    .manage_application_lifecycle(token, command, now)
                     .await
                     .map(CanonicalOperationResponse::from)
                     .map_err(map_protected_error)
@@ -3056,6 +3105,7 @@ fn map_token_error(error: ServiceError) -> ApiError {
         },
         ServiceError::CustodyRefused { .. }
         | ServiceError::StartRefused { .. }
+        | ServiceError::RemovalsRefused { .. }
         | ServiceError::AuthorityRowsRefused { .. }
         | ServiceError::StateBindingInvalid { .. } => ApiError::DependencyUnavailable,
     }
@@ -3083,6 +3133,7 @@ fn map_protected_error(error: ServiceError) -> ApiError {
         | ServiceError::CheckpointReinstallFailed { .. }
         | ServiceError::DurableStateUnreadable { .. }
         | ServiceError::StartRefused { .. }
+        | ServiceError::RemovalsRefused { .. }
         | ServiceError::AuthorityRowsRefused { .. } => ApiError::DependencyUnavailable,
         ServiceError::PersistenceRetryable { .. } => ApiError::DependencyRetryable,
         // The listed identity refusals carry their registered code; every other identity
@@ -3437,12 +3488,12 @@ mod tests {
     #[test]
     fn consumer_refusal_codes_are_registered_or_collapse_fail_closed() {
         let exact = map_protected_error(ServiceError::ConsumerRefused {
-            code: "engine-empty-anchor-set",
+            code: "membership-not-admitted",
             detail: "specific safe detail".to_owned(),
         });
         assert_eq!(
             exact.status_and_code(),
-            (StatusCode::UNPROCESSABLE_ENTITY, "engine-empty-anchor-set")
+            (StatusCode::UNPROCESSABLE_ENTITY, "membership-not-admitted")
         );
         let unknown = map_protected_error(ServiceError::ConsumerRefused {
             code: "future-unreviewed-code",

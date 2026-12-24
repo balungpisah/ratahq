@@ -96,6 +96,8 @@ pub mod client_auth;
 pub mod consumer;
 pub mod context_contracts;
 pub mod contextual_evidence;
+#[cfg(test)]
+mod contextual_passport_tests;
 pub mod custody;
 pub mod error;
 pub mod evidence_contracts;
@@ -106,6 +108,7 @@ pub mod evidence_persistence;
 pub mod owner_grants;
 pub mod persistence;
 pub mod reliability_derivation;
+pub mod removals;
 pub mod room_moderation_projection;
 mod sealed_bytes;
 pub mod service;
@@ -187,17 +190,16 @@ pub use trust_release::{
 
 pub use evidence_persistence::{
     CANONICAL_CONTINUITY_ROSTER_SCHEMA, CanonicalContinuityRosterContent,
-    CanonicalContinuityRosterWire, ContinuityDisposition, ContinuityEntry, ControlBudgetView,
-    ControlGroupId, DurableEvidenceLedger, EVIDENCE_PERSISTENCE_ENTRY_SCHEMA,
-    EVIDENCE_STATE_MANIFEST_SCHEMA, EVIDENCE_TOMBSTONE_SCHEMA, EVIDENCE_TRANSITION_ENTRY_SCHEMA,
-    EvidenceAdmission, EvidenceClock, EvidenceKeyRegistry, EvidencePersistenceError,
-    EvidenceProvenance, EvidenceSigner, EvidenceStateManifest, EvidenceSubmission, EvidenceWire,
-    InspectionRequestor, MAX_AUTHORITY_CONFLICTS, MAX_AUTHORITY_PURPOSES, MAX_CONTINUITY_ENTRIES,
+    CanonicalContinuityRosterWire, ContinuityDisposition, ContinuityEntry, ControlGroupId,
+    DurableEvidenceLedger, EVIDENCE_PERSISTENCE_ENTRY_SCHEMA, EVIDENCE_TOMBSTONE_SCHEMA,
+    EVIDENCE_TRANSITION_ENTRY_SCHEMA, EvidenceAdmission, EvidenceClock, EvidenceKeyRegistry,
+    EvidencePersistenceError, EvidenceProvenance, EvidenceSigner, EvidenceSubmission, EvidenceWire,
+    MAX_AUTHORITY_CONFLICTS, MAX_AUTHORITY_PURPOSES, MAX_CONTINUITY_ENTRIES,
     MAX_INDEPENDENCE_DEPENDENCIES, MAX_PROTECTED_REFERENCES, ObservationOpportunityId,
     PersistedRecord, ProtectedContentReference, ProvenanceChannel, RecordAuthorityDeclaration,
     RetentionDisposition, RetentionPolicy as EvidenceRetentionPolicy, TransitionAdmission,
     TransitionSubmission, WorkloadSigningKey, publish_continuity_roster, record_kind_of,
-    shared_control_budget, system_evidence_clock, verify_protected_content,
+    system_evidence_clock,
 };
 
 pub use client_auth::{
@@ -206,12 +208,13 @@ pub use client_auth::{
 };
 pub use consumer::{
     ADJUDICATION_SCOPE, AccessAnswer, AccessEnds, AffectedParties, ApplicationActivationDecision,
-    ApplicationRosterView, ApprovedConsumerPackage, BusinessHistoryPageView,
-    BusinessHistoryRequest, CanonicalizePersonCommand, ClientInventoryRow, ClientInventoryView,
-    ClientLifecycleAction, ClientLifecycleCommand, ClientLifecycleResult,
-    CloseResolutionCaseCommand, CompleteRecoveryCommand, CompromisePersonCommand,
-    ConsumerOperationResult, ContributionClaimEnvelope, ContributionClaimState,
-    ContributionClaimType, ContributionCoverageState, ContributionDomain, ContributionEvidenceKind,
+    ApplicationLifecycleAction, ApplicationLifecycleCommand, ApplicationLifecycleResult,
+    ApprovedConsumerPackage, BusinessHistoryPageView, BusinessHistoryRequest,
+    CanonicalizePersonCommand, ClientInventoryRow, ClientInventoryView, ClientLifecycleAction,
+    ClientLifecycleCommand, ClientLifecycleResult, CloseResolutionCaseCommand,
+    CompleteRecoveryCommand, CompromisePersonCommand, ConsumerOperationResult,
+    ContributionClaimEnvelope, ContributionClaimState, ContributionClaimType,
+    ContributionCoverageState, ContributionDomain, ContributionEvidenceKind,
     ContributionIncentiveContext, ContributionLifecycleEvent, ContributionLifecycleKind,
     ContributionOrigin, ContributionPeriod, ContributionPurpose, ContributionSensitivity,
     DEFAULT_PASSPORT_LIMIT, DisputeState, EnrolMemberCommand, EnrolledMemberResult,
@@ -246,20 +249,25 @@ pub use consumer::{
 pub use consumer::{
     InvitationIssuedResult, InvitationRedeemedResult, IssueInvitationCommand,
     RedeemInvitationCommand, SUBJECT_ACTOR_CLIENT_ID, SubjectLoginRoute,
+    TokenEndpointAuthentication,
 };
 pub use consumer::{
-    ProviderRouteKeysRotatedResult, ProviderRouteOutcome, ProviderRouteRegisteredResult,
-    ProviderRouteView, ProviderRouteWithdrawnResult, RegisterProviderRouteCommand,
-    RotateProviderRouteKeysCommand, WithdrawProviderRouteCommand,
+    ProviderKeyRefreshTarget, ProviderRouteKeysRotatedResult, ProviderRouteOutcome,
+    ProviderRouteRegisteredResult, ProviderRouteView, ProviderRouteWithdrawnResult,
+    RegisterProviderRouteCommand, RotateProviderRouteKeysCommand, WithdrawProviderRouteCommand,
 };
 pub use consumer::{
     SELF_VIEW_CLAIM_LIMIT, SubjectActionCommand, SubjectBindingLinkedResult,
     SubjectBindingUnlinkedResult, SubjectDepartureClosedResult, SubjectLeftResult,
+    SubjectPasskeyAddedResult, SubjectPasskeyRemovalCancelledResult,
+    SubjectPasskeyRemovalRequestedResult, SubjectPasskeyView, SubjectPasskeysView,
     SubjectRecordClaim, SubjectRecordCounts, SubjectRecordMembership, SubjectRecordProjection,
     SubjectRecordView, SubjectRecoveryBegunResult, SubjectRecoveryCodesResult,
     SubjectRecoveryContestedResult,
 };
-pub use custody::{ConsumerHistoryCursorMac, EvidenceCustodyMaterial, GovernorSeedMaterial};
+pub use custody::{
+    ConsumerHistoryCursorMac, EvidenceCustodyMaterial, GovernorSeedMaterial, ProviderClientSecret,
+};
 pub use error::ServiceError;
 pub use persistence::registration_status::{
     REGISTRATION_STATUS_CHALLENGE_TTL_SECONDS, REGISTRATION_STATUS_PROOF_AUDIENCE,
@@ -282,7 +290,7 @@ pub use reliability_derivation::{
     ReliabilityCounts, ReliabilityDerivationError, ReliabilityDerivationInput, ReliabilityKey,
     ReliabilitySnapshot, ReliabilitySnapshotContent, SnapshotRecordLineage, StewardshipSummary,
     TRIAL_ELIGIBILITY_DECLARATION_SCHEMA, TrialEligibilityDeclaration,
-    TrialEligibilityDeclarationContent, derive_reliability_snapshot, verify_snapshot,
+    TrialEligibilityDeclarationContent,
 };
 pub use room_moderation_projection::{
     InfluenceBasis, MAX_GROUP_IDENTIFIER_BYTES, MAX_ROOM_PARTICIPANTS, ModerationWorkflow,
@@ -291,9 +299,8 @@ pub use room_moderation_projection::{
     RoomInfluenceGrouping, RoomInfluenceGroupingContent, RoomInfluenceGroupingEntry,
     RoomModerationPolicy, RoomModerationPolicyContent, RoomModerationProjection,
     RoomModerationProjectionContent, RoomModerationProjectionError, RoomModerationProjectionInput,
-    project_room_moderation, verify_room_moderation_projection,
 };
 pub use service::{
-    IdentityMembershipProvisioning, InstanceId, LocalGenesisApproval, ProvisionedInvitation,
-    ProvisionedMembership, RataHqService, ServiceConfig,
+    IdentityMembershipProvisioning, InstanceId, LocalGenesisApproval, ProvisionedMembership,
+    RataHqService, ServiceConfig,
 };

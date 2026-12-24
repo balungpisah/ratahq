@@ -186,7 +186,8 @@ servers.
 
 ## Status
 
-Supports the membership (`enrol_member` / `membership` / `issue_membership_invitation`),
+Supports the access term (`access`: ask the operator to renew when `renewal_due` is true),
+membership (`enrol_member` / `membership` / `issue_membership_invitation`),
 contribution, lifecycle, dispute-state, passport projection, live trust opinions
 (`get_trust_opinion`), contextual passport (reliability derivation / room-moderation projection),
 grant (register / inspect / withdraw / supersede / narrow), history and history-detail, evidence

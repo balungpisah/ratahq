@@ -95,8 +95,9 @@ impl<S: Store> ReadAuthority<S> {
 
 impl<S: Store + 'static> PreparedEvidenceRecord<S> {
     /// Admit the record into the tenant's ledger. Holds no service lock. Once the tenant's
-    /// ledger is locked, the signing key is checked again against the latest publication of
-    /// `latest`: a key rotated or a client disabled while the write waited refuses it.
+    /// ledger is locked, the signing key and the application are checked again against the latest
+    /// publication of `latest`: a key rotated, a client disabled or an application suspended while
+    /// the write waited refuses it.
     pub async fn submit(
         self,
         latest: ReadAuthorityHandle<S>,
@@ -108,7 +109,7 @@ impl<S: Store + 'static> PreparedEvidenceRecord<S> {
                 latest
                     .read_authority()
                     .core
-                    .workload_signer_current(&signer)
+                    .confirm_evidence_signer(&signer, plan.authorized_at)
             })
             .await
             .map_err(evidence_refusal)
@@ -116,7 +117,7 @@ impl<S: Store + 'static> PreparedEvidenceRecord<S> {
 }
 
 impl<S: Store + 'static> PreparedEvidenceTransition<S> {
-    /// Apply the transition in the tenant's ledger under the same post-lock key check as
+    /// Apply the transition in the tenant's ledger under the same post-lock check as
     /// [`PreparedEvidenceRecord::submit`]. Holds no service lock.
     pub async fn submit(
         self,
@@ -129,7 +130,7 @@ impl<S: Store + 'static> PreparedEvidenceTransition<S> {
                 latest
                     .read_authority()
                     .core
-                    .workload_signer_current(&signer)
+                    .confirm_evidence_signer(&signer, plan.authorized_at)
             })
             .await
             .map_err(evidence_refusal)

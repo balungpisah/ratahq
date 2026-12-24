@@ -16,6 +16,7 @@ repository root to keep the top level clean — git history preserves the move.
 | [2026-11-11-authority-dual-write-gates.md](2026-11-11-authority-dual-write-gates.md) | 2026-11-11 | R8 phase 4 (authority dual-write) candidate verification and merge admission on `main` |
 | [2026-11-11-authority-row-cutover-gates.md](2026-11-11-authority-row-cutover-gates.md) | 2026-11-11 | R8 phase 5 (authority-row cutover, format-11 head) six candidate gates and merge admission on `main` |
 | [2026-11-12-authority-cleanup-gates.md](2026-11-12-authority-cleanup-gates.md) | 2026-11-12 | R8 phase 6 (authority persistence cleanup, removal of composite snapshot codecs/budgets) nine candidate gates and merge admission on `main` |
+| [2026-12-24-evidence-archive-removal.md](2026-12-24-evidence-archive-removal.md) | 2026-12-24 | One-time removal of 470 raw evidence archives from the current files; manifest, last commit and restore steps |
 
 The root `PLAN.md` and `GATES.md` stay at top level: three checkers resolve
 them by path and dozens of dated records cite them there.

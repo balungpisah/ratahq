@@ -61,15 +61,10 @@ fn tenant(name: &str, kind: TenantKind) -> TenantRecord {
 }
 
 fn record(application: &str, owning: &str) -> ApplicationRecord {
-    record_with(application, owning, Environment::Production, None)
+    record_with(application, owning, Environment::Production)
 }
 
-fn record_with(
-    application: &str,
-    owning: &str,
-    environment: Environment,
-    predecessor: Option<ApplicationId>,
-) -> ApplicationRecord {
+fn record_with(application: &str, owning: &str, environment: Environment) -> ApplicationRecord {
     let mut capabilities = BTreeSet::new();
     capabilities.insert(IntegrationCapabilityId::new("submit-claim").unwrap());
     ApplicationRecord::new(ApplicationRecordWire {
@@ -88,7 +83,6 @@ fn record_with(
         effective_policy_version: PolicyVersion(1),
         lifecycle_state: ApplicationLifecycleState::Proposed,
         credential_references: BTreeSet::new(),
-        predecessor,
     })
     .unwrap()
 }
@@ -169,8 +163,6 @@ fn transition_to(
         approvals,
         actor_role: ADMIN,
         now: UnixSeconds(at),
-        reactivation_credential: None,
-        reactivation_rotation_window: None,
     })
 }
 
@@ -249,46 +241,6 @@ fn a_registered_application_can_never_be_moved_to_a_different_tenant() {
 }
 
 #[test]
-fn a_tombstoned_identifier_is_never_reassigned() {
-    let mut registry = registry_with_one_application();
-    transition_to(
-        &mut registry,
-        "app-one",
-        ApplicationLifecycleState::Decommissioning,
-        RecordedApprovals::none(),
-        3_000,
-    )
-    .unwrap();
-    transition_to(
-        &mut registry,
-        "app-one",
-        ApplicationLifecycleState::Tombstoned,
-        RecordedApprovals::none(),
-        3_001,
-    )
-    .unwrap();
-
-    assert!(registry.is_reserved(&app("app-one")));
-    assert!(
-        registry.application(&app("app-one")).is_none(),
-        "configuration is deleted; only the reservation remains"
-    );
-
-    let error = registry
-        .register_application(registration(
-            "app-one",
-            "tenant-one",
-            "cred-fresh",
-            "attempt-9",
-        ))
-        .unwrap_err();
-    assert!(
-        matches!(error, TenancyError::IdentifierReserved { .. }),
-        "{error:?}"
-    );
-}
-
-#[test]
 fn a_system_created_singleton_tenant_owns_exactly_one_application() {
     let mut registry = registry_after_genesis();
     registry
@@ -336,51 +288,6 @@ fn an_ordinary_tenant_may_own_more_than_one_application() {
         ))
         .unwrap();
     assert_eq!(registry.application_count(), 3);
-}
-
-/// The lifetime upper bound. Tombstoning clears the current-ownership entry, which used to
-/// reopen the cardinality check and let a second application be installed over the
-/// tenant's lifetime. The registry now remembers the tenancy happened and refuses forever.
-#[test]
-fn a_singleton_tenant_refuses_a_second_application_even_after_the_first_is_tombstoned() {
-    let mut registry = registry_after_genesis();
-    registry
-        .register_tenant(
-            tenant("tenant-solo", TenantKind::SystemCreatedSingleton),
-            ADMIN,
-        )
-        .unwrap();
-    registry
-        .register_application(registration(
-            "app-solo",
-            "tenant-solo",
-            "cred-solo",
-            "attempt-1",
-        ))
-        .unwrap();
-    for (to, at) in [
-        (ApplicationLifecycleState::Decommissioning, 3_000),
-        (ApplicationLifecycleState::Tombstoned, 3_001),
-    ] {
-        transition_to(&mut registry, "app-solo", to, RecordedApprovals::none(), at).unwrap();
-    }
-
-    let error = registry
-        .register_application(registration(
-            "app-second",
-            "tenant-solo",
-            "cred-second",
-            "attempt-2",
-        ))
-        .unwrap_err();
-    assert!(
-        matches!(
-            error,
-            TenancyError::SingletonTenantAlreadyHeldItsApplication { ref held, .. }
-                if held == &app("app-solo")
-        ),
-        "{error:?}"
-    );
 }
 
 /// The lower bound, first direction: the committed rows are durable state, and the commit
@@ -461,44 +368,8 @@ fn a_commit_refuses_a_pre_genesis_registry_that_holds_anything() {
     );
 }
 
-/// The write side of the reactivation chronology, which only the sealed snapshot used to check
-/// before writing: a commit capture refuses a history whose reactivation names an epoch with
-/// no distinct prior revoked epoch, the state the loader would refuse on the next start.
-#[test]
-fn a_commit_refuses_a_reactivation_naming_no_distinct_minted_epoch() {
-    let base = registry_after_reactivation();
-    base.check_committable().unwrap();
-    let mut registry = base.clone();
-    let live = registry.histories.get(&app("app-one")).unwrap().clone();
-    let last = live.transitions().len() - 1;
-    let mut forged = LifecycleHistory::new(app("app-one"));
-    for (index, transition) in live.transitions().iter().enumerate() {
-        let mut transition = transition.clone();
-        if index == last {
-            transition.credential_epoch = CredentialEpochSignal::NewEpochMinted(CredentialEpoch(1));
-        }
-        forged.record(transition).unwrap();
-    }
-    registry.histories.insert(app("app-one"), forged);
-    let refused = |error: TenancyError| {
-        assert!(
-            matches!(
-                error,
-                TenancyError::RestoreRevalidationFailed { ref detail }
-                    if detail.contains("distinct prior revoked epoch")
-            ),
-            "{error:?}"
-        );
-    };
-    let mut emitted = 0;
-    refused(registry.take_changes(&base, |_| emitted += 1).unwrap_err());
-    refused(registry.rows(|_| emitted += 1).unwrap_err());
-    assert_eq!(emitted, 0);
-}
-
 /// The lower bound, second direction: once the application is registered the transient is
-/// over and the commit capture proceeds. A tombstoned application also ends it — the tenant
-/// held its application, and the lifetime upper bound forbids a second.
+/// over and the commit capture proceeds.
 #[test]
 fn sealing_succeeds_once_the_singleton_tenants_application_is_registered() {
     let mut registry = registry_after_genesis();
@@ -629,59 +500,6 @@ fn only_a_registry_administrator_may_register() {
 }
 
 #[test]
-fn reactivation_mints_a_real_credential_epoch_rather_than_trusting_the_caller() {
-    let mut registry = registry_with_one_application();
-    activate(&mut registry, "app-one", 3_000);
-    transition_to(
-        &mut registry,
-        "app-one",
-        ApplicationLifecycleState::Suspended,
-        RecordedApprovals::none(),
-        3_010,
-    )
-    .unwrap();
-
-    // Without a credential reference there is nothing to mint, so the transition refuses.
-    let error = transition_to(
-        &mut registry,
-        "app-one",
-        ApplicationLifecycleState::Active,
-        two_approvals(),
-        3_020,
-    )
-    .unwrap_err();
-    assert!(
-        matches!(
-            error,
-            TenancyError::ReactivationRequiresNewCredentialEpoch { .. }
-        ),
-        "{error:?}"
-    );
-    assert_eq!(
-        registry.lifecycle_state(&app("app-one")),
-        Some(ApplicationLifecycleState::Suspended),
-        "the refused reactivation must not have changed state"
-    );
-
-    registry
-        .transition(TransitionApplication {
-            application: app("app-one"),
-            to: ApplicationLifecycleState::Active,
-            reason: TransitionReason::new("reviewed").unwrap(),
-            approvals: two_approvals(),
-            actor_role: ADMIN,
-            now: UnixSeconds(3_030),
-            reactivation_credential: Some(cred("cred-rotated")),
-            reactivation_rotation_window: None,
-        })
-        .unwrap();
-    assert_eq!(
-        registry.lifecycle_state(&app("app-one")),
-        Some(ApplicationLifecycleState::Active)
-    );
-}
-
-#[test]
 fn an_active_application_resolves_and_reports_its_owning_tenant() {
     let mut registry = registry_with_one_application();
     activate(&mut registry, "app-one", 3_000);
@@ -696,7 +514,6 @@ fn an_active_application_resolves_and_reports_its_owning_tenant() {
         ResolutionOutcome::Resolved(context) => {
             assert_eq!(context.application(), &app("app-one"));
             assert_eq!(context.owning_tenant(), &tenant_id("tenant-one"));
-            assert_eq!(context.credential_epoch(), CredentialEpoch(1));
             assert_eq!(context.quota_ceiling(QuotaClass::Mutation), 100);
         }
         other => panic!("expected Resolved, got {other:?}"),
@@ -745,33 +562,6 @@ fn each_lifecycle_state_resolves_to_its_own_outcome() {
     transition_to(
         &mut registry,
         "app-one",
-        State::Restricted,
-        RecordedApprovals::none(),
-        3_010,
-    )
-    .unwrap();
-    assert!(matches!(
-        resolve(&registry),
-        Ok(ResolutionOutcome::Restricted(_))
-    ));
-    // Suspension revokes the active epoch, so rotate first: the original credential is
-    // still inside its overlap window and keeps answering for the application.
-    registry
-        .credentials
-        .mint(MintRequest {
-            application: app("app-one"),
-            environment: Environment::Production,
-            reference: cred("cred-two"),
-            created_at: UnixSeconds(3_015),
-            expires_at: None,
-            rotation_window: Some(
-                RotationWindow::declare(UnixSeconds(3_015), UnixSeconds(9_000)).unwrap(),
-            ),
-        })
-        .unwrap();
-    transition_to(
-        &mut registry,
-        "app-one",
         State::Suspended,
         RecordedApprovals::none(),
         3_020,
@@ -781,31 +571,8 @@ fn each_lifecycle_state_resolves_to_its_own_outcome() {
         resolve(&registry),
         Ok(ResolutionOutcome::Suspended { .. })
     ));
-    transition_to(
-        &mut registry,
-        "app-one",
-        State::Decommissioning,
-        RecordedApprovals::none(),
-        3_030,
-    )
-    .unwrap();
-    assert!(matches!(
-        resolve(&registry),
-        Ok(ResolutionOutcome::Retiring { .. })
-    ));
-    transition_to(
-        &mut registry,
-        "app-one",
-        State::Tombstoned,
-        RecordedApprovals::none(),
-        3_040,
-    )
-    .unwrap();
-    assert!(matches!(
-        resolve(&registry),
-        Ok(ResolutionOutcome::Tombstoned { .. })
-    ));
 }
+
 #[test]
 fn the_attempt_digest_bytes_are_pinned() {
     // Computed independently: sha256 over each field as a u64 big-endian length then its
@@ -824,7 +591,7 @@ fn an_application_registered_in_one_environment_never_resolves_for_another() {
         .unwrap();
     registry
         .register_application(RegisterApplication {
-            record: record_with("app-staging", "tenant-one", Environment::Staging, None),
+            record: record_with("app-staging", "tenant-one", Environment::Staging),
             attempt: attempt("attempt-1"),
             credential: cred("cred-staging"),
             credential_expires_at: None,
@@ -868,291 +635,100 @@ fn an_unbound_credential_reference_resolves_to_nothing() {
     );
 }
 
+/// Suspension refuses through the lifecycle state. The credential keeps its reference and
+/// expiry, so reactivation makes the same credential serve again and moves no expiry.
 #[test]
-fn a_successor_requires_a_retired_predecessor() {
+fn a_suspended_application_stops_resolving_and_the_same_credential_resolves_after_reactivation() {
     let mut registry = registry_with_one_application();
     activate(&mut registry, "app-one", 3_000);
-
-    let error = registry
-        .register_successor(
-            app("app-one"),
-            RegisterApplication {
-                record: record_with(
-                    "app-successor",
-                    "tenant-one",
-                    Environment::Production,
-                    Some(app("app-one")),
-                ),
-                attempt: attempt("attempt-succ"),
-                credential: cred("cred-successor"),
-                credential_expires_at: None,
-                now: UnixSeconds(5_000),
-                actor_role: ADMIN,
-            },
-        )
-        .unwrap_err();
-    assert!(
-        matches!(
-            error,
-            TenancyError::SuccessorRequiresRetiredPredecessor { state, .. }
-                if state == ApplicationLifecycleState::Active
-        ),
-        "{error:?}"
-    );
-}
-
-#[test]
-fn a_tenant_change_registers_a_successor_under_the_new_tenant_and_leaves_the_old_owner_intact() {
-    let mut registry = registry_with_one_application();
-    registry
-        .register_tenant(tenant("tenant-two", TenantKind::Ordinary), ADMIN)
-        .unwrap();
-    transition_to(
-        &mut registry,
-        "app-one",
-        ApplicationLifecycleState::Decommissioning,
-        RecordedApprovals::none(),
-        3_000,
-    )
-    .unwrap();
-
-    let successor = registry
-        .register_successor(
-            app("app-one"),
-            RegisterApplication {
-                record: record_with(
-                    "app-successor",
-                    "tenant-two",
-                    Environment::Production,
-                    Some(app("app-one")),
-                ),
-                attempt: attempt("attempt-succ"),
-                credential: cred("cred-successor"),
-                credential_expires_at: None,
-                now: UnixSeconds(5_000),
-                actor_role: ADMIN,
-            },
-        )
-        .unwrap();
-
-    assert_eq!(successor, app("app-successor"));
-    assert_eq!(
+    let credential = |registry: &ApplicationRegistry| {
         registry
-            .application(&app("app-successor"))
+            .credentials
+            .credential(&app("app-one"))
+            .cloned()
             .unwrap()
-            .owning_tenant(),
-        &tenant_id("tenant-two")
-    );
-    assert_eq!(
-        registry
-            .application(&app("app-one"))
-            .unwrap()
-            .owning_tenant(),
-        &tenant_id("tenant-one"),
-        "the predecessor's ownership is untouched; it was never moved"
-    );
-}
-
-#[test]
-fn a_successor_may_not_reuse_the_predecessors_identifier() {
-    let mut registry = registry_with_one_application();
-    transition_to(
-        &mut registry,
-        "app-one",
-        ApplicationLifecycleState::Decommissioning,
-        RecordedApprovals::none(),
-        3_000,
-    )
-    .unwrap();
-
-    let error = registry
-        .register_successor(
-            app("app-one"),
-            RegisterApplication {
-                record: record_with(
-                    "app-one",
-                    "tenant-one",
-                    Environment::Production,
-                    Some(app("app-one")),
-                ),
-                attempt: attempt("attempt-succ"),
-                credential: cred("cred-successor"),
-                credential_expires_at: None,
-                now: UnixSeconds(5_000),
-                actor_role: ADMIN,
-            },
-        )
-        .unwrap_err();
-    assert!(
-        matches!(
-            error,
-            TenancyError::SuccessorMustNotReusePredecessorMaterial { what, .. }
-                if what == "identifier"
-        ),
-        "{error:?}"
-    );
-}
-
-#[test]
-fn a_successor_that_does_not_name_its_predecessor_is_refused() {
-    let mut registry = registry_with_one_application();
-    transition_to(
-        &mut registry,
-        "app-one",
-        ApplicationLifecycleState::Decommissioning,
-        RecordedApprovals::none(),
-        3_000,
-    )
-    .unwrap();
-
-    let error = registry
-        .register_successor(
-            app("app-one"),
-            RegisterApplication {
-                record: record_with("app-successor", "tenant-one", Environment::Production, None),
-                attempt: attempt("attempt-succ"),
-                credential: cred("cred-successor"),
-                credential_expires_at: None,
-                now: UnixSeconds(5_000),
-                actor_role: ADMIN,
-            },
-        )
-        .unwrap_err();
-    assert!(
-        matches!(
-            error,
-            TenancyError::SuccessorMustNotReusePredecessorMaterial { what, .. }
-                if what.contains("provenance")
-        ),
-        "{error:?}"
-    );
-}
-
-#[test]
-fn a_successor_may_not_reuse_the_predecessors_credential_reference() {
-    let mut registry = registry_with_one_application();
-    transition_to(
-        &mut registry,
-        "app-one",
-        ApplicationLifecycleState::Decommissioning,
-        RecordedApprovals::none(),
-        3_000,
-    )
-    .unwrap();
-
-    let error = registry
-        .register_successor(
-            app("app-one"),
-            RegisterApplication {
-                record: record_with(
-                    "app-successor",
-                    "tenant-one",
-                    Environment::Production,
-                    Some(app("app-one")),
-                ),
-                attempt: attempt("attempt-succ"),
-                credential: cred("cred-one"),
-                credential_expires_at: None,
-                now: UnixSeconds(5_000),
-                actor_role: ADMIN,
-            },
-        )
-        .unwrap_err();
-    // The succession guard itself must refuse, not the credential ledger downstream. The
-    // earlier version asserted the ledger's error, so it would have passed with the
-    // succession guard deleted — and that guard is what still applies once the predecessor
-    // is tombstoned and its record is gone.
-    assert!(
-        matches!(
-            error,
-            TenancyError::SuccessorMustNotReusePredecessorMaterial { what, .. }
-                if what.contains("credential reference")
-        ),
-        "{error:?}"
-    );
-}
-
-#[test]
-fn suspension_revokes_the_live_credential_so_it_stops_authenticating() {
-    let mut registry = registry_with_one_application();
-    activate(&mut registry, "app-one", 3_000);
-    assert!(matches!(
+    };
+    let resolve = |registry: &ApplicationRegistry| {
         registry
             .resolve_application(
                 &cred("cred-one"),
                 Environment::Production,
-                UnixSeconds(4_000)
+                UnixSeconds(4_000),
             )
-            .unwrap(),
-        ResolutionOutcome::Resolved(_)
-    ));
+            .unwrap()
+    };
+    let before = credential(&registry);
+    assert!(matches!(resolve(&registry), ResolutionOutcome::Resolved(_)));
 
-    transition_to(
-        &mut registry,
-        "app-one",
-        ApplicationLifecycleState::Suspended,
-        RecordedApprovals::none(),
-        3_010,
-    )
-    .unwrap();
-
-    let error = registry
-        .resolve_application(
-            &cred("cred-one"),
-            Environment::Production,
-            UnixSeconds(4_000),
-        )
-        .unwrap_err();
-    assert!(
-        matches!(error, TenancyError::NoActiveCredential { .. }),
-        "a suspended application's credential must stop authenticating: {error:?}"
-    );
+    for (to, at) in [
+        (ApplicationLifecycleState::Suspended, 3_010),
+        (ApplicationLifecycleState::Active, 3_020),
+        (ApplicationLifecycleState::Suspended, 3_030),
+    ] {
+        transition_to(&mut registry, "app-one", to, RecordedApprovals::none(), at).unwrap();
+        let registry = reload(&registry).unwrap();
+        assert_eq!(credential(&registry), before, "{to}");
+        match resolve(&registry) {
+            ResolutionOutcome::Resolved(_) => assert_eq!(to, ApplicationLifecycleState::Active),
+            ResolutionOutcome::Suspended { application } => {
+                assert_eq!(to, ApplicationLifecycleState::Suspended);
+                assert_eq!(application, app("app-one"));
+            }
+            other => panic!("{to}: {other:?}"),
+        }
+    }
 }
 
+/// A suspended application can be renewed before its access ends, and stays suspended. An
+/// application that was never active, or whose access has ended, cannot.
 #[test]
-fn a_credential_revoked_by_suspension_never_authenticates_again_after_reactivation() {
-    let mut registry = registry_with_one_application();
-    activate(&mut registry, "app-one", 3_000);
-    transition_to(
-        &mut registry,
-        "app-one",
-        ApplicationLifecycleState::Suspended,
-        RecordedApprovals::none(),
-        3_010,
-    )
-    .unwrap();
+fn a_suspended_application_is_renewed_before_its_access_ends_and_stays_suspended() {
+    let mut registry = registry_after_genesis();
     registry
-        .transition(TransitionApplication {
-            application: app("app-one"),
-            to: ApplicationLifecycleState::Active,
-            reason: TransitionReason::new("reviewed").unwrap(),
-            approvals: two_approvals(),
-            actor_role: ADMIN,
-            now: UnixSeconds(3_030),
-            reactivation_credential: Some(cred("cred-rotated")),
-            reactivation_rotation_window: None,
+        .register_tenant(tenant("tenant-one", TenantKind::Ordinary), ADMIN)
+        .unwrap();
+    registry
+        .register_application(RegisterApplication {
+            credential_expires_at: Some(UnixSeconds(5_000)),
+            ..registration("app-one", "tenant-one", "cred-one", "attempt-1")
         })
         .unwrap();
+    let renew = |registry: &mut ApplicationRegistry, now: u64, until: u64| {
+        registry.renew_credential(&app("app-one"), UnixSeconds(now), UnixSeconds(until))
+    };
+    assert!(matches!(
+        renew(&mut registry, 2_000, 9_000),
+        Err(TenancyError::CredentialExpiryInvalid { .. })
+    ));
+    activate(&mut registry, "app-one", 3_000);
+    transition_to(
+        &mut registry,
+        "app-one",
+        ApplicationLifecycleState::Suspended,
+        RecordedApprovals::none(),
+        3_010,
+    )
+    .unwrap();
 
-    assert!(
-        registry
-            .resolve_application(
-                &cred("cred-one"),
-                Environment::Production,
-                UnixSeconds(4_000)
-            )
-            .is_err(),
-        "the pre-suspension credential is revoked, and revocation is final"
+    renew(&mut registry, 4_000, 9_000).unwrap();
+    let mut registry = reload(&registry).unwrap();
+    assert_eq!(
+        registry.credential_expiry(&app("app-one")),
+        Some(UnixSeconds(9_000))
     );
     assert!(matches!(
         registry
             .resolve_application(
-                &cred("cred-rotated"),
+                &cred("cred-one"),
                 Environment::Production,
-                UnixSeconds(4_000)
+                UnixSeconds(6_000)
             )
             .unwrap(),
-        ResolutionOutcome::Resolved(_)
+        ResolutionOutcome::Suspended { .. }
+    ));
+    assert!(matches!(
+        renew(&mut registry, 9_001, 20_000),
+        Err(TenancyError::NoActiveCredential { .. })
     ));
 }
 
@@ -1179,8 +755,7 @@ fn transitioning_an_unknown_application_refuses() {
 // [`ApplicationRegistry::take_changes_with_base`]) and a restart loads them through
 // [`RegistryLoader`]. Round trips below go through those. The forgery tests edit the
 // registry's serialized whole-state document instead of individual rows, so a forgery can
-// reach any collection, including the credential bindings the loader derives; the edited
-// document then runs through [`ApplicationRegistry::validated`], the cross-record checks the
+// reach any collection; the edited document then runs through [`ApplicationRegistry::validated`], the cross-record checks the
 // loader's `finish` runs.
 
 /// The registry's serialized whole-state document, decoded only by these tests.
@@ -1190,12 +765,9 @@ struct RegistryDocument {
     tenants: BTreeMap<TenantId, TenantRecord>,
     applications: BTreeMap<ApplicationId, ApplicationRecord>,
     histories: BTreeMap<ApplicationId, LifecycleHistory>,
-    credentials: CredentialLedger,
-    tombstones: BTreeSet<ApplicationId>,
+    credentials: BTreeMap<ApplicationId, ApplicationCredential>,
     attempts: BTreeMap<AttemptId, String>,
-    tombstoned_tenant: BTreeMap<ApplicationId, TenantId>,
     singleton_owner: BTreeMap<TenantId, ApplicationId>,
-    singleton_ever_owned: BTreeMap<TenantId, ApplicationId>,
     genesis: GenesisRegistryState,
 }
 
@@ -1213,11 +785,8 @@ fn restore_document(document: &serde_json::Value) -> Result<ApplicationRegistry,
         applications,
         histories,
         credentials,
-        tombstones,
         attempts,
-        tombstoned_tenant,
         singleton_owner,
-        singleton_ever_owned,
         genesis,
     } = serde_json::from_value(document.clone()).map_err(|error| {
         TenancyError::RestoreRevalidationFailed {
@@ -1228,12 +797,9 @@ fn restore_document(document: &serde_json::Value) -> Result<ApplicationRegistry,
         tenants: cow_map(tenants),
         applications: cow_map(applications),
         histories: cow_map(histories),
-        credentials,
-        tombstones: cow_set(tombstones),
+        credentials: CredentialLedger::from_credentials(cow_map(credentials))?,
         attempts: cow_map(attempts),
         singleton_owner: cow_map(singleton_owner),
-        singleton_ever_owned: cow_map(singleton_ever_owned),
-        tombstoned_tenant: cow_map(tombstoned_tenant),
         genesis,
     })
 }
@@ -1249,41 +815,38 @@ fn reload(registry: &ApplicationRegistry) -> Result<ApplicationRegistry, Tenancy
     loader.finish()
 }
 
-/// The headline guarantee the readiness row needs: a tombstone is not a runtime convenience.
+/// An identifier stays taken after a restart, by its own tenant and by any other.
 #[test]
-fn tombstones_survive_restore_and_a_restored_registry_still_refuses_to_reassign_them() {
+fn a_restored_registry_still_refuses_to_register_an_identifier_again() {
     let mut registry = registry_with_one_application();
-    transition_to(
-        &mut registry,
-        "app-one",
-        ApplicationLifecycleState::Decommissioning,
-        RecordedApprovals::none(),
-        3_000,
-    )
-    .unwrap();
-    transition_to(
-        &mut registry,
-        "app-one",
-        ApplicationLifecycleState::Tombstoned,
-        RecordedApprovals::none(),
-        3_001,
-    )
-    .unwrap();
-
+    registry
+        .register_tenant(tenant("tenant-two", TenantKind::Ordinary), ADMIN)
+        .unwrap();
     let mut restored = reload(&registry).unwrap();
 
-    assert!(restored.is_reserved(&app("app-one")));
-    let error = restored
+    let again = restored
         .register_application(registration(
             "app-one",
             "tenant-one",
-            "cred-fresh",
-            "attempt-after-restore",
+            "cred-two",
+            "attempt-2",
         ))
         .unwrap_err();
     assert!(
-        matches!(error, TenancyError::IdentifierReserved { .. }),
-        "a restored tombstone must still reserve its identifier: {error:?}"
+        matches!(again, TenancyError::ApplicationAlreadyExists { .. }),
+        "{again:?}"
+    );
+    let moved = restored
+        .register_application(registration(
+            "app-one",
+            "tenant-two",
+            "cred-two",
+            "attempt-2",
+        ))
+        .unwrap_err();
+    assert!(
+        matches!(moved, TenancyError::ApplicationTenantImmutable { .. }),
+        "{moved:?}"
     );
 }
 
@@ -1350,56 +913,26 @@ fn a_correctly_signed_snapshot_whose_application_names_an_absent_tenant_refuses(
     );
 }
 
-/// A map key that disagrees with the record it holds is the immutable-owner rule undone:
-/// two keys can then name one application under two different tenants.
-/// A forged former owner restores and then defeats the same-tenant successor check, which
-/// reads exactly this map. Checking only that the key is present was not enough.
+/// Registration binds the credential with the application, so an application without one is not
+/// reachable.
 #[test]
-fn a_correctly_signed_snapshot_with_a_forged_former_tenant_refuses() {
-    let mut registry = registry_with_one_application();
-    for (to, at) in [
-        (ApplicationLifecycleState::Decommissioning, 3_000),
-        (ApplicationLifecycleState::Tombstoned, 3_001),
-    ] {
-        transition_to(&mut registry, "app-one", to, RecordedApprovals::none(), at).unwrap();
-    }
-
-    let mut document = committed_document(&registry);
-    document["tombstoned_tenant"]["app-one"] = serde_json::json!("tenant-invented");
-
-    let error = restore_document(&document).unwrap_err();
-    assert!(
-        matches!(
-            error,
-            TenancyError::RestoreRevalidationFailed { ref detail }
-                if detail.contains("does not hold")
-        ),
-        "{error:?}"
-    );
-}
-
-/// A serving application with every epoch revoked is not reachable: only suspension
-/// revokes, and suspension is not a serving state.
-#[test]
-fn a_correctly_signed_snapshot_with_a_serving_application_and_no_active_credential_refuses() {
+fn a_correctly_signed_snapshot_with_an_application_without_a_credential_refuses() {
     let mut registry = registry_with_one_application();
     activate(&mut registry, "app-one", 3_000);
 
     let mut document = committed_document(&registry);
-    for epoch in document["credentials"]["epochs"]["app-one"]
+    document["credentials"]
         .as_object_mut()
-        .into_iter()
-        .flat_map(|epochs| epochs.values_mut())
-    {
-        epoch["state"] = serde_json::json!("revoked");
-    }
+        .unwrap()
+        .remove("app-one")
+        .unwrap();
 
     let error = restore_document(&document).unwrap_err();
     assert!(
         matches!(
             error,
             TenancyError::RestoreRevalidationFailed { ref detail }
-                if detail.contains("no active credential")
+                if detail.contains("holds no credential")
         ),
         "{error:?}"
     );
@@ -1444,24 +977,6 @@ fn a_correctly_signed_snapshot_whose_map_key_disagrees_with_its_record_refuses()
 }
 
 #[test]
-fn a_correctly_signed_snapshot_listing_one_application_as_both_live_and_tombstoned_refuses() {
-    let registry = registry_with_one_application();
-
-    let mut document = committed_document(&registry);
-    document["tombstones"] = serde_json::json!(["app-one"]);
-
-    let error = restore_document(&document).unwrap_err();
-    assert!(
-        matches!(
-            error,
-            TenancyError::RestoreRevalidationFailed { ref detail }
-                if detail.contains("both live and tombstoned")
-        ),
-        "{error:?}"
-    );
-}
-
-#[test]
 fn a_correctly_signed_snapshot_whose_singleton_tenant_owns_two_applications_refuses() {
     let mut registry = registry_after_genesis();
     registry
@@ -1491,6 +1006,10 @@ fn a_correctly_signed_snapshot_whose_singleton_tenant_owns_two_applications_refu
         transition["application"] = serde_json::json!("app-second");
     }
     document["histories"]["app-second"] = history;
+    let mut credential = document["credentials"]["app-solo"].clone();
+    credential["application"] = serde_json::json!("app-second");
+    credential["reference"] = serde_json::json!("cred-second");
+    document["credentials"]["app-second"] = credential;
 
     let error = restore_document(&document).unwrap_err();
     assert!(
@@ -1503,12 +1022,10 @@ fn a_correctly_signed_snapshot_whose_singleton_tenant_owns_two_applications_refu
     );
 }
 
-/// The lifetime shape: a document claiming a singleton tenant held one application while
-/// it owns a different one describes two applications over one lifetime — unreachable
-/// through registration, which refuses a second application for a tenant that ever held
-/// one. Restore refuses it.
+/// A document whose singleton ownership names an application other than the one the tenant owns
+/// is unreachable through registration. Restore refuses it.
 #[test]
-fn a_correctly_signed_snapshot_claiming_a_singleton_tenant_held_two_applications_refuses() {
+fn a_correctly_signed_snapshot_naming_another_owner_for_a_singleton_tenant_refuses() {
     let mut registry = registry_after_genesis();
     registry
         .register_tenant(
@@ -1527,24 +1044,22 @@ fn a_correctly_signed_snapshot_claiming_a_singleton_tenant_held_two_applications
 
     let mut document = committed_document(&registry);
 
-    // The tenant owns app-solo now; claim it ALSO held a different application earlier.
-    document["singleton_ever_owned"] = serde_json::json!({ "tenant-solo": "app-other" });
+    document["singleton_owner"] = serde_json::json!({ "tenant-solo": "app-other" });
 
     let error = restore_document(&document).unwrap_err();
     assert!(
         matches!(
             error,
             TenancyError::RestoreRevalidationFailed { ref detail }
-                if detail.contains("two applications over one lifetime")
+                if detail.contains("disagrees with the applications it owns")
         ),
         "{error:?}"
     );
 }
 
-/// A stored singleton row must carry its lifetime record. (The sealed snapshot this test
-/// used to forge is gone; the lifetime record now lives in the singleton row.)
+/// A stored singleton row must name the application the tenant owns.
 #[test]
-fn a_snapshot_without_the_singleton_lifetime_field_refuses() {
+fn a_singleton_row_without_its_owner_refuses() {
     let mut registry = registry_after_genesis();
     registry
         .register_tenant(
@@ -1568,7 +1083,7 @@ fn a_snapshot_without_the_singleton_lifetime_field_refuses() {
         .unwrap();
     let mut value: serde_json::Value =
         serde_json::from_slice(singleton.value.as_deref().unwrap()).unwrap();
-    value.as_object_mut().unwrap().remove("ever_owned").unwrap();
+    value.as_object_mut().unwrap().remove("owner").unwrap();
     singleton.value = Some(serde_json::to_vec(&value).unwrap());
     let mut loader = RegistryLoader::new();
     let refused = rows.iter().try_for_each(|row| loader.accept(row));
@@ -1576,204 +1091,10 @@ fn a_snapshot_without_the_singleton_lifetime_field_refuses() {
         matches!(
             refused,
             Err(TenancyError::RestoreRevalidationFailed { ref detail })
-                if detail.contains("ever_owned")
+                if detail.contains("owner")
         ),
         "{refused:?}"
     );
-}
-
-// -- refused commands must plant nothing ---------------------------------------
-
-/// A suspended application, ready for a reactivation attempt.
-fn suspended_registry() -> ApplicationRegistry {
-    let mut registry = registry_with_one_application();
-    activate(&mut registry, "app-one", 3_000);
-    transition_to(
-        &mut registry,
-        "app-one",
-        ApplicationLifecycleState::Suspended,
-        RecordedApprovals::none(),
-        3_010,
-    )
-    .unwrap();
-    registry
-}
-
-fn reactivate(
-    registry: &mut ApplicationRegistry,
-    role: RegistryRole,
-    approvals: RecordedApprovals,
-    credential: &str,
-    at: u64,
-) -> Result<(), TenancyError> {
-    registry.transition(TransitionApplication {
-        application: app("app-one"),
-        to: ApplicationLifecycleState::Active,
-        reason: TransitionReason::new("reviewed").unwrap(),
-        approvals,
-        actor_role: role,
-        now: UnixSeconds(at),
-        reactivation_credential: Some(cred(credential)),
-        reactivation_rotation_window: None,
-    })
-}
-
-/// The reported attack, through the ordinary typed path: an administrator whose approvals
-/// are insufficient. No role forgery is needed to reach it.
-#[test]
-fn a_reactivation_refused_for_missing_approvals_plants_no_credential() {
-    let mut registry = suspended_registry();
-
-    let error = reactivate(
-        &mut registry,
-        ADMIN,
-        RecordedApprovals::none(),
-        "cred-planted",
-        3_020,
-    )
-    .unwrap_err();
-    assert!(
-        matches!(error, TenancyError::TransitionRequiresApprovals { .. }),
-        "{error:?}"
-    );
-
-    // The refused attempt must have minted nothing. If it had, a later legitimate
-    // reactivation would rotate the planted reference out through a window in which it
-    // authenticates.
-    assert!(
-        registry
-            .resolve_application(
-                &cred("cred-planted"),
-                Environment::Production,
-                UnixSeconds(4_000)
-            )
-            .is_err(),
-        "a refused reactivation must leave no credential behind"
-    );
-}
-
-#[test]
-fn a_reactivation_refused_for_an_incompetent_role_plants_no_credential() {
-    let mut registry = suspended_registry();
-
-    let error = reactivate(
-        &mut registry,
-        RegistryRole::Payer,
-        two_approvals(),
-        "cred-planted",
-        3_020,
-    )
-    .unwrap_err();
-    assert!(
-        matches!(error, TenancyError::RoleNotCompetent { .. }),
-        "{error:?}"
-    );
-    assert!(
-        registry
-            .resolve_application(
-                &cred("cred-planted"),
-                Environment::Production,
-                UnixSeconds(4_000)
-            )
-            .is_err()
-    );
-}
-
-/// The end-to-end shape of the original attack: plant, then let a legitimate reactivation
-/// detonate it. With the mint gated, the planted reference never exists to be rotated out.
-#[test]
-fn a_credential_from_a_refused_reactivation_never_becomes_usable_later() {
-    let mut registry = suspended_registry();
-    let _ = reactivate(
-        &mut registry,
-        ADMIN,
-        RecordedApprovals::none(),
-        "cred-planted",
-        3_020,
-    );
-
-    // A legitimate reactivation now happens.
-    reactivate(
-        &mut registry,
-        ADMIN,
-        two_approvals(),
-        "cred-legitimate",
-        3_030,
-    )
-    .unwrap();
-    assert_eq!(
-        registry.lifecycle_state(&app("app-one")),
-        Some(ApplicationLifecycleState::Active)
-    );
-
-    // The legitimate credential works; the planted one was never minted.
-    assert!(matches!(
-        registry
-            .resolve_application(
-                &cred("cred-legitimate"),
-                Environment::Production,
-                UnixSeconds(4_000)
-            )
-            .unwrap(),
-        ResolutionOutcome::Resolved(_)
-    ));
-    assert!(
-        registry
-            .resolve_application(
-                &cred("cred-planted"),
-                Environment::Production,
-                UnixSeconds(4_000)
-            )
-            .is_err(),
-        "the planted reference must not authenticate during the rotation window"
-    );
-}
-
-/// Tombstoning a singleton tenant's application used to leave its ownership entry behind,
-/// producing a signed snapshot the registry's own restore refuses.
-#[test]
-fn tombstoning_a_singleton_tenants_application_leaves_a_restorable_snapshot() {
-    let mut registry = registry_after_genesis();
-    registry
-        .register_tenant(
-            tenant("tenant-solo", TenantKind::SystemCreatedSingleton),
-            ADMIN,
-        )
-        .unwrap();
-    registry
-        .register_application(registration(
-            "app-solo",
-            "tenant-solo",
-            "cred-solo",
-            "attempt-1",
-        ))
-        .unwrap();
-
-    for (to, at) in [
-        (ApplicationLifecycleState::Decommissioning, 3_000),
-        (ApplicationLifecycleState::Tombstoned, 3_001),
-    ] {
-        registry
-            .transition(TransitionApplication {
-                application: app("app-solo"),
-                to,
-                reason: TransitionReason::new("routine").unwrap(),
-                approvals: RecordedApprovals::none(),
-                actor_role: ADMIN,
-                now: UnixSeconds(at),
-                reactivation_credential: None,
-                reactivation_rotation_window: None,
-            })
-            .unwrap();
-    }
-
-    let restored = reload(&registry);
-    assert!(
-        restored.is_ok(),
-        "the registry must not commit rows it cannot load: {:?}",
-        restored.err()
-    );
-    assert!(restored.unwrap().is_reserved(&app("app-solo")));
 }
 
 /// Every state an application can legally reach, committed to rows and loaded at each step.
@@ -1794,25 +1115,14 @@ fn every_reachable_lifecycle_state_seals_into_a_restorable_snapshot() {
         ),
         (ApplicationLifecycleState::Active, two_approvals(), 3_001),
         (
-            ApplicationLifecycleState::Restricted,
-            RecordedApprovals::none(),
-            3_002,
-        ),
-        (ApplicationLifecycleState::Active, two_approvals(), 3_003),
-        (
             ApplicationLifecycleState::Suspended,
             RecordedApprovals::none(),
             3_004,
         ),
         (
-            ApplicationLifecycleState::Decommissioning,
+            ApplicationLifecycleState::Active,
             RecordedApprovals::none(),
-            3_006,
-        ),
-        (
-            ApplicationLifecycleState::Tombstoned,
-            RecordedApprovals::none(),
-            3_007,
+            3_005,
         ),
     ];
 
@@ -1834,75 +1144,6 @@ fn every_reachable_lifecycle_state_seals_into_a_restorable_snapshot() {
             "state {to} did not survive the round trip"
         );
     }
-}
-
-/// The same-tenant check used to read the predecessor's live record, so tombstoning — the
-/// exact stage the credential check was moved to survive — silently switched it off.
-#[test]
-fn a_same_tenant_succession_is_refused_even_after_the_predecessor_is_tombstoned() {
-    let mut registry = registry_with_one_application();
-    for (to, at) in [
-        (ApplicationLifecycleState::Decommissioning, 3_000),
-        (ApplicationLifecycleState::Tombstoned, 3_001),
-    ] {
-        transition_to(&mut registry, "app-one", to, RecordedApprovals::none(), at).unwrap();
-    }
-    assert!(
-        registry.application(&app("app-one")).is_none(),
-        "record is gone"
-    );
-
-    let error = registry
-        .register_successor(
-            app("app-one"),
-            RegisterApplication {
-                record: record_with(
-                    "app-successor",
-                    "tenant-one",
-                    Environment::Production,
-                    Some(app("app-one")),
-                ),
-                attempt: attempt("attempt-succ"),
-                credential: cred("cred-successor"),
-                credential_expires_at: None,
-                now: UnixSeconds(5_000),
-                actor_role: ADMIN,
-            },
-        )
-        .unwrap_err();
-    assert!(
-        matches!(
-            error,
-            TenancyError::SuccessorMustNotReusePredecessorMaterial { what, .. }
-                if what.contains("owning tenant")
-        ),
-        "{error:?}"
-    );
-}
-
-/// Succession has checks; ordinary registration must not be a way around them.
-#[test]
-fn ordinary_registration_refuses_a_record_carrying_a_provenance_link() {
-    let mut registry = registry_with_one_application();
-    let mut request = registration("app-two", "tenant-one", "cred-two", "attempt-2");
-    request.record = record_with(
-        "app-two",
-        "tenant-one",
-        Environment::Production,
-        Some(app("app-one")),
-    );
-
-    let error = registry.register_application(request).unwrap_err();
-    assert!(
-        matches!(
-            error,
-            TenancyError::RecordMalformed {
-                field: "predecessor",
-                ..
-            }
-        ),
-        "a caller must not claim provenance while skipping succession: {error:?}"
-    );
 }
 
 #[test]
@@ -1931,12 +1172,7 @@ fn registering_a_duplicate_tenant_refuses() {
 // message claims. Error variants are error-message contracts and are proved by the ordinary
 // tests above, not here.
 
-/// The same attack after a suspension, which revokes the live credential.
-///
-/// The unsuspended probe below is refused by the credential ledger even with both
-/// ownership guards gone, which made those guards look individually redundant. They are
-/// not: revoke the credential first and the ledger has nothing to object to, so the two
-/// guards are all that stand between the identifier and a new owner.
+/// The same attack while the application is suspended.
 #[test]
 fn probe_a_move_attempt_after_suspension_leaves_the_original_tenant() {
     let mut registry = registry_with_one_application();
@@ -1997,159 +1233,8 @@ fn probe_a_move_attempt_leaves_the_application_with_its_original_tenant() {
     );
 }
 
-/// The lifecycle detour through Suspended is load-bearing: suspension revokes the old
-/// credential epoch, so the re-registration's mint has no active epoch to stumble over and
-/// only the tombstone reservation stands between the identifier and reassignment.
-#[test]
-fn probe_a_reregistration_attempt_leaves_a_tombstoned_identifier_unassigned() {
-    let mut registry = registry_with_one_application();
-    activate(&mut registry, "app-one", 3_000);
-    for (to, at) in [
-        (ApplicationLifecycleState::Suspended, 3_010),
-        (ApplicationLifecycleState::Decommissioning, 3_020),
-        (ApplicationLifecycleState::Tombstoned, 3_021),
-    ] {
-        transition_to(&mut registry, "app-one", to, RecordedApprovals::none(), at).unwrap();
-    }
-
-    let _ = registry.register_application(registration(
-        "app-one",
-        "tenant-one",
-        "cred-fresh",
-        "attempt-9",
-    ));
-
-    assert!(
-        registry.application(&app("app-one")).is_none(),
-        "a tombstoned identifier must hold no record"
-    );
-    assert!(registry.is_reserved(&app("app-one")));
-}
-
-#[test]
-fn probe_a_presuspension_credential_never_serves_again() {
-    let mut registry = registry_with_one_application();
-    activate(&mut registry, "app-one", 3_000);
-    transition_to(
-        &mut registry,
-        "app-one",
-        ApplicationLifecycleState::Suspended,
-        RecordedApprovals::none(),
-        3_010,
-    )
-    .unwrap();
-
-    // The attack: a reactivation that declares a rotation window. If suspension had not
-    // revoked the old epoch, the mint would rotate it out and it would keep serving
-    // through the window.
-    let _ = registry.transition(TransitionApplication {
-        application: app("app-one"),
-        to: ApplicationLifecycleState::Active,
-        reason: TransitionReason::new("reviewed").unwrap(),
-        approvals: two_approvals(),
-        actor_role: ADMIN,
-        now: UnixSeconds(3_030),
-        reactivation_credential: Some(cred("cred-rotated")),
-        reactivation_rotation_window: Some(
-            crate::credential::RotationWindow::declare(UnixSeconds(3_000), UnixSeconds(4_000))
-                .unwrap(),
-        ),
-    });
-
-    assert!(
-        !matches!(
-            registry.resolve_application(
-                &cred("cred-one"),
-                Environment::Production,
-                UnixSeconds(3_040)
-            ),
-            Ok(ResolutionOutcome::Resolved(_) | ResolutionOutcome::Restricted(_))
-        ),
-        "the pre-suspension credential must never serve traffic again"
-    );
-}
-
-#[test]
-fn probe_a_tombstoned_predecessor_gets_no_same_tenant_successor() {
-    let mut registry = registry_with_one_application();
-    for (to, at) in [
-        (ApplicationLifecycleState::Decommissioning, 3_000),
-        (ApplicationLifecycleState::Tombstoned, 3_001),
-    ] {
-        transition_to(&mut registry, "app-one", to, RecordedApprovals::none(), at).unwrap();
-    }
-
-    let _ = registry.register_successor(
-        app("app-one"),
-        RegisterApplication {
-            record: record_with(
-                "app-successor",
-                "tenant-one",
-                Environment::Production,
-                Some(app("app-one")),
-            ),
-            attempt: attempt("attempt-succ"),
-            credential: cred("cred-successor"),
-            credential_expires_at: None,
-            now: UnixSeconds(5_000),
-            actor_role: ADMIN,
-        },
-    );
-
-    assert!(
-        registry.application(&app("app-successor")).is_none(),
-        "a successor under the predecessor's own tenant must not exist"
-    );
-}
-
-#[test]
-fn probe_ordinary_registration_installs_no_record_with_a_provenance_link() {
-    let mut registry = registry_with_one_application();
-    let mut request = registration("app-two", "tenant-one", "cred-two", "attempt-2");
-    request.record = record_with(
-        "app-two",
-        "tenant-one",
-        Environment::Production,
-        Some(app("app-one")),
-    );
-
-    let _ = registry.register_application(request);
-
-    assert!(
-        registry.application(&app("app-two")).is_none(),
-        "a record carrying an unvalidated provenance link must not be installed"
-    );
-}
-
-#[test]
-fn probe_a_refused_reactivation_binds_no_credential_reference() {
-    let mut registry = suspended_registry();
-
-    let _ = reactivate(
-        &mut registry,
-        ADMIN,
-        RecordedApprovals::none(),
-        "cred-planted",
-        3_020,
-    );
-
-    assert_eq!(
-        registry.lifecycle_state(&app("app-one")),
-        Some(ApplicationLifecycleState::Suspended),
-        "the refused reactivation must not have changed state"
-    );
-    // Direct ledger state — the same fact `resolve_application` would walk to — rather than
-    // the resolution call's outcome: the planted reference must be bound to nothing.
-    assert!(
-        registry
-            .credentials
-            .binding(&cred("cred-planted"))
-            .is_none(),
-        "the planted reference must be bound to nothing"
-    );
-}
 /// Everything except the record's own `application` field is aliased consistently — the
-/// history, the credential epochs, the reference bindings — so the record/key disagreement
+/// history and the credential — so the record/key disagreement
 /// is the ONLY defect, and the guard that compares them is the only line that can refuse.
 ///
 /// Absence probe: the forbidden state's absence IS "no registry exists", read from the
@@ -2175,28 +1260,13 @@ fn probe_a_snapshot_with_a_disagreeing_map_key_never_becomes_a_registry() {
         .unwrap()
         .remove("app-one");
     document["histories"]["app-alias"] = history;
-    let mut epochs = document["credentials"]["epochs"]["app-one"].clone();
-    for epoch in epochs
-        .as_object_mut()
-        .into_iter()
-        .flat_map(|map| map.values_mut())
-    {
-        epoch["application"] = serde_json::json!("app-alias");
-    }
-    document["credentials"]["epochs"]
+    let mut credential = document["credentials"]
         .as_object_mut()
         .unwrap()
-        .remove("app-one");
-    document["credentials"]["epochs"]["app-alias"] = epochs;
-    for binding in document["credentials"]["bindings"]
-        .as_object_mut()
-        .into_iter()
-        .flat_map(|map| map.values_mut())
-    {
-        if binding["application"] == serde_json::json!("app-one") {
-            binding["application"] = serde_json::json!("app-alias");
-        }
-    }
+        .remove("app-one")
+        .unwrap();
+    credential["application"] = serde_json::json!("app-alias");
+    document["credentials"]["app-alias"] = credential;
 
     assert!(
         restore_document(&document).is_err(),
@@ -2207,57 +1277,34 @@ fn probe_a_snapshot_with_a_disagreeing_map_key_never_becomes_a_registry() {
 /// Absence probe: the forbidden state's absence IS "no registry exists", read from the
 /// call's outcome; which error refused is never read.
 #[test]
-fn probe_a_snapshot_with_a_forged_former_tenant_never_becomes_a_registry() {
-    let mut registry = registry_with_one_application();
-    for (to, at) in [
-        (ApplicationLifecycleState::Decommissioning, 3_000),
-        (ApplicationLifecycleState::Tombstoned, 3_001),
-    ] {
-        transition_to(&mut registry, "app-one", to, RecordedApprovals::none(), at).unwrap();
-    }
-
-    let mut document = committed_document(&registry);
-    document["tombstoned_tenant"]["app-one"] = serde_json::json!("tenant-invented");
-
-    assert!(
-        restore_document(&document).is_err(),
-        "a snapshot recording a former tenant it does not hold must not become a registry"
-    );
-}
-
-/// Absence probe: the forbidden state's absence IS "no registry exists", read from the
-/// call's outcome; which error refused is never read.
-#[test]
-fn probe_a_snapshot_with_a_serving_app_and_no_active_credential_never_becomes_a_registry() {
+fn probe_a_snapshot_with_an_application_without_a_credential_never_becomes_a_registry() {
     let mut registry = registry_with_one_application();
     activate(&mut registry, "app-one", 3_000);
 
     let mut document = committed_document(&registry);
-    for epoch in document["credentials"]["epochs"]["app-one"]
+    document["credentials"]
         .as_object_mut()
-        .into_iter()
-        .flat_map(|epochs| epochs.values_mut())
-    {
-        epoch["state"] = serde_json::json!("revoked");
-    }
+        .unwrap()
+        .remove("app-one")
+        .unwrap();
 
     assert!(
         restore_document(&document).is_err(),
-        "a serving application with no active credential must not restore"
+        "an application without a credential must not restore"
     );
 }
 
 /// The singleton "exactly one application" bound, attacked on all three enforcement
 /// points in one probe.
 ///
-/// Upper bound, over the tenant's lifetime: tombstone the singleton's application and
+/// Upper bound, over the tenant's lifetime: suspend the singleton's application and
 /// attempt a second registration under it. The registry must still hold exactly the
-/// original application — resolvable, as tombstoned — and no record for the second.
+/// original application — resolvable, as suspended — and no record for the second.
 ///
 /// Restart bound, the same upper bound across the persistence boundary: commit the
-/// tombstoned state to rows, load a fresh registry from them, and attempt the
+/// suspended state to rows, load a fresh registry from them, and attempt the
 /// second registration AGAIN against the restored registry. The refusal must come from
-/// the persisted lifetime record, not from anything still in memory: the restored
+/// the persisted ownership row, not from anything still in memory: the restored
 /// registry must hold no second application and still resolve exactly the original.
 ///
 /// Lower bound, at the persistence boundary: a singleton tenant that never received its
@@ -2281,12 +1328,15 @@ fn probe_singleton_tenants_get_exactly_one_application_over_their_lifetime() {
             "attempt-1",
         ))
         .unwrap();
-    for (to, at) in [
-        (ApplicationLifecycleState::Decommissioning, 3_000),
-        (ApplicationLifecycleState::Tombstoned, 3_001),
-    ] {
-        transition_to(&mut registry, "app-solo", to, RecordedApprovals::none(), at).unwrap();
-    }
+    activate(&mut registry, "app-solo", 3_000);
+    transition_to(
+        &mut registry,
+        "app-solo",
+        ApplicationLifecycleState::Suspended,
+        RecordedApprovals::none(),
+        3_010,
+    )
+    .unwrap();
 
     // Attack the upper bound: a second application over the tenant's lifetime. Its
     // outcome is ignored; only the state afterwards matters.
@@ -2308,13 +1358,13 @@ fn probe_singleton_tenants_get_exactly_one_application_over_their_lifetime() {
                 Environment::Production,
                 UnixSeconds(4_000)
             ),
-            Ok(ResolutionOutcome::Tombstoned { application })
+            Ok(ResolutionOutcome::Suspended { application })
                 if application == app("app-solo")
         ),
         "the registry must still resolve exactly the original application"
     );
 
-    // Attack the restart bound: the lifetime record must outlive commit/load. Load a fresh
+    // Attack the restart bound: the ownership must outlive commit/load. Load a fresh
     // registry from the committed rows and repeat the attack against it; only the
     // persisted record can refuse there, because nothing else carried over.
     let mut restarted = reload(&registry).unwrap();
@@ -2336,7 +1386,7 @@ fn probe_singleton_tenants_get_exactly_one_application_over_their_lifetime() {
                 Environment::Production,
                 UnixSeconds(4_000)
             ),
-            Ok(ResolutionOutcome::Tombstoned { application })
+            Ok(ResolutionOutcome::Suspended { application })
                 if application == app("app-solo")
         ),
         "the restarted registry must still resolve exactly the original application"
@@ -2364,8 +1414,8 @@ fn restore_error_detail(error: TenancyError) -> String {
     }
 }
 
-/// Commit vs load mismatch: a singleton tenant with no live owner and no lifetime
-/// entry is legal in memory but cannot be committed. The loader must refuse the same state
+/// Commit vs load mismatch: a singleton tenant with no application
+/// is legal in memory but cannot be committed. The loader must refuse the same state
 /// when it arrives as stored rows: a tenant row for the singleton and no singleton row.
 #[test]
 fn remediation_idten_05_restore_refuses_unfulfilled_singleton() {
@@ -2398,259 +1448,31 @@ fn remediation_idten_05_restore_refuses_unfulfilled_singleton() {
 }
 
 #[test]
-fn remediation_idten_05_restore_refuses_self_or_same_tenant_successor() {
-    let mut self_named = registry_with_one_application();
-    transition_to(
-        &mut self_named,
-        "app-one",
-        ApplicationLifecycleState::Decommissioning,
-        RecordedApprovals::none(),
-        3_000,
-    )
-    .unwrap();
-    let mut document = committed_document(&self_named);
-    document["applications"]["app-one"]["predecessor"] = serde_json::json!("app-one");
-    let error = restore_document(&document).unwrap_err();
-    let detail = restore_error_detail(error);
-    assert!(
-        detail.contains("identifier") || detail.contains("app-one"),
-        "{detail}"
-    );
-
-    let mut same_tenant = registry_with_one_application();
-    same_tenant
-        .register_application(registration(
-            "app-two",
-            "tenant-one",
-            "cred-two",
-            "attempt-2",
-        ))
-        .unwrap();
-    transition_to(
-        &mut same_tenant,
-        "app-one",
-        ApplicationLifecycleState::Decommissioning,
-        RecordedApprovals::none(),
-        3_000,
-    )
-    .unwrap();
-    let mut document = committed_document(&same_tenant);
-    document["applications"]["app-two"]["predecessor"] = serde_json::json!("app-one");
-    let error = restore_document(&document).unwrap_err();
-    let detail = restore_error_detail(error);
-    assert!(
-        detail.contains("owning tenant") || detail.contains("tenant-one"),
-        "{detail}"
-    );
-}
-
-#[test]
-fn remediation_idten_05_ordinary_terminal_round_trip() {
+fn remediation_idten_05_reactivation_round_trip() {
     let mut registry = registry_with_one_application();
+    activate(&mut registry, "app-one", 3_000);
     for (to, at) in [
-        (ApplicationLifecycleState::Decommissioning, 3_000),
-        (ApplicationLifecycleState::Tombstoned, 3_001),
+        (ApplicationLifecycleState::Suspended, 3_010),
+        (ApplicationLifecycleState::Active, 3_030),
     ] {
         transition_to(&mut registry, "app-one", to, RecordedApprovals::none(), at).unwrap();
     }
     let restored = reload(&registry).unwrap();
-    assert!(restored.is_reserved(&app("app-one")));
+    assert_eq!(
+        restored.lifecycle_state(&app("app-one")),
+        Some(ApplicationLifecycleState::Active)
+    );
     assert!(restored == registry);
-}
-
-fn registry_after_reactivation() -> ApplicationRegistry {
-    registry_after_reactivation_to(ApplicationLifecycleState::Active)
-}
-
-fn registry_after_reactivation_to(to: ApplicationLifecycleState) -> ApplicationRegistry {
-    let mut registry = registry_with_one_application();
-    activate(&mut registry, "app-one", 3_000);
-    transition_to(
-        &mut registry,
-        "app-one",
-        ApplicationLifecycleState::Suspended,
-        RecordedApprovals::none(),
-        3_010,
-    )
-    .unwrap();
-    registry
-        .transition(TransitionApplication {
-            application: app("app-one"),
-            to,
-            reason: TransitionReason::new("reviewed").unwrap(),
-            approvals: two_approvals(),
-            actor_role: ADMIN,
-            now: UnixSeconds(3_030),
-            reactivation_credential: Some(cred("cred-rotated")),
-            reactivation_rotation_window: None,
-        })
-        .unwrap();
-    registry
-}
-
-fn last_reactivation_epoch_signal(document: &mut serde_json::Value) -> &mut serde_json::Value {
-    document["histories"]["app-one"]["transitions"]
-        .as_array_mut()
-        .unwrap()
-        .last_mut()
-        .unwrap()
-        .get_mut("credential_epoch")
-        .unwrap()
-}
-
-/// Valid signature, one isolated inconsistency: the reactivation still names the original
-/// epoch rather than the distinct mint that live publication recorded.
-/// IDTEN-05 (independent review): suspend -> reactivate (epoch 2 minted) -> suspend again
-/// (epoch 2 revoked). A validly signed snapshot that flips epoch 2 back to active while the
-/// lifecycle stays suspended must be refused; the untouched snapshot round-trips.
-#[test]
-fn remediation_idten_05_restore_refuses_active_epoch_under_suspension() {
-    let mut registry = registry_after_reactivation();
-    transition_to(
-        &mut registry,
-        "app-one",
-        ApplicationLifecycleState::Suspended,
-        RecordedApprovals::none(),
-        3_040,
-    )
-    .unwrap();
-    assert!(reload(&registry).is_ok());
-
-    let mut document = committed_document(&registry);
-    let epochs = document["credentials"]["epochs"]["app-one"]
-        .as_object_mut()
-        .unwrap();
-    let highest = epochs.keys().max().cloned().unwrap();
-    assert_eq!(epochs[&highest]["state"], serde_json::json!("revoked"));
-    epochs.get_mut(&highest).unwrap()["state"] = serde_json::json!("active");
-    let error = restore_document(&document).unwrap_err();
-    let detail = restore_error_detail(error);
-    assert!(
-        detail.contains("suspended") && detail.contains("active"),
-        "{detail}"
-    );
-}
-
-#[test]
-fn remediation_idten_05_restore_refuses_reactivation_without_distinct_minted_epoch() {
-    let registry = registry_after_reactivation();
-    let mut document = committed_document(&registry);
-    *last_reactivation_epoch_signal(&mut document) = serde_json::json!({"new-epoch-minted": 1});
-    let error = restore_document(&document).unwrap_err();
-    let detail = restore_error_detail(error);
-    assert!(
-        detail.contains("distinct") || detail.contains("created at") || detail.contains("epoch 1"),
-        "{detail}"
-    );
-}
-
-#[test]
-fn remediation_idten_05_restore_refuses_unnamed_new_epoch_minted_signal() {
-    let registry = registry_after_reactivation();
-    let mut document = committed_document(&registry);
-    *last_reactivation_epoch_signal(&mut document) = serde_json::json!("new-epoch-minted");
-    assert!(
-        restore_document(&document).is_err(),
-        "the previous incomplete unit token must not restore"
-    );
-}
-
-#[test]
-fn remediation_idten_05_reactivation_round_trip() {
-    for to in [
-        ApplicationLifecycleState::Active,
-        ApplicationLifecycleState::Restricted,
-    ] {
-        let registry = registry_after_reactivation_to(to);
-        let restored = reload(&registry).unwrap();
-        assert_eq!(restored.lifecycle_state(&app("app-one")), Some(to));
-        assert!(restored == registry);
-        let outcome = restored
+    assert!(matches!(
+        restored
             .resolve_application(
-                &cred("cred-rotated"),
+                &cred("cred-one"),
                 Environment::Production,
                 UnixSeconds(4_000),
             )
-            .unwrap();
-        match to {
-            ApplicationLifecycleState::Active => {
-                assert!(matches!(outcome, ResolutionOutcome::Resolved(_)));
-            }
-            ApplicationLifecycleState::Restricted => {
-                assert!(matches!(outcome, ResolutionOutcome::Restricted(_)));
-            }
-            _ => unreachable!(),
-        }
-    }
-}
-
-#[test]
-fn remediation_idten_05_valid_different_tenant_successor_round_trip() {
-    let mut registry = registry_with_one_application();
-    registry
-        .register_tenant(tenant("tenant-two", TenantKind::Ordinary), ADMIN)
-        .unwrap();
-    transition_to(
-        &mut registry,
-        "app-one",
-        ApplicationLifecycleState::Decommissioning,
-        RecordedApprovals::none(),
-        3_000,
-    )
-    .unwrap();
-    registry
-        .register_successor(
-            app("app-one"),
-            RegisterApplication {
-                record: record_with(
-                    "app-successor",
-                    "tenant-two",
-                    Environment::Production,
-                    Some(app("app-one")),
-                ),
-                attempt: attempt("attempt-succ"),
-                credential: cred("cred-successor"),
-                credential_expires_at: None,
-                now: UnixSeconds(5_000),
-                actor_role: ADMIN,
-            },
-        )
-        .unwrap();
-    let restored = reload(&registry).unwrap();
-    assert_eq!(
-        restored
-            .application(&app("app-successor"))
-            .unwrap()
-            .owning_tenant(),
-        &tenant_id("tenant-two")
-    );
-    assert_eq!(
-        restored
-            .application(&app("app-one"))
-            .unwrap()
-            .owning_tenant(),
-        &tenant_id("tenant-one")
-    );
-    assert!(restored == registry);
-
-    transition_to(
-        &mut registry,
-        "app-one",
-        ApplicationLifecycleState::Tombstoned,
-        RecordedApprovals::none(),
-        3_001,
-    )
-    .unwrap();
-    let restored = reload(&registry).unwrap();
-    assert!(restored.is_reserved(&app("app-one")));
-    assert_eq!(
-        restored
-            .application(&app("app-successor"))
-            .unwrap()
-            .predecessor(),
-        Some(&app("app-one"))
-    );
-    assert!(restored == registry);
+            .unwrap(),
+        ResolutionOutcome::Resolved(_)
+    ));
 }
 
 mod rows;

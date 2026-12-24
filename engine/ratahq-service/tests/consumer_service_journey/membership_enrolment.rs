@@ -117,10 +117,7 @@ async fn membership_enrolment_replays_across_time_and_restart_without_new_identi
         .iter()
         .map(|event| event.summary.state.as_deref())
         .collect();
-    assert_eq!(
-        states,
-        BTreeSet::from([Some("created-unclaimed"), Some("existing-unclaimed")])
-    );
+    assert_eq!(states, BTreeSet::from([Some("created"), Some("existing")]));
     // A no-change enrolment receipt must remain exact even after the member leaves.
     // The test-only subject capability performs the lifecycle change independently
     // of any platform claim ceremony.
@@ -326,6 +323,8 @@ async fn redeem_platform_login(
                 client_id: "platform-client".to_owned(),
                 redirect_uri: "https://ratahq.example/api/v1/subject/login/callback".to_owned(),
                 authorization_endpoint: format!("{ISSUER}/authorize"),
+                jwks_uri: None,
+                token_endpoint_auth_method: Default::default(),
                 token_endpoint: format!("{ISSUER}/token"),
                 namespace_scope_kind: ratahq_identity::NamespaceScopeKind::Application,
                 namespace_version: "v1".to_owned(),

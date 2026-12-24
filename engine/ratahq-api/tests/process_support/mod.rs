@@ -23,11 +23,7 @@ use std::{
 };
 
 use ed25519_dalek::{Signer, SigningKey};
-use ratahq_engine::{
-    AdmissionPolicySet, AuthorityGroup, AuthorityGroupId, AuthorityPolicy, ControllerId,
-    EvidenceEpochId, FirstPartyControlRoster, IssuerId, OperatorPrincipal, PolicyScopeId,
-    SubjectId,
-};
+use ratahq_engine::OperatorPrincipal;
 use ratahq_service::{
     ApplicationActivationDecision, ApprovedConsumerPackage, InitialManagementAuthority,
     ManagementOnboardingCommand,
@@ -162,6 +158,7 @@ impl Fixture {
     pub(crate) fn start_with_startup_refusals(suffix: &'static str) -> Self {
         let mut fixture = Self::prepare(suffix);
         fixture.assert_invalid_issuer_refuses_without_state();
+        fixture.assert_a_missing_removals_list_refuses_without_state();
         fixture.assert_overprivileged_runtime_refuses_without_state();
         fixture.launch();
         fixture
@@ -190,6 +187,31 @@ impl Fixture {
         fs::write(&self.config, original).unwrap();
     }
 
+    /// No removals list is a refusal, and the development opt-out cannot stand beside a list.
+    fn assert_a_missing_removals_list_refuses_without_state(&self) {
+        let original = fs::read(&self.config).unwrap();
+        self.edit_config(|config| {
+            config["development_without_removals_list"] = json!(true);
+        });
+        let both = self.run_candidate(&self.database_url);
+        self.edit_config(|config| {
+            let fields = config.as_object_mut().unwrap();
+            fields.remove("removals_file");
+            fields.remove("development_without_removals_list");
+        });
+        let neither = self.run_candidate(&self.database_url);
+        for (output, reason) in [
+            (both, "development_without_removals_list exclude each other"),
+            (neither, "removals_file is required"),
+        ] {
+            assert!(!output.status.success(), "{reason}");
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert!(stderr.contains(reason), "{stderr}");
+        }
+        self.assert_durable_state_absent();
+        fs::write(&self.config, original).unwrap();
+    }
+
     fn assert_overprivileged_runtime_refuses_without_state(&self) {
         let output = self.run_candidate(&self.migration_database_url);
         assert!(
@@ -205,7 +227,7 @@ impl Fixture {
         self.assert_durable_state_absent();
     }
 
-    fn run_candidate(&self, database_url: &str) -> std::process::Output {
+    pub(crate) fn run_candidate(&self, database_url: &str) -> std::process::Output {
         Command::new(env!("CARGO_BIN_EXE_ratahq-api"))
             .arg("serve")
             .env("RATAHQ_CONFIG_PATH", &self.config)
@@ -337,6 +359,24 @@ impl Fixture {
             thread::sleep(Duration::from_millis(50));
         }
         panic!("ratahq-api did not become ready");
+    }
+
+    /// Name the removals list beside the fixture's other files, also after they were copied from
+    /// another fixture, and return its path.
+    pub(crate) fn own_removals(&self) -> PathBuf {
+        let path = self.root.join("removals.jsonl");
+        self.edit_config(|config| config["removals_file"] = json!(path));
+        path
+    }
+
+    pub(crate) fn removals_init(&self) -> std::process::Output {
+        Command::new(env!("CARGO_BIN_EXE_ratahq-api"))
+            .args(["removals", "init"])
+            .env("RATAHQ_CONFIG_PATH", &self.config)
+            .env("RATAHQ_DATABASE_URL", &self.database_url)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
     }
 
     /// Add evidence custody (ledger attestation secret, the consumer tenant's continuity
@@ -1092,7 +1132,6 @@ fn application_wire(application: &str, tenant: &str, credential: &str) -> Applic
         effective_policy_version: PolicyVersion(1),
         lifecycle_state: ApplicationLifecycleState::Proposed,
         credential_references: BTreeSet::from([CredentialReference::new(credential).unwrap()]),
-        predecessor: None,
     }
 }
 /// Runs `docker exec` against the disposable PostgreSQL container; optional stdin is written
@@ -1212,7 +1251,7 @@ struct PackageSpec<'a> {
     credential: &'a str,
 }
 
-fn approved_package(names: &Names, spec: PackageSpec<'_>, now: u64) -> ApprovedConsumerPackage {
+fn approved_package(spec: PackageSpec<'_>, now: u64) -> ApprovedConsumerPackage {
     let workload = format!("workload-{}", spec.client);
     ApprovedConsumerPackage {
         tenant_template: tenant_wire(spec.tenant, now),
@@ -1245,8 +1284,6 @@ fn approved_package(names: &Names, spec: PackageSpec<'_>, now: u64) -> ApprovedC
             policy_root_epoch: 1,
             expires_at: now + 3_600,
         },
-        roster: roster(names),
-        admission_policies: admission_policies(names),
         activation: ApplicationActivationDecision {
             approvals: approvals(&format!("consumer-{}", spec.client)),
             reason: TransitionReason::new("reviewed-consumer-onboarding").unwrap(),
@@ -1255,52 +1292,6 @@ fn approved_package(names: &Names, spec: PackageSpec<'_>, now: u64) -> ApprovedC
         application_registration_at: now - 3,
         application_credential_expires_at: now + 3_600,
     }
-}
-
-fn roster(names: &Names) -> FirstPartyControlRoster {
-    FirstPartyControlRoster {
-        operator_principal: OperatorPrincipal::new(names.operator.clone()).unwrap(),
-        entries: BTreeMap::from([
-            (
-                SubjectId::new("alice").unwrap(),
-                ControllerId::new("alice-owner").unwrap(),
-            ),
-            (
-                SubjectId::new("bob").unwrap(),
-                ControllerId::new("bob-owner").unwrap(),
-            ),
-        ]),
-    }
-}
-
-fn admission_policies(names: &Names) -> AdmissionPolicySet {
-    let issuer_key = signing_key(31).verifying_key();
-    let issuer = IssuerId::new("issuer-control").unwrap();
-    let group = AuthorityGroupId::new("authority-one").unwrap();
-    AdmissionPolicySet::new(
-        ["alice", "bob"]
-            .into_iter()
-            .map(|subject| {
-                let subject = SubjectId::new(subject).unwrap();
-                let policy = AuthorityPolicy::new(
-                    OperatorPrincipal::new(names.operator.clone()).unwrap(),
-                    subject.clone(),
-                    EvidenceEpochId::new("evidence-v1").unwrap(),
-                    PolicyScopeId::new("policy-v1").unwrap(),
-                    BTreeMap::from([(
-                        group.clone(),
-                        AuthorityGroup {
-                            members: BTreeMap::from([(issuer.clone(), hex(issuer_key.as_bytes()))]),
-                        },
-                    )]),
-                    1,
-                )
-                .unwrap();
-                (subject, policy)
-            })
-            .collect(),
-    )
-    .unwrap()
 }
 
 fn initial_authority(names: &Names, now: u64) -> InitialManagementAuthority {
@@ -1335,7 +1326,6 @@ fn initial_authority(names: &Names, now: u64) -> InitialManagementAuthority {
         },
         approved_packages: vec![
             approved_package(
-                names,
                 PackageSpec {
                     tenant: &names.tenant,
                     application: &names.consumer_application,
@@ -1347,7 +1337,6 @@ fn initial_authority(names: &Names, now: u64) -> InitialManagementAuthority {
                 now,
             ),
             approved_package(
-                names,
                 PackageSpec {
                     tenant: &names.second_tenant,
                     application: &names.second_consumer_application,
@@ -1399,8 +1388,6 @@ struct ApprovedPackageFile<'a> {
     application_template: &'a ApplicationRecordWire,
     registration: &'a RegisteredWorkloadClient,
     grant: &'a WorkloadGrant,
-    roster: &'a FirstPartyControlRoster,
-    admission_policies: &'a AdmissionPolicySet,
     activation: &'a ApplicationActivationDecision,
     application_registration_at: u64,
     application_credential_expires_at: u64,
@@ -1423,8 +1410,6 @@ pub(crate) fn write_fixture_files(root: &Path, address: &str, names: &Names, now
             application_template: &package.application_template,
             registration: &package.registration,
             grant: &package.grant,
-            roster: &package.roster,
-            admission_policies: &package.admission_policies,
             activation: &package.activation,
             application_registration_at: package.application_registration_at,
             application_credential_expires_at: package.application_credential_expires_at,
@@ -1470,6 +1455,7 @@ pub(crate) fn write_fixture_files(root: &Path, address: &str, names: &Names, now
             "path": bootstrap_path,
             "sha256": sha256(&bootstrap_bytes)
         },
+        "removals_file": root.join("removals.jsonl"),
         "max_request_bytes": 1_048_576,
         "shutdown_grace_seconds": 10,
     });

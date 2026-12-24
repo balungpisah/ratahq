@@ -123,6 +123,8 @@ business_event_kinds! {
     ClientRotated => "client-rotated",
     ClientDisabled => "client-disabled",
     ClientRenewed => "client-renewed",
+    ApplicationSuspended => "application-suspended",
+    ApplicationReactivated => "application-reactivated",
     RegistrationFiled => "registration-filed",
     RegistrationApproved => "registration-approved",
     RegistrationRefused => "registration-refused",
@@ -147,6 +149,9 @@ business_event_kinds! {
     SubjectRecoveryBegun => "subject-recovery-begun",
     SubjectRecoveryContested => "subject-recovery-contested",
     IdentityRecoveryCompleted => "identity-recovery-completed",
+    SubjectPasskeyAdded => "subject-passkey-added",
+    SubjectPasskeyRemovalRequested => "subject-passkey-removal-requested",
+    SubjectPasskeyRemovalCancelled => "subject-passkey-removal-cancelled",
 }
 
 #[cfg(test)]

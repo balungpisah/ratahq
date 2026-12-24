@@ -32,10 +32,9 @@ const TOKEN: &str = "operator-console-secret-token-1234";
 const OP_ID: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const DOC_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 const API_CSP: &str = "default-src 'none'; frame-ancestors 'none'";
-const CONSOLE_ENDPOINTS: [&str; 8] = [
+const CONSOLE_ENDPOINTS: [&str; 7] = [
     "/operator/status",
     "/operator/readiness",
-    "/operator/traffic",
     "/operator/alerts",
     "/operator/activity",
     "/operator/operations",
@@ -89,6 +88,11 @@ ratahq_clock_drift_seconds 0.003\n\
 # TYPE ratahq_clock_steps_total counter\n\
 ratahq_clock_steps_total{{direction=\"backward\"}} 0\n\
 ratahq_clock_steps_total{{direction=\"forward\"}} 0\n\
+# TYPE ratahq_provider_key_routes gauge\n\
+ratahq_provider_key_routes{{state=\"failing\"}} 0\n\
+ratahq_provider_key_routes{{state=\"expired\"}} 0\n\
+# TYPE ratahq_startup_splits_pending gauge\n\
+ratahq_startup_splits_pending 0\n\
 # TYPE ratahq_access_remaining_seconds gauge\n\
 ratahq_access_remaining_seconds{{role=\"operator\"}} 31536000\n\
 # TYPE ratahq_http_requests_total counter\n\
@@ -290,6 +294,41 @@ async fn upstream_lifecycle(
         }})),
     )
         .into_response()
+}
+
+async fn upstream_application_lifecycle(
+    axum::extract::Path(application_id): axum::extract::Path<String>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<serde_json::Value>,
+) -> Response {
+    let fields = body.as_object().map(serde_json::Map::len);
+    let state = match body["action"].as_str() {
+        Some("suspend") => "suspended",
+        Some("reactivate") => "active",
+        _ => "",
+    };
+    if fields != Some(2) || state.is_empty() || !body["created_at_unix_seconds"].is_u64() {
+        return support::problem(
+            StatusCode::BAD_REQUEST,
+            "malformed-request",
+            "upstream mock: application lifecycle body is not the contract shape",
+        );
+    }
+    if state == "active" {
+        return support::problem(
+            StatusCode::CONFLICT,
+            "application-lifecycle-conflict",
+            "the application is not suspended",
+        );
+    }
+    Json(serde_json::json!({"result": {
+        "operation_id": OP_ID,
+        "application_id": application_id,
+        "tenant_id": "tenant-one",
+        "state": state,
+        "idempotency_seen": headers["idempotency-key"].to_str().unwrap(),
+    }}))
+    .into_response()
 }
 
 fn registration_view(request_id: &str, status: &str) -> serde_json::Value {
@@ -529,6 +568,10 @@ async fn spawn_upstream(upstream: Upstream) -> String {
             get(upstream_operation),
         )
         .route(
+            "/api/v1/management/applications/{application_id}/lifecycle",
+            post(upstream_application_lifecycle),
+        )
+        .route(
             "/api/v1/management/clients/{client_id}/lifecycle",
             post(upstream_lifecycle),
         )
@@ -713,7 +756,7 @@ async fn status_reports_shell_start_and_uptime() {
 }
 
 #[tokio::test]
-async fn readiness_traffic_and_alerts_reflect_a_healthy_upstream() {
+async fn readiness_and_alerts_reflect_a_healthy_upstream() {
     let (shell, upstream) = healthy_console().await;
     let (status, readiness) = get_json(&shell, "/operator/readiness").await;
     assert_eq!(status, 200, "{readiness}");
@@ -743,36 +786,6 @@ async fn readiness_traffic_and_alerts_reflect_a_healthy_upstream() {
     assert_eq!(components[1]["name"], "database");
     assert!(readiness["process_error"].is_null());
 
-    let (status, traffic) = get_json(&shell, "/operator/traffic").await;
-    assert_eq!(status, 200);
-    assert_eq!(traffic["available"], true);
-    assert!(traffic["error"].is_null());
-    let requests = traffic["requests"].as_array().unwrap();
-    assert_eq!(requests.len(), 3);
-    assert_eq!(
-        requests[0],
-        serde_json::json!({"route": "/api/v1/contribution/typed-claims", "method": "POST", "status": 200, "count": 30})
-    );
-    assert_eq!(requests[1]["count"], 12);
-    assert_eq!(requests[2]["status"], 409);
-    assert_eq!(
-        traffic["problems"],
-        serde_json::json!([{"code": "invalid-client", "count": 5}, {"code": "claim-conflict", "count": 2}])
-    );
-    let latency = traffic["latency"].as_array().unwrap();
-    let token = latency
-        .iter()
-        .find(|l| l["route"] == "/api/v1/token")
-        .unwrap();
-    assert_eq!(token["count"], 12);
-    assert_eq!(token["p95_upper_bound_seconds"], 0.025);
-    assert!((token["mean_seconds"].as_f64().unwrap() - 0.01).abs() < 1e-9);
-    let claims = latency
-        .iter()
-        .find(|l| l["route"] == "/api/v1/contribution/typed-claims")
-        .unwrap();
-    assert_eq!(claims["p95_upper_bound_seconds"], 0.1);
-
     let (status, alerts) = get_json(&shell, "/operator/alerts").await;
     assert_eq!(status, 200);
     assert_eq!(alerts["source"], "shell-derived");
@@ -787,10 +800,12 @@ async fn readiness_traffic_and_alerts_reflect_a_healthy_upstream() {
     for id in [
         "RataHQTargetDown",
         "RataHQNotAccepting",
+        "RataHQSignInProviderKeyRefreshFailing",
+        "RataHQSignInProviderKeysExpired",
+        "RataHQListedSplitPending",
         "RataHQDatabaseUnhealthy",
-        "RataHQServicePoisoned",
-        "RataHQClockStepped",
-        "RataHQClockDrifting",
+        "RataHQRestarted",
+        "RataHQRestartLoop",
         "RataHQAccessEnding",
         "RataHQAccessEndingSoon",
         "RataHQAccessEnded",
@@ -808,7 +823,7 @@ async fn readiness_traffic_and_alerts_reflect_a_healthy_upstream() {
     assert_eq!(
         upstream.metrics_hits.load(Ordering::SeqCst),
         1,
-        "three reads inside the TTL share one sample"
+        "reads inside the TTL share one sample"
     );
 }
 
@@ -817,7 +832,7 @@ async fn concurrent_console_reads_share_one_upstream_sample() {
     let (shell, upstream) = healthy_console().await;
     let (a, b, c, d) = tokio::join!(
         get_json(&shell, "/operator/readiness"),
-        get_json(&shell, "/operator/traffic"),
+        get_json(&shell, "/operator/alerts"),
         get_json(&shell, "/operator/alerts"),
         get_json(&shell, "/operator/readiness"),
     );
@@ -933,11 +948,6 @@ async fn unreachable_management_reports_target_down_and_unknown_gauges() {
     assert!(probes[1]["http_status"].is_null());
     assert!(probes[1]["latency_ms"].is_null());
 
-    let (_, traffic) = get_json(&shell, "/operator/traffic").await;
-    assert_eq!(traffic["available"], false);
-    assert_eq!(traffic["error"]["code"], "unreachable");
-    assert_eq!(traffic["requests"], serde_json::json!([]));
-
     let (_, alerts) = get_json(&shell, "/operator/alerts").await;
     let list = alerts["alerts"].as_array().unwrap();
     let state = |id: &str| {
@@ -955,9 +965,8 @@ async fn unreachable_management_reports_target_down_and_unknown_gauges() {
     for id in [
         "RataHQNotAccepting",
         "RataHQDatabaseUnhealthy",
-        "RataHQServicePoisoned",
-        "RataHQClockStepped",
-        "RataHQClockDrifting",
+        "RataHQRestarted",
+        "RataHQRestartLoop",
     ]
     .into_iter()
     .chain(WINDOWED_RULES)
@@ -1031,7 +1040,7 @@ async fn activity_feed_excludes_console_polling_and_keeps_refusals() {
         let response = http.get(format!("{shell}{path}")).send().await.unwrap();
         assert_eq!(response.status(), 200, "{path}");
     }
-    for path in ["/operator/status", "/operator/traffic"] {
+    for path in ["/operator/status", "/operator/alerts"] {
         assert_eq!(get_json(&shell, path).await.0, 200);
     }
     let refused = http
@@ -1347,6 +1356,49 @@ async fn lifecycle_disable_forwards_and_refusals_journal() {
 }
 
 #[tokio::test]
+async fn application_suspension_forwards_and_its_refusal_is_journaled() {
+    let (shell, _upstream) = healthy_console().await;
+    let post = async |application: &str, action: &str| {
+        let response = client()
+            .post(format!(
+                "{shell}/operator/applications/{application}/lifecycle"
+            ))
+            .header("authorization", format!("Bearer {TOKEN}"))
+            .json(&serde_json::json!({
+                "action": action,
+                "created_at_unix_seconds": 1790269000,
+                "idempotency_key": "lifecycle-idempotency-key-000005",
+            }))
+            .send()
+            .await
+            .unwrap();
+        let status = response.status().as_u16();
+        (status, response.json::<serde_json::Value>().await.unwrap())
+    };
+    let (status, body) = post("application-one", "suspend").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["result"]["state"], "suspended");
+    assert_eq!(
+        body["result"]["idempotency_seen"],
+        "lifecycle-idempotency-key-000005"
+    );
+    let (status, body) = post("application-one", "reactivate").await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["code"], "application-lifecycle-conflict");
+    // Refused here, so neither reaches the service or the journal.
+    assert_eq!(post("application-one", "delete").await.0, 400);
+    assert_eq!(post("Not%20Canonical", "suspend").await.0, 400);
+
+    let (_, history) = get_json(&shell, "/operator/operations").await;
+    let entries = history["operations"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[1]["action"], "application-lifecycle");
+    assert_eq!(entries[1]["application_id"], "application-one");
+    assert_eq!(entries[1]["last_state"], "suspended");
+    assert_eq!(entries[0]["code"], "application-lifecycle-conflict");
+}
+
+#[tokio::test]
 async fn lifecycle_renewal_forwards_and_takes_no_key() {
     let (shell, _upstream) = healthy_console().await;
     let mut renewal = serde_json::json!({
@@ -1650,11 +1702,7 @@ async fn role_disabled_records_no_activity() {
 async fn refused_console_reads_cause_no_upstream_request() {
     let (shell, upstream) = healthy_console().await;
     let http = client();
-    for path in [
-        "/operator/readiness",
-        "/operator/traffic",
-        "/operator/alerts",
-    ] {
+    for path in ["/operator/readiness", "/operator/alerts"] {
         for auth in [
             None,
             Some("Bearer wrong-operator-token-value"),
@@ -1685,6 +1733,10 @@ async fn role_disabled_without_bearer_is_not_found() {
         .map(|path| (reqwest::Method::GET, (*path).to_owned()))
         .collect();
     requests.push((reqwest::Method::POST, "/operator/applications".to_owned()));
+    requests.push((
+        reqwest::Method::POST,
+        "/operator/applications/application-demo/lifecycle".to_owned(),
+    ));
     requests.push((
         reqwest::Method::GET,
         format!("/operator/operations/{OP_ID}"),
@@ -1719,10 +1771,6 @@ async fn oversized_metrics_body_is_refused_without_panic() {
         readiness["process_error"],
         serde_json::json!({"code": "unparseable", "http_status": 200})
     );
-    let (status, traffic) = get_json(&shell, "/operator/traffic").await;
-    assert_eq!(status, 200);
-    assert_eq!(traffic["available"], false);
-    assert_eq!(traffic["error"]["code"], "unparseable");
     let (_, alerts) = get_json(&shell, "/operator/alerts").await;
     let target_down = alerts["alerts"]
         .as_array()
@@ -1795,10 +1843,8 @@ async fn aborted_callers_never_put_a_second_sample_in_flight() {
     let started = std::time::Instant::now();
     for path in [
         "/operator/readiness",
-        "/operator/traffic",
         "/operator/alerts",
         "/operator/readiness",
-        "/operator/traffic",
     ] {
         let result = impatient
             .get(format!("{shell}{path}"))
@@ -2029,11 +2075,11 @@ async fn trust_advisor_routes_enforce_auth_csrf_role_and_governance_gate() {
         rational::Rational,
         trust::{
             advisor::{PROPOSAL_SCHEMA_VERSION, TrustParameterProposal, TrustRequest},
+            parameters::{default_trust_parameter_set, parameter_digest},
             signal::{
                 Anchor, AreaEvidence, AreaId, BudgetKey, Dependency, EvidenceAtom, EvidenceClass,
                 Member, MemberControl, Polarity, SeedGroupId, ViewSeeds,
             },
-            simulate::{default_trust_parameter_set, parameter_digest},
         },
     };
 

@@ -109,7 +109,6 @@ fn genesis_plan() -> Result<GenesisRegistryPlan, Box<dyn Error>> {
         effective_policy_version: PolicyVersion(1),
         lifecycle_state: ApplicationLifecycleState::Proposed,
         credential_references: BTreeSet::from([credential.clone()]),
-        predecessor: None,
     })?;
     Ok(GenesisRegistryPlan::new(
         GenesisDeploymentId::new("deployment-scale-bench")?,
@@ -133,6 +132,7 @@ fn service_config(plan: &GenesisRegistryPlan) -> Result<ServiceConfig, Box<dyn E
             state_binding: [5_u8; 32],
             evidence: EvidenceCustodyMaterial::default(),
             authority_integrity: Some([0xa1_u8; 32]),
+            provider_client_secrets: Vec::new(),
         },
         contextual_evidence: ContextualEvidenceCatalog::default(),
     })

@@ -26,9 +26,9 @@ MAX_LOCAL_FILE_BYTES = 64 * 1024
 MIN_IDEMPOTENCY_KEY_BYTES = 22
 MAX_IDEMPOTENCY_KEY_BYTES = 128
 
-_IDEMPOTENCY_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{22,128}$")
-_CONSUMER_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,126}[A-Za-z0-9])?$")
-_BASE64URL_NO_PAD_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_IDEMPOTENCY_KEY_RE = re.compile(r"[A-Za-z0-9_-]{22,128}")
+_CONSUMER_IDENTIFIER_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]{0,126}[A-Za-z0-9])?")
+_BASE64URL_NO_PAD_RE = re.compile(r"[A-Za-z0-9_-]+")
 
 
 class CredentialError(ValueError):
@@ -54,14 +54,14 @@ def validate_consumer_identifier(value: str) -> None:
     if (
         not isinstance(value, str)
         or not (1 <= len(value) <= 128)
-        or not _CONSUMER_IDENTIFIER_RE.match(value)
+        or not _CONSUMER_IDENTIFIER_RE.fullmatch(value)
     ):
         raise CredentialError("invalid consumer identifier")
 
 
 def validate_idempotency_key(value: str) -> None:
     """Validate an Idempotency-Key (22..=128 URL-safe ASCII characters)."""
-    if not isinstance(value, str) or not _IDEMPOTENCY_KEY_RE.match(value):
+    if not isinstance(value, str) or not _IDEMPOTENCY_KEY_RE.fullmatch(value):
         raise CredentialError(
             "invalid idempotency key: expected 22 to 128 URL-safe ASCII characters"
         )
@@ -79,7 +79,7 @@ def to_base64url(data: bytes | bytearray | memoryview) -> str:
 
 def from_base64url(encoded: str) -> bytes:
     """Strictly decode unpadded canonical base64url into raw bytes."""
-    if not isinstance(encoded, str) or not encoded or not _BASE64URL_NO_PAD_RE.match(encoded):
+    if not isinstance(encoded, str) or not encoded or not _BASE64URL_NO_PAD_RE.fullmatch(encoded):
         raise CredentialError("invalid base64url encoding")
     pad_len = (-len(encoded)) % 4
     try:

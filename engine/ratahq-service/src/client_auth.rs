@@ -12,6 +12,7 @@ use std::fmt;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ed25519_dalek::{Signature, VerifyingKey};
+use ratahq_canonical::encode_hex;
 use ratahq_state::{CowMap, CowSet, Depth};
 use ratahq_store::{
     ContributionChainHead, ContributionProjectionFields, ContributionRecordKind,
@@ -134,7 +135,6 @@ pub struct RegisteredWorkloadClient {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AuthenticatedClient {
     client_id: String,
-    assertion_jti: String,
     client_epoch: u64,
     key_epoch: u64,
 }
@@ -142,10 +142,6 @@ pub struct AuthenticatedClient {
 impl AuthenticatedClient {
     pub fn client_id(&self) -> &str {
         &self.client_id
-    }
-
-    pub fn assertion_jti(&self) -> &str {
-        &self.assertion_jti
     }
 }
 
@@ -326,7 +322,6 @@ pub struct CurrentAuthority<'a> {
     pub mandate_epoch: u64,
     pub grant_epoch: u64,
     pub policy_root_epoch: u64,
-    pub grant_enabled: bool,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -394,8 +389,6 @@ pub struct ClientAuthState {
     registrations: CowMap<String, RegisteredWorkloadClient>,
     #[serde(deserialize_with = "cow::map_three")]
     grants: CowMap<String, WorkloadGrant>,
-    #[serde(with = "cow::byte_map_two")]
-    application_authority: CowMap<String, Vec<u8>>,
     #[serde(with = "cow::byte_map_one")]
     onboarding_packages: CowMap<String, Vec<u8>>,
     /// Constant-size witness over append-only contribution rows stored with each revision.
@@ -468,18 +461,6 @@ pub(crate) mod cow {
             crate::sealed_bytes::byte_map::deserialize_with_depth(deserializer, Depth::One)
         }
     }
-
-    pub(crate) mod byte_map_two {
-        use super::*;
-
-        pub(crate) use crate::sealed_bytes::byte_map::serialize;
-
-        pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
-            deserializer: D,
-        ) -> Result<CowMap<String, Vec<u8>>, D::Error> {
-            crate::sealed_bytes::byte_map::deserialize_with_depth(deserializer, Depth::Two)
-        }
-    }
 }
 
 impl Default for ClientAuthState {
@@ -496,7 +477,6 @@ impl Default for ClientAuthState {
             clock_high_water_unix_seconds: 0,
             registrations: CowMap::with_depth(Depth::Three),
             grants: CowMap::with_depth(Depth::Three),
-            application_authority: CowMap::with_depth(Depth::Two),
             onboarding_packages: CowMap::with_depth(Depth::One),
             contribution_chain: ContributionChain::default(),
             consumed_onboarding_packages: CowSet::with_depth(Depth::One),
@@ -984,16 +964,6 @@ impl ClientAuthAuthority {
         #[cfg(test)]
         self.assert_change_capture(&before, outcome.as_ref().err());
         outcome
-    }
-
-    /// Restore sealed authority only when the store's current contribution head matches it.
-    pub fn restore_with_chain_head(
-        state: ClientAuthState,
-        head: Option<ContributionChainHead>,
-    ) -> Result<Self, ClientAuthError> {
-        let authority = Self::restore(state)?;
-        authority.verify_contribution_chain_head(head.as_ref())?;
-        Ok(authority)
     }
 
     /// The one validation path of both the sealed restore and the row loader: every check of
@@ -1798,6 +1768,11 @@ impl ClientAuthAuthority {
         {
             return Err(ClientAuthError::LifecycleStale);
         }
+        // A disabled client is never enabled again through management, so nothing further can
+        // happen to it.
+        if !registration.enabled {
+            return Err(ClientAuthError::AuthorityRevoked);
+        }
         Ok(())
     }
 
@@ -1814,41 +1789,6 @@ impl ClientAuthAuthority {
 
     pub(crate) fn is_registration_approved_client(&self, client_id: &str) -> bool {
         self.state.registration_approved_clients.contains(client_id)
-    }
-
-    pub(crate) fn put_application_authority(
-        &mut self,
-        application_id: &str,
-        bytes: Vec<u8>,
-    ) -> Result<(), ClientAuthError> {
-        self.command(|this| this.put_application_authority_now(application_id, bytes))
-    }
-
-    fn put_application_authority_now(
-        &mut self,
-        application_id: &str,
-        bytes: Vec<u8>,
-    ) -> Result<(), ClientAuthError> {
-        if !valid_identifier(application_id) || bytes.is_empty() || bytes.len() > 1024 * 1024 {
-            return Err(ClientAuthError::InvalidGrant);
-        }
-        match self.state.application_authority.get(application_id) {
-            Some(existing) if existing != &bytes => Err(ClientAuthError::RegistrationConflict),
-            Some(_) => Ok(()),
-            None => {
-                self.state
-                    .application_authority
-                    .insert(application_id.to_owned(), bytes);
-                Ok(())
-            }
-        }
-    }
-
-    pub(crate) fn application_authority(&self, application_id: &str) -> Option<&[u8]> {
-        self.state
-            .application_authority
-            .get(application_id)
-            .map(Vec::as_slice)
     }
 
     pub(crate) fn onboarding_package(&self, application_id: &str) -> Option<&[u8]> {
@@ -2121,7 +2061,6 @@ impl ClientAuthAuthority {
             mandate_epoch: grant.mandate_epoch,
             grant_epoch: grant.grant_epoch,
             policy_root_epoch: grant.policy_root_epoch,
-            grant_enabled: true,
         };
         self.retention_policy()?;
         self.issue_token_now(authenticated, &grant, current, entropy, now)
@@ -2161,7 +2100,6 @@ impl ClientAuthAuthority {
                 mandate_epoch: grant.mandate_epoch,
                 grant_epoch: grant.grant_epoch,
                 policy_root_epoch: grant.policy_root_epoch,
-                grant_enabled: true,
             },
             now,
         )
@@ -2246,7 +2184,6 @@ impl ClientAuthAuthority {
 
         Ok(AuthenticatedClient {
             client_id: registered.client_id.clone(),
-            assertion_jti: claims.jti,
             client_epoch: registered.client_epoch,
             key_epoch: registered.key_epoch,
         })
@@ -2339,7 +2276,7 @@ impl ClientAuthAuthority {
         if now >= record.expires_at {
             return Err(ClientAuthError::TokenExpired);
         }
-        if !current.registration.enabled || !current.grant_enabled {
+        if !current.registration.enabled {
             return Err(ClientAuthError::AuthorityRevoked);
         }
         if record.client_id != current.registration.client_id
@@ -2773,8 +2710,6 @@ fn validate_retention_policy(policy: &RetentionPolicy) -> Result<(), ClientAuthE
     Ok(())
 }
 
-/// Validate a decoded sealed authority: every retained collection must be one live admission
-/// could have produced.
 /// Client ids whose `-`, `_` or `.`-separated tokens include `adjudicator` are reserved for
 /// the startup-installed identity adjudicator.
 pub(crate) fn reserved_for_adjudicator(client_id: &str) -> bool {
@@ -2874,7 +2809,6 @@ fn validate_restored_state(state: &ClientAuthState) -> Result<(), ClientAuthErro
     }
     let populated = !state.registrations.is_empty()
         || !state.grants.is_empty()
-        || !state.application_authority.is_empty()
         || !state.onboarding_packages.is_empty()
         || state.contribution_chain.length != 0
         || !state.consumed_onboarding_packages.is_empty()
@@ -2984,7 +2918,6 @@ fn validate_restored_state(state: &ClientAuthState) -> Result<(), ClientAuthErro
     if state.registrations.len() != state.grants.len() {
         return Err(ClientAuthError::InvalidGrant);
     }
-    let mut registered_applications = BTreeSet::new();
     for (client_id, registration) in state.registrations.sorted_iter() {
         if client_id != &registration.client_id {
             return Err(ClientAuthError::InvalidRegistration);
@@ -2995,7 +2928,6 @@ fn validate_restored_state(state: &ClientAuthState) -> Result<(), ClientAuthErro
             .get(client_id)
             .ok_or(ClientAuthError::InvalidGrant)?;
         validate_grant_pair(grant, registration)?;
-        registered_applications.insert(registration.application_id.as_str());
     }
     if state
         .grants
@@ -3005,19 +2937,9 @@ fn validate_restored_state(state: &ClientAuthState) -> Result<(), ClientAuthErro
         return Err(ClientAuthError::InvalidGrant);
     }
     if state
-        .application_authority
+        .consumed_onboarding_packages
         .unordered_iter()
-        .any(|(application, bytes)| {
-            !valid_identifier(application)
-                || bytes.is_empty()
-                || bytes.len() > 1024 * 1024
-                || !crate::consumer::application_authority_is_valid(bytes)
-                || !registered_applications.contains(application.as_str())
-        })
-        || state
-            .consumed_onboarding_packages
-            .unordered_iter()
-            .any(|id| !valid_identifier(id))
+        .any(|id| !valid_identifier(id))
     {
         return Err(ClientAuthError::InvalidGrant);
     }
@@ -3193,9 +3115,6 @@ fn validate_grant(
     current: CurrentAuthority<'_>,
     now: u64,
 ) -> Result<(), ClientAuthError> {
-    if !current.grant_enabled {
-        return Err(ClientAuthError::AuthorityRevoked);
-    }
     if grant.client_id != current.registration.client_id
         || grant.workload_id != current.registration.workload_id
         || grant.application_id != current.registration.application_id
@@ -3235,16 +3154,6 @@ fn valid_token_shape(token: &str) -> bool {
         && token[4..]
             .bytes()
             .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-}
-
-pub(crate) fn encode_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut output = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        output.push(char::from(HEX[usize::from(byte >> 4)]));
-        output.push(char::from(HEX[usize::from(byte & 0x0f)]));
-    }
-    output
 }
 
 fn decode_base64url(input: &str) -> Result<Vec<u8>, ClientAuthError> {
@@ -3602,7 +3511,6 @@ mod retention_tests {
         );
         let authenticated = AuthenticatedClient {
             client_id: "client-one".to_owned(),
-            assertion_jti: "assertion-one".to_owned(),
             client_epoch: 1,
             key_epoch: 1,
         };
@@ -3858,7 +3766,6 @@ mod retention_tests {
 
         let auth_a = AuthenticatedClient {
             client_id: "client-a".to_owned(),
-            assertion_jti: "jti-a-1".to_owned(),
             client_epoch: 1,
             key_epoch: 1,
         };
@@ -4202,9 +4109,8 @@ mod rows_tests;
 mod rows;
 pub(crate) use rows::refuse as rows_refuse;
 pub use rows::{
-    ADJUDICATION_CLIENT_ROWS, APPLICATION_AUTHORITY_ROWS, ASSERTION_REPLAY_ROWS,
-    AuthorityRowRefused, CONSUMED_ONBOARDING_PACKAGE_ROWS, ClientAuthHeadScalars, ClientAuthLoader,
-    GRANT_ROWS, IDENTITY_PROPOSAL_ROWS, META_ROWS, ONBOARDING_PACKAGE_ROWS,
-    REGISTRATION_APPROVED_ROWS, REGISTRATION_REQUEST_ROWS, REGISTRATION_ROWS,
-    RETIRED_ADJUDICATOR_KEY_ROWS, TokenRowChange,
+    ADJUDICATION_CLIENT_ROWS, ASSERTION_REPLAY_ROWS, AuthorityRowRefused,
+    CONSUMED_ONBOARDING_PACKAGE_ROWS, ClientAuthHeadScalars, ClientAuthLoader, GRANT_ROWS,
+    IDENTITY_PROPOSAL_ROWS, META_ROWS, ONBOARDING_PACKAGE_ROWS, REGISTRATION_APPROVED_ROWS,
+    REGISTRATION_REQUEST_ROWS, REGISTRATION_ROWS, RETIRED_ADJUDICATOR_KEY_ROWS, TokenRowChange,
 };

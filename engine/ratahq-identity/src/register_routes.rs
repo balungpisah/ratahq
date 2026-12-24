@@ -3,7 +3,10 @@
 //! the same commands belong to the operator alone.
 
 use super::*;
-use crate::provider_route::{PinnedKey, ProviderRouteConfig};
+use crate::{
+    provider_keys::ProviderKeyRefresh,
+    provider_route::{PinnedKey, ProviderRouteConfig},
+};
 
 /// The roles that may present a route command at all. Which of them one application needs is
 /// checked only once the caller's tenant is known to own it, so a foreign tenant learns nothing.
@@ -126,6 +129,7 @@ impl IdentityRegister {
         application: &ApplicationId,
         route: &ProviderRouteId,
         keys: Vec<PinnedKey>,
+        now: u64,
     ) -> Result<u64, IdentityError> {
         self.preflighted(|register| {
             require_capability(cap, &ROUTE_AUTHORITIES, "rotate-provider-route-keys")?;
@@ -133,7 +137,13 @@ impl IdentityRegister {
             register.require_route_authority(cap, application, "rotate-provider-route-keys")?;
             register.require_sequence_headroom(1)?;
             let mut working = register.route_mut(application, route)?.clone();
-            let version = working.rotate(keys)?;
+            // Confirming the current keys withdraws nothing.
+            let fence = if working.same_keys(&keys) {
+                DependencyFence::NONE
+            } else {
+                DependencyFence::BINDING_ONLY
+            };
+            let version = working.rotate(keys, now)?;
             let kind = IdentityEventKind::ProviderRouteKeysRotated {
                 route: route.to_string(),
                 key_set_version: version,
@@ -149,9 +159,92 @@ impl IdentityRegister {
                     ..EventRefs::default()
                 },
                 "provider-route-keys-rotated",
-                DependencyFence::BINDING_ONLY,
+                fence,
             )?;
             Ok(version)
+        })
+    }
+
+    /// Take over the keys the provider published at the route's registered address. The
+    /// service acts for the operator on the RataHQ application and for the tenant
+    /// administrator on a product application. Recently confirmed, unchanged keys leave
+    /// the register as it was. Previously dropped keys are skipped and recorded once.
+    pub fn refresh_provider_route_keys(
+        &mut self,
+        cap: &RoleCapability,
+        caller_tenant: &TenantId,
+        application: &ApplicationId,
+        route: &ProviderRouteId,
+        keys: Vec<PinnedKey>,
+        now: u64,
+    ) -> Result<ProviderKeyRefresh, IdentityError> {
+        self.preflighted(|register| {
+            require_capability(cap, &ROUTE_AUTHORITIES, "refresh-provider-route-keys")?;
+            let tenant = register.require_tenant_application(caller_tenant, application)?;
+            register.require_route_authority(cap, application, "refresh-provider-route-keys")?;
+            register.require_sequence_headroom(2)?;
+            let mut working = register.route_mut(application, route)?.clone();
+            let (refresh, skipped) = working.refresh(keys, now)?;
+            let refs = EventRefs {
+                application: Some(application.clone()),
+                tenant: Some(tenant),
+                ..EventRefs::default()
+            };
+            *register.route_mut(application, route)? = working.clone();
+            if !skipped.is_empty() {
+                register.append(
+                    cap,
+                    IdentityEventKind::ProviderRouteDroppedKeysSkipped {
+                        route: route.to_string(),
+                        key_ids: skipped,
+                    },
+                    refs.clone(),
+                    "provider-route-dropped-keys-skipped",
+                    DependencyFence::NONE,
+                )?;
+            }
+            if !refresh.changes_route() {
+                return Ok(refresh);
+            }
+            let kind = IdentityEventKind::ProviderRouteKeysRefreshed {
+                route: route.to_string(),
+                key_set_version: working.key_set_version(),
+                key_ids: working.key_ids(),
+                keys_changed: matches!(refresh, ProviderKeyRefresh::Changed { .. }),
+                keys_valid_until: working.keys_valid_until().unwrap_or(now),
+            };
+            register.append(
+                cap,
+                kind,
+                refs,
+                "provider-route-keys-refreshed",
+                DependencyFence::NONE,
+            )?;
+            Ok(refresh)
+        })
+    }
+
+    /// Every active route whose keys the service refreshes.
+    pub fn refreshable_provider_routes(&self) -> impl Iterator<Item = &ProviderRoute> {
+        self.provider_routes
+            .sorted_iter()
+            .map(|(_, route)| route)
+            .filter(|route| !route.is_withdrawn() && route.jwks_uri().is_some())
+    }
+
+    /// The route, when refreshing its keys could let this token verify: the keys reached
+    /// their time limit, or the token names one that is not pinned.
+    pub fn provider_login_key_refresh(
+        &self,
+        application: &ApplicationId,
+        route: &ProviderRouteId,
+        id_token: &str,
+        now: u64,
+    ) -> Option<&ProviderRoute> {
+        self.provider_route(application, route).filter(|route| {
+            !route.is_withdrawn()
+                && route.jwks_uri().is_some()
+                && crate::provider_verify::needs_key_refresh(route, id_token, now)
         })
     }
 
@@ -236,6 +329,7 @@ mod tests {
                     &application(APP_A),
                     &ProviderRouteId::new("primary").unwrap(),
                     vec![tokens::ed_pinned("ed-2", 9)],
+                    tokens::NOW,
                 )
                 .unwrap_err(),
             IdentityError::ProviderRouteForeignTenant { .. }
@@ -330,6 +424,7 @@ mod tests {
                 &application(APP_A),
                 &route,
                 vec![tokens::ed_pinned("ed-1", 7), tokens::ed_pinned("ed-2", 9)],
+                tokens::NOW,
             )
             .unwrap();
         assert_eq!(
@@ -363,6 +458,53 @@ mod tests {
             }
         );
     }
+    #[test]
+    fn refresh_requires_the_authority_for_the_routes_application() {
+        let mut register = register();
+        let config = |app| crate::ProviderRouteConfig {
+            key_source: Some(crate::ProviderKeySource {
+                jwks_uri: "https://idp.example/jwks".to_owned(),
+                keys_valid_until: tokens::NOW + crate::KEY_SET_MAX_AGE_SECONDS,
+            }),
+            ..tokens::route_config(app, "refresh")
+        };
+        register
+            .register_provider_route(&registry(), &tenant_one(), config(APP_A))
+            .unwrap();
+        register
+            .register_ratahq_core_provider_route(&policy(), &tenant_one(), config(APP_B))
+            .unwrap();
+        let route = ProviderRouteId::new("refresh").unwrap();
+        for (app, allowed, refused) in
+            [(APP_B, policy(), registry()), (APP_A, registry(), policy())]
+        {
+            let keys = || vec![tokens::ed_pinned("ed-2", 9)];
+            let before = register.register.clone();
+            assert!(matches!(
+                register.refresh_provider_route_keys(
+                    &refused,
+                    &tenant_one(),
+                    &application(app),
+                    &route,
+                    keys(),
+                    tokens::NOW,
+                ),
+                Err(IdentityError::AuthorityInsufficient { .. })
+            ));
+            assert_whole_state_eq(&before, &register);
+            register
+                .refresh_provider_route_keys(
+                    &allowed,
+                    &tenant_one(),
+                    &application(app),
+                    &route,
+                    keys(),
+                    tokens::NOW,
+                )
+                .unwrap();
+        }
+    }
+
     #[test]
     fn only_the_operator_changes_routes_in_the_ratahq_application() {
         let mut register = register();
@@ -405,6 +547,7 @@ mod tests {
                     &application(APP_B),
                     &route,
                     keys(),
+                    tokens::NOW,
                 )
                 .map(|_| ()),
         );
@@ -427,6 +570,7 @@ mod tests {
                 &application(APP_B),
                 &route,
                 keys(),
+                tokens::NOW,
             )
             .unwrap();
         register

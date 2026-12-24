@@ -70,7 +70,7 @@ async fn seeded<S: ratahq_store::Store>(store: S) -> PersistedService<S> {
         .await
         .unwrap();
     service
-        .commit(|owner| owner.install_initial_adjudication_authority(adjudication_authority()))
+        .commit(|owner| owner.reconcile_adjudication_authorities(vec![adjudication_authority()]))
         .await
         .unwrap();
     service
@@ -560,7 +560,7 @@ async fn startup_refuses_any_grant_but_the_adjudicators_to_carry_the_scope() {
     assert_eq!(
         refusal_code(
             service
-                .commit(|owner| owner.install_initial_adjudication_authority(broad))
+                .commit(|owner| owner.reconcile_adjudication_authorities(vec![broad]))
                 .await
                 .unwrap_err()
         ),
@@ -572,7 +572,7 @@ async fn startup_refuses_any_grant_but_the_adjudicators_to_carry_the_scope() {
     collide.grant.client_id = MANAGEMENT_CLIENT.to_owned();
     assert!(
         service
-            .commit(|owner| owner.install_initial_adjudication_authority(collide))
+            .commit(|owner| owner.reconcile_adjudication_authorities(vec![collide]))
             .await
             .is_err()
     );
@@ -624,7 +624,7 @@ async fn an_installed_adjudicator_survives_restart_and_reinstalls_idempotently()
     substituted.registration.key_id = "substituted-key".to_owned();
     assert!(
         restarted
-            .commit(|owner| owner.install_initial_adjudication_authority(substituted))
+            .commit(|owner| owner.reconcile_adjudication_authorities(vec![substituted]))
             .await
             .is_err()
     );
@@ -732,7 +732,7 @@ async fn a_startup_without_the_adjudicator_disables_it_and_only_a_rotation_re_en
     )
     .await;
     service
-        .commit(|owner| owner.reconcile_adjudication_authority(None))
+        .commit(|owner| owner.reconcile_adjudication_authorities(Vec::new()))
         .await
         .unwrap();
     // A disabled adjudicator's existing token and scope stop working, and it gets no new one.
@@ -757,24 +757,24 @@ async fn a_startup_without_the_adjudicator_disables_it_and_only_a_rotation_re_en
     );
     // Disabling is idempotent.
     service
-        .commit(|owner| owner.reconcile_adjudication_authority(None))
+        .commit(|owner| owner.reconcile_adjudication_authorities(Vec::new()))
         .await
         .unwrap();
     // Re-adding the same, possibly compromised, key does not re-enable it.
     assert!(
         service
-            .commit(|owner| owner.install_initial_adjudication_authority(adjudication_authority()))
+            .commit(|owner| owner.reconcile_adjudication_authorities(vec![adjudication_authority()]))
             .await
             .is_err()
     );
     // A rotation (new key, higher key epoch) re-enables it under the new key only.
     service
         .commit(|owner| {
-            owner.install_initial_adjudication_authority(rotated_authority(
+            owner.reconcile_adjudication_authorities(vec![rotated_authority(
                 "adjudicator-key-2",
                 24,
                 2,
-            ))
+            )])
         })
         .await
         .unwrap();
@@ -813,7 +813,7 @@ async fn a_rotation_refuses_the_old_key_and_its_tokens() {
     let mut rotated = rotated_authority("adjudicator-key-2", 24, 2);
     rotated.grant.expires_at = 2_900;
     service
-        .commit(|owner| owner.install_initial_adjudication_authority(rotated.clone()))
+        .commit(|owner| owner.reconcile_adjudication_authorities(vec![rotated.clone()]))
         .await
         .unwrap();
     assert!(
@@ -861,7 +861,7 @@ async fn a_rotation_refuses_the_old_key_and_its_tokens() {
     );
     // The rotated configuration is now the idempotent one.
     service
-        .commit(|owner| owner.install_initial_adjudication_authority(rotated))
+        .commit(|owner| owner.reconcile_adjudication_authorities(vec![rotated]))
         .await
         .unwrap();
 }
@@ -871,11 +871,11 @@ async fn an_adjudicator_key_downgrade_or_reuse_refuses_startup() {
     let mut service = seeded(InMemoryStore::new()).await;
     service
         .commit(|owner| {
-            owner.install_initial_adjudication_authority(rotated_authority(
+            owner.reconcile_adjudication_authorities(vec![rotated_authority(
                 "adjudicator-key-3",
                 25,
                 3,
-            ))
+            )])
         })
         .await
         .unwrap();
@@ -893,7 +893,7 @@ async fn an_adjudicator_key_downgrade_or_reuse_refuses_startup() {
     ] {
         assert!(
             service
-                .commit(|owner| owner.install_initial_adjudication_authority(refused))
+                .commit(|owner| owner.reconcile_adjudication_authorities(vec![refused]))
                 .await
                 .is_err(),
             "{label}"
@@ -906,7 +906,7 @@ async fn an_adjudicator_key_downgrade_or_reuse_refuses_startup() {
     reused.registration.verifying_key = signing_key(MANAGEMENT_SEED).verifying_key().to_bytes();
     assert!(
         fresh
-            .commit(|owner| owner.install_initial_adjudication_authority(reused))
+            .commit(|owner| owner.reconcile_adjudication_authorities(vec![reused]))
             .await
             .is_err()
     );
@@ -916,7 +916,7 @@ async fn an_adjudicator_key_downgrade_or_reuse_refuses_startup() {
     unreserved.grant.client_id = "client-plain-write-path".to_owned();
     assert!(
         fresh
-            .commit(|owner| owner.install_initial_adjudication_authority(unreserved))
+            .commit(|owner| owner.reconcile_adjudication_authorities(vec![unreserved]))
             .await
             .is_err()
     );
@@ -1089,12 +1089,12 @@ async fn a_revoked_adjudicator_stays_revoked_across_restart_without_a_new_revisi
     )
     .await;
     // Revoke: the startup decision says a reconcile is needed, and it seals a disabled client.
-    assert!(service.service().adjudication_reconcile_needed(None));
+    assert!(service.service().adjudication_reconcile_needed_for(&[]));
     service
-        .commit(|owner| owner.reconcile_adjudication_authority(None))
+        .commit(|owner| owner.reconcile_adjudication_authorities(Vec::new()))
         .await
         .unwrap();
-    assert!(!service.service().adjudication_reconcile_needed(None));
+    assert!(!service.service().adjudication_reconcile_needed_for(&[]));
     let sealed_revision = service.revision();
     drop(service);
 
@@ -1115,7 +1115,7 @@ async fn a_revoked_adjudicator_stays_revoked_across_restart_without_a_new_revisi
         .unwrap();
     let before_reconcile = restarted.revision();
     // Nothing to reconcile, so startup commits nothing and publishes no revision.
-    assert!(!restarted.service().adjudication_reconcile_needed(None));
+    assert!(!restarted.service().adjudication_reconcile_needed_for(&[]));
     assert_eq!(restarted.revision(), before_reconcile);
     assert!(sealed_revision.is_some());
 
@@ -1158,11 +1158,11 @@ async fn a_revoked_adjudicator_stays_revoked_across_restart_without_a_new_revisi
     assert!(
         restarted
             .service()
-            .adjudication_reconcile_needed(Some(&adjudication_authority()))
+            .adjudication_reconcile_needed_for(&[adjudication_authority()])
     );
     assert!(
         restarted
-            .commit(|owner| owner.install_initial_adjudication_authority(adjudication_authority()))
+            .commit(|owner| owner.reconcile_adjudication_authorities(vec![adjudication_authority()]))
             .await
             .is_err()
     );
@@ -1185,17 +1185,17 @@ async fn the_same_key_renews_only_to_a_later_expiry() {
     assert!(
         !service
             .service()
-            .adjudication_reconcile_needed(Some(&adjudication_authority()))
+            .adjudication_reconcile_needed_for(&[adjudication_authority()])
     );
     let mut renewed = adjudication_authority();
     renewed.grant.expires_at = 4_000;
     assert!(
         service
             .service()
-            .adjudication_reconcile_needed(Some(&renewed))
+            .adjudication_reconcile_needed_for(&[renewed.clone()])
     );
     service
-        .commit(|owner| owner.install_initial_adjudication_authority(renewed.clone()))
+        .commit(|owner| owner.reconcile_adjudication_authorities(vec![renewed.clone()]))
         .await
         .unwrap();
     let grant = service
@@ -1226,11 +1226,11 @@ async fn the_same_key_renews_only_to_a_later_expiry() {
     assert!(
         !service
             .service()
-            .adjudication_reconcile_needed(Some(&renewed))
+            .adjudication_reconcile_needed_for(&[renewed.clone()])
     );
     assert!(
         service
-            .commit(|owner| owner.install_initial_adjudication_authority(adjudication_authority()))
+            .commit(|owner| owner.reconcile_adjudication_authorities(vec![adjudication_authority()]))
             .await
             .is_err()
     );
@@ -1440,7 +1440,7 @@ async fn compromise_suspends_every_membership_quarantines_bindings_and_journals_
 
 #[test]
 fn case_ids_are_checked_against_the_subject_as_whole_tokens() {
-    use crate::consumer::adjudication_case_embeds_subject as embeds;
+    use ratahq_contract::case_embeds_subject as embeds;
     // A short subject id no longer refuses harmless case ids that merely contain its letters.
     assert!(!embeds("case-alpha-7", "al"));
     assert!(!embeds("malice-review", "alice"));

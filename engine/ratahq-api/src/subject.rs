@@ -4,9 +4,9 @@
 //! The OpenID Connect authorization-code flow with PKCE `S256`, a transaction-specific
 //! `state` and `nonce`, and a browser-binding cookie, against the application's registered
 //! provider route. The service owns the session authority; this adapter owns HTTP, cookies and
-//! the one network egress: the code exchange, sent only to the route's registered token
-//! endpoint (never a URL derived from the request), with no redirects followed, bounded
-//! timeouts and a response size cap. The ID token is verified offline by the identity
+//! the network egress: the code exchange, sent only to the route's registered token endpoint
+//! (never a URL derived from the request), and the key refresh of [`super::provider_keys`],
+//! both with no redirects followed, bounded timeouts and a response size cap. The ID token is verified offline by the identity
 //! register. `openidconnect` is deliberately not used (crypto-bigint exposure guard).
 //!
 //! Every failure is non-enumerating: JSON routes answer `401 invalid-token`; the browser
@@ -27,19 +27,22 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use ratahq_service::{RedeemInvitationCommand, SubjectLoginRoute};
+use ratahq_service::{RedeemInvitationCommand, SubjectLoginRoute, TokenEndpointAuthentication};
 use ratahq_store::Store;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::sync::Semaphore;
 
-use super::{ApiError, ConsumerAppState, map_protected_error};
+use super::{ApiError, ConsumerAppState, map_protected_error, provider_keys::ProviderKeyRefreshes};
 use crate::{
     extract::{IdempotencyKey, StrictJson},
     peer::{KeyedRateLimiter, PeerAddress, RateLimiter, TrustedProxies, TrustedProxy, client_key},
     telemetry,
 };
+
+#[path = "subject/passkeys.rs"]
+pub(crate) mod passkeys;
 
 /// The session cookie. Host-only, `Secure`, `HttpOnly`, `SameSite=Strict`.
 pub const SESSION_COOKIE: &str = "__Host-ratahq-subject";
@@ -120,7 +123,7 @@ struct Transaction {
     peer: IpAddr,
 }
 
-/// A resolver that refuses a token-endpoint host resolving to any non-public address, so a
+/// A resolver that refuses a provider host resolving to any non-public address, so a
 /// registered name cannot be pointed at internal services (SSRF). Every resolved address must
 /// be public; one private answer refuses the whole name.
 struct PublicOnlyResolver {
@@ -139,7 +142,7 @@ impl reqwest::dns::Resolve for PublicOnlyResolver {
                     || (loopback_allowed && address.ip().is_loopback())
             };
             if addresses.is_empty() || !addresses.iter().all(acceptable) {
-                return Err("token endpoint resolves to a non-public address".into());
+                return Err("the provider host resolves to a non-public address".into());
             }
             let addresses: reqwest::dns::Addrs = Box::new(addresses.into_iter());
             Ok(addresses)
@@ -163,7 +166,8 @@ fn egress_host_acceptable(url: &str, loopback_allowed: bool) -> bool {
         || (loopback_allowed && literal.is_loopback())
 }
 
-/// Lifetime of one workload-initiated single-use claim link (15 minutes).
+/// Lifetime of one workload-initiated claim link (15 minutes). The link stays valid until it
+/// expires; a second acceptance refuses because the membership is claimed by then.
 pub const CLAIM_LINK_TTL_SECONDS: u64 = 15 * 60;
 /// Pending claim links held in memory at once.
 pub const MAX_PENDING_CLAIM_LINKS: usize = 4096;
@@ -175,7 +179,7 @@ pub(crate) struct PendingClaimLink {
     pub(crate) expires_at: u64,
 }
 
-/// Server-side login transactions, single-use claim links, their per-peer and per-route
+/// Server-side login transactions, pending claim links, their per-peer and per-route
 /// bounds, and the bounded egress client.
 pub struct SubjectLogins {
     transactions: Mutex<HashMap<String, Transaction>>,
@@ -188,6 +192,7 @@ pub struct SubjectLogins {
     callbacks: Arc<Semaphore>,
     loopback_egress: bool,
     http: reqwest::Client,
+    key_refreshes: ProviderKeyRefreshes,
 }
 
 impl std::fmt::Debug for SubjectLogins {
@@ -238,6 +243,7 @@ impl SubjectLogins {
             callbacks: Arc::new(Semaphore::new(MAX_CONCURRENT_CALLBACKS)),
             loopback_egress: LOOPBACK_EGRESS_ALLOWED,
             http,
+            key_refreshes: ProviderKeyRefreshes::default(),
         })
     }
 
@@ -248,11 +254,20 @@ impl SubjectLogins {
         self
     }
 
+    pub(super) fn key_refreshes(&self) -> &ProviderKeyRefreshes {
+        &self.key_refreshes
+    }
+
+    /// The bounded client, when the service may send a request to this registered URL at all.
+    pub(super) fn egress_client(&self, url: &str) -> Option<&reqwest::Client> {
+        egress_host_acceptable(url, self.loopback_egress).then_some(&self.http)
+    }
+
     pub(crate) fn peer_key(&self, peer: Option<PeerAddress>, headers: &HeaderMap) -> IpAddr {
         client_key(peer, headers, &self.trusted)
     }
 
-    /// Store one single-use, short-lived claim link keyed by the SHA-256 digest of its token.
+    /// Store one short-lived claim link keyed by the SHA-256 digest of its token.
     fn insert_claim_link(
         &self,
         token_digest: [u8; 32],
@@ -271,10 +286,13 @@ impl SubjectLogins {
         Ok(())
     }
 
-    /// Remove and return a live claim link by token digest: strictly single-use.
-    fn take_claim_link(&self, token_digest: &[u8; 32], now: u64) -> Option<PendingClaimLink> {
-        let link = self.claim_links.lock().ok()?.remove(token_digest)?;
-        (now < link.expires_at).then_some(link)
+    /// The live claim link a token names. Looking never uses it up: once its membership is
+    /// claimed the register refuses another claim, and the same request again still finds it
+    /// and is answered with its receipt.
+    fn claim_link(&self, token_digest: &[u8; 32], now: u64) -> Option<PendingClaimLink> {
+        let links = self.claim_links.lock().ok()?;
+        let link = links.get(token_digest)?;
+        (now < link.expires_at).then(|| link.clone())
     }
 
     /// Admit one start for `peer`: its token bucket, then the per-peer, per-route and global
@@ -421,7 +439,10 @@ fn authorization_url(
     if fresh_authentication {
         url.query_pairs_mut()
             .append_pair("prompt", "login")
-            .append_pair("max_age", "0");
+            .append_pair("max_age", "0")
+            // Some providers send the time of the last sign-in only when it is asked for by
+            // name (OpenID Connect Core §5.5.1), and the step-up is refused without it.
+            .append_pair("claims", r#"{"id_token":{"auth_time":{"essential":true}}}"#);
     }
     Ok(url.to_string())
 }
@@ -460,6 +481,18 @@ async fn start<S: Store + 'static>(
             .allow((route.application.clone(), route.route.clone())),
     ) {
         return Err(ApiError::DependencyUnavailable);
+    }
+    // Nobody is sent to a provider whose answer could not be exchanged.
+    if route.token_endpoint_authentication == TokenEndpointAuthentication::SecretMissing {
+        telemetry::log(
+            telemetry::Level::Warn,
+            "provider-client-secret-missing",
+            &[
+                ("application", route.application.as_str().into()),
+                ("route", route.route.as_str().into()),
+            ],
+        );
+        return Err(refused());
     }
     let (transaction_state, nonce, code_verifier, binding) = (
         random_token()?,
@@ -604,37 +637,68 @@ async fn exchange_code(
     route: &SubjectLoginRoute,
     code: &str,
     code_verifier: &str,
+    client_secret_refused: impl FnOnce(),
 ) -> Option<String> {
-    let mut response = http
+    let mut form = vec![
+        ("grant_type", "authorization_code"),
+        ("code", code),
+        ("redirect_uri", route.redirect_uri.as_str()),
+        ("code_verifier", code_verifier),
+    ];
+    let request = http
         .post(&route.token_endpoint)
-        .header(header::ACCEPT, "application/json")
-        .form(&[
-            ("grant_type", "authorization_code"),
-            ("code", code),
-            ("redirect_uri", route.redirect_uri.as_str()),
-            ("client_id", route.client_id.as_str()),
-            ("code_verifier", code_verifier),
-        ])
-        .send()
-        .await
-        .ok()?;
+        .header(header::ACCEPT, "application/json");
+    let request = match &route.token_endpoint_authentication {
+        TokenEndpointAuthentication::Public => {
+            form.push(("client_id", route.client_id.as_str()));
+            request
+        }
+        // RFC 6749 §2.3.1: both parts are form-encoded first. The header is marked sensitive.
+        TokenEndpointAuthentication::ClientSecret(held) => {
+            let encoded =
+                |bytes: &[u8]| -> String { url::form_urlencoded::byte_serialize(bytes).collect() };
+            request.basic_auth(
+                encoded(route.client_id.as_bytes()),
+                Some(encoded(held.expose())),
+            )
+        }
+        TokenEndpointAuthentication::SecretMissing => return None,
+    };
+    let response = request.form(&form).send().await.ok()?;
+    if response.status() == reqwest::StatusCode::UNAUTHORIZED
+        && matches!(
+            route.token_endpoint_authentication,
+            TokenEndpointAuthentication::ClientSecret(_)
+        )
+    {
+        client_secret_refused();
+    }
+    let body = bounded_ok_body(response, MAX_TOKEN_RESPONSE_BYTES).await?;
+    serde_json::from_slice::<TokenResponse>(&body)
+        .ok()
+        .map(|token| token.id_token)
+}
+
+/// The body of a `200` answer no longer than `limit`; anything else is refused.
+pub(super) async fn bounded_ok_body(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Option<Vec<u8>> {
     if response.status() != reqwest::StatusCode::OK
         || response
             .content_length()
-            .is_some_and(|length| length > MAX_TOKEN_RESPONSE_BYTES as u64)
+            .is_some_and(|length| length > limit as u64)
     {
         return None;
     }
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.ok()? {
-        if body.len() + chunk.len() > MAX_TOKEN_RESPONSE_BYTES {
+        if body.len() + chunk.len() > limit {
             return None;
         }
         body.extend_from_slice(&chunk);
     }
-    serde_json::from_slice::<TokenResponse>(&body)
-        .ok()
-        .map(|token| token.id_token)
+    Some(body)
 }
 
 /// `GET /subject/login/callback`: the provider's redirect back.
@@ -694,17 +758,36 @@ async fn complete_callback<S: Store + 'static>(
     if query.iss.as_deref() != Some(route.issuer.as_str()) {
         return Err(flow);
     }
-    if !egress_host_acceptable(&route.token_endpoint, state.subject.loopback_egress) {
-        return Err(flow);
-    }
+    let http = state
+        .subject
+        .egress_client(&route.token_endpoint)
+        .ok_or(flow)?;
+    // The provider's 401 to a request carrying the client secret: most likely it expired.
+    let client_secret_refused = || {
+        telemetry::log(
+            telemetry::Level::Warn,
+            "provider-client-secret-refused",
+            &[
+                (
+                    "application",
+                    serde_json::Value::from(transaction.application.as_str()),
+                ),
+                ("route", serde_json::Value::from(transaction.route.as_str())),
+            ],
+        );
+    };
     let id_token = exchange_code(
-        &state.subject.http,
+        http,
         &route,
         &code,
         &transaction.code_verifier,
+        client_secret_refused,
     )
     .await
     .ok_or(flow)?;
+    state
+        .refresh_provider_keys_for_sign_in(&transaction.application, &transaction.route, &id_token)
+        .await;
     let started_at = transaction.created_at;
     match transaction.purpose {
         Purpose::Login => {
@@ -933,7 +1016,8 @@ pub(crate) async fn begin_step_up<S: Store + 'static>(
 ) -> Result<Response, ApiError> {
     let action = ratahq_identity::StepUpAction::from_token(&request.action).ok_or_else(|| {
         ApiError::MalformedRequest {
-            reason: "action must be leave, link, unlink, recovery-codes or create-grant".to_owned(),
+            reason: "action must be leave, link, unlink, recovery-codes, create-grant or cancel-passkey-removal"
+                .to_owned(),
         }
     })?;
     let (handle, csrf) = session_and_csrf(&headers)?;
@@ -1250,8 +1334,8 @@ pub(crate) async fn contest_recovery<S: Store + 'static>(
     Ok(response)
 }
 
-/// `POST /memberships/{handle}/claim-links`: workload initiates a short-lived, single-use
-/// claim link for an `Unclaimed` membership in its own application.
+/// `POST /memberships/{handle}/claim-links`: workload initiates a short-lived claim link for an
+/// `Unclaimed` membership in its own application.
 pub(crate) async fn issue_claim_link<S: Store + 'static>(
     State(state): State<ConsumerAppState<S>>,
     token: crate::auth::BearerToken,
@@ -1314,7 +1398,7 @@ pub(crate) async fn accept_claim_link<S: Store + 'static>(
     let now = state.trusted_unix_now()?;
     let link = state
         .subject
-        .take_claim_link(&digest(&request.claim_token), now)
+        .claim_link(&digest(&request.claim_token), now)
         .ok_or_else(refused)?;
     let key = idempotency_key.into_inner();
     let view = state
@@ -1519,7 +1603,7 @@ mod claim_link_tests {
     use super::*;
 
     #[test]
-    fn claim_links_are_single_use_and_expire_at_ttl() {
+    fn a_claim_link_is_found_until_it_expires() {
         let logins = SubjectLogins::new().unwrap();
         let now = 1_700_000_000_u64;
         let token_digest = digest("claim-secret-token-0001");
@@ -1535,28 +1619,15 @@ mod claim_link_tests {
                 now,
             )
             .unwrap();
-        let taken = logins.take_claim_link(&token_digest, now + 10).unwrap();
-        assert_eq!(taken.membership_id, membership_id);
-        assert_eq!(taken.ceremony_id, "claim-0123456789abcdef");
-        // Strictly single-use: second take returns None.
-        assert!(logins.take_claim_link(&token_digest, now + 11).is_none());
-
-        // Expired claim links are refused.
-        let expired_digest = digest("claim-secret-token-0002");
-        logins
-            .insert_claim_link(
-                expired_digest,
-                PendingClaimLink {
-                    membership_id,
-                    ceremony_id: "claim-fedcba9876543210".to_owned(),
-                    expires_at: now + CLAIM_LINK_TTL_SECONDS,
-                },
-                now,
-            )
-            .unwrap();
+        // Looking does not use it up.
+        for at in [now, now + CLAIM_LINK_TTL_SECONDS - 1] {
+            let found = logins.claim_link(&token_digest, at).unwrap();
+            assert_eq!(found.membership_id, membership_id);
+            assert_eq!(found.ceremony_id, "claim-0123456789abcdef");
+        }
         assert!(
             logins
-                .take_claim_link(&expired_digest, now + CLAIM_LINK_TTL_SECONDS)
+                .claim_link(&token_digest, now + CLAIM_LINK_TTL_SECONDS)
                 .is_none()
         );
     }

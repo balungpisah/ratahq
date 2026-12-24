@@ -4,6 +4,9 @@
 > the file stays at the repository root because checkers resolve it by path. For current open
 > work, see the [audit index](audit/README.md) — the newest dated record is
 > [`audit/2026-09-29/browser-resweep/REPORT.md`](audit/2026-09-29/browser-resweep/REPORT.md).
+>
+> The plan is a historical record. It names scripts that are deleted now; commit `e2f0662` on `main`
+> still has them.
 
 Depth: conceptual repair tree 4   Mode: orchestrated
 

@@ -161,11 +161,16 @@ services:
       RATAHQ_DATABASE_URL: postgresql://ratahq_runtime:${RATAHQ_RUNTIME_PASSWORD:?set RATAHQ_RUNTIME_PASSWORD}@postgres:5432/ratahq
       # Believe X-Forwarded-For from the edge only, for per-client end-person sign-in limits.
       RATAHQ_API_TRUSTED_PROXY: caddy
+      # The site passkeys belong to. Empty without a SUBJECT_HOST: passkeys stay switched off.
+      RATAHQ_API_SUBJECT_ORIGIN: ${SUBJECT_HOST:+https://${SUBJECT_HOST}}
     volumes:
       - ./runtime/runtime.json:/run/config/ratahq/runtime.json:ro
       - ./runtime/genesis-plan.json:/run/config/ratahq/genesis-plan.json:ro
       - ./runtime/custody.json:/run/secrets/ratahq/custody.json:ro
       - ./runtime/management-bootstrap.json:/run/secrets/ratahq/management-bootstrap.json:ro
+      # The removals list, kept outside the database volume (README "The removals list"). `init`
+      # creates the directory; it must belong to uid 65532.
+      - ./runtime/removals:/var/lib/ratahq/removals
     depends_on:
       grant-runtime:
         condition: service_completed_successfully

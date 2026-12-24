@@ -1,8 +1,15 @@
 // Browser & Node Ed25519 signing, encoding, canonical evidence signing, and
 // bootstrap-summary binding resolution for RataHQ surfaces.
 //
-// Zero external npm dependencies: relies exclusively on Web Crypto and the
-// audited vendored `nobleEd25519` bundle loaded on the page or in the VM.
+// Zero external npm dependencies: relies exclusively on Web Crypto, the audited
+// vendored `nobleEd25519` bundle loaded on the page or in the VM, and the canonical
+// evidence rules of the TypeScript SDK.
+
+import {
+  type CanonicalContent,
+  canonicalRecord,
+  canonicalTransition,
+} from "../../../sdk/typescript/src/evidence-wire.mjs";
 
 export interface NobleEd25519 {
   utils: {
@@ -21,17 +28,6 @@ declare global {
 
 export const STATUS_PROOF_TYPE = "ratahq-registration-status+jwt";
 export const STATUS_MAX_SECONDS = 120;
-
-export const EVIDENCE_SCHEMA_VERSIONS: Readonly<Record<string, string>> = Object.freeze({
-  event: "ratahq-typed-interaction-event/1",
-  assessment: "ratahq-assessment/1",
-  outcome: "ratahq-outcome/1",
-  resolution: "ratahq-resolution/1",
-  "boundary-action": "ratahq-boundary-action/1",
-  "safety-report": "ratahq-safety-report/1",
-  "portable-claim": "ratahq-portable-claim/1",
-  transition: "ratahq-evidence-lifecycle-transition/1",
-});
 
 function requireCrypto(): Crypto {
   if (!globalThis.crypto || typeof globalThis.crypto.getRandomValues !== "function") {
@@ -275,7 +271,21 @@ export interface EvidenceRecordDraft {
   provenance: Record<string, unknown>;
   authority: Record<string, unknown>;
   protected_references?: unknown[];
-  retention?: Record<string, unknown>;
+  retention?: string;
+}
+
+/** The signed wire object of one canonical content, and the signature the request repeats. */
+async function signContent({ schemaVersion, bytes, content }: CanonicalContent, seed: Uint8Array) {
+  const { signatureHex, signatureSha256 } = await signEd25519(bytes, seed);
+  return {
+    signatureHex,
+    wire: {
+      schema_version: schemaVersion,
+      content,
+      signature_sha256: signatureSha256,
+      content_digest: await sha256Digest(bytes),
+    },
+  };
 }
 
 /** Signs canonical evidence record content bytes for `POST /api/v1/evidence/records`. */
@@ -283,23 +293,12 @@ export async function signCanonicalEvidenceRecord(
   draft: EvidenceRecordDraft,
   seed: Uint8Array,
 ): Promise<Record<string, unknown>> {
-  const schemaVersion = EVIDENCE_SCHEMA_VERSIONS[draft.kind];
-  if (!schemaVersion || draft.kind === "transition") {
-    throw new Error(`Unknown evidence record kind: ${draft.kind}`);
-  }
-  const contentBytes = new TextEncoder().encode(JSON.stringify(draft.content));
-  const contentDigest = await sha256Digest(contentBytes);
-  const { signatureHex, signatureSha256 } = await signEd25519(contentBytes, seed);
+  const { wire, signatureHex } = await signContent(
+    canonicalRecord(draft.kind, draft.content),
+    seed,
+  );
   return {
-    record: {
-      kind: draft.kind,
-      wire: {
-        schema_version: schemaVersion,
-        content: draft.content,
-        signature_sha256: signatureSha256,
-        content_digest: contentDigest,
-      },
-    },
+    record: { kind: draft.kind, wire },
     signature_hex: signatureHex,
     provenance: draft.provenance,
     authority: draft.authority,
@@ -318,16 +317,9 @@ export async function signCanonicalEvidenceTransition(
   draft: EvidenceTransitionDraft,
   seed: Uint8Array,
 ): Promise<Record<string, unknown>> {
-  const contentBytes = new TextEncoder().encode(JSON.stringify(draft.content));
-  const contentDigest = await sha256Digest(contentBytes);
-  const { signatureHex, signatureSha256 } = await signEd25519(contentBytes, seed);
+  const { wire, signatureHex } = await signContent(canonicalTransition(draft.content), seed);
   return {
-    transition: {
-      schema_version: EVIDENCE_SCHEMA_VERSIONS.transition,
-      content: draft.content,
-      signature_sha256: signatureSha256,
-      content_digest: contentDigest,
-    },
+    transition: wire,
     signature_hex: signatureHex,
     provenance: draft.provenance,
   };
@@ -489,7 +481,6 @@ export interface RatahqSigningApi {
   signCanonicalEvidenceRecord: typeof signCanonicalEvidenceRecord;
   signCanonicalEvidenceTransition: typeof signCanonicalEvidenceTransition;
   resolveBootstrapBindings: typeof resolveBootstrapBindings;
-  EVIDENCE_SCHEMA_VERSIONS: typeof EVIDENCE_SCHEMA_VERSIONS;
   STATUS_PROOF_TYPE: typeof STATUS_PROOF_TYPE;
 }
 
@@ -508,7 +499,6 @@ export const ratahqSigningApi: RatahqSigningApi = Object.freeze({
   signCanonicalEvidenceRecord,
   signCanonicalEvidenceTransition,
   resolveBootstrapBindings,
-  EVIDENCE_SCHEMA_VERSIONS,
   STATUS_PROOF_TYPE,
 });
 
