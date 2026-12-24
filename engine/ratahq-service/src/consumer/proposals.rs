@@ -1,8 +1,8 @@
 //! Phase C of `docs/plans/identity-adjudication-api.md`: dual-control merge and split.
 //!
-//! One adjudicator files a proposal with a frozen payload. Approval by a second, currently
-//! enabled adjudicator applies that payload through `merge_persons_with_id` or `split_merge_at`
-//! in the same command that records both decisions. The proposer may withdraw the proposal.
+//! One adjudicator files a proposal with a frozen payload. A second, distinct, currently
+//! enabled adjudicator approves it. The same command records both decisions and applies the
+//! payload through `merge_persons_with_id` or `split_merge_at`. The proposer may withdraw it.
 //! Any other adjudicator may refuse it. Proposals expire
 //! after [`crate::client_auth::IDENTITY_PROPOSAL_TTL_SECONDS`].
 //!
