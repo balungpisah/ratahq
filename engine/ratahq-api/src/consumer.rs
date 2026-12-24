@@ -1513,6 +1513,18 @@ async fn exchange_token<S: Store + 'static>(
             detail: "client authentication refused".to_owned(),
         });
     }
+    // Refuse a bad assertion on the published authority, before it takes a permit or queues for
+    // the service lock. The exchange itself repeats every check.
+    let (read, now) = state.read_for_authorized_now()?;
+    read.preverify_client_assertion(
+        ClientAssertionRequest {
+            client_id: &request.client_id,
+            client_assertion_type: &request.client_assertion_type,
+            client_assertion: &request.client_assertion,
+        },
+        now,
+    )
+    .map_err(map_token_error)?;
     let _admitted = Arc::clone(&state.token_exchanges)
         .try_acquire_owned()
         .map_err(|_| ApiError::TypedRefusal {

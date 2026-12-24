@@ -925,6 +925,17 @@ impl<S: Store> ReadAuthority<S> {
         Ok(())
     }
 
+    /// Refuse a token request early, against the last published authority. Success authorizes
+    /// nothing: [`PersistedService::exchange_client_assertion`] repeats every check.
+    pub fn preverify_client_assertion(
+        &self,
+        request: crate::client_auth::ClientAssertionRequest<'_>,
+        now: u64,
+    ) -> Result<(), ServiceError> {
+        self.ensure_not_poisoned()?;
+        self.core.preverify_client_assertion(request, now)
+    }
+
     pub async fn registration_request(
         &self,
         presented_token: &str,

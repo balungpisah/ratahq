@@ -385,6 +385,62 @@ async fn token_exchanges_beyond_the_admission_bound_are_refused_429() {
     );
 }
 
+/// Forged assertions are refused on the published authority: they take no exchange permit and do
+/// not wait for the service lock, so a client that sends as many as there are permits while a
+/// commit holds the lock does not turn a registered client away.
+#[tokio::test]
+async fn forged_assertions_do_not_take_the_exchange_permits() {
+    let (app, state) = app_with_clock(clock(ORIGIN), SERVICE_LOCK_WAIT).await;
+    let permits = state.token_exchange_permits();
+    let all = crate::consumer::MAX_CONCURRENT_TOKEN_EXCHANGES;
+    let exchange = |seed| {
+        let app = app.clone();
+        let body = json!({
+            "client_id": MANAGEMENT_CLIENT,
+            "client_assertion_type": "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+            "client_assertion":
+                assertion(MANAGEMENT_CLIENT, "management-http-key", seed, ORIGIN, 120),
+        });
+        async move {
+            send(
+                &app,
+                request("POST", "/api/v1/token", body.to_string(), None),
+            )
+            .await
+        }
+    };
+    let service = Arc::clone(state.shared_service());
+    let commit = service.lock().await;
+    let mut forged: Vec<_> = (0..all).map(|_| tokio::spawn(exchange(12))).collect();
+    until(|| {
+        permits.available_permits() == 0 || forged.iter().all(tokio::task::JoinHandle::is_finished)
+    })
+    .await;
+    let genuine = tokio::spawn(exchange(11));
+    until(|| genuine.is_finished() || permits.available_permits() < all).await;
+    let refused_before_the_commit_ended = forged.iter().filter(|one| one.is_finished()).count();
+    drop(commit);
+    let (status, _, body) = genuine.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(refused_before_the_commit_ended, all);
+    for one in forged.drain(..) {
+        let (status, headers, problem) = one.await.unwrap();
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{problem}");
+        problem_envelope(status, &headers, &problem, "invalid-client");
+    }
+}
+
+/// Let the other tasks run until `reached`.
+async fn until(mut reached: impl FnMut() -> bool) {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while !reached() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the expected state was not reached");
+}
+
 /// Beyond the process-wide in-flight bound, a request is shed at once as a registered 503 rather
 /// than queued; the bound is released when requests finish.
 #[tokio::test]
