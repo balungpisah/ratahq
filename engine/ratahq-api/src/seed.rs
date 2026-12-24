@@ -132,17 +132,16 @@ pub(crate) async fn seed(
     };
     let config_path = runtime.config_path.clone();
     let evidence_custody = runtime.service_config.custody.evidence.clone();
-    let crate::operator::StartedService {
-        mut service,
-        store,
-        _lock,
-    } = crate::operator::open_started_service(runtime)
+    let started = crate::operator::open_started_service(runtime)
         .await
         .map_err(|detail| {
             eprintln!("ratahq-api seed refused: {detail}");
             "the service could not be opened"
         })?;
 
+    // Keep the command lock in scope until seeding finishes.
+    let mut service = started.service;
+    let store = started.store;
     let provisioned = provision_memberships(&mut service, &seed.memberships)
         .await
         .map_err(|error| match error {
