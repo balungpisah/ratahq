@@ -506,6 +506,11 @@ impl RestoredRegisterView<'_> {
                     "invalid or repeated merge identifier for {case}"
                 ));
             }
+            if merge.added_access_ended && !merge.rebound_access_ended {
+                return Self::refuse_restore(format!(
+                    "merge {case} ended what was added through access it did not end"
+                ));
+            }
             if merge.rebound_access_ended
                 && merge.rebound_bindings().any(|id| {
                     self.bindings

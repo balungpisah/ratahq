@@ -2412,6 +2412,33 @@ mod tests {
     }
 
     #[test]
+    fn a_merge_whose_added_access_ended_before_its_own_is_refused() {
+        let mut h = register();
+        mistaken_merge(&mut h);
+        h.end_listed_split_access(
+            &policy(),
+            &case("case-merge"),
+            tokens::NOW,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let mut snapshot = serde_json::to_value(&h.register).unwrap();
+        IdentityRegister::restore(&serde_json::to_vec(&snapshot).unwrap()).unwrap();
+        let merge = snapshot["merges"]["case-merge"].as_object_mut().unwrap();
+        assert_eq!(
+            merge.remove("rebound_access_ended"),
+            Some(serde_json::Value::Bool(true))
+        );
+        let refused = IdentityRegister::restore(&serde_json::to_vec(&snapshot).unwrap());
+        assert!(
+            refused
+                .unwrap_err()
+                .to_string()
+                .contains("ended what was added through access it did not end")
+        );
+    }
+
+    #[test]
     fn a_split_ends_invitations_issued_or_redeemed_since_the_merge() {
         let mut h = register();
         let (membership, split) = mistaken_merge(&mut h);
