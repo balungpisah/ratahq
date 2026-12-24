@@ -826,9 +826,17 @@ departure and every erasure. At each start, before the service answers anybody, 
 the database lacks. `seed` and the offline commands that write do the same before they write.
 Without a list the service does not start.
 
-The file format is `ratahq-removals-list/5`. Older files are refused. Keep the matching
-database and list together when rolling back. Never replace an existing list with an
-empty one. Each earlier membership in a departure records the merges that connect it
+The file format is `ratahq-removals-list/5`. When startup reports an older
+version and the required version, stop and keep the database and list together.
+In a disposable development setup, recreate both the database and the list
+with the current release.
+
+**Never rebuild the list from a database that holds real data.** Doing so loses
+every entry absent from that database, including departures and erasures since
+a backup was taken. Never substitute an empty list. Preserve the original list
+and use a release compatible with both it and the database.
+
+Each earlier membership in a departure records the merges that connect it
 to the membership left. Each tag identifies one application of a merge. Approving
 the same case again after a restore creates a fresh tag and keeps the old cancellation.
 A split adds an authenticated entry cancelling that connection.
