@@ -1559,7 +1559,18 @@ mod tests {
                 continue;
             }
             assert_eq!(state, MembershipState::Suspended);
+            // The login there is free to be proved again, and opens nothing meanwhile.
+            assert!(!after.provider_principal_bound(&login));
             assert!(after.login_session_capability(login, tokens::NOW).is_err());
+            // The application's own account stays reserved, so it is not enrolled anew.
+            for id in after.indexes.bindings_of(&target) {
+                let binding = after.binding(id).unwrap();
+                let expected = match binding.key {
+                    BindingKey::ApplicationAccount(_) => BindingState::Quarantined,
+                    BindingKey::ExternalPrincipal(_) => BindingState::Revoked,
+                };
+                assert_eq!(binding.state, expected);
+            }
         }
     }
 

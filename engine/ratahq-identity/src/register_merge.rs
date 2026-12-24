@@ -1135,9 +1135,12 @@ impl IdentityRegister {
             let Some(binding) = self.bindings.get(id) else {
                 continue;
             };
-            // A claimed membership had its own sign-ins before the claim: like an ambiguous
-            // relation it waits, suspended and quarantined, for its claimant.
-            let transition = if access.claimed.contains(&binding.membership_id) {
+            // A claimed membership waits, suspended, for its claimant. Its logins are freed for
+            // their owner to prove again; the application's own account name stays reserved, as
+            // it is the application's only link to the membership.
+            let transition = if access.claimed.contains(&binding.membership_id)
+                && matches!(binding.key, BindingKey::ApplicationAccount(_))
+            {
                 BindingTransition::Quarantine
             } else {
                 BindingTransition::Revoke
