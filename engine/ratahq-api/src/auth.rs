@@ -8,7 +8,7 @@ use std::fmt;
 
 use axum::{
     extract::FromRequestParts,
-    http::{header::AUTHORIZATION, request::Parts},
+    http::{HeaderMap, header::AUTHORIZATION, request::Parts},
 };
 
 use crate::error::ApiError;
@@ -21,6 +21,26 @@ pub const MAX_BEARER_TOKEN_BYTES: usize = 1024;
 pub struct BearerToken(String);
 
 impl BearerToken {
+    /// The one bounded opaque bearer value of a request.
+    pub(crate) fn from_headers(headers: &HeaderMap) -> Result<Self, ApiError> {
+        if headers.get_all(AUTHORIZATION).iter().count() != 1 {
+            return Err(ApiError::InvalidAccessToken);
+        }
+        let value = headers
+            .get(AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .ok_or(ApiError::InvalidAccessToken)?;
+        let (scheme, token) = value.split_once(' ').ok_or(ApiError::InvalidAccessToken)?;
+        if !scheme.eq_ignore_ascii_case("Bearer")
+            || token.is_empty()
+            || token.len() > MAX_BEARER_TOKEN_BYTES
+            || token.bytes().any(|byte| byte.is_ascii_whitespace())
+        {
+            return Err(ApiError::InvalidAccessToken);
+        }
+        Ok(Self(token.to_owned()))
+    }
+
     pub fn expose_to_service(&self) -> &str {
         &self.0
     }
@@ -39,23 +59,7 @@ where
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        if parts.headers.get_all(AUTHORIZATION).iter().count() != 1 {
-            return Err(ApiError::InvalidAccessToken);
-        }
-        let value = parts
-            .headers
-            .get(AUTHORIZATION)
-            .and_then(|value| value.to_str().ok())
-            .ok_or(ApiError::InvalidAccessToken)?;
-        let (scheme, token) = value.split_once(' ').ok_or(ApiError::InvalidAccessToken)?;
-        if !scheme.eq_ignore_ascii_case("Bearer")
-            || token.is_empty()
-            || token.len() > MAX_BEARER_TOKEN_BYTES
-            || token.bytes().any(|byte| byte.is_ascii_whitespace())
-        {
-            return Err(ApiError::InvalidAccessToken);
-        }
-        Ok(Self(token.to_owned()))
+        Self::from_headers(&parts.headers)
     }
 }
 

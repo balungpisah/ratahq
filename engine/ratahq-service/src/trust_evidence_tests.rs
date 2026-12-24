@@ -472,14 +472,7 @@ fn records_of_a_source_that_is_not_admitted_are_left_out_and_counted() {
         area.member(&handle(3)).is_none(),
         "a departed source is not a member"
     );
-    assert_eq!(
-        area_sources(
-            &records,
-            &ApplicationId::new(APP).unwrap(),
-            &ContextId::new(CONTEXT).unwrap(),
-        ),
-        vec![handle(1), handle(3)]
-    );
+    assert_eq!(indexed_sources(&records), Some(vec![handle(1), handle(3)]));
 }
 
 #[test]
@@ -557,15 +550,27 @@ fn a_portable_claim_is_a_favourable_vouch_and_an_event_a_favourable_interaction(
     );
 }
 
+/// The authors the index lists for the test's area; `None` when the area has no evidence.
+fn indexed_sources(records: &[DerivationLedgerRecord]) -> Option<Vec<MembershipHandle>> {
+    AreaIndex::of(records)
+        .sources(
+            &ApplicationId::new(APP).unwrap(),
+            &ContextId::new(CONTEXT).unwrap(),
+        )
+        .map(|sources| sources.to_vec())
+}
+
 #[test]
 fn safety_reports_and_boundary_actions_are_counted_and_never_inputs() {
-    let area = map(&[
+    let records = [
         active(safety_report("s1", 1, 2, 900)),
         active(boundary_action("b1", 1, 2, 900)),
-    ]);
+    ];
+    let area = map(&records);
     assert!(area.evidence.atoms.is_empty());
     assert!(area.evidence.members.is_empty());
     assert_eq!(area.exclusions.restricted, 2);
+    assert!(indexed_sources(&records).is_none(), "no area with evidence");
 }
 
 #[test]
@@ -593,6 +598,11 @@ fn disputed_records_are_counted_and_other_inactive_records_are_dropped() {
         area.exclusions.disputed_about(&handle(2)),
         2,
         "outcomes are not inputs"
+    );
+    assert_eq!(
+        indexed_sources(&records),
+        Some(Vec::new()),
+        "an answer counts the disputed records, so the area is computed over them"
     );
 }
 

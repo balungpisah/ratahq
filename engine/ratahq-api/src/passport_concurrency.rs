@@ -37,7 +37,7 @@ use crate::{
     },
     test_support::{
         PUBLIC_ISSUER, TENANT, assertion, command_request, exchange_token,
-        initialized_service_with_store_at, request, send,
+        initialized_service_with_store_at, request, send, until, waiting_reads_leave_room,
     },
 };
 
@@ -48,6 +48,7 @@ fn read_path(subject: &str) -> String {
     )
 }
 const DEADLINE: Duration = Duration::from_secs(15);
+const ONE_CLIENTS_PASSPORT_READS: usize = MAX_CONCURRENT_PASSPORT_READS / 4 * 3;
 
 #[path = "consumer/evidence_http_tests.rs"]
 mod evidence_http_tests;
@@ -800,7 +801,7 @@ async fn control_read(fixture: &Fixture) -> serde_json::Value {
 async fn passport_shared_fetch_failure_releases_all_waiters_without_retry() {
     let fixture = fixture().await;
     fixture.gate.fail.store(true, Ordering::SeqCst);
-    let mut reads: Vec<_> = (0..MAX_CONCURRENT_PASSPORT_READS)
+    let mut reads: Vec<_> = (0..ONE_CLIENTS_PASSPORT_READS)
         .map(|_| read_future(&fixture, None))
         .collect();
     for read in &mut reads {
@@ -1273,9 +1274,15 @@ async fn passport_http_writer_panic_after_commit_fails_a_waiting_read_closed() {
 #[tokio::test]
 async fn passport_http_reads_overlap_and_completed_writes_do_not_restart_them() {
     let fixture = fixture().await;
+    let read_capacity = fixture.state.read_capacity_permits().available_permits();
     let first = spawn_read(&fixture, Some(64));
     let second = spawn_read(&fixture, Some(65));
     fixture.gate.wait_for_reads(2).await;
+    // An admitted read keeps its slot until it is answered.
+    assert_eq!(
+        fixture.state.read_capacity_permits().available_permits(),
+        read_capacity - 2
+    );
 
     // This real token exchange commits while both SQL snapshots are held in flight.
     let _manager = tokio::time::timeout(DEADLINE, exchange_token(&fixture.app, NOW))
@@ -1294,35 +1301,255 @@ async fn passport_http_reads_overlap_and_completed_writes_do_not_restart_them() 
     }
 }
 
+/// One client gets three quarters of the page slots; its further reads queue for one of them.
 #[tokio::test]
 async fn passport_http_reads_queue_for_a_bounded_number_of_page_slots() {
     let fixture = fixture().await;
-    let held = (0..MAX_CONCURRENT_PASSPORT_READS)
+    let most = ONE_CLIENTS_PASSPORT_READS;
+    let held = (0..most)
         .map(|index| spawn_read(&fixture, Some(64 + u16::try_from(index).unwrap())))
         .collect::<Vec<_>>();
     fixture
         .gate
-        .wait_for_reads(u32::try_from(MAX_CONCURRENT_PASSPORT_READS).unwrap())
+        .wait_for_reads(u32::try_from(most).unwrap())
         .await;
-    let mut queued = read_future(&fixture, Some(64 + MAX_CONCURRENT_PASSPORT_READS as u16));
-    // The queued read authorizes, but cannot reach the store while every page slot is held.
+    let mut queued = read_future(&fixture, Some(64 + most as u16));
+    // The queued read authorizes, but cannot reach the store while its client's slots are held.
     assert_pending(&mut queued, "a queued read bypassed the page-slot bound");
-    assert_eq!(fixture.state.passport_read_permits().available_permits(), 0);
+    assert_eq!(
+        fixture.state.passport_read_permits().available_permits(),
+        MAX_CONCURRENT_PASSPORT_READS - most
+    );
     let queued = tokio::spawn(queued);
     assert_eq!(fixture.gate.entered.available_permits(), 0);
     assert!(!queued.is_finished());
     fixture.gate.release.add_permits(1);
     fixture.gate.wait_for_reads(1).await;
-    fixture
-        .gate
-        .release
-        .add_permits(MAX_CONCURRENT_PASSPORT_READS);
+    fixture.gate.release.add_permits(most);
     for read in held.into_iter().chain([queued]) {
         let (status, _, body) = tokio::time::timeout(DEADLINE, read)
             .await
             .expect("a Passport read never received a page slot")
             .unwrap();
         assert_eq!(status, StatusCode::OK, "{body}");
+    }
+}
+
+#[tokio::test]
+async fn waiting_passport_reads_leave_room_for_other_requests() {
+    let fixture = fixture().await;
+    let expected = control_read(&fixture).await;
+    fixture.gate.release.add_permits(2);
+    let path = read_path(&fixture.subject);
+    let answer = waiting_reads_leave_room(
+        &fixture.app,
+        &fixture.state,
+        fixture.state.passport_read_permits(),
+        || request("GET", &path, Body::empty(), Some(&fixture.token)),
+        request(
+            "GET",
+            "/api/v1/management/clients",
+            Body::empty(),
+            Some(&fixture.manager),
+        ),
+    )
+    .await;
+    assert_eq!(answer, expected);
+}
+
+/// With every read place taken by slow reads, reads whose turn came wait for a read place and hold
+/// nothing else: all write places stay usable.
+#[tokio::test]
+async fn reads_whose_turn_came_leave_every_write_place() {
+    let fixture = fixture().await;
+    let (reads, places) = (
+        fixture.state.read_capacity_permits(),
+        fixture.state.in_flight_permits(),
+    );
+    let class = u32::try_from(reads.available_permits()).unwrap();
+    let writes = places.available_permits() - reads.available_permits();
+    let turns = fixture.state.passport_read_permits();
+    let held = Arc::clone(&turns)
+        .try_acquire_many_owned(MAX_CONCURRENT_PASSPORT_READS as u32)
+        .unwrap();
+    let waiting: Vec<_> = (0..ONE_CLIENTS_PASSPORT_READS)
+        .map(|_| spawn_read(&fixture, None))
+        .collect();
+    until(|| fixture.state.waiting_reads() == waiting.len()).await;
+    // Slow reads, as admission counts them.
+    let slow = (
+        Arc::clone(&reads).try_acquire_many_owned(class).unwrap(),
+        Arc::clone(&places).try_acquire_many_owned(class).unwrap(),
+    );
+    drop(held);
+    until(|| turns.available_permits() == MAX_CONCURRENT_PASSPORT_READS - waiting.len()).await;
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    let commit = fixture.state.shared_service().lock().await;
+    let written: Vec<_> = (0..writes)
+        .map(|index| {
+            let app = fixture.app.clone();
+            let write = command_request(
+                "/api/v1/memberships",
+                json!({"account_ref": format!("beside-turns-{index}")}),
+                &fixture.token,
+                &format!("beside-turns-membership-{index}"),
+            );
+            tokio::spawn(async move { send(&app, write).await })
+        })
+        .collect();
+    until(|| {
+        places.available_permits() == 0 || written.iter().any(tokio::task::JoinHandle::is_finished)
+    })
+    .await;
+    drop(commit);
+    for write in written {
+        let (status, _, body) = write.await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    drop(slow);
+    fixture.gate.release.add_permits(waiting.len());
+    for read in waiting {
+        let (status, _, body) = tokio::time::timeout(DEADLINE, read).await.unwrap().unwrap();
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    until(|| reads.available_permits() == class as usize).await;
+}
+
+/// A token that ended while its read waited is refused before the store is asked.
+#[tokio::test]
+async fn a_token_that_ends_while_its_passport_read_waits_reads_nothing() {
+    let fixture = fixture().await;
+    let held = fixture
+        .state
+        .passport_read_permits()
+        .try_acquire_many_owned(MAX_CONCURRENT_PASSPORT_READS as u32)
+        .unwrap();
+    let read = spawn_read(&fixture, None);
+    until(|| fixture.state.waiting_reads() == 1).await;
+    fixture.clock.store(NOW + 601, Ordering::SeqCst);
+    drop(held);
+    let (status, _, body) = tokio::time::timeout(Duration::from_secs(5), read)
+        .await
+        .expect("the read went on to the store")
+        .unwrap();
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(body["code"], "invalid-token");
+    assert_eq!(fixture.gate.projection_calls.load(Ordering::SeqCst), 0);
+}
+
+/// A request that would be refused is refused at once, however many reads wait; one that waits in
+/// vain gets the same retryable refusal as ever.
+#[tokio::test]
+async fn a_passport_read_is_refused_before_it_waits_or_as_retryable() {
+    let mut fixture = fixture().await;
+    let held = fixture
+        .state
+        .passport_read_permits()
+        .try_acquire_many_owned(MAX_CONCURRENT_PASSPORT_READS as u32)
+        .unwrap();
+    let path = read_path(&fixture.subject);
+    for (path, token, expected) in [
+        (&path, "unknown", "invalid-token"),
+        (
+            &path,
+            fixture.manager.as_str(),
+            "access_token_scope_insufficient",
+        ),
+        (
+            &format!("{path}&limit=none"),
+            fixture.token.as_str(),
+            "malformed-request",
+        ),
+    ] {
+        let read = send(
+            &fixture.app,
+            request("GET", path, Body::empty(), Some(token)),
+        );
+        let (_, _, body) = tokio::time::timeout(Duration::from_secs(5), read)
+            .await
+            .unwrap();
+        assert_eq!(body["code"], expected, "{body}");
+    }
+    fixture.app = consumer_router(
+        fixture
+            .state
+            .clone()
+            .with_lock_wait(Duration::from_millis(50)),
+    );
+    let (status, headers, body) = read_future(&fixture, None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["code"], "dependency-unavailable");
+    assert!(headers.contains_key(axum::http::header::RETRY_AFTER));
+    drop(held);
+}
+
+/// A body that arrives when the test says so.
+struct LateBody(Option<tokio::sync::oneshot::Receiver<axum::body::Bytes>>);
+
+impl http_body::Body for LateBody {
+    type Data = axum::body::Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        let Some(arrival) = self.0.as_mut() else {
+            return Poll::Ready(None);
+        };
+        let Poll::Ready(bytes) = std::pin::Pin::new(arrival).poll(context) else {
+            return Poll::Pending;
+        };
+        self.0 = None;
+        Poll::Ready(Some(Ok(http_body::Frame::data(bytes.unwrap()))))
+    }
+}
+
+/// The access token is checked again when the body is complete: one that ended meanwhile, by
+/// time or by revocation, writes nothing.
+#[tokio::test]
+async fn a_token_that_ends_while_its_body_arrives_writes_nothing() {
+    for end in ["none", "expired", "revoked"] {
+        let fixture = fixture().await;
+        let body = json!({"account_ref": "late-account"});
+        let (arrive, arrival) = tokio::sync::oneshot::channel();
+        let mut write = command_request(
+            "/api/v1/memberships",
+            json!({}),
+            &fixture.token,
+            "passport-late-body-account",
+        );
+        *write.body_mut() = Body::new(LateBody(Some(arrival)));
+        let app = fixture.app.clone();
+        let mut write: std::pin::Pin<Box<dyn Future<Output = _> + Send>> =
+            Box::pin(async move { send(&app, write).await });
+        assert_pending(&mut write, "the write did not wait for its body");
+        match end {
+            "expired" => fixture.clock.store(NOW + 601, Ordering::SeqCst),
+            "revoked" => {
+                let revoke = disable_authority_request(&fixture, "DisableLateBody_0000001");
+                let (status, _, body) = send(&fixture.app, revoke).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+            }
+            _ => {}
+        }
+        let writes = fixture.gate.writes.load(Ordering::SeqCst);
+        arrive.send(body.to_string().into()).unwrap();
+        let (status, _, body) = write.await;
+        let written = fixture.gate.writes.load(Ordering::SeqCst) - writes;
+        if end == "none" {
+            assert_eq!((status, written), (StatusCode::OK, 1), "{body}");
+        } else {
+            let (refusal, code) = if end == "revoked" {
+                (StatusCode::FORBIDDEN, "workload_authority_revoked")
+            } else {
+                (StatusCode::UNAUTHORIZED, "invalid-token")
+            };
+            assert_eq!((status, written), (refusal, 0), "{body}");
+            assert_eq!(body["code"], code);
+        }
     }
 }
 

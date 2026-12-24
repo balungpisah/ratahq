@@ -5031,6 +5031,7 @@ mod tests {
             tenant_evidence_revision: 0,
             records: records.clone(),
             expiries: crate::evidence_persistence::distinct_expiries(&records),
+            areas: crate::trust_evidence::AreaIndex::default(),
             roster: Some(roster.clone()),
             manifest_digest: digest64('7'),
         };

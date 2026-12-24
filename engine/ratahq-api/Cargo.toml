@@ -41,8 +41,6 @@ getrandom = "0.4"
 # Already in the graph through axum; named directly so the process can set a header-read timer.
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["service", "tokio"] }
-# Already in the graph through axum; names the frame type for the body-read deadline wrapper.
-http-body = "1"
 # Subject-login code exchange only: rustls, no redirects, bounded (src/subject.rs).
 reqwest.workspace = true
 serde.workspace = true
@@ -54,6 +52,8 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["net", "signal", "sync", "time"] }
 
 [dev-dependencies]
+# Already in the graph through axum; the tests send bodies that stall.
+http-body = "1"
 # Turns the contract check on for unit, integration and spawned-process tests alike.
 ratahq-api = { path = ".", features = ["contract-conformance"] }
 # Test builds run the R8 phase 3 authority-row shadow oracle after every commit.

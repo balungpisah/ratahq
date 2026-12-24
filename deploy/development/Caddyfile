@@ -1,3 +1,13 @@
+# The API refuses a body still arriving after 15 seconds, but Caddy passes that answer on only once
+# the body ends or this longer deadline closes it. A complete request may wait longer for its answer.
+{
+	servers {
+		timeouts {
+			read_body 30s
+		}
+	}
+}
+
 # Retire idle upstream connections before the server's header deadline.
 (api_proxy) {
 	reverse_proxy ratahq:8791 {

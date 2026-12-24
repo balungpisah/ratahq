@@ -9,6 +9,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
+    time::Duration,
 };
 
 use axum::{
@@ -42,7 +43,8 @@ use crate::{
     consumer::{ConsumerAppState, SERVICE_LOCK_WAIT, consumer_router},
     test_support::{
         PUBLIC_ISSUER, TENANT, assertion, command_request, config, exchange_token, exported,
-        initialized_service_with_config_at, request, send,
+        initialized_service_with_config_at, request, send, until, waiting_reads_leave_room,
+        with_one_blocking_thread,
     },
 };
 
@@ -146,6 +148,9 @@ fn signed_release(anchor: &str, target: &str) -> TrustRelease {
 
 struct Fixture {
     app: Router,
+    state: ConsumerAppState<InMemoryStore>,
+    clock: Arc<AtomicU64>,
+    referee_membership: String,
     store: InMemoryStore,
     consumer: String,
     manager: String,
@@ -335,14 +340,21 @@ fn worked_vector(members: &[String; 5]) -> Vec<(String, EvidenceRecordRequest)> 
     records
 }
 
-async fn router(service: PersistedService<InMemoryStore>) -> Router {
+async fn router(
+    service: PersistedService<InMemoryStore>,
+) -> (Router, ConsumerAppState<InMemoryStore>, Arc<AtomicU64>) {
     let mut service = service;
     let clock = Arc::new(AtomicU64::new(NOW));
     let ledger_clock = Arc::clone(&clock);
     service.set_evidence_clock(Arc::new(move || ledger_clock.load(Ordering::SeqCst)));
-    consumer_router(
-        ConsumerAppState::for_test(service, PUBLIC_ISSUER, clock, SERVICE_LOCK_WAIT).unwrap(),
+    let state = ConsumerAppState::for_test(
+        service,
+        PUBLIC_ISSUER,
+        Arc::clone(&clock),
+        SERVICE_LOCK_WAIT,
     )
+    .unwrap();
+    (consumer_router(state.clone()), state, clock)
 }
 
 async fn publish_roster(store: &InMemoryStore, members: &[String]) {
@@ -386,6 +398,7 @@ async fn fixture() -> Fixture {
     let mut service =
         initialized_service_with_config_at(NOW, store.clone(), service_config(Vec::new())).await;
     let mut handles = Vec::new();
+    let mut memberships = Vec::new();
     for subject in ["anchor", "referee", "target", "other", "silent"] {
         let provisioned = service
             .commit(|owner| {
@@ -400,10 +413,11 @@ async fn fixture() -> Fixture {
             .await
             .unwrap();
         handles.push(provisioned.handle);
+        memberships.push(provisioned.membership);
     }
     let members: [String; 5] = handles.try_into().unwrap();
     publish_roster(&store, &members).await;
-    let app = router(service).await;
+    let (app, _, _) = router(service).await;
     let manager = exchange_token(&app, NOW).await;
     let (status, _, body) = send(
         &app,
@@ -474,8 +488,12 @@ async fn fixture() -> Fixture {
     let service = PersistedService::start(service_config(vec![release.clone()]), store.clone())
         .await
         .unwrap();
+    let (app, state, clock) = router(service).await;
     Fixture {
-        app: router(service).await,
+        app,
+        state,
+        clock,
+        referee_membership: memberships[1].clone(),
         store,
         consumer,
         manager,
@@ -947,6 +965,99 @@ async fn assert_problem(app: &Router, request: Request<Body>, code: &str) {
 }
 
 #[tokio::test]
+async fn waiting_opinions_leave_room_for_other_requests() {
+    let fixture = fixture().await;
+    let body = body(&fixture, &fixture.members[2], None, CONTEXT);
+    let (status, _, expected) = send(&fixture.app, post(Some(&fixture.consumer), &body)).await;
+    assert_eq!(status, StatusCode::OK, "{expected}");
+    let answer = waiting_reads_leave_room(
+        &fixture.app,
+        &fixture.state,
+        fixture.state.trust_read_permits(),
+        || post(Some(&fixture.consumer), &body),
+        request(
+            "GET",
+            "/api/v1/management/clients",
+            Body::empty(),
+            Some(&fixture.manager),
+        ),
+    )
+    .await;
+    assert_eq!(answer, expected);
+}
+
+/// An opinion that waited is computed for the authority of its turn: an author suspended meanwhile
+/// does not count, and a token that ended meanwhile is refused before any computation.
+#[test]
+fn a_waiting_opinion_is_prepared_again_when_its_turn_comes() {
+    with_one_blocking_thread(async {
+        let fixture = fixture().await;
+        let subject = &fixture.members[2];
+        let before = numbers_of(&fixture, subject, CONTEXT).await;
+        let turns = fixture.state.trust_read_permits();
+        let all = u32::try_from(turns.available_permits()).unwrap();
+        let wait = || {
+            let body = body(&fixture, subject, None, CONTEXT);
+            let (app, request) = (fixture.app.clone(), post(Some(&fixture.consumer), &body));
+            tokio::spawn(async move { send(&app, request).await })
+        };
+
+        let held = Arc::clone(&turns).try_acquire_many_owned(all).unwrap();
+        let waiting = wait();
+        until(|| fixture.state.waiting_reads() == 1).await;
+        fixture
+            .state
+            .shared_service()
+            .lock()
+            .await
+            .commit(|owner| {
+                owner.transition_identity_membership(
+                    &fixture.referee_membership,
+                    ratahq_identity::MembershipTransition::Suspend,
+                    "suspended-while-an-opinion-waits",
+                )
+            })
+            .await
+            .unwrap();
+        drop(held);
+        let (status, _, waited) = waiting.await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{waited}");
+        let (status, _, fresh) = send(
+            &fixture.app,
+            post(
+                Some(&fixture.consumer),
+                &body(&fixture, subject, None, CONTEXT),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{fresh}");
+        assert_eq!(waited, fresh);
+        let waited = &waited["result"];
+        assert_ne!(
+            json!([waited["favourable"], waited["unfavourable"]]),
+            before.0,
+            "the suspended author still counted"
+        );
+
+        let held = turns.try_acquire_many_owned(all).unwrap();
+        let waiting = wait();
+        until(|| fixture.state.waiting_reads() == 1).await;
+        let (release, busy) = std::sync::mpsc::channel::<()>();
+        let busy = tokio::task::spawn_blocking(move || busy.recv());
+        fixture.clock.store(NOW + 601, Ordering::SeqCst);
+        drop(held);
+        let (status, _, refused) = tokio::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .expect("an ended token was computed for")
+            .unwrap();
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{refused}");
+        assert_eq!(refused["code"], "invalid-token");
+        release.send(()).unwrap();
+        busy.await.unwrap().unwrap();
+    });
+}
+
+#[tokio::test]
 async fn the_route_is_strict_json_bearer_only_and_submission_scoped() {
     let fixture = fixture().await;
     let target = &fixture.members[2];
@@ -1236,7 +1347,7 @@ async fn a_zero_configuration_opinion_answers_its_exact_body() {
     let service = PersistedService::start(service_config(Vec::new()), fixture.store.clone())
         .await
         .unwrap();
-    let app = router(service).await;
+    let (app, _, _) = router(service).await;
     let [_, referee, target, ..] = &fixture.members;
     for (key, record) in [
         platform_observation("p-r", referee),
@@ -1351,7 +1462,7 @@ async fn cross_app_sources_wire_contract_accepts_empty_and_refuses_unauthorized_
     let service = PersistedService::start(service_config(Vec::new()), fixture.store.clone())
         .await
         .unwrap();
-    let app = router(service).await;
+    let (app, _, _) = router(service).await;
     let [_, _, target, ..] = &fixture.members;
 
     let mut req_empty = body(&fixture, target, None, CONTEXT);

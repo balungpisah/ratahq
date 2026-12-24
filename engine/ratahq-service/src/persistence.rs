@@ -330,6 +330,7 @@ static PASSPORT_COMPUTE_SLOTS: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> 
 /// reads cannot starve projections (and the reverse). Two, because one graph build at the
 /// design's measured scale takes seconds and about 1.5 GB (`docs/plans/2026-11-10-platform-
 /// trust-api.md` §6): two bound the peak at about 3 GB while a view still runs beside a build.
+/// Reliability derivations and room projections take the same slots.
 /// A trust read also opens its tenant's cut while holding one of these slots.
 pub(crate) const TRUST_COMPUTE_PERMITS: usize = 2;
 
@@ -349,7 +350,14 @@ async fn trust_admission() -> Result<tokio::sync::OwnedSemaphorePermit, StoreErr
     admit(&TRUST_COMPUTE_SLOTS, "trust").await
 }
 
-/// Trust work on the blocking pool under one trust compute slot.
+fn compute_refused(error: StoreError) -> ServiceError {
+    ServiceError::DurableStateUnreadable {
+        detail: error.to_string(),
+    }
+}
+
+/// Trust work — opinions, reliability derivations and room projections — on the blocking pool
+/// under one trust compute slot.
 async fn compute_trust<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, StoreError> {
@@ -923,6 +931,24 @@ impl<S: Store> ReadAuthority<S> {
             return Err(ServiceError::Poisoned);
         }
         Ok(())
+    }
+
+    /// Refuse a token request early, against the last published authority. Success authorizes
+    /// nothing: [`PersistedService::exchange_client_assertion`] repeats every check.
+    pub fn preverify_client_assertion(
+        &self,
+        request: crate::client_auth::ClientAssertionRequest<'_>,
+        now: u64,
+    ) -> Result<(), ServiceError> {
+        self.ensure_not_poisoned()?;
+        self.core.preverify_client_assertion(request, now)
+    }
+
+    /// The client a live access token belongs to, whatever its scopes, against the last published
+    /// authority. It grants no operation: every operation authorizes the token for its own scope.
+    pub fn token_client(&self, presented_token: &str, now: u64) -> Result<String, ServiceError> {
+        self.ensure_not_poisoned()?;
+        self.core.token_client(presented_token, now)
     }
 
     pub async fn registration_request(
@@ -2100,28 +2126,35 @@ impl<S: Store + Clone> PreparedReliabilityDerivation<S> {
             .map_err(|error| ServiceError::DurableStateUnreadable {
                 detail: error.to_string(),
             })?;
-            let roster = cut.roster.as_ref().ok_or(ServiceError::ConsumerRefused {
-                code: "derivation-refused",
-                detail: "the tenant's continuity roster is not published".to_owned(),
-            })?;
-            crate::evidence_persistence::derivation_control_group_id(
-                roster,
-                &plan.parts.input.key.source_continuity,
-            )
-            .map_err(|_| ServiceError::ConsumerRefused {
-                code: "derivation-refused",
-                detail: "the requested subject holds no active membership on the roster".to_owned(),
-            })?;
-            crate::reliability_derivation::derive_reliability_snapshot_from_cut(
-                &cut,
-                &application,
-                plan.parts.parameters.clone(),
-                plan.parts.input.clone(),
-            )
-            .map_err(|error| ServiceError::ConsumerRefused {
-                code: "derivation-refused",
-                detail: format!("{error}"),
+            let parameters = plan.parts.parameters.clone();
+            let input = plan.parts.input.clone();
+            compute_trust(move || {
+                let roster = cut.roster.as_ref().ok_or(ServiceError::ConsumerRefused {
+                    code: "derivation-refused",
+                    detail: "the tenant's continuity roster is not published".to_owned(),
+                })?;
+                crate::evidence_persistence::derivation_control_group_id(
+                    roster,
+                    &input.key.source_continuity,
+                )
+                .map_err(|_| ServiceError::ConsumerRefused {
+                    code: "derivation-refused",
+                    detail: "the requested subject holds no active membership on the roster"
+                        .to_owned(),
+                })?;
+                crate::reliability_derivation::derive_reliability_snapshot_from_cut(
+                    &cut,
+                    &application,
+                    parameters,
+                    input,
+                )
+                .map_err(|error| ServiceError::ConsumerRefused {
+                    code: "derivation-refused",
+                    detail: format!("{error}"),
+                })
             })
+            .await
+            .map_err(compute_refused)?
         }
         .await;
         FetchedReliabilityDerivation {
@@ -2157,19 +2190,29 @@ impl<S: Store + Clone> PreparedRoomModeration<S> {
             .map_err(|error| ServiceError::DurableStateUnreadable {
                 detail: error.to_string(),
             })?;
-            crate::room_moderation_projection::project_room_moderation_from_cut(
-                &cut,
-                &plan.parts.keys,
-                plan.parts.room.wire(),
-                &plan.parts.parameters,
-                plan.parts.policy.clone(),
-                plan.parts.grouping.clone(),
-                plan.parts.input.clone(),
-            )
-            .map_err(|error| ServiceError::ConsumerRefused {
-                code: "projection-refused",
-                detail: format!("{error}"),
+            let keys = plan.parts.keys.clone();
+            let room = plan.parts.room.wire().clone();
+            let parameters = plan.parts.parameters.clone();
+            let policy = plan.parts.policy.clone();
+            let grouping = plan.parts.grouping.clone();
+            let input = plan.parts.input.clone();
+            compute_trust(move || {
+                crate::room_moderation_projection::project_room_moderation_from_cut(
+                    &cut,
+                    &keys,
+                    &room,
+                    &parameters,
+                    policy,
+                    grouping,
+                    input,
+                )
+                .map_err(|error| ServiceError::ConsumerRefused {
+                    code: "projection-refused",
+                    detail: format!("{error}"),
+                })
             })
+            .await
+            .map_err(compute_refused)?
         }
         .await;
         FetchedRoomModeration {

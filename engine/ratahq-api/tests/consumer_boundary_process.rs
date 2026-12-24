@@ -3,9 +3,19 @@
 #[path = "process_support/mod.rs"]
 mod support;
 
-use std::{collections::BTreeSet, thread};
+use std::{
+    collections::BTreeSet,
+    io::Write as _,
+    net::TcpStream,
+    thread,
+    time::{Duration, Instant},
+};
 
 use ed25519_dalek::Signer;
+use ratahq_api::consumer::{
+    BODY_READ_TIMEOUT, MAX_CLIENT_BODIES, MAX_CLIENT_BYTES, MAX_COMMAND_BODY_BYTES,
+    MAX_PUBLIC_BODIES, MAX_STATUS_BODY_BYTES, MAX_SUBJECT_BODY_BYTES, MAX_TOKEN_BODY_BYTES,
+};
 use ratahq_service::client_auth::CLIENT_ASSERTION_TYPE;
 use serde_json::{Value, json};
 
@@ -824,5 +834,125 @@ fn boundary_valid_json_media_type_parameters_are_accepted() {
         "a valid application/json media type with a charset parameter was refused: {}",
         value(&response)
     );
+    fixture.stop();
+}
+
+/// A request whose body stays one byte short of the length it declares.
+fn unfinished(address: &str, path: &str, bearer: Option<&str>, sent: usize) -> TcpStream {
+    let mut stream = TcpStream::connect(address).unwrap();
+    let authorization = bearer.map_or(String::new(), |token| {
+        format!("Authorization: Bearer {token}\r\n")
+    });
+    write!(
+        stream,
+        "POST {path} HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\n\
+         {authorization}Content-Length: {}\r\n\r\n",
+        sent + 1
+    )
+    .unwrap();
+    stream.write_all(&vec![b' '; sent]).unwrap();
+    stream
+}
+
+/// Hold `count` unfinished bodies on `path` and return once the server refuses another. Closed
+/// connections of an earlier round may still have a place, so a few refused senders are replaced.
+fn fill(
+    address: &str,
+    path: &str,
+    bearer: Option<&str>,
+    sent: usize,
+    count: usize,
+) -> Vec<TcpStream> {
+    let mut held: Vec<_> = (0..count)
+        .map(|_| unfinished(address, path, bearer, sent))
+        .collect();
+    while !is_full(address, path, bearer) {
+        assert!(held.len() < count + count / 4, "{path} never became full");
+        thread::sleep(Duration::from_millis(50));
+        held.push(unfinished(address, path, bearer, sent));
+    }
+    held
+}
+
+fn is_full(address: &str, path: &str, bearer: Option<&str>) -> bool {
+    let response = request(address, "POST", path, bearer, Some(b"{}")).unwrap();
+    if response.status == 503 {
+        assert_problem(&response, 503, "dependency-unavailable");
+    }
+    response.status == 503
+}
+
+/// Real sockets at the production limits: while every place for a body on the routes without a
+/// token is taken, a client that already holds a token writes and reads, and one client cannot
+/// take the places of another.
+#[test]
+fn boundary_full_body_rooms_leave_token_holders_theirs() {
+    let _guard = JOURNEY_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let mut fixture = Fixture::start("boundary-body-rooms");
+    let manager = access_token(&fixture.manager_token("rooms-manager"));
+    assert_eq!(
+        onboard(&fixture, &manager, "RoomsOnboardingKey__01").status,
+        200
+    );
+    assert_eq!(
+        onboard_second(&fixture, &manager, "RoomsOnboardingKey__02").status,
+        200
+    );
+    let consumer = access_token(&fixture.consumer_token("rooms-consumer"));
+    let second = access_token(&fixture.second_consumer_token("rooms-second"));
+    let address = fixture.address.clone();
+    let subject = fixture.alice().to_owned();
+    let works = |key: &str, variant: u32| {
+        let started = Instant::now();
+        let written = submit(&fixture, &consumer, &subject, key, variant);
+        assert_eq!(written.status, 200, "{}", value(&written));
+        let read = request(&address, "GET", "/api/v1/access", Some(&consumer), None).unwrap();
+        assert_eq!(read.status, 200, "{}", value(&read));
+        assert!(started.elapsed() < Duration::from_secs(5));
+    };
+    let public = [
+        ("/api/v1/token", MAX_TOKEN_BODY_BYTES),
+        ("/api/v1/registration-status", MAX_STATUS_BODY_BYTES),
+        ("/api/v1/subject/login", MAX_SUBJECT_BODY_BYTES),
+    ];
+    for (whole, key) in [(false, "rooms-by-number"), (true, "rooms-by-bytes")] {
+        let started = Instant::now();
+        let mut held = Vec::new();
+        for (path, limit) in public {
+            let sent = if whole { limit - 1 } else { 1 };
+            held.extend(fill(&address, path, None, sent, MAX_PUBLIC_BODIES));
+        }
+        works(key, u32::from(whole));
+        for (path, _) in public {
+            assert!(is_full(&address, path, None), "{path} had room again");
+        }
+        assert!(
+            started.elapsed() < BODY_READ_TIMEOUT,
+            "the held bodies reached their deadline during the check"
+        );
+    }
+
+    // One client fills its own share: large bodies by bytes, small ones by number.
+    let path = "/api/v1/contribution/typed-claims";
+    for (count, sent) in [
+        (
+            MAX_CLIENT_BYTES / 4 / MAX_COMMAND_BODY_BYTES,
+            MAX_COMMAND_BODY_BYTES - 1,
+        ),
+        (MAX_CLIENT_BODIES / 4, 1),
+    ] {
+        let held = fill(&address, path, Some(&second), sent, count);
+        works(&format!("rooms-beside-{count}"), 2);
+        drop(held);
+    }
+
+    // A refused body is read to its end, so the sender always sees the refusal.
+    for _ in 0..20 {
+        let body = vec![b' '; MAX_COMMAND_BODY_BYTES];
+        let refused = request(&address, "POST", path, Some("unknown"), Some(&body)).unwrap();
+        assert_problem(&refused, 401, "invalid-token");
+    }
     fixture.stop();
 }

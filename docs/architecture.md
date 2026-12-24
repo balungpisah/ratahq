@@ -300,10 +300,13 @@ boundaries:
   (outside the author's and subject's control groups) make resolutions count. One
   `AreaGraph<Interval64>` per (tenant, application, context, release digest, decay
   bucket, tenant journal head, latest record expiry reached, non-admitted sources) is built
-  in its own task on the trust compute pool (two slots, separate from the passport pool; the tenant cut is opened
-  single-flight while holding a slot), single flight per key, in an LRU cache of
+  in its own task on the trust compute pool (two slots, separate from the passport pool and shared
+  with reliability derivations and room projections, and the API gives the three together eight turns; the tenant cut is opened
+  single-flight while holding a slot), single flight per key, in a cache of
   `trust_area_cache_entries` areas (default 8, at most 256); a newer bucket, head or
-  expiry evicts older entries of its scope. The community view's chain run is kept beside its graph and
+  expiry evicts older entries of its scope, and a full cache evicts the least recently used area
+  of the tenant that holds the most. A context without evidence is answered without a scan and
+  takes no entry, so its empty area is built again for every request. The community view's chain run is kept beside its graph and
   up to 1,024 finished community opinions are memoized per entry; a personal view runs the
   sparse chain from the viewer per request. The default and release selection is specified in
   ([platform trust API](plans/2026-11-10-platform-trust-api.md) §4, §4a).

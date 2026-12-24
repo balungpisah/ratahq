@@ -2491,7 +2491,7 @@
     "/subject/login/callback": {
       "get": {
         "operationId": "subjectLoginCallback",
-        "description": "The provider's redirect back. Single-use transaction, browser-binding cookie, iss mix-up check, code exchange with the route's registered token endpoint only, offline ID-token verification. Always 303 to /me: signin=ok, redeemed or failed for a sign-in (on ok a __Host- session cookie, HttpOnly, Secure, SameSite=Strict, replaces any presented session); stepup=<action> or failed for a step-up (the session is rotated); link=ok, conflict or failed for a link.",
+        "description": "The provider's redirect back. Single-use transaction, browser-binding cookie, iss mix-up check, code exchange with the route's registered token endpoint only, offline ID-token verification. 303 to /me, or 503 dependency-unavailable before the callback is handled when the service is busy or unavailable: signin=ok, redeemed or failed for a sign-in (on ok a __Host- session cookie, HttpOnly, Secure, SameSite=Strict, replaces any presented session); stepup=<action> or failed for a step-up (the session is rotated); link=ok, conflict or failed for a link.",
         "security": [],
         "parameters": [
           {
@@ -2525,6 +2525,9 @@
         "responses": {
           "303": {
             "description": "Redirect to /me with the sign-in outcome"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem"
           }
         }
       }
@@ -2575,7 +2578,13 @@
           "204": {
             "description": "Session revoked; cookie cleared"
           },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
           "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "413": {
             "$ref": "#/components/responses/Problem"
           },
           "503": {
@@ -2878,6 +2887,9 @@
           "409": {
             "$ref": "#/components/responses/Problem"
           },
+          "413": {
+            "$ref": "#/components/responses/Problem"
+          },
           "503": {
             "$ref": "#/components/responses/Problem"
           }
@@ -2923,6 +2935,9 @@
           "409": {
             "$ref": "#/components/responses/Problem"
           },
+          "413": {
+            "$ref": "#/components/responses/Problem"
+          },
           "503": {
             "$ref": "#/components/responses/Problem"
           }
@@ -2966,6 +2981,9 @@
             "$ref": "#/components/responses/Problem"
           },
           "409": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "413": {
             "$ref": "#/components/responses/Problem"
           },
           "503": {
@@ -3051,6 +3069,9 @@
             "$ref": "#/components/responses/Problem"
           },
           "409": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "413": {
             "$ref": "#/components/responses/Problem"
           },
           "503": {
@@ -3194,6 +3215,9 @@
               }
             }
           },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
           "401": {
             "$ref": "#/components/responses/Problem"
           },
@@ -3201,6 +3225,9 @@
             "$ref": "#/components/responses/Problem"
           },
           "404": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "413": {
             "$ref": "#/components/responses/Problem"
           },
           "422": {
@@ -3406,6 +3433,9 @@
           "409": {
             "$ref": "#/components/responses/Problem"
           },
+          "413": {
+            "$ref": "#/components/responses/Problem"
+          },
           "422": {
             "$ref": "#/components/responses/Problem"
           },
@@ -3471,6 +3501,9 @@
             "$ref": "#/components/responses/Problem"
           },
           "409": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "413": {
             "$ref": "#/components/responses/Problem"
           },
           "422": {
@@ -5075,6 +5108,9 @@
             "$ref": "#/components/responses/Problem"
           },
           "409": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "413": {
             "$ref": "#/components/responses/Problem"
           },
           "422": {

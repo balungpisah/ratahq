@@ -2,7 +2,10 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, atomic::AtomicU64},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use axum::{Router, http::StatusCode};
@@ -42,7 +45,8 @@ use crate::{
     consumer::{ConsumerAppState, SERVICE_LOCK_WAIT, consumer_router},
     test_support::{
         PUBLIC_ISSUER, TENANT, assertion, command_request, config, exchange_token,
-        initialized_service_with_config_at, request, send,
+        initialized_service_with_config_at, request, send, until, waiting_reads_leave_room,
+        with_one_blocking_thread,
     },
 };
 
@@ -595,6 +599,9 @@ fn declaration(source: &str) -> TrialEligibilityDeclaration {
 
 struct Fixture {
     app: Router,
+    state: ConsumerAppState<InMemoryStore>,
+    clock: Arc<AtomicU64>,
+    manager: String,
     store: InMemoryStore,
     token: String,
     /// Identity-derived handle for the provisioned member; the request and roster both carry it.
@@ -711,7 +718,7 @@ async fn finish_fixture(
     let state =
         ConsumerAppState::for_test(served, PUBLIC_ISSUER, Arc::clone(&clock), SERVICE_LOCK_WAIT)
             .unwrap();
-    let app = consumer_router(state);
+    let app = consumer_router(state.clone());
     let manager = exchange_token(&app, NOW).await;
     let (status, _, body) = send(
         &app,
@@ -742,6 +749,9 @@ async fn finish_fixture(
     assert_eq!(status, StatusCode::OK, "{body}");
     Fixture {
         app,
+        state,
+        clock,
+        manager,
         store,
         token: body["access_token"].as_str().unwrap().to_owned(),
         member_handle,
@@ -1310,4 +1320,153 @@ async fn admitted_but_uncomputable_parameter_set_abstains() {
     )
     .unwrap();
     assert!(at_central_upper.1 >= Rational::new(39, 40), "{body}");
+}
+
+/// Both derivations run on the blocking pool: while its only thread is busy, neither answers, and
+/// the threads that serve every other request stay free.
+#[test]
+fn both_derivations_run_off_the_async_workers() {
+    with_one_blocking_thread(async {
+        let fixture = fixture().await;
+        let derivation = derivation_body(&fixture.member_handle, bound(&fixture));
+        // The first read opens and caches the tenant's evidence, on the blocking pool too.
+        let (status, snapshot) = post(
+            &fixture.app,
+            RELIABILITY_PATH,
+            &fixture.token,
+            derivation.clone(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{snapshot}");
+        let grouping = grouping(grouping_content(vec![grouping_entry(
+            &fixture.member_handle,
+        )]));
+        let room = room_body(
+            &grouping,
+            room_input(&fixture.member_handle, vec![snapshot]),
+        );
+        for (path, body) in [(RELIABILITY_PATH, derivation), (ROOM_PATH, room)] {
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let busy = tokio::task::spawn_blocking(move || held.recv());
+            let mut answer = Box::pin(post(&fixture.app, path, &fixture.token, body));
+            let early =
+                tokio::time::timeout(std::time::Duration::from_millis(300), &mut answer).await;
+            assert!(early.is_err(), "{path} derived on an async worker");
+            let (status, _, body) = send(
+                &fixture.app,
+                request(
+                    "GET",
+                    "/api/v1/evidence/platform-handle",
+                    axum::body::Body::empty(),
+                    Some(&fixture.token),
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{path} held up others: {body}");
+            release.send(()).unwrap();
+            busy.await.unwrap().unwrap();
+            let (status, body) = answer.await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+    });
+}
+
+/// Both derivation requests of the seeded member, with their answers.
+async fn derivations(fixture: &Fixture) -> [(&'static str, Value, Value); 2] {
+    let derivation = derivation_body(&fixture.member_handle, bound(fixture));
+    let (status, snapshot) = post(
+        &fixture.app,
+        RELIABILITY_PATH,
+        &fixture.token,
+        derivation.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{snapshot}");
+    let grouping = grouping(grouping_content(vec![grouping_entry(
+        &fixture.member_handle,
+    )]));
+    let input = room_input(&fixture.member_handle, vec![snapshot.clone()]);
+    let room = room_body(&grouping, input);
+    let (status, projection) = post(&fixture.app, ROOM_PATH, &fixture.token, room.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{projection}");
+    [
+        (RELIABILITY_PATH, derivation, snapshot),
+        (ROOM_PATH, room, projection),
+    ]
+}
+
+#[tokio::test]
+async fn waiting_derivations_leave_room_for_other_requests() {
+    let fixture = fixture().await;
+    for (path, body, expected) in derivations(&fixture).await {
+        let answer = waiting_reads_leave_room(
+            &fixture.app,
+            &fixture.state,
+            fixture.state.trust_read_permits(),
+            || request("POST", path, body.to_string(), Some(&fixture.token)),
+            request(
+                "GET",
+                "/api/v1/management/clients",
+                axum::body::Body::empty(),
+                Some(&fixture.manager),
+            ),
+        )
+        .await;
+        assert_eq!(answer, expected, "{path}");
+    }
+}
+
+/// A token that ends while its derivation waits, by time or by revocation, gets no result:
+/// it is refused although no thread is free to compute one.
+#[test]
+fn a_token_that_ends_while_its_derivation_waits_gets_no_result() {
+    with_one_blocking_thread(async {
+        for revoked in [false, true] {
+            let fixture = fixture().await;
+            let requests = derivations(&fixture).await;
+            let turns = fixture.state.trust_read_permits();
+            let all = u32::try_from(turns.available_permits()).unwrap();
+            let held = turns.try_acquire_many_owned(all).unwrap();
+            let waiting = requests.map(|(path, body, _)| {
+                let (app, token) = (fixture.app.clone(), fixture.token.clone());
+                tokio::spawn(async move { post(&app, path, &token, body).await })
+            });
+            until(|| fixture.state.waiting_reads() == 2).await;
+            if revoked {
+                let disable = command_request(
+                    &format!("/api/v1/management/clients/{CONSUMER_CLIENT}/lifecycle"),
+                    json!({
+                        "created_at_unix_seconds": NOW,
+                        "expected_client_epoch": 1,
+                        "expected_key_epoch": 1,
+                        "expected_grant_epoch": 1,
+                        "action": {"action": "disable-authority"},
+                    }),
+                    &fixture.manager,
+                    "DisableWaiting_00000001",
+                );
+                let (status, _, body) = send(&fixture.app, disable).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+            } else {
+                fixture.clock.store(NOW + 601, Ordering::SeqCst);
+            }
+            let (release, busy) = std::sync::mpsc::channel::<()>();
+            let busy = tokio::task::spawn_blocking(move || busy.recv());
+            drop(held);
+            for one in waiting {
+                let (status, body) = tokio::time::timeout(std::time::Duration::from_secs(5), one)
+                    .await
+                    .expect("an ended token was computed for")
+                    .unwrap();
+                let expected = if revoked {
+                    (StatusCode::FORBIDDEN, "workload_authority_revoked")
+                } else {
+                    (StatusCode::UNAUTHORIZED, "invalid-token")
+                };
+                assert_eq!((status, body["code"].as_str().unwrap()), expected, "{body}");
+            }
+            release.send(()).unwrap();
+            busy.await.unwrap().unwrap();
+        }
+    });
 }

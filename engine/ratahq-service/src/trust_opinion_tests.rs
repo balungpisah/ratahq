@@ -1588,6 +1588,44 @@ async fn the_cache_holds_a_bounded_number_of_areas() {
     );
 }
 
+/// The cache is shared by every tenant. One that fills it replaces its own areas, not the area
+/// of a tenant that holds fewer.
+#[tokio::test]
+async fn a_tenant_with_many_areas_evicts_its_own_first() {
+    let cache = TrustAreaCache::with_capacity(4);
+    let mut quiet = key_for(1, "release-quiet", None);
+    quiet.scope.tenant = TenantId::new("tenant-quiet").unwrap();
+    take(&cache, quiet.clone()).await;
+    for index in 0..20 {
+        take(&cache, key_for(1, &format!("release-{index:03}"), None)).await;
+    }
+    let keys = cache.cached_keys();
+    assert_eq!(keys.len(), 4);
+    assert!(keys.contains(&quiet), "{keys:?}");
+}
+
+/// A context that no evidence is about takes no place in the cache, however many a caller names.
+#[tokio::test]
+async fn contexts_without_evidence_are_answered_without_being_kept() {
+    let fixture = served().await;
+    let served = read(&fixture, community(&fixture)).await.unwrap();
+    let kept = || fixture.service.read_authority().trust_area_keys();
+    let before = kept();
+    assert_eq!(before.len(), 1);
+    for index in 0..(DEFAULT_CACHED_AREAS + 4) {
+        let mut unknown = request(
+            &fixture,
+            TrustOpinionView::Personal,
+            Some(&fixture.members.anchor),
+        );
+        unknown.context_id = ContextId::new(format!("context-unknown-{index}")).unwrap();
+        let answer = read(&fixture, unknown).await.unwrap();
+        assert!(answer.abstentions.contains(&TrustAbstention::NoEvidence));
+    }
+    assert_eq!(kept(), before);
+    assert_eq!(read(&fixture, community(&fixture)).await.unwrap(), served);
+}
+
 #[test]
 fn evaluation_time_is_constant_without_decay_and_the_last_second_of_the_bucket_with_it() {
     assert_eq!(evaluation_time(None, 12_345), (None, u64::MAX));

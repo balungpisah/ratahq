@@ -10,14 +10,14 @@ use std::{
 use ratahq_store::Store;
 use ratahq_tenancy::domain::ApplicationId;
 
-use super::{ReadAuthority, compute_trust, trust_admission};
+use super::{ReadAuthority, compute_refused, compute_trust, trust_admission};
 use crate::{
     ServiceError,
     consumer::{ReleaseCheck, TrustOpinionPlan, TrustServing},
     evidence_contracts::{MembershipHandle, platform_handle_of},
     service::ReadCore,
     trust_evidence::{
-        AreaSelection, CrossAppSource, all_established, area_sources, declares_unknown_control,
+        AreaSelection, CrossAppSource, all_established, declares_unknown_control,
         effective_cross_app_parameters, map_area,
     },
     trust_opinion::{
@@ -99,12 +99,6 @@ impl<S: Store> ReadAuthority<S> {
                     .release_unavailable(release_digest, head))
             }
         }
-    }
-}
-
-fn compute_refused(error: ratahq_store::StoreError) -> ServiceError {
-    ServiceError::DurableStateUnreadable {
-        detail: error.to_string(),
     }
 }
 
@@ -200,53 +194,38 @@ async fn answer<S: Store>(
         return Ok(frame.abstaining(TrustAbstention::ViewerControlUnknown, lineage));
     }
 
-    let sources_scope = (
-        parts.tenant.clone(),
-        parts.application.clone(),
-        parts.context.clone(),
-    );
-    let sources = match parts.areas.sources(&sources_scope, head) {
-        Some(sources) => sources,
-        None => {
-            let cut = Arc::clone(&cut);
-            let application = parts.application.clone();
-            let context = parts.context.clone();
-            let sources = compute_trust(move || area_sources(&cut.records, &application, &context))
-                .await
-                .map_err(compute_refused)?;
-            let sources = Arc::new(sources);
-            parts
-                .areas
-                .keep_sources(sources_scope, head, Arc::clone(&sources));
-            sources
-        }
-    };
+    // A caller may name any context. Only one that evidence is about is computed over the records
+    // and kept: the others are answered from no evidence, and take no place in the cache.
+    let applications: BTreeSet<ApplicationId> = std::iter::once(&parts.application)
+        .chain(
+            plan.cross_app_sources
+                .iter()
+                .map(|(application, _)| application),
+        )
+        .cloned()
+        .collect();
+    let authors: Vec<_> = applications
+        .into_iter()
+        .map(|application| {
+            let sources = cut.areas.sources(&application, &parts.context).cloned();
+            (application, sources)
+        })
+        .collect();
+    let has_evidence = authors.iter().any(|(_, sources)| sources.is_some());
     // Every author is checked against its own application: the requesting one and each source
     // application. A platform handle is admitted for its own application by recomputation, never
     // by an identity lookup (`docs/plans/2026-11-10-platform-trust-api.md` §4).
     let mut excluded: BTreeMap<ApplicationId, BTreeSet<MembershipHandle>> = {
         let core = core.clone();
-        let cut = Arc::clone(&cut);
         let tenant = parts.tenant.clone();
-        let application = parts.application.clone();
-        let context = parts.context.clone();
-        let foreign: BTreeSet<ApplicationId> = plan
-            .cross_app_sources
-            .iter()
-            .map(|(application, _)| application.clone())
-            .collect();
         compute_trust(move || {
-            let mut checked = vec![(application, sources)];
-            for application in foreign {
-                let sources = area_sources(&cut.records, &application, &context);
-                checked.push((application, Arc::new(sources)));
-            }
-            checked
+            authors
                 .into_iter()
                 .map(|(application, sources)| {
                     let platform = platform_handle_of(&tenant, &application);
                     let excluded = sources
                         .iter()
+                        .flat_map(|sources| sources.iter())
                         .filter(|source| {
                             **source != platform
                                 && core
@@ -308,46 +287,49 @@ async fn answer<S: Store>(
             })
         })
         .collect::<Result<Vec<_>, ServiceError>>()?;
-    let area = parts
-        .areas
-        .get_or_build(key, || {
-            let cut = Arc::clone(&cut);
-            let governance = Arc::clone(&governance);
-            let application = parts.application.clone();
-            let context = parts.context.clone();
-            let platform = parts.platform.clone();
-            async move {
-                let built = compute_trust(move || {
-                    let mapped = map_area(
-                        &cut.records,
-                        cut.roster.as_ref(),
-                        &AreaSelection {
-                            application: &application,
-                            context: &context,
-                            platform: &platform,
-                            anchors: governance.anchor_handles(),
-                            verifiers: governance.verifier_handles().into_iter().collect(),
-                            excluded_sources: &excluded_sources,
-                            cutoff: now,
-                            serving_time,
-                        },
-                        &cross_sources,
-                    )?;
-                    let effective_parameters = effective_cross_app_parameters(
-                        &mapped,
-                        &context,
-                        &local_subject,
-                        &cross_app_sources_for_build,
-                        governance.parameters(),
-                    )?;
-                    build_area(mapped, &effective_parameters, now)
-                })
-                .await
-                .map_err(compute_refused)??;
-                Ok::<_, ServiceError>(Arc::new(built))
-            }
-        })
-        .await?;
+    let build = || {
+        let cut = Arc::clone(&cut);
+        let governance = Arc::clone(&governance);
+        let application = parts.application.clone();
+        let context = parts.context.clone();
+        let platform = parts.platform.clone();
+        async move {
+            let built = compute_trust(move || {
+                let records: &[_] = if has_evidence { &cut.records } else { &[] };
+                let mapped = map_area(
+                    records,
+                    cut.roster.as_ref(),
+                    &AreaSelection {
+                        application: &application,
+                        context: &context,
+                        platform: &platform,
+                        anchors: governance.anchor_handles(),
+                        verifiers: governance.verifier_handles().into_iter().collect(),
+                        excluded_sources: &excluded_sources,
+                        cutoff: now,
+                        serving_time,
+                    },
+                    &cross_sources,
+                )?;
+                let effective_parameters = effective_cross_app_parameters(
+                    &mapped,
+                    &context,
+                    &local_subject,
+                    &cross_app_sources_for_build,
+                    governance.parameters(),
+                )?;
+                build_area(mapped, &effective_parameters, now)
+            })
+            .await
+            .map_err(compute_refused)??;
+            Ok::<_, ServiceError>(Arc::new(built))
+        }
+    };
+    let area = if has_evidence {
+        parts.areas.get_or_build(key, build).await?
+    } else {
+        parts.areas.build_uncached(build).await?
+    };
     if governance.release().is_none()
         && frame.viewer.is_none()
         && area.anchor_row_empty(&parts.platform)
@@ -390,6 +372,14 @@ impl<S: Store> ReadAuthority<S> {
             0,
             crate::contextual_evidence::ContextualEvidence::trust_area_builds,
         )
+    }
+
+    /// The areas this instance has cached.
+    pub(crate) fn trust_area_keys(&self) -> Vec<AreaKey> {
+        self.core
+            .contextual_evidence()
+            .map(crate::contextual_evidence::ContextualEvidence::trust_area_keys)
+            .unwrap_or_default()
     }
 
     /// Community chain runs of the areas this instance has cached.
