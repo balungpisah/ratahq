@@ -154,6 +154,21 @@ tests:
               summary: "Sign-in is refused: a provider's keys reached their time limit"
               description: "No refresh succeeded for at least six days. Nobody can sign in through the route until a refresh succeeds or its administrator sets the current keys."
               runbook: operations/production-consumer-v1.md#sign-in-provider-keys
+  - name: a listed split that is still open after a restore pages
+    interval: 1m
+    input_series:
+      - series: 'ratahq_startup_splits_pending'
+        values: "0x4 1x5 0x5"
+    alert_rule_test:
+      - {eval_time: 4m, alertname: RataHQListedSplitPending, exp_alerts: []}
+      - eval_time: 7m
+        alertname: RataHQListedSplitPending
+        exp_alerts:
+          - exp_labels: {severity: page}
+            exp_annotations:
+              summary: "A restored merge needs a repeat split by two adjudicators"
+              runbook: operations/production-consumer-v1.md#the-removals-list
+      - {eval_time: 14m, alertname: RataHQListedSplitPending, exp_alerts: []}
   - name: one restart warns and a restart loop pages
     interval: 1m
     input_series:

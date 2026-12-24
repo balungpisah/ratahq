@@ -100,4 +100,4 @@ RataHQ now supports passkeys. An ordinary session signed in to RataHQ can list t
 `GET /api/v1/subject/passkeys`. Once the account has a passkey, it confirms linking, unlinking,
 sharing, generating recovery codes and leaving. A provider sign-in still confirms closing a
 departure or cancelling a passkey removal. Product sessions continue to use their provider.
-The [public contract](../../api/production-consumer-v1/README.md) describes the current flows.
+The public contract (`api/production-consumer-v1/README.md`) describes the current flows.
