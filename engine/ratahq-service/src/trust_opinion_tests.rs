@@ -360,7 +360,12 @@ async fn transition(
     fixture
         .service
         .commit(|owner| {
-            owner.transition_identity_membership(&membership, transition, "trust-opinion-test")
+            owner.transition_identity_membership(
+                MANAGEMENT_CLIENT,
+                &membership,
+                transition,
+                "trust-opinion-test",
+            )
         })
         .await
         .unwrap();

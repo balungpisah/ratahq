@@ -87,6 +87,8 @@ interface IdentityProposal {
   payload_digest?: string;
   left_without_sign_in?: string[];
   not_restored?: string;
+  sign_ins_left_out?: string[];
+  returned_since_merge?: string[];
   payload?: { payload?: { assignments?: Record<string, { assignment?: string }> } };
 }
 
@@ -538,10 +540,14 @@ export function OperatorApp() {
         return cannotSend("Read the proposal first: only the proposal shown can be approved.");
       }
       const separated = proposalResult?.left_without_sign_in ?? [];
+      const leftOut = proposalResult?.sign_ins_left_out ?? [];
+      const returned = proposalResult?.returned_since_merge ?? [];
       const notice = [
         separated.length > 0 && `, leaving ${separated.join(", ")} without any sign-in`,
         proposalResult?.not_restored &&
           `, giving ${proposalResult.not_restored} no account back for good`,
+        leftOut.length > 0 && `, leaving out ${leftOut.join(", ")}`,
+        returned.length > 0 && `, after a return of ${returned.join(", ")}`,
         ambiguous.length > 0 && `, leaving the owner of ${ambiguous.join(", ")} undecided`,
       ];
       return operatorRequest(
@@ -1122,6 +1128,20 @@ export function OperatorApp() {
                     <Notice tone="danger" role="status">
                       <strong>This person does not get their account back:</strong>{" "}
                       <code>{proposalResult.not_restored}</code>. This merge cannot be undone again.
+                    </Notice>
+                  ) : null}
+                  {proposalResult?.sign_ins_left_out?.length ? (
+                    <Notice tone="warn" role="status">
+                      <strong>This merge leaves out sign-ins:</strong>{" "}
+                      <code>{proposalResult.sign_ins_left_out.join(", ")}</code>. A return of the
+                      account closed them, and they stay closed.
+                    </Notice>
+                  ) : null}
+                  {proposalResult?.returned_since_merge?.length ? (
+                    <Notice tone="warn" role="status">
+                      <strong>An account came back since this merge:</strong>{" "}
+                      <code>{proposalResult.returned_since_merge.join(", ")}</code>. Check that the
+                      assignments still fit the person it was returned to.
                     </Notice>
                   ) : null}
                   {ambiguous.length > 0 ? (

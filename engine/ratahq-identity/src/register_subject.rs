@@ -73,14 +73,14 @@ fn rights_admits(
 }
 
 /// A departure session lives only while its membership is `leaving`; the binding it names is
-/// the one the leave revoked, unless a split has ended it since.
+/// the one the leave revoked, unless something else has ended it since.
 fn departure_admits(
     binding: &BindingRecord,
     membership: &MembershipRecord,
     person: &PersonRecord,
 ) -> bool {
     binding.membership_id == membership.membership_id
-        && binding.fenced_by != Some(BindingFence::Split)
+        && binding.fenced_by == Some(BindingFence::Departure)
         && membership.state == MembershipState::Leaving
         && person.admits_relation()
 }
@@ -230,27 +230,12 @@ impl IdentityRegister {
         authenticated_at: u64,
     ) -> Result<SubjectCapability, IdentityError> {
         let no_session = || refused("no ordinary session for this login");
-        let key = principal.key().canonical();
-        let mut candidates = self
-            .indexes
-            .bindings_with_key(&key)
-            .filter_map(|binding| self.bindings.get(binding))
+        let binding = self
+            .leaving_sign_in(principal.key(), principal.application())
             .filter(|binding| {
-                binding.state == BindingState::Revoked
-                    && binding.fenced_by == Some(BindingFence::Departure)
-                    && self.sign_in_route_admits(binding, principal.application(), Some(&used))
-                    && self
-                        .memberships
-                        .get(&binding.membership_id)
-                        .is_some_and(|membership| {
-                            membership.state == MembershipState::Leaving
-                                && &membership.application == principal.application()
-                        })
-            });
-        let binding = candidates.next().ok_or_else(no_session)?;
-        if candidates.next().is_some() {
-            return Err(no_session());
-        }
+                self.sign_in_route_admits(binding, principal.application(), Some(&used))
+            })
+            .ok_or_else(no_session)?;
         let membership = self
             .memberships
             .get(&binding.membership_id)
@@ -259,8 +244,11 @@ impl IdentityRegister {
             .persons
             .get(&membership.subject)
             .ok_or_else(no_session)?;
-        // A compromised or recovery-held person's leftover account never resumes a departure.
-        if !departure_admits(binding, membership, person) || !person.control.is_current() {
+        // A compromised or recovery-held person's leftover account never resumes a departure. It
+        // may object to a return, and [`Self::close_departure`] refuses it meanwhile.
+        if !departure_admits(binding, membership, person)
+            || !(person.control.is_current() || self.leaving_may_object(&membership.subject))
+        {
             return Err(no_session());
         }
         Ok(SubjectCapability {
@@ -282,6 +270,51 @@ impl IdentityRegister {
             step_up: StepUpProof::None,
             origin: SubjectOrigin::ProviderLogin,
         })
+    }
+
+    /// The one sign-in with `key` that the leave of a still open departure of `application`
+    /// fenced, where nobody holds the key since.
+    pub(super) fn leaving_sign_in(
+        &self,
+        key: &BindingKey,
+        application: &ApplicationId,
+    ) -> Option<&BindingRecord> {
+        let key = key.canonical();
+        if self.key_reservations.contains_key(&key) {
+            return None;
+        }
+        let mut candidates = self
+            .indexes
+            .bindings_with_key(&key)
+            .filter_map(|binding| self.bindings.get(binding))
+            .filter(|binding| {
+                binding.state == BindingState::Revoked
+                    && binding.fenced_by == Some(BindingFence::Departure)
+                    && self
+                        .memberships
+                        .get(&binding.membership_id)
+                        .is_some_and(|membership| {
+                            // One already quarantined when the leave began opens nothing now.
+                            membership.state == MembershipState::Leaving
+                                && &membership.application == application
+                                && membership.departure.as_ref().is_some_and(|leave| {
+                                    leave.bindings.get(&binding.binding_id)
+                                        == Some(&BindingState::Active)
+                                })
+                        })
+            });
+        let one = candidates.next()?;
+        candidates.next().is_none().then_some(one)
+    }
+
+    /// Whether a return is open that a sign-in of this person may object to: they had control
+    /// when it was approved, and it overrules no earlier objection.
+    fn leaving_may_object(&self, subject: &SubjectId) -> bool {
+        self.recovery_attempts.get(subject).is_some_and(|attempt| {
+            attempt.contested_at.is_none() && attempt.prior_control.is_current()
+        }) && self
+            .open_return(subject)
+            .is_some_and(|open| open.overrules.is_none())
     }
 
     /// The departure anchor for an ordinary session whose own leave committed but whose
@@ -350,7 +383,10 @@ impl IdentityRegister {
             .get(subject)
             .is_some_and(|person| person.control == ControlState::RecoveryHeld)
             && self.recovery_attempts.get(subject).is_some_and(|attempt| {
-                attempt.membership == membership.membership_id && attempt.contested_at.is_none()
+                attempt.contested_at.is_none()
+                    && attempt
+                        .code()
+                        .is_some_and(|(begun, _)| begun == &membership.membership_id)
             })
             && &membership.subject == subject
             && !membership.state.is_terminal()

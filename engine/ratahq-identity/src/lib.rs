@@ -178,6 +178,7 @@
 //! investigate and repair, never a legitimate way to multiply portable trust and never, by
 //! suspicion alone, evidence of fraud.
 
+pub mod account_return;
 pub mod capability;
 pub mod domain;
 pub mod error;
@@ -193,6 +194,11 @@ pub mod recovery;
 pub mod register;
 pub mod subject;
 
+pub use account_return::{
+    ClosedAccess, LeaveDecision, PersonCheck, ReturnApproval, ReturnCommitment, ReturnCompletion,
+    ReturnContact, ReturnGround, ReturnHold, ReturnRefusal, ReturnState, ReturnStatus,
+    ReturnStopper, ReturnedMembership, StoppedReturn,
+};
 pub use capability::{
     ConstitutionalBootstrap, EnrolmentCapability, EnrolmentOrigin, RoleCapability,
 };
@@ -201,7 +207,7 @@ pub use domain::{
     AuthenticatedPrincipal, BindingId, BindingKey, ExternalPrincipalRef, HandleDerivationKey,
     MembershipHandle, MembershipId, NamespaceScopeKind, NamespaceVersion, ParticipationEpochId,
     PresentationAlias, ProofClass, ProviderIssuer, ProviderKind, ProviderRouteId, ProviderSubject,
-    ResolutionCaseId, TenantId,
+    ResolutionCaseId, ReturnId, TenantId,
 };
 pub use error::IdentityError;
 pub use event::{

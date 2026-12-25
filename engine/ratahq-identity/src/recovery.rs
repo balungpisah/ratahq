@@ -121,26 +121,59 @@ pub struct RecoveryCodeSet {
     pub(crate) added_through: Option<crate::domain::BindingId>,
 }
 
-/// A begun recovery of one person.
+/// A begun recovery of one person: by a recovery code, or as a return of their account.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RecoveryAttempt {
-    /// The membership whose code began it.
-    pub membership: MembershipId,
     pub begun_at: u64,
-    pub quarantine_until: u64,
     /// The control state the begin replaced; a contest restores it.
     pub prior_control: ControlState,
+    /// Set on a recovery by code only: a stopped return leaves no attempt.
     pub contested_at: Option<u64>,
-    /// The sign-in the code set that began it was enrolled through, as that set recorded it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) added_through: Option<crate::domain::BindingId>,
     /// The sign-in that contested it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) contested_through: Option<crate::domain::BindingId>,
     /// Adjudicators who may not complete this attempt: whoever recorded the compromise it
     /// answers (no investigate-and-approve).
     pub conflicted_adjudicators: Vec<ActorRef>,
+    pub basis: RecoveryBasis,
+}
+
+/// What a recovery rests on, and so who can complete it: an adjudicator completes one begun by
+/// a code, and nobody but the returning person completes a return.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields, tag = "kind", rename_all = "kebab-case")]
+pub enum RecoveryBasis {
+    Code {
+        /// The membership whose code began it.
+        membership: MembershipId,
+        quarantine_until: u64,
+        /// The sign-in the code set that began it was enrolled through, as that set recorded it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        added_through: Option<crate::domain::BindingId>,
+    },
+    Return(crate::account_return::OpenReturn),
+}
+
+impl RecoveryAttempt {
+    /// The membership whose code began it and the end of its quarantine; `None` for a return.
+    pub(crate) fn code(&self) -> Option<(&MembershipId, u64)> {
+        match &self.basis {
+            RecoveryBasis::Code {
+                membership,
+                quarantine_until,
+                ..
+            } => Some((membership, *quarantine_until)),
+            RecoveryBasis::Return(_) => None,
+        }
+    }
+
+    pub(crate) fn added_through(&self) -> Option<&crate::domain::BindingId> {
+        match &self.basis {
+            RecoveryBasis::Code { added_through, .. } => added_through.as_ref(),
+            RecoveryBasis::Return(_) => None,
+        }
+    }
 }
 
 /// What a person's own session may learn about a pending attempt.

@@ -248,7 +248,7 @@ In Rust library code, use `ConsumerClient::{submit_typed_claim, submit_lifecycle
 
 - `POST /api/v1/memberships` with `{"account_ref": "<1-128 ASCII [A-Za-z0-9._-]>"}` and `Idempotency-Key` header enrols a user and returns `{"result": {"membership_handle": "<32 hex>", "state": "unclaimed", "created": true|false}}`.
 - `GET /api/v1/memberships/{handle}` reads `state` and `lifecycle` (`provisional | active | restricted | suspended | leaving | terminated | superseded | tombstoned`). `state` is `unclaimed`, `operator-declared` (set up directly by the RataHQ operator) or `claimed` (its person accepted a claim link). Unknown and foreign handles collapse to `422 membership-not-admitted`.
-- `POST /api/v1/memberships/{handle}/invitations` issues a single-delivery `inv1_…` (24 h) first-binding invitation.
+- `POST /api/v1/memberships/{handle}/invitations` issues a single-delivery `inv1_…` (24 h) first-binding invitation. It is only for a first sign-in; a member who signed in before, or is suspended, is `membership-not-admitted`.
 - **Unclaimed boundary:** An enrolled member starts `unclaimed` (counts inside this application with a provisional budget). A sign-in through the platform's own provider, including an invitation, does not claim it or open cross-platform use.
 
 ---

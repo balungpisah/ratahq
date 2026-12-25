@@ -41,18 +41,25 @@ fn row(collection: &str, key: &str, tenant: Option<&str>, written: u64, value: &
     }
 }
 
+/// The vectors were computed by hand for rows of schema version 1.
 fn vector_row_one() -> EntityRow {
-    row(
-        "identity/person",
-        "person-1",
-        Some("tenant-a"),
-        7,
-        br#"{"v":1}"#,
-    )
+    EntityRow {
+        schema_version: 1,
+        ..row(
+            "identity/person",
+            "person-1",
+            Some("tenant-a"),
+            7,
+            br#"{"v":1}"#,
+        )
+    }
 }
 
 fn vector_row_two() -> EntityRow {
-    row("client/meta", "-", None, 5, br#"{"retention_policy":null}"#)
+    EntityRow {
+        schema_version: 1,
+        ..row("client/meta", "-", None, 5, br#"{"retention_policy":null}"#)
+    }
 }
 
 fn scalars(clock: u64, length: u64, head: &str) -> ClientAuthHeadScalars {
@@ -735,26 +742,36 @@ fn verify_load_refuses_unsupported_schema_version_before_mac() {
             &AuthorityChanges::unknown_base(vec![upsert("a/x", "one", b"one")]),
         )
         .unwrap();
-    let mut row = inserted_row(&advance, 0);
-    row.schema_version = ENTITY_SCHEMA_VERSION + 1;
     let verifying_key = verifying_key();
-    let refused = verify_load(
-        &LoadContext {
-            keys: &keys,
-            verifying_key: &verifying_key,
-            operator: OPERATOR,
-            stored_revision: SnapshotRevision(1),
-        },
-        &advance.head_bytes,
-        vec![row],
-        std::iter::empty(),
-        |_| Ok(()),
-        |_| Ok(()),
-    );
-    assert!(matches!(
-        refused,
-        Err(IntegrityError::UnsupportedSchemaVersion { version, .. }) if version == ENTITY_SCHEMA_VERSION + 1
-    ));
+    // Another form is never read, neither a later one nor the one before.
+    for other in [ENTITY_SCHEMA_VERSION + 1, ENTITY_SCHEMA_VERSION - 1] {
+        let mut row = inserted_row(&advance, 0);
+        row.schema_version = other;
+        let refused = verify_load(
+            &LoadContext {
+                keys: &keys,
+                verifying_key: &verifying_key,
+                operator: OPERATOR,
+                stored_revision: SnapshotRevision(1),
+            },
+            &advance.head_bytes,
+            vec![row],
+            std::iter::empty(),
+            |_| Ok(()),
+            |_| Ok(()),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            refused,
+            IntegrityError::UnsupportedSchemaVersion { version, .. } if version == other
+        ));
+        assert!(
+            refused
+                .to_string()
+                .contains("make the database and the removals list anew together"),
+            "{refused}"
+        );
+    }
 }
 
 #[test]

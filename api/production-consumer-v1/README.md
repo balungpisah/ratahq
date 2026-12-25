@@ -81,8 +81,12 @@ notice for both adjudicators, not a refusal; it is absent when a split separates
 split marks everything of the merged person `ambiguous`, nobody restores them: `not_restored` names
 them, they get no account back, and the merge cannot be split a second time. The exception is the
 split of a restored database where it is unknown who left: `ambiguous` separates the two people
-there, so `left_without_sign_in` names the person. A client must show both fields to the approver
-before it approves.
+there, so `left_without_sign_in` names the person. A merge proposal names in `sign_ins_left_out`
+each sign-in that a completed return of an account closed for one of the two people: the merge goes
+ahead without it, and it stays closed. A split proposal names in `returned_since_merge` each person
+whose account came back by a completed return since the merge, because the assignments may no longer
+fit. Both fields are absent when there is none, and no route completes a return yet. A client must
+show all four fields to the approver before it approves.
 A refused approval, including one the identity register refuses because a precondition
 changed, leaves the proposal pending. A proposal whose proposer was revoked after filing is
 `409 identity-proposal-closed`, even if the proposer was later rotated back in. Other refusals:
@@ -212,9 +216,16 @@ First-binding invitations (owner decision 1): `POST /api/v1/memberships/{handle}
 (`{created_at_unix_seconds}`, `Idempotency-Key`) is called by the application's **own** workload
 (`trust-submit`) for a membership of its own application. The response to the issuing request
 carries `invitation` (`inv1_…`, 24 h) once; it is never stored, never in history, and absent on an
-exact replay (issue again under a new key). Issuing again replaces the previous invitation. A
-handle outside the caller's application is `422 membership-not-admitted`; management and
-adjudicator credentials are refused. History records `identity-invitation-issued` by handle.
+exact replay (issue again under a new key). Issuing again replaces the previous invitation. An
+invitation is only for a true first sign-in, checked when it is issued and again when it is
+redeemed: the membership is not suspended, nobody ever signed in to it through a provider (a closed
+or unlinked sign-in counts, and so does one by an earlier holder, or from before a merge, a repaired
+merge or a new start after leaving), and its person is in control of their account and has not lost
+every sign-in elsewhere. It never gives an account back, and a recorded compromise withdraws what is
+outstanding. After a merge with an account in use, no invitation opens the account the merge
+touched, also when the merge was undone. Whoever has no sign-in there then has no other way in until
+the return of an account can be used; the application goes on working with the record. Any other membership, and a handle outside the caller's application, is
+`422 membership-not-admitted`; management and adjudicator credentials are refused. History records `identity-invitation-issued` by handle.
 Recovering a lost issuing response: if the response never reached you (timeout, dropped
 connection), the invitation it carried cannot be retrieved — replaying the same
 `Idempotency-Key` returns the receipt without `invitation`. Issue again with a **new**
@@ -381,9 +392,10 @@ compromise it answers (`409 identity-recovery-adjudicator-conflict`). Starting o
 Completion ends all the person's passkeys, including any pending removal, and
 records `PasskeysEnded` in identity history when there were keys to end. A code
 does not sign the person in to add a replacement. Completion revives no
-terminal membership, reactivates nothing and resolves no case: a person whose bindings a
-compromise quarantined links a new provider account (a new first-binding invitation) and signs
-in normally once an adjudicator reactivates the suspended membership. History records
+terminal membership, reactivates nothing and resolves no case. Where a compromise quarantined every
+sign-in, completion gives no new one, and an application's invitation never does: invitations are
+only for a first sign-in. Giving a person their account back after two adjudicators have checked
+them is planned and not in this release. History records
 `subject-recovery-codes-enrolled`, `subject-recovery-begun`, `subject-recovery-contested` by
 handle and `identity-recovery-completed` without any canonical id. RataHQ has no delivery
 channel, so the card's "old and new channels receive actionable notice" is not met; notice is

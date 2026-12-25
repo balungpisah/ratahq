@@ -19,7 +19,7 @@
 //! | `ratahq-api roster publish --file roster.json` | Resolve a roster's entries through the live identity register (tenant-checked), sign under custody, publish durably. |
 //! | `ratahq-api membership invite --file invite.json` | DEVELOPMENT BUILDS ONLY (`dev-identity`): issue or replace one membership's first-binding invitation, printed once. Release builds refuse: applications issue invitations through `POST /api/v1/memberships/{handle}/invitations`. |
 //! | `ratahq-api operator-access renew` | Give the operator's own client one more year, in the last 60 days before its access ends. No route does this. Takes no input file. |
-//! | `ratahq-api membership transition --file transition.json` | Apply one operator membership lifecycle transition (never `leave` or `close-termination`, which are subject actions) through the sealed service commit path. |
+//! | `ratahq-api membership transition --file transition.json` | Apply one operator membership lifecycle transition (never `leave` or `close-termination`, which are subject actions) through the sealed service commit path. The file names as `actor` who decided it. |
 //! | `ratahq-api removals init` | Create the removals list at the configured `removals_file` from the departures and erasures the database holds. An existing list is never replaced. |
 
 use std::{
@@ -834,6 +834,8 @@ async fn roster_publish(runtime: LoadedRuntime, path: &Path) -> Result<(), Strin
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MembershipTransitionFile {
+    /// The client id of whoever decided this: the operator, or an identity adjudicator.
+    actor: String,
     #[serde(default)]
     membership: Option<String>,
     #[serde(default)]
@@ -930,10 +932,11 @@ async fn membership_transition(runtime: LoadedRuntime, path: &Path) -> Result<()
     let membership_id = resolve_membership_id(service.service().identity(), &file)?;
     let resolved = membership_id.clone();
     let transition = file.transition;
+    let actor = file.actor;
     let reason_class = file.reason_class;
     let state = service
         .commit(move |owner| {
-            owner.transition_identity_membership(&resolved, transition, &reason_class)
+            owner.transition_identity_membership(&actor, &resolved, transition, &reason_class)
         })
         .await
         .map_err(|error| format!("membership transition refused: {error}"))?;
@@ -991,6 +994,7 @@ async fn membership_invite(_runtime: LoadedRuntime, _path: &Path) -> Result<(), 
 async fn membership_invite(runtime: LoadedRuntime, path: &Path) -> Result<(), String> {
     let file: MembershipInviteFile = read_input(path)?;
     let addressing = MembershipTransitionFile {
+        actor: String::new(),
         membership: file.membership,
         application: file.application,
         subject: file.subject,
@@ -1445,6 +1449,7 @@ mod tests {
     #[test]
     fn membership_addressing_accepts_exactly_one_shape() {
         let direct = MembershipTransitionFile {
+            actor: "client-management".to_owned(),
             membership: Some("mem-1".to_owned()),
             application: None,
             subject: None,
@@ -1456,6 +1461,7 @@ mod tests {
             Ok(MembershipAddressing::Direct(_))
         ));
         let pair = MembershipTransitionFile {
+            actor: "client-management".to_owned(),
             membership: None,
             application: Some(APPLICATION.to_owned()),
             subject: Some("subject-1".to_owned()),
@@ -1467,6 +1473,7 @@ mod tests {
             Ok(MembershipAddressing::Pair { .. })
         ));
         let mixed = MembershipTransitionFile {
+            actor: "client-management".to_owned(),
             membership: Some("mem-1".to_owned()),
             application: Some(APPLICATION.to_owned()),
             subject: Some("subject-1".to_owned()),
@@ -1475,6 +1482,7 @@ mod tests {
         };
         assert!(membership_addressing(&mixed).is_err());
         let missing = MembershipTransitionFile {
+            actor: "client-management".to_owned(),
             membership: None,
             application: Some(APPLICATION.to_owned()),
             subject: None,
@@ -1482,6 +1490,20 @@ mod tests {
             reason_class: "incident".to_owned(),
         };
         assert!(membership_addressing(&missing).is_err());
+    }
+
+    #[test]
+    fn a_membership_transition_names_who_decided_it() {
+        let named = json!({
+            "actor": "client-management",
+            "membership": "mem-1",
+            "transition": "supersede",
+            "reason_class": "incident",
+        });
+        serde_json::from_value::<MembershipTransitionFile>(named.clone()).unwrap();
+        let mut unnamed = named;
+        unnamed.as_object_mut().unwrap().remove("actor");
+        assert!(serde_json::from_value::<MembershipTransitionFile>(unnamed).is_err());
     }
 
     #[test]

@@ -1012,6 +1012,7 @@ fn a_waiting_opinion_is_prepared_again_when_its_turn_comes() {
             .await
             .commit(|owner| {
                 owner.transition_identity_membership(
+                    "client-http-management",
                     &fixture.referee_membership,
                     ratahq_identity::MembershipTransition::Suspend,
                     "suspended-while-an-opinion-waits",

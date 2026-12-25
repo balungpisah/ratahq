@@ -5,6 +5,7 @@ import { OperatorApp } from "../surfaces/operator/OperatorApp";
 const DIGEST = `sha256:${"a".repeat(64)}`;
 const PROPOSAL = "b".repeat(64);
 const OTHER = "e".repeat(64);
+const LEFT_OUT = "c".repeat(64);
 const CLIENT = {
   client_id: "client-one",
   application_id: "app-alpha",
@@ -39,6 +40,11 @@ const REPLIES: Record<string, unknown> = {
     proposal_id: PROPOSAL,
     payload_digest: DIGEST,
   },
+  [`/operator/identity/merge-proposals/${LEFT_OUT}`]: {
+    proposal_id: LEFT_OUT,
+    payload_digest: DIGEST,
+    sign_ins_left_out: ["binding-0001"],
+  },
   [`/operator/identity/split-proposals/${OTHER}`]: {
     proposal_id: OTHER,
     payload_digest: DIGEST,
@@ -58,6 +64,7 @@ const REPLIES: Record<string, unknown> = {
     proposal_id: PROPOSAL,
     payload_digest: DIGEST,
     left_without_sign_in: ["subject-sam"],
+    returned_since_merge: ["subject-kim"],
   },
 };
 
@@ -213,6 +220,32 @@ describe("identity decisions", () => {
     expect(notice.parentElement?.textContent).toContain("subject-sam");
     expect(button("Approve proposal").getAttribute("data-agent-confirm")).toContain(
       "leaving subject-sam without any sign-in",
+    );
+  });
+
+  it("tells who came back since the merge that a split repairs", async () => {
+    await openTab("Identity & Recovery");
+    type("Reason class", "same-human-evidence");
+    await choose("Proposal type", "Split proposal");
+    type("Proposal ID", PROPOSAL);
+    press("Read proposal");
+    const notice = (await screen.findByText(/came back since this merge/)).parentElement;
+    expect(notice?.textContent).toContain("subject-kim");
+    expect(button("Approve proposal").getAttribute("data-agent-confirm")).toContain(
+      "after a return of subject-kim",
+    );
+  });
+
+  it("tells which sign-ins a merge leaves out", async () => {
+    await openTab("Identity & Recovery");
+    type("Reason class", "same-human-evidence");
+    type("Proposal ID", LEFT_OUT);
+    press("Read proposal");
+    const notice = (await screen.findByText(/leaves out sign-ins/)).parentElement;
+    expect(notice?.textContent).toContain("binding-0001");
+    expect(notice?.textContent).toContain("stay closed");
+    expect(button("Approve proposal").getAttribute("data-agent-confirm")).toContain(
+      "leaving out binding-0001",
     );
   });
 

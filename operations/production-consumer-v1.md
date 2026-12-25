@@ -199,10 +199,13 @@ through the live identity register, refuses any entry whose membership belongs t
 tenant, signs under the tenant's governor seed, and publishes. A non-advancing version is
 refused.
 
-`membership transition` takes `{"transition", "reason_class"}` plus exactly one addressing
+`membership transition` takes `{"actor", "transition", "reason_class"}` plus exactly one addressing
 shape — `{"membership": "..."}` directly, or `{"application": "...", "subject": "..."}`
 resolved through the pair reservation — and applies the transition through the ordinary
-commit path. Address the membership directly once it is terminal. `leave` and `close-termination` are refused: departure is the subject's own act and
+commit path. `actor` is the client id of whoever decided it: the operator's own client or an
+identity adjudicator; any other is refused. The command cannot check who runs it, so name the
+person who really decided: history shows them, and whoever ends a membership may not approve
+the planned return of its person's account. Address the membership directly once it is terminal. `leave` and `close-termination` are refused: departure is the subject's own act and
 needs that subject's capability, which the operator channel cannot hold
 (`docs/plans/end-person-authentication.md`, decision 2).
 
@@ -929,11 +932,13 @@ and that merge is then undone for the first time, their leave is cancelled. The
 person sees the notice and can leave again.
 A leave that the repeated split cancels does not count as evidence of who left,
 so it is no reason to refuse a named assignment.
-Startup refuses both open and closed departures that lack their identifier
-or prior state. This can appear as `authority rows refuse start (loader)`
-before the list is read. For this error or a list version mismatch, stop
-and keep the database and list together. Only in a disposable development
-setup, recreate both the database and the list with the current release.
+The database rows have one form too, and there is no reader for an earlier one. A release that
+changed it refuses to start with `authority rows refuse start (row-schema)` and names both
+versions. This happens before the list is read. A backup taken with the earlier release is
+refused in the same way. For this error or a list version mismatch, stop and keep the database
+and the list together: the release that wrote them still reads them. Only in a disposable
+development setup, recreate both the database and the list with the current release, never one
+of the two; [clean-cut-deployment.md](clean-cut-deployment.md) has the procedure.
 
 **Never rebuild the list from a database that holds real data.** Doing so loses
 every entry absent from that database, including departures and erasures since
@@ -992,6 +997,11 @@ write and that is not part of the database or its backups. Then:
 | A changed, missing, reordered or foreign line | The start is refused. |
 | The database holds a listed membership id for another person | The start is refused, and the message gives the line. The database went on with an older copy of the list, or without one. Use the list this database ran with, or restore the backup again and start it with the newest list. |
 | `removals_file` is not set | The start is refused. Only a development setup without real people may set `"development_without_removals_list": true` instead; every start then logs the warning `startup-removals-disabled-for-development`, and a restore can undo a removal. |
+
+The restored copy does not know a sign-in from after it was made, and the list does not record
+sign-ins. Whoever signed in for the first time since then counts as never having signed in: an
+invitation works for them again, also one that the copy still holds open. Before the application
+issues new invitations, check the open ones and find out, from its own records, who had signed in.
 
 To restore: put the **newest** copy of the list in place, then start the restored database or run
 an offline command on it. A listed erasure also erases a record that was corrected or revoked in

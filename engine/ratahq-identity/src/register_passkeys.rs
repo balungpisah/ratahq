@@ -24,7 +24,7 @@ fn refused<T>(refusal: PasskeyRefusal) -> Result<T, IdentityError> {
 
 pub(super) enum PasskeyEnd<'a> {
     Departure(&'a str),
-    Recovery,
+    Recovery(&'a str),
 }
 
 impl IdentityRegister {
@@ -567,6 +567,26 @@ impl IdentityRegister {
             })
     }
 
+    /// `duplicate` left the RataHQ account they had before a merge, as the list says, and the
+    /// split separates them again: their pending replacement ends, as at that departure.
+    pub(super) fn end_departed_replacements(&mut self, duplicate: &SubjectId) {
+        if self.memberships_of(duplicate).any(|held| {
+            held.state.admits_attach_or_restore_binding()
+                && self.is_ratahq_application(&held.application)
+        }) {
+            return;
+        }
+        for person in self
+            .merged_replacements(duplicate)
+            .into_iter()
+            .chain([duplicate.clone()])
+        {
+            if !self.has_passkeys(&person) {
+                self.passkeys.remove(&person);
+            }
+        }
+    }
+
     /// End every passkey of the person, including one whose removal was pending.
     pub(super) fn end_passkeys(
         &mut self,
@@ -586,11 +606,11 @@ impl IdentityRegister {
         let reason_class = match end {
             PasskeyEnd::Departure(_) if set.passkeys.is_empty() => return Ok(()),
             PasskeyEnd::Departure(reason) => reason,
-            PasskeyEnd::Recovery => {
+            PasskeyEnd::Recovery(reason) => {
                 // Preserve the device handle and never reuse a credential ordinal.
                 set.passkeys.clear();
                 self.passkeys.insert(subject.clone(), set);
-                "recovery-completed"
+                reason
             }
         };
         self.append(
@@ -646,7 +666,6 @@ mod tests {
         provider_verify::test_tokens::{NOW, route_config, valid_ed_token},
     };
 
-    const ORIGIN: &str = "https://me.example";
     const HANDLE: [u8; 16] = [7; 16];
     /// A minute after the first passkey stopped being new.
     const SETTLED: u64 = NOW + NEW_PASSKEY_WAIT_SECONDS + 60;
@@ -664,17 +683,6 @@ mod tests {
         login_settled(&mut register, "alice", "sub-alice");
         login_settled(&mut register, "bob", "sub-bob");
         register
-    }
-
-    fn device(seed: u8) -> SoftwarePasskey {
-        SoftwarePasskey::new(ORIGIN, seed)
-    }
-
-    fn new_passkey(device: &mut SoftwarePasskey, handle: [u8; 16]) -> NewPasskey {
-        let site = PasskeySite::new(ORIGIN).unwrap();
-        let (options, pending) = site.start_adding(handle, "RataHQ account", &[]).unwrap();
-        site.finish_adding(pending, &device.create(&options))
-            .unwrap()
     }
 
     fn first(register: &mut RegisterHarness, device: &mut SoftwarePasskey) -> u64 {
@@ -1159,6 +1167,38 @@ mod tests {
         );
         let mut listed = rows_roundtrip(&listed);
         assert_eq!(listed.passkeys.get(&alice), register.passkeys.get(&alice));
+        // The repeated split knows from the list who left. Only alice's own departure ends her
+        // pending replacement.
+        let hers = split.assignments.keys().find(|id| {
+            split.assignments[*id]
+                == SplitAssignment::AssignTo {
+                    subject: alice.clone(),
+                }
+        });
+        for (left, kept) in [(&alice, false), (&bob, true)] {
+            let evidence = SplitDepartureEvidence {
+                relations: BTreeMap::from([(
+                    hers.unwrap().clone(),
+                    BTreeMap::from([("ab".repeat(32), BTreeSet::from([left.clone()]))]),
+                )]),
+                ..SplitDepartureEvidence::default()
+            };
+            let mut repeated = rows_roundtrip(&listed);
+            repeated
+                .split_merge_at(
+                    &adjudicator(),
+                    split.clone(),
+                    NOW,
+                    Some(&evidence),
+                    &BTreeMap::new(),
+                )
+                .unwrap();
+            assert_eq!(
+                rows_roundtrip(&repeated).passkeys.contains_key(&alice),
+                kept,
+                "{left} left"
+            );
+        }
         listed
             .split_merge_at(
                 &adjudicator(),
@@ -1181,6 +1221,72 @@ mod tests {
             .split_merge_at(&adjudicator(), split, NOW, None, &BTreeMap::new())
             .unwrap();
         assert!(!rows_roundtrip(&restored).passkeys.contains_key(&alice));
+    }
+
+    #[test]
+    fn only_a_leave_that_stands_erases_the_empty_set_at_a_repeated_split() {
+        let mut register = recovery_with_passkeys();
+        let (alice, bob) = (subject("alice"), subject("bob"));
+        register
+            .complete_recovery(&adjudicator(), &alice, AFTER_QUARANTINE)
+            .unwrap();
+        let split = merge_into(&mut register, "bob", "alice", "sub-alice");
+        let left = register
+            .pair_reserving_membership(&bob, &application(APP_A))
+            .unwrap()
+            .membership_id
+            .clone();
+        register
+            .end_listed_split_access(&policy(), &split.merge_case, NOW, &BTreeMap::new())
+            .unwrap();
+        register
+            .reapply_departure(
+                test_bootstrap(),
+                ActorRef::new("removals-list").unwrap(),
+                &left,
+                DepartureStage::Left,
+            )
+            .unwrap();
+        let leave = register
+            .membership(&left)
+            .unwrap()
+            .departure_id()
+            .unwrap()
+            .to_owned();
+        let hers = split
+            .assignments
+            .iter()
+            .find(|(_, to)| matches!(to, SplitAssignment::AssignTo { .. }))
+            .unwrap()
+            .0;
+        for stands in [false, true] {
+            let evidence = SplitDepartureEvidence {
+                own: stands.then(|| leave.clone()).into_iter().collect(),
+                relations: BTreeMap::from([(
+                    hers.clone(),
+                    BTreeMap::from([(leave.clone(), BTreeSet::from([alice.clone()]))]),
+                )]),
+            };
+            let mut repeated = rows_roundtrip(&register);
+            repeated
+                .split_merge_at(
+                    &adjudicator(),
+                    split.clone(),
+                    NOW,
+                    Some(&evidence),
+                    &BTreeMap::new(),
+                )
+                .unwrap();
+            let repeated = rows_roundtrip(&repeated);
+            // Alice left, or she has her account and her pending replacement back.
+            assert_eq!(repeated.passkeys.contains_key(&alice), !stands);
+            assert_eq!(
+                repeated
+                    .pair_reserving_membership(&alice, &application(APP_A))
+                    .is_some(),
+                !stands
+            );
+        }
     }
 
     fn merge_with_rebound_login(register: &mut RegisterHarness) -> SplitAuthorization {

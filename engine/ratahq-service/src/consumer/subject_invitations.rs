@@ -295,6 +295,15 @@ impl RataHqService {
             &intent.workload,
             &command.membership_handle,
         )?;
+        // Asked here and not while preparing: an exact replay still answers after the sign-in.
+        // The answer is the one for any membership that takes no invitation.
+        if !self
+            .identity()
+            .membership(&membership)
+            .is_some_and(|membership| self.identity().awaits_first_sign_in(membership))
+        {
+            return Err(not_admitted());
+        }
         let expires_at =
             self.issue_workload_invitation(&intent.workload.client_id, &membership, &secret, now)?;
         let result = InvitationIssuedResult {

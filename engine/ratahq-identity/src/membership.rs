@@ -33,9 +33,10 @@ use ratahq_engine::SubjectId;
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    account_return::ReturnHold,
     domain::{
-        ApplicationId, BindingId, BindingKey, MembershipHandle, MembershipId, ParticipationEpochId,
-        PresentationAlias, ProofClass, ResolutionCaseId, TenantId,
+        ActorRef, ApplicationId, BindingId, BindingKey, MembershipHandle, MembershipId,
+        ParticipationEpochId, PresentationAlias, ProofClass, ResolutionCaseId, TenantId,
     },
     person::ParticipationEpochStatus,
     provider_route::SignInRoute,
@@ -205,6 +206,10 @@ pub(crate) struct Departure {
     pub bindings: std::collections::BTreeMap<BindingId, BindingState>,
     pub starter: Option<BindingId>,
     pub notified: bool,
+    /// The return of the account ended every sign-in that could finish this leave, so its
+    /// person finishes or cancels it from their RataHQ account.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub person_decides: bool,
 }
 
 /// One application membership. Every field the card requires a membership to record and that
@@ -232,6 +237,10 @@ pub struct MembershipRecord {
     pub(crate) departure: Option<Departure>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub leave_cancelled: bool,
+    /// What the membership was before a compromise suspended it, until somebody decides about
+    /// it again. A suspension for another reason meanwhile takes its place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) before_compromise: Option<MembershipState>,
     pub membership_epoch: u64,
     pub binding_epoch: u64,
     pub creation_route: CreationRoute,
@@ -275,6 +284,33 @@ impl MembershipRecord {
     }
     pub fn departure_notified(&self) -> bool {
         self.departure.as_ref().is_some_and(|d| d.notified)
+    }
+
+    /// The state that was decided about this membership, apart from a compromise and an open
+    /// leave.
+    pub(crate) fn settled_state(&self) -> MembershipState {
+        match (&self.departure, self.before_compromise) {
+            (_, Some(before)) => before,
+            (Some(leave), None) if self.state == MembershipState::Leaving => {
+                if leave.suspended_during_leave {
+                    MembershipState::Suspended
+                } else {
+                    leave.before
+                }
+            }
+            _ => self.state,
+        }
+    }
+
+    /// Every hold on this membership. A compromise by itself is none.
+    pub fn holds(&self) -> BTreeSet<ReturnHold> {
+        let leaving = (self.state == MembershipState::Leaving).then_some(ReturnHold::Leaving);
+        let decided = match self.settled_state() {
+            MembershipState::Restricted => Some(ReturnHold::Restricted),
+            MembershipState::Suspended => Some(ReturnHold::Suspended),
+            _ => None,
+        };
+        leaving.into_iter().chain(decided).collect()
     }
 
     /// Whether a list replay began this departure, even after it was closed.
@@ -428,6 +464,9 @@ pub enum BindingCause {
     /// Rebound by an authorized merge under explicit per-binding authorization.
     MergeRebind,
     LeaveCancelled,
+    /// Moved by the split of an erroneous merge to an account of the person whose sign-in it
+    /// is, because the one it was on goes back to somebody else.
+    SplitMove,
 }
 
 impl BindingCause {
@@ -441,6 +480,7 @@ impl BindingCause {
             Self::Rejoin => "rejoin",
             Self::MergeRebind => "merge-rebind",
             Self::LeaveCancelled => "leave-cancelled",
+            Self::SplitMove => "split-move",
         }
     }
 }
@@ -455,6 +495,8 @@ pub enum BindingFence {
     Departure,
     /// Revoked by the leave of its membership, then ended by a split of an erroneous merge.
     Split,
+    /// Revoked by the leave of its membership, then ended by the return of the account.
+    Return,
 }
 
 impl BindingFence {
@@ -463,6 +505,7 @@ impl BindingFence {
         match self {
             Self::Departure => "departure-fence",
             Self::Split => "split-ended-departure-sign-in",
+            Self::Return => "return-ended-departure-sign-in",
         }
     }
 }
@@ -497,6 +540,11 @@ pub struct BindingRecord {
     /// filled in afterwards.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sign_in_route: Option<SignInRoute>,
+    /// Who alone decided to quarantine or end this provider sign-in, until it is restored or its
+    /// person's account is returned. None of them approves that return. What two adjudicators
+    /// decided, as in a merge, a split or an overruling return, names nobody.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub(crate) taken_by: BTreeSet<ActorRef>,
 }
 
 /// Crate-private deserialization mirror of [`BindingRecord`] for store rehydration only. The
@@ -521,6 +569,8 @@ pub(crate) struct StoredBindingRecord {
     added_through: Option<BindingId>,
     #[serde(default)]
     sign_in_route: Option<SignInRoute>,
+    #[serde(default)]
+    taken_by: BTreeSet<ActorRef>,
 }
 
 impl StoredBindingRecord {
@@ -539,6 +589,7 @@ impl StoredBindingRecord {
             fenced_by: self.fenced_by,
             added_through: self.added_through,
             sign_in_route: self.sign_in_route,
+            taken_by: self.taken_by,
         }
     }
 }

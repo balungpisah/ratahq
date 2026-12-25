@@ -358,6 +358,11 @@ impl IdentityRegister {
                         reason: "target membership already belongs to this person",
                     });
                 }
+                if working.open_return(&target.subject).is_some() {
+                    return Err(IdentityError::SubjectCapabilityRefused {
+                        reason: "the account of the membership's person is being returned",
+                    });
+                }
                 let new_pair = pair_key(&canonical_subject, &target.application);
                 if working.pair_reservations.contains_key(&new_pair) {
                     return Err(IdentityError::SubjectCapabilityRefused {
@@ -419,7 +424,30 @@ impl IdentityRegister {
                     "membership-claimed",
                     DependencyFence::NONE,
                 )?;
-                Ok(updated)
+                // A sign-in that a return of the claimant closed is no way back in through it.
+                let closed: Vec<BindingId> = working
+                    .provider_bindings_of(target_membership_id)
+                    .filter(|binding| {
+                        binding.state.holds_reservation()
+                            && working.closed_by_return(&updated.subject, &binding.key)
+                    })
+                    .map(|binding| binding.binding_id.clone())
+                    .collect();
+                for binding in closed {
+                    working.transition_binding(
+                        &cap.role,
+                        &binding,
+                        BindingTransition::Revoke,
+                        "claim-closed-sign-in",
+                    )?;
+                }
+                working
+                    .memberships
+                    .get(target_membership_id)
+                    .cloned()
+                    .ok_or_else(|| IdentityError::UnknownMembership {
+                        membership: target_membership_id.to_string(),
+                    })
             })
         })
     }
@@ -1673,17 +1701,8 @@ mod tests {
         rows_roundtrip(&register)
     }
 
-    fn invited(
-        h: &mut RegisterHarness,
-        membership: &MembershipId,
-        seed: u8,
-        sub: &str,
-    ) -> BindingId {
-        h.issue_invitation(&provisioner(), membership, &secret(seed), tokens::NOW)
-            .unwrap();
-        h.redeem_with(&secret(seed).expose_once(), APP_A, sub, tokens::NOW)
-            .unwrap()
-            .binding
+    fn invited(h: &mut RegisterHarness, membership: &MembershipId, sub: &str) -> BindingId {
+        let_in_by_invitation(h, membership, APP_A, sub)
     }
 
     /// Whoever signs in to APP_A with `from` links `to`.
@@ -1838,13 +1857,12 @@ mod tests {
             core_member(&mut h, "dana", "sub-dana");
             let moved = merge_into_declared(&mut h, &declared, app, moved);
             let mut ended = vec![
-                invited(&mut h, &declared, 2, "sub-invited"),
+                invited(&mut h, &declared, "sub-invited"),
                 link(&mut h, "sub-invited", "sub-linked"),
             ];
             ended.extend(moved);
             enrol_codes(&mut h, "sub-linked", 23);
-            h.issue_invitation(&provisioner(), &declared, &secret(3), tokens::NOW)
-                .unwrap();
+            outstanding_invitation(&mut h, &declared, 3);
             claim(&mut h, "sub-dana", &declared, tokens::NOW);
             ended.push(link(&mut h, "sub-linked", "sub-later"));
 
@@ -1868,11 +1886,10 @@ mod tests {
             let (mut h, declared) = with_declared();
             let (own, first) = core_member(&mut h, "dana", "sub-dana");
             merge_into_declared(&mut h, &declared, app, moved);
-            invited(&mut h, &declared, 2, "sub-invited");
+            invited(&mut h, &declared, "sub-invited");
             claim(&mut h, "sub-dana", &declared, tokens::NOW);
             let second = link_core(&mut h, "dana", "sub-dana", "sub-dana-second");
-            h.issue_invitation(&provisioner(), &own, &secret(3), tokens::NOW)
-                .unwrap();
+            outstanding_invitation(&mut h, &own, 3);
 
             let after = repair(&h, recorded);
             for binding in [&first, &second] {
@@ -1889,12 +1906,12 @@ mod tests {
             core_member(&mut h, "dana", "sub-dana");
             core_member(&mut h, "eve", "sub-eve");
             merge_into_declared(&mut h, &declared, APP_A, true);
-            let let_in = invited(&mut h, &declared, 2, "sub-invited");
+            let let_in = invited(&mut h, &declared, "sub-invited");
             claim(&mut h, "sub-dana", &declared, tokens::NOW);
             merge_into(&mut h, "case-later", "eve", "dana", Some(&let_in));
             let carried = h.binding(&let_in).unwrap().successor.clone().unwrap();
             let successor = h.binding(&carried).unwrap().membership_id.clone();
-            let again = invited(&mut h, &successor, 3, "sub-again");
+            let again = invited(&mut h, &successor, "sub-again");
             let own = link_core(&mut h, "eve", "sub-eve", "sub-eve-second");
 
             let after = repair(&h, recorded);
@@ -1919,7 +1936,7 @@ mod tests {
             "alias",
             Some(&sign_in),
         );
-        let own = invited(&mut h, &declared, 2, "sub-dana-invited");
+        let own = invited(&mut h, &declared, "sub-dana-invited");
         // Without a record, only a claim known to be older than the merge stays.
         for (recorded, merged_at, state) in [
             (true, None, BindingState::Active),
@@ -2022,7 +2039,7 @@ mod tests {
                 .clone();
             merge_into(&mut h, "case-merge", "alice", "alias", Some(&moved));
             claim(&mut h, "sub-other", &target, tokens::NOW);
-            let let_in = invited(&mut h, &target, 2, "sub-invited");
+            let let_in = invited(&mut h, &target, "sub-invited");
             merge_into(&mut h, "case-later", "carol", "alice", [&own, &let_in]);
             let next = |id: &BindingId| h.binding(id).unwrap().successor.clone().unwrap();
             let (own, let_in) = (next(&own), next(&let_in));
@@ -2075,7 +2092,7 @@ mod tests {
                     .clone();
                 merge_into(&mut h, "case-merge", "alice", "alias", Some(&moved));
                 claim(&mut h, "sub-other", &target, tokens::NOW);
-                let mut let_in = invited(&mut h, &target, 2, "sub-invited");
+                let mut let_in = invited(&mut h, &target, "sub-invited");
                 let mut carried = target;
                 for (name, into, from, claimed) in [
                     ("case-later", "carol", "alice", first),
@@ -2246,9 +2263,15 @@ mod tests {
             crate::person::ControlState::Uncontrolled
         );
         assert!(!register.provider_principal_bound(&fresh_login(&register, APP_A, "sub-declared")));
-        register
-            .issue_invitation(&provisioner(), &restored, &secret(4), tokens::NOW)
-            .unwrap();
+        let before = register.clone();
+        assert!(matches!(
+            register
+                .issue_invitation(&provisioner(), &restored, &secret(4), tokens::NOW)
+                .unwrap_err(),
+            IdentityError::InvitationRefused { .. }
+        ));
+        assert_whole_state_eq(&register, &before);
+        outstanding_invitation(&mut register, &restored, 4);
         // The second pass starts from the stored rows.
         for _ in 0..2 {
             let before = register.clone();
@@ -2258,10 +2281,7 @@ mod tests {
                     register
                         .redeem_invitation(&secret(4).expose_once(), login, tokens::NOW)
                         .unwrap_err(),
-                    IdentityError::ControlNotCurrent {
-                        control: "uncontrolled",
-                        ..
-                    }
+                    IdentityError::InvitationRefused { .. }
                 ));
             }
             assert!(

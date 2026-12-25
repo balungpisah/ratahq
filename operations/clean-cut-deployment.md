@@ -14,6 +14,12 @@ are compared and mismatches are rejected — reliability parameters and snapshot
 (`reliability_derivation.rs`), evidence entries, transitions, tombstones and manifests
 (`evidence_persistence.rs`), the continuity roster, and the signed authority snapshot.
 
+The rows of the database carry such a version, and so does the removals list. After a change of
+the stored form the start is refused with `authority rows refuse start (row-schema)`. If
+anything in the database must be kept, stop here and go on with the release that wrote it. Otherwise
+make the database **and** the removals list anew in one procedure, as below: `down --volumes`
+ends the one and `init` writes the other.
+
 Keep every one of those. They are what makes a clean cut safe: a wipe cannot half-succeed and
 leave the service reading bytes it does not understand. The refusal is the guard. What changed
 is only what the operator does **when** it refuses.
@@ -304,11 +310,12 @@ that are opaque (for example random). Opening a case whose id carries the subjec
 
 `POST …/persons/{subject}/compromise` is the adjudicator's emergency fence. It moves control to
 `compromised`, suspends every membership and quarantines every binding, and it is journalled
-with the caller's `reason_class`. Nothing reverses it through this API: recovery requires the
-subject's own authenticated P4 recovery ceremony (`POST /api/v1/subject/recovery/attempts`
-with an enrolled recovery code, followed by the 72-hour quarantine and completion via
-`POST /api/v1/subject/recovery/complete`, or contestation via
-`POST /api/v1/subject/recovery/contest`). Until then the person stays fenced.
+with the caller's `reason_class`. Nothing reverses it through this API. The subject can begin the
+P4 recovery ceremony (`POST /api/v1/subject/recovery/attempts` with an enrolled recovery code),
+which an adjudicator completes after the 72-hour quarantine and which can be contested via
+`POST /api/v1/subject/recovery/contest`. It restores control of the person; a
+recovery code gives no sign-in. The return of an account with a new sign-in is planned and has no
+route yet. Until control is restored the person stays fenced.
 
 ### The operator console's identity section
 
@@ -348,6 +355,12 @@ one person defeat dual control without any check failing. `init --adjudicators N
 the management credential. In production, generate or hand over each adjudicator credential so
 that each is held by a different, separately accountable person, and never leave several
 adjudicator seeds in one place.
+
+**One person with two clients does not count as two adjudicators.** This holds for every decision
+that needs two people, those of a later release included: merge, split, and the planned return of
+an account. Somebody who recorded a compromise, or proposed, with one client may not approve with
+another. The service compares clients and cannot see this, so agree on it, and check from time to
+time who holds which credential.
 
 For development, provision at least two with `ratahq-api init --adjudicators 2` (1 to 5). The first
 is `client-local-adjudicator` with `adjudicator-credential.json`; each further one is

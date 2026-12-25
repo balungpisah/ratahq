@@ -252,6 +252,7 @@ async fn fixture_with(custody: bool) -> Fixture {
     service
         .commit(|owner| {
             owner.transition_identity_membership(
+                MANAGEMENT_CLIENT,
                 &suspended.membership,
                 ratahq_identity::MembershipTransition::Suspend,
                 "evidence-test",

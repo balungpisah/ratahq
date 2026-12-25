@@ -1,0 +1,4730 @@
+//! The commands of an account's return ([`crate::account_return`]).
+//!
+//! Nothing outside this crate's tests calls them yet: the owning service adds the proposals, the
+//! notice, the objection by code and the person's sign-in.
+
+use sha2::{Digest, Sha256};
+
+use super::*;
+use crate::{
+    account_return::{
+        ApprovedMembership, ClosedAccess, LeaveDecision, OpenReturn, RETURN_COOLDOWN_SECONDS,
+        RETURN_EXPIRED, RETURN_USE_SECONDS, RETURN_WAIT_SECONDS, ReturnApproval, ReturnCommitment,
+        ReturnCompletion, ReturnGround, ReturnHold, ReturnRefusal, ReturnState, ReturnStatus,
+        ReturnStopper, ReturnedMembership, StoppedReturn, is_account_name, unchanged,
+    },
+    domain::{ActorRef, ExternalPrincipalRef, ReturnId},
+    recovery::{RecoveryAttempt, RecoveryBasis},
+};
+
+fn refused(refusal: ReturnRefusal) -> IdentityError {
+    IdentityError::ReturnRefused { refusal }
+}
+
+/// When a return whose wait starts at `from` can be completed, and until when.
+fn deadlines(from: u64) -> Result<(u64, u64), IdentityError> {
+    let wait_until = from.checked_add(RETURN_WAIT_SECONDS);
+    wait_until
+        .zip(wait_until.and_then(|wait| wait.checked_add(RETURN_USE_SECONDS)))
+        .ok_or_else(|| refused(ReturnRefusal::NotEligible))
+}
+
+impl IdentityRegister {
+    /// The commitment to the provider account of a fresh RataHQ-level login, which the person
+    /// gives to each adjudicator. The login does nothing else.
+    pub fn return_commitment(
+        &self,
+        verified: &VerifiedProviderLogin,
+        now: u64,
+    ) -> Result<ReturnCommitment, IdentityError> {
+        self.require_current_login(verified, now)?;
+        if !verified.sign_in_route.scope.is_ratahq_core() {
+            return Err(refused(ReturnRefusal::NotOpen));
+        }
+        Ok(ReturnCommitment::of(&self.handle_key, &verified.principal))
+    }
+
+    /// Why this person's account can be returned, or that it cannot.
+    ///
+    /// Whoever signed in before and has no sign-in left that works may come back, as may whoever
+    /// has a RataHQ account and no RataHQ-level sign-in for it. That is proved here, not taken
+    /// from anybody's word. A compromise with an unknown recorder is recorded again first,
+    /// because a recorder may not approve.
+    pub fn return_ground(&self, subject: &SubjectId) -> Result<ReturnGround, IdentityError> {
+        let not_eligible = || refused(ReturnRefusal::NotEligible);
+        let person = self
+            .persons
+            .get(subject)
+            .ok_or_else(|| IdentityError::UnknownSubject {
+                subject: subject.to_string(),
+            })?;
+        if person.control == ControlState::RecoveryHeld {
+            return Err(refused(ReturnRefusal::AlreadyOpen));
+        }
+        self.require_returnable(person)?;
+        match person.control {
+            ControlState::Compromised
+                if person
+                    .compromise_recorders()
+                    .is_some_and(|recorders| !recorders.is_empty()) =>
+            {
+                Ok(ReturnGround::Compromised)
+            }
+            ControlState::Uncontrolled if person.restored_by_split.is_some() => {
+                Ok(ReturnGround::Split)
+            }
+            ControlState::Controlled if self.lacks_sign_in(subject, ReturnGround::NoSignIn) => {
+                Ok(ReturnGround::NoSignIn)
+            }
+            ControlState::Controlled
+                if self.lacks_sign_in(subject, ReturnGround::NoCoreSignIn)
+                    && self
+                        .core_memberships_of(subject)
+                        .any(|membership| membership.state.is_pair_reserving()) =>
+            {
+                Ok(ReturnGround::NoCoreSignIn)
+            }
+            _ => Err(not_eligible()),
+        }
+    }
+
+    /// Whether the person still lacks the sign-in that `ground` says they lack.
+    fn lacks_sign_in(&self, subject: &SubjectId, ground: ReturnGround) -> bool {
+        let works = |core_only: bool| {
+            self.memberships_of(subject)
+                .flat_map(|membership| self.provider_bindings_of(&membership.membership_id))
+                .any(|binding| {
+                    (self.sign_in_works(binding) || self.finishes_leave(binding))
+                        && (!core_only
+                            || binding
+                                .sign_in_route
+                                .as_ref()
+                                .is_some_and(|used| used.scope.is_ratahq_core()))
+                })
+        };
+        match ground {
+            ReturnGround::NoSignIn => !works(false) && !self.sign_ins_behind(subject).is_empty(),
+            ReturnGround::NoCoreSignIn => !works(true),
+            // The person is not in control, so no sign-in gives an ordinary session.
+            ReturnGround::Compromised | ReturnGround::Split => true,
+        }
+    }
+
+    /// Whether a login still leads through `binding` to its membership: it is active, on a
+    /// membership its person holds and is not leaving, and a live provider route yields it. In
+    /// the RataHQ application only the route it was made through counts.
+    pub(super) fn sign_in_works(&self, binding: &BindingRecord) -> bool {
+        let BindingKey::ExternalPrincipal(principal) = &binding.key else {
+            return false;
+        };
+        binding.state == BindingState::Active
+            && self
+                .memberships
+                .get(&binding.membership_id)
+                .filter(|membership| membership.state.admits_attach_or_restore_binding())
+                .is_some_and(|membership| self.route_yields(binding, principal, membership))
+    }
+
+    /// Whether a login through `binding`, which the leave of its membership fenced, can still
+    /// finish that leave. Then its person is not locked out, and can object to a return.
+    fn finishes_leave(&self, binding: &BindingRecord) -> bool {
+        let BindingKey::ExternalPrincipal(principal) = &binding.key else {
+            return false;
+        };
+        self.memberships
+            .get(&binding.membership_id)
+            .is_some_and(|membership| {
+                self.leaving_sign_in(&binding.key, &membership.application)
+                    .is_some_and(|leaving| leaving.binding_id == binding.binding_id)
+                    && self.route_yields(binding, principal, membership)
+            })
+    }
+
+    fn route_yields(
+        &self,
+        binding: &BindingRecord,
+        principal: &ExternalPrincipalRef,
+        membership: &MembershipRecord,
+    ) -> bool {
+        if self.is_ratahq_application(&membership.application) {
+            return binding.sign_in_route.as_ref().is_some_and(|used| {
+                self.provider_route(&membership.application, &used.route)
+                    .is_some_and(|route| !route.is_withdrawn())
+            });
+        }
+        // Order-insensitive `any`.
+        self.provider_routes.unordered_iter().any(|(_, route)| {
+            route.application() == &membership.application
+                && !route.is_withdrawn()
+                && route.canonical_issuer() == principal.canonical_issuer()
+        })
+    }
+
+    /// What does not depend on the ground: a canonical person without an open case who takes
+    /// part, and who holds a membership unless a split just separated them.
+    ///
+    /// An open leave refuses nothing: whoever comes back decides about it. A finished one stays
+    /// finished.
+    fn require_returnable(&self, person: &PersonRecord) -> Result<(), IdentityError> {
+        if person.disposition != PersonDisposition::Canonical
+            || person.uncertainty().is_some()
+            || person.participation.status != ParticipationEpochStatus::Active
+            || (person.restored_by_split.is_none()
+                && !self
+                    .memberships_of(&person.subject)
+                    .any(|membership| membership.state.is_pair_reserving()))
+        {
+            return Err(refused(ReturnRefusal::NotEligible));
+        }
+        Ok(())
+    }
+
+    /// Every membership the person ever held in a RataHQ application.
+    fn core_memberships_of(&self, subject: &SubjectId) -> impl Iterator<Item = &MembershipRecord> {
+        self.memberships_of(subject)
+            .filter(|membership| self.is_ratahq_application(&membership.application))
+    }
+
+    /// Every provider sign-in the person ever had, in any state, on the memberships they or
+    /// somebody merged into them hold or held. A merge carries no ended membership over, but its
+    /// person is this one all the same.
+    fn sign_ins_ever_of(&self, subject: &SubjectId) -> impl Iterator<Item = &BindingRecord> {
+        self.carried_memberships(
+            self.merged_people(subject)
+                .into_iter()
+                .flat_map(|person| self.memberships_of(person))
+                .map(|membership| &membership.membership_id)
+                .collect(),
+        )
+        .into_iter()
+        .flat_map(|membership| self.provider_bindings_of(membership))
+    }
+
+    /// The provider accounts anybody ever used for an account this person holds now, apart from
+    /// those that sign somebody in now, whichever account that opens.
+    fn idle_sign_ins_behind(&self, subject: &SubjectId) -> BTreeSet<ReturnCommitment> {
+        let account = |binding: &BindingRecord| match &binding.key {
+            BindingKey::ExternalPrincipal(principal) => {
+                Some(ReturnCommitment::of(&self.handle_key, principal))
+            }
+            BindingKey::ApplicationAccount(_) => None,
+        };
+        let mut idle: BTreeSet<_> = self
+            .sign_ins_behind(subject)
+            .into_iter()
+            .filter_map(account)
+            .collect();
+        if !idle.is_empty() {
+            // Order-insensitive: it only removes from a set.
+            for (_, binding) in self.bindings.unordered_iter() {
+                if self.sign_in_works(binding)
+                    && let Some(used) = account(binding)
+                {
+                    idle.remove(&used);
+                }
+            }
+        }
+        idle
+    }
+
+    fn commits_to(&self, commitment: &ReturnCommitment, binding: &BindingRecord) -> bool {
+        matches!(&binding.key, BindingKey::ExternalPrincipal(principal)
+            if &ReturnCommitment::of(&self.handle_key, principal) == commitment)
+    }
+
+    /// The person and everybody whom standing merges put into them.
+    pub(super) fn merged_people<'a>(&'a self, subject: &'a SubjectId) -> BTreeSet<&'a SubjectId> {
+        let mut people = BTreeSet::new();
+        let mut open = vec![subject];
+        while let Some(person) = open.pop() {
+            if people.insert(person) {
+                open.extend(
+                    self.indexes
+                        .merges_into(person)
+                        .filter_map(|case| self.merges.get(case))
+                        .filter(|merge| merge.split_repaired_by.is_none())
+                        .map(|merge| &merge.duplicate),
+                );
+            }
+        }
+        people
+    }
+
+    /// Every sign-in that a completed return closed for good, for this person, for somebody
+    /// merged into them, or for whoever had an account that this person holds now. Each return
+    /// closes what its own person had.
+    fn closed_sign_ins(&self, subject: &SubjectId) -> BTreeSet<&ReturnCommitment> {
+        let mut people = self.merged_people(subject);
+        let held = self
+            .memberships_of(subject)
+            .filter(|membership| membership.state.is_pair_reserving())
+            .map(|membership| &membership.membership_id)
+            .collect();
+        for membership in self.ever_carried(held) {
+            if let Some(membership) = self.memberships.get(membership) {
+                let declared = membership.claimed.as_ref();
+                people.insert(&membership.subject);
+                people.extend(declared.map(|claim| &claim.declared_subject));
+            }
+        }
+        self.closed_for(people)
+    }
+
+    fn closed_for(&self, people: BTreeSet<&SubjectId>) -> BTreeSet<&ReturnCommitment> {
+        people
+            .into_iter()
+            .filter_map(|person| self.persons.get(person)?.closed_access.as_ref())
+            .flat_map(|closed| &closed.sign_ins)
+            .collect()
+    }
+
+    /// Whether a completed return closed the sign-in with `key` for this person for good.
+    pub(super) fn closed_by_return(&self, subject: &SubjectId, key: &BindingKey) -> bool {
+        let BindingKey::ExternalPrincipal(principal) = key else {
+            return false;
+        };
+        let closed = self.closed_sign_ins(subject);
+        !closed.is_empty() && closed.contains(&ReturnCommitment::of(&self.handle_key, principal))
+    }
+
+    /// Whether anybody ever signed in to an account of this person with the provider account
+    /// that `request` names.
+    pub(super) fn is_old_sign_in(&self, subject: &SubjectId, request: &ReturnCommitment) -> bool {
+        self.closed_sign_ins(subject).contains(request)
+            || self
+                .sign_ins_behind(subject)
+                .into_iter()
+                .any(|binding| self.commits_to(request, binding))
+    }
+
+    /// No open return waits for a provider account its person had before: no approval names one.
+    /// Only what nobody else can change since the approval counts here: whoever holds an account
+    /// that was mistaken for this person's may sign in to it with a new one meanwhile.
+    pub(super) fn check_open_requests(&self) -> Result<(), IdentityError> {
+        for (subject, attempt) in self.recovery_attempts.sorted_iter() {
+            if let RecoveryBasis::Return(open) = &attempt.basis
+                && (self
+                    .closed_for(self.merged_people(subject))
+                    .contains(&open.request)
+                    || self
+                        .sign_ins_ever_of(subject)
+                        .any(|binding| self.commits_to(&open.request, binding)))
+            {
+                return Err(IdentityError::RestoreInvariantViolated {
+                    detail: "an open return names an old sign-in".to_owned(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// What completed returns closed is what their people had: every sign-in from before the last
+    /// one is closed and ended, and each closed one was a sign-in of somebody, such as of a person
+    /// merged in at the time. A membership somebody claimed brings along what its earlier holder used.
+    pub(super) fn check_closed_sign_ins(&self) -> Result<(), IdentityError> {
+        let refuse = |subject: &SubjectId| {
+            Err(IdentityError::RestoreInvariantViolated {
+                detail: format!("the sign-ins that a return closed for {subject} do not match"),
+            })
+        };
+        let mut known = BTreeSet::new();
+        for (_, person) in self.persons.sorted_iter() {
+            let Some(closed) = &person.closed_access else {
+                continue;
+            };
+            if known.is_empty() {
+                known.extend(
+                    self.bindings
+                        .sorted_iter()
+                        .filter_map(|(_, row)| match &row.key {
+                            BindingKey::ExternalPrincipal(principal) => {
+                                Some(ReturnCommitment::of(&self.handle_key, principal))
+                            }
+                            _ => None,
+                        }),
+                );
+            }
+            let last = closed
+                .through
+                .iter()
+                .filter_map(merge::binding_ordinal)
+                .max();
+            let missed = self
+                .memberships_of(&person.subject)
+                .filter(|membership| membership.claimed.is_none())
+                .flat_map(|membership| self.provider_bindings_of(&membership.membership_id))
+                .filter(|row| merge::binding_ordinal(&row.binding_id) < last)
+                .any(|row| {
+                    !row.state.is_terminal()
+                        || !matches!(&row.key, BindingKey::ExternalPrincipal(principal)
+                            if closed.sign_ins.contains(
+                                &ReturnCommitment::of(&self.handle_key, principal)))
+                });
+            if missed || !closed.sign_ins.is_subset(&known) {
+                return refuse(&person.subject);
+            }
+        }
+        Ok(())
+    }
+
+    /// The sign-ins that `merge` would leave out, because a completed return closed them for one
+    /// of the two people: of those it names, and of those the continuing person uses. The merge
+    /// goes ahead without them, and each stays quarantined. For the adjudicators who decide it.
+    pub fn sign_ins_left_out(&self, merge: &MergeAuthorization) -> BTreeSet<BindingId> {
+        let mut closed = self.closed_sign_ins(&merge.continuing);
+        closed.extend(self.closed_sign_ins(&merge.duplicate));
+        if closed.is_empty() {
+            return BTreeSet::new();
+        }
+        let own = self
+            .memberships_of(&merge.continuing)
+            .flat_map(|membership| self.provider_bindings_of(&membership.membership_id))
+            .filter(|binding| !binding.state.is_terminal());
+        merge
+            .rebind
+            .iter()
+            .filter_map(|id| self.bindings.get(id))
+            .filter(|binding| binding.state != BindingState::Transferred)
+            .chain(own)
+            .filter(|binding| {
+                matches!(&binding.key, BindingKey::ExternalPrincipal(principal)
+                    if closed.contains(&ReturnCommitment::of(&self.handle_key, principal)))
+            })
+            .map(|binding| binding.binding_id.clone())
+            .collect()
+    }
+
+    /// Who came back by a completed return since `merge`: its continuing person, and whoever later
+    /// took them in. The two adjudicators of that return checked one person, so those of a split
+    /// must know about it before they decide who gets which account.
+    pub fn returned_since(&self, merge: &MergeRecord) -> BTreeSet<SubjectId> {
+        let since = merge.first_binding_since();
+        let mut people = BTreeSet::new();
+        let mut open = vec![&merge.continuing];
+        while let Some(person) = open.pop() {
+            if people.insert(person) {
+                // Order-insensitive: the result is a set.
+                open.extend(
+                    self.merges
+                        .unordered_iter()
+                        .map(|(_, later)| later)
+                        .filter(|later| {
+                            later.split_repaired_by.is_none() && &later.duplicate == person
+                        })
+                        .map(|later| &later.continuing),
+                );
+            }
+        }
+        people
+            .into_iter()
+            .filter(|person| {
+                self.persons
+                    .get(person)
+                    .and_then(|person| person.closed_access.as_ref())
+                    .is_some_and(|closed| {
+                        closed
+                            .through
+                            .iter()
+                            .filter_map(merge::binding_ordinal)
+                            .any(|through| through >= since)
+                    })
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// The memberships a return of this person can bring back, each with every hold on it. The
+    /// RataHQ account always comes back; the adjudicators name the others, and every hold that
+    /// is to end. None is lifted here.
+    pub fn returnable_memberships(&self, subject: &SubjectId) -> Vec<ReturnedMembership> {
+        self.memberships_of(subject)
+            .filter(|membership| membership.state.is_pair_reserving())
+            .map(|membership| ReturnedMembership {
+                membership: membership.membership_id.clone(),
+                holds: membership.holds(),
+                names_held: self.names_held(membership),
+                lifted: BTreeSet::new(),
+            })
+            .collect()
+    }
+
+    /// The account names of `membership` that a decision other than the present compromise
+    /// quarantined. A return leaves them so.
+    fn names_held(&self, membership: &MembershipRecord) -> BTreeSet<BindingId> {
+        let by_compromise = self
+            .persons
+            .get(&membership.subject)
+            .map(|person| &person.compromise_held_names);
+        let live = self
+            .live_bindings_of(&membership.membership_id)
+            .into_iter()
+            .filter(|id| {
+                self.bindings
+                    .get(id)
+                    .is_some_and(|name| name.state == BindingState::Quarantined)
+            });
+        let left = membership
+            .departure
+            .iter()
+            .flat_map(|leave| &leave.bindings)
+            .filter(|(_, state)| **state == BindingState::Quarantined)
+            .map(|(id, _)| id.clone());
+        live.chain(left)
+            .filter(|id| {
+                self.bindings.get(id).is_some_and(is_account_name)
+                    && !by_compromise.is_some_and(|names| names.contains(id))
+            })
+            .collect()
+    }
+
+    pub(super) fn open_return(&self, subject: &SubjectId) -> Option<&OpenReturn> {
+        match &self.recovery_attempts.get(subject)?.basis {
+            RecoveryBasis::Return(open) => Some(open),
+            RecoveryBasis::Code { .. } => None,
+        }
+    }
+
+    /// The person's open return, or else the last one that was stopped.
+    pub fn return_status(&self, subject: &SubjectId, now: u64) -> Option<ReturnStatus> {
+        if let Some(open) = self.open_return(subject) {
+            return Some(ReturnStatus {
+                return_id: open.return_id.clone(),
+                state: open.state(now),
+                wait_until: open.wait_until,
+                use_until: open.use_until,
+            });
+        }
+        let stopped = self.persons.get(subject)?.stopped_return.as_ref()?;
+        Some(ReturnStatus {
+            return_id: stopped.return_id.clone(),
+            state: ReturnState::Stopped,
+            wait_until: None,
+            use_until: None,
+        })
+    }
+
+    /// Approve the return another adjudicator proposed. The person becomes recovery-held and
+    /// every session of theirs ends; their codes, passkeys and sign-ins stay, so that a false
+    /// claim costs the owner nothing and the owner can object. Outstanding invitations are
+    /// withdrawn.
+    ///
+    /// The approver is neither the proposer nor anybody who recorded the compromise, and got the
+    /// same request from the person as the proposer. Whether the person's account can be
+    /// returned is proved again here. Every hold that is to end is named, and history lists the
+    /// RataHQ account and the approved memberships with all their holds.
+    ///
+    /// A return that goes on after an objection names the stopped one. It quarantines every
+    /// provider sign-in the person has left. If it is stopped or expires they stay so, until an
+    /// adjudicator restores one; while it is open nobody can.
+    pub fn approve_return(
+        &mut self,
+        cap: &RoleCapability,
+        approval: ReturnApproval<'_>,
+        approver_reason_class: &str,
+        now: u64,
+    ) -> Result<(), IdentityError> {
+        self.preflighted(|register| {
+            register.transact(|working| {
+                working.apply_approve_return(cap, approval, approver_reason_class, now)
+            })
+        })
+    }
+
+    fn apply_approve_return(
+        &mut self,
+        cap: &RoleCapability,
+        approval: ReturnApproval<'_>,
+        approver_reason_class: &str,
+        now: u64,
+    ) -> Result<(), IdentityError> {
+        // Refuses a proposer who approves alone, and journals both.
+        self.record_dual_control_approval(
+            cap,
+            DualControlApproval {
+                proposal: approval.return_id.as_str(),
+                action: "return",
+                case: None,
+                proposer: approval.proposer,
+                proposer_reason_class: approval.proposer_reason_class,
+            },
+            approver_reason_class,
+        )?;
+        let subject = approval.subject;
+        let ground = self.return_ground(subject)?;
+        let person = self.person_mut(subject)?.clone();
+        let conflicted_adjudicators: Vec<ActorRef> =
+            person.compromise_recorders.iter().cloned().collect();
+        let approver = cap.actor().actor_ref;
+        if conflicted_adjudicators.contains(&approver) {
+            return Err(IdentityError::RecoveryAdjudicatorConflict);
+        }
+        if approval.request != approval.confirmed_request {
+            return Err(refused(ReturnRefusal::RequestMismatch));
+        }
+        // Whoever took the only sign-in away could otherwise give the account to anybody.
+        if self
+            .sign_ins_behind(subject)
+            .iter()
+            .any(|binding| binding.taken_by.contains(&approver))
+        {
+            return Err(IdentityError::RecoveryAdjudicatorConflict);
+        }
+        // Without any sign-in, the contact on record may be the one of the product that ended it.
+        // Where there never was one, nothing ties the account to a person.
+        if (approval.contact.is_missing()
+            || ground == ReturnGround::NoSignIn
+            || self.sign_ins_ever_of(subject).next().is_none())
+            && (approval.proposer_check.is_none() || approval.approver_check.is_none())
+        {
+            return Err(refused(ReturnRefusal::CheckMissing));
+        }
+        if self.is_old_sign_in(subject, approval.request) {
+            return Err(refused(ReturnRefusal::OldSignIn));
+        }
+        // One id names one return, and one login completes one.
+        if self
+            .persons
+            .unordered_iter()
+            .any(|(_, person)| person.returns.contains(approval.return_id))
+        {
+            return Err(refused(ReturnRefusal::IdUsed));
+        }
+        if self
+            .recovery_attempts
+            .unordered_iter()
+            .any(|(_, attempt)| match &attempt.basis {
+                RecoveryBasis::Return(open) => &open.request == approval.request,
+                RecoveryBasis::Code { .. } => false,
+            })
+        {
+            return Err(refused(ReturnRefusal::AlreadyOpen));
+        }
+        let stopped = person
+            .stopped_return
+            .as_ref()
+            .filter(|stopped| !stopped.expired);
+        match (approval.overrules, stopped) {
+            (Some(overruled), Some(stopped)) if overruled == &stopped.return_id => {}
+            (Some(_), _) => return Err(refused(ReturnRefusal::OverrulesOther)),
+            (None, Some(stopped))
+                if now < stopped.stopped_at.saturating_add(RETURN_COOLDOWN_SECONDS) =>
+            {
+                return Err(refused(ReturnRefusal::Cooldown));
+            }
+            (None, _) => {}
+        }
+        for id in approval.memberships {
+            if !self.memberships.get(id).is_some_and(|membership| {
+                &membership.subject == subject
+                    && membership.state.is_pair_reserving()
+                    && membership.participation_epoch == person.participation.epoch
+            }) {
+                return Err(refused(ReturnRefusal::MembershipNotEligible));
+            }
+        }
+        let accounts: BTreeSet<MembershipId> = self
+            .core_memberships_of(subject)
+            .filter(|membership| membership.state.is_pair_reserving())
+            .map(|membership| membership.membership_id.clone())
+            .collect();
+        let returned: Vec<ReturnedMembership> = accounts
+            .union(approval.memberships)
+            .filter_map(|id| self.memberships.get(id))
+            .map(|membership| ReturnedMembership {
+                membership: membership.membership_id.clone(),
+                holds: membership.holds(),
+                names_held: self.names_held(membership),
+                lifted: approval
+                    .lifted
+                    .iter()
+                    .filter(|(id, _)| id == &membership.membership_id)
+                    .map(|(_, hold)| *hold)
+                    .collect(),
+            })
+            .collect();
+        // Of a product's membership only the returned person decides whether they leave it.
+        if approval.lifted.iter().any(|(id, hold)| {
+            !returned
+                .iter()
+                .any(|returned| &returned.membership == id && returned.holds.contains(hold))
+                || (*hold == ReturnHold::Leaving && !accounts.contains(id))
+        }) {
+            return Err(refused(ReturnRefusal::HoldNotThere));
+        }
+        if returned.iter().any(|returned| {
+            accounts.contains(&returned.membership)
+                && returned.holds.contains(&ReturnHold::Leaving)
+                && !returned.lifted.contains(&ReturnHold::Leaving)
+        }) {
+            return Err(refused(ReturnRefusal::LeaveNotNamed));
+        }
+
+        self.withdraw_invitations_of(cap, subject, "return-withdrew-invitation")?;
+        if approval.overrules.is_some() {
+            self.close_sign_ins(
+                cap,
+                subject,
+                BindingTransition::Quarantine,
+                "return-overruled-sign-in",
+            )?;
+        }
+        let person_epoch =
+            self.change_control(cap, subject, ControlState::RecoveryHeld, "return-approved")?;
+        self.person_mut(subject)?
+            .returns
+            .insert(approval.return_id.clone());
+        let memberships = returned
+            .iter()
+            .filter_map(|returned| {
+                let membership = self.memberships.get(&returned.membership)?;
+                Some((
+                    returned.membership.clone(),
+                    ApprovedMembership {
+                        membership_epoch: membership.membership_epoch,
+                        lifted: returned.lifted.clone(),
+                    },
+                ))
+            })
+            .collect();
+        let deadlines = approval
+            .contact
+            .is_missing()
+            .then(|| deadlines(now))
+            .transpose()?;
+        self.recovery_attempts.insert(
+            subject.clone(),
+            RecoveryAttempt {
+                begun_at: now,
+                prior_control: person.control,
+                contested_at: None,
+                contested_through: None,
+                conflicted_adjudicators,
+                basis: RecoveryBasis::Return(OpenReturn {
+                    return_id: approval.return_id.clone(),
+                    ground,
+                    request: approval.request.clone(),
+                    approved_by: approver,
+                    memberships,
+                    wait_until: deadlines.map(|(wait_until, _)| wait_until),
+                    use_until: deadlines.map(|(_, use_until)| use_until),
+                    overrules: approval.overrules.cloned(),
+                    sign_in_taken: false,
+                }),
+            },
+        );
+        self.append(
+            cap,
+            IdentityEventKind::ReturnApproved {
+                return_id: approval.return_id.clone(),
+                ground,
+                contact: approval.contact,
+                proposer_check: approval.proposer_check,
+                approver_check: approval.approver_check,
+                memberships: returned,
+                overrules: approval.overrules.cloned(),
+                wait_until: deadlines.map(|(wait_until, _)| wait_until),
+            },
+            EventRefs {
+                subject: Some(subject.clone()),
+                person_epoch: Some(person_epoch),
+                ..EventRefs::default()
+            },
+            approver_reason_class,
+            DependencyFence::NONE,
+        )
+    }
+
+    /// Record, once, that the person was told of the return. The wait starts now.
+    pub fn record_return_notice(
+        &mut self,
+        cap: &RoleCapability,
+        subject: &SubjectId,
+        return_id: &ReturnId,
+        now: u64,
+    ) -> Result<(), IdentityError> {
+        self.preflighted(|register| {
+            require_capability(
+                cap,
+                &[IdentityActorRole::IdentityAdjudicator],
+                "record-return-notice",
+            )?;
+            let begun_at = register.require_open_return(subject, return_id)?.0;
+            let (wait_until, use_until) = deadlines(now.max(begun_at))?;
+            register.require_sequence_headroom(1)?;
+            let open = match register
+                .recovery_attempts
+                .get(subject)
+                .map(|attempt| &attempt.basis)
+            {
+                Some(RecoveryBasis::Return(open)) if open.wait_until.is_none() => open.clone(),
+                _ => return Err(refused(ReturnRefusal::NoticeRecorded)),
+            };
+            if let Some(attempt) = register.recovery_attempts.get_mut(subject) {
+                attempt.basis = RecoveryBasis::Return(OpenReturn {
+                    wait_until: Some(wait_until),
+                    use_until: Some(use_until),
+                    ..open
+                });
+            }
+            register.append(
+                cap,
+                IdentityEventKind::ReturnNoticeRecorded {
+                    return_id: return_id.clone(),
+                    wait_until,
+                    use_until,
+                },
+                EventRefs {
+                    subject: Some(subject.clone()),
+                    ..EventRefs::default()
+                },
+                "return-notice-recorded",
+                DependencyFence::NONE,
+            )
+        })
+    }
+
+    /// Stop an open return, at any time before it is completed. One adjudicator is enough:
+    /// it only takes the return away, and the person's control is again what it was.
+    /// [`RETURN_EXPIRED`] as the reason closes one whose time passed, and nothing else.
+    pub fn stop_return(
+        &mut self,
+        cap: &RoleCapability,
+        subject: &SubjectId,
+        return_id: &ReturnId,
+        reason_class: &str,
+        now: u64,
+    ) -> Result<(), IdentityError> {
+        self.preflighted(|register| {
+            require_capability(
+                cap,
+                &[IdentityActorRole::IdentityAdjudicator],
+                "stop-return",
+            )?;
+            let open = register.require_open_return(subject, return_id)?.1;
+            let (state, taken) = (open.state(now), open.sign_in_taken);
+            let expired = reason_class == RETURN_EXPIRED;
+            if expired && state != ReturnState::Expired {
+                return Err(refused(ReturnRefusal::NotExpired));
+            }
+            register.apply_stop_return(
+                cap,
+                subject,
+                ReturnStopper::Adjudicator,
+                reason_class,
+                expired && !taken,
+                now,
+            )
+        })
+    }
+
+    fn require_open_return(
+        &self,
+        subject: &SubjectId,
+        return_id: &ReturnId,
+    ) -> Result<(u64, &OpenReturn), IdentityError> {
+        self.recovery_attempts
+            .get(subject)
+            .and_then(|attempt| match &attempt.basis {
+                RecoveryBasis::Return(open) if &open.return_id == return_id => {
+                    Some((attempt.begun_at, open))
+                }
+                _ => None,
+            })
+            .ok_or_else(|| refused(ReturnRefusal::NotOpen))
+    }
+
+    /// The person's open return ends without giving access.
+    pub(super) fn apply_stop_return(
+        &mut self,
+        cap: &RoleCapability,
+        subject: &SubjectId,
+        by: ReturnStopper,
+        reason_class: &str,
+        expired: bool,
+        now: u64,
+    ) -> Result<(), IdentityError> {
+        let return_id = self
+            .open_return(subject)
+            .map(|open| open.return_id.clone())
+            .ok_or_else(|| refused(ReturnRefusal::NotOpen))?;
+        let prior_control = self
+            .recovery_attempts
+            .get(subject)
+            .map(|attempt| attempt.prior_control)
+            .ok_or_else(|| refused(ReturnRefusal::NotOpen))?;
+        self.require_sequence_headroom(2)?;
+        let person_epoch = self.change_control(cap, subject, prior_control, reason_class)?;
+        self.recovery_attempts.remove(subject);
+        self.person_mut(subject)?.stopped_return = Some(StoppedReturn {
+            return_id: return_id.clone(),
+            stopped_at: now,
+            expired,
+        });
+        self.append(
+            cap,
+            IdentityEventKind::ReturnStopped { return_id, by },
+            EventRefs {
+                subject: Some(subject.clone()),
+                person_epoch: Some(person_epoch),
+                ..EventRefs::default()
+            },
+            reason_class,
+            DependencyFence::NONE,
+        )
+    }
+
+    /// Complete the return that waits for exactly this provider account, with a fresh
+    /// RataHQ-level login by it. No adjudicator can: the login is the only way.
+    ///
+    /// All or nothing. Every earlier provider sign-in, passkey, recovery code and invitation of
+    /// the person ends for good, the login becomes their sign-in, and their control is current
+    /// again. The RataHQ account and the memberships approved by name come back, with their
+    /// application's own account names, except where an adjudicator decided something about one
+    /// after the approval. A hold that the approval does not lift by name stays. Ended
+    /// memberships stay ended. An open leave of the RataHQ account is cancelled; about any other
+    /// the person decides with [`Self::decide_open_leave`].
+    ///
+    /// Refused once one person alone took a sign-in of this person away since the approval.
+    pub fn complete_return(
+        &mut self,
+        verified: VerifiedProviderLogin,
+        now: u64,
+    ) -> Result<ReturnCompletion, IdentityError> {
+        self.preflighted(|register| {
+            register.transact(|working| working.apply_complete_return(verified, now))
+        })
+    }
+
+    fn apply_complete_return(
+        &mut self,
+        verified: VerifiedProviderLogin,
+        now: u64,
+    ) -> Result<ReturnCompletion, IdentityError> {
+        let request = self.return_commitment(&verified, now)?;
+        let (subject, open) = self
+            .recovery_attempts
+            .sorted_iter()
+            .find_map(|(subject, attempt)| match &attempt.basis {
+                RecoveryBasis::Return(open) if open.request == request => {
+                    Some((subject.clone(), open.clone()))
+                }
+                _ => None,
+            })
+            .ok_or_else(|| refused(ReturnRefusal::NotOpen))?;
+        match open.state(now) {
+            ReturnState::Ready => {}
+            ReturnState::NoticeDue => return Err(refused(ReturnRefusal::NoticeDue)),
+            ReturnState::Waiting => return Err(refused(ReturnRefusal::Waiting)),
+            ReturnState::Expired => return Err(refused(ReturnRefusal::Expired)),
+            ReturnState::Stopped => return Err(refused(ReturnRefusal::NotOpen)),
+        }
+        let person = self.person_mut(&subject)?.clone();
+        if person.control != ControlState::RecoveryHeld {
+            return Err(refused(ReturnRefusal::NotOpen));
+        }
+        self.require_returnable(&person)?;
+        if open.sign_in_taken {
+            return Err(refused(ReturnRefusal::SignInTaken));
+        }
+        if !self.lacks_sign_in(&subject, open.ground) {
+            return Err(refused(ReturnRefusal::SignInWorks));
+        }
+        if self.is_old_sign_in(&subject, &request) {
+            return Err(refused(ReturnRefusal::OldSignIn));
+        }
+        if self.provider_principal_bound(&verified) {
+            return Err(refused(ReturnRefusal::AccountInUse));
+        }
+        let closed: BTreeSet<ReturnCommitment> = self
+            .sign_ins_ever_of(&subject)
+            .filter_map(|binding| match &binding.key {
+                BindingKey::ExternalPrincipal(principal) => {
+                    Some(ReturnCommitment::of(&self.handle_key, principal))
+                }
+                BindingKey::ApplicationAccount(_) => None,
+            })
+            // Of an account that was somebody else's, not what signs that person in elsewhere.
+            .chain(self.idle_sign_ins_behind(&subject))
+            .chain(self.closed_sign_ins(&subject).into_iter().cloned())
+            .collect();
+        // What nobody decided about since the approval, before anything here changes it: the
+        // state each comes back in, and the leaves of the RataHQ account that end.
+        let mut reactivated: Vec<(MembershipId, MembershipState)> = Vec::new();
+        let mut cancelled = BTreeSet::new();
+        let mut renamed = Vec::new();
+        for (id, approved) in &open.memberships {
+            let membership = self
+                .memberships
+                .get(id)
+                .filter(|membership| membership.subject == subject)
+                .ok_or_else(|| refused(ReturnRefusal::MembershipNotEligible))?;
+            if unchanged(approved, membership) {
+                let stays =
+                    |hold| membership.holds().contains(&hold) && !approved.lifted.contains(&hold);
+                reactivated.push((
+                    id.clone(),
+                    if stays(ReturnHold::Suspended) {
+                        MembershipState::Suspended
+                    } else if stays(ReturnHold::Restricted) {
+                        MembershipState::Restricted
+                    } else {
+                        MembershipState::Active
+                    },
+                ));
+                if approved.lifted.contains(&ReturnHold::Leaving) {
+                    cancelled.insert(id.clone());
+                }
+                renamed.push(id.clone());
+            }
+        }
+
+        // A leave that nobody named, such as one the removals list began again.
+        if self.core_memberships_of(&subject).any(|account| {
+            account.state == MembershipState::Leaving && !cancelled.contains(&account.membership_id)
+        }) {
+            return Err(refused(ReturnRefusal::LeaveNotNamed));
+        }
+
+        // Its own quarantine is all that a compromise gives back; without one there is none.
+        let mut names = person.compromise_held_names.clone();
+
+        let digest = Sha256::digest(format!("return|{}", open.return_id).as_bytes());
+        let claimant = RoleCapability::subject_controller(ActorRef::new(format!(
+            "subject-return-{}",
+            &hex::encode(digest)[..32]
+        ))?);
+        let approver = RoleCapability::of_approved_return(open.approved_by.clone());
+
+        self.close_sign_ins(
+            &claimant,
+            &subject,
+            BindingTransition::Revoke,
+            "return-closed-sign-in",
+        )?;
+        if self.has_passkeys(&subject) {
+            self.end_passkeys(
+                &claimant,
+                &subject,
+                passkeys::PasskeyEnd::Recovery("return-completed"),
+            )?;
+        }
+        let codes: Vec<MembershipId> = self
+            .memberships_of(&subject)
+            .map(|membership| membership.membership_id.clone())
+            .filter(|membership| self.recovery_codes.contains_key(membership))
+            .collect();
+        for membership in codes {
+            self.remove_recovery_codes(&membership);
+            self.append(
+                &claimant,
+                IdentityEventKind::RecoveryCodesRevoked,
+                EventRefs {
+                    subject: Some(subject.clone()),
+                    membership: Some(membership),
+                    ..EventRefs::default()
+                },
+                "return-completed",
+                DependencyFence::NONE,
+            )?;
+        }
+        self.withdraw_invitations_of(&claimant, &subject, "return-withdrew-invitation")?;
+
+        let person_epoch = self.change_control(
+            &claimant,
+            &subject,
+            ControlState::Controlled,
+            "return-completed",
+        )?;
+        self.recovery_attempts.remove(&subject);
+        // Its account names come back with a cancelled leave; the provider sign-ins ended above.
+        let leaves: BTreeSet<String> = cancelled
+            .iter()
+            .filter_map(|id| self.memberships.get(id)?.departure_id().map(str::to_owned))
+            .collect();
+        let held_before: BTreeSet<BindingId> = cancelled
+            .iter()
+            .flat_map(|id| self.live_bindings_of(id))
+            .collect();
+        let cancelled_leaves = self.reopen_leaves(
+            &claimant,
+            &merge::SplitAccess::default(),
+            &leaves,
+            Some(&cancelled),
+        )?;
+        if !person.compromise_recorders.is_empty() {
+            // Names that a leave had ended, and that the compromise suspended with their account.
+            for id in &cancelled {
+                names.extend(self.live_bindings_of(id).into_iter().filter(|name| {
+                    self.bindings
+                        .get(name)
+                        .is_some_and(|name| is_account_name(name) && name.added_through.is_some())
+                        && !held_before.contains(name)
+                }));
+            }
+        }
+        self.fence_binding_epochs(&claimant, &subject, person_epoch, "return-completed")?;
+
+        let application = verified.application.clone();
+        let account = match self
+            .pair_reservations
+            .get(&pair_key(&subject, &application))
+        {
+            Some(account) => account.clone(),
+            None => {
+                let tenant = self.owning_tenant(&application)?;
+                let account = self.open_membership(
+                    &claimant,
+                    &subject,
+                    &application,
+                    &tenant,
+                    &person.participation.epoch,
+                    MembershipState::Provisional,
+                    CreationRoute::Oauth,
+                )?;
+                reactivated.push((account.clone(), MembershipState::Active));
+                account
+            }
+        };
+        for (id, back) in reactivated {
+            self.bring_back(&claimant, &approver, &id, back)?;
+        }
+        for membership in self
+            .memberships_of(&subject)
+            .filter(|membership| membership.state == MembershipState::Leaving)
+            .map(|membership| membership.membership_id.clone())
+            .collect::<Vec<_>>()
+        {
+            if let Some(leave) = self
+                .memberships
+                .get_mut(&membership)
+                .and_then(|membership| membership.departure.as_mut())
+            {
+                leave.person_decides = true;
+            }
+        }
+        for id in renamed {
+            for binding in self.live_bindings_of(&id) {
+                if names.contains(&binding) {
+                    self.settle_binding(
+                        &approver,
+                        &binding,
+                        BindingTransition::Restore,
+                        "return-completed",
+                    )?;
+                }
+            }
+        }
+        let binding = self.attach_binding(
+            &claimant,
+            &account,
+            BindingKey::ExternalPrincipal(verified.principal),
+            Some(verified.sign_in_route),
+            ProofClass::ProviderAssertion,
+            BindingCause::Recovery,
+            BindingState::Active,
+        )?;
+        // The person has control again, which settles who took an old one away. Of somebody merged
+        // into them it stays known: a split may separate that person again.
+        let settled: Vec<BindingId> = self
+            .memberships_of(&subject)
+            .flat_map(|membership| self.provider_bindings_of(&membership.membership_id))
+            .filter(|old| !old.taken_by.is_empty())
+            .map(|old| old.binding_id.clone())
+            .collect();
+        for old in settled {
+            if let Some(old) = self.bindings.get_mut(&old) {
+                old.taken_by.clear();
+            }
+        }
+        let closed_access = &mut self.person_mut(&subject)?.closed_access;
+        let mut through = BTreeSet::from([binding.clone()]);
+        let mut leaves = cancelled_leaves;
+        if let Some(earlier) = closed_access.take() {
+            through.extend(earlier.through);
+            leaves.extend(earlier.cancelled_leaves);
+        }
+        *closed_access = Some(ClosedAccess {
+            at_epoch: person_epoch,
+            through,
+            sign_ins: closed,
+            cancelled_leaves: leaves,
+        });
+        let membership_state = self
+            .memberships
+            .get(&account)
+            .map(|membership| membership.state)
+            .ok_or_else(|| refused(ReturnRefusal::MembershipNotEligible))?;
+        self.append(
+            &claimant,
+            IdentityEventKind::ReturnCompleted {
+                return_id: open.return_id.clone(),
+                account_state: membership_state,
+            },
+            EventRefs {
+                subject: Some(subject),
+                application: Some(application.clone()),
+                membership: Some(account.clone()),
+                binding: Some(binding.clone()),
+                person_epoch: Some(person_epoch),
+                ..EventRefs::default()
+            },
+            "return-completed",
+            DependencyFence::NONE,
+        )?;
+        Ok(ReturnCompletion {
+            return_id: open.return_id,
+            application,
+            membership: account,
+            membership_state,
+            binding,
+        })
+    }
+
+    /// An approved membership becomes `back`. What it was before a compromise is settled now. A
+    /// product's membership that is leaving stays so, and takes the state `back` if its person
+    /// cancels the leave.
+    fn bring_back(
+        &mut self,
+        claimant: &RoleCapability,
+        approver: &RoleCapability,
+        id: &MembershipId,
+        back: MembershipState,
+    ) -> Result<(), IdentityError> {
+        let Some(membership) = self.memberships.get_mut(id) else {
+            return Ok(());
+        };
+        if membership.state == MembershipState::Leaving {
+            membership.before_compromise = None;
+            if let Some(leave) = &mut membership.departure {
+                leave.before = back;
+                leave.suspended_during_leave = false;
+            }
+            return Ok(());
+        }
+        let step = match (membership.state, back) {
+            (MembershipState::Provisional, MembershipState::Active) => {
+                Some((claimant, MembershipTransition::Activate))
+            }
+            (MembershipState::Suspended, MembershipState::Active) => {
+                Some((approver, MembershipTransition::Reactivate))
+            }
+            (MembershipState::Suspended, MembershipState::Restricted) => {
+                Some((approver, MembershipTransition::ReactivateRestricted))
+            }
+            (MembershipState::Restricted, MembershipState::Active) => {
+                Some((approver, MembershipTransition::Unrestrict))
+            }
+            _ => None,
+        };
+        if let Some((cap, transition)) = step {
+            self.transition_membership(cap, id, transition, "return-completed")?;
+        } else {
+            membership.before_compromise = None;
+        }
+        Ok(())
+    }
+
+    /// A returned person finishes or cancels a leave they found begun and not finished, from a
+    /// RataHQ-level session with a fresh confirmation of a leave. Cancelling gives the
+    /// membership the state it would have without the leave, with every later hold, and brings
+    /// no provider sign-in back that the return closed.
+    pub fn decide_open_leave(
+        &mut self,
+        cap: &SubjectCapability,
+        membership: &MembershipId,
+        decision: LeaveDecision,
+    ) -> Result<MembershipState, IdentityError> {
+        self.preflighted(|register| {
+            register.transact(|working| {
+                working.require_subject(cap, "decide-open-leave", &cap.subject)?;
+                if !working.is_ratahq_core_session(cap) {
+                    return Err(IdentityError::SubjectCapabilityRefused {
+                        reason: "deciding about an open leave requires a RataHQ-level session",
+                    });
+                }
+                working.require_step_up(cap, crate::subject::StepUpAction::Leave)?;
+                let leave = working
+                    .memberships
+                    .get(membership)
+                    .filter(|held| {
+                        held.subject == cap.subject && held.state == MembershipState::Leaving
+                    })
+                    .and_then(|held| held.departure.as_ref())
+                    .filter(|leave| leave.person_decides)
+                    .map(|leave| leave.id.clone())
+                    .ok_or_else(|| refused(ReturnRefusal::NoLeaveToDecide))?;
+                match decision {
+                    LeaveDecision::Finish => working.apply_leave_or_close(
+                        &cap.role,
+                        membership,
+                        MembershipTransition::CloseTermination,
+                        "returned-person-finished-leave",
+                        None,
+                    ),
+                    LeaveDecision::Cancel => {
+                        working.reopen_leaves(
+                            &cap.role,
+                            &merge::SplitAccess::default(),
+                            &BTreeSet::from([leave]),
+                            Some(&BTreeSet::from([membership.clone()])),
+                        )?;
+                        working
+                            .memberships
+                            .get(membership)
+                            .map(|held| held.state)
+                            .ok_or_else(|| refused(ReturnRefusal::NoLeaveToDecide))
+                    }
+                }
+            })
+        })
+    }
+
+    /// Apply `transition` to every provider sign-in of the person that admits it. A revocation
+    /// also ends a sign-in that could still finish a departure; the departure itself stands.
+    fn close_sign_ins(
+        &mut self,
+        cap: &RoleCapability,
+        subject: &SubjectId,
+        transition: BindingTransition,
+        reason_class: &str,
+    ) -> Result<(), IdentityError> {
+        let held: Vec<(BindingId, BindingState, Option<BindingFence>)> = self
+            .memberships_of(subject)
+            .flat_map(|membership| self.provider_bindings_of(&membership.membership_id))
+            .map(|binding| (binding.binding_id.clone(), binding.state, binding.fenced_by))
+            .collect();
+        for (id, state, fence) in held {
+            if next_binding_state(state, transition).is_some() {
+                self.settle_binding(cap, &id, transition, reason_class)?;
+            } else if transition == BindingTransition::Revoke
+                && fence == Some(BindingFence::Departure)
+            {
+                self.end_departure_sign_in(cap, &id, BindingFence::Return)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[path = "register_return_orders.rs"]
+mod orders;
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use pretty_assertions::assert_eq;
+
+    use super::{super::test_support::*, *};
+    use crate::{
+        account_return::{PersonCheck, ReturnContact},
+        person::PersonDisposition,
+    };
+
+    /// RataHQ itself in these tests; [`APP_A`] is a product.
+    const CORE: &str = APP_B;
+    const NOW: u64 = tokens::NOW;
+    /// When the notice is recorded, the wait is over, and the time to complete is over.
+    const TOLD: u64 = NOW + 3_600;
+    const READY: u64 = TOLD + RETURN_WAIT_SECONDS;
+    const OVER: u64 = READY + RETURN_USE_SECONDS;
+    /// The provider account a person comes back with.
+    const NEW: &str = "sub-new";
+
+    fn id(value: &str) -> ReturnId {
+        ReturnId::new(value).unwrap()
+    }
+
+    /// Two adjudicators besides [`adjudicator`], who records compromises here.
+    fn approver() -> RoleCapability {
+        other_adjudicator()
+    }
+
+    fn proposer() -> ActorRef {
+        ActorRef::new("adjudicator-third").unwrap()
+    }
+
+    /// What two adjudicators decide, to be changed by each test.
+    #[derive(Clone)]
+    struct Asked {
+        id: ReturnId,
+        subject: SubjectId,
+        request: ReturnCommitment,
+        confirmed: ReturnCommitment,
+        memberships: BTreeSet<MembershipId>,
+        lifted: BTreeSet<(MembershipId, ReturnHold)>,
+        contact: ReturnContact,
+        proposer: ActorRef,
+        checks: (Option<PersonCheck>, Option<PersonCheck>),
+        overrules: Option<ReturnId>,
+    }
+
+    fn asked(register: &IdentityRegister, name: &str, who: &str) -> Asked {
+        let request = commitment(register, NEW);
+        Asked {
+            id: id(name),
+            subject: subject(who),
+            confirmed: request.clone(),
+            request,
+            memberships: BTreeSet::new(),
+            lifted: BTreeSet::new(),
+            contact: ReturnContact::ApplicationRecord,
+            proposer: proposer(),
+            checks: (
+                Some(PersonCheck::KnownInPerson),
+                Some(PersonCheck::KnownInPerson),
+            ),
+            overrules: None,
+        }
+    }
+
+    fn commitment(register: &IdentityRegister, sub: &str) -> ReturnCommitment {
+        register
+            .return_commitment(&core_login(register, CORE, sub), NOW)
+            .unwrap()
+    }
+
+    impl Asked {
+        fn approve_as(
+            &self,
+            register: &mut IdentityRegister,
+            cap: &RoleCapability,
+            now: u64,
+        ) -> Result<(), IdentityError> {
+            register.approve_return(
+                cap,
+                ReturnApproval {
+                    return_id: &self.id,
+                    subject: &self.subject,
+                    request: &self.request,
+                    confirmed_request: &self.confirmed,
+                    memberships: &self.memberships,
+                    lifted: &self.lifted,
+                    contact: self.contact,
+                    proposer: &self.proposer,
+                    proposer_reason_class: "lost-access",
+                    proposer_check: self.checks.0,
+                    approver_check: self.checks.1,
+                    overrules: self.overrules.as_ref(),
+                },
+                "person-checked",
+                now,
+            )
+        }
+
+        fn approve(&self, register: &mut IdentityRegister, now: u64) -> Result<(), IdentityError> {
+            self.approve_as(register, &approver(), now)
+        }
+
+        /// Approved now, and the person told at [`TOLD`].
+        fn wait(&self, register: &mut IdentityRegister) {
+            self.approve(register, NOW).unwrap();
+            register
+                .record_return_notice(&adjudicator(), &self.subject, &self.id, TOLD)
+                .unwrap();
+        }
+    }
+
+    /// A register that refuses leaves nothing behind: `preflighted` compares it whole.
+    #[track_caller]
+    fn refuses<T: std::fmt::Debug>(result: Result<T, IdentityError>, refusal: ReturnRefusal) {
+        assert_eq!(result.unwrap_err(), refused(refusal));
+    }
+
+    fn complete(
+        register: &mut IdentityRegister,
+        sub: &str,
+        now: u64,
+    ) -> Result<ReturnCompletion, IdentityError> {
+        let login = core_login_at(register, CORE, sub, now);
+        register.complete_return(login, now)
+    }
+
+    fn session_at(
+        register: &IdentityRegister,
+        sub: &str,
+        now: u64,
+    ) -> Result<SubjectCapability, IdentityError> {
+        register.login_session_capability(core_login_at(register, CORE, sub, now), now)
+    }
+
+    fn stepped(register: &IdentityRegister, sub: &str, action: StepUpAction) -> SubjectCapability {
+        register
+            .step_up(
+                session_at(register, sub, NOW).unwrap(),
+                core_login(register, CORE, sub),
+                action,
+                STEP_UP_STARTED,
+                NOW,
+            )
+            .unwrap()
+    }
+
+    /// The returned person's session, confirmed again for `action`.
+    fn stepped_new(register: &IdentityRegister, action: StepUpAction) -> SubjectCapability {
+        register
+            .step_up(
+                session_at(register, NEW, READY).unwrap(),
+                core_login_at(register, CORE, NEW, READY),
+                action,
+                READY - 60,
+                READY,
+            )
+            .unwrap()
+    }
+
+    fn core_register() -> RegisterHarness {
+        let mut register = register();
+        with_core_and_application_route(&mut register, CORE);
+        with_route(&mut register, APP_A);
+        register
+    }
+
+    fn joined(register: &mut RegisterHarness, who: &str, app: &str) -> MembershipId {
+        let (membership, _) = register
+            .join_existing(who, app, &format!("user-{who}"))
+            .unwrap();
+        let_in_by_invitation(register, &membership, app, &format!("sub-{who}"));
+        membership
+    }
+
+    /// Alice with a RataHQ account, a product membership with an account name and a sign-in, a
+    /// passkey and recovery codes.
+    struct Alice {
+        register: RegisterHarness,
+        account: MembershipId,
+        product: MembershipId,
+        codes: Vec<String>,
+    }
+
+    fn alice() -> Alice {
+        let mut register = core_register();
+        let login = core_login(&register, CORE, "sub-alice");
+        let (account, _) = sign_up(&mut register, "alice", login);
+        let product = joined(&mut register, "alice", APP_A);
+        let cap = stepped(&register, "sub-alice", StepUpAction::AddPasskey);
+        register
+            .add_passkey_when(
+                true,
+                &cap,
+                &new_passkey(&mut device(1), [7; 16]),
+                "phone",
+                NOW,
+            )
+            .unwrap();
+        let material = codes(3);
+        let cap = stepped(&register, "sub-alice", StepUpAction::RecoveryCodes);
+        register
+            .enroll_recovery_codes(&cap, &material, NOW)
+            .unwrap();
+        Alice {
+            register,
+            account,
+            product,
+            codes: material.expose_once(),
+        }
+    }
+
+    /// [`alice`] after an adjudicator recorded her account as compromised.
+    fn compromised() -> Alice {
+        let mut alice = alice();
+        alice
+            .register
+            .record_compromise(&adjudicator(), &subject("alice"), "account-takeover")
+            .unwrap();
+        alice
+    }
+
+    /// [`alice`] after her RataHQ-level sign-in ended: one through an application's route to the
+    /// same account is left. It works while she awaits a return, which one compromised does not.
+    fn locked_out() -> Alice {
+        let mut alice = alice();
+        let own = alice_binding(&alice.register, &alice.account);
+        let account = alice.account.clone();
+        let_in_by_invitation(&mut alice.register, &account, CORE, "sub-alice-app");
+        alice.register.unlink_as(&own).unwrap();
+        assert_eq!(
+            alice.register.return_ground(&subject("alice")),
+            Ok(ReturnGround::NoCoreSignIn)
+        );
+        alice
+    }
+
+    /// The session [`locked_out`] Alice still gets.
+    fn app_session_at(
+        register: &IdentityRegister,
+        now: u64,
+    ) -> Result<SubjectCapability, IdentityError> {
+        let mut claims = tokens::claims("sub-alice-app");
+        for (claim, at) in [
+            ("iat", now - 5),
+            ("exp", now + 300),
+            ("auth_time", now - 10),
+        ] {
+            claims[claim] = serde_json::json!(at);
+        }
+        let login = register
+            .verify_provider_login(
+                &application(CORE),
+                &ProviderRouteId::new("primary").unwrap(),
+                &tokens::ed_token(&tokens::ed_header(tokens::ED_KID), &claims, 7),
+                &LoginExpectation {
+                    now_unix_seconds: now,
+                    ..login_expectation()
+                },
+            )
+            .unwrap();
+        register.login_session_capability(login, now)
+    }
+
+    /// Alice's RataHQ account only has a sign-in through an application's route.
+    fn without_core_sign_in() -> (RegisterHarness, MembershipId) {
+        let mut register = core_register();
+        let login = fresh_login(&register, CORE, "sub-alice");
+        let (account, _) = sign_up(&mut register, "alice", login);
+        (register, account)
+    }
+
+    fn control(register: &IdentityRegister, who: &str) -> ControlState {
+        register.person(&subject(who)).unwrap().control
+    }
+
+    fn state_at(register: &IdentityRegister, now: u64) -> ReturnState {
+        register
+            .return_status(&subject("alice"), now)
+            .unwrap()
+            .state
+    }
+
+    fn last_events(register: &IdentityRegister) -> String {
+        serde_json::to_string(register.events()).unwrap()
+    }
+
+    /// Merge alias into alice by mistake, with the sign-ins of alias moved to alice. Returns
+    /// the repairing split.
+    fn merge_alias(register: &mut RegisterHarness, products: &[&str]) -> SplitAuthorization {
+        let held: Vec<(MembershipId, ApplicationId)> = register
+            .memberships_of(&subject("alias"))
+            .map(|held| (held.membership_id.clone(), held.application.clone()))
+            .collect();
+        assert_eq!(held.len(), products.len());
+        let rebind = held
+            .iter()
+            .flat_map(|(held, _)| register.provider_bindings_of(held))
+            .filter(|binding| binding.state == BindingState::Active)
+            .map(|binding| binding.binding_id.clone())
+            .collect();
+        register
+            .open_resolution_case(
+                &adjudicator(),
+                &subject("alias"),
+                case("case-merge"),
+                DuplicateRiskDecision::SuspectedDuplicate,
+                "identity-resolution-case-opened",
+            )
+            .unwrap();
+        let own: Vec<_> = register
+            .memberships_of(&subject("alice"))
+            .map(|own| (own.membership_id.clone(), own.application.clone()))
+            .collect();
+        merge(register, rebind);
+        let mut assignments: BTreeMap<_, _> = own
+            .into_iter()
+            .filter(|(_, application)| held.iter().any(|(_, other)| other == application))
+            .map(|(membership, _)| {
+                (
+                    membership,
+                    SplitAssignment::RemainsWith {
+                        subject: subject("alice"),
+                    },
+                )
+            })
+            .collect();
+        assignments.extend(held.into_iter().map(|(membership, _)| {
+            (
+                membership,
+                SplitAssignment::AssignTo {
+                    subject: subject("alias"),
+                },
+            )
+        }));
+        SplitAuthorization {
+            case: case("case-split"),
+            merge_case: case("case-merge"),
+            assignments,
+        }
+    }
+
+    /// Alias, separated from alice again, without a sign-in.
+    fn separated(with_account: bool) -> RegisterHarness {
+        let mut register = alice().register;
+        let apps: &[&str] = if with_account {
+            &[CORE, APP_A]
+        } else {
+            &[APP_A]
+        };
+        if with_account {
+            let login = core_login(&register, CORE, "sub-alias");
+            sign_up(&mut register, "alias", login);
+            joined(&mut register, "alias", APP_A);
+        } else {
+            login_settled(&mut register, "alias", "sub-alias");
+        }
+        let split = merge_alias(&mut register, apps);
+        register
+            .split_merge_at(&adjudicator(), split, NOW, None, &BTreeMap::new())
+            .unwrap();
+        assert_eq!(control(&register, "alias"), ControlState::Uncontrolled);
+        assert!(
+            register
+                .sign_ins_ever_of(&subject("alias"))
+                .all(|binding| binding.state != BindingState::Active)
+        );
+        register
+    }
+
+    #[test]
+    fn two_adjudicators_return_a_compromised_account_after_the_wait() {
+        let Alice {
+            mut register,
+            account,
+            product,
+            ..
+        } = compromised();
+        let mut ask = asked(&register, "return-one", "alice");
+        ask.memberships.insert(product.clone());
+        assert_eq!(
+            register.return_ground(&ask.subject),
+            Ok(ReturnGround::Compromised)
+        );
+        ask.approve(&mut register, NOW).unwrap();
+        assert_eq!(control(&register, "alice"), ControlState::RecoveryHeld);
+        assert_eq!(state_at(&register, NOW), ReturnState::NoticeDue);
+        refuses(complete(&mut register, NEW, NOW), ReturnRefusal::NoticeDue);
+        refuses(
+            complete(&mut register, NEW, READY),
+            ReturnRefusal::NoticeDue,
+        );
+        register
+            .record_return_notice(&adjudicator(), &ask.subject, &ask.id, TOLD)
+            .unwrap();
+        for again in [TOLD, READY] {
+            refuses(
+                register.record_return_notice(&adjudicator(), &ask.subject, &ask.id, again),
+                ReturnRefusal::NoticeRecorded,
+            );
+        }
+        refuses(complete(&mut register, NEW, TOLD), ReturnRefusal::Waiting);
+
+        let done = complete(&mut register, NEW, READY).unwrap();
+        assert_eq!(done.return_id, ask.id);
+        assert_eq!(done.membership, account);
+        assert_eq!(control(&register, "alice"), ControlState::Controlled);
+        assert_eq!(register.return_status(&ask.subject, READY), None);
+        for membership in [&account, &product] {
+            assert_eq!(
+                register.membership(membership).unwrap().state,
+                MembershipState::Active
+            );
+        }
+        let person = register.person(&ask.subject).unwrap();
+        assert_eq!(
+            person.closed_access().unwrap().at_epoch(),
+            person.person_epoch
+        );
+        // The application's own name for her works again.
+        assert!(register.bindings.sorted_iter().any(|(_, binding)| {
+            binding.membership_id == product
+                && is_account_name(binding)
+                && binding.state == BindingState::Active
+        }));
+        let session = session_at(&register, NEW, READY).unwrap();
+        assert_eq!(session.class(), SubjectSessionClass::Ordinary);
+        assert!(register.is_ratahq_core_session(&session));
+        assert_eq!(session.membership(), Some(&account));
+        // The login completes it once.
+        refuses(complete(&mut register, NEW, READY), ReturnRefusal::NotOpen);
+        assert_whole_state_eq(&rows_roundtrip(&register), &register);
+    }
+
+    #[test]
+    fn a_person_without_a_ratahq_level_sign_in_gets_one_by_a_return() {
+        let (mut register, account) = without_core_sign_in();
+        let ask = asked(&register, "return-one", "alice");
+        assert_eq!(
+            register.return_ground(&ask.subject),
+            Ok(ReturnGround::NoCoreSignIn)
+        );
+        ask.wait(&mut register);
+        let done = complete(&mut register, NEW, READY).unwrap();
+        assert_eq!(done.membership, account);
+        assert!(register.is_ratahq_core_session(&session_at(&register, NEW, READY).unwrap()));
+        // The application's sign-in to the same account ended with the rest.
+        let login = fresh_login(&register, CORE, "sub-alice");
+        assert!(register.login_session_capability(login, NOW).is_err());
+        refuses(
+            register.return_ground(&ask.subject),
+            ReturnRefusal::NotEligible,
+        );
+    }
+
+    #[test]
+    fn a_person_separated_by_a_split_comes_back_by_the_same_rules() {
+        for with_account in [true, false] {
+            let mut register = separated(with_account);
+            let who = subject("alias");
+            assert_eq!(register.return_ground(&who), Ok(ReturnGround::Split));
+            let products: BTreeSet<MembershipId> = register
+                .memberships_of(&who)
+                .filter(|held| {
+                    held.application == application(APP_A) && held.state.is_pair_reserving()
+                })
+                .map(|held| held.membership_id.clone())
+                .collect();
+            assert_eq!(products.len(), 1);
+            let product = products.first().unwrap().clone();
+            // No invitation gives the account back.
+            assert!(
+                register
+                    .issue_invitation(&provisioner(), &product, &secret(2), NOW)
+                    .is_err()
+            );
+            let mut ask = asked(&register, "return-one", "alias");
+            ask.memberships = products;
+
+            // An old provider account does not come back, wherever the split left it.
+            let request = commitment(&register, "sub-alias");
+            let old = Asked {
+                confirmed: request.clone(),
+                request,
+                ..ask.clone()
+            };
+            refuses(old.approve(&mut register, NOW), ReturnRefusal::OldSignIn);
+
+            // Nobody can be told, so both adjudicators say how they checked the person.
+            for contact in [ReturnContact::NoneOnRecord, ReturnContact::ContactDisputed] {
+                for checks in [
+                    (None, None),
+                    (Some(PersonCheck::KnownInPerson), None),
+                    (None, Some(PersonCheck::VideoWithDocument)),
+                ] {
+                    let unchecked = Asked {
+                        contact,
+                        checks,
+                        ..ask.clone()
+                    };
+                    refuses(
+                        unchecked.approve(&mut register, NOW),
+                        ReturnRefusal::CheckMissing,
+                    );
+                }
+            }
+            ask.contact = ReturnContact::NoneOnRecord;
+            ask.checks = (
+                Some(PersonCheck::KnownInPerson),
+                Some(PersonCheck::VideoWithDocument),
+            );
+            ask.approve(&mut register, NOW).unwrap();
+            assert!(last_events(&register).contains("known-in-person"));
+            assert!(last_events(&register).contains("video-with-document"));
+            // The wait starts with the approval.
+            refuses(
+                register.record_return_notice(&adjudicator(), &who, &ask.id, TOLD),
+                ReturnRefusal::NoticeRecorded,
+            );
+            let mut register = rows_roundtrip(&register);
+            let ready = NOW + RETURN_WAIT_SECONDS;
+            refuses(
+                complete(&mut register, NEW, ready - 1),
+                ReturnRefusal::Waiting,
+            );
+
+            let done = complete(&mut register, NEW, ready).unwrap();
+            assert_eq!(done.application, application(CORE));
+            let session = session_at(&register, NEW, ready).unwrap();
+            assert_eq!(session.class(), SubjectSessionClass::Ordinary);
+            assert_eq!(session.subject(), &who);
+            assert!(register.is_ratahq_core_session(&session));
+            assert_eq!(
+                register.membership(&product).unwrap().state,
+                MembershipState::Active
+            );
+            // Alice was not touched.
+            assert_eq!(
+                session_at(&register, "sub-alice", NOW).unwrap().subject(),
+                &subject("alice")
+            );
+            assert_whole_state_eq(&rows_roundtrip(&register), &register);
+        }
+    }
+
+    #[test]
+    fn an_approval_needs_two_adjudicators_who_got_the_same_request() {
+        let Alice {
+            mut register,
+            product,
+            ..
+        } = compromised();
+        let ask = asked(&register, "return-one", "alice");
+        // One adjudicator alone, whoever else is named.
+        let alone = Asked {
+            proposer: approver().actor().actor_ref,
+            ..ask.clone()
+        };
+        assert!(matches!(
+            alone.approve(&mut register, NOW),
+            Err(IdentityError::AuthorityInsufficient { .. })
+        ));
+        // Who recorded the compromise.
+        assert_eq!(
+            ask.approve_as(&mut register, &adjudicator(), NOW),
+            Err(IdentityError::RecoveryAdjudicatorConflict)
+        );
+        // Not an adjudicator.
+        for cap in [policy(), provisioner(), registry(), controller()] {
+            assert!(ask.approve_as(&mut register, &cap, NOW).is_err());
+        }
+        let other = Asked {
+            confirmed: commitment(&register, "sub-somebody"),
+            ..ask.clone()
+        };
+        refuses(
+            other.approve(&mut register, NOW),
+            ReturnRefusal::RequestMismatch,
+        );
+        // Another person's membership.
+        let login = core_login(&register, CORE, "sub-bob");
+        let (bobs, _) = sign_up(&mut register, "bob", login);
+        for membership in [bobs, MembershipId::new("mem-000000000099").unwrap()] {
+            let foreign = Asked {
+                memberships: BTreeSet::from([product.clone(), membership]),
+                ..ask.clone()
+            };
+            refuses(
+                foreign.approve(&mut register, NOW),
+                ReturnRefusal::MembershipNotEligible,
+            );
+        }
+        // Nothing was stopped, so nothing can be overruled.
+        let overruling = Asked {
+            overrules: Some(id("return-zero")),
+            ..ask.clone()
+        };
+        refuses(
+            overruling.approve(&mut register, NOW),
+            ReturnRefusal::OverrulesOther,
+        );
+        ask.approve(&mut register, NOW).unwrap();
+        // One at a time.
+        for name in ["return-one", "return-two"] {
+            let again = Asked {
+                id: id(name),
+                ..ask.clone()
+            };
+            refuses(
+                again.approve(&mut register, NOW),
+                ReturnRefusal::AlreadyOpen,
+            );
+        }
+        // Neither the same request nor the same id serves another person.
+        register
+            .record_compromise(&adjudicator(), &subject("bob"), "account-takeover")
+            .unwrap();
+        let bob = Asked {
+            subject: subject("bob"),
+            ..ask.clone()
+        };
+        let fresh = commitment(&register, "sub-bob-new");
+        for (reused, refusal) in [
+            (
+                Asked {
+                    id: id("return-two"),
+                    ..bob.clone()
+                },
+                ReturnRefusal::AlreadyOpen,
+            ),
+            (
+                Asked {
+                    request: fresh.clone(),
+                    confirmed: fresh,
+                    ..bob
+                },
+                ReturnRefusal::IdUsed,
+            ),
+        ] {
+            refuses(reused.approve(&mut register, NOW), refusal);
+        }
+    }
+
+    #[test]
+    fn a_return_is_refused_to_a_person_who_can_sign_in_or_never_had_an_account() {
+        let mut register = alice().register;
+        let working = asked(&register, "return-one", "alice");
+        refuses(
+            working.approve(&mut register, NOW),
+            ReturnRefusal::NotEligible,
+        );
+        // Only a product membership.
+        login_settled(&mut register, "bob", "sub-bob");
+        let never = asked(&register, "return-one", "bob");
+        refuses(
+            never.approve(&mut register, NOW),
+            ReturnRefusal::NotEligible,
+        );
+        let unknown = asked(&register, "return-one", "nobody");
+        assert!(matches!(
+            unknown.approve(&mut register, NOW),
+            Err(IdentityError::UnknownSubject { .. })
+        ));
+        // A pending recovery by code.
+        let Alice {
+            mut register,
+            codes,
+            ..
+        } = alice();
+        register.begin_recovery_with_code(&codes[0], NOW).unwrap();
+        let ask = asked(&register, "return-one", "alice");
+        refuses(ask.approve(&mut register, NOW), ReturnRefusal::AlreadyOpen);
+
+        // An open case.
+        let (mut register, _) = without_core_sign_in();
+        register
+            .open_resolution_case(
+                &adjudicator(),
+                &subject("alice"),
+                case("case-open"),
+                DuplicateRiskDecision::SuspectedDuplicate,
+                "identity-resolution-case-opened",
+            )
+            .unwrap();
+        let ask = asked(&register, "return-one", "alice");
+        refuses(ask.approve(&mut register, NOW), ReturnRefusal::NotEligible);
+
+        // Both adjudicators name an open leave of the RataHQ account; a finished one stays so.
+        let (mut register, account) = without_core_sign_in();
+        register
+            .leave_as(&subject("alice"), &application(CORE))
+            .unwrap();
+        refuses(
+            ask.approve(&mut register, NOW),
+            ReturnRefusal::LeaveNotNamed,
+        );
+        register.close_departure_as(&account).unwrap();
+        refuses(ask.approve(&mut register, NOW), ReturnRefusal::NotEligible);
+
+        // Merged into another person.
+        let mut register = alice().register;
+        let login = core_login(&register, CORE, "sub-alias");
+        sign_up(&mut register, "alias", login);
+        merge_alias(&mut register, &[CORE]);
+        let superseded = asked(&register, "return-one", "alias");
+        refuses(
+            superseded.approve(&mut register, NOW),
+            ReturnRefusal::NotEligible,
+        );
+        assert!(matches!(
+            register.person(&subject("alias")).unwrap().disposition,
+            PersonDisposition::Superseded { .. }
+        ));
+    }
+
+    #[test]
+    fn a_compromise_without_a_known_recorder_is_recorded_again_before_a_return() {
+        let mut register = restore_patched(&compromised().register, |snapshot| {
+            snapshot["persons"]["alice"]["compromise_recorders"] = serde_json::json!([]);
+        });
+        let ask = asked(&register, "return-one", "alice");
+        refuses(ask.approve(&mut register, NOW), ReturnRefusal::NotEligible);
+        register
+            .record_compromise(&adjudicator(), &subject("alice"), "account-takeover")
+            .unwrap();
+        ask.approve(&mut register, NOW).unwrap();
+    }
+
+    #[test]
+    fn a_return_completes_from_the_end_of_the_wait_until_its_time_is_over() {
+        let mut register = compromised().register;
+        asked(&register, "return-one", "alice").wait(&mut register);
+        for (now, state) in [
+            (READY - 1, ReturnState::Waiting),
+            (READY, ReturnState::Ready),
+            (READY + 1, ReturnState::Ready),
+            (OVER - 1, ReturnState::Ready),
+            (OVER, ReturnState::Expired),
+            (OVER + 1, ReturnState::Expired),
+        ] {
+            assert_eq!(state_at(&register, now), state);
+            let mut register = rows_roundtrip(&register);
+            let result = complete(&mut register, NEW, now);
+            match state {
+                ReturnState::Waiting => refuses(result, ReturnRefusal::Waiting),
+                ReturnState::Expired => refuses(result, ReturnRefusal::Expired),
+                _ => assert!(result.is_ok()),
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_fresh_ratahq_level_login_by_the_named_account_completes_a_return() {
+        let mut register = compromised().register;
+        // A product-level login asks for nothing, and an old sign-in is not accepted.
+        let product_login = fresh_login(&register, CORE, NEW);
+        refuses(
+            register.return_commitment(&product_login, NOW),
+            ReturnRefusal::NotOpen,
+        );
+        let old = commitment(&register, "sub-alice");
+        let by_old = Asked {
+            request: old.clone(),
+            confirmed: old,
+            ..asked(&register, "return-one", "alice")
+        };
+        refuses(by_old.approve(&mut register, NOW), ReturnRefusal::OldSignIn);
+
+        asked(&register, "return-one", "alice").wait(&mut register);
+        for other in ["sub-somebody", "sub-alice"] {
+            refuses(
+                complete(&mut register, other, READY),
+                ReturnRefusal::NotOpen,
+            );
+        }
+        let stale = core_login(&register, CORE, NEW);
+        assert_eq!(
+            register.complete_return(stale, READY),
+            Err(IdentityError::ProviderLoginRefused {
+                reason: "login-stale"
+            })
+        );
+        // The time of this login is set back to when an application's login is fresh.
+        let mut early = restore_patched(&register, |snapshot| {
+            let attempt = &mut snapshot["recovery_attempts"]["alice"];
+            attempt["begun_at"] = serde_json::json!(NOW - RETURN_WAIT_SECONDS);
+            attempt["basis"]["wait_until"] = serde_json::json!(NOW);
+            attempt["basis"]["use_until"] = serde_json::json!(NOW + RETURN_USE_SECONDS);
+        });
+        let product_login = fresh_login(&early, CORE, NEW);
+        refuses(
+            early.complete_return(product_login, NOW),
+            ReturnRefusal::NotOpen,
+        );
+        complete(&mut early, NEW, NOW).unwrap();
+
+        // Somebody signed up with the named account in the meantime.
+        let login = core_login(&register, CORE, NEW);
+        sign_up(&mut register, "mallory", login);
+        assert!(complete(&mut register, NEW, READY).is_err());
+        assert_eq!(control(&register, "alice"), ControlState::RecoveryHeld);
+    }
+
+    #[test]
+    fn one_adjudicator_finishes_neither_a_return_nor_a_code_recovery_by_the_other_command() {
+        let mut register = compromised().register;
+        let ask = asked(&register, "return-one", "alice");
+        ask.approve(&mut register, NOW).unwrap();
+        for now in [NOW, READY, OVER] {
+            for cap in [adjudicator(), approver()] {
+                assert!(register.complete_recovery(&cap, &ask.subject, now).is_err());
+            }
+        }
+        register
+            .record_return_notice(&adjudicator(), &ask.subject, &ask.id, TOLD)
+            .unwrap();
+        for now in [TOLD, READY, OVER] {
+            for cap in [adjudicator(), approver()] {
+                assert!(register.complete_recovery(&cap, &ask.subject, now).is_err());
+            }
+        }
+        assert_eq!(control(&register, "alice"), ControlState::RecoveryHeld);
+
+        let Alice {
+            mut register,
+            codes,
+            ..
+        } = alice();
+        register.begin_recovery_with_code(&codes[0], NOW).unwrap();
+        for sub in [NEW, "sub-alice"] {
+            refuses(complete(&mut register, sub, READY), ReturnRefusal::NotOpen);
+        }
+        refuses(
+            register.stop_return(
+                &adjudicator(),
+                &subject("alice"),
+                &id("return-one"),
+                "x",
+                NOW,
+            ),
+            ReturnRefusal::NotOpen,
+        );
+    }
+
+    #[test]
+    fn a_return_can_be_stopped_until_it_is_completed_and_costs_the_owner_nothing() {
+        // A compromise left no sign-in that works, so only an adjudicator can stop that one.
+        for (ground, by_sign_in) in [
+            (ReturnGround::NoCoreSignIn, true),
+            (ReturnGround::NoCoreSignIn, false),
+            (ReturnGround::Compromised, false),
+        ] {
+            for (now, told, state) in [
+                (NOW + 60, false, ReturnState::NoticeDue),
+                (READY - 1, true, ReturnState::Waiting),
+                (READY, true, ReturnState::Ready),
+                (OVER, true, ReturnState::Expired),
+            ] {
+                let Alice {
+                    mut register,
+                    codes,
+                    ..
+                } = match ground {
+                    ReturnGround::Compromised => compromised(),
+                    _ => locked_out(),
+                };
+                let anchor = app_session_at(&register, NOW)
+                    .ok()
+                    .map(|session| register.session_anchor(&session).unwrap());
+                let before = register.register.clone();
+                let ask = asked(&register, "return-one", "alice");
+                ask.approve(&mut register, NOW).unwrap();
+                if told {
+                    register
+                        .record_return_notice(&adjudicator(), &ask.subject, &ask.id, TOLD)
+                        .unwrap();
+                }
+                assert_eq!(state_at(&register, now), state);
+                if by_sign_in {
+                    let session = app_session_at(&register, now).unwrap();
+                    assert_eq!(session.class(), SubjectSessionClass::RightsRecovery);
+                    register.contest_recovery(&session, now).unwrap();
+                } else {
+                    register
+                        .stop_return(&adjudicator(), &ask.subject, &ask.id, "false-claim", now)
+                        .unwrap();
+                }
+                // Access is what it was before, and no more.
+                assert_eq!(control(&register, "alice"), control(&before, "alice"));
+                assert_eq!(state_at(&register, now), ReturnState::Stopped);
+                assert_eq!(register.bindings, before.bindings);
+                assert_eq!(register.memberships, before.memberships);
+                assert_eq!(register.passkeys, before.passkeys);
+                assert_eq!(register.recovery_codes, before.recovery_codes);
+                assert!(register.recovery_attempts.is_empty());
+                // The approval ended every session there was.
+                if let Some(anchor) = anchor {
+                    assert!(register.capability_from_anchor(&anchor).is_err());
+                }
+                // It is over.
+                refuses(complete(&mut register, NEW, READY), ReturnRefusal::NotOpen);
+                refuses(
+                    register.stop_return(&adjudicator(), &ask.subject, &ask.id, "again", now),
+                    ReturnRefusal::NotOpen,
+                );
+                refuses(
+                    register.record_return_notice(&adjudicator(), &ask.subject, &ask.id, now),
+                    ReturnRefusal::NotOpen,
+                );
+                assert_whole_state_eq(&rows_roundtrip(&register), &register);
+                if let Ok(session) = app_session_at(&register, now) {
+                    assert_eq!(session.class(), SubjectSessionClass::Ordinary);
+                    assert!(register.contest_recovery(&session, now).is_err());
+                }
+                // The codes still begin a recovery.
+                register.begin_recovery_with_code(&codes[0], now).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn an_objection_restores_the_control_of_a_person_who_had_it() {
+        let (mut register, _) = without_core_sign_in();
+        let ask = asked(&register, "return-one", "alice");
+        ask.approve(&mut register, NOW).unwrap();
+        let login = fresh_login(&register, CORE, "sub-alice");
+        let session = register.login_session_capability(login, NOW).unwrap();
+        assert_eq!(session.class(), SubjectSessionClass::RightsRecovery);
+        register.contest_recovery(&session, NOW).unwrap();
+        assert_eq!(control(&register, "alice"), ControlState::Controlled);
+        let login = fresh_login(&register, CORE, "sub-alice");
+        assert_eq!(
+            register
+                .login_session_capability(login, NOW)
+                .unwrap()
+                .class(),
+            SubjectSessionClass::Ordinary
+        );
+    }
+
+    #[test]
+    fn a_completed_return_cannot_be_stopped_and_other_ids_name_nothing() {
+        let mut register = locked_out().register;
+        let ask = asked(&register, "return-one", "alice");
+        ask.wait(&mut register);
+        for cap in [adjudicator(), approver()] {
+            refuses(
+                register.stop_return(&cap, &ask.subject, &id("return-two"), "x", READY),
+                ReturnRefusal::NotOpen,
+            );
+        }
+        for cap in [policy(), provisioner(), registry(), controller()] {
+            assert!(
+                register
+                    .stop_return(&cap, &ask.subject, &ask.id, "x", READY)
+                    .is_err()
+            );
+            assert!(
+                register
+                    .record_return_notice(&cap, &ask.subject, &ask.id, READY)
+                    .is_err()
+            );
+        }
+        let before = app_session_at(&register, READY).unwrap();
+        complete(&mut register, NEW, READY).unwrap();
+        refuses(
+            register.stop_return(&adjudicator(), &ask.subject, &ask.id, "x", READY),
+            ReturnRefusal::NotOpen,
+        );
+        assert!(register.contest_recovery(&before, READY).is_err());
+        let new = session_at(&register, NEW, READY).unwrap();
+        assert!(register.contest_recovery(&new, READY).is_err());
+    }
+
+    #[test]
+    fn a_new_return_waits_for_the_cooldown_or_overrules_the_stopped_one() {
+        let mut register = locked_out().register;
+        let first = asked(&register, "return-one", "alice");
+        first.approve(&mut register, NOW).unwrap();
+        let session = app_session_at(&register, NOW).unwrap();
+        register.contest_recovery(&session, NOW).unwrap();
+
+        let next = Asked {
+            id: id("return-two"),
+            ..first.clone()
+        };
+        let over = NOW + RETURN_COOLDOWN_SECONDS;
+        for now in [NOW, over - 1] {
+            refuses(next.approve(&mut register, now), ReturnRefusal::Cooldown);
+        }
+        next.approve(&mut rows_roundtrip(&register), over).unwrap();
+        // An id names one return.
+        refuses(first.approve(&mut register, over), ReturnRefusal::IdUsed);
+        let wrong = Asked {
+            overrules: Some(id("return-zero")),
+            ..next.clone()
+        };
+        refuses(
+            wrong.approve(&mut register, over),
+            ReturnRefusal::OverrulesOther,
+        );
+
+        let overruling = Asked {
+            overrules: Some(id("return-one")),
+            ..next.clone()
+        };
+        overruling.approve(&mut register, NOW).unwrap();
+        // Who objected cannot sign in any more, so cannot object again.
+        assert!(app_session_at(&register, NOW).is_err());
+        assert!(register.contest_recovery(&session, NOW).is_err());
+        assert_whole_state_eq(&rows_roundtrip(&register), &register);
+        // Stopped by an adjudicator, the overruled sign-ins stay out.
+        let mut stopped = register.register.clone();
+        stopped
+            .stop_return(
+                &adjudicator(),
+                &subject("alice"),
+                &next.id,
+                "false-claim",
+                NOW,
+            )
+            .unwrap();
+        assert!(app_session_at(&stopped, NOW).is_err());
+        // Now this is the last stopped one.
+        let third = Asked {
+            id: id("return-three"),
+            ..overruling.clone()
+        };
+        refuses(
+            third.approve(&mut stopped, NOW),
+            ReturnRefusal::OverrulesOther,
+        );
+
+        register
+            .record_return_notice(&adjudicator(), &subject("alice"), &next.id, TOLD)
+            .unwrap();
+        complete(&mut register, NEW, READY).unwrap();
+        assert!(app_session_at(&register, READY).is_err());
+        assert_whole_state_eq(&rows_roundtrip(&register), &register);
+    }
+
+    #[test]
+    fn an_expired_return_is_closed_without_a_cooldown() {
+        let mut register = locked_out().register;
+        let first = asked(&register, "return-one", "alice");
+        first.wait(&mut register);
+        for now in [TOLD, READY, OVER - 1] {
+            refuses(
+                register.stop_return(
+                    &adjudicator(),
+                    &first.subject,
+                    &first.id,
+                    RETURN_EXPIRED,
+                    now,
+                ),
+                ReturnRefusal::NotExpired,
+            );
+        }
+        register
+            .stop_return(
+                &adjudicator(),
+                &first.subject,
+                &first.id,
+                RETURN_EXPIRED,
+                OVER,
+            )
+            .unwrap();
+        assert_eq!(control(&register, "alice"), ControlState::Controlled);
+        let next = Asked {
+            id: id("return-two"),
+            ..first.clone()
+        };
+        // Nobody objected, so there is nothing to overrule.
+        let overruling = Asked {
+            overrules: Some(first.id.clone()),
+            ..next.clone()
+        };
+        refuses(
+            overruling.approve(&mut register, OVER),
+            ReturnRefusal::OverrulesOther,
+        );
+        next.approve(&mut register, OVER).unwrap();
+        assert!(app_session_at(&register, OVER).is_ok());
+    }
+
+    #[test]
+    fn what_an_adjudicator_decides_after_the_approval_stands() {
+        for (lifted, later, expected) in [
+            (false, None, MembershipState::Suspended),
+            (true, None, MembershipState::Active),
+            (
+                false,
+                Some(MembershipTransition::Suspend),
+                MembershipState::Suspended,
+            ),
+            (
+                false,
+                Some(MembershipTransition::Restrict),
+                MembershipState::Restricted,
+            ),
+        ] {
+            let Alice {
+                mut register,
+                account,
+                product,
+                ..
+            } = locked_out();
+            if later.is_none() {
+                change(&mut register, &product, MembershipTransition::Suspend);
+            }
+            let mut ask = asked(&register, "return-one", "alice");
+            ask.memberships.insert(product.clone());
+            if lifted {
+                ask.lifted.insert((product.clone(), ReturnHold::Suspended));
+            }
+            ask.wait(&mut register);
+            if let Some(later) = later {
+                change(&mut register, &product, later);
+                change(&mut register, &account, later);
+            }
+            let done = complete(&mut register, NEW, READY).unwrap();
+            assert_eq!(done.membership, account);
+            assert_eq!(state_of(&register, &product), expected);
+            // The adjudicators are told where the RataHQ account did not come back in full.
+            let account_state = later.map_or(MembershipState::Active, |_| expected);
+            assert_eq!(done.membership_state, account_state);
+            assert_eq!(state_of(&register, &account), account_state);
+            let told = format!("\"account_state\":\"{}\"", account_state.as_token());
+            assert!(last_events(&register).contains(&told));
+        }
+    }
+
+    #[test]
+    fn a_hold_from_before_the_compromise_ends_only_where_both_adjudicators_name_it() {
+        for (hold, before) in [
+            (ReturnHold::Restricted, MembershipTransition::Restrict),
+            (ReturnHold::Suspended, MembershipTransition::Suspend),
+        ] {
+            for lifted in [false, true] {
+                let Alice {
+                    mut register,
+                    account,
+                    product,
+                    codes,
+                } = alice();
+                for membership in [&account, &product] {
+                    change(&mut register, membership, before);
+                }
+                let held = state_of(&register, &product);
+                compromise(&mut register, &adjudicator(), "alice");
+                // A second compromise, also after a recovery by code, does not hide it.
+                register.begin_recovery_with_code(&codes[0], NOW).unwrap();
+                compromise(&mut register, &adjudicator(), "alice");
+                let mut register = rows_roundtrip(&register);
+                assert_eq!(
+                    register
+                        .returnable_memberships(&subject("alice"))
+                        .into_iter()
+                        .map(|found| (found.membership, found.holds))
+                        .collect::<Vec<_>>(),
+                    [&account, &product].map(|id| (id.clone(), BTreeSet::from([hold])))
+                );
+                let mut ask = asked(&register, "return-one", "alice");
+                ask.memberships.insert(product.clone());
+                // Only what is there, on what comes back.
+                for wrong in [
+                    (product.clone(), ReturnHold::Leaving),
+                    (
+                        account.clone(),
+                        match hold {
+                            ReturnHold::Restricted => ReturnHold::Suspended,
+                            _ => ReturnHold::Restricted,
+                        },
+                    ),
+                    (MembershipId::new("mem-000000000099").unwrap(), hold),
+                ] {
+                    let wrong = Asked {
+                        lifted: BTreeSet::from([wrong]),
+                        ..ask.clone()
+                    };
+                    refuses(
+                        wrong.approve(&mut register, NOW),
+                        ReturnRefusal::HoldNotThere,
+                    );
+                }
+                let unnamed = Asked {
+                    memberships: BTreeSet::new(),
+                    lifted: BTreeSet::from([(product.clone(), hold)]),
+                    ..ask.clone()
+                };
+                refuses(
+                    unnamed.approve(&mut register, NOW),
+                    ReturnRefusal::HoldNotThere,
+                );
+                if lifted {
+                    ask.lifted = [&account, &product].map(|id| (id.clone(), hold)).into();
+                }
+                ask.approve(&mut register, NOW).unwrap();
+                let listed: Vec<ReturnedMembership> = register
+                    .events()
+                    .iter()
+                    .find_map(|event| match &event.kind {
+                        IdentityEventKind::ReturnApproved { memberships, .. } => {
+                            Some(memberships.clone())
+                        }
+                        _ => None,
+                    })
+                    .unwrap();
+                assert_eq!(
+                    listed,
+                    [&account, &product].map(|id| ReturnedMembership {
+                        membership: id.clone(),
+                        holds: BTreeSet::from([hold]),
+                        names_held: BTreeSet::new(),
+                        lifted: lifted.then_some(hold).into_iter().collect(),
+                    })
+                );
+                let mut register = rows_roundtrip(&register);
+                register
+                    .record_return_notice(&adjudicator(), &ask.subject, &ask.id, TOLD)
+                    .unwrap();
+                let done = complete(&mut register, NEW, READY).unwrap();
+                let expected = if lifted {
+                    MembershipState::Active
+                } else {
+                    held
+                };
+                assert_eq!(done.membership_state, expected);
+                for membership in [&account, &product] {
+                    assert_eq!(state_of(&register, membership), expected);
+                }
+                let class = session_at(&register, NEW, READY).unwrap().class();
+                assert_eq!(
+                    class,
+                    if expected == MembershipState::Suspended {
+                        SubjectSessionClass::RightsRecovery
+                    } else {
+                        SubjectSessionClass::Ordinary
+                    }
+                );
+                assert_whole_state_eq(&rows_roundtrip(&register), &register);
+            }
+        }
+    }
+
+    #[test]
+    fn a_return_cancels_the_open_leave_of_the_ratahq_account_that_both_adjudicators_name() {
+        for compromised in [true, false] {
+            let (mut register, account) = if compromised {
+                let alice = alice();
+                (alice.register, alice.account)
+            } else {
+                without_core_sign_in()
+            };
+            register
+                .leave_as(&subject("alice"), &application(CORE))
+                .unwrap();
+            if compromised {
+                compromise(&mut register, &adjudicator(), "alice");
+            } else {
+                // The sign-in she has is one through an application, and it could object.
+                assert_eq!(
+                    register.return_ground(&subject("alice")),
+                    Ok(ReturnGround::NoCoreSignIn)
+                );
+            }
+            let mut ask = asked(&register, "return-one", "alice");
+            refuses(
+                ask.approve(&mut register, NOW),
+                ReturnRefusal::LeaveNotNamed,
+            );
+            ask.lifted.insert((account.clone(), ReturnHold::Leaving));
+            ask.wait(&mut register);
+            let mut register = rows_roundtrip(&register);
+            let done = complete(&mut register, NEW, READY).unwrap();
+            assert_eq!(
+                (done.membership, done.membership_state),
+                (account.clone(), MembershipState::Active)
+            );
+            assert!(session_at(&register, NEW, READY).is_ok());
+            assert!(session_at(&register, "sub-alice", READY).is_err());
+            // An older copy still has the leave, so the record tells which it was.
+            let closed = register
+                .person(&subject("alice"))
+                .unwrap()
+                .closed_access()
+                .unwrap();
+            let listed: Vec<_> = closed
+                .cancelled_leaves()
+                .values()
+                .flat_map(BTreeMap::keys)
+                .collect();
+            assert_eq!(listed, [&account]);
+            assert_whole_state_eq(&rows_roundtrip(&register), &register);
+        }
+    }
+
+    #[test]
+    fn an_open_leave_of_a_product_waits_for_what_the_returned_person_decides() {
+        for (named, decision, expected) in [
+            (true, LeaveDecision::Finish, MembershipState::Terminated),
+            (true, LeaveDecision::Cancel, MembershipState::Active),
+            (false, LeaveDecision::Finish, MembershipState::Terminated),
+            // Not approved, so it is what it would be without the leave.
+            (false, LeaveDecision::Cancel, MembershipState::Suspended),
+        ] {
+            let Alice {
+                mut register,
+                product,
+                ..
+            } = alice();
+            register
+                .leave_as(&subject("alice"), &application(APP_A))
+                .unwrap();
+            // Without a return this is not theirs to decide.
+            let cap = stepped(&register, "sub-alice", StepUpAction::Leave);
+            refuses(
+                register.decide_open_leave(&cap, &product, decision),
+                ReturnRefusal::NoLeaveToDecide,
+            );
+            compromise(&mut register, &adjudicator(), "alice");
+            let mut ask = asked(&register, "return-one", "alice");
+            ask.memberships.extend(named.then(|| product.clone()));
+            let lifted = Asked {
+                memberships: BTreeSet::from([product.clone()]),
+                lifted: BTreeSet::from([(product.clone(), ReturnHold::Leaving)]),
+                ..ask.clone()
+            };
+            refuses(
+                lifted.approve(&mut register, NOW),
+                ReturnRefusal::HoldNotThere,
+            );
+            ask.wait(&mut register);
+            complete(&mut register, NEW, READY).unwrap();
+            let mut register = rows_roundtrip(&register);
+            assert_eq!(state_of(&register, &product), MembershipState::Leaving);
+
+            let cap = session_at(&register, NEW, READY).unwrap();
+            assert!(matches!(
+                register.decide_open_leave(&cap, &product, decision),
+                Err(IdentityError::SubjectStepUpRequired { .. })
+            ));
+            let cap = stepped_new(&register, StepUpAction::Leave);
+            assert_eq!(
+                register.decide_open_leave(&cap, &product, decision),
+                Ok(expected)
+            );
+            refuses(
+                register.decide_open_leave(&cap, &product, decision),
+                ReturnRefusal::NoLeaveToDecide,
+            );
+            let mut register = rows_roundtrip(&register);
+            assert!(
+                register
+                    .provider_bindings_of(&product)
+                    .all(|binding| !binding.state.holds_reservation())
+            );
+            let name_works = register.live_bindings_of(&product).iter().any(|id| {
+                let binding = register.binding(id).unwrap();
+                is_account_name(binding) && binding.state == BindingState::Active
+            });
+            assert_eq!(name_works, expected == MembershipState::Active);
+            if decision == LeaveDecision::Finish {
+                register
+                    .join_application(
+                        &provisioner(),
+                        &subject("alice"),
+                        &application(APP_A),
+                        CreationRoute::DirectSignup,
+                    )
+                    .unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn a_leave_that_began_after_the_approval_is_named_in_a_new_one() {
+        let Alice {
+            mut register,
+            account,
+            ..
+        } = compromised();
+        let mut ask = asked(&register, "return-one", "alice");
+        ask.wait(&mut register);
+        // The removals list began it again, in an older copy.
+        register
+            .reapply_departure(
+                test_bootstrap(),
+                ActorRef::new("removals-list").unwrap(),
+                &account,
+                DepartureStage::Left,
+            )
+            .unwrap();
+        refuses(
+            complete(&mut register, NEW, READY),
+            ReturnRefusal::LeaveNotNamed,
+        );
+        register
+            .stop_return(&adjudicator(), &ask.subject, &ask.id, "leave-found", READY)
+            .unwrap();
+        ask.id = id("return-two");
+        ask.overrules = Some(id("return-one"));
+        ask.lifted.insert((account.clone(), ReturnHold::Leaving));
+        ask.wait(&mut register);
+        complete(&mut register, NEW, READY).unwrap();
+        assert_eq!(state_of(&register, &account), MembershipState::Active);
+    }
+
+    #[test]
+    fn a_session_through_an_application_does_not_decide_about_an_open_leave() {
+        let Alice {
+            mut register,
+            account,
+            product,
+            ..
+        } = alice();
+        register
+            .leave_as(&subject("alice"), &application(APP_A))
+            .unwrap();
+        compromise(&mut register, &adjudicator(), "alice");
+        asked(&register, "return-one", "alice").wait(&mut register);
+        complete(&mut register, NEW, READY).unwrap();
+        // Confirmed, and not through RataHQ's own sign-in.
+        let cap = register.cap_for(
+            &subject("alice"),
+            Some(&application(CORE)),
+            SubjectSessionClass::Ordinary,
+        );
+        assert_eq!(cap.membership(), Some(&account));
+        assert!(matches!(
+            register.decide_open_leave(&cap, &product, LeaveDecision::Finish),
+            Err(IdentityError::SubjectCapabilityRefused { .. })
+        ));
+        assert_eq!(state_of(&register, &product), MembershipState::Leaving);
+    }
+
+    #[test]
+    fn restore_refuses_a_state_from_before_a_compromise_there_was_not() {
+        for (alice, before) in [(alice(), "active"), (compromised(), "terminated")] {
+            let product = alice.product.as_str();
+            let forged = restore_forged(&alice.register, |snapshot| {
+                snapshot["memberships"][product]["before_compromise"] = serde_json::json!(before);
+            });
+            assert!(
+                matches!(forged, Err(IdentityError::RestoreInvariantViolated { .. })),
+                "{before}"
+            );
+        }
+    }
+
+    fn name_of(register: &IdentityRegister, membership: &MembershipId) -> BindingId {
+        register
+            .live_bindings_of(membership)
+            .into_iter()
+            .find(|id| is_account_name(register.binding(id).unwrap()))
+            .unwrap()
+    }
+
+    /// Alice without a sign-in to RataHQ itself, who began to leave the product.
+    fn leaving_the_product() -> Alice {
+        let mut alice = alice();
+        let own = alice_binding(&alice.register, &alice.account);
+        alice.register.unlink_as(&own).unwrap();
+        leave_product(&mut alice.register, "sub-alice");
+        alice
+    }
+
+    #[test]
+    fn whoever_can_still_finish_a_leave_is_not_locked_out() {
+        // She is leaving RataHQ itself, and her sign-in there still finishes that.
+        let mut register = alice().register;
+        register
+            .leave_as(&subject("alice"), &application(CORE))
+            .unwrap();
+        refuses(
+            register.return_ground(&subject("alice")),
+            ReturnRefusal::NotEligible,
+        );
+        // Her only membership is a product's, and she is leaving it.
+        let mut register = core_register();
+        login_settled(&mut register, "alice", "sub-alice");
+        leave_product(&mut register, "sub-alice");
+        let login = fresh_login(&register, APP_A, "sub-alice");
+        let session = register.login_session_capability(login, NOW).unwrap();
+        assert_eq!(session.class(), SubjectSessionClass::Departure);
+        refuses(
+            register.return_ground(&subject("alice")),
+            ReturnRefusal::NotEligible,
+        );
+        refuses(
+            asked(&register, "return-one", "alice").approve(&mut register, NOW),
+            ReturnRefusal::NotEligible,
+        );
+        // A thief's leave is answered by recording the compromise first.
+        compromise(&mut register, &adjudicator(), "alice");
+        assert_eq!(
+            register.return_ground(&subject("alice")),
+            Ok(ReturnGround::Compromised)
+        );
+        let login = fresh_login(&register, APP_A, "sub-alice");
+        assert!(register.login_session_capability(login, NOW).is_err());
+        asked(&register, "return-one", "alice").wait(&mut register);
+        let login = fresh_login(&register, APP_A, "sub-alice");
+        assert!(register.login_session_capability(login, NOW).is_err());
+        complete(&mut register, NEW, READY).unwrap();
+    }
+
+    #[test]
+    fn a_sign_in_quarantined_before_the_leave_neither_finishes_it_nor_objects() {
+        let mut register = core_register();
+        let product = login_settled(&mut register, "alice", "sub-alice");
+        let own = alice_binding(&register, &product);
+        register
+            .transition_binding(
+                &other_adjudicator(),
+                &own,
+                BindingTransition::Quarantine,
+                "disputed",
+            )
+            .unwrap();
+        register
+            .leave_as(&subject("alice"), &application(APP_A))
+            .unwrap();
+        let login = fresh_login(&register, APP_A, "sub-alice");
+        assert!(register.login_session_capability(login, NOW).is_err());
+        assert_eq!(
+            register.return_ground(&subject("alice")),
+            Ok(ReturnGround::NoSignIn)
+        );
+    }
+
+    #[test]
+    fn whoever_took_a_merged_persons_sign_in_away_does_not_approve_after_the_split() {
+        let (mut register, _) = without_core_sign_in();
+        login_settled(&mut register, "alias", "sub-alias");
+        let theirs = register
+            .memberships_of(&subject("alias"))
+            .flat_map(|held| register.provider_bindings_of(&held.membership_id))
+            .map(|own| own.binding_id.clone())
+            .next()
+            .unwrap();
+        register
+            .transition_binding(
+                &approver(),
+                &theirs,
+                BindingTransition::Quarantine,
+                "disputed",
+            )
+            .unwrap();
+        let split = merge_alias(&mut register, &[APP_A]);
+        compromise(&mut register, &adjudicator(), "alice");
+        let ask = asked(&register, "return-one", "alice");
+        ask.approve_as(&mut register, &fourth_adjudicator(), NOW)
+            .unwrap();
+        register
+            .record_return_notice(&adjudicator(), &ask.subject, &ask.id, TOLD)
+            .unwrap();
+        complete(&mut register, NEW, READY).unwrap();
+        repair(&mut register, &split);
+        let mut ask = asked(&register, "return-two", "alias");
+        ask.request = commitment(&register, "sub-newer");
+        ask.confirmed = ask.request.clone();
+        assert_eq!(
+            ask.approve(&mut register, READY),
+            Err(IdentityError::RecoveryAdjudicatorConflict)
+        );
+    }
+
+    #[test]
+    fn a_sign_in_that_can_finish_a_leave_objects_to_a_return_and_does_nothing_else() {
+        let Alice {
+            mut register,
+            product,
+            ..
+        } = leaving_the_product();
+        let mut ask = asked(&register, "return-one", "alice");
+        ask.approve(&mut register, NOW).unwrap();
+        let mut register = rows_roundtrip(&register);
+        let login = |register: &IdentityRegister| fresh_login(register, APP_A, "sub-alice");
+        let session = register
+            .login_session_capability(login(&register), NOW)
+            .unwrap();
+        assert_eq!(session.subject(), &subject("alice"));
+        // It finishes no leave while the return is open.
+        let again = register
+            .login_session_capability(login(&register), NOW)
+            .unwrap();
+        if let Ok(stepped) = register.step_up(
+            again,
+            login(&register),
+            StepUpAction::Leave,
+            STEP_UP_STARTED,
+            NOW,
+        ) {
+            assert!(register.close_departure(&stepped, &product).is_err());
+        }
+        register.contest_recovery(&session, NOW).unwrap();
+        assert_eq!(state_at(&register, NOW), ReturnState::Stopped);
+        assert_eq!(control(&register, "alice"), ControlState::Controlled);
+
+        // One that overrules the objection takes every sign-in out.
+        ask.id = id("return-two");
+        ask.overrules = Some(id("return-one"));
+        ask.approve(&mut register, NOW).unwrap();
+        assert!(
+            register
+                .login_session_capability(login(&register), NOW)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_return_restores_only_the_account_names_the_compromise_quarantined() {
+        for (separate, compromised) in [(false, true), (true, true), (true, false)] {
+            let Alice {
+                mut register,
+                account,
+                product,
+                ..
+            } = alice();
+            let name = name_of(&register, &product);
+            if separate {
+                register
+                    .transition_binding(
+                        &other_adjudicator(),
+                        &name,
+                        BindingTransition::Quarantine,
+                        "name-disputed",
+                    )
+                    .unwrap();
+            }
+            if compromised {
+                compromise(&mut register, &adjudicator(), "alice");
+            } else {
+                let own = alice_binding(&register, &account);
+                register.unlink_as(&own).unwrap();
+            }
+            // Both adjudicators see a name that will not come back, and history keeps it.
+            let held = if separate {
+                BTreeSet::from([name.clone()])
+            } else {
+                BTreeSet::new()
+            };
+            let rows = register.returnable_memberships(&subject("alice"));
+            let row = rows.iter().find(|row| row.membership == product).unwrap();
+            assert_eq!(row.names_held, held);
+            let mut ask = asked(&register, "return-one", "alice");
+            ask.memberships.insert(product.clone());
+            ask.wait(&mut register);
+            let approved = register
+                .events()
+                .iter()
+                .find_map(|event| match &event.kind {
+                    IdentityEventKind::ReturnApproved { memberships, .. } => Some(memberships),
+                    _ => None,
+                });
+            let row = approved
+                .unwrap()
+                .iter()
+                .find(|row| row.membership == product);
+            assert_eq!(row.unwrap().names_held, held);
+            let mut register = rows_roundtrip(&register);
+            complete(&mut register, NEW, READY).unwrap();
+            assert_eq!(
+                register.binding(&name).unwrap().state,
+                if separate {
+                    BindingState::Quarantined
+                } else {
+                    BindingState::Active
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn a_later_decision_about_an_account_name_outlasts_the_return() {
+        let Alice {
+            mut register,
+            product,
+            ..
+        } = compromised();
+        let name = name_of(&register, &product);
+        for (by, transition) in [
+            (adjudicator(), BindingTransition::Restore),
+            (other_adjudicator(), BindingTransition::Quarantine),
+        ] {
+            register
+                .transition_binding(&by, &name, transition, "name-disputed")
+                .unwrap();
+        }
+        let mut ask = asked(&register, "return-one", "alice");
+        ask.memberships.insert(product);
+        ask.wait(&mut register);
+        complete(&mut register, NEW, READY).unwrap();
+        assert_eq!(
+            register.binding(&name).unwrap().state,
+            BindingState::Quarantined
+        );
+    }
+
+    #[test]
+    fn a_name_that_a_leave_ended_before_the_compromise_comes_back() {
+        for disputed in [false, true] {
+            let mut register = core_register();
+            login_settled(&mut register, "alice", "sub-alice");
+            let (account, name) = register.join_existing("alice", CORE, "user-alice").unwrap();
+            if disputed {
+                register
+                    .transition_binding(
+                        &other_adjudicator(),
+                        &name,
+                        BindingTransition::Quarantine,
+                        "name-disputed",
+                    )
+                    .unwrap();
+            }
+            register
+                .leave_as(&subject("alice"), &application(CORE))
+                .unwrap();
+            compromise(&mut register, &adjudicator(), "alice");
+            let mut ask = asked(&register, "return-one", "alice");
+            let rows = register.returnable_memberships(&ask.subject);
+            let row = rows.iter().find(|row| row.membership == account).unwrap();
+            assert_eq!(row.names_held.len(), usize::from(disputed));
+            ask.lifted.insert((account.clone(), ReturnHold::Leaving));
+            ask.wait(&mut register);
+            complete(&mut register, NEW, READY).unwrap();
+            let register = rows_roundtrip(&register);
+            let names = register
+                .live_bindings_of(&account)
+                .into_iter()
+                .filter(|id| {
+                    let row = register.binding(id).unwrap();
+                    is_account_name(row) && row.state == BindingState::Active
+                });
+            assert_eq!(names.count(), usize::from(!disputed));
+        }
+    }
+
+    #[test]
+    fn restore_refuses_account_names_no_compromise_quarantined() {
+        for quarantined in [false, true] {
+            let Alice {
+                mut register,
+                product,
+                ..
+            } = alice();
+            let name = name_of(&register, &product);
+            if quarantined {
+                register
+                    .transition_binding(
+                        &other_adjudicator(),
+                        &name,
+                        BindingTransition::Quarantine,
+                        "name-disputed",
+                    )
+                    .unwrap();
+            }
+            assert!(matches!(
+                restore_forged(&register, |snapshot| {
+                    snapshot["persons"]["alice"]["compromise_held_names"] =
+                        serde_json::json!([name]);
+                }),
+                Err(IdentityError::RestoreInvariantViolated { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn what_two_adjudicators_decided_excludes_neither_from_a_return() {
+        // The second of them approved a merge that left alias's sign-in out.
+        let mut register = returned().register;
+        let login = core_login(&register, CORE, "sub-alice");
+        let (_, closed) = sign_up(&mut register, "alias", login);
+        register
+            .open_resolution_case(
+                &approver(),
+                &subject("alias"),
+                case("case-merge"),
+                DuplicateRiskDecision::SuspectedDuplicate,
+                "identity-resolution-case-opened",
+            )
+            .unwrap();
+        let merge = MergeAuthorization {
+            case: case("case-merge"),
+            continuing: subject("alice"),
+            duplicate: subject("alias"),
+            rebind: BTreeSet::from([closed.clone()]),
+        };
+        register.merge_persons(&approver(), merge).unwrap();
+        assert_ne!(
+            register.binding(&closed).unwrap().state,
+            BindingState::Active
+        );
+        compromise(&mut register, &adjudicator(), "alice");
+        let mut ask = asked(&register, "return-two", "alice");
+        ask.request = commitment(&register, "sub-newer");
+        ask.confirmed = ask.request.clone();
+        ask.approve(&mut register, READY).unwrap();
+    }
+
+    #[test]
+    fn a_person_without_any_sign_in_is_checked_by_both_adjudicators() {
+        let mut register = core_register();
+        let product = login_settled(&mut register, "alice", "sub-alice");
+        let own = alice_binding(&register, &product);
+        register.unlink_as(&own).unwrap();
+        let mut ask = asked(&register, "return-one", "alice");
+        let check = Some(PersonCheck::VideoWithDocument);
+        for checks in [(None, None), (check, None), (None, check)] {
+            ask.checks = checks;
+            refuses(ask.approve(&mut register, NOW), ReturnRefusal::CheckMissing);
+        }
+        ask.checks = (check, check);
+        ask.approve(&mut register, NOW).unwrap();
+    }
+
+    #[test]
+    fn whoever_took_a_sign_in_away_does_not_approve_the_return() {
+        for transition in [
+            BindingTransition::Quarantine,
+            BindingTransition::Revoke,
+            BindingTransition::Transfer,
+        ] {
+            let mut register = core_register();
+            let product = login_settled(&mut register, "alice", "sub-alice");
+            let own = alice_binding(&register, &product);
+            register
+                .transition_binding(&approver(), &own, transition, "disputed")
+                .unwrap();
+            let mut register = rows_roundtrip(&register);
+            let ask = asked(&register, "return-one", "alice");
+            assert_eq!(
+                ask.approve(&mut register, NOW),
+                Err(IdentityError::RecoveryAdjudicatorConflict)
+            );
+            ask.approve_as(&mut register, &fourth_adjudicator(), NOW)
+                .unwrap();
+            register
+                .record_return_notice(&adjudicator(), &ask.subject, &ask.id, TOLD)
+                .unwrap();
+            complete(&mut register, NEW, READY).unwrap();
+            // Who took the old one away says nothing about the next return.
+            compromise(&mut register, &adjudicator(), "alice");
+            let mut ask = asked(&register, "return-two", "alice");
+            ask.request = commitment(&register, "sub-newer");
+            ask.confirmed = ask.request.clone();
+            ask.approve(&mut register, READY).unwrap();
+        }
+        // The recorder of a compromise that a recovery code answered took them away too.
+        let mut register = core_register();
+        login_settled(&mut register, "alice", "sub-alice");
+        let shown = alice_enrols(&mut register, 1);
+        compromise(&mut register, &approver(), "alice");
+        register
+            .begin_recovery_with_code(&shown[0], RECOVERY_BEGUN_AT)
+            .unwrap();
+        register
+            .complete_recovery(&adjudicator(), &subject("alice"), AFTER_QUARANTINE)
+            .unwrap();
+        assert_eq!(
+            asked(&register, "return-one", "alice").approve(&mut register, NOW),
+            Err(IdentityError::RecoveryAdjudicatorConflict)
+        );
+    }
+
+    #[test]
+    fn a_sign_in_one_person_alone_takes_during_the_wait_stops_the_completion() {
+        type Take = fn(&mut IdentityRegister, &RoleCapability, &MembershipId, &BindingId);
+        fn end(
+            register: &mut IdentityRegister,
+            by: &RoleCapability,
+            sign_in: &BindingId,
+            transition: BindingTransition,
+        ) {
+            register
+                .transition_binding(by, sign_in, transition, "disputed")
+                .unwrap();
+        }
+        let supersede: Take = |register, by, product, _| {
+            register
+                .transition_membership(by, product, MembershipTransition::Supersede, "x")
+                .unwrap();
+        };
+        let quarantine: Take =
+            |register, by, _, own| end(register, by, own, BindingTransition::Quarantine);
+        let revoke: Take = |register, by, _, own| end(register, by, own, BindingTransition::Revoke);
+        let transfer: Take =
+            |register, by, _, own| end(register, by, own, BindingTransition::Transfer);
+        // The leave fenced it, and it could still object.
+        let tombstone: Take =
+            |register, by, _, own| end(register, by, own, BindingTransition::Tombstone);
+        for (start, take) in [
+            (locked_out as fn() -> Alice, quarantine),
+            (locked_out, revoke),
+            (locked_out, transfer),
+            (locked_out, supersede),
+            (leaving_the_product, tombstone),
+        ] {
+            for (taker, other) in [
+                (approver(), fourth_adjudicator()),
+                (fourth_adjudicator(), approver()),
+            ] {
+                let Alice {
+                    mut register,
+                    product,
+                    ..
+                } = start();
+                let own = register
+                    .provider_bindings_of(&product)
+                    .next()
+                    .unwrap()
+                    .binding_id
+                    .clone();
+                let first = asked(&register, "return-one", "alice");
+                first.wait(&mut register);
+                take(&mut register, &taker, &product, &own);
+                let mut register = rows_roundtrip(&register);
+                refuses(
+                    complete(&mut register, NEW, READY),
+                    ReturnRefusal::SignInTaken,
+                );
+                // Stopped, or not completed in time: the next one has to name it.
+                for (reason, at) in [("sign-in-taken", READY), (RETURN_EXPIRED, OVER)] {
+                    let mut register = register.clone();
+                    register
+                        .stop_return(&adjudicator(), &first.subject, &first.id, reason, at)
+                        .unwrap();
+                    let mut next = Asked {
+                        id: id("return-two"),
+                        ..first.clone()
+                    };
+                    refuses(
+                        next.approve_as(&mut register, &other, at),
+                        ReturnRefusal::Cooldown,
+                    );
+                    next.overrules = Some(first.id.clone());
+                    assert_eq!(
+                        next.approve_as(&mut register, &taker, at),
+                        Err(IdentityError::RecoveryAdjudicatorConflict)
+                    );
+                    next.approve_as(&mut register, &other, at).unwrap();
+                    register
+                        .record_return_notice(&adjudicator(), &next.subject, &next.id, at)
+                        .unwrap();
+                    let mut register = rows_roundtrip(&register);
+                    complete(&mut register, NEW, at + RETURN_WAIT_SECONDS).unwrap();
+                }
+            }
+        }
+        // Somebody else's sign-in stops nothing.
+        let mut register = locked_out().register;
+        let bobs = login_settled(&mut register, "bob", "sub-bob");
+        asked(&register, "return-one", "alice").wait(&mut register);
+        register
+            .transition_membership(&approver(), &bobs, MembershipTransition::Supersede, "x")
+            .unwrap();
+        complete(&mut register, NEW, READY).unwrap();
+    }
+
+    #[test]
+    fn whoever_ended_a_membership_does_not_approve_its_persons_return() {
+        for steps in [
+            &[(approver(), MembershipTransition::Supersede)][..],
+            &[
+                (adjudicator(), MembershipTransition::Supersede),
+                (approver(), MembershipTransition::Tombstone),
+            ],
+        ] {
+            let mut register = locked_out().register;
+            let product = register
+                .memberships_of(&subject("alice"))
+                .find(|held| held.application == application(APP_A))
+                .unwrap()
+                .membership_id
+                .clone();
+            for (by, transition) in steps {
+                register
+                    .transition_membership(by, &product, *transition, "disputed")
+                    .unwrap();
+            }
+            let mut register = rows_roundtrip(&register);
+            let ask = asked(&register, "return-one", "alice");
+            assert_eq!(
+                ask.approve(&mut register, NOW),
+                Err(IdentityError::RecoveryAdjudicatorConflict)
+            );
+            ask.approve_as(&mut register, &fourth_adjudicator(), NOW)
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn a_merge_and_a_split_exclude_nobody_from_a_return() {
+        // The approver of both ended memberships with them: alias's own, then their successor.
+        let mut register = core_register();
+        for who in ["alice", "alias"] {
+            let login = core_login(&register, CORE, &format!("sub-{who}"));
+            sign_up(&mut register, who, login);
+        }
+        joined(&mut register, "alias", APP_A);
+        let split = merge_alias(&mut register, &[CORE, APP_A]);
+        let ended = |register: &IdentityRegister, who: &str| {
+            register
+                .memberships_of(&subject(who))
+                .filter(|held| held.state == MembershipState::Superseded)
+                .count()
+        };
+        assert_eq!(
+            (ended(&register, "alice"), ended(&register, "alias")),
+            (0, 2)
+        );
+        let by = |register: &IdentityRegister, who: &str| {
+            let mut register = register.clone();
+            if register.person(&subject(who)).unwrap().control == ControlState::Controlled {
+                compromise(&mut register, &fourth_adjudicator(), who);
+            }
+            asked(&register, "return-one", who).approve_as(&mut register, &adjudicator(), NOW)
+        };
+        by(&register, "alice").unwrap();
+        register
+            .split_merge_at(&adjudicator(), split, NOW, None, &BTreeMap::new())
+            .unwrap();
+        assert_eq!(ended(&register, "alice"), 1);
+        by(&register, "alice").unwrap();
+        by(&register, "alias").unwrap();
+    }
+
+    #[test]
+    fn an_account_that_never_had_a_sign_in_is_checked_by_both_adjudicators() {
+        let mut register = core_register();
+        settled_person(&mut register, "bob", CORE, "user-bob");
+        assert_eq!(
+            register.return_ground(&subject("bob")),
+            Ok(ReturnGround::NoCoreSignIn)
+        );
+        let mut ask = asked(&register, "return-one", "bob");
+        let check = Some(PersonCheck::VideoWithDocument);
+        for checks in [(None, None), (check, None), (None, check)] {
+            ask.checks = checks;
+            refuses(ask.approve(&mut register, NOW), ReturnRefusal::CheckMissing);
+        }
+        ask.checks = (check, check);
+        ask.approve(&mut register, NOW).unwrap();
+    }
+
+    #[test]
+    fn restore_compares_what_a_return_closed_with_the_sign_ins_there_were() {
+        let register = returned().register;
+        let nobodys = commitment(&register, "sub-nobody").as_str().to_owned();
+        for one_more in [false, true] {
+            let forged = restore_forged(&register, |snapshot| {
+                let closed = snapshot["persons"]["alice"]["closed_access"]["sign_ins"]
+                    .as_array_mut()
+                    .unwrap();
+                if one_more {
+                    closed.push(nobodys.as_str().into());
+                } else {
+                    closed.pop().unwrap();
+                }
+            });
+            assert!(matches!(
+                forged,
+                Err(IdentityError::RestoreInvariantViolated { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn a_hold_that_came_after_the_return_outlasts_a_cancelled_leave() {
+        let Alice {
+            mut register,
+            product,
+            ..
+        } = alice();
+        register
+            .leave_as(&subject("alice"), &application(APP_A))
+            .unwrap();
+        compromise(&mut register, &adjudicator(), "alice");
+        let mut ask = asked(&register, "return-one", "alice");
+        ask.memberships.insert(product.clone());
+        ask.wait(&mut register);
+        complete(&mut register, NEW, READY).unwrap();
+        register.hold_departure(&product);
+        let cap = stepped_new(&register, StepUpAction::Leave);
+        assert_eq!(
+            register.decide_open_leave(&cap, &product, LeaveDecision::Cancel),
+            Ok(MembershipState::Suspended)
+        );
+    }
+
+    #[test]
+    fn a_sign_in_that_works_again_during_the_wait_stops_the_return() {
+        let mut register = core_register();
+        login_settled(&mut register, "alice", "sub-alice");
+        let primary = ProviderRouteId::new("primary").unwrap();
+        register
+            .withdraw_provider_route(&registry(), &tenant_one(), &application(APP_A), &primary)
+            .unwrap();
+        let ask = asked(&register, "return-one", "alice");
+        assert_eq!(
+            register.return_ground(&ask.subject),
+            Ok(ReturnGround::NoSignIn)
+        );
+        ask.wait(&mut register);
+        let mut lost = rows_roundtrip(&register);
+        complete(&mut lost, NEW, READY).unwrap();
+        // The product has a route to the same provider again.
+        let key = ProviderRoute::registry_key(&application(APP_A), &primary);
+        let mut restored = restore_patched(&register, |snapshot| {
+            let route = snapshot["provider_routes"][&key].as_object_mut().unwrap();
+            assert!(route.insert("withdrawn".to_owned(), false.into()).is_some());
+        });
+        refuses(
+            complete(&mut restored, NEW, READY),
+            ReturnRefusal::SignInWorks,
+        );
+        let login = fresh_login(&restored, APP_A, "sub-alice");
+        let session = restored.login_session_capability(login, NOW).unwrap();
+        restored.contest_recovery(&session, NOW).unwrap();
+        assert_eq!(control(&restored, "alice"), ControlState::Controlled);
+    }
+
+    #[test]
+    fn after_a_return_every_old_way_in_stays_closed() {
+        let Alice {
+            mut register,
+            account,
+            product,
+            codes: shown,
+        } = alice();
+        let session = session_at(&register, "sub-alice", NOW).unwrap();
+        let anchor = register.session_anchor(&session).unwrap();
+        register
+            .record_compromise(&adjudicator(), &subject("alice"), "account-takeover")
+            .unwrap();
+        // Whatever was open before.
+        outstanding_invitation(&mut register, &product, 9);
+        let old: Vec<BindingId> = register
+            .sign_ins_ever_of(&subject("alice"))
+            .map(|binding| binding.binding_id.clone())
+            .collect();
+        assert_eq!(old.len(), 2);
+        let mut ask = asked(&register, "return-one", "alice");
+        ask.memberships.insert(product.clone());
+        ask.approve(&mut register, NOW).unwrap();
+        // An invitation does not outlive the approval.
+        assert!(!invited_to(&register, &product));
+        register
+            .record_return_notice(&adjudicator(), &ask.subject, &ask.id, TOLD)
+            .unwrap();
+        outstanding_invitation(&mut register, &product, 9);
+        let done = complete(&mut register, NEW, READY).unwrap();
+        assert!(!invited_to(&register, &product));
+
+        let mut register = rows_roundtrip(&register);
+        for now in [NOW, READY] {
+            assert!(session_at(&register, "sub-alice", now).is_err());
+        }
+        let login = fresh_login(&register, APP_A, "sub-alice");
+        assert!(register.login_session_capability(login, NOW).is_err());
+        assert!(register.capability_from_anchor(&anchor).is_err());
+        assert!(register.contest_recovery(&session, READY).is_err());
+        let set = register.passkeys.get(&subject("alice")).unwrap();
+        assert!(set.passkeys.is_empty());
+        for code in &shown {
+            assert_eq!(
+                register.begin_recovery_with_code(code, READY).unwrap_err(),
+                recovery_refused()
+            );
+        }
+        for membership in [&account, &product] {
+            assert!(
+                register
+                    .issue_invitation(&provisioner(), membership, &secret(4), READY)
+                    .is_err()
+            );
+        }
+        for binding in &old {
+            assert_eq!(
+                register.binding(binding).unwrap().state,
+                BindingState::Revoked
+            );
+            for cap in [adjudicator(), approver()] {
+                assert!(
+                    register
+                        .transition_binding(&cap, binding, BindingTransition::Restore, "undo")
+                        .is_err()
+                );
+            }
+        }
+        // Not even the person links the old provider account again; another one they do.
+        let cap = stepped_new(&register, StepUpAction::Link);
+        let login = core_login_at(&register, CORE, "sub-alice", READY);
+        refuses(
+            register.link_binding_from_login(&cap, &subject("alice"), login, READY),
+            ReturnRefusal::OldSignIn,
+        );
+        let login = core_login_at(&register, CORE, "sub-alice-second", READY);
+        let second = register
+            .link_binding_from_login(&cap, &subject("alice"), login, READY)
+            .unwrap();
+        // What was added after the return may be unlinked and linked again.
+        register.unlink_as(&second).unwrap();
+        let login = core_login_at(&register, CORE, "sub-alice-second", READY);
+        let cap = stepped_new(&register, StepUpAction::Link);
+        register
+            .link_binding_from_login(&cap, &subject("alice"), login, READY)
+            .unwrap();
+        assert!(session_at(&register, NEW, READY).is_ok());
+        assert_eq!(
+            register.binding(&done.binding).unwrap().cause,
+            BindingCause::Recovery
+        );
+    }
+
+    #[test]
+    fn a_compromise_ends_an_open_return_and_stands() {
+        for told in [false, true] {
+            for ground in [ReturnGround::Compromised, ReturnGround::NoCoreSignIn] {
+                let mut register = match ground {
+                    ReturnGround::Compromised => compromised().register,
+                    _ => without_core_sign_in().0,
+                };
+                let ask = asked(&register, "return-one", "alice");
+                assert_eq!(register.return_ground(&ask.subject), Ok(ground));
+                ask.approve(&mut register, NOW).unwrap();
+                if told {
+                    register
+                        .record_return_notice(&adjudicator(), &ask.subject, &ask.id, TOLD)
+                        .unwrap();
+                }
+                register
+                    .record_compromise(&approver(), &ask.subject, "account-takeover")
+                    .unwrap();
+                assert_eq!(control(&register, "alice"), ControlState::Compromised);
+                assert!(register.recovery_attempts.is_empty());
+                assert!(last_events(&register).contains("return-stopped"));
+                refuses(complete(&mut register, NEW, READY), ReturnRefusal::NotOpen);
+                assert_whole_state_eq(&rows_roundtrip(&register), &register);
+                // The new recorder may not approve the next one.
+                let next = Asked {
+                    id: id("return-two"),
+                    ..ask
+                };
+                assert_eq!(
+                    next.approve(&mut register, READY),
+                    Err(IdentityError::RecoveryAdjudicatorConflict)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_membership_is_not_claimed_while_its_person_awaits_a_return() {
+        let mut register = core_register();
+        let declared = unclaimed(&mut register);
+        let holder = register.membership(&declared).unwrap().subject.clone();
+        let account = register
+            .join_application(
+                &provisioner(),
+                &holder,
+                &application(CORE),
+                CreationRoute::DirectSignup,
+            )
+            .unwrap();
+        let_in_by_invitation(&mut register, &account, CORE, "sub-holder");
+        let login = core_login(&register, CORE, "sub-bob");
+        sign_up(&mut register, "bob", login);
+        let session = session_at(&register, "sub-bob", NOW).unwrap();
+        let claim = |register: &mut IdentityRegister| {
+            register.claim_unclaimed_membership(&session, &declared, "ceremony-1", NOW)
+        };
+        claim(&mut register.register.clone()).unwrap();
+        let ask = Asked {
+            subject: holder.clone(),
+            ..asked(&register, "return-one", "bob")
+        };
+        ask.approve(&mut register, NOW).unwrap();
+        assert_eq!(
+            claim(&mut register),
+            Err(IdentityError::SubjectCapabilityRefused {
+                reason: "the account of the membership's person is being returned"
+            })
+        );
+        register
+            .stop_return(&adjudicator(), &holder, &ask.id, "false-claim", NOW)
+            .unwrap();
+        claim(&mut register).unwrap();
+    }
+
+    #[test]
+    fn an_open_return_keeps_a_split_waiting() {
+        let (mut register, _) = without_core_sign_in();
+        login_settled(&mut register, "alias", "sub-alias");
+        let split = merge_alias(&mut register, &[APP_A]);
+        let ask = asked(&register, "return-one", "alice");
+        ask.approve(&mut register, NOW).unwrap();
+        let run = |register: &mut IdentityRegister| {
+            register.split_merge_at(&adjudicator(), split.clone(), NOW, None, &BTreeMap::new())
+        };
+        assert!(matches!(
+            run(&mut register),
+            Err(IdentityError::ControlNotCurrent { .. })
+        ));
+        register
+            .stop_return(&adjudicator(), &ask.subject, &ask.id, "false-claim", NOW)
+            .unwrap();
+        run(&mut register).unwrap();
+    }
+
+    #[test]
+    fn a_sign_in_a_standing_merge_moved_is_an_old_one() {
+        let (mut register, _) = without_core_sign_in();
+        login_settled(&mut register, "alias", "sub-alias");
+        merge_alias(&mut register, &[APP_A]);
+        let moved = commitment(&register, "sub-alias");
+        let ask = Asked {
+            request: moved.clone(),
+            confirmed: moved,
+            ..asked(&register, "return-one", "alice")
+        };
+        refuses(ask.approve(&mut register, NOW), ReturnRefusal::OldSignIn);
+    }
+
+    #[test]
+    fn a_return_keeps_its_deadlines_across_restarts_in_every_state() {
+        let mut register = compromised().register;
+        let ask = asked(&register, "return-one", "alice");
+        let restarted = |register: &IdentityRegister| {
+            let again = rows_roundtrip(register);
+            assert_whole_state_eq(&again, register);
+            for now in [NOW, TOLD, READY, OVER] {
+                assert_eq!(
+                    again.return_status(&subject("alice"), now),
+                    register.return_status(&subject("alice"), now)
+                );
+            }
+        };
+        ask.approve(&mut register, NOW).unwrap();
+        restarted(&register);
+        register
+            .record_return_notice(&adjudicator(), &ask.subject, &ask.id, TOLD)
+            .unwrap();
+        restarted(&register);
+        let status = register.return_status(&ask.subject, TOLD).unwrap();
+        assert_eq!(status.wait_until, Some(READY));
+        assert_eq!(status.use_until, Some(OVER));
+        let mut stopped = register.register.clone();
+        stopped
+            .stop_return(&adjudicator(), &ask.subject, &ask.id, "false-claim", TOLD)
+            .unwrap();
+        restarted(&stopped);
+        complete(&mut register, NEW, READY).unwrap();
+        restarted(&register);
+    }
+
+    #[test]
+    fn restore_refuses_a_return_the_register_would_not_have_stored() {
+        let Alice {
+            mut register,
+            product,
+            ..
+        } = compromised();
+        let login = core_login(&register, CORE, "sub-bob");
+        let (bobs, _) = sign_up(&mut register, "bob", login);
+        let mut ask = asked(&register, "return-one", "alice");
+        ask.memberships.insert(product.clone());
+        ask.wait(&mut register);
+        let forged = |change: &dyn Fn(&mut serde_json::Value)| {
+            restore_forged(&register, |snapshot| {
+                change(&mut snapshot["recovery_attempts"]["alice"]);
+            })
+        };
+        forged(&|_| {}).unwrap();
+        type Change<'a> = &'a dyn Fn(&mut serde_json::Value);
+        let recorder = serde_json::json!(TEST_ACTOR_REF);
+        let changes: [(&str, Change<'_>); 12] = [
+            ("a shorter wait", &|at| {
+                at["basis"]["wait_until"] = serde_json::json!(NOW + 60);
+                at["basis"]["use_until"] = serde_json::json!(NOW + 60 + RETURN_USE_SECONDS);
+            }),
+            ("a longer use", &|at| {
+                at["basis"]["use_until"] = serde_json::json!(OVER + 1);
+            }),
+            ("half a notice", &|at| {
+                at["basis"]["use_until"] = serde_json::Value::Null;
+            }),
+            ("begun after its wait", &|at| {
+                at["begun_at"] = serde_json::json!(READY);
+            }),
+            ("approved by the recorder", &|at| {
+                at["basis"]["approved_by"] = recorder.clone();
+            }),
+            ("no recorder", &|at| {
+                at["conflicted_adjudicators"] = serde_json::json!([]);
+            }),
+            ("contested", &|at| {
+                at["contested_at"] = serde_json::json!(TOLD);
+            }),
+            ("other prior control", &|at| {
+                at["prior_control"] = serde_json::json!("controlled");
+            }),
+            ("held before", &|at| {
+                at["prior_control"] = serde_json::json!("recovery-held");
+            }),
+            ("overrules nothing", &|at| {
+                at["basis"]["overrules"] = serde_json::json!("return-zero");
+            }),
+            ("another person's membership", &|at| {
+                let epochs = at["basis"]["memberships"][product.as_str()].clone();
+                at["basis"]["memberships"][bobs.as_str()] = epochs;
+            }),
+            ("a later epoch", &|at| {
+                at["basis"]["memberships"][product.as_str()]["membership_epoch"] =
+                    serde_json::json!(999);
+            }),
+        ];
+        for (what, change) in changes {
+            assert!(
+                matches!(
+                    forged(change),
+                    Err(IdentityError::RestoreInvariantViolated { .. })
+                ),
+                "{what}"
+            );
+        }
+        // What does not parse is refused as well.
+        assert!(forged(&|at| at["basis"]["request"] = serde_json::json!("short")).is_err());
+        assert!(forged(&|at| at["basis"]["other"] = serde_json::json!(1)).is_err());
+
+        // The person must be held by it, and an id names one return.
+        for control in ["controlled", "compromised", "uncontrolled"] {
+            assert!(
+                restore_forged(&register, |snapshot| {
+                    snapshot["persons"]["alice"]["control"] = serde_json::json!(control);
+                })
+                .is_err()
+            );
+        }
+        let stopped = serde_json::json!({"return_id": "return-one", "stopped_at": NOW});
+        for who in ["alice", "bob"] {
+            assert!(
+                restore_forged(&register, |snapshot| {
+                    snapshot["persons"][who]["stopped_return"] = stopped.clone();
+                })
+                .is_err()
+            );
+        }
+        // Nobody took a sign-in of a person who only lost one.
+        let mut lost = locked_out().register;
+        asked(&lost, "return-one", "alice").wait(&mut lost);
+        assert!(
+            restore_forged(&lost, |snapshot| {
+                snapshot["recovery_attempts"]["alice"]["basis"]["sign_in_taken"] =
+                    serde_json::json!(true);
+            })
+            .is_err()
+        );
+        // Two people waiting for one login.
+        assert!(
+            restore_forged(&register, |snapshot| {
+                let mut copy = snapshot["recovery_attempts"]["alice"].clone();
+                copy["basis"]["return_id"] = serde_json::json!("return-two");
+                copy["basis"]["memberships"] = serde_json::json!({});
+                snapshot["recovery_attempts"]["bob"] = copy;
+                let alice = snapshot["persons"]["alice"].clone();
+                for field in ["control", "compromise_recorders"] {
+                    snapshot["persons"]["bob"][field] = alice[field].clone();
+                }
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn restore_refuses_a_completed_return_no_command_leaves() {
+        let Alice {
+            register, account, ..
+        } = returned();
+        type Change<'a> = &'a dyn Fn(&mut serde_json::Value);
+        let old = register
+            .provider_bindings_of(&account)
+            .find(|binding| binding.cause != BindingCause::Recovery)
+            .unwrap()
+            .binding_id
+            .clone();
+        let changes: [(&str, Change<'_>); 7] = [
+            ("closed at no epoch", &|alice| {
+                alice["closed_access"]["at_epoch"] = serde_json::json!(0);
+            }),
+            ("closed at an epoch the person never had", &|alice| {
+                alice["closed_access"]["at_epoch"] = serde_json::json!(999);
+            }),
+            ("closed through nothing", &|alice| {
+                alice["closed_access"]["through"] = serde_json::json!([]);
+            }),
+            ("closed through a sign-in no return gave", &|alice| {
+                alice["closed_access"]["through"] = serde_json::json!([old]);
+            }),
+            ("a sign-in of a return that closed nothing", &|alice| {
+                alice["closed_access"] = serde_json::Value::Null;
+            }),
+            ("a completed return whose id is free again", &|alice| {
+                alice["returns"] = serde_json::json!([]);
+            }),
+            ("a recorder without a compromise", &|alice| {
+                alice["compromise_recorders"] = serde_json::json!([TEST_ACTOR_REF]);
+            }),
+        ];
+        restore_forged(&register, |_| {}).unwrap();
+        for (what, change) in changes {
+            assert!(
+                matches!(
+                    restore_forged(&register, |snapshot| {
+                        change(&mut snapshot["persons"]["alice"]);
+                    }),
+                    Err(IdentityError::RestoreInvariantViolated { .. })
+                ),
+                "{what}"
+            );
+        }
+        // Two people never use one id.
+        let mut register = register;
+        let login = core_login(&register, CORE, "sub-bob");
+        sign_up(&mut register, "bob", login);
+        assert!(
+            restore_forged(&register, |snapshot| {
+                snapshot["persons"]["bob"]["returns"] = serde_json::json!(["return-one"]);
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn a_claim_brings_no_closed_sign_in_back() {
+        // She holds no membership of the product, or she could not claim one.
+        let mut register = core_register();
+        let login = core_login(&register, CORE, "sub-alice");
+        sign_up(&mut register, "alice", login);
+        compromise(&mut register, &adjudicator(), "alice");
+        asked(&register, "return-one", "alice").wait(&mut register);
+        complete(&mut register, NEW, READY).unwrap();
+        // Whoever holds the old provider account uses it on a membership alice may claim.
+        let declared = unclaimed(&mut register);
+        let holder = register.membership(&declared).unwrap().subject.clone();
+        let account = register
+            .join_application(
+                &provisioner(),
+                &holder,
+                &application(CORE),
+                CreationRoute::DirectSignup,
+            )
+            .unwrap();
+        let_in_by_invitation(&mut register, &account, CORE, "sub-holder");
+        let theirs = let_in_by_invitation(&mut register, &declared, APP_A, "sub-alice");
+        let session = session_at(&register, NEW, READY).unwrap();
+        register
+            .claim_unclaimed_membership(&session, &declared, "ceremony-1", READY)
+            .unwrap();
+        assert_eq!(
+            register.membership(&declared).unwrap().subject,
+            subject("alice")
+        );
+        assert_eq!(
+            register.binding(&theirs).unwrap().state,
+            BindingState::Revoked
+        );
+        let login = fresh_login(&register, APP_A, "sub-alice");
+        assert!(register.login_session_capability(login, NOW).is_err());
+        assert_whole_state_eq(&rows_roundtrip(&register), &register);
+    }
+
+    #[test]
+    fn recovery_codes_follow_the_sign_in_of_a_return_to_the_new_account() {
+        let (mut register, split) = on_a_strangers_account();
+        compromise(&mut register, &adjudicator(), "alice");
+        asked(&register, "return-one", "alice").wait(&mut register);
+        complete(&mut register, NEW, READY).unwrap();
+        let material = codes(9);
+        let cap = stepped_new(&register, StepUpAction::RecoveryCodes);
+        register
+            .enroll_recovery_codes(&cap, &material, READY)
+            .unwrap();
+        register
+            .split_merge_at(&adjudicator(), split, READY, None, &BTreeMap::new())
+            .unwrap();
+        let mut register = rows_roundtrip(&register);
+        let session = register
+            .begin_recovery_with_code(&material.expose_once()[0], READY)
+            .unwrap();
+        assert_eq!(session.subject(), &subject("alice"));
+    }
+
+    #[test]
+    fn a_merge_proposal_can_name_the_sign_ins_the_merge_leaves_out() {
+        let mut register = returned().register;
+        let login = core_login(&register, CORE, "sub-alice");
+        let (account, closed) = sign_up(&mut register, "alias", login);
+        let other = let_in_by_invitation(&mut register, &account, CORE, "sub-alias-app");
+        register
+            .open_resolution_case(
+                &adjudicator(),
+                &subject("alias"),
+                case("case-merge"),
+                DuplicateRiskDecision::SuspectedDuplicate,
+                "identity-resolution-case-opened",
+            )
+            .unwrap();
+        let merge_into =
+            |continuing: &str, duplicate: &str, rebind: &[&BindingId]| MergeAuthorization {
+                case: case("case-merge"),
+                continuing: subject(continuing),
+                duplicate: subject(duplicate),
+                rebind: rebind.iter().map(|id| (*id).clone()).collect(),
+            };
+        let merge = merge_into("alice", "alias", &[&closed, &other]);
+        let left_out = BTreeSet::from([closed.clone()]);
+        assert_eq!(register.sign_ins_left_out(&merge), left_out);
+        // Only what the merge names moves at all.
+        assert_eq!(
+            register.sign_ins_left_out(&merge_into("alice", "alias", &[&other])),
+            BTreeSet::new()
+        );
+        // The other way round alias continues with it, and it is left out all the same.
+        assert_eq!(
+            register.sign_ins_left_out(&merge_into("alias", "alice", &[])),
+            left_out
+        );
+        register
+            .merge_persons(&adjudicator(), merge.clone())
+            .unwrap();
+        // The answer stays the same once the merge is applied.
+        assert_eq!(register.sign_ins_left_out(&merge), left_out);
+        assert_ne!(
+            register.binding(&closed).unwrap().state,
+            BindingState::Active
+        );
+    }
+
+    #[test]
+    fn history_and_debug_output_do_not_name_the_provider_account() {
+        let mut register = compromised().register;
+        let ask = asked(&register, "return-one", "alice");
+        ask.wait(&mut register);
+        let request = ask.request.as_str().to_owned();
+        assert!(!format!("{:?}", register.open_return(&ask.subject)).contains(&request));
+        assert!(!last_events(&register).contains(&request));
+        let status = register.return_status(&ask.subject, TOLD).unwrap();
+        assert!(!serde_json::to_string(&status).unwrap().contains(&request));
+        complete(&mut register, NEW, READY).unwrap();
+        let history = last_events(&register);
+        assert!(!history.contains(&request));
+        assert!(!history.contains(NEW));
+    }
+
+    #[test]
+    fn a_returned_person_may_add_a_passkey_again() {
+        let mut register = compromised().register;
+        asked(&register, "return-one", "alice").wait(&mut register);
+        complete(&mut register, NEW, READY).unwrap();
+        let cap = stepped_new(&register, StepUpAction::AddPasskey);
+        // A release build lets nobody add a first one, and this is a replacement.
+        register
+            .add_passkey_when(
+                false,
+                &cap,
+                &new_passkey(&mut device(2), [7; 16]),
+                "new phone",
+                READY,
+            )
+            .unwrap();
+        let cap = stepped_new(&register, StepUpAction::AddPasskey);
+        assert!(
+            register
+                .add_passkey_when(
+                    false,
+                    &cap,
+                    &new_passkey(&mut device(3), [7; 16]),
+                    "another",
+                    READY,
+                )
+                .is_err()
+        );
+    }
+
+    // What an earlier return closed stays closed, and nobody is left without a way back.
+
+    /// Compromised, returned with [`NEW`] at [`READY`].
+    fn returned() -> Alice {
+        let mut alice = compromised();
+        asked(&alice.register, "return-one", "alice").wait(&mut alice.register);
+        complete(&mut alice.register, NEW, READY).unwrap();
+        alice
+    }
+
+    fn asked_for(register: &IdentityRegister, name: &str, who: &str, sub: &str) -> Asked {
+        let request = commitment(register, sub);
+        Asked {
+            confirmed: request.clone(),
+            request,
+            ..asked(register, name, who)
+        }
+    }
+
+    fn state_of(register: &IdentityRegister, membership: &MembershipId) -> MembershipState {
+        register.membership(membership).unwrap().state
+    }
+
+    fn change(register: &mut IdentityRegister, id: &MembershipId, to: MembershipTransition) {
+        register
+            .transition_membership(&policy(), id, to, "conduct")
+            .unwrap();
+    }
+
+    fn compromise(register: &mut IdentityRegister, cap: &RoleCapability, who: &str) {
+        register
+            .record_compromise(cap, &subject(who), "account-takeover")
+            .unwrap();
+    }
+
+    /// Alice only has a product membership; the account of alias, merged into her by mistake,
+    /// became hers. Returns the repairing split.
+    fn on_a_strangers_account() -> (RegisterHarness, SplitAuthorization) {
+        let mut register = core_register();
+        login_settled(&mut register, "alice", "sub-alice");
+        let login = core_login(&register, CORE, "sub-alias");
+        sign_up(&mut register, "alias", login);
+        let split = merge_alias(&mut register, &[CORE]);
+        (register, split)
+    }
+
+    #[test]
+    fn a_merge_leaves_out_a_sign_in_that_a_return_of_the_continuing_person_closed() {
+        let mut register = returned().register;
+        // Whoever holds the old provider account signs up as somebody new.
+        let login = core_login(&register, CORE, "sub-alice");
+        sign_up(&mut register, "alias", login);
+        merge_alias(&mut register, &[CORE]);
+        assert!(session_at(&register, "sub-alice", READY).is_err());
+        assert!(session_at(&register, NEW, READY).is_ok());
+        assert_whole_state_eq(&rows_roundtrip(&register), &register);
+    }
+
+    #[test]
+    fn a_merge_leaves_out_a_sign_in_that_a_return_of_the_duplicate_closed() {
+        // Alias came back, and alice signed up with what that return closed.
+        let mut register = core_register();
+        let login = core_login(&register, CORE, "sub-old");
+        sign_up(&mut register, "alias", login);
+        compromise(&mut register, &adjudicator(), "alias");
+        asked(&register, "return-one", "alias").wait(&mut register);
+        complete(&mut register, NEW, READY).unwrap();
+        let login = core_login(&register, CORE, "sub-old");
+        sign_up(&mut register, "alice", login);
+        merge_alias(&mut register, &[CORE]);
+        assert!(session_at(&register, "sub-old", READY).is_err());
+        let session = session_at(&register, NEW, READY).unwrap();
+        assert_eq!(session.subject(), &subject("alice"));
+        assert_whole_state_eq(&rows_roundtrip(&register), &register);
+    }
+
+    #[test]
+    fn a_split_proposal_can_name_who_came_back_since_the_merge() {
+        let (mut register, split) = on_a_strangers_account();
+        let since = |register: &IdentityRegister, case: &_| {
+            register.returned_since(register.merge_record(case).unwrap())
+        };
+        let alice = BTreeSet::from([subject("alice")]);
+        assert!(since(&register, &split.merge_case).is_empty());
+        compromise(&mut register, &adjudicator(), "alice");
+        asked(&register, "return-one", "alice").wait(&mut register);
+        assert!(since(&register, &split.merge_case).is_empty());
+        complete(&mut register, NEW, READY).unwrap();
+        let register = rows_roundtrip(&register);
+        assert_eq!(since(&register, &split.merge_case), alice);
+
+        // One from before the merge says nothing about it.
+        let mut register = returned().register;
+        let login = core_login(&register, CORE, "sub-alias");
+        sign_up(&mut register, "alias", login);
+        let split = merge_alias(&mut register, &[CORE]);
+        assert!(since(&register, &split.merge_case).is_empty());
+
+        // The return of somebody who took the continuing person in later counts.
+        let (mut register, split) = on_a_strangers_account();
+        login_settled(&mut register, "zoe", "sub-zoe");
+        register
+            .open_resolution_case(
+                &adjudicator(),
+                &subject("alice"),
+                case("case-later"),
+                DuplicateRiskDecision::SuspectedDuplicate,
+                "identity-resolution-case-opened",
+            )
+            .unwrap();
+        let later = MergeAuthorization {
+            case: case("case-later"),
+            continuing: subject("zoe"),
+            duplicate: subject("alice"),
+            rebind: BTreeSet::new(),
+        };
+        register.merge_persons(&adjudicator(), later).unwrap();
+        compromise(&mut register, &adjudicator(), "zoe");
+        asked(&register, "return-one", "zoe").wait(&mut register);
+        complete(&mut register, NEW, READY).unwrap();
+        assert_eq!(
+            since(&register, &split.merge_case),
+            BTreeSet::from([subject("zoe")])
+        );
+    }
+
+    #[test]
+    fn a_split_moves_the_sign_in_of_a_return_to_an_account_of_its_own_person() {
+        let (mut register, split) = on_a_strangers_account();
+        compromise(&mut register, &adjudicator(), "alice");
+        asked(&register, "return-one", "alice").wait(&mut register);
+        let done = complete(&mut register, NEW, READY).unwrap();
+        let cap = stepped_new(&register, StepUpAction::Link);
+        let login = core_login_at(&register, CORE, "sub-second", READY);
+        register
+            .link_binding_from_login(&cap, &subject("alice"), login, READY)
+            .unwrap();
+        register
+            .split_merge_at(&adjudicator(), split, READY, None, &BTreeMap::new())
+            .unwrap();
+        let mut register = rows_roundtrip(&register);
+        for sub in [NEW, "sub-second"] {
+            let session = session_at(&register, sub, READY).unwrap();
+            assert_eq!(session.subject(), &subject("alice"));
+            assert_eq!(session.class(), SubjectSessionClass::Ordinary);
+            assert!(register.is_ratahq_core_session(&session));
+            assert_ne!(session.membership(), Some(&done.membership));
+        }
+        assert_eq!(control(&register, "alias"), ControlState::Uncontrolled);
+        // What the return closed stays closed on the new account.
+        let cap = stepped_new(&register, StepUpAction::Link);
+        for closed in ["sub-alice", "sub-alias"] {
+            let login = core_login_at(&register, CORE, closed, READY);
+            refuses(
+                register.link_binding_from_login(&cap, &subject("alice"), login, READY),
+                ReturnRefusal::OldSignIn,
+            );
+        }
+    }
+
+    #[test]
+    fn everybody_without_a_working_sign_in_who_signed_in_before_may_come_back() {
+        // Unlinked the only sign-in, on a product.
+        let mut register = core_register();
+        let product = login_settled(&mut register, "alice", "sub-alice");
+        let own = alice_binding(&register, &product);
+        register.unlink_as(&own).unwrap();
+        assert!(register.return_ground(&subject("alice")).is_ok());
+        asked(&register, "return-one", "alice").wait(&mut register);
+        complete(&mut register, NEW, READY).unwrap();
+        assert!(session_at(&register, NEW, READY).is_ok());
+
+        // Compromised, and control recovered by a code: every sign-in stays quarantined.
+        let mut register = core_register();
+        login_settled(&mut register, "alice", "sub-alice");
+        let shown = alice_enrols(&mut register, 1);
+        compromise(&mut register, &adjudicator(), "alice");
+        register
+            .begin_recovery_with_code(&shown[0], RECOVERY_BEGUN_AT)
+            .unwrap();
+        register
+            .complete_recovery(&other_adjudicator(), &subject("alice"), AFTER_QUARANTINE)
+            .unwrap();
+        assert!(register.return_ground(&subject("alice")).is_ok());
+
+        // The product withdrew the route of its only sign-in.
+        let mut register = core_register();
+        login_settled(&mut register, "alice", "sub-alice");
+        refuses(
+            register.return_ground(&subject("alice")),
+            ReturnRefusal::NotEligible,
+        );
+        register
+            .withdraw_provider_route(
+                &registry(),
+                &tenant_one(),
+                &application(APP_A),
+                &ProviderRouteId::new("primary").unwrap(),
+            )
+            .unwrap();
+        assert!(register.return_ground(&subject("alice")).is_ok());
+
+        // Never signed in: an invitation lets them in, not a return.
+        let mut register = core_register();
+        provisioned(&mut register, "bob");
+        refuses(
+            register.return_ground(&subject("bob")),
+            ReturnRefusal::NotEligible,
+        );
+    }
+
+    fn provisioned(register: &mut RegisterHarness, who: &str) -> MembershipId {
+        settled_person(register, who, APP_A, &format!("user-{who}"))
+    }
+
+    #[test]
+    fn the_first_recorder_of_a_compromise_stays_excluded_after_a_second_record() {
+        let Alice {
+            mut register,
+            codes,
+            ..
+        } = compromised();
+        register.begin_recovery_with_code(&codes[0], NOW).unwrap();
+        compromise(&mut register, &approver(), "alice");
+        let mut register = rows_roundtrip(&register);
+        let ask = asked(&register, "return-one", "alice");
+        for recorder in [adjudicator(), approver()] {
+            assert_eq!(
+                ask.approve_as(&mut register, &recorder, NOW),
+                Err(IdentityError::RecoveryAdjudicatorConflict)
+            );
+        }
+    }
+
+    #[test]
+    fn a_return_closes_the_sign_ins_of_its_own_person_only() {
+        let Alice {
+            mut register,
+            account,
+            ..
+        } = alice();
+        let own = let_in_by_invitation(&mut register, &account, CORE, "sub-own-second");
+        register.unlink_as(&own).unwrap();
+        let login = fresh_login(&register, CORE, "sub-alias");
+        sign_up(&mut register, "alias", login);
+        asked(&register, "return-one", "alias").wait(&mut register);
+        complete(&mut register, NEW, READY).unwrap();
+        merge_alias(&mut register, &[CORE]);
+        let key =
+            |sub: &str| BindingKey::ExternalPrincipal(core_login(&register, CORE, sub).principal);
+        assert!(!register.closed_by_return(&subject("alice"), &key("sub-own-second")));
+        assert!(register.closed_by_return(&subject("alice"), &key("sub-alias")));
+    }
+
+    /// Alice after alias was merged into her and that was repaired, with every account that the
+    /// merge moved to her left ambiguous. `before` happens to alias first.
+    fn after_an_ambiguous_split(before: impl FnOnce(&mut RegisterHarness)) -> RegisterHarness {
+        let mut register = core_register();
+        let login = core_login(&register, CORE, "sub-alice");
+        sign_up(&mut register, "alice", login);
+        let login = core_login(&register, CORE, "sub-alias");
+        sign_up(&mut register, "alias", login);
+        joined(&mut register, "alias", APP_A);
+        before(&mut register);
+        let mut split = merge_alias(&mut register, &[CORE, APP_A]);
+        for to in split.assignments.values_mut() {
+            if matches!(to, SplitAssignment::AssignTo { .. }) {
+                *to = SplitAssignment::Ambiguous;
+            }
+        }
+        register
+            .split_merge_at(&adjudicator(), split, NOW, None, &BTreeMap::new())
+            .unwrap();
+        register.register = rows_roundtrip(&register);
+        register
+    }
+
+    /// Every sign-in alias had is gone, so that no merge moves one.
+    fn revoke_those_of_alias(register: &mut RegisterHarness) {
+        let sign_ins: Vec<_> = register
+            .memberships_of(&subject("alias"))
+            .flat_map(|held| register.provider_bindings_of(&held.membership_id))
+            .map(|row| row.binding_id.clone())
+            .collect();
+        for sign_in in sign_ins {
+            register
+                .transition_binding(&adjudicator(), &sign_in, BindingTransition::Revoke, "x")
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn whoever_took_a_sign_in_of_an_account_away_never_returns_it_after_a_split() {
+        let mut register = after_an_ambiguous_split(|register| {
+            let sign_in = register
+                .memberships_of(&subject("alias"))
+                .filter(|held| held.application == application(APP_A))
+                .flat_map(|held| register.provider_bindings_of(&held.membership_id))
+                .map(|row| row.binding_id.clone())
+                .next()
+                .unwrap();
+            register
+                .transition_binding(&approver(), &sign_in, BindingTransition::Quarantine, "x")
+                .unwrap();
+        });
+        compromise(&mut register, &adjudicator(), "alice");
+        let ask = asked(&register, "return-one", "alice");
+        assert_eq!(
+            ask.approve_as(&mut register, &approver(), NOW),
+            Err(IdentityError::RecoveryAdjudicatorConflict)
+        );
+        ask.approve_as(&mut register, &fourth_adjudicator(), NOW)
+            .unwrap();
+    }
+
+    #[test]
+    fn a_sign_in_of_an_account_stays_an_old_one_after_a_split() {
+        let mut register = after_an_ambiguous_split(revoke_those_of_alias);
+        compromise(&mut register, &adjudicator(), "alice");
+        let ask = asked_for(&register, "return-one", "alice", "sub-alias");
+        refuses(ask.approve(&mut register, NOW), ReturnRefusal::OldSignIn);
+        // The return closes it for the account as it closes her own.
+        asked(&register, "return-two", "alice").wait(&mut register);
+        complete(&mut register, NEW, READY).unwrap();
+        let key =
+            |sub: &str| BindingKey::ExternalPrincipal(core_login(&register, CORE, sub).principal);
+        for old in ["sub-alice", "sub-alias"] {
+            assert!(
+                register.closed_by_return(&subject("alice"), &key(old)),
+                "{old}"
+            );
+        }
+        rows_roundtrip(&register);
+    }
+
+    #[test]
+    fn what_a_return_closed_stays_closed_for_the_account_after_a_split() {
+        let register = after_an_ambiguous_split(|register| {
+            compromise(register, &adjudicator(), "alias");
+            let ask = asked(register, "return-one", "alias");
+            ask.wait(register);
+            complete(register, NEW, READY).unwrap();
+        });
+        let key =
+            |sub: &str| BindingKey::ExternalPrincipal(core_login(&register, CORE, sub).principal);
+        assert!(register.closed_by_return(&subject("alice"), &key("sub-alias")));
+        assert!(!register.closed_by_return(&subject("alice"), &key("sub-alice")));
+    }
+
+    /// Somebody whose accounts had all ended brings none into a merge. What they signed in with is
+    /// still what the one person they now are had before.
+    #[test]
+    fn a_return_closes_the_sign_ins_of_somebody_merged_in_without_an_account() {
+        let mut register = core_register();
+        let login = core_login(&register, CORE, "sub-alice");
+        sign_up(&mut register, "alice", login);
+        let login = core_login(&register, CORE, "sub-alias");
+        let (theirs, _) = sign_up(&mut register, "alias", login);
+        register
+            .transition_membership(
+                &adjudicator(),
+                &theirs,
+                MembershipTransition::Supersede,
+                "ended",
+            )
+            .unwrap();
+        merge_alias(&mut register, &[CORE]);
+        compromise(&mut register, &adjudicator(), "alice");
+        let ask = asked_for(&register, "return-one", "alice", "sub-alias");
+        refuses(ask.approve(&mut register, NOW), ReturnRefusal::OldSignIn);
+        asked(&register, "return-two", "alice").wait(&mut register);
+        complete(&mut register, NEW, READY).unwrap();
+        let old = BindingKey::ExternalPrincipal(core_login(&register, CORE, "sub-alias").principal);
+        assert!(register.closed_by_return(&subject("alice"), &old));
+        rows_roundtrip(&register);
+    }
+
+    /// An account the product declared, returned to its person, who gets a new sign-in. Then dana,
+    /// who uses the closed one now, claims it.
+    #[test]
+    fn what_a_return_closed_stays_closed_for_whoever_claims_the_account() {
+        let mut register = core_register();
+        let declared = unclaimed(&mut register);
+        let holder = register.membership(&declared).unwrap().subject.clone();
+        let_in_by_invitation(&mut register, &declared, APP_A, "sub-holder");
+        compromise(&mut register, &adjudicator(), holder.as_str());
+        let mut ask = asked(&register, "return-one", holder.as_str());
+        ask.memberships.insert(declared.clone());
+        ask.wait(&mut register);
+        complete(&mut register, NEW, READY).unwrap();
+        let login = core_login(&register, CORE, "sub-holder");
+        let (own, sign_in) = sign_up(&mut register, "dana", login);
+        let cap = session_at(&register, "sub-holder", READY).unwrap();
+        register
+            .claim_unclaimed_membership(&cap, &declared, "ceremony-001", READY)
+            .unwrap();
+        let row = register.binding(&sign_in).unwrap().clone();
+        assert!(register.closed_by_return(&subject("dana"), &row.key));
+        // The one she uses goes on, and a split can still move it to an account of her own.
+        assert!(session_at(&register, "sub-holder", READY).is_ok());
+        let cap = adjudicator();
+        register
+            .settle_binding(&cap, &sign_in, BindingTransition::Transfer, "x")
+            .unwrap();
+        let attach = |register: &mut IdentityRegister, cause| {
+            register.attach_binding(
+                &cap,
+                &own,
+                row.key.clone(),
+                row.sign_in_route.clone(),
+                row.proof_class,
+                cause,
+                BindingState::Active,
+            )
+        };
+        refuses(
+            attach(&mut register, BindingCause::MergeRebind),
+            ReturnRefusal::OldSignIn,
+        );
+        attach(&mut register, BindingCause::SplitMove).unwrap();
+    }
+
+    /// A return closes nothing that still signs somebody else in.
+    #[test]
+    fn a_return_after_a_split_leaves_the_sign_in_of_somebody_else() {
+        let mut register = after_an_ambiguous_split(revoke_those_of_alias);
+        let login = core_login(&register, CORE, "sub-alias");
+        sign_up(&mut register, "newcomer", login);
+        compromise(&mut register, &adjudicator(), "alice");
+        asked(&register, "return-one", "alice").wait(&mut register);
+        complete(&mut register, NEW, READY).unwrap();
+        let theirs =
+            BindingKey::ExternalPrincipal(core_login(&register, CORE, "sub-alias").principal);
+        assert!(!register.closed_by_return(&subject("alice"), &theirs));
+        assert!(session_at(&register, "sub-alias", READY).is_ok());
+    }
+
+    #[test]
+    fn a_return_id_is_used_up_for_good() {
+        // By a compromise that ended the return, and by its completion.
+        let mut register = compromised().register;
+        let ask = asked(&register, "return-one", "alice");
+        ask.approve(&mut register, NOW).unwrap();
+        compromise(&mut register, &fourth_adjudicator(), "alice");
+        let mut register = rows_roundtrip(&register);
+        assert!(ask.approve(&mut register, NOW).is_err());
+
+        let mut register = returned().register;
+        compromise(&mut register, &adjudicator(), "alice");
+        let again = asked_for(&register, "return-one", "alice", "sub-newer");
+        assert!(again.approve(&mut register, READY).is_err());
+        let again = Asked {
+            id: id("return-two"),
+            ..again
+        };
+        again.approve(&mut register, READY).unwrap();
+        // And by a stop that a later one replaced.
+        for (name, next) in [("return-two", "return-three"), ("return-three", "return-x")] {
+            register
+                .stop_return(&adjudicator(), &subject("alice"), &id(name), "stop", READY)
+                .unwrap();
+            let next = Asked {
+                id: id(next),
+                overrules: Some(id(name)),
+                ..again.clone()
+            };
+            next.approve(&mut register, READY).unwrap();
+        }
+        register
+            .stop_return(
+                &adjudicator(),
+                &subject("alice"),
+                &id("return-x"),
+                "x",
+                READY,
+            )
+            .unwrap();
+        for used in ["return-one", "return-two", "return-three", "return-x"] {
+            let reused = Asked {
+                id: id(used),
+                overrules: Some(id("return-x")),
+                ..again.clone()
+            };
+            assert!(reused.approve(&mut register, READY).is_err(), "{used}");
+        }
+    }
+
+    fn fourth_adjudicator() -> RoleCapability {
+        RoleCapability::of_approved_return(ActorRef::new("adjudicator-fourth").unwrap())
+    }
+
+    #[test]
+    fn restore_refuses_a_held_person_or_a_request_no_command_leaves() {
+        let mut register = compromised().register;
+        asked(&register, "return-one", "alice").wait(&mut register);
+        let old = commitment(&register, "sub-alice").as_str().to_owned();
+        assert!(
+            restore_forged(&register, |snapshot| {
+                let attempts = snapshot["recovery_attempts"].as_object_mut().unwrap();
+                attempts.remove("alice").unwrap();
+            })
+            .is_err(),
+            "held without an attempt"
+        );
+        assert!(
+            restore_forged(&register, |snapshot| {
+                snapshot["recovery_attempts"]["alice"]["basis"]["request"] = serde_json::json!(old);
+            })
+            .is_err(),
+            "a request that names an old sign-in"
+        );
+    }
+
+    #[test]
+    fn one_adjudicator_restores_no_sign_in_of_a_person_who_is_compromised_or_held() {
+        let Alice {
+            mut register,
+            account,
+            ..
+        } = compromised();
+        let own = register
+            .provider_bindings_of(&account)
+            .next()
+            .unwrap()
+            .binding_id
+            .clone();
+        let restore = |register: &mut IdentityRegister| {
+            register.transition_binding(&other_adjudicator(), &own, BindingTransition::Restore, "x")
+        };
+        assert!(matches!(
+            restore(&mut register),
+            Err(IdentityError::ControlNotCurrent { .. })
+        ));
+        asked(&register, "return-one", "alice")
+            .approve(&mut register, NOW)
+            .unwrap();
+        assert!(matches!(
+            restore(&mut register),
+            Err(IdentityError::ControlNotCurrent { .. })
+        ));
+    }
+
+    #[test]
+    fn completing_with_an_account_somebody_else_uses_names_no_provider_account() {
+        let mut register = compromised().register;
+        asked(&register, "return-one", "alice").wait(&mut register);
+        let login = core_login(&register, CORE, NEW);
+        sign_up(&mut register, "mallory", login);
+        let error = complete(&mut register, NEW, READY).unwrap_err();
+        assert!(matches!(error, IdentityError::ReturnRefused { .. }));
+    }
+
+    #[test]
+    fn an_invitation_answers_an_old_sign_in_like_any_other_refusal() {
+        let mut register = returned().register;
+        let elsewhere = application("app-three");
+        register
+            .register_application(&registry(), elsewhere.clone(), tenant_one())
+            .unwrap();
+        with_route(&mut register, "app-three");
+        let (membership, _) = register
+            .join_existing("alice", "app-three", "user-three")
+            .unwrap();
+        register
+            .issue_invitation(&provisioner(), &membership, &secret(6), NOW)
+            .unwrap();
+        let unknown = register
+            .redeem_with(&secret(7).expose_once(), "app-three", "sub-alice", NOW)
+            .unwrap_err();
+        let old = register
+            .redeem_with(&secret(6).expose_once(), "app-three", "sub-alice", NOW)
+            .unwrap_err();
+        assert_eq!(old, unknown);
+    }
+
+    // How a return and the repair of an erroneous merge meet in one open leave.
+
+    fn repair(register: &mut IdentityRegister, split: &SplitAuthorization) {
+        register
+            .split_merge_at(&adjudicator(), split.clone(), READY, None, &BTreeMap::new())
+            .unwrap();
+    }
+
+    fn settle_listed(register: &mut IdentityRegister, split: &SplitAuthorization) {
+        register
+            .settle_listed_split(
+                &policy(),
+                &split.merge_case,
+                NOW,
+                &BTreeMap::new(),
+                &ListedLeaves::default(),
+            )
+            .unwrap();
+    }
+
+    /// Leave the product with a session of `sub` there.
+    fn leave_product(register: &mut IdentityRegister, sub: &str) {
+        let login = || fresh_login(register, APP_A, sub);
+        let cap = register.login_session_capability(login(), NOW).unwrap();
+        let cap = register
+            .step_up(cap, login(), StepUpAction::Leave, STEP_UP_STARTED, NOW)
+            .unwrap();
+        register
+            .leave_application(&cap, &subject("alice"), &application(APP_A))
+            .unwrap();
+    }
+
+    /// Alice, into whom the product account of alias was merged by mistake.
+    fn joined_by_mistake() -> (Alice, SplitAuthorization) {
+        let mut alice = alice();
+        login_settled(&mut alice.register, "alias", "sub-alias");
+        let split = merge_alias(&mut alice.register, &[APP_A]);
+        (alice, split)
+    }
+
+    #[test]
+    fn a_split_after_a_return_cancels_only_the_leave_a_stranger_began() {
+        for (starter, before_split) in [
+            ("sub-alias", MembershipState::Leaving),
+            ("sub-alice", MembershipState::Leaving),
+        ] {
+            let (
+                Alice {
+                    mut register,
+                    product,
+                    ..
+                },
+                split,
+            ) = joined_by_mistake();
+            leave_product(&mut register, starter);
+            compromise(&mut register, &adjudicator(), "alice");
+            let mut ask = asked(&register, "return-one", "alice");
+            ask.memberships.insert(product.clone());
+            ask.wait(&mut register);
+            complete(&mut register, NEW, READY).unwrap();
+            assert_eq!(state_of(&register, &product), before_split);
+            repair(&mut register, &split);
+            let mut register = rows_roundtrip(&register);
+            if starter == "sub-alias" {
+                assert_eq!(state_of(&register, &product), MembershipState::Active);
+            } else {
+                // Alice's own leave stands, and she can still finish it.
+                assert_eq!(state_of(&register, &product), MembershipState::Leaving);
+                let cap = stepped_new(&register, StepUpAction::Leave);
+                assert_eq!(
+                    register.decide_open_leave(&cap, &product, LeaveDecision::Finish),
+                    Ok(MembershipState::Terminated)
+                );
+            }
+            // Neither brings an old sign-in back.
+            for sub in ["sub-alice", "sub-alias"] {
+                let login = fresh_login(&register, APP_A, sub);
+                assert!(register.login_session_capability(login, NOW).is_err());
+            }
+            assert!(session_at(&register, NEW, READY).is_ok());
+        }
+    }
+
+    #[test]
+    fn a_split_settled_at_start_up_keeps_no_account_name_from_a_returned_person() {
+        let (
+            Alice {
+                mut register,
+                product,
+                ..
+            },
+            split,
+        ) = joined_by_mistake();
+        let name = name_of(&register, &product);
+        compromise(&mut register, &adjudicator(), "alice");
+        let mut ask = asked(&register, "return-one", "alice");
+        ask.memberships.insert(product);
+        ask.wait(&mut register);
+        // It ends a sign-in of alias on that membership, and says nothing about the name.
+        settle_listed(&mut register, &split);
+        complete(&mut register, NEW, READY).unwrap();
+        assert_eq!(register.binding(&name).unwrap().state, BindingState::Active);
+    }
+
+    #[test]
+    fn a_leave_cancelled_at_start_up_disturbs_no_open_return() {
+        for overruled in [false, true] {
+            for compromised in [false, true] {
+                let (
+                    Alice {
+                        mut register,
+                        account,
+                        product,
+                        ..
+                    },
+                    split,
+                ) = joined_by_mistake();
+                leave_product(&mut register, "sub-alias");
+                if compromised {
+                    compromise(&mut register, &adjudicator(), "alice");
+                } else {
+                    let own = alice_binding(&register, &account);
+                    register.unlink_as(&own).unwrap();
+                }
+                let mut ask = asked(&register, "return-one", "alice");
+                ask.memberships.insert(product.clone());
+                if overruled {
+                    ask.approve(&mut register, NOW).unwrap();
+                    register
+                        .stop_return(&adjudicator(), &ask.subject, &ask.id, "x", NOW)
+                        .unwrap();
+                    ask.id = id("return-two");
+                    ask.overrules = Some(id("return-one"));
+                }
+                let before = register.return_ground(&ask.subject).unwrap();
+                ask.wait(&mut register);
+                settle_listed(&mut register, &split);
+                let mut register = rows_roundtrip(&register);
+                assert_ne!(state_of(&register, &product), MembershipState::Leaving);
+                // Only a sign-in that neither a compromise nor two adjudicators took out can
+                // object, and then there is one that works.
+                let login = fresh_login(&register, APP_A, "sub-alice");
+                let objects = register.login_session_capability(login, NOW);
+                assert_eq!(objects.is_ok(), !overruled && !compromised);
+                assert_eq!(before == ReturnGround::NoCoreSignIn, !compromised);
+                // Nobody objects. What was approved comes back, as if the leave had not been.
+                complete(&mut register, NEW, READY).unwrap();
+                assert_eq!(state_of(&register, &product), MembershipState::Active);
+                assert_whole_state_eq(&rows_roundtrip(&register), &register);
+            }
+        }
+    }
+}

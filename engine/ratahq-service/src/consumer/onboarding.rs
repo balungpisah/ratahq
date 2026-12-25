@@ -995,6 +995,14 @@ impl ReadCore {
         }
     }
 
+    /// Whether `client_id` is the operator's client or an identity adjudicator.
+    pub(crate) fn decides_memberships(&self, client_id: &str) -> bool {
+        self.client_authority().is_adjudication_client(client_id)
+            || self
+                .operator_client()
+                .is_some_and(|(operator, _)| operator.client_id == client_id)
+    }
+
     /// The renewal of the operator's own access. It takes no bearer: only a command run on the
     /// server with the deployment's configuration and custody reaches it. The target is
     /// [`Self::operator_client`].

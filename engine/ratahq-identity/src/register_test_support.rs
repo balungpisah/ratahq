@@ -656,6 +656,38 @@ pub(super) fn secret(byte: u8) -> crate::invitation::InvitationSecret {
     crate::invitation::InvitationSecret::from_csprng_bytes([byte; 32])
 }
 
+/// An invitation to `membership` that is still outstanding, whether or not one could be issued.
+pub(super) fn outstanding_invitation(
+    register: &mut IdentityRegister,
+    membership: &MembershipId,
+    seed: u8,
+) {
+    let application = register.membership(membership).unwrap().application.clone();
+    register.invitations.insert(
+        secret(seed).verifier(),
+        InvitationRecord {
+            membership: membership.clone(),
+            application,
+            issued_at: tokens::NOW,
+            expires_at: tokens::NOW + crate::invitation::INVITATION_TTL_SECONDS,
+        },
+    );
+}
+
+/// The sign-in an invitation let in to `membership`, whether or not it was the first one there.
+/// Only a first one is invited; a split ends every such sign-in all the same.
+pub(super) fn let_in_by_invitation(
+    register: &mut IdentityRegister,
+    membership: &MembershipId,
+    app: &str,
+    sub: &str,
+) -> BindingId {
+    let login = fresh_login(register, app, sub);
+    register
+        .test_let_in_by_invitation(membership, login)
+        .unwrap()
+}
+
 /// Bob is provisioned (account login only) in APP_A, with a route for APP_A.
 pub(super) fn provisioned_bob(register: &mut RegisterHarness) -> MembershipId {
     with_route(register, APP_A);
@@ -770,7 +802,7 @@ pub(super) fn flood_journal(register: &mut IdentityRegister, count: usize) {
                 crate::DualControlApproval {
                     proposal: &proposal,
                     action: "merge",
-                    case: &flood_case,
+                    case: Some(&flood_case),
                     proposer: &proposer,
                     proposer_reason_class: "flood",
                 },
@@ -912,4 +944,121 @@ pub(super) fn refused_with(result: Result<IdentityRegister, IdentityError>, frag
         }
         other => panic!("expected a restore refusal naming {fragment:?}, got {other:?}"),
     }
+}
+
+pub(super) const CORE_CLIENT: &str = "core-client";
+
+/// Who changes routes in the RataHQ application.
+pub(super) fn route_operator() -> RoleCapability {
+    policy()
+}
+
+/// Give `app` a RataHQ-level route `core` and an application route `primary`: one issuer,
+/// two client ids, two key sets.
+pub(super) fn with_core_and_application_route(register: &mut RegisterHarness, app: &str) {
+    let mut core = tokens::route_config(app, "core");
+    core.client_id = CORE_CLIENT.to_owned();
+    core.keys = vec![tokens::ed_pinned("core-key", 22)];
+    register
+        .register_ratahq_core_provider_route(&route_operator(), &tenant_one(), core)
+        .unwrap();
+    register
+        .register_provider_route(
+            &route_operator(),
+            &tenant_one(),
+            tokens::route_config(app, "primary"),
+        )
+        .unwrap();
+}
+
+/// A fresh login of `sub` through `app`'s RataHQ-level route.
+pub(super) fn core_login(
+    register: &IdentityRegister,
+    app: &str,
+    sub: &str,
+) -> VerifiedProviderLogin {
+    core_login_at(register, app, sub, tokens::NOW)
+}
+
+/// [`core_login`] at a later time.
+pub(super) fn core_login_at(
+    register: &IdentityRegister,
+    app: &str,
+    sub: &str,
+    now: u64,
+) -> VerifiedProviderLogin {
+    let mut claims = tokens::claims(sub);
+    claims["aud"] = serde_json::json!(CORE_CLIENT);
+    claims["iat"] = serde_json::json!(now - 5);
+    claims["exp"] = serde_json::json!(now + 300);
+    claims["auth_time"] = serde_json::json!(now - 10);
+    register
+        .verify_provider_login(
+            &application(app),
+            &ProviderRouteId::new("core").unwrap(),
+            &tokens::ed_token(&tokens::ed_header("core-key"), &claims, 22),
+            &LoginExpectation {
+                now_unix_seconds: now,
+                ..login_expectation()
+            },
+        )
+        .unwrap()
+}
+
+/// `who` signs up with `login` and is settled to an active membership.
+pub(super) fn sign_up(
+    register: &mut RegisterHarness,
+    who: &str,
+    login: VerifiedProviderLogin,
+) -> (MembershipId, BindingId) {
+    let record = register
+        .create_or_bind_from_login(
+            login,
+            tokens::NOW,
+            CreationRoute::Oauth,
+            CeremonyBranch::CreateProvisionalPerson {
+                subject: subject(who),
+                participation_epoch: epoch(&format!("epoch-{who}")),
+            },
+        )
+        .unwrap();
+    let membership = record.membership.unwrap();
+    activate_person(register, who, &membership);
+    (membership, record.binding.unwrap())
+}
+
+/// An unclaimed membership a workload enrolled in APP_A.
+pub(super) fn unclaimed(register: &mut RegisterHarness) -> MembershipId {
+    let capability = test_bootstrap().grant_enrolment(
+        tenant_one(),
+        application(APP_A),
+        ActorRef::new(TEST_ACTOR_REF).unwrap(),
+        crate::capability::EnrolmentOrigin::Workload,
+    );
+    register
+        .enrol_application_account(
+            &capability,
+            ApplicationUserId::new("declared-user").unwrap(),
+            subject("enr-0123456789abcdef0123456789abcdef"),
+            epoch("epoch-declared"),
+        )
+        .unwrap()
+        .membership
+        .unwrap()
+}
+
+pub(super) const ORIGIN: &str = "https://me.example";
+
+pub(super) fn device(seed: u8) -> ratahq_test_idp::passkey::SoftwarePasskey {
+    ratahq_test_idp::passkey::SoftwarePasskey::new(ORIGIN, seed)
+}
+
+pub(super) fn new_passkey(
+    device: &mut ratahq_test_idp::passkey::SoftwarePasskey,
+    handle: [u8; 16],
+) -> ratahq_passkey::NewPasskey {
+    let site = ratahq_passkey::PasskeySite::new(ORIGIN).unwrap();
+    let (options, pending) = site.start_adding(handle, "RataHQ account", &[]).unwrap();
+    site.finish_adding(pending, &device.create(&options))
+        .unwrap()
 }

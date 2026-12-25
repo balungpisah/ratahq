@@ -5733,6 +5733,7 @@ async fn owner_grant_suspend_reactivate_fences_prior_grants() {
     service
         .commit(|service| {
             service.transition_identity_membership(
+                MANAGEMENT_CLIENT,
                 &membership.membership,
                 ratahq_identity::MembershipTransition::Suspend,
                 "fencing-test",
@@ -5749,6 +5750,7 @@ async fn owner_grant_suspend_reactivate_fences_prior_grants() {
     service
         .commit(|service| {
             service.transition_identity_membership(
+                MANAGEMENT_CLIENT,
                 &membership.membership,
                 ratahq_identity::MembershipTransition::Reactivate,
                 "fencing-test",
@@ -5851,6 +5853,7 @@ async fn terminal_membership_transition_reclaims_owner_grants() {
         service
             .commit(|service| {
                 service.transition_identity_membership(
+                    MANAGEMENT_CLIENT,
                     &membership.membership,
                     ratahq_identity::MembershipTransition::Leave,
                     "fencing-test",
@@ -6440,6 +6443,7 @@ async fn source_membership_refusals_do_not_disclose_linkage() {
     service
         .commit(|service| {
             service.transition_identity_membership(
+                MANAGEMENT_CLIENT,
                 &source.membership,
                 ratahq_identity::MembershipTransition::Suspend,
                 "privacy-regression",

@@ -35,6 +35,8 @@ pub(super) struct RegisterIndexes {
     merges_of: CowMap<MembershipId, BTreeSet<ResolutionCaseId>>,
     /// Past and current merges. Check the split state on the current record.
     merges_into: CowMap<SubjectId, BTreeSet<ResolutionCaseId>>,
+    /// The declared person -> the memberships that somebody claimed from them.
+    claimed_from: CowMap<SubjectId, BTreeSet<MembershipId>>,
 }
 
 impl Default for RegisterIndexes {
@@ -54,6 +56,7 @@ impl RegisterIndexes {
             passkey_holder: CowMap::with_depth(depth),
             merges_of: CowMap::with_depth(depth),
             merges_into: CowMap::with_depth(depth),
+            claimed_from: CowMap::with_depth(depth),
         }
     }
 
@@ -112,6 +115,7 @@ impl RegisterIndexes {
         self.passkey_holder.take_dirty();
         self.merges_of.take_dirty();
         self.merges_into.take_dirty();
+        self.claimed_from.take_dirty();
     }
 
     pub(super) fn record_merge(&mut self, merge: &super::MergeRecord) {
@@ -150,9 +154,22 @@ impl RegisterIndexes {
         self.memberships_of
             .get_or_insert_with(membership.subject.clone(), BTreeSet::new)
             .insert(membership.membership_id.clone());
+        if let Some(claim) = &membership.claimed {
+            self.record_claim(&claim.declared_subject, &membership.membership_id);
+        }
     }
 
-    /// The membership passes from its recorded person to `subject`.
+    fn record_claim(&mut self, declared: &SubjectId, membership: &MembershipId) {
+        self.claimed_from
+            .get_or_insert_with(declared.clone(), BTreeSet::new)
+            .insert(membership.clone());
+    }
+
+    pub(super) fn claimed_from(&self, declared: &SubjectId) -> impl Iterator<Item = &MembershipId> {
+        self.claimed_from.get(declared).into_iter().flatten()
+    }
+
+    /// `subject` claims the membership from its recorded person.
     pub(super) fn move_membership(&mut self, membership: &MembershipRecord, subject: &SubjectId) {
         if let Some(held) = self.memberships_of.get_mut(&membership.subject) {
             held.remove(&membership.membership_id);
@@ -163,6 +180,7 @@ impl RegisterIndexes {
         self.memberships_of
             .get_or_insert_with(subject.clone(), BTreeSet::new)
             .insert(membership.membership_id.clone());
+        self.record_claim(&membership.subject, &membership.membership_id);
     }
 
     pub(super) fn record_binding(&mut self, binding: &BindingRecord) {
@@ -280,6 +298,7 @@ impl RegisterIndexes {
             || self.passkey_holder.has_dirty()
             || self.merges_of.has_dirty()
             || self.merges_into.has_dirty()
+            || self.claimed_from.has_dirty()
     }
 }
 

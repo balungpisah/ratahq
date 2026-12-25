@@ -126,48 +126,7 @@ mod tests {
 
     use pretty_assertions::assert_eq;
 
-    use crate::{
-        capability::EnrolmentOrigin, domain::MembershipClaimState, register::test_support::*,
-    };
-
-    const CORE_CLIENT: &str = "core-client";
-
-    /// Who changes routes in the RataHQ application.
-    fn route_operator() -> RoleCapability {
-        policy()
-    }
-
-    /// Give `app` a RataHQ-level route `core` and an application route `primary`: one issuer,
-    /// two client ids, two key sets.
-    fn with_core_and_application_route(register: &mut RegisterHarness, app: &str) {
-        let mut core = tokens::route_config(app, "core");
-        core.client_id = CORE_CLIENT.to_owned();
-        core.keys = vec![tokens::ed_pinned("core-key", 22)];
-        register
-            .register_ratahq_core_provider_route(&route_operator(), &tenant_one(), core)
-            .unwrap();
-        register
-            .register_provider_route(
-                &route_operator(),
-                &tenant_one(),
-                tokens::route_config(app, "primary"),
-            )
-            .unwrap();
-    }
-
-    /// A fresh login of `sub` through `app`'s RataHQ-level route.
-    fn core_login(register: &IdentityRegister, app: &str, sub: &str) -> VerifiedProviderLogin {
-        let mut claims = tokens::claims(sub);
-        claims["aud"] = serde_json::json!(CORE_CLIENT);
-        register
-            .verify_provider_login(
-                &application(app),
-                &ProviderRouteId::new("core").unwrap(),
-                &tokens::ed_token(&tokens::ed_header("core-key"), &claims, 22),
-                &login_expectation(),
-            )
-            .unwrap()
-    }
+    use crate::{domain::MembershipClaimState, register::test_support::*};
 
     /// Give `app` a second RataHQ-level route `core-two` with its own client id and key.
     fn with_second_core_route(register: &mut RegisterHarness, app: &str) {
@@ -212,48 +171,6 @@ mod tests {
         register
             .link_binding_from_login(&cap, &subject("bob"), login, tokens::NOW)
             .unwrap();
-    }
-
-    /// `who` signs up with `login` and is settled to an active membership.
-    fn sign_up(
-        register: &mut RegisterHarness,
-        who: &str,
-        login: VerifiedProviderLogin,
-    ) -> (MembershipId, BindingId) {
-        let record = register
-            .create_or_bind_from_login(
-                login,
-                tokens::NOW,
-                CreationRoute::Oauth,
-                CeremonyBranch::CreateProvisionalPerson {
-                    subject: subject(who),
-                    participation_epoch: epoch(&format!("epoch-{who}")),
-                },
-            )
-            .unwrap();
-        let membership = record.membership.unwrap();
-        activate_person(register, who, &membership);
-        (membership, record.binding.unwrap())
-    }
-
-    /// An unclaimed membership a workload enrolled in APP_A.
-    fn unclaimed(register: &mut RegisterHarness) -> MembershipId {
-        let capability = test_bootstrap().grant_enrolment(
-            tenant_one(),
-            application(APP_A),
-            ActorRef::new(TEST_ACTOR_REF).unwrap(),
-            EnrolmentOrigin::Workload,
-        );
-        register
-            .enrol_application_account(
-                &capability,
-                ApplicationUserId::new("declared-user").unwrap(),
-                subject("enr-0123456789abcdef0123456789abcdef"),
-                epoch("epoch-declared"),
-            )
-            .unwrap()
-            .membership
-            .unwrap()
     }
 
     fn no_session() -> IdentityError {
@@ -740,7 +657,7 @@ mod tests {
         let mut register = register();
         with_core_and_application_route(&mut register, APP_B);
         let login = fresh_login(&register, APP_B, "sub-bob");
-        let (membership, _) = sign_up(&mut register, "bob", login);
+        sign_up(&mut register, "bob", login);
         let session = register
             .login_session_capability(fresh_login(&register, APP_B, "sub-bob"), tokens::NOW)
             .unwrap();
@@ -766,6 +683,7 @@ mod tests {
         assert_whole_state_eq(&before, &register);
 
         // An invitation is no way round it, and stays unused.
+        let membership = settled_person(&mut register, "carol", APP_B, "user-carol");
         register
             .issue_invitation(&provisioner(), &membership, &secret(1), tokens::NOW)
             .unwrap();

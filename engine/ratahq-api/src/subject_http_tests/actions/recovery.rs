@@ -524,60 +524,50 @@ async fn a_compromised_person_recovers_end_to_end_through_a_code_and_another_adj
             .unwrap()
             .contains("subject-bob")
     );
-    // The person relinks a new provider account (provisioning re-issues an invitation) and,
-    // once an adjudicator reactivates the suspended membership, signs in normally again.
+    // No invitation gives the account back, before or after an adjudicator reactivates the
+    // suspended membership.
     let at = world.clock.load(Ordering::SeqCst);
-    let mut bytes = [0_u8; 32];
-    getrandom::fill(&mut bytes).unwrap();
-    let secret = ratahq_identity::InvitationSecret::from_csprng_bytes(bytes);
-    let shown = secret.expose_once();
     let application = ratahq_identity::domain::ApplicationId::new(APP).unwrap();
     let handle: ratahq_identity::MembershipHandle =
         serde_json::from_value(json!(bob_handle)).unwrap();
-    world
+    let membership = world
         .service
         .lock()
         .await
-        .commit(move |owner| {
-            let membership = owner
-                .identity()
-                .membership_by_handle(&application, &handle)
-                .unwrap()
-                .membership_id
-                .to_string();
-            owner.issue_identity_invitation(&membership, &secret, at)
-        })
-        .await
-        .unwrap();
-    world.idp.set_subject("idp-sub-bob-recovered");
-    assert_eq!(redeem(&world, APP, &shown).await, "/me?signin=redeemed");
-    let application = ratahq_identity::domain::ApplicationId::new(APP).unwrap();
-    let handle: ratahq_identity::MembershipHandle =
-        serde_json::from_value(json!(bob_handle)).unwrap();
-    world
-        .service
-        .lock()
-        .await
-        .commit(move |owner| {
-            let membership = owner
-                .identity()
-                .membership_by_handle(&application, &handle)
-                .unwrap()
-                .membership_id
-                .to_string();
-            owner.transition_identity_membership(
-                &membership,
-                ratahq_identity::MembershipTransition::Reactivate,
-                "post-recovery",
-            )
-        })
-        .await
-        .unwrap();
-    let (outcome, normal) = login_from(&world, APP, [198, 51, 100, 94]).await;
-    assert_eq!(outcome, "/me?signin=ok");
-    let (_, view) = session(&world, &normal.unwrap()).await;
-    assert_eq!(view["class"], "ordinary");
-    assert_eq!(view["membership_handle"], bob_handle);
+        .service()
+        .identity()
+        .membership_by_handle(&application, &handle)
+        .unwrap()
+        .membership_id
+        .to_string();
+    for reactivated in [false, true] {
+        let mut service = world.service.lock().await;
+        if reactivated {
+            let membership = membership.clone();
+            service
+                .commit(move |owner| {
+                    owner.transition_identity_membership(
+                        "client-http-management",
+                        &membership,
+                        ratahq_identity::MembershipTransition::Reactivate,
+                        "post-recovery",
+                    )
+                })
+                .await
+                .unwrap();
+        }
+        let membership = membership.clone();
+        let secret = ratahq_identity::InvitationSecret::from_csprng_bytes([7; 32]);
+        let refused = service
+            .commit(move |owner| owner.issue_identity_invitation(&membership, &secret, at))
+            .await
+            .unwrap_err();
+        assert!(refused.to_string().contains("first sign-in"), "{refused}");
+    }
+    assert_eq!(
+        login_from(&world, APP, [198, 51, 100, 94]).await,
+        (FAILED.to_owned(), None)
+    );
     let everything = serde_json::to_string(&tenant_history_all_from_store(&world).await).unwrap();
     for code in &codes {
         assert!(!everything.contains(code.as_str()));

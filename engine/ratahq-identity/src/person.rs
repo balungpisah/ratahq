@@ -22,10 +22,15 @@
 //! `StoredPersonRecord`, which only [`crate::register::RegisterLoader`] can reach and which
 //! is revalidated there.
 
+use std::collections::BTreeSet;
+
 use ratahq_engine::SubjectId;
 use serde::{Deserialize, Serialize};
 
-use crate::domain::{ActorRef, ParticipationEpochId, ResolutionCaseId};
+use crate::{
+    account_return::{ClosedAccess, StoppedReturn},
+    domain::{ActorRef, BindingId, ParticipationEpochId, ResolutionCaseId, ReturnId},
+};
 
 /// The permanent root's disposition. Exit or erasure never turns a canonical root into a
 /// whole-person tombstone; there is no such variant.
@@ -191,21 +196,26 @@ pub struct PersonRecord {
     pub(crate) person_epoch: u64,
     /// Protected lineage: the erroneous-merge repair, if any, that restored this record.
     pub(crate) restored_by_split: Option<ResolutionCaseId>,
-    /// The actor that recorded this person's most recent compromise. A recovery that answers
-    /// it may not be completed by that actor (no investigate-and-approve), so the fact lives
-    /// in state rather than in the bounded event journal. Absent on a compromised person only
-    /// when a stored record lacks it: see [`PersonRecord::compromise_recorder`].
+    /// Everybody who recorded a compromise of this person since control was last current. None
+    /// of them may complete a recovery or approve a return that answers it (no
+    /// investigate-and-approve), so the fact lives in state rather than in the bounded event
+    /// journal. Empty on a compromised person only when a stored record lacks it: see
+    /// [`PersonRecord::compromise_recorders`].
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub(crate) compromise_recorders: BTreeSet<ActorRef>,
+    /// The account names that this compromise quarantined and nobody decided about since. A
+    /// return restores these and no other. Like the recorders, it ends when control is current.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub(crate) compromise_held_names: BTreeSet<BindingId>,
+    /// What completed returns closed for good.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) compromise_recorded_by: Option<ActorRef>,
-}
-
-/// Who recorded a compromised person's current compromise.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum CompromiseRecorder<'a> {
-    Known(&'a ActorRef),
-    /// Nothing in state names the recorder, so no adjudicator can
-    /// be shown not to be it: recovery cannot begin until the compromise is recorded again.
-    Unknown,
+    pub(crate) closed_access: Option<ClosedAccess>,
+    /// Every return ever approved for this person. An id names one return, whatever became of it.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub(crate) returns: BTreeSet<ReturnId>,
+    /// The last return of this person that was stopped. A new one within the cooldown names it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) stopped_return: Option<StoppedReturn>,
 }
 
 /// Crate-private deserialization mirror of [`ParticipationEpochRecord`] for store rehydration.
@@ -232,7 +242,15 @@ pub(crate) struct StoredPersonRecord {
     person_epoch: u64,
     restored_by_split: Option<ResolutionCaseId>,
     #[serde(default)]
-    compromise_recorded_by: Option<ActorRef>,
+    compromise_recorders: BTreeSet<ActorRef>,
+    #[serde(default)]
+    compromise_held_names: BTreeSet<BindingId>,
+    #[serde(default)]
+    closed_access: Option<ClosedAccess>,
+    #[serde(default)]
+    returns: BTreeSet<ReturnId>,
+    #[serde(default)]
+    stopped_return: Option<StoppedReturn>,
 }
 
 impl StoredPersonRecord {
@@ -249,7 +267,11 @@ impl StoredPersonRecord {
             },
             person_epoch: self.person_epoch,
             restored_by_split: self.restored_by_split,
-            compromise_recorded_by: self.compromise_recorded_by,
+            compromise_recorders: self.compromise_recorders,
+            compromise_held_names: self.compromise_held_names,
+            closed_access: self.closed_access,
+            returns: self.returns,
+            stopped_return: self.stopped_return,
         }
     }
 }
@@ -280,13 +302,21 @@ impl PersonRecord {
         self.person_epoch
     }
 
-    /// `None` unless control is compromised.
-    pub(crate) fn compromise_recorder(&self) -> Option<CompromiseRecorder<'_>> {
-        (self.control == ControlState::Compromised).then(|| {
-            self.compromise_recorded_by
-                .as_ref()
-                .map_or(CompromiseRecorder::Unknown, CompromiseRecorder::Known)
-        })
+    /// What completed returns closed for good, if there were any.
+    pub fn closed_access(&self) -> Option<&ClosedAccess> {
+        self.closed_access.as_ref()
+    }
+
+    /// The last return of this person that was stopped.
+    pub fn stopped_return(&self) -> Option<&StoppedReturn> {
+        self.stopped_return.as_ref()
+    }
+
+    /// `None` unless control is compromised. An empty set means that nothing in state names a
+    /// recorder, so no adjudicator can be shown not to be one: neither a recovery nor a return
+    /// begins until the compromise is recorded again.
+    pub(crate) fn compromise_recorders(&self) -> Option<&BTreeSet<ActorRef>> {
+        (self.control == ControlState::Compromised).then_some(&self.compromise_recorders)
     }
 
     /// Whether the record may hold, gain or act through a relation at all: a superseded,
@@ -338,7 +368,11 @@ mod tests {
             },
             person_epoch: 3,
             restored_by_split: None,
-            compromise_recorded_by: None,
+            compromise_recorders: BTreeSet::new(),
+            compromise_held_names: BTreeSet::new(),
+            closed_access: None,
+            returns: BTreeSet::new(),
+            stopped_return: None,
         }
     }
 

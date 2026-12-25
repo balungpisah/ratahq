@@ -364,7 +364,9 @@ operator role, or one that reuses the process credential's client id or key.
   `{reason_class, created_at_unix_seconds, idempotency_key}`.
 - `GET /operator/identity/{merge,split}-proposals/{proposal_id}`. The console warns above the
   decision when a split would leave people without any sign-in (`left_without_sign_in`), would give
-  a person no account back (`not_restored`), or marks memberships as ambiguous.
+  a person no account back (`not_restored`), or marks memberships as ambiguous. It lists the
+  sign-ins a merge would leave out (`sign_ins_left_out`) and whoever came back by a return since the
+  merge that a split repairs (`returned_since_merge`).
 - `POST /operator/identity/{merge,split}-proposals/{proposal_id}/{approve,refuse}`
   `{reason_class, created_at_unix_seconds, idempotency_key, expected_payload_digest?}`.
 

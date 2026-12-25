@@ -1,0 +1,1808 @@
+//! Generated orders of merge, split, repeated split, leave, compromise, code recovery and
+//! return, joining and invitations. Whatever the order, after every step what a return closed stays closed, a decided
+//! hold stands, a disputed account name stays out, what ended stays ended, the rows load back,
+//! whoever can still sign in is not returned and can object, and nobody who signed in before is
+//! left without a way back. Nor does anybody come back whose sign-in one adjudicator alone took
+//! while the return was open. Some orders start where a longer story already happened. No clock and no random source: a failure names its seed and steps.
+
+#![allow(clippy::unwrap_used)]
+
+use std::sync::{Mutex, PoisonError};
+
+use pretty_assertions::assert_eq;
+
+use super::{super::test_support::*, *};
+use crate::{
+    account_return::{PersonCheck, RETURN_EXPIRED, ReturnContact},
+    person::PersonDisposition,
+};
+
+/// RataHQ itself in these tests; [`APP_A`] is a product.
+const CORE: &str = APP_B;
+const DAY: u64 = 24 * 60 * 60;
+
+/// An application and a provider account that signs in there.
+type SignIn = (&'static str, String);
+
+#[derive(Clone)]
+struct Merged {
+    continuing: SubjectId,
+    duplicate: SubjectId,
+    split: SplitAuthorization,
+    listed: bool,
+    repaired: bool,
+}
+
+#[derive(Clone)]
+struct World {
+    register: IdentityRegister,
+    now: u64,
+    count: u32,
+    merges: Vec<Merged>,
+    accounts: BTreeSet<String>,
+    /// Who was reached through which sign-in, by this test's own observation.
+    signed: BTreeMap<SubjectId, BTreeSet<SignIn>>,
+    /// The memberships somebody signed in to, by the same observation.
+    used: BTreeSet<MembershipId>,
+    /// Which membership came to hold the account of which other one: by a merge, whatever
+    /// became of it, by a split, or by joining again.
+    carried: Vec<(MembershipId, MembershipId)>,
+    /// Memberships an ambiguous split left suspended.
+    doubtful: BTreeSet<MembershipId>,
+    /// What a completed return closed for whom.
+    closed: BTreeMap<SubjectId, BTreeSet<SignIn>>,
+    /// Memberships policy holds, and nobody lifted it.
+    held: BTreeSet<MembershipId>,
+    ended: BTreeSet<MembershipId>,
+    /// Account names an adjudicator quarantined on their own.
+    disputed: BTreeSet<BindingKey>,
+    /// Account names that worked when a compromise was recorded, which nobody disputed.
+    due: BTreeMap<SubjectId, BTreeSet<BindingId>>,
+    /// Which adjudicators alone took a sign-in away.
+    taken: BTreeMap<BindingId, BTreeSet<ActorRef>>,
+    /// Whose open return lost, since its approval, a sign-in that way.
+    spoiled: BTreeSet<SubjectId>,
+    /// Memberships an adjudicator alone superseded.
+    cut: BTreeSet<MembershipId>,
+    /// Whom a completed return gave which provider account.
+    owners: BTreeMap<String, SubjectId>,
+    codes: BTreeMap<SubjectId, Vec<String>>,
+    asked: BTreeMap<SubjectId, (String, ReturnId, BTreeSet<MembershipId>)>,
+    trace: Vec<String>,
+}
+
+/// Tells the steps of an order where the register itself, not a check here, fails.
+struct Steps(Vec<String>);
+
+impl Drop for Steps {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            println!("{:#?}", self.0);
+        }
+    }
+}
+
+/// A small fixed generator (SplitMix64).
+struct Dice(u64);
+
+impl Dice {
+    fn below(&mut self, limit: usize) -> usize {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        ((z ^ (z >> 31)) % limit as u64) as usize
+    }
+
+    fn pick<T: Clone>(&mut self, from: &[T]) -> Option<T> {
+        (!from.is_empty()).then(|| from[self.below(from.len())].clone())
+    }
+
+    fn one_in(&mut self, n: usize) -> bool {
+        self.below(n) == 0
+    }
+}
+
+/// Never records a compromise here, so this one may always approve.
+fn approver() -> RoleCapability {
+    RoleCapability::of_approved_return(ActorRef::new("adjudicator-fourth").unwrap())
+}
+
+/// A login of `at` at `now`. Its token is made and verified once, with the test keys; the later
+/// ones are that login at another time.
+fn login(register: &IdentityRegister, at: &SignIn, now: u64) -> VerifiedProviderLogin {
+    static VERIFIED: Mutex<BTreeMap<SignIn, VerifiedProviderLogin>> = Mutex::new(BTreeMap::new());
+    let mut verified = VERIFIED.lock().unwrap_or_else(PoisonError::into_inner);
+    let first = verified.entry(at.clone()).or_insert_with(|| {
+        if at.0 == CORE {
+            core_login(register, CORE, &at.1)
+        } else {
+            fresh_login(register, at.0, &at.1)
+        }
+    });
+    VerifiedProviderLogin {
+        application: first.application.clone(),
+        sign_in_route: first.sign_in_route.clone(),
+        key_set_version: first.key_set_version,
+        principal: first.principal.clone(),
+        authenticated_at: now - 10,
+        auth_time_present: true,
+        verified_at: now,
+    }
+}
+
+impl World {
+    fn new() -> Self {
+        let mut register = register();
+        with_core_and_application_route(&mut register, CORE);
+        with_route(&mut register, APP_A);
+        let mut codes_of = BTreeMap::new();
+        // Alice has a RataHQ account and a product, alias only a product.
+        let first = core_login(&register, CORE, "alice");
+        sign_up(&mut register, "alice", first);
+        let (product, _) = register
+            .join_existing("alice", APP_A, "user-alice")
+            .unwrap();
+        let_in_by_invitation(&mut register, &product, APP_A, "alice");
+        login_settled(&mut register, "alias", "alias");
+        for (seed, who, app) in [(3, "alice", CORE), (5, "alias", APP_A)] {
+            let at = (app, who.to_owned());
+            let cap = register
+                .login_session_capability(login(&register, &at, tokens::NOW), tokens::NOW)
+                .unwrap();
+            let cap = register
+                .step_up(
+                    cap,
+                    login(&register, &at, tokens::NOW),
+                    StepUpAction::RecoveryCodes,
+                    STEP_UP_STARTED,
+                    tokens::NOW,
+                )
+                .unwrap();
+            let material = codes(seed);
+            register
+                .enroll_recovery_codes(&cap, &material, tokens::NOW)
+                .unwrap();
+            codes_of.insert(subject(who), material.expose_once());
+        }
+        let mut world = Self {
+            register: register.register,
+            now: tokens::NOW,
+            count: 0,
+            merges: Vec::new(),
+            accounts: ["alice", "alias"].map(str::to_owned).into(),
+            signed: BTreeMap::new(),
+            used: BTreeSet::new(),
+            carried: Vec::new(),
+            doubtful: BTreeSet::new(),
+            closed: BTreeMap::new(),
+            held: BTreeSet::new(),
+            ended: BTreeSet::new(),
+            disputed: BTreeSet::new(),
+            due: BTreeMap::new(),
+            taken: BTreeMap::new(),
+            spoiled: BTreeSet::new(),
+            cut: BTreeSet::new(),
+            owners: BTreeMap::new(),
+            codes: codes_of,
+            asked: BTreeMap::new(),
+            trace: Vec::new(),
+        };
+        world.observe();
+        world
+    }
+
+    /// Where the orders start: at the beginning, or where a rule about a return comes into play.
+    fn starts() -> Vec<Self> {
+        let plain = Self::new();
+        let alice = subject("alice");
+        let mut starts = vec![plain.clone()];
+        let mut from = |story: &dyn Fn(&mut Self)| {
+            let mut world = plain.clone();
+            story(&mut world);
+            world.check();
+            starts.push(world);
+        };
+        // Alice came back.
+        from(&|world| world.returned(&alice));
+        // And then whoever has her old provider account signed up with it and was merged in.
+        from(&|world| {
+            world.returned(&alice);
+            let old = (CORE, "alice".to_owned());
+            assert_eq!(world.sign_up_with(&mut Dice(0), &[old]), Ok("sign-up"));
+            world.observe();
+            let others: Vec<_> = world
+                .canonical()
+                .into_iter()
+                .filter(|who| *who != subject("alias"))
+                .collect();
+            let whole = &mut Dice(0);
+            world
+                .merge_with(whole, &others, alice.clone(), false)
+                .unwrap();
+        });
+        // Alice was merged into alias, who came back with an account of hers. Later that merge
+        // is repaired.
+        for repaired in [false, true] {
+            from(&|world| {
+                let people = world.canonical();
+                let whole = &mut Dice(4);
+                world
+                    .merge_with(whole, &people, subject("alias"), false)
+                    .unwrap();
+                world.returned(&subject("alias"));
+                if repaired {
+                    world.check();
+                    world.repair(0).unwrap();
+                }
+            });
+        }
+        // The product suspended alice, an adjudicator quarantined her name there, and then she
+        // lost her account to somebody.
+        from(&|world| {
+            let product = world.product_of(&alice);
+            world
+                .register
+                .transition_membership(&policy(), &product, MembershipTransition::Suspend, "x")
+                .unwrap();
+            world.held.insert(product);
+            let name = world.names_of(&alice).remove(0);
+            world
+                .dispute(&other_adjudicator(), name, BindingTransition::Quarantine)
+                .unwrap();
+            world.compromise(&adjudicator(), &alice).unwrap();
+        });
+        // Alice has only the sign-in of the product left, and may be leaving that too. Somebody
+        // asked for her account.
+        for leaving in [false, true] {
+            from(&|world| {
+                let at = (CORE, "alice".to_owned());
+                let cap = world.stepped(&at, StepUpAction::Unlink).unwrap();
+                let binding = cap.binding().unwrap().clone();
+                world.register.unlink_binding(&cap, &binding).unwrap();
+                if leaving {
+                    world.leave(&(APP_A, "alice".to_owned()), &alice).unwrap();
+                }
+                world.approve(&alice, true, false).unwrap();
+            });
+        }
+        // Alice came back, and the leave a thief began is still open.
+        from(&|world| {
+            let at = (APP_A, "alice".to_owned());
+            world.leave(&at, &alice).unwrap();
+            world.returned(&alice);
+        });
+        // The account alias had signed in to at the product went to somebody without one by a
+        // merge, and it is suspended there since that was repaired without saying whose it is.
+        from(&|world| {
+            // No merge moves a sign-in that is quarantined.
+            let alias = subject("alias");
+            world.take_all(&adjudicator(), &alias);
+            let at = (CORE, "newcomer".to_owned());
+            world.accounts.insert(at.1.clone());
+            assert_eq!(world.sign_up_with(&mut Dice(0), &[at]), Ok("sign-up"));
+            world.observe();
+            let others: Vec<_> = world
+                .canonical()
+                .into_iter()
+                .filter(|who| *who != alice)
+                .collect();
+            let newcomer = others.iter().find(|who| **who != subject("alias")).unwrap();
+            let whole = &mut Dice(0);
+            world
+                .merge_with(whole, &others, newcomer.clone(), false)
+                .unwrap();
+            for to in world.merges[0].split.assignments.values_mut() {
+                *to = SplitAssignment::Ambiguous;
+            }
+            world.check();
+            world.repair(0).unwrap();
+            assert_eq!(world.doubtful.len(), 1);
+        });
+        // Alice is leaving the product.
+        from(&|world| {
+            let at = (APP_A, "alice".to_owned());
+            world.leave(&at, &alice).unwrap();
+        });
+        starts
+    }
+
+    fn take_all(&mut self, by: &RoleCapability, who: &SubjectId) {
+        let sign_ins: Vec<_> = self
+            .register
+            .memberships_of(who)
+            .flat_map(|row| self.register.provider_bindings_of(&row.membership_id))
+            .cloned()
+            .collect();
+        for row in sign_ins {
+            self.dispute(by, row, BindingTransition::Quarantine)
+                .unwrap();
+        }
+    }
+
+    fn returned(&mut self, who: &SubjectId) {
+        self.compromise(&adjudicator(), who).unwrap();
+        self.approve(who, true, true).unwrap();
+        self.now += 4 * DAY;
+        assert_eq!(self.complete(who), Ok("returned"));
+    }
+
+    fn product_of(&self, who: &SubjectId) -> MembershipId {
+        self.register
+            .memberships_of(who)
+            .find(|row| row.application == application(APP_A))
+            .unwrap()
+            .membership_id
+            .clone()
+    }
+
+    fn fresh(&mut self, what: &str) -> String {
+        self.count += 1;
+        format!("{what}-{}", self.count)
+    }
+
+    fn sign_ins(&self) -> Vec<SignIn> {
+        self.accounts
+            .iter()
+            .flat_map(|sub| [CORE, APP_A].map(|app| (app, sub.clone())))
+            .collect()
+    }
+
+    fn session(&self, at: &SignIn) -> Option<SubjectCapability> {
+        self.register
+            .login_session_capability(login(&self.register, at, self.now), self.now)
+            .ok()
+    }
+
+    fn stepped(
+        &self,
+        at: &SignIn,
+        action: StepUpAction,
+    ) -> Result<SubjectCapability, IdentityError> {
+        let session = self
+            .register
+            .login_session_capability(login(&self.register, at, self.now), self.now)?;
+        self.register.step_up(
+            session,
+            login(&self.register, at, self.now),
+            action,
+            self.now - 60,
+            self.now,
+        )
+    }
+
+    fn sessions(&self) -> Vec<(SignIn, SubjectId, SubjectSessionClass)> {
+        self.sign_ins()
+            .into_iter()
+            .filter_map(|at| {
+                let cap = self.session(&at)?;
+                Some((at, cap.subject.clone(), cap.class()))
+            })
+            .collect()
+    }
+
+    fn canonical(&self) -> Vec<SubjectId> {
+        self.signed
+            .keys()
+            .filter(|who| {
+                self.register.person(who).unwrap().disposition() == &PersonDisposition::Canonical
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// `who` and everybody a standing merge put into them.
+    fn people(&self, who: &SubjectId) -> BTreeSet<SubjectId> {
+        let mut all = BTreeSet::from([who.clone()]);
+        loop {
+            let more: Vec<_> = self
+                .merges
+                .iter()
+                .filter(|merge| !merge.repaired && all.contains(&merge.continuing))
+                .map(|merge| merge.duplicate.clone())
+                .filter(|who| !all.contains(who))
+                .collect();
+            if more.is_empty() {
+                return all;
+            }
+            all.extend(more);
+        }
+    }
+
+    fn observe(&mut self) -> Vec<(SignIn, SubjectId, SubjectSessionClass)> {
+        let sessions = self.sessions();
+        for (at, who, _) in &sessions {
+            self.signed
+                .entry(who.clone())
+                .or_default()
+                .insert(at.clone());
+            let on = self.session(at).unwrap().membership().unwrap().clone();
+            self.used.insert(on);
+        }
+        for (id, row) in self.register.memberships.sorted_iter() {
+            if !row.state.is_pair_reserving() {
+                self.ended.insert(id.clone());
+            }
+        }
+        sessions
+    }
+
+    /// One command of a random kind. Refused is fine: the register proves that a refusal
+    /// changed nothing.
+    fn step(&mut self, dice: &mut Dice) -> Result<&'static str, IdentityError> {
+        let people = self.canonical();
+        // Whoever waits for something comes up more often.
+        let waiting: Vec<_> = people
+            .iter()
+            .filter(|who| self.register.person(who).unwrap().control != ControlState::Controlled)
+            .cloned()
+            .collect();
+        let of = if waiting.is_empty() || dice.one_in(3) {
+            &people
+        } else {
+            &waiting
+        };
+        let Some(who) = dice.pick(of) else {
+            return Ok("nothing");
+        };
+        if dice.one_in(2)
+            && let done = self.follow_up(dice, &people)?
+            && done != "nothing"
+        {
+            return Ok(done);
+        }
+        let recorder = if dice.one_in(2) {
+            adjudicator()
+        } else {
+            other_adjudicator()
+        };
+        let sessions = self.sessions();
+        let sign_ins: Vec<_> = sessions.iter().map(|(at, ..)| at.clone()).collect();
+        let now = self.now;
+        match dice.below(24) {
+            0 | 1 => self.merge(dice, &people, who),
+            2 | 3 => self.split(dice),
+            4 => {
+                let Some((at, holder, _)) = dice.pick(&sessions) else {
+                    return Ok("nothing");
+                };
+                self.leave(&at, &holder)
+            }
+            5 => {
+                let Some(at) = dice.pick(&sign_ins) else {
+                    return Ok("nothing");
+                };
+                self.trace.push(format!("finish leave {at:?}"));
+                let cap = self.stepped(&at, StepUpAction::Leave)?;
+                let membership = cap.membership().unwrap().clone();
+                self.register.close_departure(&cap, &membership)?;
+                Ok("finished leave")
+            }
+            6 => self.compromise(&recorder, &who),
+            8 => {
+                let owner = dice.pick(&self.codes.keys().cloned().collect::<Vec<_>>());
+                let Some(code) = owner.and_then(|who| self.codes.get_mut(&who)?.pop()) else {
+                    return Ok("nothing");
+                };
+                self.trace.push("begin recovery with a code".to_owned());
+                self.register.begin_recovery_with_code(&code, now)?;
+                Ok("code")
+            }
+            7 | 9 => {
+                self.trace.push(format!("complete recovery {who:?}"));
+                self.register.complete_recovery(&approver(), &who, now)?;
+                self.due.remove(&who);
+                Ok("recovery")
+            }
+            10 | 16 => {
+                let (lift, told) = (dice.one_in(2), !dice.one_in(3));
+                self.approve(&who, lift, told)
+            }
+            11 | 17 => self.complete(&who),
+            12 => {
+                self.trace.push(format!("stop return {who:?}"));
+                let Some((_, id, _)) = self.asked.get(&who).cloned() else {
+                    return Ok("nothing");
+                };
+                self.register
+                    .stop_return(&recorder, &who, &id, "objected", now)?;
+                Ok("stopped return")
+            }
+            13 => {
+                let Some((at, ..)) = sessions
+                    .iter()
+                    .filter(|(_, _, class)| *class == SubjectSessionClass::Ordinary)
+                    .nth(dice.below(3))
+                else {
+                    return Ok("nothing");
+                };
+                self.trace.push(format!("unlink {at:?}"));
+                let cap = self.stepped(at, StepUpAction::Unlink)?;
+                let binding = cap.binding().unwrap().clone();
+                self.register.unlink_binding(&cap, &binding)?;
+                Ok("unlinked")
+            }
+            14 => self.hold(dice, &who),
+            15 | 18 => self.take(dice, &recorder, &who),
+            19 => self.restore(dice, &recorder, &who),
+            20 => self.supersede(dice, &recorder, &who),
+            21 => self.join(&who),
+            22 => self.invite(dice, &who),
+            _ => {
+                // A leave the returned person decides about, or somebody who signs up with an
+                // account that opens nothing any more.
+                let done = self.decide_leave(dice, &who)?;
+                if done != "nothing" {
+                    return Ok(done);
+                }
+                self.sign_up(dice, &sign_ins)
+            }
+        }
+    }
+
+    /// What somebody would do next, so that the long orders come up too: a return is asked for
+    /// and completed, what it closed is used to sign up, and that person is merged in or a
+    /// merge from before is split.
+    fn follow_up(
+        &mut self,
+        dice: &mut Dice,
+        people: &[SubjectId],
+    ) -> Result<&'static str, IdentityError> {
+        let control = |who: &SubjectId| self.register.person(who).unwrap().control;
+        let compromised: Vec<_> = people
+            .iter()
+            .filter(|who| control(who) == ControlState::Compromised)
+            .cloned()
+            .collect();
+        let back: Vec<_> = people
+            .iter()
+            .filter(|who| self.closed.contains_key(who) && control(who).is_current())
+            .cloned()
+            .collect();
+        let leaving: Vec<_> = people
+            .iter()
+            .filter(|who| {
+                self.register
+                    .memberships_of(who)
+                    .any(|row| row.state == MembershipState::Leaving)
+            })
+            .cloned()
+            .collect();
+        let with_quarantined: Vec<_> = people
+            .iter()
+            .filter(|who| {
+                self.register
+                    .memberships_of(who)
+                    .flat_map(|row| self.register.provider_bindings_of(&row.membership_id))
+                    .any(|row| row.state == BindingState::Quarantined)
+            })
+            .cloned()
+            .collect();
+        // Whose account at the product nobody used, or who has none.
+        let not_there: Vec<_> = people
+            .iter()
+            .filter(|who| {
+                self.register
+                    .pair_reserving_membership(who, &application(APP_A))
+                    .is_none_or(|held| !self.was_used(&held.membership_id))
+            })
+            .cloned()
+            .collect();
+        let asking: Vec<_> = self.asked.keys().cloned().collect();
+        match dice.below(12) {
+            11 => {
+                let Some(who) = dice.pick(&not_there) else {
+                    return Ok("nothing");
+                };
+                match self.join(&who)? {
+                    "nothing" => self.invite(dice, &who),
+                    done => Ok(done),
+                }
+            }
+            10 => {
+                let Some(who) = dice.pick(&with_quarantined) else {
+                    return Ok("nothing");
+                };
+                self.restore(dice, &adjudicator(), &who)
+            }
+            9 => self.reactivate_doubtful(dice),
+            4 => {
+                let Some(who) = dice.pick(&leaving) else {
+                    return Ok("nothing");
+                };
+                if control(&who).is_current() && !self.closed.contains_key(&who) {
+                    return self.compromise(&adjudicator(), &who);
+                }
+                self.decide_leave(dice, &who)
+            }
+            5 => {
+                let Some(who) = dice.pick(&asking) else {
+                    return Ok("nothing");
+                };
+                self.object(&who)
+            }
+            6 => {
+                let Some(who) = dice.pick(&asking) else {
+                    return Ok("nothing");
+                };
+                self.expire(&who)
+            }
+            7 => {
+                let Some(who) = dice.pick(&asking) else {
+                    return Ok("nothing");
+                };
+                self.tell(&who)
+            }
+            8 => {
+                let Some(who) = dice.pick(&asking) else {
+                    return Ok("nothing");
+                };
+                if dice.one_in(2) {
+                    self.take(dice, &other_adjudicator(), &who)
+                } else {
+                    self.supersede(dice, &other_adjudicator(), &who)
+                }
+            }
+            0 => {
+                let Some(who) = dice.pick(&compromised) else {
+                    return Ok("nothing");
+                };
+                let lift = dice.one_in(2);
+                self.approve(&who, lift, true)
+            }
+            1 => {
+                let Some(who) = dice.pick(&self.asked.keys().cloned().collect::<Vec<_>>()) else {
+                    return Ok("nothing");
+                };
+                self.now += 4 * DAY;
+                self.complete(&who)
+            }
+            2 => {
+                let closed: Vec<_> = self.closed.values().flatten().cloned().collect();
+                let working: Vec<_> = self.sessions().into_iter().map(|(at, ..)| at).collect();
+                let idle = closed.into_iter().filter(|at| !working.contains(at));
+                self.sign_up_with(dice, &idle.collect::<Vec<_>>())
+            }
+            _ => {
+                let Some(who) = dice.pick(&back) else {
+                    return Ok("nothing");
+                };
+                if dice.one_in(2) {
+                    self.split(dice)
+                } else {
+                    self.merge(dice, people, who)
+                }
+            }
+        }
+    }
+
+    fn leave(&mut self, at: &SignIn, who: &SubjectId) -> Result<&'static str, IdentityError> {
+        self.trace.push(format!("leave {at:?} {who:?}"));
+        let cap = self.stepped(at, StepUpAction::Leave)?;
+        self.register.leave_application_with_id(
+            &cap,
+            who,
+            &application(at.0),
+            DepartureId::for_test([self.count as u8 + 1; 32]),
+        )?;
+        self.count += 1;
+        Ok("leave")
+    }
+
+    fn compromise(
+        &mut self,
+        recorder: &RoleCapability,
+        who: &SubjectId,
+    ) -> Result<&'static str, IdentityError> {
+        self.trace.push(format!("compromise {who:?}"));
+        let names: BTreeSet<_> = self
+            .names_of(who)
+            .into_iter()
+            .filter(|name| name.state == BindingState::Active)
+            .map(|name| name.binding_id)
+            .collect();
+        self.register
+            .record_compromise(recorder, who, "account-takeover")?;
+        self.due.entry(who.clone()).or_default().extend(names);
+        self.asked.remove(who);
+        Ok("compromise")
+    }
+
+    fn names_of(&self, who: &SubjectId) -> Vec<BindingRecord> {
+        self.register
+            .memberships_of(who)
+            .flat_map(|row| self.register.live_bindings_of(&row.membership_id))
+            .filter_map(|id| self.register.binding(&id).cloned())
+            .filter(is_account_name)
+            .collect()
+    }
+
+    /// One adjudicator alone quarantines an account name, or takes a provider sign-in away.
+    fn take(
+        &mut self,
+        dice: &mut Dice,
+        by: &RoleCapability,
+        who: &SubjectId,
+    ) -> Result<&'static str, IdentityError> {
+        let live: Vec<_> = if dice.one_in(2) {
+            self.names_of(who)
+        } else {
+            self.register
+                .memberships_of(who)
+                .flat_map(|row| self.register.provider_bindings_of(&row.membership_id))
+                .cloned()
+                .collect()
+        };
+        let live: Vec<_> = live
+            .into_iter()
+            .filter(|row| row.state == BindingState::Active)
+            .collect();
+        let Some(row) = dice.pick(&live) else {
+            return Ok("nothing");
+        };
+        // Not always for good: a quarantined one may be restored.
+        let how = [
+            BindingTransition::Quarantine,
+            BindingTransition::Quarantine,
+            BindingTransition::Revoke,
+            BindingTransition::Transfer,
+        ][dice.below(4)];
+        if is_account_name(&row) {
+            return self.dispute(by, row, BindingTransition::Quarantine);
+        }
+        self.dispute(by, row, how)
+    }
+
+    /// An adjudicator gives back a sign-in that is quarantined.
+    fn restore(
+        &mut self,
+        dice: &mut Dice,
+        by: &RoleCapability,
+        who: &SubjectId,
+    ) -> Result<&'static str, IdentityError> {
+        let quarantined: Vec<_> = self
+            .register
+            .memberships_of(who)
+            .flat_map(|row| self.register.provider_bindings_of(&row.membership_id))
+            .filter(|row| row.state == BindingState::Quarantined)
+            .cloned()
+            .collect();
+        let Some(row) = dice.pick(&quarantined) else {
+            return Ok("nothing");
+        };
+        self.trace.push(format!("restore {:?}", row.key));
+        self.register.transition_binding(
+            by,
+            &row.binding_id,
+            BindingTransition::Restore,
+            "settled",
+        )?;
+        self.taken.remove(&row.binding_id);
+        Ok("restored sign-in")
+    }
+
+    fn dispute(
+        &mut self,
+        by: &RoleCapability,
+        row: BindingRecord,
+        how: BindingTransition,
+    ) -> Result<&'static str, IdentityError> {
+        self.trace.push(format!("{} {:?}", how.as_token(), row.key));
+        self.register
+            .transition_binding(by, &row.binding_id, how, "disputed")?;
+        if is_account_name(&row) {
+            self.disputed.insert(row.key);
+            return Ok("disputed name");
+        }
+        let who = self.holder(&row.membership_id);
+        Ok(if self.took(by, &who, [row.binding_id]) {
+            "took a sign-in away during a return"
+        } else {
+            "took a sign-in away"
+        })
+    }
+
+    /// One adjudicator alone ends a membership, and its sign-ins with it.
+    fn supersede(
+        &mut self,
+        dice: &mut Dice,
+        by: &RoleCapability,
+        who: &SubjectId,
+    ) -> Result<&'static str, IdentityError> {
+        let live: Vec<_> = self
+            .register
+            .memberships_of(who)
+            .filter(|row| row.state.is_pair_reserving())
+            .map(|row| row.membership_id.clone())
+            .collect();
+        let Some(id) = dice.pick(&live) else {
+            return Ok("nothing");
+        };
+        self.trace.push(format!("supersede {id:?} of {who:?}"));
+        self.register.transition_membership(
+            by,
+            &id,
+            MembershipTransition::Supersede,
+            "disputed",
+        )?;
+        let sign_ins: Vec<_> = self
+            .register
+            .provider_bindings_of(&id)
+            .map(|row| row.binding_id.clone())
+            .collect();
+        self.cut.insert(id);
+        Ok(if self.took(by, who, sign_ins) {
+            "superseded during a return"
+        } else {
+            "superseded"
+        })
+    }
+
+    fn holder(&self, membership: &MembershipId) -> SubjectId {
+        self.register
+            .membership(membership)
+            .unwrap()
+            .subject
+            .clone()
+    }
+
+    /// Answers whether that spoiled an open return, which nobody completes any more.
+    fn took(
+        &mut self,
+        by: &RoleCapability,
+        who: &SubjectId,
+        sign_ins: impl IntoIterator<Item = BindingId>,
+    ) -> bool {
+        let mut any = false;
+        for sign_in in sign_ins {
+            any = true;
+            let takers = self.taken.entry(sign_in).or_default();
+            takers.insert(by.actor().actor_ref);
+        }
+        let Some(open) = self.register.open_return(who).filter(|_| any) else {
+            return false;
+        };
+        let id = open.return_id.clone();
+        self.spoiled.insert(who.clone());
+        let mut later = self.clone();
+        // The notice may be recorded already.
+        let _ = later
+            .register
+            .record_return_notice(&adjudicator(), who, &id, later.now);
+        later.now += 4 * DAY;
+        later.refuses_completion(who);
+        true
+    }
+
+    /// The returned person decides about a leave that is still open.
+    fn decide_leave(
+        &mut self,
+        dice: &mut Dice,
+        who: &SubjectId,
+    ) -> Result<&'static str, IdentityError> {
+        let open: Vec<_> = self
+            .register
+            .memberships_of(who)
+            .filter(|row| row.state == MembershipState::Leaving)
+            .map(|row| row.membership_id.clone())
+            .collect();
+        let own = self
+            .sessions()
+            .into_iter()
+            .find(|(at, of, _)| of == who && at.0 == CORE);
+        let (Some(membership), Some((at, ..))) = (dice.pick(&open), own) else {
+            return Ok("nothing");
+        };
+        let decision = [LeaveDecision::Finish, LeaveDecision::Cancel][dice.below(2)];
+        self.trace
+            .push(format!("decide {membership:?} {decision:?}"));
+        let cap = self.stepped(&at, StepUpAction::Leave)?;
+        self.register
+            .decide_open_leave(&cap, &membership, decision)?;
+        Ok("decided leave")
+    }
+
+    /// Whoever still signs in objects to the return.
+    fn object(&mut self, who: &SubjectId) -> Result<&'static str, IdentityError> {
+        let Some((at, ..)) = self.sessions().into_iter().find(|(_, of, _)| of == who) else {
+            return Ok("nothing");
+        };
+        self.trace.push(format!("{at:?} objects for {who:?}"));
+        let cap = self.session(&at).unwrap();
+        self.register.contest_recovery(&cap, self.now)?;
+        self.refuses_completion(who);
+        self.asked.remove(who);
+        Ok("objected")
+    }
+
+    /// Nobody comes for the approved return in time.
+    fn expire(&mut self, who: &SubjectId) -> Result<&'static str, IdentityError> {
+        self.now += 40 * DAY;
+        let state = self.register.return_status(who, self.now);
+        if state.is_none_or(|status| status.state != ReturnState::Expired) {
+            return Ok("nothing");
+        }
+        self.trace.push(format!("the return of {who:?} expires"));
+        self.refuses_completion(who);
+        let id = self.asked[who].1.clone();
+        self.register
+            .stop_return(&adjudicator(), who, &id, RETURN_EXPIRED, self.now)?;
+        self.refuses_completion(who);
+        self.asked.remove(who);
+        Ok("expired return")
+    }
+
+    /// The notice that was not recorded at the approval. Without it time alone opens nothing.
+    fn tell(&mut self, who: &SubjectId) -> Result<&'static str, IdentityError> {
+        let id = self.asked[who].1.clone();
+        let state = self.register.return_status(who, self.now);
+        if state.is_none_or(|status| status.state != ReturnState::NoticeDue) {
+            return Ok("nothing");
+        }
+        self.trace.push(format!("tell {who:?} late"));
+        self.refuses_completion(who);
+        self.register
+            .record_return_notice(&adjudicator(), who, &id, self.now)?;
+        self.refuses_completion(who);
+        Ok("late notice")
+    }
+
+    fn refuses_completion(&self, who: &SubjectId) {
+        let login = login(&self.register, &(CORE, self.asked[who].0.clone()), self.now);
+        assert!(
+            self.register
+                .clone()
+                .complete_return(login, self.now)
+                .is_err(),
+            "{who:?} comes back: {:#?}",
+            self.trace
+        );
+    }
+
+    fn sign_up(
+        &mut self,
+        dice: &mut Dice,
+        working: &[SignIn],
+    ) -> Result<&'static str, IdentityError> {
+        let idle: Vec<_> = self
+            .sign_ins()
+            .into_iter()
+            .filter(|at| !working.contains(at))
+            .collect();
+        self.sign_up_with(dice, &idle)
+    }
+
+    fn sign_up_with(
+        &mut self,
+        dice: &mut Dice,
+        idle: &[SignIn],
+    ) -> Result<&'static str, IdentityError> {
+        let Some(at) = dice.pick(idle).filter(|_| self.signed.len() < 6) else {
+            return Ok("nothing");
+        };
+        let name = self.fresh("person");
+        self.trace.push(format!("{name} signs up with {at:?}"));
+        self.owners.remove(&at.1);
+        let who = subject(&name);
+        let login = login(&self.register, &at, self.now);
+        let record = self.register.create_or_bind_from_login(
+            login,
+            self.now,
+            CreationRoute::Oauth,
+            CeremonyBranch::CreateProvisionalPerson {
+                subject: who.clone(),
+                participation_epoch: epoch(&format!("epoch-{name}")),
+            },
+        )?;
+        self.register
+            .activate_participation_epoch(&policy(), &who)?;
+        self.register
+            .canonicalize_person(&adjudicator(), &who, "duplicate-review-complete")?;
+        self.register.transition_membership(
+            &controller(),
+            &record.membership.unwrap(),
+            MembershipTransition::Activate,
+            "epoch-activated",
+        )?;
+        Ok("sign-up")
+    }
+
+    fn merge(
+        &mut self,
+        dice: &mut Dice,
+        people: &[SubjectId],
+        continuing: SubjectId,
+    ) -> Result<&'static str, IdentityError> {
+        self.merge_with(dice, people, continuing, true)
+    }
+
+    /// With `doubts` it leaves some sign-ins behind and some memberships ambiguous.
+    fn merge_with(
+        &mut self,
+        dice: &mut Dice,
+        people: &[SubjectId],
+        continuing: SubjectId,
+        doubts: bool,
+    ) -> Result<&'static str, IdentityError> {
+        let others: Vec<_> = people
+            .iter()
+            .filter(|who| **who != continuing)
+            .cloned()
+            .collect();
+        let Some(duplicate) = dice.pick(&others) else {
+            return Err(IdentityError::UnknownSubject {
+                subject: "nobody".to_owned(),
+            });
+        };
+        self.trace
+            .push(format!("merge {duplicate:?} into {continuing:?}"));
+        let rebind = self
+            .register
+            .memberships_of(&duplicate)
+            .flat_map(|held| self.register.provider_bindings_of(&held.membership_id))
+            .filter(|row| row.state == BindingState::Active && !(doubts && dice.one_in(4)))
+            .map(|row| row.binding_id.clone())
+            .collect();
+        let name = self.fresh("merge");
+        self.register.open_resolution_case(
+            &adjudicator(),
+            &duplicate,
+            case(&name),
+            DuplicateRiskDecision::SuspectedDuplicate,
+            "review",
+        )?;
+        let merge = MergeAuthorization {
+            case: case(&name),
+            continuing: continuing.clone(),
+            duplicate: duplicate.clone(),
+            rebind,
+        };
+        let left_out = self.register.sign_ins_left_out(&merge);
+        let record = self.register.merge_persons(&adjudicator(), merge)?;
+        for binding in left_out {
+            assert!(self.register.binding(&binding).unwrap().state != BindingState::Active);
+        }
+        self.carried
+            .extend(record.memberships.iter().filter_map(|row| {
+                let to = indexes::merge_target(&row.outcome)?;
+                Some((row.origin_membership.clone(), to.clone()))
+            }));
+        let assignments = record
+            .memberships
+            .into_iter()
+            .map(|row| {
+                let subject = row.origin_subject;
+                let to = match row.outcome {
+                    _ if doubts && dice.one_in(8) => SplitAssignment::Ambiguous,
+                    MergeMembershipOutcome::RemainedCurrent => {
+                        SplitAssignment::RemainsWith { subject }
+                    }
+                    _ => SplitAssignment::AssignTo { subject },
+                };
+                (row.origin_membership, to)
+            })
+            .collect();
+        self.merges.push(Merged {
+            continuing,
+            duplicate,
+            split: SplitAuthorization {
+                case: case(&format!("split-{name}")),
+                merge_case: record.case,
+                assignments,
+            },
+            listed: false,
+            repaired: false,
+        });
+        Ok("merge")
+    }
+
+    fn split(&mut self, dice: &mut Dice) -> Result<&'static str, IdentityError> {
+        let standing: Vec<_> = (0..self.merges.len())
+            .filter(|at| !self.merges[*at].repaired)
+            .collect();
+        let Some(at) = dice.pick(&standing) else {
+            return Ok("nothing");
+        };
+        let merge = self.merges[at].clone();
+        if !merge.listed && dice.one_in(3) {
+            self.trace
+                .push(format!("listed split {:?}", merge.split.case));
+            self.register.settle_listed_split(
+                &policy(),
+                &merge.split.merge_case,
+                self.now,
+                &BTreeMap::new(),
+                &ListedLeaves::default(),
+            )?;
+            self.merges[at].listed = true;
+            return Ok("listed split");
+        }
+        self.repair(at)
+    }
+
+    fn repair(&mut self, at: usize) -> Result<&'static str, IdentityError> {
+        let merge = self.merges[at].clone();
+        self.trace.push(format!("split {:?}", merge.split.case));
+        // What a return gave stays theirs, unless the split leaves open whose something is. Only
+        // whoever it separates has no sign-in afterwards, or who was leaving that account.
+        let separated = self.people(&merge.duplicate);
+        let decided = !merge
+            .split
+            .assignments
+            .values()
+            .any(|to| *to == SplitAssignment::Ambiguous);
+        let given: Vec<_> = self
+            .owners
+            .iter()
+            .map(|(sub, owner)| ((CORE, sub.clone()), owner.clone()))
+            .filter(|(at, owner)| {
+                let ordinary =
+                    |cap: SubjectCapability| cap.class() == SubjectSessionClass::Ordinary;
+                decided && !separated.contains(owner) && self.session(at).is_some_and(ordinary)
+            })
+            .collect();
+        let origins: Vec<_> = merge.split.assignments.keys().cloned().collect();
+        let known: BTreeSet<_> = self
+            .register
+            .memberships
+            .sorted_iter()
+            .map(|(id, _)| id.clone())
+            .collect();
+        self.register.split_merge_at(
+            &adjudicator(),
+            merge.split,
+            self.now,
+            merge.listed.then(SplitDepartureEvidence::default).as_ref(),
+            &BTreeMap::new(),
+        )?;
+        self.merges[at].repaired = true;
+        for origin in origins {
+            // What the merge opened for it. An account that was there already stays its holder's.
+            let successor = &self.register.membership(&origin).unwrap().successor;
+            let targets: Vec<_> = successor.iter().cloned().collect();
+            for (id, row) in self.register.memberships.sorted_iter() {
+                let was = self.register.membership(&origin).unwrap();
+                if !known.contains(id)
+                    && row.subject == was.subject
+                    && row.application == was.application
+                {
+                    self.carried.push((origin.clone(), id.clone()));
+                    self.carried
+                        .extend(targets.iter().map(|from| (from.clone(), id.clone())));
+                }
+                if targets.contains(id) && row.state == MembershipState::Suspended {
+                    self.doubtful.insert(id.clone());
+                }
+            }
+        }
+        for (at, owner) in given {
+            let holder = self.session(&at).map(|cap| cap.subject.clone());
+            assert!(
+                holder.is_some_and(|who| self.people(&who).contains(&owner)),
+                "{owner:?} loses {at:?}, which a return gave: {:#?}",
+                self.trace
+            );
+        }
+        Ok(if merge.listed {
+            "repeated split"
+        } else {
+            "split"
+        })
+    }
+
+    /// Whether anybody ever signed in to the account that `membership` holds now.
+    fn was_used(&self, membership: &MembershipId) -> bool {
+        let mut seen = BTreeSet::new();
+        let mut open = vec![membership];
+        while let Some(id) = open.pop() {
+            if seen.insert(id) {
+                open.extend(
+                    self.carried
+                        .iter()
+                        .filter(|(_, to)| to == id)
+                        .map(|(from, _)| from),
+                );
+            }
+        }
+        seen.into_iter().any(|id| self.used.contains(id))
+    }
+
+    /// Whoever has no account at the product joins it, again or for the first time.
+    fn join(&mut self, who: &SubjectId) -> Result<&'static str, IdentityError> {
+        if self
+            .register
+            .pair_reserving_membership(who, &application(APP_A))
+            .is_some()
+        {
+            return Ok("nothing");
+        }
+        self.trace.push(format!("{who:?} joins the product"));
+        let earlier: Vec<_> = self
+            .register
+            .memberships_of(who)
+            .filter(|row| row.application == application(APP_A))
+            .map(|row| row.membership_id.clone())
+            .collect();
+        let joined = self.register.join_application(
+            &provisioner(),
+            who,
+            &application(APP_A),
+            CreationRoute::DirectSignup,
+        )?;
+        self.carried
+            .extend(earlier.into_iter().map(|from| (from, joined.clone())));
+        Ok("joined")
+    }
+
+    /// The product invites somebody to an account, and a stranger takes the invitation up.
+    fn invite(&mut self, dice: &mut Dice, who: &SubjectId) -> Result<&'static str, IdentityError> {
+        let live: Vec<_> = self
+            .register
+            .memberships_of(who)
+            .filter(|row| row.state.is_pair_reserving() && row.application == application(APP_A))
+            .map(|row| row.membership_id.clone())
+            .collect();
+        let Some(id) = dice.pick(&live) else {
+            return Ok("nothing");
+        };
+        self.trace.push(format!("invite to {id:?} of {who:?}"));
+        self.let_in(&id)?;
+        Ok("invited")
+    }
+
+    fn let_in(&mut self, id: &MembershipId) -> Result<(), IdentityError> {
+        let sub = self.fresh("invited");
+        let login = login(&self.register, &(APP_A, sub.clone()), self.now);
+        self.register
+            .issue_invitation(&provisioner(), id, &secret(9), self.now)?;
+        self.register
+            .redeem_invitation(&secret(9).expose_once(), login, self.now)?;
+        self.accounts.insert(sub);
+        Ok(())
+    }
+
+    /// An adjudicator gives back an account the split left open, without a word about whose it
+    /// is.
+    fn reactivate_doubtful(&mut self, dice: &mut Dice) -> Result<&'static str, IdentityError> {
+        let open: Vec<_> = self
+            .doubtful
+            .iter()
+            .filter(|id| {
+                self.register.membership(id).unwrap().state == MembershipState::Suspended
+                    && !self.held.contains(id)
+            })
+            .cloned()
+            .collect();
+        let Some(id) = dice.pick(&open) else {
+            return Ok("nothing");
+        };
+        self.trace.push(format!("reactivate doubtful {id:?}"));
+        self.register.transition_membership(
+            &adjudicator(),
+            &id,
+            MembershipTransition::Reactivate,
+            "decided",
+        )?;
+        self.doubtful.remove(&id);
+        Ok("reactivated after an ambiguous split")
+    }
+
+    /// Whatever became of it since, nobody is invited to an account somebody signed in to.
+    fn invites_to_nothing_used(&self) {
+        for (id, row) in self.register.memberships.sorted_iter() {
+            if row.application != application(APP_A) || !self.was_used(id) {
+                continue;
+            }
+            assert!(
+                self.clone().let_in(id).is_err(),
+                "an invitation opens {id:?} of {:?}: {:#?}",
+                row.subject,
+                self.trace
+            );
+        }
+    }
+
+    fn hold(&mut self, dice: &mut Dice, who: &SubjectId) -> Result<&'static str, IdentityError> {
+        let live: Vec<_> = self
+            .register
+            .memberships_of(who)
+            .filter(|row| row.state.is_pair_reserving())
+            .map(|row| (row.membership_id.clone(), row.state))
+            .collect();
+        let Some((id, state)) = dice.pick(&live) else {
+            return Ok("nothing");
+        };
+        let transition = match state {
+            MembershipState::Restricted => MembershipTransition::Unrestrict,
+            MembershipState::Suspended => MembershipTransition::Reactivate,
+            _ if dice.one_in(2) => MembershipTransition::Suspend,
+            _ => MembershipTransition::Restrict,
+        };
+        self.trace.push(format!("{transition:?} {id:?}"));
+        self.register
+            .transition_membership(&policy(), &id, transition, "conduct")?;
+        Ok(
+            if matches!(
+                transition,
+                MembershipTransition::Suspend | MembershipTransition::Restrict
+            ) {
+                self.held.insert(id);
+                "hold"
+            } else {
+                self.held.remove(&id);
+                "lifted hold"
+            },
+        )
+    }
+
+    /// Ask for a return with a new provider account, for everything `who` has, naming every
+    /// hold where `lift`, else only an open leave of the RataHQ account. `told` records the
+    /// notice at once.
+    fn approve(
+        &mut self,
+        who: &SubjectId,
+        lift: bool,
+        told: bool,
+    ) -> Result<&'static str, IdentityError> {
+        let sub = self.fresh("new");
+        self.accounts.insert(sub.clone());
+        self.trace
+            .push(format!("approve return {who:?} {sub} {lift} {told}"));
+        let id = ReturnId::new(sub.as_str()).unwrap();
+        let request = self.register.return_commitment(
+            &login(&self.register, &(CORE, sub.clone()), self.now),
+            self.now,
+        )?;
+        let rows = self.register.returnable_memberships(who);
+        let memberships = rows.iter().map(|row| row.membership.clone()).collect();
+        let lifted: BTreeSet<_> = rows
+            .iter()
+            .flat_map(|row| row.holds.iter().map(|hold| (row.membership.clone(), *hold)))
+            .filter(|(id, hold)| {
+                let app = &self.register.membership(id).unwrap().application;
+                if *hold == ReturnHold::Leaving {
+                    app == &application(CORE)
+                } else {
+                    lift
+                }
+            })
+            .collect();
+        let overrules = self
+            .register
+            .return_status(who, self.now)
+            .filter(|status| status.state == ReturnState::Stopped)
+            .map(|status| status.return_id);
+        let overrules = overrules.filter(|_| {
+            self.register
+                .person(who)
+                .unwrap()
+                .stopped_return
+                .as_ref()
+                .is_some_and(|stopped| !stopped.expired)
+        });
+        let proposer = ActorRef::new("adjudicator-third").unwrap();
+        let check = Some(PersonCheck::KnownInPerson);
+        let approval = |check| ReturnApproval {
+            return_id: &id,
+            subject: who,
+            request: &request,
+            confirmed_request: &request,
+            memberships: &memberships,
+            lifted: &lifted,
+            contact: ReturnContact::ApplicationRecord,
+            proposer: &proposer,
+            proposer_reason_class: "lost-access",
+            proposer_check: check,
+            approver_check: check,
+            overrules: overrules.as_ref(),
+        };
+        let alone = RoleCapability::of_approved_return(proposer.clone());
+        assert!(
+            self.register
+                .approve_return(&alone, approval(check), "alone", self.now)
+                .is_err()
+        );
+        // Whoever took a sign-in of this person away does not give the account to somebody.
+        for (binding, by) in self
+            .taken
+            .iter()
+            .flat_map(|(binding, takers)| takers.iter().map(move |by| (binding, by)))
+        {
+            let row = self.register.binding(binding).unwrap();
+            let of = &self.holder(&row.membership_id);
+            let by = RoleCapability::of_approved_return(by.clone());
+            assert!(
+                of != who
+                    || self
+                        .register
+                        .clone()
+                        .approve_return(&by, approval(check), "taker", self.now)
+                        .is_err(),
+                "{by:?} approves for {who:?}: {:#?}",
+                self.trace
+            );
+        }
+        if self.register.return_ground(who) == Ok(ReturnGround::NoSignIn) {
+            assert!(
+                self.register
+                    .approve_return(&approver(), approval(None), "not-checked", self.now)
+                    .is_err()
+            );
+        }
+        let own: Vec<_> = self
+            .sessions()
+            .into_iter()
+            .filter(|(_, of, _)| of == who)
+            .collect();
+        self.register
+            .approve_return(&approver(), approval(check), "person-checked", self.now)?;
+        self.spoiled.remove(who);
+        for (at, ..) in own {
+            assert!(
+                overrules.is_some() || self.session(&at).is_some(),
+                "{at:?} cannot object for {who:?}: {:#?}",
+                self.trace
+            );
+        }
+        if told {
+            self.register
+                .record_return_notice(&adjudicator(), who, &id, self.now)?;
+        }
+        let named = lifted
+            .iter()
+            .filter(|(_, hold)| *hold != ReturnHold::Leaving)
+            .map(|(id, _)| id.clone())
+            .collect();
+        let early = login(&self.register, &(CORE, sub.clone()), self.now);
+        assert!(self.register.complete_return(early, self.now).is_err());
+        self.asked.insert(who.clone(), (sub, id, named));
+        Ok("approved return")
+    }
+
+    fn complete(&mut self, who: &SubjectId) -> Result<&'static str, IdentityError> {
+        let Some((sub, _, named)) = self.asked.get(who).cloned() else {
+            return Ok("nothing");
+        };
+        self.trace.push(format!("complete return {who:?} {sub}"));
+        let old: BTreeSet<_> = self
+            .people(who)
+            .iter()
+            .flat_map(|who| {
+                let signed = self.signed.get(who).into_iter().flatten();
+                signed.chain(self.closed.get(who).into_iter().flatten())
+            })
+            .cloned()
+            .collect();
+        if let Some((app, other)) = old.iter().next()
+            && *app == CORE
+        {
+            let wrong = login(&self.register, &(CORE, other.clone()), self.now);
+            // It completes nothing, or the return of somebody else who asked with it.
+            if let Ok(done) = self.register.clone().complete_return(wrong, self.now) {
+                let asked = self.asked.iter().find(|(_, asked)| &asked.0 == other);
+                assert!(
+                    asked.is_some_and(|(of, asked)| of != who && asked.1 == done.return_id),
+                    "{other} completes {done:?} for {who:?}: {:#?}",
+                    self.trace
+                );
+            }
+        }
+        let login = login(&self.register, &(CORE, sub.clone()), self.now);
+        self.register.complete_return(login, self.now)?;
+        assert!(
+            !self.spoiled.contains(who),
+            "{who:?} comes back after one alone took a sign-in: {:#?}",
+            self.trace
+        );
+        self.asked.remove(who);
+        self.closed.entry(who.clone()).or_default().extend(old);
+        for id in named {
+            self.held.remove(&id);
+        }
+        // The person really is back, with the names the compromise took and no other.
+        let cap = self.session(&(CORE, sub.clone())).unwrap();
+        assert_eq!(&cap.subject, who);
+        self.owners.insert(sub, who.clone());
+        for name in self.due.remove(who).unwrap_or_default() {
+            let name = self.register.binding(&name).unwrap();
+            let on = self.register.membership(&name.membership_id).unwrap();
+            assert!(
+                on.state != MembershipState::Active || name.state != BindingState::Quarantined,
+                "{who:?} does not get {:?} back: {:#?}",
+                name.key,
+                self.trace
+            );
+        }
+        let register = &self.register;
+        self.taken.retain(|binding, _| {
+            let row = register.binding(binding).unwrap();
+            &register.membership(&row.membership_id).unwrap().subject != who
+        });
+        Ok("returned")
+    }
+
+    fn check(&mut self) {
+        let _steps = Steps(self.trace.clone());
+        let sessions = self.observe();
+        for (at, who, _) in &sessions {
+            assert!(
+                !self
+                    .people(who)
+                    .iter()
+                    .any(|who| self.closed.get(who).is_some_and(|old| old.contains(at))),
+                "{at:?} signs in as {who:?} again: {:#?}",
+                self.trace
+            );
+        }
+        for id in &self.ended {
+            assert!(
+                !self
+                    .register
+                    .membership(id)
+                    .unwrap()
+                    .state
+                    .is_pair_reserving(),
+                "{id:?} is open again: {:#?}",
+                self.trace
+            );
+        }
+        for id in &self.held {
+            let state = self.register.membership(id).unwrap().state;
+            assert!(
+                !matches!(
+                    state,
+                    MembershipState::Active | MembershipState::Provisional
+                ),
+                "nobody lifted the hold on {id:?}: {:#?}",
+                self.trace
+            );
+        }
+        for (_, row) in self.register.bindings.sorted_iter() {
+            assert!(
+                row.state != BindingState::Active || !self.disputed.contains(&row.key),
+                "nobody decided about {:?} again: {:#?}",
+                row.key,
+                self.trace
+            );
+        }
+        for (at, who, _) in sessions.iter().filter(|(at, ..)| at.0 == CORE) {
+            assert!(
+                self.owners
+                    .get(&at.1)
+                    .is_none_or(|owner| self.people(who).contains(owner)),
+                "what a return gave opens the account of {who:?}: {:#?}",
+                self.trace
+            );
+        }
+        self.invites_to_nothing_used();
+        assert_whole_state_eq(&rows_roundtrip(&self.register), &self.register);
+        for who in self.canonical() {
+            let own: Vec<_> = sessions.iter().filter(|(_, of, _)| of == &who).collect();
+            if own.is_empty() {
+                self.clone().comes_back(&who);
+            } else if self.register.open_return(&who).is_some() {
+                self.only_objects(&who, &own);
+            } else {
+                self.is_not_locked_out(&who, &own);
+                if let Some((at, ..)) = own.iter().find(|(at, ..)| at.0 == CORE) {
+                    self.links_nothing_closed(&who, at);
+                }
+            }
+        }
+    }
+
+    /// Whoever can sign in, if only to finish a leave, gets no return for a missing sign-in. Who
+    /// can do no more than that comes back once the compromise is recorded.
+    fn is_not_locked_out(
+        &self,
+        who: &SubjectId,
+        own: &[&(SignIn, SubjectId, SubjectSessionClass)],
+    ) {
+        let ground = self.register.return_ground(who).ok();
+        assert!(
+            ground != Some(ReturnGround::NoSignIn)
+                && (ground.is_none() || !own.iter().any(|(at, ..)| at.0 == CORE)),
+            "{who:?} signs in, and still {ground:?}: {:#?}",
+            self.trace
+        );
+        if own
+            .iter()
+            .all(|(.., class)| *class == SubjectSessionClass::Departure)
+            && self.register.person(who).unwrap().control.is_current()
+        {
+            let mut taken_over = self.clone();
+            taken_over.compromise(&adjudicator(), who).unwrap();
+            taken_over.comes_back(who);
+        }
+    }
+
+    /// The returned person cannot link again what the return closed.
+    fn links_nothing_closed(&self, who: &SubjectId, at: &SignIn) {
+        let closed = self.closed.get(who).into_iter().flatten();
+        let Some(old) = closed.into_iter().find(|old| old.0 == CORE) else {
+            return;
+        };
+        let Ok(cap) = self.stepped(at, StepUpAction::Link) else {
+            return;
+        };
+        let login = login(&self.register, old, self.now);
+        assert!(
+            self.register
+                .clone()
+                .link_binding_from_login(&cap, who, login, self.now)
+                .is_err(),
+            "{who:?} links {old:?} again: {:#?}",
+            self.trace
+        );
+    }
+
+    /// While a return is open a sign-in stops it, and does nothing else.
+    fn only_objects(&self, who: &SubjectId, own: &[&(SignIn, SubjectId, SubjectSessionClass)]) {
+        for (at, ..) in own {
+            let mut world = self.clone();
+            if let Ok(cap) = world.stepped(at, StepUpAction::Leave) {
+                let on = cap.membership().unwrap().clone();
+                assert!(
+                    world.register.close_departure(&cap, &on).is_err(),
+                    "{at:?} finishes a leave: {:#?}",
+                    self.trace
+                );
+            }
+            let cap = world.session(at).unwrap();
+            world.register.contest_recovery(&cap, self.now).unwrap();
+            if world.asked.contains_key(who) {
+                world.refuses_completion(who);
+            }
+        }
+    }
+
+    /// Nobody can sign in as `who`: two adjudicators can bring them back, unless they left.
+    fn comes_back(mut self, who: &SubjectId) {
+        let row = self.register.person(who).unwrap().clone();
+        if !self
+            .register
+            .memberships_of(who)
+            .any(|row| row.state.is_pair_reserving())
+            && row.restored_by_split.is_none()
+        {
+            // Their own finished leaves, or an adjudicator, ended everything: no account is left
+            // to give back.
+            assert!(
+                self.register.memberships_of(who).any(|row| matches!(
+                    row.state,
+                    MembershipState::Terminated | MembershipState::Tombstoned
+                ) || self
+                    .cut
+                    .contains(&row.membership_id)),
+                "{who:?} has nothing left: {:#?}",
+                self.trace
+            );
+            return;
+        }
+        if let Some((_, id, _)) = self.asked.get(who).cloned() {
+            let _ = self
+                .register
+                .stop_return(&adjudicator(), who, &id, "again", self.now);
+        }
+        self.now += 4 * DAY;
+        if self.register.person(who).unwrap().control == ControlState::RecoveryHeld {
+            self.register
+                .complete_recovery(&approver(), who, self.now)
+                .unwrap_or_else(|e| panic!("{who:?} stays held, {e}: {:#?}", self.trace));
+            self.due.remove(who);
+        }
+        // Without the return or the recovery they may be able to finish a leave again.
+        let sessions = self.sessions();
+        let own: Vec<_> = sessions.iter().filter(|(_, of, _)| of == who).collect();
+        if !own.is_empty() {
+            self.is_not_locked_out(who, &own);
+            return;
+        }
+        if let Err(error) = self.approve(who, true, true) {
+            panic!("no way back for {who:?}, {error}: {:#?}", self.trace);
+        }
+        self.now += 4 * DAY;
+        if let Err(error) = self.complete(who) {
+            panic!("{who:?} does not come back, {error}: {:#?}", self.trace);
+        }
+    }
+}
+
+/// One order of up to `steps` commands. Counts in `done` how often each was carried out.
+fn run(seed: u64, steps: u64, starts: &[World], done: &mut BTreeMap<&'static str, usize>) {
+    let mut world = starts[seed as usize % starts.len()].clone();
+    world.trace.push(format!("seed {seed}"));
+    let mut dice = Dice(seed);
+    for _ in 0..steps {
+        // A command of several parts counts only as a whole.
+        let mut next = world.clone();
+        next.now += [60, DAY, 4 * DAY][dice.below(3)];
+        // Draw again where there is nothing of the kind to do.
+        let what = loop {
+            match next.step(&mut dice) {
+                Ok("nothing") => {}
+                done => break done,
+            }
+        };
+        match what {
+            Ok(what) => {
+                *done.entry(what).or_default() += 1;
+                world = next;
+                world.check();
+            }
+            Err(error) => {
+                world.now = next.now;
+                world.count = next.count;
+                world.codes = next.codes;
+                if std::env::var("RETURN_ORDERS_REFUSED").is_ok() {
+                    println!("{:?}: {error}", next.trace.last());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn no_order_of_commands_strands_a_person_or_revives_a_sign_in() {
+    let mut done = BTreeMap::<&str, usize>::new();
+    // A longer search by hand sets more of them.
+    let set = |name: &str, usual| std::env::var(name).map_or(usual, |n| n.parse::<u64>().unwrap());
+    let first = set("RETURN_ORDERS_FROM", 0);
+    let (seeds, steps) = (set("RETURN_ORDERS", 96), set("RETURN_ORDERS_STEPS", 14));
+    let starts = World::starts();
+    let seeds: Vec<u64> = (first..first + seeds).collect();
+    // Each order stands alone, so they run side by side.
+    std::thread::scope(|scope| {
+        let parts: Vec<_> = (0..4)
+            .map(|part| {
+                let own = seeds.iter().skip(part).step_by(4);
+                let starts = &starts;
+                scope.spawn(move || {
+                    let mut done = BTreeMap::new();
+                    for seed in own {
+                        run(*seed, steps, starts, &mut done);
+                    }
+                    done
+                })
+            })
+            .collect();
+        for part in parts {
+            for (what, times) in part.join().unwrap() {
+                *done.entry(what).or_default() += times;
+            }
+        }
+    });
+    println!("{done:#?}");
+    // The orders reach what they are for.
+    for what in [
+        "merge",
+        "split",
+        "listed split",
+        "repeated split",
+        "leave",
+        "finished leave",
+        "compromise",
+        "code",
+        "recovery",
+        "returned",
+        "stopped return",
+        "unlinked",
+        "hold",
+        "sign-up",
+        "decided leave",
+        "disputed name",
+        "took a sign-in away",
+        "took a sign-in away during a return",
+        "superseded",
+        "superseded during a return",
+        "restored sign-in",
+        "objected",
+        "expired return",
+        "late notice",
+        "joined",
+        "invited",
+        "reactivated after an ambiguous split",
+    ] {
+        assert!(done.contains_key(what), "no {what} in {done:?}");
+    }
+}

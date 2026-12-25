@@ -241,6 +241,11 @@ pub enum IdentityError {
     PasskeyRefused {
         refusal: crate::passkey::PasskeyRefusal,
     },
+    /// A command about the return of an account was refused.
+    #[error("account return refused: {refusal}")]
+    ReturnRefused {
+        refusal: crate::account_return::ReturnRefusal,
+    },
     /// An ID token failed offline verification against the route's pinned trust material.
     #[error("provider login refused: {reason}")]
     ProviderLoginRefused { reason: &'static str },

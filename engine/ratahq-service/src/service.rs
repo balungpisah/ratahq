@@ -611,11 +611,16 @@ impl RataHqService {
     /// activation, restriction, suspension, reactivation, supersession and tombstoning. The
     /// minted capability matches the transition's role class.
     ///
+    /// `actor` is the client id of whoever decided it, the operator or an identity adjudicator,
+    /// and history names them. Whoever ends a membership may not approve the return of its
+    /// person's account.
+    ///
     /// `leave` and `close-termination` are refused: departure is the subject's own act and
     /// needs that subject's capability, which no operator channel can mint
     /// (`docs/plans/end-person-authentication.md`, decision 2).
     pub fn transition_identity_membership(
         &mut self,
+        actor: &str,
         membership: &str,
         transition: ratahq_identity::MembershipTransition,
         reason_class: &str,
@@ -632,12 +637,19 @@ impl RataHqService {
                     .to_owned(),
             });
         }
+        if !self.core.decides_memberships(actor) {
+            return Err(ServiceError::ConsumerRefused {
+                code: "identity-authority-insufficient",
+                detail: "the actor is neither the operator's client nor an identity adjudicator"
+                    .to_owned(),
+            });
+        }
         let membership_id = ratahq_identity::domain::MembershipId::new(membership)
             .map_err(ServiceError::Identity)?;
         let role = ratahq_identity::required_membership_roles(transition)[0];
-        let operator = ratahq_identity::domain::ActorRef::new("identity-provisioning")
-            .map_err(ServiceError::Identity)?;
-        let capability = self.bootstrap.grant(role, operator)?;
+        let actor =
+            ratahq_identity::domain::ActorRef::new(actor).map_err(ServiceError::Identity)?;
+        let capability = self.bootstrap.grant(role, actor)?;
         // The grants a terminal membership leaves behind are reclaimed inside the same
         // mutation: capture its consent scope before the transition so the ledger can be
         // drained by its own coordinates. The membership epochs already advanced past every

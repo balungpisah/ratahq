@@ -140,6 +140,13 @@ pub struct IdentityProposalView {
     /// assigns anything to them nor separates them. A merge is split only once, so its approval is final for them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub not_restored: Option<SubjectId>,
+    /// The sign-ins a merge leaves out, because a completed return closed them for one of the
+    /// two people. The merge goes ahead without them and they stay closed.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub sign_ins_left_out: BTreeSet<BindingId>,
+    /// The people in the merge that a split repairs who came back by a completed return since it.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub returned_since_merge: BTreeSet<SubjectId>,
 }
 
 impl IdentityProposalView {
@@ -147,8 +154,13 @@ impl IdentityProposalView {
         let identity = core.identity();
         let departures = core.split_departures();
         let decision = proposal.decision.as_ref();
+        let mut sign_ins_left_out = BTreeSet::new();
+        let mut returned_since_merge = BTreeSet::new();
         let (left_without_sign_in, not_restored) = match &proposal.payload {
-            IdentityProposalPayload::Merge(_) => (BTreeSet::new(), None),
+            IdentityProposalPayload::Merge(merge) => {
+                sign_ins_left_out = identity.sign_ins_left_out(merge);
+                (BTreeSet::new(), None)
+            }
             IdentityProposalPayload::Split(split) => {
                 let mut restored: BTreeSet<_> = split
                     .assignments
@@ -160,6 +172,7 @@ impl IdentityProposalView {
                     .collect();
                 let mut not_restored = None;
                 if let Some(merge) = identity.merge_record(&split.merge_case) {
+                    returned_since_merge = identity.returned_since(merge);
                     let departures = departures.and_then(|merges| merges.get(&merge.merge_id));
                     let merged_at = core.merges_applied_at();
                     if identity.split_restores_duplicate(split, merge, departures, &merged_at) {
@@ -187,6 +200,8 @@ impl IdentityProposalView {
             decided_at_unix_seconds: decision.map(|decision| decision.decided_at_unix_seconds),
             left_without_sign_in,
             not_restored,
+            sign_ins_left_out,
+            returned_since_merge,
         }
     }
 }
@@ -841,7 +856,7 @@ impl RataHqService {
                         DualControlApproval {
                             proposal: &proposal.proposal_id,
                             action: proposal.payload.kind(),
-                            case: proposal.payload.case(),
+                            case: Some(proposal.payload.case()),
                             proposer: &proposer,
                             proposer_reason_class: &proposal.proposer_reason_class,
                         },

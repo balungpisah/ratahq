@@ -51,8 +51,11 @@ pub(crate) const HISTORY_MAC_DOMAIN: &str = "ratahq:authority:history-mac:v1";
 pub(crate) const AUTHORITY_HEAD_FORMAT_VERSION: u32 = 11;
 /// The format as the tag and the signature cover it.
 const HEAD_FORMAT_FIELD: &[u8] = b"format:11";
-/// Every row this service writes is schema version 1 (JSON through the stored codecs).
-pub(crate) const ENTITY_SCHEMA_VERSION: u16 = 1;
+/// The version of every row this service writes (JSON through the stored codecs). It goes up when
+/// a stored form changes: there is no reader for another one, and the start says so.
+///
+/// 2: the identity rows of a return, and of a recovery that names its basis.
+pub(crate) const ENTITY_SCHEMA_VERSION: u16 = 2;
 type Mac = [u8; AUTHORITY_ROW_MAC_BYTES];
 
 /// HMAC-SHA-256 with the key's inner and outer pad blocks absorbed once.
@@ -753,7 +756,11 @@ pub(crate) enum IntegrityError {
         key: String,
         detail: String,
     },
-    #[error("authority row {collection}/{key} has unsupported schema version {version}")]
+    #[error(
+        "authority row {collection}/{key} has schema version {version}, and this release reads \
+         only version {ENTITY_SCHEMA_VERSION}: use the release that wrote this database, or make \
+         the database and the removals list anew together"
+    )]
     UnsupportedSchemaVersion {
         collection: String,
         key: String,

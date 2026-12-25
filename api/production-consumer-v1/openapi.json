@@ -1649,7 +1649,7 @@
     "/management/identity/merge-proposals": {
       "post": {
         "operationId": "proposeMerge",
-        "description": "Identity adjudicator only. Files a dual-control merge proposal with a frozen payload; nothing changes until a second, distinct adjudicator approves.",
+        "description": "Identity adjudicator only. Files a dual-control merge proposal with a frozen payload; nothing changes until a second, distinct adjudicator approves. The proposal names the sign-ins the merge would leave out because a completed return of an account closed them (sign_ins_left_out).",
         "security": [
           {
             "workloadBearer": []
@@ -1710,7 +1710,7 @@
     "/management/identity/merge-proposals/{proposal_id}": {
       "get": {
         "operationId": "getMergeProposal",
-        "description": "Identity adjudicator only. One merge proposal; a proposal of the other kind is unknown here.",
+        "description": "Identity adjudicator only. One merge proposal; a proposal of the other kind is unknown here. It names the sign-ins the merge would leave out because a completed return of an account closed them (sign_ins_left_out).",
         "security": [
           {
             "workloadBearer": []
@@ -1941,7 +1941,7 @@
     "/management/identity/split-proposals": {
       "post": {
         "operationId": "proposeSplit",
-        "description": "Identity adjudicator only. Files a dual-control split proposal with a frozen payload; nothing changes until a second, distinct adjudicator approves. The proposal names the people the split would leave without any sign-in (left_without_sign_in) and the person it would give no account back (not_restored).",
+        "description": "Identity adjudicator only. Files a dual-control split proposal with a frozen payload; nothing changes until a second, distinct adjudicator approves. The proposal names the people the split would leave without any sign-in (left_without_sign_in) and the person it would give no account back (not_restored). It names whoever came back by a completed return since the merge (returned_since_merge).",
         "security": [
           {
             "workloadBearer": []
@@ -2002,7 +2002,7 @@
     "/management/identity/split-proposals/{proposal_id}": {
       "get": {
         "operationId": "getSplitProposal",
-        "description": "Identity adjudicator only. One split proposal; a proposal of the other kind is unknown here. It names the people the split would leave without any sign-in (left_without_sign_in) and the person it would give no account back (not_restored).",
+        "description": "Identity adjudicator only. One split proposal; a proposal of the other kind is unknown here. It names the people the split would leave without any sign-in (left_without_sign_in) and the person it would give no account back (not_restored). It names whoever came back by a completed return since the merge (returned_since_merge).",
         "security": [
           {
             "workloadBearer": []
@@ -2347,7 +2347,7 @@
     "/memberships/{handle}/invitations": {
       "post": {
         "operationId": "issueMembershipInvitation",
-        "description": "The application's own workload (trust-submit scope) issues, or replaces, the single-use first-binding invitation (24 h) of one membership of its own application, named by handle. The secret appears once, in this response only; it is never stored, never in history and absent on an exact replay. A handle outside the caller's application is 422 membership-not-admitted; management and adjudicator credentials are refused.",
+        "description": "The application's own workload (trust-submit scope) issues, or replaces, the single-use first-binding invitation (24 h) of one membership of its own application, named by handle. The secret appears once, in this response only; it is never stored, never in history and absent on an exact replay. It is only for a first sign-in: a suspended membership, one somebody ever signed in to through a provider, one whose person is not in control of their account, and a handle outside the caller's application are 422 membership-not-admitted; management and adjudicator credentials are refused.",
         "security": [
           {
             "workloadBearer": []

@@ -2390,6 +2390,7 @@ async fn a_source_applications_suspended_member_does_not_count() {
             .service
             .commit(|owner| {
                 owner.transition_identity_membership(
+                    MANAGEMENT_CLIENT,
                     &author.membership,
                     transition,
                     "source-membership-test",
@@ -2754,6 +2755,7 @@ async fn tenants_with_evidence(
             service
                 .commit(|owner| {
                     owner.transition_identity_membership(
+                        MANAGEMENT_CLIENT,
                         &author.membership,
                         ratahq_identity::MembershipTransition::Suspend,
                         "several-tenants-test",

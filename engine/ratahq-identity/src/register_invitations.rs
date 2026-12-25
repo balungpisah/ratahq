@@ -16,9 +16,210 @@ fn refused(reason: &'static str) -> IdentityError {
 }
 
 impl IdentityRegister {
+    /// Whether an invitation may let somebody in: only for a true first sign-in. An
+    /// application issues invitations by itself, so one must never give an account back.
+    ///
+    /// The membership takes bindings and is not suspended, its person is in control, nobody
+    /// ever signed in to its account (whoever held it then, and whatever became of that sign-in
+    /// or of a merge), and its person did not lose every sign-in to what they hold.
+    pub fn awaits_first_sign_in(&self, membership: &MembershipRecord) -> bool {
+        if !membership.state.admits_attach_or_restore_binding()
+            || membership.state == MembershipState::Suspended
+            || !self
+                .persons
+                .get(&membership.subject)
+                .is_some_and(|person| person.control.is_current())
+        {
+            return false;
+        }
+        let signs_in = self
+            .memberships_of(&membership.subject)
+            .flat_map(|held| self.provider_bindings_of(&held.membership_id))
+            .any(|binding| self.sign_in_works(binding));
+        if !signs_in && !self.sign_ins_behind(&membership.subject).is_empty() {
+            return false;
+        }
+        self.account_history(&membership.subject, &membership.application)
+            .into_iter()
+            .all(|id| self.provider_bindings_of(id).next().is_none())
+    }
+
+    /// The memberships that `subject`, or somebody merged into them, holds or held, and those
+    /// that somebody claimed from them.
+    fn memberships_ever_of<'a>(
+        &'a self,
+        subject: &'a SubjectId,
+    ) -> impl Iterator<Item = &'a MembershipRecord> {
+        self.merged_people(subject).into_iter().flat_map(|person| {
+            let claimed = self.indexes.claimed_from(person);
+            self.memberships_of(person)
+                .chain(claimed.filter_map(|id| self.memberships.get(id)))
+        })
+    }
+
+    /// Every membership that ever was the account `subject` has in `application`:
+    /// [theirs](Self::memberships_ever_of), and all these came from.
+    fn account_history<'a>(
+        &'a self,
+        subject: &'a SubjectId,
+        application: &ApplicationId,
+    ) -> BTreeSet<&'a MembershipId> {
+        self.ever_carried(
+            self.memberships_ever_of(subject)
+                .filter(|held| &held.application == application)
+                .map(|held| &held.membership_id)
+                .collect(),
+        )
+    }
+
+    /// Every provider sign-in there ever was, in any state, to an account that `subject` holds
+    /// now, whoever held it then, or that `subject` themselves had.
+    pub(super) fn sign_ins_behind(&self, subject: &SubjectId) -> Vec<&BindingRecord> {
+        let mut behind = self.carried_memberships(
+            self.memberships_ever_of(subject)
+                .map(|held| &held.membership_id)
+                .collect(),
+        );
+        for held in self.memberships_of(subject) {
+            if held.state.is_pair_reserving() {
+                behind.extend(self.account_history(subject, &held.application));
+            }
+        }
+        behind
+            .into_iter()
+            .flat_map(|id| self.provider_bindings_of(id))
+            .collect()
+    }
+
+    /// `memberships` and every membership whose account one of them ever took on: what it was
+    /// opened in place of, and what any merge put into it. A split repairs who holds an account,
+    /// not who used it.
+    pub(super) fn ever_carried<'a>(
+        &'a self,
+        memberships: Vec<&'a MembershipId>,
+    ) -> BTreeSet<&'a MembershipId> {
+        let mut seen = BTreeSet::new();
+        let mut open = memberships;
+        while let Some(id) = open.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            if let Some(membership) = self.memberships.get(id) {
+                // A split gives a declared account back in place of the original one, so what
+                // the merge opened for it meanwhile is found only from there.
+                open.extend(membership.predecessor.iter().chain(&membership.successor));
+            }
+            open.extend(
+                self.indexes
+                    .merges_of(id)
+                    .filter_map(|case| self.merges.get(case))
+                    .flat_map(|merge| &merge.memberships)
+                    .filter(|merged| indexes::merge_target(&merged.outcome) == Some(id))
+                    .map(|merged| &merged.origin_membership),
+            );
+        }
+        seen
+    }
+
+    /// `memberships` and every membership a standing merge put into one of them.
+    pub(super) fn carried_memberships<'a>(
+        &'a self,
+        memberships: Vec<&'a MembershipId>,
+    ) -> BTreeSet<&'a MembershipId> {
+        let mut seen = BTreeSet::new();
+        let mut open = memberships;
+        while let Some(id) = open.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            open.extend(
+                self.indexes
+                    .merges_of(id)
+                    .filter_map(|case| self.merges.get(case))
+                    .filter(|merge| merge.split_repaired_by.is_none())
+                    .flat_map(|merge| &merge.memberships)
+                    .filter(|merged| indexes::merge_target(&merged.outcome) == Some(id))
+                    .map(|merged| &merged.origin_membership),
+            );
+        }
+        seen
+    }
+
+    /// Every provider sign-in the membership ever had, in any state.
+    pub(super) fn provider_bindings_of(
+        &self,
+        membership: &MembershipId,
+    ) -> impl Iterator<Item = &BindingRecord> {
+        self.indexes
+            .bindings_of(membership)
+            .filter_map(|binding| self.bindings.get(binding))
+            .filter(|binding| matches!(binding.key, BindingKey::ExternalPrincipal(_)))
+    }
+
+    /// How many invitations to a membership of `subject` are outstanding.
+    pub(super) fn outstanding_invitations_of(&self, subject: &SubjectId) -> u64 {
+        self.invitations
+            .unordered_iter()
+            .filter(|(_, invitation)| {
+                self.memberships
+                    .get(&invitation.membership)
+                    .is_some_and(|membership| &membership.subject == subject)
+            })
+            .count() as u64
+    }
+
+    /// Withdraw every outstanding invitation to a membership of `subject`. The caller has
+    /// proved the journal headroom of [`Self::outstanding_invitations_of`].
+    pub(super) fn withdraw_invitations_of(
+        &mut self,
+        cap: &RoleCapability,
+        subject: &SubjectId,
+        reason_class: &str,
+    ) -> Result<(), IdentityError> {
+        let held = self
+            .memberships_of(subject)
+            .map(|membership| membership.membership_id.clone())
+            .collect();
+        self.withdraw_invitations(cap, &held, reason_class)
+    }
+
+    pub(super) fn withdraw_invitations(
+        &mut self,
+        cap: &RoleCapability,
+        memberships: &BTreeSet<MembershipId>,
+        reason_class: &str,
+    ) -> Result<(), IdentityError> {
+        let withdrawn: Vec<(String, InvitationRecord)> = self
+            .invitations
+            .sorted_iter()
+            .filter(|(_, invitation)| memberships.contains(&invitation.membership))
+            .map(|(verifier, invitation)| (verifier.clone(), invitation.clone()))
+            .collect();
+        for (verifier, invitation) in withdrawn {
+            self.invitations.remove(&verifier);
+            let membership = self.memberships.get(&invitation.membership);
+            let refs = EventRefs {
+                subject: membership.map(|membership| membership.subject.clone()),
+                application: Some(invitation.application),
+                tenant: membership.map(|membership| membership.tenant.clone()),
+                membership: Some(invitation.membership),
+                ..EventRefs::default()
+            };
+            self.append(
+                cap,
+                IdentityEventKind::InvitationWithdrawn,
+                refs,
+                reason_class,
+                DependencyFence::NONE,
+            )?;
+        }
+        Ok(())
+    }
+
     /// Issue a single-use invitation for one membership. Provisioning only. A membership has
     /// at most one outstanding invitation: issuing again replaces (and so invalidates) the
-    /// previous one. Expired invitations are purged here. Returns the expiry.
+    /// previous one. Expired invitations are purged here. Refused unless the membership
+    /// [awaits a first sign-in](Self::awaits_first_sign_in). Returns the expiry.
     pub fn issue_invitation(
         &mut self,
         cap: &RoleCapability,
@@ -37,8 +238,8 @@ impl IdentityRegister {
                     membership: membership_id.to_string(),
                 }
             })?;
-            if !membership.state.admits_attach_or_restore_binding() {
-                return Err(refused("the membership cannot take a new binding"));
+            if !register.awaits_first_sign_in(membership) {
+                return Err(refused("the membership does not await a first sign-in"));
             }
             let expires_at = now
                 .checked_add(INVITATION_TTL_SECONDS)
@@ -87,7 +288,7 @@ impl IdentityRegister {
     /// Refused, without effect and with one non-enumerating error: an unknown, expired or
     /// already consumed invitation; a login for another application than the invitation's;
     /// a login that is no longer current (route, key-set version, tenant, age); a membership
-    /// that can no longer take a binding; a principal already bound elsewhere
+    /// that no longer [awaits a first sign-in](Self::awaits_first_sign_in); a principal already bound elsewhere
     /// ([`IdentityError::BindingKeyReserved`], which names nothing but the presented key).
     pub fn redeem_invitation(
         &mut self,
@@ -111,6 +312,7 @@ impl IdentityRegister {
             let membership = register
                 .memberships
                 .get(&invitation.membership)
+                .filter(|membership| register.awaits_first_sign_in(membership))
                 .ok_or_else(unusable)?;
             let subject = membership.subject.clone();
             let person_epoch = register
@@ -147,7 +349,13 @@ impl IdentityRegister {
             // The redemption event and the binding it creates; every link refusal is proved
             // before the invitation is consumed.
             register.require_sequence_headroom(2)?;
-            register.link_target(&cap, &subject, &invitation.application, &principal)?;
+            register
+                .link_target(&cap, &subject, &invitation.application, &principal)
+                .map_err(|error| match error {
+                    // Whose old account it is, is nobody's business here.
+                    IdentityError::ReturnRefused { .. } => unusable(),
+                    other => other,
+                })?;
             register.invitations.remove(&verifier);
             register.append(
                 &cap.role,
@@ -170,6 +378,39 @@ impl IdentityRegister {
                 binding,
             })
         })
+    }
+
+    /// TEST SUPPORT ONLY — a sign-in let in by an invitation, on a membership that may already
+    /// have had one. No invitation does that any more; what ends such a sign-in still must.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn test_let_in_by_invitation(
+        &mut self,
+        membership: &MembershipId,
+        verified: VerifiedProviderLogin,
+    ) -> Result<BindingId, IdentityError> {
+        let subject = self
+            .memberships
+            .get(membership)
+            .map(|membership| membership.subject.clone())
+            .ok_or_else(|| refused("the invitation is not redeemable"))?;
+        let application = verified.application.clone();
+        let mut cap = self.test_subject_capability(
+            &subject,
+            Some(&application),
+            SubjectSessionClass::Ordinary,
+        )?;
+        if let Some(relation) = &mut cap.relation {
+            relation.binding = None;
+            relation.sign_in_route = Some(verified.sign_in_route.clone());
+        }
+        cap.step_up = crate::subject::StepUpProof::InvitationRedemption;
+        let principal = AuthenticatedPrincipal::from_invitation_redemption(
+            verified.principal,
+            verified.application,
+            verified.authenticated_at,
+            verified.sign_in_route,
+        );
+        self.link_principal(&cap, &subject, &application, &principal)
     }
 }
 
@@ -391,5 +632,524 @@ mod tests {
             error.to_string().contains("holds more than one invitation"),
             "{error}"
         );
+    }
+
+    /// Somebody signs in to `membership` for the first time, by an invitation.
+    fn first_sign_in(
+        h: &mut RegisterHarness,
+        membership: &MembershipId,
+        app: &str,
+        sub: &str,
+    ) -> BindingId {
+        h.issue_invitation(&provisioner(), membership, &secret(9), tokens::NOW)
+            .unwrap();
+        h.redeem_with(&secret(9).expose_once(), app, sub, tokens::NOW)
+            .unwrap()
+            .binding
+    }
+
+    /// Every way a person or a membership is past its first sign-in, with the membership an
+    /// invitation is tried on.
+    fn past_the_first_sign_in() -> Vec<(&'static str, RegisterHarness, MembershipId)> {
+        let mut all = Vec::new();
+
+        let mut h = register();
+        let bob = provisioned_bob(&mut h);
+        h.transition_membership(
+            &adjudicator(),
+            &bob,
+            MembershipTransition::Suspend,
+            "test-suspension",
+        )
+        .unwrap();
+        all.push(("suspended", h, bob));
+
+        let mut h = register();
+        let alice = login_settled_alice(&mut h);
+        all.push(("signed in", h, alice));
+
+        // The account name is still active; the provider sign-in was unlinked.
+        let mut h = register();
+        let bob = provisioned_bob(&mut h);
+        let linked = first_sign_in(&mut h, &bob, APP_A, "sub-bob");
+        h.unlink_as(&linked).unwrap();
+        assert_eq!(h.binding(&linked).unwrap().state, BindingState::Revoked);
+        all.push(("unlinked", h, bob));
+
+        let mut h = register();
+        let bob = provisioned_bob(&mut h);
+        h.record_compromise(&adjudicator(), &subject("bob"), "account-takeover")
+            .unwrap();
+        all.push(("compromised", h, bob));
+
+        // Recovered from the compromise and reactivated, but the sign-in is still closed.
+        let mut h = register();
+        let alice = login_settled_alice(&mut h);
+        let shown = alice_enrols(&mut h, 1);
+        h.record_compromise(&adjudicator(), &subject("alice"), "account-takeover")
+            .unwrap();
+        h.begin_recovery_with_code(&shown[0], RECOVERY_BEGUN_AT)
+            .unwrap();
+        h.complete_recovery(&other_adjudicator(), &subject("alice"), AFTER_QUARANTINE)
+            .unwrap();
+        h.transition_membership(
+            &adjudicator(),
+            &alice,
+            MembershipTransition::Reactivate,
+            "post-recovery",
+        )
+        .unwrap();
+        all.push(("recovered", h, alice));
+
+        // Alice's only sign-in, in another application, is closed: she lost her access.
+        let mut h = register();
+        login_settled_alice(&mut h);
+        with_route(&mut h, APP_B);
+        let (elsewhere, _) = h.join_existing("alice", APP_B, "user-1b").unwrap();
+        let only = alice_cap(&h).binding().unwrap().clone();
+        h.transition_binding(
+            &adjudicator(),
+            &only,
+            BindingTransition::Quarantine,
+            "test-quarantine",
+        )
+        .unwrap();
+        all.push(("no sign-in left", h, elsewhere));
+
+        // Left and joined again: a new membership of the same person in the same application.
+        let mut h = register();
+        let alice = login_settled_alice(&mut h);
+        with_route(&mut h, APP_B);
+        let (on_b, _) = h.join_existing("alice", APP_B, "user-1b").unwrap();
+        first_sign_in(&mut h, &on_b, APP_B, "sub-alice-b");
+        h.leave_as(&subject("alice"), &application(APP_A)).unwrap();
+        h.close_departure_as(&alice).unwrap();
+        let (again, _) = h.join_existing("alice", APP_A, "user-1").unwrap();
+        all.push(("joined again", h, again));
+
+        // The merged person had signed in there; the sign-in was not moved.
+        for restored_by_split in [false, true] {
+            let mut h = register();
+            with_route(&mut h, APP_A);
+            with_route(&mut h, APP_B);
+            let on_b = settled_person(&mut h, "alice", APP_B, "user-1b");
+            first_sign_in(&mut h, &on_b, APP_B, "sub-alice-b");
+            let other = login_settled(&mut h, "alias", "sub-alias");
+            h.open_resolution_case(
+                &adjudicator(),
+                &subject("alias"),
+                case("case-merge"),
+                DuplicateRiskDecision::SuspectedDuplicate,
+                "identity-resolution-case-opened",
+            )
+            .unwrap();
+            merge(&mut h, BTreeSet::new());
+            let holder = if restored_by_split {
+                h.split_merge(
+                    &adjudicator(),
+                    SplitAuthorization {
+                        case: case("case-split"),
+                        merge_case: case("case-merge"),
+                        assignments: BTreeMap::from([(
+                            other,
+                            SplitAssignment::AssignTo {
+                                subject: subject("alias"),
+                            },
+                        )]),
+                    },
+                )
+                .unwrap();
+                "alias"
+            } else {
+                "alice"
+            };
+            let membership = h
+                .pair_reserving_membership(&subject(holder), &application(APP_A))
+                .unwrap()
+                .membership_id
+                .clone();
+            assert_eq!(h.indexes.bindings_of(&membership).count(), 0);
+            all.push((
+                if restored_by_split {
+                    "restored by a split"
+                } else {
+                    "carried over by a merge"
+                },
+                h,
+                membership,
+            ));
+        }
+        all
+    }
+
+    /// Carol, who holds an account in APP_A herself if `existing`, was given the account of alias
+    /// there by a merge that was repaired: with `named`, each account went to its own person,
+    /// else that of alias is ambiguous and policy gave it back to carol. Alias had signed in.
+    fn after_a_repaired_merge(existing: bool, named: bool) -> (RegisterHarness, MembershipId) {
+        let mut h = register();
+        with_core_and_application_route(&mut h, APP_B);
+        with_route(&mut h, APP_A);
+        let login = core_login(&h, APP_B, "sub-carol");
+        sign_up(&mut h, "carol", login);
+        if existing {
+            h.join_existing("carol", APP_A, "user-carol").unwrap();
+        }
+        login_settled(&mut h, "alias", "sub-alias");
+        let split = merge_and_plan_split(&mut h, "carol", "alias", named);
+        let held = held_in_app_a(&h, "carol");
+        if !existing {
+            h.transition_membership(&provisioner(), &held, MembershipTransition::Activate, "x")
+                .unwrap();
+        }
+        h.split_merge(&adjudicator(), split).unwrap();
+        if !existing && !named {
+            h.transition_membership(&adjudicator(), &held, MembershipTransition::Reactivate, "x")
+                .unwrap();
+        }
+        (h, held)
+    }
+
+    fn held_in_app_a(h: &IdentityRegister, who: &str) -> MembershipId {
+        h.pair_reserving_membership(&subject(who), &application(APP_A))
+            .unwrap()
+            .membership_id
+            .clone()
+    }
+
+    /// Every way somebody used an account that a merge, a split, a leave or a claim then took
+    /// from under it, with the account an invitation is tried on.
+    fn used_before() -> Vec<(&'static str, RegisterHarness, MembershipId)> {
+        let mut all = Vec::new();
+        let (h, held) = after_a_repaired_merge(false, false);
+        all.push(("ambiguous, new account", h, held));
+        let (h, held) = after_a_repaired_merge(true, false);
+        all.push(("ambiguous, existing account", h, held));
+        let (h, held) = after_a_repaired_merge(true, true);
+        all.push(("undone, existing account", h, held));
+
+        // The new account went with the split; she joined again by herself.
+        let (mut h, _) = after_a_repaired_merge(false, true);
+        let (again, _) = h.join_existing("carol", APP_A, "user-carol").unwrap();
+        all.push(("undone, joined later", h, again));
+
+        // She kept the ambiguous account, ended it and joined again.
+        let (mut h, held) = after_a_repaired_merge(false, false);
+        h.transition_membership(
+            &adjudicator(),
+            &held,
+            MembershipTransition::Supersede,
+            "ended",
+        )
+        .unwrap();
+        let (again, _) = h.join_existing("carol", APP_A, "user-carol").unwrap();
+        all.push(("ambiguous, joined again", h, again));
+
+        // As before, and then a later merge moved the new account on, split as ambiguous too.
+        for named in [false, true] {
+            let (mut h, held) = after_a_repaired_merge(false, false);
+            h.transition_membership(
+                &adjudicator(),
+                &held,
+                MembershipTransition::Supersede,
+                "ended",
+            )
+            .unwrap();
+            h.join_existing("carol", APP_A, "user-carol").unwrap();
+            let login = core_login(&h, APP_B, "sub-dana");
+            sign_up(&mut h, "dana", login);
+            let split = merge_and_plan_split(&mut h, "dana", "carol", named);
+            h.split_merge(&adjudicator(), split).unwrap();
+            let who = if named { "carol" } else { "dana" };
+            // As after the person's own return, or the decision about the account.
+            h.person_mut(&subject(who)).unwrap().control = ControlState::Controlled;
+            let held = held_in_app_a(&h, who);
+            if !named {
+                h.transition_membership(
+                    &adjudicator(),
+                    &held,
+                    MembershipTransition::Reactivate,
+                    "x",
+                )
+                .unwrap();
+            }
+            all.push(("ended, joined and merged on", h, held));
+        }
+
+        // The merged account was carried on by a later merge before the first one was split.
+        let mut h = register();
+        with_core_and_application_route(&mut h, APP_B);
+        with_route(&mut h, APP_A);
+        for who in ["carol", "dana"] {
+            let login = core_login(&h, APP_B, &format!("sub-{who}"));
+            sign_up(&mut h, who, login);
+        }
+        login_settled(&mut h, "alias", "sub-alias");
+        let first = merge_and_plan_split(&mut h, "carol", "alias", false);
+        merge_and_plan_split(&mut h, "dana", "carol", false);
+        h.split_merge(&adjudicator(), first).unwrap();
+        let held = held_in_app_a(&h, "dana");
+        h.transition_membership(&adjudicator(), &held, MembershipTransition::Reactivate, "x")
+            .unwrap();
+        all.push(("ambiguous below a later merge", h, held));
+
+        // Somebody signed in to the account while carol held it by mistake. The split gives the
+        // account the application declared back to its own person.
+        let mut h = register();
+        with_core_and_application_route(&mut h, APP_B);
+        with_route(&mut h, APP_A);
+        let login = core_login(&h, APP_B, "sub-carol");
+        sign_up(&mut h, "carol", login);
+        let declared = unclaimed(&mut h);
+        let holder = h.membership(&declared).unwrap().subject.to_string();
+        let split = merge_and_plan_split(&mut h, "carol", &holder, true);
+        let held = held_in_app_a(&h, "carol");
+        h.transition_membership(&provisioner(), &held, MembershipTransition::Activate, "x")
+            .unwrap();
+        first_sign_in(&mut h, &held, APP_A, "sub-meanwhile");
+        h.split_merge(&adjudicator(), split).unwrap();
+        // As after the person's own return.
+        h.person_mut(&subject(&holder)).unwrap().control = ControlState::Controlled;
+        let held = held_in_app_a(&h, &holder);
+        all.push(("used while merged", h, held));
+
+        // Alias had left before the merge, and the person both are now joined.
+        let mut h = register();
+        with_core_and_application_route(&mut h, APP_B);
+        with_route(&mut h, APP_A);
+        let login = core_login(&h, APP_B, "sub-carol");
+        sign_up(&mut h, "carol", login);
+        let left = login_settled(&mut h, "alias", "sub-alias");
+        h.leave_as(&subject("alias"), &application(APP_A)).unwrap();
+        h.close_departure_as(&left).unwrap();
+        merge_and_plan_split(&mut h, "carol", "alias", true);
+        let (again, _) = h.join_existing("carol", APP_A, "user-carol").unwrap();
+        all.push(("merged after leaving", h, again));
+
+        // Somebody claimed the account the earlier holder had signed in to.
+        for app in [APP_A, "app-three"] {
+            let mut h = register();
+            with_core_and_application_route(&mut h, APP_B);
+            with_route(&mut h, APP_A);
+            h.register_application(&registry(), application("app-three"), tenant_one())
+                .unwrap();
+            with_route(&mut h, "app-three");
+            let login = core_login(&h, APP_B, "sub-dana");
+            sign_up(&mut h, "dana", login);
+            let declared = unclaimed(&mut h);
+            let holder = h.membership(&declared).unwrap().subject.to_string();
+            first_sign_in(&mut h, &declared, APP_A, "sub-holder");
+            let cap = h
+                .login_session_capability(core_login(&h, APP_B, "sub-dana"), tokens::NOW)
+                .unwrap();
+            h.claim_unclaimed_membership(&cap, &declared, "ceremony-001", tokens::NOW)
+                .unwrap();
+            let (again, _) = h.join_existing(&holder, app, "user-again").unwrap();
+            all.push(("claimed away", h, again));
+        }
+        all
+    }
+
+    /// Merge `duplicate` into `continuing` without any sign-in. The split that repairs it gives
+    /// each account to its own person if `named`, else what it moved is ambiguous.
+    fn merge_and_plan_split(
+        h: &mut RegisterHarness,
+        continuing: &str,
+        duplicate: &str,
+        named: bool,
+    ) -> SplitAuthorization {
+        let id = case(&format!("case-{duplicate}"));
+        h.open_resolution_case(
+            &adjudicator(),
+            &subject(duplicate),
+            id.clone(),
+            DuplicateRiskDecision::SuspectedDuplicate,
+            "review",
+        )
+        .unwrap();
+        let merged = h
+            .merge_persons(
+                &adjudicator(),
+                MergeAuthorization {
+                    case: id.clone(),
+                    continuing: subject(continuing),
+                    duplicate: subject(duplicate),
+                    rebind: BTreeSet::new(),
+                },
+            )
+            .unwrap();
+        let assignments = merged
+            .memberships
+            .into_iter()
+            .map(|row| {
+                let subject = row.origin_subject;
+                let to = match row.outcome {
+                    MergeMembershipOutcome::RemainedCurrent => {
+                        SplitAssignment::RemainsWith { subject }
+                    }
+                    _ if named => SplitAssignment::AssignTo { subject },
+                    _ => SplitAssignment::Ambiguous,
+                };
+                (row.origin_membership, to)
+            })
+            .collect();
+        SplitAuthorization {
+            case: case(&format!("split-{duplicate}")),
+            merge_case: id,
+            assignments,
+        }
+    }
+
+    #[test]
+    fn an_account_somebody_used_awaits_no_first_sign_in_whoever_holds_it_now() {
+        let mut accepted = Vec::new();
+        for (case, mut h, membership) in used_before() {
+            h.register = rows_roundtrip(&h);
+            let application = h.membership(&membership).unwrap().application.clone();
+            let before = h.register.clone();
+            if h.issue_invitation(&provisioner(), &membership, &secret(1), tokens::NOW)
+                .is_ok()
+            {
+                accepted.push(format!("{case}: issued"));
+                h.register = before;
+            } else {
+                assert_whole_state_eq(&before, &h);
+            }
+            // One from before counts no more.
+            outstanding_invitation(&mut h, &membership, 1);
+            let before = h.register.clone();
+            if h.redeem_with(
+                &secret(1).expose_once(),
+                application.as_str(),
+                "sub-stranger",
+                tokens::NOW,
+            )
+            .is_ok()
+            {
+                accepted.push(format!("{case}: redeemed"));
+            } else {
+                assert_whole_state_eq(&before, &h);
+            }
+        }
+        assert_eq!(accepted, [""; 0]);
+    }
+
+    /// Whom no invitation lets in, two adjudicators can: nobody is left without a way back.
+    #[test]
+    fn whoever_holds_an_account_somebody_used_can_be_returned() {
+        let mut stranded = Vec::new();
+        for (case, mut h, membership) in used_before() {
+            let who = h.membership(&membership).unwrap().subject.clone();
+            let own: Vec<_> = h
+                .memberships_of(&who)
+                .flat_map(|held| h.provider_bindings_of(&held.membership_id))
+                .filter(|sign_in| sign_in.state == BindingState::Active)
+                .map(|sign_in| sign_in.binding_id.clone())
+                .collect();
+            for sign_in in own {
+                h.unlink_as(&sign_in).unwrap();
+            }
+            if h.return_ground(&who).is_err() {
+                stranded.push(case);
+            }
+        }
+        assert_eq!(stranded, [""; 0]);
+    }
+
+    /// An invitation that was open when the merge was repaired lets nobody in either.
+    #[test]
+    fn an_invitation_from_before_a_split_is_not_redeemed_after_it() {
+        let mut h = register();
+        with_core_and_application_route(&mut h, APP_B);
+        with_route(&mut h, APP_A);
+        let login = core_login(&h, APP_B, "sub-carol");
+        sign_up(&mut h, "carol", login);
+        let (own, _) = h.join_existing("carol", APP_A, "user-carol").unwrap();
+        login_settled(&mut h, "alias", "sub-alias");
+        h.issue_invitation(&provisioner(), &own, &secret(1), tokens::NOW)
+            .unwrap();
+        let split = merge_and_plan_split(&mut h, "carol", "alias", false);
+        h.split_merge(&adjudicator(), split).unwrap();
+        assert_eq!(h.membership(&own).unwrap().state, MembershipState::Active);
+        assert!(
+            h.redeem_with(&secret(1).expose_once(), APP_A, "sub-stranger", tokens::NOW)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn an_invitation_is_issued_only_for_a_first_sign_in() {
+        let mut accepted = Vec::new();
+        for (case, mut h, membership) in past_the_first_sign_in() {
+            let before = h.register.clone();
+            if h.issue_invitation(&provisioner(), &membership, &secret(1), tokens::NOW)
+                .is_ok()
+            {
+                accepted.push(case);
+                continue;
+            }
+            assert_whole_state_eq(&before, &h);
+        }
+        assert_eq!(accepted, [""; 0]);
+    }
+
+    #[test]
+    fn an_outstanding_invitation_is_redeemed_only_for_a_first_sign_in() {
+        let mut accepted = Vec::new();
+        for (case, mut h, membership) in past_the_first_sign_in() {
+            // As if it had been issued before the person signed in, was suspended or lost access.
+            let application = h.membership(&membership).unwrap().application.clone();
+            outstanding_invitation(&mut h, &membership, 1);
+            h.register = rows_roundtrip(&h);
+            let before = h.register.clone();
+            let app = application.as_str();
+            for sub in ["sub-alice", "sub-stranger"] {
+                if h.redeem_with(&secret(1).expose_once(), app, sub, tokens::NOW)
+                    .is_ok()
+                {
+                    accepted.push(case);
+                    break;
+                }
+                assert_whole_state_eq(&before, &h);
+            }
+        }
+        assert_eq!(accepted, [""; 0]);
+    }
+
+    #[test]
+    fn a_person_with_a_sign_in_is_invited_to_a_first_one_in_another_application() {
+        let mut h = register();
+        login_settled_alice(&mut h);
+        with_route(&mut h, APP_B);
+        let (elsewhere, _) = h.join_existing("alice", APP_B, "user-1b").unwrap();
+        h.issue_invitation(&provisioner(), &elsewhere, &secret(1), tokens::NOW)
+            .unwrap();
+        let redeemed = h
+            .redeem_with(&secret(1).expose_once(), APP_B, "sub-alice-b", tokens::NOW)
+            .unwrap();
+        assert_eq!(redeemed.membership, elsewhere);
+    }
+
+    #[test]
+    fn a_compromise_withdraws_every_outstanding_invitation_of_the_person() {
+        let mut h = register();
+        login_settled_alice(&mut h);
+        let bob = settled_person(&mut h, "bob", APP_A, "user-bob");
+        let (elsewhere, _) = h.join_existing("alice", APP_B, "user-1b").unwrap();
+        for (membership, seed) in [(&elsewhere, 1), (&bob, 2)] {
+            h.issue_invitation(&provisioner(), membership, &secret(seed), tokens::NOW)
+                .unwrap();
+        }
+        h.record_compromise(&adjudicator(), &subject("alice"), "account-takeover")
+            .unwrap();
+        let after = rows_roundtrip(&h);
+        assert!(!invited_to(&after, &elsewhere));
+        assert!(invited_to(&after, &bob));
+        let withdrawn: Vec<_> = after
+            .events()
+            .iter()
+            .filter(|event| event.kind == IdentityEventKind::InvitationWithdrawn)
+            .map(|event| event.membership.clone())
+            .collect();
+        assert_eq!(withdrawn, [Some(elsewhere)]);
     }
 }

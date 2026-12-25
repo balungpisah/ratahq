@@ -314,7 +314,7 @@ async fn two_adjudicators_merge_and_then_split_the_merge_under_dual_control() {
         .expect("dual control journalled");
     assert!(matches!(
         &approval.kind,
-        IdentityEventKind::DualControlApproved { proposal: id, action, case, proposer, proposer_reason_class }
+        IdentityEventKind::DualControlApproved { proposal: id, action, case: Some(case), proposer, proposer_reason_class }
             if id == &proposal.proposal_id && action == "merge" && case.as_str() == "case-7m1"
                 && proposer.as_str() == FIRST.0 && proposer_reason_class == "same-human-evidence"
     ));
@@ -2011,6 +2011,7 @@ async fn claim_replacement(
                 "duplicate-review-complete",
             )?;
             owner.transition_identity_membership(
+                MANAGEMENT_CLIENT,
                 membership.as_str(),
                 MembershipTransition::Activate,
                 "approved",
@@ -2042,6 +2043,7 @@ async fn claim_replacement(
                 .touch_identity()
                 .complete_recovery(&adjudicator, &original, after_recovery)?;
             owner.transition_identity_membership(
+                MANAGEMENT_CLIENT,
                 replacement.as_str(),
                 MembershipTransition::Reactivate,
                 "approved",
@@ -3095,33 +3097,27 @@ fn test_actor() -> ratahq_identity::domain::ActorRef {
     ratahq_identity::domain::ActorRef::new("test-operator").unwrap()
 }
 
-/// Invite somebody to alice's membership, who redeems it.
+/// Somebody an invitation let in to alice's membership.
 fn invite(owner: &mut RataHqService) -> Result<ratahq_identity::domain::BindingId, ServiceError> {
     invite_as(owner, "alice", INVITED)
 }
 
-/// Invite `sub` to the membership of `who`, and redeem it.
+/// `sub`, whom an invitation let in to the membership of `who`.
 fn invite_as(
     owner: &mut RataHqService,
     who: &str,
     sub: &str,
 ) -> Result<ratahq_identity::domain::BindingId, ServiceError> {
-    let provisioner = owner
-        .bootstrap
-        .grant(IdentityActorRole::IdentityProvisioner, test_actor())?;
     let membership = owner
         .identity()
         .pair_reserving_membership(&SubjectId::new(who).unwrap(), &consumer_application())
         .unwrap()
         .membership_id
         .clone();
-    let secret = ratahq_identity::InvitationSecret::from_csprng_bytes([1; 32]);
     let login = login(owner.identity(), sub);
-    let identity = owner.touch_identity();
-    identity.issue_invitation(&provisioner, &membership, &secret, NOW)?;
-    Ok(identity
-        .redeem_invitation(&secret.expose_once(), login, NOW)?
-        .binding)
+    Ok(owner
+        .touch_identity()
+        .test_let_in_by_invitation(&membership, login)?)
 }
 
 /// Whoever signs in with `sub` claims the membership declared in `application`.
@@ -4527,6 +4523,7 @@ fn regain_control(owner: &mut RataHqService, who: &str) -> Result<(), ServiceErr
         NOW + ratahq_identity::recovery::RECOVERY_QUARANTINE_SECONDS,
     )?;
     owner.transition_identity_membership(
+        MANAGEMENT_CLIENT,
         membership.as_str(),
         ratahq_identity::MembershipTransition::Reactivate,
         "approved",

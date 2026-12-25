@@ -709,6 +709,7 @@ async fn suspend_bob(world: &World) {
     service
         .commit(move |owner| {
             owner.transition_identity_membership(
+                "client-http-management",
                 &membership,
                 ratahq_identity::MembershipTransition::Suspend,
                 "incident",
@@ -860,6 +861,15 @@ async fn only_the_applications_own_workload_issues_invitations_and_sees_the_secr
     // The newest invitation is the one that redeems; the replaced first one does not.
     assert_eq!(redeem(&world, APP, &first_invitation).await, FAILED);
     assert_eq!(redeem(&world, APP, &shown).await, "/me?signin=redeemed");
+    // Bob has signed in, so nobody is invited to that membership again. The receipt still answers.
+    let (status, again, problem) =
+        issue_invitation(&world.app, &world.consumer, &bob_handle, "bob-third", at).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{problem}");
+    assert_eq!(problem["code"], "membership-not-admitted");
+    assert_eq!(again, None);
+    let (status, _, body) =
+        issue_invitation(&world.app, &world.consumer, &bob_handle, "bob-second", at).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
     // The consumer workload of APP cannot issue for a membership of another application.
     let (status, shown_foreign, problem) = issue_invitation(
         &world.app,

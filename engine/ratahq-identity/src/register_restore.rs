@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 
 use super::*;
+use crate::recovery::RecoveryBasis;
 
 /// The serialized form of an [`IdentityRegister`], decoded only by the test harness
 /// [`IdentityRegister::restore`] so a test can tamper with any collection, including the
@@ -163,8 +164,8 @@ impl RestoredRegisterView<'_> {
                 "{what} names a sign-in it cannot have come through"
             ))
         };
-        // A link is made from a session of the same membership; a merge copies the sign-in it
-        // moves. Nothing else records a source.
+        // A link is made from a session of the same membership; a merge or a split copies the
+        // sign-in it moves. Nothing else records a source.
         for binding in self.bindings.values() {
             let Some(source_id) = &binding.added_through else {
                 continue;
@@ -175,7 +176,7 @@ impl RestoredRegisterView<'_> {
                         BindingCause::Link | BindingCause::LeaveCancelled => {
                             source.membership_id == binding.membership_id
                         }
-                        BindingCause::MergeRebind => {
+                        BindingCause::MergeRebind | BindingCause::SplitMove => {
                             binding.predecessor.as_ref() == Some(source_id)
                                 && source.successor.as_ref() == Some(&binding.binding_id)
                         }
@@ -217,6 +218,17 @@ impl RestoredRegisterView<'_> {
             {
                 return Self::refuse_restore("inconsistent departure record".into());
             }
+            if membership.before_compromise.is_some_and(|before| {
+                !matches!(
+                    membership.state,
+                    MembershipState::Suspended | MembershipState::Leaving
+                ) || next_membership_state(before, MembershipTransition::Leave).is_none()
+            }) {
+                return Self::refuse_restore(format!(
+                    "membership {} records a state from before a compromise it cannot have had",
+                    membership.membership_id
+                ));
+            }
             if let Some(source) = &membership.claimed_through
                 && (on_membership(source, &membership.membership_id)
                     || !signs_in(source, &membership.subject))
@@ -232,14 +244,13 @@ impl RestoredRegisterView<'_> {
             }
         }
         for (person, attempt) in self.recovery_attempts {
-            if attempt
-                .added_through
+            let begun = attempt.code().map(|(membership, _)| membership);
+            if attempt.added_through().is_some_and(|source| {
+                !begun.is_some_and(|membership| on_membership(source, membership))
+            }) || attempt
+                .contested_through
                 .as_ref()
-                .is_some_and(|source| !on_membership(source, &attempt.membership))
-                || attempt
-                    .contested_through
-                    .as_ref()
-                    .is_some_and(|source| !signs_in(source, person))
+                .is_some_and(|source| !signs_in(source, person))
             {
                 return refuse(format!("the recovery of {person}"));
             }
@@ -347,25 +358,195 @@ impl RestoredRegisterView<'_> {
                 return refuse();
             }
         }
-        for (subject, attempt) in self.recovery_attempts {
-            let person_ok = self.persons.get(subject).is_some_and(|person| {
-                attempt.contested_at.is_some() || person.control == ControlState::RecoveryHeld
-            });
-            let membership_ok = self
-                .memberships
-                .get(&attempt.membership)
-                .is_some_and(|membership| &membership.subject == subject);
-            if !person_ok
-                || !membership_ok
-                || attempt.quarantine_until
-                    < attempt
-                        .begun_at
-                        .saturating_add(crate::recovery::RECOVERY_QUARANTINE_SECONDS)
+        self.check_returns()?;
+        let mut requests = BTreeSet::new();
+        for person in self.persons.values() {
+            // Only its pending recovery ends a hold.
+            if person.control == ControlState::RecoveryHeld
+                && !self
+                    .recovery_attempts
+                    .get(&person.subject)
+                    .is_some_and(|attempt| attempt.contested_at.is_none())
             {
+                return refuse();
+            }
+            // Recorders are kept while a compromise is, and while a recovery answers it.
+            let answered = self
+                .recovery_attempts
+                .get(&person.subject)
+                .is_some_and(|attempt| attempt.prior_control == ControlState::Compromised);
+            let held = person.control == ControlState::Compromised
+                || (person.control == ControlState::RecoveryHeld && answered);
+            if (!held && !person.compromise_held_names.is_empty())
+                || !person.compromise_held_names.iter().all(|id| {
+                    self.bindings.get(id).is_some_and(|name| {
+                        crate::account_return::is_account_name(name)
+                            && name.state == BindingState::Quarantined
+                            && self
+                                .memberships
+                                .get(&name.membership_id)
+                                .is_some_and(|held| held.subject == person.subject)
+                    })
+                })
+            {
+                return Self::refuse_restore(format!(
+                    "person {} records account names no compromise quarantined",
+                    person.subject
+                ));
+            }
+            if !person.compromise_recorders.is_empty() && !held {
+                return refuse();
+            }
+        }
+        for (subject, attempt) in self.recovery_attempts {
+            let Some(person) = self.persons.get(subject) else {
+                return refuse();
+            };
+            let ok = match &attempt.basis {
+                RecoveryBasis::Code {
+                    membership,
+                    quarantine_until,
+                    ..
+                } => {
+                    (attempt.contested_at.is_some() || person.control == ControlState::RecoveryHeld)
+                        && self
+                            .memberships
+                            .get(membership)
+                            .is_some_and(|membership| &membership.subject == subject)
+                        && *quarantine_until
+                            >= attempt
+                                .begun_at
+                                .saturating_add(crate::recovery::RECOVERY_QUARANTINE_SECONDS)
+                }
+                RecoveryBasis::Return(open) => {
+                    requests.insert(&open.request) && self.return_holds(person, attempt, open)
+                }
+            };
+            if !ok {
                 return refuse();
             }
         }
         Ok(())
+    }
+
+    /// An id names one return of one person, for good. The sign-ins that returns gave are
+    /// exactly those their people's closed access names, each once.
+    fn check_returns(&self) -> Result<(), IdentityError> {
+        let refuse = || Self::refuse_restore("return state fails revalidation".to_owned());
+        let mut returns = BTreeSet::new();
+        let mut through = BTreeSet::new();
+        for (subject, person) in self.persons {
+            let open =
+                self.recovery_attempts
+                    .get(subject)
+                    .and_then(|attempt| match &attempt.basis {
+                        RecoveryBasis::Return(open) => Some(open),
+                        RecoveryBasis::Code { .. } => None,
+                    });
+            let stopped = person.stopped_return.as_ref();
+            if !person.returns.iter().all(|id| returns.insert(id))
+                || open.is_some_and(|open| !person.returns.contains(&open.return_id))
+                || stopped.is_some_and(|stopped| {
+                    !person.returns.contains(&stopped.return_id)
+                        || open.is_some_and(|open| open.return_id == stopped.return_id)
+                })
+            {
+                return refuse();
+            }
+            if let Some(closed) = &person.closed_access
+                && (closed.at_epoch == 0
+                    || closed.at_epoch > person.person_epoch
+                    || closed.through.is_empty()
+                    || closed.through.len() > person.returns.len()
+                    || !closed.through.iter().all(|id| through.insert(id)))
+            {
+                return refuse();
+            }
+        }
+        let given: BTreeSet<&BindingId> = self
+            .bindings
+            .values()
+            .filter(|binding| binding.cause == BindingCause::Recovery)
+            .map(|binding| &binding.binding_id)
+            .collect();
+        if given != through {
+            return refuse();
+        }
+        Ok(())
+    }
+
+    /// Whether `open` is a return the register would have stored for `person`: approved by
+    /// somebody who may, never contested (a stopped one leaves no attempt), of memberships the
+    /// person holds at epochs they had, with a wait and a time to complete it that are exactly
+    /// the governed ones after an equally recorded start.
+    fn return_holds(
+        &self,
+        person: &PersonRecord,
+        attempt: &crate::recovery::RecoveryAttempt,
+        open: &crate::account_return::OpenReturn,
+    ) -> bool {
+        use crate::account_return::{RETURN_USE_SECONDS, RETURN_WAIT_SECONDS};
+        let deadlines_ok = match (open.wait_until, open.use_until) {
+            (None, None) => true,
+            (Some(wait_until), Some(use_until)) => {
+                wait_until >= attempt.begun_at.saturating_add(RETURN_WAIT_SECONDS)
+                    && wait_until.checked_add(RETURN_USE_SECONDS) == Some(use_until)
+            }
+            _ => false,
+        };
+        use crate::account_return::ReturnGround;
+        // Every recorder of the compromise it answers is known, and did not approve it.
+        let conflict_ok = match attempt.prior_control {
+            ControlState::Compromised => person
+                .compromise_recorders
+                .iter()
+                .eq(&attempt.conflicted_adjudicators),
+            ControlState::Uncontrolled => {
+                person.restored_by_split.is_some() && attempt.conflicted_adjudicators.is_empty()
+            }
+            ControlState::Controlled => attempt.conflicted_adjudicators.is_empty(),
+            ControlState::RecoveryHeld => false,
+        } && !attempt.conflicted_adjudicators.contains(&open.approved_by)
+            && (attempt.prior_control != ControlState::Compromised
+                || !attempt.conflicted_adjudicators.is_empty())
+            && matches!(
+                (attempt.prior_control, open.ground),
+                (ControlState::Compromised, ReturnGround::Compromised)
+                    | (ControlState::Uncontrolled, ReturnGround::Split)
+                    | (
+                        ControlState::Controlled,
+                        ReturnGround::NoCoreSignIn | ReturnGround::NoSignIn
+                    )
+            );
+        person.control == ControlState::RecoveryHeld
+            && person.disposition == PersonDisposition::Canonical
+            && attempt.contested_at.is_none()
+            && attempt.contested_through.is_none()
+            && deadlines_ok
+            && conflict_ok
+            && (!open.sign_in_taken
+                || self.bindings.values().any(|binding| {
+                    !binding.taken_by.is_empty()
+                        && self
+                            .memberships
+                            .get(&binding.membership_id)
+                            .is_some_and(|membership| membership.subject == person.subject)
+                }))
+            && open.overrules.as_ref()
+                == open
+                    .overrules
+                    .as_ref()
+                    .and(person.stopped_return.as_ref())
+                    .filter(|stopped| !stopped.expired)
+                    .map(|stopped| &stopped.return_id)
+            && open.memberships.iter().all(|(id, approved)| {
+                self.memberships.get(id).is_some_and(|membership| {
+                    membership.subject == person.subject
+                        && approved.membership_epoch <= membership.membership_epoch
+                        && (!crate::account_return::unchanged(approved, membership)
+                            || approved.lifted.is_subset(&membership.holds()))
+                })
+            })
     }
 
     /// Every passkey set belongs to a known person, every passkey is one this service would have
@@ -869,7 +1050,7 @@ impl RegisterParts {
             &self.passkeys,
             self.merges.values(),
         );
-        Ok(IdentityRegister {
+        let register = IdentityRegister {
             operator: self.operator,
             handle_key: self.handle_key,
             applications: base_map(depths::APPLICATIONS, self.applications),
@@ -891,7 +1072,10 @@ impl RegisterParts {
             next_sequence: self.next_sequence,
             events: RetainedEvents::from_ordered(self.events, self.next_sequence),
             indexes,
-        })
+        };
+        register.check_open_requests()?;
+        register.check_closed_sign_ins()?;
+        Ok(register)
     }
 }
 
@@ -1364,10 +1548,16 @@ mod tests {
         let cap = alice_stepped_up(&register, StepUpAction::Unlink);
         register.unlink_binding(&cap, &second).unwrap();
         restore_forged(&register, |_| {}).unwrap();
-        for field in ["added_through", "contested_through"] {
+        for path in [&["basis", "added_through"][..], &["contested_through"]] {
             for source in ["bnd-000000000099", foreign.as_str()] {
                 refused_with(
-                    accepted(&register, ["recovery_attempts", "alice", field], source),
+                    restore_forged(&register, |snapshot| {
+                        let mut at = &mut snapshot["recovery_attempts"]["alice"];
+                        for part in path {
+                            at = &mut at[*part];
+                        }
+                        *at = serde_json::json!(source);
+                    }),
                     cannot,
                 );
             }
@@ -1426,7 +1616,7 @@ mod tests {
             person
                 .as_object_mut()
                 .unwrap()
-                .remove("compromise_recorded_by")
+                .remove("compromise_recorders")
                 .unwrap();
         })
         .unwrap();
@@ -1434,8 +1624,8 @@ mod tests {
             restored
                 .person(&subject("alice"))
                 .unwrap()
-                .compromise_recorder(),
-            Some(crate::person::CompromiseRecorder::Unknown)
+                .compromise_recorders(),
+            Some(&BTreeSet::new())
         );
         assert_eq!(rows_roundtrip(&restored), restored);
         // No recovery begins, so no adjudicator can complete one, and no code is consumed.

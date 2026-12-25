@@ -1238,6 +1238,7 @@ async fn a_suspended_membership_signs_in_to_a_read_only_rights_session_that_sees
                 .membership_id
                 .to_string();
             owner.transition_identity_membership(
+                "client-http-management",
                 &membership,
                 ratahq_identity::MembershipTransition::Suspend,
                 "policy",

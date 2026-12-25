@@ -105,6 +105,12 @@ canonical_identifier!(
     "membership_id"
 );
 canonical_identifier!(
+    /// One return of an account: the owning service's identifier of the proposal that two
+    /// adjudicators decided.
+    ReturnId,
+    "return_id"
+);
+canonical_identifier!(
     /// The immutable, non-reassigned identifier of one external-principal or
     /// application-account binding.
     BindingId,

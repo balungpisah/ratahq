@@ -686,6 +686,57 @@ async fn restore_refuses_an_adjudication_scope_outside_the_installed_adjudicator
     assert!(plain.get("adjudication_clients").is_none());
 }
 
+/// A return of the account may not be approved by whoever ended one of its memberships, so the
+/// register has to know who that was.
+#[tokio::test]
+async fn a_membership_transition_is_recorded_under_whoever_decided_it() {
+    use ratahq_identity::MembershipTransition;
+
+    let mut service = seeded(InMemoryStore::new()).await;
+    provision_alice(&mut service).await;
+    let membership = service
+        .service()
+        .identity()
+        .pair_reserving_membership(
+            &SubjectId::new("alice").unwrap(),
+            &ratahq_identity::ApplicationId::new(CONSUMER_APPLICATION).unwrap(),
+        )
+        .unwrap()
+        .membership_id
+        .to_string();
+    for unknown in [CONSUMER_CLIENT, "identity-provisioning", ""] {
+        assert_eq!(
+            refusal_code(
+                service
+                    .commit(|owner| owner.transition_identity_membership(
+                        unknown,
+                        &membership,
+                        MembershipTransition::Supersede,
+                        "disputed",
+                    ))
+                    .await
+                    .unwrap_err()
+            ),
+            "identity-authority-insufficient"
+        );
+    }
+    for (actor, transition) in [
+        (MANAGEMENT_CLIENT, MembershipTransition::Suspend),
+        (ADJUDICATOR_CLIENT, MembershipTransition::Supersede),
+        (MANAGEMENT_CLIENT, MembershipTransition::Tombstone),
+    ] {
+        service
+            .commit(|owner| {
+                owner.transition_identity_membership(actor, &membership, transition, "disputed")
+            })
+            .await
+            .unwrap();
+        let events = service.service().identity().events();
+        let last = events.iter().next_back().unwrap();
+        assert_eq!(last.actor.actor_ref.as_str(), actor);
+    }
+}
+
 async fn try_token(
     service: &mut PersistedService<InMemoryStore>,
     client: &str,

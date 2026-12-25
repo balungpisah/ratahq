@@ -122,6 +122,16 @@ impl RoleCapability {
         }
     }
 
+    /// What the adjudicator who approved a return decided by name, applied when the person
+    /// completes it. Crate-private: the only caller is that completion, with the approver the
+    /// return records.
+    pub(crate) fn of_approved_return(approver: ActorRef) -> Self {
+        Self {
+            role: IdentityActorRole::IdentityAdjudicator,
+            actor_ref: approver,
+        }
+    }
+
     /// Unchecked mint for this crate's own unit tests, which exercise role gates directly.
     #[cfg(test)]
     pub(crate) fn for_test(role: IdentityActorRole, actor_ref: ActorRef) -> Self {

@@ -85,6 +85,8 @@ pub use journal::{Events, RetainedEvents};
 #[path = "register_rows.rs"]
 mod rows;
 pub use rows::{IDENTITY_COLLECTIONS, RegisterLoader};
+#[path = "register_return.rs"]
+mod account_return;
 #[path = "register_invitations.rs"]
 mod invitations;
 #[path = "register_passkeys.rs"]
@@ -905,7 +907,11 @@ impl IdentityRegister {
             },
             person_epoch: 1,
             restored_by_split: None,
-            compromise_recorded_by: None,
+            compromise_recorders: BTreeSet::new(),
+            compromise_held_names: BTreeSet::new(),
+            closed_access: None,
+            returns: BTreeSet::new(),
+            stopped_return: None,
         };
         let uncertainty = person.uncertainty();
         // Person creation, the optional resolution case, the membership, the binding, and the
@@ -1293,6 +1299,32 @@ impl IdentityRegister {
         reason_class: &str,
     ) -> Result<MembershipState, IdentityError> {
         self.preflighted(|register| {
+            let after = register.settle_membership(cap, membership_id, transition, reason_class)?;
+            if matches!(
+                transition,
+                MembershipTransition::Supersede | MembershipTransition::Tombstone
+            ) {
+                let sign_ins: Vec<BindingId> = register
+                    .provider_bindings_of(membership_id)
+                    .map(|binding| binding.binding_id.clone())
+                    .collect();
+                for sign_in in sign_ins {
+                    register.record_taker(cap, &sign_in);
+                }
+            }
+            Ok(after)
+        })
+    }
+
+    /// [`Self::transition_membership`] as a consequence of what two adjudicators decided.
+    fn settle_membership(
+        &mut self,
+        cap: &RoleCapability,
+        membership_id: &MembershipId,
+        transition: MembershipTransition,
+        reason_class: &str,
+    ) -> Result<MembershipState, IdentityError> {
+        self.preflighted(|register| {
             if matches!(
                 transition,
                 MembershipTransition::Leave | MembershipTransition::CloseTermination
@@ -1407,6 +1439,10 @@ impl IdentityRegister {
             membership_mut.departure_replayed = false;
         }
         membership_mut.state = after;
+        // A leave can be cancelled, so it keeps what a compromise suspended.
+        if !matches!(after, MembershipState::Suspended | MembershipState::Leaving) {
+            membership_mut.before_compromise = None;
+        }
         membership_mut.membership_epoch = next_membership_epoch;
         let membership_epoch = membership_mut.membership_epoch;
         let binding_epoch = membership_mut.binding_epoch;
@@ -1533,6 +1569,7 @@ impl IdentityRegister {
                     .collect(),
                 starter: None,
                 notified: false,
+                person_decides: false,
             })
         } else {
             None
@@ -1659,6 +1696,12 @@ impl IdentityRegister {
                 membership_id,
                 SubjectSessionClass::Departure,
             )?;
+            let held = register.persons.get(&subject).map(|person| person.control);
+            if held == Some(ControlState::RecoveryHeld) {
+                return Err(IdentityError::SubjectCapabilityRefused {
+                    reason: "nobody finishes a leave while the account is being returned",
+                });
+            }
             // Close is the second half of leave: the same `Leave` step-up covers it.
             register.require_step_up(cap, crate::subject::StepUpAction::Leave)?;
             register.transition_membership(
@@ -1784,6 +1827,12 @@ impl IdentityRegister {
                 action: "link a binding",
             });
         }
+        // The return of an account closed every sign-in from before it for good.
+        if self.closed_by_return(subject, authenticated.key()) {
+            return Err(IdentityError::ReturnRefused {
+                refusal: crate::account_return::ReturnRefusal::OldSignIn,
+            });
+        }
         self.preflight_attach(&reserved, &authenticated.key().canonical())?;
         Ok(reserved)
     }
@@ -1845,6 +1894,51 @@ impl IdentityRegister {
         reason_class: &str,
     ) -> Result<(), IdentityError> {
         self.preflighted(|register| {
+            register.settle_binding(cap, binding_id, transition, reason_class)?;
+            // Every other transition takes it away.
+            if transition != BindingTransition::Restore {
+                register.record_taker(cap, binding_id);
+            }
+            Ok(())
+        })
+    }
+
+    /// Whoever takes a provider sign-in away alone, and is not its person, approves no return of
+    /// that person. An open return is not completed any more: the sign-in could have objected.
+    fn record_taker(&mut self, cap: &RoleCapability, sign_in: &BindingId) {
+        let actor = cap.actor();
+        if actor.role == IdentityActorRole::SubjectController {
+            return;
+        }
+        let Some(binding) = self
+            .bindings
+            .get_mut(sign_in)
+            .filter(|binding| matches!(binding.key, BindingKey::ExternalPrincipal(_)))
+        else {
+            return;
+        };
+        binding.taken_by.insert(actor.actor_ref);
+        let Some(membership) = self.memberships.get(&binding.membership_id) else {
+            return;
+        };
+        let subject = membership.subject.clone();
+        if self.open_return(&subject).is_some()
+            && let Some(attempt) = self.recovery_attempts.get_mut(&subject)
+            && let crate::recovery::RecoveryBasis::Return(open) = &mut attempt.basis
+        {
+            open.sign_in_taken = true;
+        }
+    }
+
+    /// [`Self::transition_binding`] as a consequence of what two adjudicators decided.
+    fn settle_binding(
+        &mut self,
+        cap: &RoleCapability,
+        binding_id: &BindingId,
+        transition: BindingTransition,
+        reason_class: &str,
+    ) -> Result<(), IdentityError> {
+        self.preflighted(|register| {
             register.apply_binding_transition(cap, binding_id, transition, reason_class, None)
         })
     }
@@ -1895,6 +1989,9 @@ impl IdentityRegister {
                 transition: transition.as_token(),
             });
         }
+        if transition == BindingTransition::Restore {
+            self.require_restorable(&binding, &membership.subject)?;
+        }
         // Pre-validate every counter this transition will advance, so a ceiling refusal cannot
         // land after the binding state has already been written.
         let next_revision = checked_advance(binding.binding_revision, "binding-revision")?;
@@ -1911,6 +2008,9 @@ impl IdentityRegister {
                 })?;
         binding_mut.state = after;
         binding_mut.binding_revision = next_revision;
+        if after == BindingState::Active {
+            binding_mut.taken_by.clear();
+        }
         if fence.is_some() {
             binding_mut.fenced_by = fence;
         }
@@ -1924,6 +2024,16 @@ impl IdentityRegister {
         let binding_epoch = membership_mut.binding_epoch;
         if let Some(binding_mut) = self.bindings.get_mut(binding_id) {
             binding_mut.binding_epoch = binding_epoch;
+        }
+        // Whoever decides about a name now decides instead of the compromise.
+        if self
+            .persons
+            .get(&membership.subject)
+            .is_some_and(|person| person.compromise_held_names.contains(binding_id))
+        {
+            self.person_mut(&membership.subject)?
+                .compromise_held_names
+                .remove(binding_id);
         }
         self.append(
             cap,
@@ -1944,6 +2054,37 @@ impl IdentityRegister {
             reason_class,
             DependencyFence::BINDING_ONLY,
         )?;
+        Ok(())
+    }
+
+    /// A provider sign-in is not restored while its person is compromised or a recovery is
+    /// pending: it could be the stranger's, and it could object again. One that a completed
+    /// return closed is never restored.
+    fn require_restorable(
+        &self,
+        binding: &BindingRecord,
+        subject: &SubjectId,
+    ) -> Result<(), IdentityError> {
+        if !matches!(binding.key, BindingKey::ExternalPrincipal(_)) {
+            return Ok(());
+        }
+        if let Some(person) = self.persons.get(subject)
+            && matches!(
+                person.control,
+                ControlState::Compromised | ControlState::RecoveryHeld
+            )
+        {
+            return Err(IdentityError::ControlNotCurrent {
+                subject: subject.to_string(),
+                control: person.control.as_token(),
+                action: "have a sign-in restored",
+            });
+        }
+        if self.closed_by_return(subject, &binding.key) {
+            return Err(IdentityError::ReturnRefused {
+                refusal: crate::account_return::ReturnRefusal::OldSignIn,
+            });
+        }
         Ok(())
     }
 
@@ -2093,6 +2234,7 @@ impl IdentityRegister {
             departure_replayed: false,
             departure: None,
             leave_cancelled: false,
+            before_compromise: None,
             membership_epoch: 1,
             binding_epoch: 1,
             creation_route: route,
@@ -2209,6 +2351,21 @@ impl IdentityRegister {
     ) -> Result<BindingId, IdentityError> {
         let canonical = key.canonical();
         let next_binding_epoch = self.preflight_attach(membership_id, &canonical)?;
+        // Whatever command asks: a completed return closed it for good. Every command proves
+        // this before its first write, or runs on a working copy.
+        // A split moves the person's own sign-ins to an account of their own, in the state they
+        // have. One that works opens nothing new, and a quarantined one stays so: restoring it is
+        // checked again. Refusing here would leave the mistaken merge unrepaired.
+        if cause != BindingCause::SplitMove
+            && self
+                .memberships
+                .get(membership_id)
+                .is_some_and(|membership| self.closed_by_return(&membership.subject, &key))
+        {
+            return Err(IdentityError::ReturnRefused {
+                refusal: crate::account_return::ReturnRefusal::OldSignIn,
+            });
+        }
         let ordinal = self.next_binding_ordinal;
         let next_ordinal = checked_advance(ordinal, "binding")?;
         let binding_id = BindingId::new(format!("bnd-{ordinal:012}"))?;
@@ -2228,6 +2385,7 @@ impl IdentityRegister {
         membership_mut.binding_epoch = next_binding_epoch;
         let binding_epoch = membership_mut.binding_epoch;
         let record = BindingRecord {
+            taken_by: BTreeSet::new(),
             binding_id: binding_id.clone(),
             membership_id: membership_id.clone(),
             key,
@@ -2346,6 +2504,16 @@ impl IdentityRegister {
             }
         }
         Ok(())
+    }
+
+    /// The split of an erroneous merge suspends the membership, whatever suspended it before.
+    fn hold_for_split(&mut self, id: &MembershipId) {
+        self.hold_departure(id);
+        if let Some(row) = self.memberships.get_mut(id)
+            && row.before_compromise.is_some()
+        {
+            row.before_compromise = Some(MembershipState::Suspended);
+        }
     }
 
     fn hold_departure(&mut self, id: &MembershipId) {
@@ -2474,7 +2642,11 @@ impl IdentityRegister {
                 binding_epoch = checked_advance(binding_epoch, "binding-epoch")?;
             }
         }
-        self.require_sequence_headroom(1 + self.fence_event_budget(subject, true))?;
+        self.require_sequence_headroom(
+            1 + u64::from(self.open_return(subject).is_some())
+                + self.outstanding_invitations_of(subject)
+                + self.fence_event_budget(subject, true),
+        )?;
         Ok(())
     }
 

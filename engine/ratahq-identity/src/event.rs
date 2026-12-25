@@ -24,11 +24,12 @@ use ratahq_engine::SubjectId;
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    account_return::{PersonCheck, ReturnContact, ReturnGround, ReturnStopper, ReturnedMembership},
     domain::{
         ActorRef, ApplicationId, BindingId, MembershipId, NamespaceScopeKind, NamespaceVersion,
-        ProofClass, ProviderIssuer, ResolutionCaseId, TenantId,
+        ProofClass, ProviderIssuer, ResolutionCaseId, ReturnId, TenantId,
     },
-    membership::{BindingTransition, MembershipTransition},
+    membership::{BindingTransition, MembershipState, MembershipTransition},
 };
 
 /// The roles that may act on identity state. Application operators, tenant administrators,
@@ -211,6 +212,42 @@ pub enum IdentityEventKind {
     },
     /// The person contested the pending recovery through a still-working provider sign-in.
     RecoveryContested,
+    /// Two adjudicators approved the return of a person's account. It names how each of them
+    /// checked the person; what the person gave them is not in the journal.
+    ReturnApproved {
+        return_id: ReturnId,
+        ground: ReturnGround,
+        contact: ReturnContact,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proposer_check: Option<PersonCheck>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approver_check: Option<PersonCheck>,
+        /// The RataHQ account and those approved by name, each with every hold on it and the
+        /// holds that end with the return.
+        memberships: Vec<ReturnedMembership>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        overrules: Option<ReturnId>,
+        /// Present when nobody could be told, so that the wait started at once.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wait_until: Option<u64>,
+    },
+    /// The person was told of the return; it can be completed from `wait_until` to `use_until`.
+    ReturnNoticeRecorded {
+        return_id: ReturnId,
+        wait_until: u64,
+        use_until: u64,
+    },
+    /// The return ended without giving access.
+    ReturnStopped {
+        return_id: ReturnId,
+        by: ReturnStopper,
+    },
+    /// The person signed in with the provider account they had named and has control again.
+    ReturnCompleted {
+        return_id: ReturnId,
+        /// Of the RataHQ account. Not active where a hold on it stays or came later.
+        account_state: MembershipState,
+    },
     /// A person added a passkey to their RataHQ account. Passkey events carry its number only,
     /// never its name, key or credential id.
     PasskeyAdded {
@@ -296,14 +333,16 @@ pub enum IdentityEventKind {
         before: String,
         after: String,
     },
-    /// A second, distinct adjudicator approved a frozen merge or split proposal. The event's
-    /// actor is the approver and its reason class the approver's; the proposer and the
-    /// proposer's reason are recorded here. The merge or split events follow in the same
+    /// A second, distinct adjudicator approved a frozen merge, split or return proposal. The
+    /// event's actor is the approver and its reason class the approver's; the proposer and the
+    /// proposer's reason are recorded here. The events of its effect follow in the same
     /// command, so the dual control and its effect are journalled together.
     DualControlApproved {
         proposal: String,
         action: String,
-        case: ResolutionCaseId,
+        /// Absent for a return, which has no resolution case.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        case: Option<ResolutionCaseId>,
         proposer: ActorRef,
         proposer_reason_class: String,
     },
