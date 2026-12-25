@@ -48,7 +48,7 @@ ratahq-service = { path = ".", features = ["authority-shadow-oracle", "operator-
 # Test-only subject-capability forging for setups that need a person-mediated state (for
 # example recovery-held) without a login. Never a normal dependency feature.
 ratahq-identity = { workspace = true, features = ["test-support"] }
-parking_lot = "0.12"
+parking_lot = "0.13"
 pretty_assertions.workspace = true
 tokio = { workspace = true, features = ["sync", "time"] }
 
