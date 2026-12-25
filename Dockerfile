@@ -22,7 +22,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     install -D -m 0555 engine/target/release/ratahq-shell /out/ratahq-shell && \
     install -D -m 0555 engine/target/release/ratahq-consumer /out/ratahq-consumer
 
-FROM debian:bookworm-slim@sha256:88200866dfff7ea7f5cbcb6ec7c8a701889efe6fe859fe64d6990e4b07ea4171 AS runtime-base
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS runtime-base
 # The pinned slim base can lag Debian security updates (the v0.1.0 build shipped libpcre2-8-0
 # 10.42-1 with three unfixed HIGH CVEs). Upgrade all packages to their fixed versions at build
 # time so the release scan does not carry known-vulnerable OS packages.
@@ -58,7 +58,7 @@ ENTRYPOINT ["/usr/local/bin/ratahq-consumer"]
 # opaque CONNECT tunnels (the proxy never sees TLS content). Pinned release
 # tarball, hash-verified; GPL-2.0-or-later, shipped as a separate process with
 # its COPYING (mere aggregation over an HTTP interface, no derivative work).
-FROM debian:bookworm-slim@sha256:88200866dfff7ea7f5cbcb6ec7c8a701889efe6fe859fe64d6990e4b07ea4171 AS tinyproxy-builder
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS tinyproxy-builder
 WORKDIR /build
 RUN apt-get update && \
     DEBIAN_FRONTEND=noninteractive apt-get install --no-install-recommends -y ca-certificates curl gcc libc6-dev make && \

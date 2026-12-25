@@ -1,25 +1,48 @@
-# Weekly grouped dependency updates with bounded open PR concurrency.
+# Weekly dependency updates with bounded open PR concurrency.
+#
+# Grouping is restricted to minor and patch updates (`update-types: ["minor", "patch"]`).
+# Major version bumps, PostgreSQL, toolchain/base images, and cryptography, WebAuthn, or SQL
+# dependencies are excluded from groups so each arrives as its own standalone pull request.
+# Frozen historical manifests under `readiness-evidence/**` and `audit/**` are excluded from
+# Dependabot version updates via `exclude-paths`.
 version: 2
 updates:
   - package-ecosystem: "github-actions"
     directory: "/"
+    exclude-paths:
+      - "readiness-evidence/**"
+      - "audit/**"
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 2
     groups:
-      github-actions:
+      github-actions-minor-patch:
+        update-types:
+          - "minor"
+          - "patch"
         patterns:
           - "*"
+        exclude-patterns:
+          - "sigstore/cosign-installer"
 
   - package-ecosystem: "docker"
     directory: "/"
+    exclude-paths:
+      - "readiness-evidence/**"
+      - "audit/**"
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 2
     groups:
-      docker:
+      docker-minor-patch:
+        update-types:
+          - "minor"
+          - "patch"
         patterns:
           - "*"
+        exclude-patterns:
+          - "rust"
+          - "debian"
 
   - package-ecosystem: "docker-compose"
     directory: "/deploy/development"
@@ -27,19 +50,45 @@ updates:
       interval: "weekly"
     open-pull-requests-limit: 2
     groups:
-      docker-compose:
+      docker-compose-minor-patch:
+        update-types:
+          - "minor"
+          - "patch"
         patterns:
           - "*"
+        exclude-patterns:
+          - "postgres"
 
   - package-ecosystem: "cargo"
     directory: "/engine"
+    exclude-paths:
+      - "readiness-evidence/**"
+      - "audit/**"
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 2
     groups:
-      cargo:
+      cargo-minor-patch:
+        update-types:
+          - "minor"
+          - "patch"
         patterns:
           - "*"
+        exclude-patterns:
+          - "ed25519-dalek"
+          - "ring"
+          - "sha2"
+          - "hmac"
+          - "subtle"
+          - "getrandom"
+          - "rand"
+          - "rsa"
+          - "signature"
+          - "openidconnect"
+          - "rustls*"
+          - "crypto-*"
+          - "webauthn-rs*"
+          - "sqlx*"
 
   - package-ecosystem: "npm"
     directory: "/web"
@@ -47,29 +96,49 @@ updates:
       interval: "weekly"
     open-pull-requests-limit: 2
     groups:
-      npm:
+      npm-minor-patch:
+        update-types:
+          - "minor"
+          - "patch"
         patterns:
           - "*"
 
   - package-ecosystem: "pip"
     directory: "/scripts"
+    exclude-paths:
+      - "readiness-evidence/**"
+      - "audit/**"
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 2
     groups:
-      pip-scripts:
+      pip-scripts-minor-patch:
+        update-types:
+          - "minor"
+          - "patch"
         patterns:
           - "*"
+        exclude-patterns:
+          - "cryptography"
+          - "psycopg*"
 
   - package-ecosystem: "pip"
     directory: "/sdk/python"
+    exclude-paths:
+      - "readiness-evidence/**"
+      - "audit/**"
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 2
     groups:
-      pip-sdk:
+      pip-sdk-minor-patch:
+        update-types:
+          - "minor"
+          - "patch"
         patterns:
           - "*"
+        exclude-patterns:
+          - "cryptography"
 
   - package-ecosystem: "mix"
     directory: "/sdk/elixir"
@@ -77,6 +146,9 @@ updates:
       interval: "weekly"
     open-pull-requests-limit: 2
     groups:
-      mix:
+      mix-minor-patch:
+        update-types:
+          - "minor"
+          - "patch"
         patterns:
           - "*"

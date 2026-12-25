@@ -184,8 +184,8 @@ services:
       - backend
 
   prometheus:
-    # prom/prometheus:v3.5.0, resolved 2026-09-24.
-    image: prom/prometheus:v3.5.0@sha256:63805ebb8d2b3920190daf1cb14a60871b16fd38bed42b857a3182bc621f4996
+    # prom/prometheus:v3.17.0, resolved 2026-12-25.
+    image: prom/prometheus:v3.17.0@sha256:a6f2ddb4d32d78318cb4b13444db5bc15121785be19b74599ae1067a9a20761c
     restart: unless-stopped
     # No --web.enable-lifecycle: any backend peer could otherwise POST /-/quit or /-/reload.
     # Reload the rules or configuration with `docker compose restart prometheus`.
@@ -261,7 +261,7 @@ services:
     # One-shot: hand the two Caddy volumes to the unprivileged Caddy uid. A fresh named volume is
     # root-owned (it copies the image directory), and volumes written by the earlier root Caddy are
     # root-owned too; this converges both and is a no-op afterwards. No network, no other capability.
-    image: caddy:2.10-alpine@sha256:4c6e91c6ed0e2fa03efd5b44747b625fec79bc9cd06ac5235a779726618e530d
+    image: caddy:2.11-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
     entrypoint: ["/bin/sh", "-ec"]
     command:
       - find /data /config ! -user 65533 -exec chown -h 65533:65533 {} +
@@ -280,8 +280,8 @@ services:
     restart: "no"
 
   caddy:
-    # caddy:2.10-alpine, resolved 2026-09-24.
-    image: caddy:2.10-alpine@sha256:4c6e91c6ed0e2fa03efd5b44747b625fec79bc9cd06ac5235a779726618e530d
+    # caddy:2.11-alpine, resolved 2026-12-25.
+    image: caddy:2.11-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
     restart: unless-stopped
     # Unprivileged: uid 65533 owns only the two named volumes (certificates, local CA, autosave
     # config). The per-container sysctl is what lets it bind 80/443. NET_BIND_SERVICE stays in the
