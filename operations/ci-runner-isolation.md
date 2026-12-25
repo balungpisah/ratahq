@@ -10,10 +10,14 @@ are what keep that harmless.
 - `.github/workflows/release-image.yml` runs only for `v*` tags on `main` or by hand from `main`,
   and only when Verification passed on `main` for that exact commit. It is the only workflow with
   `packages: write` and `id-token: write`.
-- `.github/workflows/ci-alarm.yml` reads Actions state and sends a message when Verification fails
-  or times out, or stays queued longer than 20 minutes or running longer than 105 minutes. A
-  cancelled run on `main` also sends a message unless a newer run for `main` exists. The only script
-  it runs is `scripts/ci_alarm_decision.py`, from `main`. Until its two secrets exist it logs `CI_ALARM_UNCONFIGURED` and exits 0.
+- `.github/workflows/ci-alarm.yml` reads Actions state and sends a message when Verification or
+  Release image fails or times out, or stays queued longer than 20 minutes or running longer than
+  105 minutes (runs waiting for approval of the `release` environment are not treated as overdue).
+  A cancelled Verification run on `main`, or a cancelled Release image run on `main` or a tag, also
+  sends a message unless a newer run or attempt for that same workflow and ref exists. Messages for
+  fork runs omit both title and branch name. The only script it runs is
+  `scripts/ci_alarm_decision.py`, from `main`. Until its two secrets exist it logs
+  `CI_ALARM_UNCONFIGURED` and exits 0.
 - Third-party actions are pinned to a commit SHA.
 
 ## Settings a workflow file cannot enforce

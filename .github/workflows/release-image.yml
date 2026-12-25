@@ -75,8 +75,8 @@ jobs:
             exit 0
           fi
 
-          [[ "$GITHUB_REF" == refs/tags/v* ]] || {
-            echo "tag releases require a v* ref" >&2
+          [[ "$GITHUB_REF" =~ ^refs/tags/v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]] || {
+            echo "tag releases require a v<major>.<minor>.<patch>[-<prerelease>] ref" >&2
             exit 1
           }
           git show-ref --verify --quiet refs/remotes/origin/main || {
@@ -137,17 +137,21 @@ jobs:
 
       - name: Refuse an unrecorded digest
         shell: bash
+        env:
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
         run: |
-          if [[ ! "${{ steps.build.outputs.digest }}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+          if [[ ! "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
             echo "build did not report an exact sha256 image digest" >&2
             exit 1
           fi
 
       - name: Verify SBOM and provenance attestations are attached
+        env:
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
         run: |
-          docker buildx imagetools inspect "$IMAGE@${{ steps.build.outputs.digest }}" \
+          docker buildx imagetools inspect "$IMAGE@$IMAGE_DIGEST" \
             --format '{{ json .SBOM }}' | jq -e 'if type == "object" then (.SPDX // .[]?.SPDX) != null else false end' >/dev/null
-          docker buildx imagetools inspect "$IMAGE@${{ steps.build.outputs.digest }}" \
+          docker buildx imagetools inspect "$IMAGE@$IMAGE_DIGEST" \
             --format '{{ json .Provenance }}' | jq -e 'if type == "object" then (.SLSA // .[]?.SLSA) != null else false end' >/dev/null
 
       - name: Scan the pushed image for known vulnerabilities
@@ -167,45 +171,62 @@ jobs:
       - name: Sign the image digest (keyless)
         env:
           COSIGN_YES: "true"
-        run: cosign sign --recursive "$IMAGE@${{ steps.build.outputs.digest }}"
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+        run: cosign sign --recursive "$IMAGE@$IMAGE_DIGEST"
 
       - name: Verify the signature independently of the signing step
+        shell: bash
+        env:
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+          RELEASE_REPO: ${{ github.repository }}
+          RELEASE_REF: ${{ github.ref }}
         run: |
+          if [[ ! "$RELEASE_REF" =~ ^(refs/heads/main|refs/tags/v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?)$ ]]; then
+            echo "ref $RELEASE_REF is not an admitted release ref" >&2
+            exit 1
+          fi
           cosign verify \
             --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-            --certificate-identity-regexp "^https://github.com/${{ github.repository }}/\.github/workflows/release-image\.yml@" \
-            "$IMAGE@${{ steps.build.outputs.digest }}" >cosign-verify.json
+            --certificate-identity "https://github.com/${RELEASE_REPO}/.github/workflows/release-image.yml@${RELEASE_REF}" \
+            "$IMAGE@$IMAGE_DIGEST" >cosign-verify.json
 
       # The tags are the last thing published, so a tag never names an unscanned or unsigned image.
       - name: Tag the scanned and signed digest
         id: tag
         env:
           TAGS: ${{ steps.meta.outputs.tags }}
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
         run: |
-          digest="${{ steps.build.outputs.digest }}"
           while IFS= read -r tag; do
             [ -n "$tag" ] || continue
-            docker buildx imagetools create --tag "$tag" "$IMAGE@$digest"
+            docker buildx imagetools create --tag "$tag" "$IMAGE@$IMAGE_DIGEST"
             tagged=$(docker buildx imagetools inspect "$tag" --format '{{ .Manifest.Digest }}')
-            if [ "$tagged" != "$digest" ]; then
-              echo "$tag names $tagged, not $digest" >&2
+            if [ "$tagged" != "$IMAGE_DIGEST" ]; then
+              echo "$tag names $tagged, not $IMAGE_DIGEST" >&2
               exit 1
             fi
           done <<<"$TAGS"
 
       - name: Record the release digest packet
         if: always()
+        env:
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+          TAGS: ${{ steps.tag.outcome == 'success' && steps.meta.outputs.tags || '' }}
+          RELEASE_COMMIT: ${{ github.sha }}
+          RELEASE_REF: ${{ github.ref }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          SCAN_STATUS: ${{ job.status }}
         run: |
           [ -s cosign-verify.json ] || echo '[]' >cosign-verify.json
           [ -s trivy-report.json ] || echo '{"note":"scan did not run"}' >trivy-report.json
           jq -n \
             --arg image "$IMAGE" \
-            --arg digest "${{ steps.build.outputs.digest }}" \
-            --arg tags "${{ steps.tag.outcome == 'success' && steps.meta.outputs.tags || '' }}" \
-            --arg commit "${{ github.sha }}" \
-            --arg ref "${{ github.ref }}" \
-            --arg run "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
-            --arg scan_status "${{ job.status }}" \
+            --arg digest "$IMAGE_DIGEST" \
+            --arg tags "$TAGS" \
+            --arg commit "$RELEASE_COMMIT" \
+            --arg ref "$RELEASE_REF" \
+            --arg run "$RUN_URL" \
+            --arg scan_status "$SCAN_STATUS" \
             --slurpfile verify cosign-verify.json \
             '{
               image: $image,
