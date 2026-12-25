@@ -14,6 +14,14 @@
       "maxLength": 512,
       "x-maxUtf8Bytes": 512,
       "description": "Non-control UTF-8, at most 512 encoded bytes."
+    },
+    "account": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "maxLength": 64,
+      "description": "The membership handle of one of the person's accounts, from a RataHQ sign-in. Absent: the account the session signed in to."
     }
   }
 }

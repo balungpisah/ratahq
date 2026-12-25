@@ -13,6 +13,11 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ed25519_dalek::{Signature, VerifyingKey};
 use ratahq_canonical::encode_hex;
+use ratahq_engine::SubjectId;
+use ratahq_identity::{
+    PersonCheck, ReturnCommitment, ReturnContact, ReturnHold,
+    domain::{MembershipId, ReturnId},
+};
 use ratahq_state::{CowMap, CowSet, Depth};
 use ratahq_store::{
     ContributionChainHead, ContributionProjectionFields, ContributionRecordKind,
@@ -217,6 +222,30 @@ impl StoredRegistrationRequest {
 pub enum IdentityProposalPayload {
     Merge(ratahq_identity::MergeAuthorization),
     Split(ratahq_identity::SplitAuthorization),
+    Return(ReturnProposal),
+}
+
+/// The return of an account to a person who can no longer sign in, as one adjudicator proposes
+/// it. The id of the proposal is the id of the return.
+///
+/// The provider account the person named is not in here, because the approver has to get it from
+/// the person and not from the proposal: it is [`StoredIdentityProposal::request`].
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReturnProposal {
+    pub subject: SubjectId,
+    /// The memberships that come back besides the RataHQ account itself.
+    pub memberships: BTreeSet<MembershipId>,
+    /// The memberships of this person that one person alone superseded. None comes back.
+    pub superseded: BTreeSet<MembershipId>,
+    /// The holds that end with the return, by membership.
+    pub lifted: BTreeMap<MembershipId, BTreeSet<ReturnHold>>,
+    /// Where a way to tell the person is on record. The contact itself is never stored.
+    pub contact: ReturnContact,
+    /// How the proposer checked the person.
+    pub person_check: Option<PersonCheck>,
+    /// The stopped return this one goes on after.
+    pub overrules: Option<ReturnId>,
 }
 
 impl IdentityProposalPayload {
@@ -224,20 +253,27 @@ impl IdentityProposalPayload {
         match self {
             Self::Merge(_) => "merge",
             Self::Split(_) => "split",
+            Self::Return(_) => "return",
         }
     }
 
-    pub fn case(&self) -> &ratahq_identity::domain::ResolutionCaseId {
+    /// The resolution case of a merge or a split. A return has none.
+    pub fn case(&self) -> Option<&ratahq_identity::domain::ResolutionCaseId> {
         match self {
-            Self::Merge(merge) => &merge.case,
-            Self::Split(split) => &split.case,
+            Self::Merge(merge) => Some(&merge.case),
+            Self::Split(split) => Some(&split.case),
+            Self::Return(_) => None,
         }
     }
 
-    /// `sha256:` digest of the payload's canonical bytes, frozen at proposal time.
-    pub fn digest(&self) -> String {
-        let bytes = serde_json::to_vec(self).unwrap_or_default();
-        format!("sha256:{:x}", Sha256::digest(bytes))
+    /// `sha256:` digest of the payload's canonical bytes, and of the request of a return, frozen
+    /// at proposal time.
+    pub(crate) fn digest(&self, request: Option<&ReturnCommitment>) -> String {
+        let bytes = match request {
+            None => serde_json::to_vec(self),
+            Some(request) => serde_json::to_vec(&(self, request)),
+        };
+        format!("sha256:{:x}", Sha256::digest(bytes.unwrap_or_default()))
     }
 }
 
@@ -268,6 +304,9 @@ pub struct StoredIdentityProposalDecision {
     pub reason_class: String,
     pub decided_at_unix_seconds: u64,
     pub operation_id: String,
+    /// How the approver of a return checked the person.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person_check: Option<PersonCheck>,
 }
 
 /// One dual-control identity proposal: proposed by one adjudicator, decided by another
@@ -278,6 +317,10 @@ pub struct StoredIdentityProposal {
     pub proposal_id: String,
     pub payload: IdentityProposalPayload,
     pub payload_digest: String,
+    /// The provider account that completes a return, as the person gave it to the proposer. No
+    /// view shows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<ReturnCommitment>,
     pub proposer_client_id: String,
     /// The proposer's client epoch when it proposed. Disabling an adjudicator advances its
     /// client epoch, so a proposal whose proposer was revoked afterwards is not approvable.
@@ -2777,7 +2820,9 @@ fn validate_identity_proposals(state: &ClientAuthState) -> Result<(), ClientAuth
     for (key, proposal) in state.identity_proposals.unordered_iter() {
         let coherent = key == &proposal.proposal_id
             && valid_hex_digest(key)
-            && proposal.payload_digest == proposal.payload.digest()
+            && proposal.payload_digest == proposal.payload.digest(proposal.request.as_ref())
+            && matches!(proposal.payload, IdentityProposalPayload::Return(_))
+                == proposal.request.is_some()
             && state
                 .adjudication_clients
                 .contains(&proposal.proposer_client_id)
@@ -2794,6 +2839,9 @@ fn validate_identity_proposals(state: &ClientAuthState) -> Result<(), ClientAuth
                     && valid_hex_digest(&decision.operation_id)
                     && decision.decided_at_unix_seconds >= proposal.created_at_unix_seconds
                     && decision.decided_at_unix_seconds < proposal.expires_at_unix_seconds
+                    && (decision.person_check.is_none()
+                        || (proposal.request.is_some()
+                            && decision.outcome == IdentityProposalOutcome::Approved))
                     && match decision.outcome {
                         IdentityProposalOutcome::Withdrawn => by_proposer,
                         IdentityProposalOutcome::Approved | IdentityProposalOutcome::Refused => {

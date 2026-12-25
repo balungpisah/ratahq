@@ -40,6 +40,8 @@ struct Merged {
     split: SplitAuthorization,
     listed: bool,
     repaired: bool,
+    /// The memberships whose sign-in the merge moved.
+    moved: BTreeSet<MembershipId>,
 }
 
 #[derive(Clone)]
@@ -85,6 +87,11 @@ struct World {
     names: BTreeSet<SubjectId>,
     /// Accounts a merge opened that, as its split says, were never of whoever continued.
     mistaken: BTreeSet<MembershipId>,
+    /// Whose a linked account was before, and which sign-ins of the product opened it.
+    before_link: BTreeMap<MembershipId, (SubjectId, BTreeSet<SignIn>)>,
+    /// Sign-ins of the product that an unlink did not open again, with the account they opened
+    /// before its link, under every number it had, and what kept them closed.
+    shut: BTreeMap<(SignIn, MembershipId), &'static str>,
     /// What merges and splits made of an account of the product.
     passed_on: Vec<linking::Carried>,
     /// Accounts of which an adjudicator could not say whose they are.
@@ -221,6 +228,8 @@ impl World {
             marked: BTreeSet::new(),
             mistaken: BTreeSet::new(),
             names: BTreeSet::new(),
+            before_link: BTreeMap::new(),
+            shut: BTreeMap::new(),
             passed_on: Vec::new(),
             unclear: BTreeSet::new(),
             lost: BTreeSet::new(),
@@ -367,6 +376,13 @@ impl World {
                 .accounts
                 .extend(["eve", "declared"].map(str::to_owned));
             world.linked.insert(subject("eve"));
+            world.before_link.insert(
+                declared.clone(),
+                (
+                    subject("enr-0123456789abcdef0123456789abcdef"),
+                    BTreeSet::from([(APP_A, "declared".to_owned())]),
+                ),
+            );
             world.marked.insert(declared);
         });
         starts
@@ -482,6 +498,8 @@ impl World {
                 .or_default()
                 .insert(at.clone());
             let on = self.session(at).unwrap().membership().unwrap().clone();
+            // One that came back to the account by a command of its own is like any other.
+            self.shut.remove(&(at.clone(), on.clone()));
             self.used.insert(on);
         }
         for (id, row) in self.register.memberships.sorted_iter() {
@@ -541,9 +559,11 @@ impl World {
                     return Ok("nothing");
                 };
                 self.trace.push(format!("finish leave {at:?}"));
-                let cap = self.stepped(&at, StepUpAction::Leave)?;
+                let mut cap = self.stepped(&at, StepUpAction::Leave)?;
                 let membership = cap.membership().unwrap().clone();
+                self.decides_before_the_end(dice, &mut cap)?;
                 self.register.close_departure(&cap, &membership)?;
+                self.leaves_nothing_shut(&cap);
                 Ok("finished leave")
             }
             6 => self.compromise(&recorder, &who),
@@ -747,14 +767,15 @@ impl World {
 
     fn leave(&mut self, at: &SignIn, who: &SubjectId) -> Result<&'static str, IdentityError> {
         self.trace.push(format!("leave {at:?} {who:?}"));
-        let cap = self.stepped(at, StepUpAction::Leave)?;
-        self.register.leave_application_with_id(
-            &cap,
-            who,
-            &application(at.0),
-            DepartureId::for_test([self.count as u8 + 1; 32]),
-        )?;
-        self.count += 1;
+        let mut cap = self.stepped(at, StepUpAction::Leave)?;
+        let id = self.leave_id();
+        if at.0 == CORE && !self.to_decide(who).is_empty() {
+            let mut dice = Dice(u64::from(self.count));
+            self.decides(&mut dice, &mut cap, id)?;
+        } else {
+            self.register
+                .leave_application_with_id(&cap, who, &application(at.0), id)?;
+        }
         if at.0 == CORE {
             self.forget_keys(who);
         }
@@ -945,7 +966,7 @@ impl World {
         // The notice may be recorded already.
         let _ = later
             .register
-            .record_return_notice(&adjudicator(), who, &id, later.now);
+            .tell_of_return(&adjudicator(), who, &id, later.now);
         later.now += 4 * DAY;
         later.refuses_completion(who);
         true
@@ -979,10 +1000,18 @@ impl World {
         Ok("decided leave")
     }
 
-    /// Whoever still signs in objects to the return.
+    /// Whoever still signs in objects to the return, and otherwise whoever has its code.
     fn object(&mut self, who: &SubjectId) -> Result<&'static str, IdentityError> {
         let Some((at, ..)) = self.sessions().into_iter().find(|(_, of, _)| of == who) else {
-            return Ok("nothing");
+            let Some((_, id, _)) = self.asked.get(who).cloned() else {
+                return Ok("nothing");
+            };
+            self.trace.push(format!("a code objects for {who:?}"));
+            self.register
+                .object_to_return(test_bootstrap(), &id, self.now)?;
+            self.refuses_completion(who);
+            self.asked.remove(who);
+            return Ok("objected by code");
         };
         self.trace.push(format!("{at:?} objects for {who:?}"));
         let cap = self.session(&at).unwrap();
@@ -1019,7 +1048,7 @@ impl World {
         self.trace.push(format!("tell {who:?} late"));
         self.refuses_completion(who);
         self.register
-            .record_return_notice(&adjudicator(), who, &id, self.now)?;
+            .tell_of_return(&adjudicator(), who, &id, self.now)?;
         self.refuses_completion(who);
         Ok("late notice")
     }
@@ -1224,6 +1253,16 @@ impl World {
                 let to = indexes::merge_target(&row.outcome)?;
                 Some((row.origin_membership.clone(), to.clone()))
             }));
+        let register = &self.register;
+        let moved = record
+            .bindings
+            .iter()
+            .filter(|row| {
+                matches!(row.outcome, MergeBindingOutcome::Rebound { .. })
+                    && !is_account_name(register.binding(&row.origin_binding).unwrap())
+            })
+            .map(|row| row.origin_membership.clone())
+            .collect();
         let assignments = record
             .memberships
             .into_iter()
@@ -1249,6 +1288,7 @@ impl World {
             },
             listed: false,
             repaired: false,
+            moved,
         });
         self.merged(&before);
         Ok("merge")
@@ -1304,6 +1344,21 @@ impl World {
         let before = self.before();
         let keys = self.keys_before_split();
         let origins: Vec<_> = merge.split.assignments.keys().cloned().collect();
+        // An account that was there before is as if nothing had been merged into it, where the
+        // split says whose the other one is and no sign-in had come along.
+        for (origin, to) in &merge.split.assignments {
+            if matches!(to, SplitAssignment::AssignTo { .. })
+                && !merge.moved.contains(origin)
+                && self
+                    .register
+                    .membership(origin)
+                    .unwrap()
+                    .successor
+                    .is_none()
+            {
+                self.carried.retain(|(from, _)| from != origin);
+            }
+        }
         let known: BTreeSet<_> = self
             .register
             .memberships
@@ -1452,9 +1507,38 @@ impl World {
     }
 
     /// Whatever became of it since, nobody is invited to an account somebody signed in to.
-    fn invites_to_nothing_used(&self) {
+    fn invites_to_nothing_used(&self, sessions: &[(SignIn, SubjectId, SubjectSessionClass)]) {
         for (id, row) in self.register.memberships.sorted_iter() {
-            if row.application != application(APP_A) || !self.was_used(id) {
+            if row.application != application(APP_A) {
+                continue;
+            }
+            if !self.was_used(id) {
+                // Whoever signs in elsewhere is invited to an account nobody used, unless they, or
+                // somebody merged into them, used an earlier one there or linked one.
+                let person = self.register.person(&row.subject).unwrap();
+                let earlier = self
+                    .people(&row.subject)
+                    .iter()
+                    .flat_map(|who| self.register.memberships_of(who))
+                    .any(|held| {
+                        held.application == row.application && self.was_used(&held.membership_id)
+                    });
+                assert!(
+                    earlier
+                        || self.linked_there(&row.subject)
+                        || !person.control.is_current()
+                        || !matches!(
+                            row.state,
+                            MembershipState::Active | MembershipState::Provisional
+                        )
+                        || !sessions.iter().any(|(_, who, class)| {
+                            who == &row.subject && *class == SubjectSessionClass::Ordinary
+                        })
+                        || self.clone().let_in(id).is_ok(),
+                    "nobody used {id:?} of {:?}, and no invitation opens it: {:#?}",
+                    row.subject,
+                    self.trace
+                );
                 continue;
             }
             assert!(
@@ -1544,16 +1628,24 @@ impl World {
                 .as_ref()
                 .is_some_and(|stopped| !stopped.expired)
         });
+        let superseded = self.register.superseded_alone(who);
         let proposer = ActorRef::new("adjudicator-third").unwrap();
         let check = Some(PersonCheck::KnownInPerson);
+        // Nobody can be told in some of those without a notice: their wait begins at once.
+        let contact = if told || self.trace.len().is_multiple_of(2) {
+            ReturnContact::ApplicationRecord
+        } else {
+            ReturnContact::NoneOnRecord
+        };
         let approval = |check| ReturnApproval {
             return_id: &id,
             subject: who,
             request: &request,
             confirmed_request: &request,
             memberships: &memberships,
+            superseded: &superseded,
             lifted: &lifted,
-            contact: ReturnContact::ApplicationRecord,
+            contact,
             proposer: &proposer,
             proposer_reason_class: "lost-access",
             proposer_check: check,
@@ -1610,7 +1702,7 @@ impl World {
         }
         if told {
             self.register
-                .record_return_notice(&adjudicator(), who, &id, self.now)?;
+                .tell_of_return(&adjudicator(), who, &id, self.now)?;
         }
         let named = lifted
             .iter()
@@ -1683,6 +1775,13 @@ impl World {
             let row = register.binding(binding).unwrap();
             &register.membership(&row.membership_id).unwrap().subject != who
         });
+        for id in std::mem::take(&mut self.cut) {
+            let ended = register.membership(&id).unwrap();
+            assert!(!ended.state.is_pair_reserving());
+            if &ended.subject != who {
+                self.cut.insert(id);
+            }
+        }
         Ok("returned")
     }
 
@@ -1742,7 +1841,7 @@ impl World {
                 self.trace
             );
         }
-        self.invites_to_nothing_used();
+        self.invites_to_nothing_used(&sessions);
         assert_whole_state_eq(&rows_roundtrip(&self.register), &self.register);
         for who in self.canonical() {
             let own: Vec<_> = sessions.iter().filter(|(_, of, _)| of == &who).collect();
@@ -1832,16 +1931,17 @@ impl World {
             .memberships_of(who)
             .any(|row| row.state.is_pair_reserving())
             && row.restored_by_split.is_none()
+            && !self
+                .register
+                .memberships_of(who)
+                .any(|row| self.cut.contains(&row.membership_id))
         {
-            // Their own finished leaves, or an adjudicator, ended everything: no account is left
-            // to give back.
+            // Their own finished leaves ended everything, so they may join again.
             assert!(
                 self.register.memberships_of(who).any(|row| matches!(
                     row.state,
                     MembershipState::Terminated | MembershipState::Tombstoned
-                ) || self
-                    .cut
-                    .contains(&row.membership_id)),
+                )),
                 "{who:?} has nothing left: {:#?}",
                 self.trace
             );
@@ -1876,6 +1976,66 @@ impl World {
     }
 }
 
+/// `backup` is restored, and the list brings back what happened since.
+fn restore(listed: &restarts::Listed, mut backup: World, last: &World) -> World {
+    let _steps = Steps(last.trace.clone());
+    let closings = &listed.closings;
+    let (before, _) = listed.start_open(&backup.register, last.now).unwrap();
+    (backup.register, _) = listed.start(&backup.register, last.now).unwrap();
+    let after = &backup.register;
+    for id in &closings.over {
+        assert!(after.open_return_by_id(id).is_none());
+    }
+    let sessions = backup.sessions();
+    for closed in closings.open_in(&before) {
+        let who = &closed.subject;
+        let person = after.person(who).unwrap();
+        assert_eq!(person.control(), ControlState::Compromised);
+        assert!(closed.closures.iter().all(|(id, closure)| {
+            person.closures().get(id) == Some(closure)
+                && closure.recorders.is_subset(&person.listed_recorders)
+        }));
+        assert!(!sessions.iter().any(|(_, of, _)| of == who), "{who:?}");
+        // Whoever had finished every leave by then has nothing to come back to.
+        if before
+            .require_returnable(before.person(who).unwrap())
+            .is_ok()
+        {
+            assert_eq!(
+                after.return_ground(who),
+                Ok(ReturnGround::Compromised),
+                "{who:?}"
+            );
+        }
+        if closed.closures.values().any(|closure| closure.for_good) {
+            assert!(!after.has_passkeys(who, last.now));
+            for held in after.memberships_of(who) {
+                assert!(!after.recovery_codes.contains_key(&held.membership_id));
+                assert!(
+                    after
+                        .provider_bindings_of(&held.membership_id)
+                        .all(|binding| binding.state.is_terminal()
+                            || binding.state == BindingState::Transferred)
+                );
+            }
+        }
+    }
+    for (at, who, _) in &sessions {
+        assert!(
+            !last
+                .closed
+                .get(who)
+                .is_some_and(|closed| closed.contains(at)),
+            "{at:?} signs in as {who:?} again"
+        );
+    }
+    // The next start finds nothing more to do.
+    let mut again = rows_roundtrip(after);
+    assert!(!closings.settle(&mut again, last.now).unwrap());
+    assert_whole_state_eq(&again, after);
+    backup
+}
+
 /// One order of up to `steps` commands. Counts in `done` how often each was carried out.
 fn run(seed: u64, steps: u64, starts: &[World], done: &mut BTreeMap<&'static str, usize>) {
     let mut world = starts[seed as usize % starts.len()].clone();
@@ -1885,7 +2045,14 @@ fn run(seed: u64, steps: u64, starts: &[World], done: &mut BTreeMap<&'static str
     let mut backups = vec![(0, world.register.clone())];
     let mut listed = restarts::Listed::default();
     listed.follow(&world.register);
+    // One of them is looked at more closely. Drawn on its own, so that it changes nothing about
+    // the order.
+    let restored = Dice(!seed).below(steps as usize) as u64;
+    let mut backup = world.clone();
     for step in 1..=steps {
+        if step == restored + 1 {
+            backup = world.clone();
+        }
         // A command of several parts counts only as a whole.
         let mut next = world.clone();
         next.now += [60, DAY, 4 * DAY][dice.below(3)];
@@ -1922,7 +2089,33 @@ fn run(seed: u64, steps: u64, starts: &[World], done: &mut BTreeMap<&'static str
         }
     }
     restart(&world, &backups, &listed, done);
+
+    let mut other = restore(&listed, backup, &world);
+
+    // The restored copy goes on for a while. Then the one given up comes back instead.
+    other.now = other.now.max(world.now);
+    // Names of its own from here on.
+    other.count += 10_000;
+    let mut dice = Dice(!seed);
+    let people = other.canonical();
+    let who = people[dice.below(people.len())].clone();
+    let compromised = other.compromise(&adjudicator(), &who).is_ok();
+    if dice.one_in(2) && other.approve(&who, true, true).is_ok() {
+        other.now += 4 * DAY;
+        if other.complete(&who).is_ok() {
+            *done.entry("completed in the other line").or_default() += 1;
+        }
+    }
+    listed.follow(&other.register);
+    if compromised && !listed.closings.open_in(&world.register).is_empty() {
+        *done.entry("closed across two lines").or_default() += 1;
+    }
+    restore(&listed, world, &other);
 }
+
+/// What a restore must keep: an unlink left a sign-in closed for one of these reasons.
+const SHUT_BY_RETURN: &str = "a restore kept a sign-in closed that a return had closed";
+const SHUT_BY_USE: &str = "a restore kept a sign-in closed that was in use elsewhere";
 
 /// Start each of `backups`, with the number of steps before it, with the list of what happened
 /// since.
@@ -1939,14 +2132,42 @@ fn restart(
             .or_default() += world.refused_merges;
     }
     for (after, backup) in backups {
-        let (_, links) = listed.start(backup, world.now).unwrap_or_else(|error| {
+        let (copy, again) = listed.start(backup, world.now).unwrap_or_else(|error| {
             panic!("the copy from after step {after} does not start: {error}")
         });
+        if !world.shut.is_empty() {
+            let mut started = world.clone();
+            started.register = copy;
+            for ((at, account), why) in &world.shut {
+                let cap = started.session(at);
+                assert!(
+                    cap.is_none_or(|cap| cap.membership() != Some(account)),
+                    "{at:?} opens {account:?} again in the copy from after step {after}"
+                );
+                *done.entry(why).or_default() += 1;
+            }
+        }
         *done.entry("restored and started").or_default() += 1;
-        if links > 0 {
+        if again.closed {
+            *done.entry("a restore closed access again").or_default() += 1;
+        }
+        if again.closed && again.links > 0 {
+            *done
+                .entry("a restore closed access and ended a link again")
+                .or_default() += 1;
+        }
+        if again.closed && again.unlinks > 0 {
+            *done
+                .entry("a restore closed access and repeated an unlink")
+                .or_default() += 1;
+        }
+        if again.links > 0 {
             *done.entry("a restore ended a link again").or_default() += 1;
         }
-        if links > 1 {
+        if again.unlinks > 0 {
+            *done.entry("a restore repeated an unlink").or_default() += 1;
+        }
+        if again.links > 1 {
             *done
                 .entry("a restore ended several links again")
                 .or_default() += 1;
@@ -2013,12 +2234,53 @@ fn no_order_of_commands_strands_a_person_or_revives_a_sign_in() {
         "superseded during a return",
         "restored sign-in",
         "objected",
+        "objected by code",
         "expired return",
         "late notice",
         "joined",
         "invited",
         "reactivated after an ambiguous split",
+        "a restore closed access again",
     ] {
         assert!(done.contains_key(what), "no {what} in {done:?}");
     }
+}
+
+/// A backup from before a split still has the merge, which the removals list says is undone.
+/// What is recorded there about the one person says nothing about the other.
+#[test]
+fn a_compromise_beside_an_undone_merge_closes_nobody_else() {
+    let mut world = World::new();
+    let (alice, alias) = (subject("alice"), subject("alias"));
+    let product = (APP_A, "alias".to_owned());
+    let mut listed = restarts::Listed::default();
+    listed.follow(&world.register);
+    let mut apart = world.clone();
+    world
+        .merge_with(
+            &mut Dice(0),
+            std::slice::from_ref(&alias),
+            alice.clone(),
+            false,
+        )
+        .unwrap();
+    let mut merged = world.clone();
+    world.repair(0).unwrap();
+    listed.follow(&world.register);
+
+    merged.register = listed.start(&merged.register, world.now).unwrap().0;
+    merged.merges[0].listed = true;
+    assert_eq!(merged.register.standing_merges().count(), 1);
+    merged.compromise(&adjudicator(), &alice).unwrap();
+    listed.follow(&merged.register);
+    let closed = |world: &World, who| !world.register.person(who).unwrap().closures.is_empty();
+    assert!(closed(&merged, &alice));
+    assert!(!closed(&merged, &alias));
+
+    // From before the merge.
+    assert!(apart.session(&product).is_some());
+    apart.register = listed.start(&apart.register, world.now).unwrap().0;
+    assert!(closed(&apart, &alice));
+    assert!(!closed(&apart, &alias));
+    assert!(apart.session(&product).is_some());
 }

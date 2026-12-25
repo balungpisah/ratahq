@@ -418,7 +418,7 @@ async fn serve(runtime: LoadedRuntime) -> Result<(), &'static str> {
                 .map_err(removals_refused)?;
             telemetry::metrics().set_splits_pending(settled.splits_pending);
             telemetry::log(
-                if settled.splits_pending > 0 {
+                if settled.splits_pending > 0 || settled.unlinks_waiting > 0 {
                     Level::Warn
                 } else {
                     Level::Info
@@ -432,7 +432,11 @@ async fn serve(runtime: LoadedRuntime) -> Result<(), &'static str> {
                         Value::from(settled.departures_applied),
                     ),
                     ("links_applied", Value::from(settled.links_applied)),
+                    ("unlinks_applied", Value::from(settled.unlinks_applied)),
+                    ("unlinks_waiting", Value::from(settled.unlinks_waiting)),
                     ("erasures_applied", Value::from(settled.erasures_applied)),
+                    ("access_closed", Value::from(settled.access_closed)),
+                    ("returns_stopped", Value::from(settled.returns_stopped)),
                     ("not_present", Value::from(settled.not_present)),
                     ("other_content", Value::from(settled.other_content)),
                     ("appended", Value::from(settled.appended)),
@@ -489,7 +493,12 @@ async fn serve(runtime: LoadedRuntime) -> Result<(), &'static str> {
         )
         .route(
             "/metrics",
-            get(move || telemetry::metrics_handler(metrics_state.access_ends())),
+            get(move || {
+                telemetry::metrics_handler(
+                    metrics_state.access_ends(),
+                    metrics_state.return_counts(),
+                )
+            }),
         );
 
     let listener = tokio::net::TcpListener::bind(runtime.listen_address)

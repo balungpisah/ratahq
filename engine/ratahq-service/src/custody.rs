@@ -278,6 +278,9 @@ pub struct ServiceCustody {
     /// distinct `info`, versioned by [`SUBJECT_SESSION_KEY_VERSION`]; never serialized or
     /// returned.
     subject_session_key: [u8; 32],
+    /// The keys of the two codes of an account's return, from the same secret under their own
+    /// labels.
+    return_codes: crate::return_codes::ReturnCodeKeys,
     /// The explicit metadata attestation secret for the served derivation boundary's evidence
     /// ledger. `None` when none is configured (tenants then derive theirs from the master).
     evidence_attestation: Option<[u8; 32]>,
@@ -481,6 +484,8 @@ impl ServiceCustody {
 
         let history_cursor_key = derive_history_cursor_key(material.history_cursor_secret);
         let subject_session_key = derive_subject_session_key(material.history_cursor_secret);
+        let return_codes =
+            crate::return_codes::ReturnCodeKeys::derive(&material.history_cursor_secret);
         let authority_integrity = material
             .authority_integrity
             .as_ref()
@@ -490,6 +495,7 @@ impl ServiceCustody {
             state_binding,
             history_cursor_key,
             subject_session_key,
+            return_codes,
             evidence_attestation: material.evidence.attestation_secret,
             evidence_governors,
             evidence_master: material.evidence.master_secret,
@@ -561,6 +567,10 @@ impl ServiceCustody {
             ]
             .concat(),
         )
+    }
+
+    pub(crate) fn return_codes(&self) -> &crate::return_codes::ReturnCodeKeys {
+        &self.return_codes
     }
 
     pub(crate) fn history_cursor_mac(&self) -> ConsumerHistoryCursorMac {
@@ -657,8 +667,8 @@ pub(crate) const SUBJECT_SESSION_HKDF_INFO: &[u8] = b"ratahq:subject-session-key
 /// distinct `info` makes the session key independent of the cursor key derived from it.
 ///
 /// Rotation impact: rotating `history_cursor_secret` changes this key, so every live subject
-/// session stops verifying (everyone signs in again) and every outstanding history cursor
-/// stops verifying. [`SUBJECT_SESSION_KEY_VERSION`] is stored per session; a dual-key window
+/// session stops verifying (everyone signs in again), and so do every outstanding history
+/// cursor and every request and objection code of a return. [`SUBJECT_SESSION_KEY_VERSION`] is stored per session; a dual-key window
 /// is not implemented.
 fn derive_subject_session_key(history_cursor_secret: [u8; 32]) -> [u8; 32] {
     hkdf_sha256(

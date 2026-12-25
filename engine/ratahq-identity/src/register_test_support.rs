@@ -1068,7 +1068,7 @@ pub(super) fn new_passkey(
 /// and a passkey, both made through this sign-in, and confirmed linking `account` with that
 /// passkey.
 pub(super) fn ready_to_link(
-    register: &mut RegisterHarness,
+    register: &mut IdentityRegister,
     login: impl Fn(&IdentityRegister) -> VerifiedProviderLogin,
     account: &MembershipId,
 ) -> SubjectCapability {

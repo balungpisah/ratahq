@@ -130,6 +130,14 @@ impl RestoredRegisterView<'_> {
                 "the split set and the merges' recorded repairs disagree".to_owned(),
             );
         }
+        for merge in self.merges.values() {
+            if !merge.given_back_is_sound() {
+                return Self::refuse_restore(format!(
+                    "merge {} gives back an account it did not take or no split repaired",
+                    merge.case
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -176,6 +184,16 @@ impl RestoredRegisterView<'_> {
                         BindingCause::Link | BindingCause::LeaveCancelled => {
                             source.membership_id == binding.membership_id
                         }
+                        // The link may have ended it on the one that this one replaces.
+                        BindingCause::Unlinked => {
+                            source.membership_id == binding.membership_id
+                                || self
+                                    .memberships
+                                    .get(&binding.membership_id)
+                                    .is_some_and(|row| {
+                                        row.predecessor.as_ref() == Some(&source.membership_id)
+                                    })
+                        }
                         BindingCause::MergeRebind | BindingCause::SplitMove => {
                             binding.predecessor.as_ref() == Some(source_id)
                                 && source.successor.as_ref() == Some(&binding.binding_id)
@@ -212,9 +230,15 @@ impl RestoredRegisterView<'_> {
                         !on_membership(id, &membership.membership_id)
                             || !matches!(state, BindingState::Active | BindingState::Quarantined)
                     })
-                    || d.starter
-                        .as_ref()
-                        .is_some_and(|id| d.bindings.get(id) != Some(&BindingState::Active)))
+                    || d.waited
+                        .iter()
+                        .any(|id| d.bindings.get(id) != Some(&BindingState::Quarantined))
+                    || d.starter.as_ref().is_some_and(|id| {
+                        d.bindings.get(id) != Some(&BindingState::Active)
+                            && !self.bindings.get(id).is_some_and(|sign_in| {
+                                unlinking::leaves_another(sign_in, membership)
+                            })
+                    }))
             {
                 return Self::refuse_restore("inconsistent departure record".into());
             }
@@ -368,6 +392,7 @@ impl RestoredRegisterView<'_> {
             }
         }
         self.check_returns()?;
+        self.check_closures()?;
         let mut requests = BTreeSet::new();
         for person in self.persons.values() {
             // Only its pending recovery ends a hold.
@@ -403,7 +428,9 @@ impl RestoredRegisterView<'_> {
                     person.subject
                 ));
             }
-            if !person.compromise_recorders.is_empty() && !held {
+            if (!person.compromise_recorders.is_empty() || !person.listed_recorders.is_empty())
+                && !held
+            {
                 return refuse();
             }
         }
@@ -433,6 +460,32 @@ impl RestoredRegisterView<'_> {
             };
             if !ok {
                 return refuse();
+            }
+        }
+        Ok(())
+    }
+
+    /// A closure's id names one closing, for everybody whose access it was. Whoever is
+    /// compromised has one, and so has whoever completed a return, or a restored backup would
+    /// not learn of it.
+    fn check_closures(&self) -> Result<(), IdentityError> {
+        use crate::account_return::{AccessClosure, RecorderCheck, is_hex_id};
+        let mut known = BTreeMap::<&String, &AccessClosure>::new();
+        for person in self.persons.values() {
+            if !person.listed_recorders.iter().all(RecorderCheck::is_sound)
+                || !person.closures.iter().all(|(id, closure)| {
+                    is_hex_id(id)
+                        && closure.recorders.iter().all(RecorderCheck::is_sound)
+                        && *known.entry(id).or_insert(closure) == closure
+                })
+                || (person.control == ControlState::Compromised && person.closures.is_empty())
+                || (person.closed_access.is_some()
+                    && !person.closures.values().any(|closure| closure.for_good))
+            {
+                return Self::refuse_restore(format!(
+                    "person {} records closed access no command closed",
+                    person.subject
+                ));
             }
         }
         Ok(())
@@ -494,12 +547,20 @@ impl RestoredRegisterView<'_> {
         attempt: &crate::recovery::RecoveryAttempt,
         open: &crate::account_return::OpenReturn,
     ) -> bool {
-        use crate::account_return::{RETURN_USE_SECONDS, RETURN_WAIT_SECONDS};
-        let deadlines_ok = match (open.wait_until, open.use_until) {
-            (None, None) => true,
-            (Some(wait_until), Some(use_until)) => {
-                wait_until >= attempt.begun_at.saturating_add(RETURN_WAIT_SECONDS)
-                    && wait_until.checked_add(RETURN_USE_SECONDS) == Some(use_until)
+        use crate::account_return::{RETURN_USE_SECONDS, RETURN_WAIT_SECONDS, WaitBegan};
+        let deadlines_ok = match (&open.wait_began, open.wait_until, open.use_until) {
+            (None, None, None) => true,
+            (Some(began), Some(wait_until), Some(use_until)) => {
+                let earliest = attempt.begun_at.saturating_add(RETURN_WAIT_SECONDS);
+                let began_ok = match began {
+                    WaitBegan::ApprovedWithoutContact => wait_until == earliest,
+                    WaitBegan::NoticeRecorded { at, .. } => {
+                        !open.code_shown_to.is_empty()
+                            && *at >= attempt.begun_at
+                            && at.checked_add(RETURN_WAIT_SECONDS) == Some(wait_until)
+                    }
+                };
+                began_ok && wait_until.checked_add(RETURN_USE_SECONDS) == Some(use_until)
             }
             _ => false,
         };
@@ -516,6 +577,10 @@ impl RestoredRegisterView<'_> {
             ControlState::Controlled => attempt.conflicted_adjudicators.is_empty(),
             ControlState::RecoveryHeld => false,
         } && !attempt.conflicted_adjudicators.contains(&open.approved_by)
+            && !person
+                .listed_recorders
+                .iter()
+                .any(|listed| listed.is_of(self.handle_key, &open.approved_by))
             && (attempt.prior_control != ControlState::Compromised
                 || !attempt.conflicted_adjudicators.is_empty())
             && matches!(
@@ -897,6 +962,16 @@ impl RestoredRegisterView<'_> {
             if membership.departure_replayed && DepartureStage::of(membership).is_none() {
                 return Self::refuse_restore(format!(
                     "membership {membership_id} records a replay without a departure"
+                ));
+            }
+            if membership.superseded_alone_by.is_some()
+                && !matches!(
+                    membership.tombstoned_from.unwrap_or(membership.state),
+                    MembershipState::Superseded
+                )
+            {
+                return Self::refuse_restore(format!(
+                    "membership {membership_id} names who superseded it, and nobody did"
                 ));
             }
             let valid_origin = match membership.tombstoned_from {

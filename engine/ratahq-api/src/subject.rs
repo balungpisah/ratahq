@@ -27,7 +27,9 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use ratahq_service::{RedeemInvitationCommand, SubjectLoginRoute, TokenEndpointAuthentication};
+use ratahq_service::{
+    LinkedAccountDecision, RedeemInvitationCommand, SubjectLoginRoute, TokenEndpointAuthentication,
+};
 use ratahq_store::Store;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -41,8 +43,12 @@ use crate::{
     telemetry,
 };
 
+#[path = "subject/accounts.rs"]
+pub(crate) mod accounts;
 #[path = "subject/passkeys.rs"]
 pub(crate) mod passkeys;
+#[path = "subject/returns.rs"]
+pub(crate) mod returns;
 
 /// The session cookie. Host-only, `Secure`, `HttpOnly`, `SameSite=Strict`.
 pub const SESSION_COOKIE: &str = "__Host-ratahq-subject";
@@ -102,13 +108,29 @@ enum Purpose {
     Link {
         session_verifier: String,
     },
+    /// A sign-in that only names the provider account a person wants to come back with.
+    ReturnRequest,
+    /// The sign-in that completes an approved return.
+    ReturnCompletion,
 }
 
 impl Purpose {
-    /// Session-bound flows force a fresh provider authentication (`prompt=login`,
-    /// `max_age=0`) and never end the session they continue.
-    fn session_bound(&self) -> bool {
-        matches!(self, Self::StepUp { .. } | Self::Link { .. })
+    /// The provider has to authenticate the person anew (`prompt=login`, `max_age=0`). For a
+    /// return, so that nobody names or uses the account this browser happens to be signed in to.
+    fn fresh_authentication(&self) -> bool {
+        !matches!(self, Self::Login | Self::Redeem { .. })
+    }
+
+    /// Whether the start ends the session of this browser: another sign-in replaces it.
+    fn replaces_session(&self) -> bool {
+        matches!(
+            self,
+            Self::Login | Self::Redeem { .. } | Self::ReturnCompletion
+        )
+    }
+
+    fn is_return(&self) -> bool {
+        matches!(self, Self::ReturnRequest | Self::ReturnCompletion)
     }
 }
 
@@ -188,6 +210,8 @@ pub struct SubjectLogins {
     route_starts: KeyedRateLimiter<(String, String)>,
     recovery_peers: RateLimiter,
     recovery_memberships: KeyedRateLimiter<String>,
+    objections: RateLimiter,
+    request_codes: Mutex<returns::ShownRequestCodes>,
     trusted: Arc<TrustedProxies>,
     callbacks: Arc<Semaphore>,
     loopback_egress: bool,
@@ -239,6 +263,12 @@ impl SubjectLogins {
                 RECOVERY_ATTEMPTS_BURST_PER_MEMBERSHIP,
                 4096,
             ),
+            objections: RateLimiter::new(
+                returns::OBJECTIONS_PER_SECOND_PER_PEER,
+                returns::OBJECTIONS_BURST_PER_PEER,
+                10_000,
+            ),
+            request_codes: Mutex::new(HashMap::new()),
             trusted,
             callbacks: Arc::new(Semaphore::new(MAX_CONCURRENT_CALLBACKS)),
             loopback_egress: LOOPBACK_EGRESS_ALLOWED,
@@ -470,9 +500,12 @@ async fn start<S: Store + 'static>(
     // The route is read from the last published authority: no writer lock for an anonymous
     // start.
     let (read, now) = state.read_for_authorized_now()?;
-    let route = read
-        .subject_login_route(&application, &route_id)
-        .map_err(|_| refused())?;
+    let route = if purpose.is_return() {
+        read.return_login_route(&application, &route_id)
+    } else {
+        read.subject_login_route(&application, &route_id)
+    }
+    .map_err(|_| refused())?;
     // Only registered routes reach the per-route bucket, so its keys are bounded.
     if rate_limited(
         state
@@ -500,13 +533,13 @@ async fn start<S: Store + 'static>(
         random_token()?,
         random_token()?,
     );
-    let session_bound = purpose.session_bound();
+    let replaces_session = purpose.replaces_session();
     let url = authorization_url(
         &route,
         &transaction_state,
         &nonce,
         &code_verifier,
-        session_bound,
+        purpose.fresh_authentication(),
     )?;
     state.subject.insert(
         transaction_state,
@@ -528,7 +561,7 @@ async fn start<S: Store + 'static>(
     // before acquiring the global writer mutex, so unauthenticated random cookies cannot
     // serialize behind the writer lock. A session-bound flow (step-up, link) continues that
     // session instead; its callback rotates it.
-    let presented = cookie(headers, SESSION_COOKIE).filter(|_| !session_bound);
+    let presented = cookie(headers, SESSION_COOKIE).filter(|_| replaces_session);
     if let Some(handle) = presented.clone()
         && read
             .has_active_subject_session(&handle)
@@ -716,16 +749,21 @@ pub(crate) async fn login_callback<S: Store + 'static>(
     };
     match complete_callback(&state, &headers, query).await {
         Ok(response) => response,
-        Err(flow) => redirect_to_me_with(flow, "failed"),
+        Err((flow, outcome)) => redirect_to_me_with(flow, outcome),
     }
 }
 
-/// The outcome parameter a failed callback reports under: the flow it was, when known.
-fn flow_of(purpose: &Purpose) -> &'static str {
+/// How a failed callback is reported: the flow it was, when known, and that it failed. The two
+/// sign-ins of a return differ, because the person does something else after each.
+type Failure = (&'static str, &'static str);
+
+fn failure_of(purpose: &Purpose) -> Failure {
     match purpose {
-        Purpose::Login | Purpose::Redeem { .. } => "signin",
-        Purpose::StepUp { .. } => "stepup",
-        Purpose::Link { .. } => "link",
+        Purpose::Login | Purpose::Redeem { .. } => ("signin", "failed"),
+        Purpose::StepUp { .. } => ("stepup", "failed"),
+        Purpose::Link { .. } => ("link", "failed"),
+        Purpose::ReturnRequest => ("return", "no-code"),
+        Purpose::ReturnCompletion => ("return", "failed"),
     }
 }
 
@@ -733,14 +771,14 @@ async fn complete_callback<S: Store + 'static>(
     state: &ConsumerAppState<S>,
     headers: &HeaderMap,
     query: CallbackQuery,
-) -> Result<Response, &'static str> {
-    let failed = "signin";
+) -> Result<Response, Failure> {
+    let failed = ("signin", "failed");
     let now = state.trusted_unix_now().map_err(|_| failed)?;
     let transaction = state
         .subject
         .take(query.state.as_deref().ok_or(failed)?, now)
         .ok_or(failed)?;
-    let flow = flow_of(&transaction.purpose);
+    let flow = failure_of(&transaction.purpose);
     let binding = cookie(headers, LOGIN_COOKIE).ok_or(flow)?;
     if !bool::from(digest(&binding).ct_eq(&transaction.binding_digest)) {
         return Err(flow);
@@ -790,6 +828,12 @@ async fn complete_callback<S: Store + 'static>(
         .await;
     let started_at = transaction.created_at;
     match transaction.purpose {
+        Purpose::ReturnRequest => {
+            returns::finish_request(state, &transaction, &id_token).map_err(|_| flow)
+        }
+        Purpose::ReturnCompletion => returns::finish_completion(state, transaction, id_token)
+            .await
+            .map_err(|_| flow),
         Purpose::Login => {
             let previous = cookie(headers, SESSION_COOKIE);
             let (application, route_id, nonce) = (
@@ -1082,6 +1126,7 @@ pub(crate) async fn begin_link<S: Store + 'static>(
 pub struct SubjectRecordQuery {
     pub after_claim_id: Option<String>,
     pub limit: Option<u16>,
+    pub account: Option<String>,
 }
 
 /// `GET /subject/record`: the person's own record (ordinary or rights session), with
@@ -1094,7 +1139,13 @@ pub(crate) async fn record<S: Store + 'static>(
     let handle = cookie(&headers, SESSION_COOKIE).ok_or_else(refused)?;
     let (read, now) = state.read_for_authorized_now()?;
     let view = read
-        .subject_record_page(&handle, query.after_claim_id.as_deref(), query.limit, now)
+        .subject_record_page(
+            &handle,
+            query.account.as_deref(),
+            query.after_claim_id.as_deref(),
+            query.limit,
+            now,
+        )
         .await
         .map_err(map_protected_error)?;
     Ok(json_no_store(view))
@@ -1160,6 +1211,19 @@ pub(crate) async fn unlink<S: Store + 'static>(
     Ok(response)
 }
 
+/// The body of a leave and of its end. Without linked accounts there is nothing to say.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubjectLeaveRequest {
+    /// What becomes of each linked account when its person leaves RataHQ.
+    #[serde(default)]
+    pub linked_accounts: Vec<LinkedAccountDecision>,
+}
+
+fn decisions_of(request: Option<StrictJson<SubjectLeaveRequest>>) -> Vec<LinkedAccountDecision> {
+    request.map_or_else(Vec::new, |StrictJson(request)| request.linked_accounts)
+}
+
 /// `POST /subject/memberships/current/leave`: leave the session's membership (fresh `leave`
 /// step-up, CSRF, `Idempotency-Key`). Every session of the membership is fenced; the caller
 /// receives a departure-class session that alone may close the departure.
@@ -1167,14 +1231,16 @@ pub(crate) async fn leave<S: Store + 'static>(
     State(state): State<ConsumerAppState<S>>,
     headers: HeaderMap,
     idempotency_key: IdempotencyKey,
+    request: Option<StrictJson<SubjectLeaveRequest>>,
 ) -> Result<Response, ApiError> {
     let (handle, csrf) = session_and_csrf(&headers)?;
     let key = idempotency_key.into_inner();
+    let decisions = decisions_of(request);
     let (view, departure) = state
         .run_mutation(move |service, now| {
             Box::pin(async move {
                 service
-                    .subject_leave(&handle, &csrf, &key, now)
+                    .subject_leave(&handle, &csrf, &key, &decisions, now)
                     .await
                     .map_err(map_protected_error)
             })
@@ -1194,14 +1260,16 @@ pub(crate) async fn close_departure<S: Store + 'static>(
     State(state): State<ConsumerAppState<S>>,
     headers: HeaderMap,
     idempotency_key: IdempotencyKey,
+    request: Option<StrictJson<SubjectLeaveRequest>>,
 ) -> Result<Response, ApiError> {
     let (handle, csrf) = session_and_csrf(&headers)?;
     let key = idempotency_key.into_inner();
+    let decisions = decisions_of(request);
     let view = state
         .run_mutation(move |service, now| {
             Box::pin(async move {
                 service
-                    .subject_close_departure(&handle, &csrf, &key, now)
+                    .subject_close_departure(&handle, &csrf, &key, &decisions, now)
                     .await
                     .map_err(map_protected_error)
             })
@@ -1458,15 +1526,23 @@ pub(crate) async fn accept_claim_link<S: Store + 'static>(
     Ok(response)
 }
 
-/// `GET /subject/grants`: list all live presentation grants on the subject's current membership.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubjectAccountQuery {
+    /// One of the person's accounts, by its membership handle; the session's own without it.
+    pub account: Option<String>,
+}
+
+/// `GET /subject/grants`: list all live presentation grants on one account.
 pub(crate) async fn list_grants<S: Store + 'static>(
     State(state): State<ConsumerAppState<S>>,
     headers: HeaderMap,
+    crate::extract::ApiQuery(query): crate::extract::ApiQuery<SubjectAccountQuery>,
 ) -> Result<Response, ApiError> {
     let handle = cookie(&headers, SESSION_COOKIE).ok_or_else(refused)?;
     let (read, now) = state.read_for_authorized_now()?;
     let view = read
-        .subject_grants(&handle, now)
+        .subject_grants(&handle, query.account.as_deref(), now)
         .await
         .map_err(map_protected_error)?;
     Ok(json_no_store(view))
@@ -1475,6 +1551,9 @@ pub(crate) async fn list_grants<S: Store + 'static>(
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SubjectCreateGrantRequest {
+    /// As [`SubjectAccountQuery::account`].
+    #[serde(default)]
+    pub account: Option<String>,
     pub owner_presentation_grant_id: String,
     pub purpose: ratahq_service::ContributionPurpose,
     pub recipient: String,
@@ -1497,6 +1576,7 @@ pub(crate) async fn create_grant<S: Store + 'static>(
                 service
                     .subject_register_grant(
                         &handle,
+                        request.account.as_deref(),
                         &csrf,
                         &key,
                         request.owner_presentation_grant_id,
@@ -1521,6 +1601,9 @@ pub(crate) async fn create_grant<S: Store + 'static>(
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SubjectNarrowGrantRequest {
+    /// As [`SubjectAccountQuery::account`].
+    #[serde(default)]
+    pub account: Option<String>,
     pub period: ratahq_service::ContributionPeriod,
     pub expected_consent_revision: u64,
 }
@@ -1541,6 +1624,7 @@ pub(crate) async fn narrow_grant<S: Store + 'static>(
                 service
                     .subject_narrow_grant(
                         &handle,
+                        request.account.as_deref(),
                         &csrf,
                         &key,
                         grant_id,
@@ -1559,6 +1643,9 @@ pub(crate) async fn narrow_grant<S: Store + 'static>(
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SubjectWithdrawGrantRequest {
+    /// As [`SubjectAccountQuery::account`].
+    #[serde(default)]
+    pub account: Option<String>,
     pub expected_consent_revision: u64,
 }
 
@@ -1578,6 +1665,7 @@ pub(crate) async fn withdraw_grant<S: Store + 'static>(
                 service
                     .subject_withdraw_grant(
                         &handle,
+                        request.account.as_deref(),
                         &csrf,
                         &key,
                         grant_id,
@@ -1595,6 +1683,9 @@ pub(crate) async fn withdraw_grant<S: Store + 'static>(
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SubjectContestClaimRequest {
+    /// As [`SubjectAccountQuery::account`].
+    #[serde(default)]
+    pub account: Option<String>,
     #[serde(default)]
     pub reason: Option<String>,
 }
@@ -1624,7 +1715,15 @@ pub(crate) async fn contest_claim<S: Store + 'static>(
         .run_mutation(move |service, now| {
             Box::pin(async move {
                 service
-                    .subject_contest_claim(&handle, &csrf, &key, &claim_id, &reason, now)
+                    .subject_contest_claim(
+                        &handle,
+                        request.account.as_deref(),
+                        &csrf,
+                        &key,
+                        &claim_id,
+                        &reason,
+                        now,
+                    )
                     .await
                     .map_err(map_protected_error)
             })

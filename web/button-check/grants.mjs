@@ -19,9 +19,15 @@ import { cookieHeader, keepCookies, openPage } from "./page.mjs";
 const engine = resolve(dirname(fileURLToPath(import.meta.url)), "../../engine");
 const SERVER = "subject_http_tests::actions::served_page::serve_the_account_page_when_asked";
 const subject = "/api/v1/subject";
-const refresh = ["session", "passkeys", "record", "grants", "bindings"].map(
-  (name) => `GET ${subject}/${name}`,
-);
+const refresh = [
+  "session",
+  "passkeys",
+  "accounts",
+  "record",
+  "grants",
+  "bindings",
+  "open-leaves",
+].map((name) => `GET ${subject}/${name}`);
 
 function testBinary() {
   if (process.env.RATAHQ_API_TESTS) return process.env.RATAHQ_API_TESTS;

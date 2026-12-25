@@ -20,6 +20,8 @@
 //! fence is the manifest those modules will consume, and its presence in the log is
 //! evidence of the requirement, never evidence that the requirement was met.
 
+use std::collections::BTreeSet;
+
 use ratahq_engine::SubjectId;
 use serde::{Deserialize, Serialize};
 
@@ -60,6 +62,9 @@ pub enum IdentityActorRole {
     ApplicationOperator,
     TenantAdministrator,
     SupportPersonnel,
+    /// Somebody who presented the objection code of an open return: the person, or one of the
+    /// adjudicators who were shown it. Stops that return and does nothing else. Never granted.
+    ObjectionCodeHolder,
 }
 
 impl IdentityActorRole {
@@ -73,6 +78,7 @@ impl IdentityActorRole {
             Self::ApplicationOperator => "application-operator",
             Self::TenantAdministrator => "tenant-administrator",
             Self::SupportPersonnel => "support-personnel",
+            Self::ObjectionCodeHolder => "objection-code-holder",
         }
     }
 }
@@ -225,11 +231,20 @@ pub enum IdentityEventKind {
         /// The RataHQ account and those approved by name, each with every hold on it and the
         /// holds that end with the return.
         memberships: Vec<ReturnedMembership>,
+        /// What one person alone had superseded. It stays so.
+        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+        superseded: BTreeSet<MembershipId>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         overrules: Option<ReturnId>,
         /// Present when nobody could be told, so that the wait started at once.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         wait_until: Option<u64>,
+    },
+    /// The acting adjudicator made the notice of a return at `at`, and was shown the objection
+    /// code it carries. The code is not in the journal.
+    ReturnNoticeMade {
+        return_id: ReturnId,
+        at: u64,
     },
     /// The person was told of the return; it can be completed from `wait_until` to `use_until`.
     ReturnNoticeRecorded {

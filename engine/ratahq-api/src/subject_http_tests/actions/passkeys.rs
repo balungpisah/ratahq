@@ -90,6 +90,21 @@ pub(super) async fn confirmed_link(
     rotated(world, cookie, "link-account", answer).await
 }
 
+/// The same for `action` on the account with the handle `account`.
+pub(super) async fn confirmed_for(
+    world: &World,
+    cookie: &str,
+    action: &str,
+    account: &str,
+    passkey: &mut SoftwarePasskey,
+) -> String {
+    let (status, _, begun) =
+        start(world, cookie, json!({"action": action, "account": account})).await;
+    assert_eq!(status, StatusCode::OK, "{begun}");
+    let answer = finish(world, cookie, &begun, passkey).await;
+    rotated(world, cookie, action, answer).await
+}
+
 async fn rotated(world: &World, cookie: &str, action: &str, answer: Answer) -> String {
     let (status, headers, body) = answer;
     assert_eq!(status, StatusCode::OK, "{body}");

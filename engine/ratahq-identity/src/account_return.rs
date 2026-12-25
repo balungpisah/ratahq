@@ -27,11 +27,74 @@ pub const RETURN_WAIT_SECONDS: u64 = crate::recovery::RECOVERY_QUARANTINE_SECOND
 pub const RETURN_USE_SECONDS: u64 = 30 * 24 * 60 * 60;
 /// How long after an objection a new return must name the stopped one it overrules.
 pub const RETURN_COOLDOWN_SECONDS: u64 = 30 * 24 * 60 * 60;
+/// How long an approved return counts as new for whoever watches the service: each one that goes on
+/// after an objection is looked at, also while an earlier one is open.
+pub const NEW_RETURN_SECONDS: u64 = 60 * 60;
 /// The reason class with which an adjudicator closes a return whose time to complete it passed.
 /// It is no objection.
 pub const RETURN_EXPIRED: &str = "return-expired";
 
 const COMMITMENT_DOMAIN: &str = "ratahq:identity:return-request:v1";
+const RECORDER_DOMAIN: &str = "ratahq:identity:compromise-recorder:v1";
+
+/// 64 lowercase hexadecimal characters: an [`AccessClosure`]'s id, or a keyed digest.
+pub fn is_hex_id(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// The digest under `key` of a domain and further parts, each after its length.
+fn keyed_digest(key: &HandleDerivationKey, parts: &[&str]) -> String {
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key.as_str().as_bytes());
+    let mut message = Vec::new();
+    for part in parts {
+        message.extend_from_slice(&(part.len() as u64).to_be_bytes());
+        message.extend_from_slice(part.as_bytes());
+    }
+    hex::encode(ring::hmac::sign(&key, &message))
+}
+
+/// Who recorded a compromise, as the removals list and an older copy of the register know them:
+/// a keyed digest, because the list names nobody. It covers the closure it was first written for,
+/// so that nobody can tell from the list which closures one adjudicator had to do with.
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecorderCheck {
+    closure: String,
+    check: String,
+}
+
+impl RecorderCheck {
+    pub(crate) fn of(key: &HandleDerivationKey, closure: &str, recorder: &ActorRef) -> Self {
+        Self {
+            closure: closure.to_owned(),
+            check: keyed_digest(key, &[RECORDER_DOMAIN, closure, recorder.as_str()]),
+        }
+    }
+
+    pub(crate) fn is_of(&self, key: &HandleDerivationKey, adjudicator: &ActorRef) -> bool {
+        *self == Self::of(key, &self.closure, adjudicator)
+    }
+
+    pub fn is_sound(&self) -> bool {
+        is_hex_id(&self.closure) && is_hex_id(&self.check)
+    }
+}
+
+/// One closing of a person's access, by a recorded compromise or a completed return. Its random
+/// id names it in every copy of the register, whatever happened to the person there.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccessClosure {
+    /// By a completed return, which ends every sign-in, code and passkey for good. A compromise
+    /// only holds them.
+    pub for_good: bool,
+    /// Everybody who recorded a compromise since control was last current. One whom only the list
+    /// told of keeps the check of that earlier closure.
+    pub recorders: BTreeSet<RecorderCheck>,
+}
 
 /// Which provider account completes a return: a keyed digest of its issuer and subject. It is
 /// no secret and gives no access, but it is not written to the journal.
@@ -42,11 +105,7 @@ pub struct ReturnCommitment(String);
 impl ReturnCommitment {
     /// The stored form, or `None` when `value` is not one.
     pub fn parse(value: &str) -> Option<Self> {
-        (value.len() == 64
-            && value
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
-        .then(|| Self(value.to_owned()))
+        is_hex_id(value).then(|| Self(value.to_owned()))
     }
 
     pub fn as_str(&self) -> &str {
@@ -54,17 +113,14 @@ impl ReturnCommitment {
     }
 
     pub(crate) fn of(key: &HandleDerivationKey, principal: &ExternalPrincipalRef) -> Self {
-        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key.as_str().as_bytes());
-        let mut message = Vec::new();
-        for part in [
-            COMMITMENT_DOMAIN,
-            principal.canonical_issuer().as_str(),
-            principal.provider_subject().as_str(),
-        ] {
-            message.extend_from_slice(&(part.len() as u64).to_be_bytes());
-            message.extend_from_slice(part.as_bytes());
-        }
-        Self(hex::encode(ring::hmac::sign(&key, &message)))
+        Self(keyed_digest(
+            key,
+            &[
+                COMMITMENT_DOMAIN,
+                principal.canonical_issuer().as_str(),
+                principal.provider_subject().as_str(),
+            ],
+        ))
     }
 }
 
@@ -161,9 +217,14 @@ pub enum LeaveDecision {
 pub enum ReturnStopper {
     /// A sign-in of the person that still worked.
     SignIn,
+    /// Somebody with the objection code. The notice carried it to the person, and the
+    /// adjudicators who made the notice were shown it too, so it may not have been the person.
+    SomebodyWithObjectionCode,
     Adjudicator,
     /// A compromise was recorded while the return was open.
     Compromise,
+    /// It was over already, and a copy from before that was restored.
+    RemovalsList,
 }
 
 /// Why a return command was refused.
@@ -171,7 +232,7 @@ pub enum ReturnStopper {
 pub enum ReturnRefusal {
     #[error("this person's account cannot be returned")]
     NotEligible,
-    #[error("a recovery or a return of this person is open")]
+    #[error("a recovery or a return is open for this person or for the named provider account")]
     AlreadyOpen,
     #[error("the two adjudicators did not get the same request from the person")]
     RequestMismatch,
@@ -181,6 +242,8 @@ pub enum ReturnRefusal {
     CheckMissing,
     #[error("an approved membership is not one of this person's current ones")]
     MembershipNotEligible,
+    #[error("the approval does not name exactly the memberships one person alone superseded")]
+    SupersededNotNamed,
     #[error("a hold to lift is not there, or a return cannot lift it")]
     HoldNotThere,
     #[error("the approval does not name the open leave of the person's RataHQ account")]
@@ -203,6 +266,9 @@ pub enum ReturnRefusal {
     OverrulesOther,
     #[error("no such return is open")]
     NotOpen,
+    /// Nobody was shown the objection code yet, so the person cannot have it.
+    #[error("the notice of this return is not made yet")]
+    NoticeNotMade,
     #[error("the notice of this return is already recorded")]
     NoticeRecorded,
     #[error("the notice of this return is not recorded yet")]
@@ -228,6 +294,9 @@ pub struct ReturnApproval<'a> {
     pub confirmed_request: &'a ReturnCommitment,
     /// The memberships that come back besides the RataHQ account itself.
     pub memberships: &'a BTreeSet<MembershipId>,
+    /// Exactly the memberships of the person that one person alone superseded, the RataHQ
+    /// account among them. None of them comes back.
+    pub superseded: &'a BTreeSet<MembershipId>,
     /// The holds that end with the return, each named: on the RataHQ account or on one of
     /// `memberships`. An open leave of the RataHQ account has to be among them.
     pub lifted: &'a BTreeSet<(MembershipId, ReturnHold)>,
@@ -251,6 +320,16 @@ pub struct ApprovedMembership {
     pub lifted: BTreeSet<ReturnHold>,
 }
 
+/// Why the wait of a return began.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub enum WaitBegan {
+    /// Nobody could be told, so it began with the approval. Nobody needs to make a notice.
+    ApprovedWithoutContact,
+    /// This adjudicator recorded that the person was told.
+    NoticeRecorded { by: ActorRef, at: u64 },
+}
+
 /// An approved return that is neither completed nor stopped.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -261,7 +340,8 @@ pub struct OpenReturn {
     pub request: ReturnCommitment,
     pub approved_by: ActorRef,
     pub memberships: BTreeMap<MembershipId, ApprovedMembership>,
-    /// Both are absent until the notice is recorded.
+    /// All three are absent until the wait begins.
+    pub wait_began: Option<WaitBegan>,
     pub wait_until: Option<u64>,
     pub use_until: Option<u64>,
     pub overrules: Option<ReturnId>,
@@ -269,6 +349,10 @@ pub struct OpenReturn {
     /// any more, so this return is not completed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sign_in_taken: bool,
+    /// Which adjudicators made the notice and were shown the objection code for it, each with
+    /// the last time.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub code_shown_to: BTreeMap<ActorRef, u64>,
 }
 
 impl OpenReturn {
@@ -292,6 +376,10 @@ pub struct StoppedReturn {
     /// nothing to overrule.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub expired: bool,
+    pub by: ReturnStopper,
+    /// Of the [`OpenReturn::code_shown_to`] until then.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub code_shown_to: BTreeMap<ActorRef, u64>,
 }
 
 /// What the completed returns of a person closed for good. It stays with the person through
@@ -305,7 +393,7 @@ pub struct ClosedAccess {
     pub(crate) through: BTreeSet<BindingId>,
     /// Every provider sign-in from before the last one.
     pub(crate) sign_ins: BTreeSet<ReturnCommitment>,
-    /// The leaves of the RataHQ account that returns cancelled.
+    /// The leaves that returns, or their person afterwards, cancelled.
     #[serde(default, skip_serializing_if = "CancelledLeaves::is_empty")]
     pub(crate) cancelled_leaves: CancelledLeaves,
 }
@@ -316,8 +404,8 @@ impl ClosedAccess {
         self.at_epoch
     }
 
-    /// The leaves of the RataHQ account that returns cancelled. An older copy of the register
-    /// still has them open.
+    /// The leaves that returns, or their person afterwards, cancelled. An older copy of the
+    /// register still has them open.
     pub fn cancelled_leaves(&self) -> &CancelledLeaves {
         &self.cancelled_leaves
     }
@@ -333,6 +421,18 @@ pub enum ReturnState {
     Stopped,
 }
 
+impl ReturnState {
+    pub fn as_token(self) -> &'static str {
+        match self {
+            Self::NoticeDue => "notice-due",
+            Self::Waiting => "waiting",
+            Self::Ready => "ready",
+            Self::Expired => "expired",
+            Self::Stopped => "stopped",
+        }
+    }
+}
+
 /// A person's open return, or else the last one that was stopped.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ReturnStatus {
@@ -340,6 +440,22 @@ pub struct ReturnStatus {
     pub state: ReturnState,
     pub wait_until: Option<u64>,
     pub use_until: Option<u64>,
+}
+
+/// How many returns are in which state, for whoever watches the service. It names nobody.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ReturnCounts {
+    pub notice_due: u64,
+    pub waiting: u64,
+    pub ready: u64,
+    pub expired: u64,
+    /// People whose last return was stopped, and who have none open.
+    pub stopped: u64,
+    /// Of the open ones, those that go on after an objection and were approved within
+    /// [`NEW_RETURN_SECONDS`].
+    pub overruling_new: u64,
+    /// How long the one that waits longest for its notice has done so, or 0.
+    pub notice_due_age: u64,
 }
 
 /// The new sign-in a completed return gave.
@@ -352,6 +468,17 @@ pub struct ReturnCompletion {
     /// person can then only read, until an adjudicator decides.
     pub membership_state: MembershipState,
     pub binding: BindingId,
+    /// The leaves of the RataHQ account that ended with it.
+    pub cancelled_leaves: CancelledLeaves,
+}
+
+/// What a returned person decided about an open leave.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DecidedLeave {
+    /// Of the membership, now.
+    pub state: MembershipState,
+    /// The leave, if it was cancelled.
+    pub cancelled: CancelledLeaves,
 }
 
 /// Whether nothing was decided about `membership` since it was approved.

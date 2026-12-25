@@ -23,12 +23,13 @@ use crate::{
     consumer::{
         ConsumerOperationResult, ContributionPeriod, ContributionPurpose, InvitationIssuedResult,
         InvitationRedeemedResult, IssueInvitationCommand, LifecycleEventResult, LifecycleEventRows,
-        NarrowOwnerPresentationGrantCommand, OperationView, OwnerPresentationGrantNarrowedResult,
-        OwnerPresentationGrantResult, OwnerPresentationGrantWithdrawResult, PreparedClaimLink,
-        RedeemInvitationCommand, RegisterOwnerPresentationGrantCommand, SELF_VIEW_CLAIM_LIMIT,
-        SubjectBindingLinkedResult, SubjectBindingUnlinkedResult, SubjectClaimAcceptedResult,
-        SubjectClaimPreview, SubjectDepartureClosedResult, SubjectGrantsView, SubjectLeftResult,
-        SubjectLoginRoute, SubjectRecordMembership, SubjectRecordView, SubjectRecoveryBegunResult,
+        LinkedAccountChoices, LinkedAccountDecision, NarrowOwnerPresentationGrantCommand,
+        OperationView, OwnerPresentationGrantNarrowedResult, OwnerPresentationGrantResult,
+        OwnerPresentationGrantWithdrawResult, Permits, PreparedClaimLink, RedeemInvitationCommand,
+        RegisterOwnerPresentationGrantCommand, SELF_VIEW_CLAIM_LIMIT, SubjectBindingLinkedResult,
+        SubjectBindingUnlinkedResult, SubjectClaimAcceptedResult, SubjectClaimPreview,
+        SubjectDepartureClosedResult, SubjectGrantsView, SubjectLeftResult, SubjectLoginRoute,
+        SubjectRecordMembership, SubjectRecordView, SubjectRecoveryBegunResult,
         SubjectRecoveryCodesResult, SubjectRecoveryContestedResult,
         WithdrawOwnerPresentationGrantCommand, binding_not_found, class_insufficient,
         confirmation_required, contribution_scope_key, parse_contribution_key,
@@ -39,8 +40,11 @@ use crate::{
     service::RataHqService,
 };
 
+mod accounts;
 mod passkeys;
+mod returns;
 pub use passkeys::{PasskeyConfirmation, StartedAddition, StartedConfirmation};
+pub use returns::ReturnSignIn;
 
 /// Idle bound: a session unused this long is refused.
 pub const SUBJECT_SESSION_IDLE_SECONDS: u64 = 15 * 60;
@@ -82,6 +86,10 @@ pub struct SubjectSessionView {
     /// The action of the session's last step-up while it is still usable (plan §7).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step_up_action: Option<String>,
+    /// The linked account that step-up is for, by its handle, where it is not the session's own.
+    /// Only a RataHQ session has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_up_account: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step_up_expires_at_unix_seconds: Option<u64>,
     /// The session began from a recovery code, not a provider sign-in.
@@ -90,6 +98,38 @@ pub struct SubjectSessionView {
     /// The person's begun recovery, shown at every use (plan §6: in-band notice).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery: Option<SubjectRecoveryView>,
+    /// The open return of the person's account, shown at every use: whoever still signs in can
+    /// stop it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_return: Option<SubjectReturnView>,
+    /// The account came back by a completed return, and its person has made no recovery codes
+    /// since.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub account_returned: bool,
+}
+
+/// An open return as its person's sessions see it.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubjectReturnView {
+    /// `notice-due`, `waiting`, `ready` or `expired`.
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_until_unix_seconds: Option<u64>,
+}
+
+/// A leave that its returned person found begun and has not decided about.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubjectOpenLeave {
+    pub application: String,
+    pub membership_handle: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubjectOpenLeavesView {
+    pub leaves: Vec<SubjectOpenLeave>,
 }
 
 /// A begun recovery as its person's sessions see it.
@@ -178,6 +218,27 @@ fn leave_session_binding(verifier: &str) -> String {
     ))
 }
 
+/// What the decisions of one leave are, as a part of its command: the same key with others is a
+/// conflict and no replay.
+fn decisions_target(decisions: &[LinkedAccountDecision]) -> Result<Option<String>, ServiceError> {
+    if decisions.is_empty() {
+        return Ok(None);
+    }
+    let decided = serde_json::to_vec(decisions).map_err(|_| subject_refused())?;
+    Ok(Some(URL_SAFE_NO_PAD.encode(Sha256::digest(decided))))
+}
+
+fn leave_target(
+    verifier: &str,
+    decisions: &[LinkedAccountDecision],
+) -> Result<String, ServiceError> {
+    let binding = leave_session_binding(verifier);
+    Ok(match decisions_target(decisions)? {
+        Some(decided) => format!("{binding}.{decided}"),
+        None => binding,
+    })
+}
+
 fn unlink_consequence(active: usize, current: bool) -> &'static str {
     if active <= 1 {
         "removes-last-sign-in"
@@ -230,6 +291,17 @@ impl<S: Store> ReadAuthority<S> {
     ) -> Result<SubjectLoginRoute, ServiceError> {
         self.ensure_not_poisoned()?;
         self.core.subject_login_route(application, route)
+    }
+
+    /// Like [`Self::subject_login_route`], for the return of an account: only a RataHQ-level
+    /// route.
+    pub fn return_login_route(
+        &self,
+        application: &str,
+        route: &str,
+    ) -> Result<SubjectLoginRoute, ServiceError> {
+        self.ensure_not_poisoned()?;
+        self.core.return_login_route(application, route)
     }
 
     /// Every active route whose keys the service refreshes from the provider.
@@ -434,12 +506,28 @@ impl<S: Store> ReadAuthority<S> {
             absolute_expires_at_unix_seconds: record.absolute_expires_at_unix_seconds,
             csrf_token: csrf,
             step_up_action: step_up.map(|step_up| step_up.action.as_token().to_owned()),
+            step_up_account: cap
+                .as_ref()
+                .zip(step_up)
+                .and_then(|(cap, step_up)| identity.account_confirmed(cap, &step_up))
+                .map(|account| account.handle.as_str().to_owned()),
             step_up_expires_at_unix_seconds: step_up.map(|step_up| {
                 step_up
                     .authenticated_at
                     .saturating_add(STEP_UP_MAX_AGE_SECONDS)
             }),
             recovery_code_session: anchor.recovery_code,
+            account_return: cap.as_ref().and_then(|_| {
+                let status = identity.return_status(&anchor.subject, now)?;
+                (status.state != ratahq_identity::ReturnState::Stopped).then(|| SubjectReturnView {
+                    state: status.state.as_token().to_owned(),
+                    wait_until_unix_seconds: status.wait_until,
+                })
+            }),
+            account_returned: cap.as_ref().is_some_and(|cap| {
+                cap.class() == SubjectSessionClass::Ordinary
+                    && identity.returned_without_codes(&anchor.subject)
+            }),
             recovery: cap
                 .and_then(|cap| identity.recovery_status(&cap))
                 .map(|status| SubjectRecoveryView {
@@ -470,11 +558,37 @@ impl<S: Store> ReadAuthority<S> {
         })
     }
 
+    /// The leaves the returned person of this session has to decide about. Empty for any session
+    /// that cannot decide.
+    pub async fn subject_open_leaves(
+        &self,
+        handle: &str,
+        now: u64,
+    ) -> Result<SubjectOpenLeavesView, ServiceError> {
+        self.ensure_not_poisoned()?;
+        let live = self.live_session(handle, None, now).await?;
+        let identity = self.core.identity();
+        let cap = identity
+            .capability_from_anchor(&live.anchor)
+            .map_err(|_| subject_refused())?;
+        Ok(SubjectOpenLeavesView {
+            leaves: identity
+                .leaves_to_decide(&cap)
+                .into_iter()
+                .map(|membership| SubjectOpenLeave {
+                    application: membership.application.to_string(),
+                    membership_handle: membership.handle.as_str().to_owned(),
+                })
+                .collect(),
+        })
+    }
+
     /// A page of the person's own record (ordinary or rights session; read-only, no step-up),
     /// newest first by `(activity_at DESC, sequence DESC)`, from published read authority.
     pub async fn subject_record_page(
         &self,
         handle: &str,
+        account: Option<&str>,
         after_claim_id: Option<&str>,
         limit: Option<u16>,
         now: u64,
@@ -505,11 +619,20 @@ impl<S: Store> ReadAuthority<S> {
             });
         }
         let live = self.live_session(handle, None, now).await?;
-        if !matches!(
-            live.anchor.class,
-            SubjectSessionClass::Ordinary | SubjectSessionClass::RightsRecovery
-        ) {
-            return Err(class_insufficient());
+        let account = self.account_of(&live, account)?;
+        account.require_open()?;
+        // Another account than the one the session signed in to opens after a fresh check that
+        // names it.
+        if account.membership != live.anchor.membership {
+            self.core
+                .identity()
+                .stepped_up_capability_for_account(
+                    &live.anchor,
+                    &account.membership,
+                    StepUpAction::OpenAccount,
+                    now,
+                )
+                .map_err(step_up_refusal)?;
         }
         self.store
             .touch_subject_session(&self.operator, &live.record.verifier, now)
@@ -519,13 +642,12 @@ impl<S: Store> ReadAuthority<S> {
         let cap = identity
             .capability_from_anchor(&live.anchor)
             .map_err(|_| subject_refused())?;
-        // Owner decision 2026-10-26: only the membership this session signed in through —
-        // never the person's memberships in another application or tenant.
+        // One account at a time: the one the session signed in to, or the one it named.
         let held: Vec<_> = identity
             .subject_memberships(&cap)
             .map_err(|_| subject_refused())?
             .into_iter()
-            .filter(|membership| membership.membership_id == live.anchor.membership)
+            .filter(|membership| membership.membership_id == account.membership)
             .map(|membership| {
                 (
                     membership.application.to_string(),
@@ -597,20 +719,17 @@ impl<S: Store> ReadAuthority<S> {
     pub async fn subject_grants(
         &self,
         handle: &str,
+        account: Option<&str>,
         now: u64,
     ) -> Result<SubjectGrantsView, ServiceError> {
         self.ensure_not_poisoned()?;
         let live = self.live_session(handle, None, now).await?;
-        if !matches!(
-            live.anchor.class,
-            SubjectSessionClass::Ordinary | SubjectSessionClass::RightsRecovery
-        ) {
-            return Err(class_insufficient());
-        }
+        let account = self.account_of(&live, account)?;
+        account.require_open()?;
         let membership = self
             .core
             .identity()
-            .membership(&live.anchor.membership)
+            .membership(&account.membership)
             .ok_or_else(subject_refused)?;
         Ok(self.core.list_membership_grants(
             membership.tenant.as_str(),
@@ -670,6 +789,10 @@ fn linkable_account<'a>(
         .ok_or_else(subject_refused)?;
     identity
         .check_no_account_there(cap.subject(), account)
+        .map_err(subject_action_refusal)?;
+    // Somebody else linked it, which an older copy of the database does not have.
+    identity
+        .check_linked_by(cap, account)
         .map_err(subject_action_refusal)?;
     Ok(account)
 }
@@ -1122,6 +1245,8 @@ impl<S: Store> PersistedService<S> {
         let receipt = self
             .run(move |service| service.subject_contest_recovery_operation(prepared, &anchor, now))
             .await?;
+        // It may have stopped a return.
+        self.list_closed_access(&live.anchor.subject).await?;
         self.revoke_person_sessions(&families, "recovery-contested", now)
             .await?;
         Ok(receipt)
@@ -1138,6 +1263,7 @@ impl<S: Store> PersistedService<S> {
         handle: &str,
         csrf_token: &str,
         idempotency_key: &str,
+        decisions: &[LinkedAccountDecision],
         now: u64,
     ) -> Result<
         Option<(
@@ -1177,7 +1303,7 @@ impl<S: Store> PersistedService<S> {
             SubjectLeftResult::OPERATION_KIND,
             StepUpAction::Leave,
             idempotency_key,
-            Some(leave_session_binding(&record.verifier)),
+            Some(leave_target(&record.verifier, decisions)?),
         ) else {
             return Ok(None);
         };
@@ -1400,11 +1526,15 @@ impl<S: Store> PersistedService<S> {
     /// fences every session of the membership; the caller's session is replaced by a
     /// departure-class session that alone may close the departure. An exact replay returns the
     /// original receipt and no new session.
+    ///
+    /// Leaving RataHQ itself carries a decision for every linked account, all in one commit;
+    /// one that is missing or out of date refuses the leave and names the account.
     pub async fn subject_leave(
         &mut self,
         handle: &str,
         csrf_token: &str,
         idempotency_key: &str,
+        decisions: &[LinkedAccountDecision],
         now: u64,
     ) -> Result<
         (
@@ -1423,7 +1553,7 @@ impl<S: Store> PersistedService<S> {
             Err(refusal) => {
                 // A lost leave response: the leave revoked this very session.
                 return match self
-                    .resume_lost_leave(handle, csrf_token, idempotency_key, now)
+                    .resume_lost_leave(handle, csrf_token, idempotency_key, decisions, now)
                     .await?
                 {
                     Some(resumed) => Ok(resumed),
@@ -1439,20 +1569,24 @@ impl<S: Store> PersistedService<S> {
             SubjectLeftResult::OPERATION_KIND,
             StepUpAction::Leave,
             idempotency_key,
-            Some(leave_session_binding(&live.record.verifier)),
+            Some(leave_target(&live.record.verifier, decisions)?),
         )?;
         if let Some(original) = self.existing_consumer_operation(&prepared, now).await? {
             return Ok((original, None));
         }
-        self.service
+        let cap = self
+            .service
             .identity()
             .stepped_up_capability_from_anchor(&live.anchor, StepUpAction::Leave, now)
             .map_err(subject_action_refusal)?;
+        let choices = self.linked_choices(&cap, decisions)?;
+        let decided: Vec<_> = choices.keys().cloned().collect();
         let anchor = live.anchor.clone();
         let (view, departure) = self
-            .run(move |service| service.subject_leave_operation(prepared, &anchor, now))
+            .run(move |service| service.subject_leave_operation(prepared, &anchor, choices, now))
             .await?;
         self.list_departure(&live.anchor.membership).await?;
+        self.list_decided(&decided).await?;
         self.store
             .revoke_subject_session_family(&self.operator, &live.record.family, "left", now)
             .await
@@ -1468,12 +1602,15 @@ impl<S: Store> PersistedService<S> {
     }
 
     /// Close the departure of the session's membership as `terminated` (departure session,
-    /// fresh `Leave` step-up, CSRF). Every session of the membership is revoked.
+    /// fresh `Leave` step-up, CSRF). Every session of the membership is revoked. The leaves of
+    /// linked accounts that were begun with the one of RataHQ end with it; `decisions` are for a
+    /// linked account that a merge brought since.
     pub async fn subject_close_departure(
         &mut self,
         handle: &str,
         csrf_token: &str,
         idempotency_key: &str,
+        decisions: &[LinkedAccountDecision],
         now: u64,
     ) -> Result<OperationView<SubjectDepartureClosedResult>, ServiceError> {
         self.ensure_command_ready()?;
@@ -1489,20 +1626,28 @@ impl<S: Store> PersistedService<S> {
             SubjectDepartureClosedResult::OPERATION_KIND,
             StepUpAction::Leave,
             idempotency_key,
-            None,
+            decisions_target(decisions)?,
         )?;
         if let Some(original) = self.existing_consumer_operation(&prepared, now).await? {
             return Ok(original);
         }
-        self.service
+        let cap = self
+            .service
             .identity()
             .stepped_up_capability_from_anchor(&live.anchor, StepUpAction::Leave, now)
             .map_err(subject_action_refusal)?;
+        let choices = self.linked_choices(&cap, decisions)?;
+        let mut linked = self.service.identity().linked_departures(cap.subject());
+        linked.extend(choices.keys().cloned());
         let anchor = live.anchor.clone();
         let view = self
-            .run(move |service| service.subject_close_departure_operation(prepared, &anchor, now))
+            .run(move |service| {
+                let own = anchor.membership.clone();
+                service.subject_close_departure_operation(prepared, &anchor, &own, choices, now)
+            })
             .await?;
         self.list_departure(&live.anchor.membership).await?;
+        self.list_decided(&linked).await?;
         self.store
             .revoke_subject_session_family(
                 &self.operator,
@@ -1581,6 +1726,7 @@ impl<S: Store> PersistedService<S> {
     pub async fn subject_register_grant(
         &mut self,
         handle: &str,
+        account: Option<&str>,
         csrf_token: &str,
         idempotency_key: &str,
         owner_presentation_grant_id: String,
@@ -1601,18 +1747,17 @@ impl<S: Store> PersistedService<S> {
             .read_authority()
             .live_session(handle, Some(csrf_token), now)
             .await?;
-        if live.anchor.class != SubjectSessionClass::Ordinary {
-            return Err(class_insufficient());
-        }
+        let account = self.read_authority().account_of(&live, account)?;
+        account.require_ordinary()?;
         let membership = self
             .service
             .identity()
-            .membership(&live.anchor.membership)
+            .membership(&account.membership)
             .ok_or_else(subject_refused)?;
         let scoped_key = URL_SAFE_NO_PAD.encode(Sha256::digest(
             format!(
                 "ratahq:subject-grant-register:v1:{}:{idempotency_key}",
-                live.anchor.membership
+                account.membership
             )
             .as_bytes(),
         ));
@@ -1629,16 +1774,21 @@ impl<S: Store> PersistedService<S> {
         let prepared = self
             .service
             .core
-            .prepare_subject_register_grant(&live.anchor.membership, command)?;
+            .prepare_subject_register_grant(&account.membership, command)?;
         if let Some(original) = self.existing_consumer_operation(&prepared, now).await? {
             return Ok((original, None));
         }
         self.service
             .identity()
-            .stepped_up_capability_from_anchor(&live.anchor, StepUpAction::CreateGrant, now)
+            .stepped_up_capability_for_account(
+                &live.anchor,
+                &account.membership,
+                StepUpAction::CreateGrant,
+                now,
+            )
             .map_err(step_up_refusal)?;
         self.run_with_step_up(&live.record, &live.anchor, now, |service| {
-            service.register_owner_presentation_grant(prepared.clone(), now)
+            service.register_owner_presentation_grant(prepared.clone(), Permits::Person, now)
         })
         .await
     }
@@ -1648,6 +1798,7 @@ impl<S: Store> PersistedService<S> {
     pub async fn subject_narrow_grant(
         &mut self,
         handle: &str,
+        account: Option<&str>,
         csrf_token: &str,
         idempotency_key: &str,
         owner_presentation_grant_id: String,
@@ -1660,18 +1811,17 @@ impl<S: Store> PersistedService<S> {
             .read_authority()
             .live_session(handle, Some(csrf_token), now)
             .await?;
-        if live.anchor.class != SubjectSessionClass::Ordinary {
-            return Err(class_insufficient());
-        }
+        let account = self.read_authority().account_of(&live, account)?;
+        account.require_ordinary()?;
         let membership = self
             .service
             .identity()
-            .membership(&live.anchor.membership)
+            .membership(&account.membership)
             .ok_or_else(subject_refused)?;
         let scoped_key = URL_SAFE_NO_PAD.encode(Sha256::digest(
             format!(
                 "ratahq:subject-grant-narrow:v1:{}:{idempotency_key}",
-                live.anchor.membership
+                account.membership
             )
             .as_bytes(),
         ));
@@ -1686,7 +1836,7 @@ impl<S: Store> PersistedService<S> {
         let prepared = self
             .service
             .core
-            .prepare_subject_narrow_grant(&live.anchor.membership, command)?;
+            .prepare_subject_narrow_grant(&account.membership, command)?;
         self.run_consumer_operation(
             prepared,
             now,
@@ -1697,9 +1847,11 @@ impl<S: Store> PersistedService<S> {
 
     /// Withdraw an existing presentation grant on the session's current membership (ordinary
     /// or rights-recovery session).
+    #[allow(clippy::too_many_arguments)]
     pub async fn subject_withdraw_grant(
         &mut self,
         handle: &str,
+        account: Option<&str>,
         csrf_token: &str,
         idempotency_key: &str,
         owner_presentation_grant_id: String,
@@ -1711,21 +1863,17 @@ impl<S: Store> PersistedService<S> {
             .read_authority()
             .live_session(handle, Some(csrf_token), now)
             .await?;
-        if !matches!(
-            live.anchor.class,
-            SubjectSessionClass::Ordinary | SubjectSessionClass::RightsRecovery
-        ) {
-            return Err(class_insufficient());
-        }
+        let account = self.read_authority().account_of(&live, account)?;
+        account.require_open()?;
         let membership = self
             .service
             .identity()
-            .membership(&live.anchor.membership)
+            .membership(&account.membership)
             .ok_or_else(subject_refused)?;
         let scoped_key = URL_SAFE_NO_PAD.encode(Sha256::digest(
             format!(
                 "ratahq:subject-grant-withdraw:v1:{}:{idempotency_key}",
-                live.anchor.membership
+                account.membership
             )
             .as_bytes(),
         ));
@@ -1739,7 +1887,7 @@ impl<S: Store> PersistedService<S> {
         let prepared = self
             .service
             .core
-            .prepare_subject_withdraw_grant(&live.anchor.membership, command)?;
+            .prepare_subject_withdraw_grant(&account.membership, command)?;
         self.run_consumer_operation(
             prepared,
             now,
@@ -1748,11 +1896,13 @@ impl<S: Store> PersistedService<S> {
         .await
     }
 
-    /// Record a `Dispute` lifecycle event directly on a claim naming the session's membership,
+    /// Record a `Dispute` lifecycle event directly on a claim naming the session's account,
     /// even if the platform's external `contest_path` is unresponsive.
+    #[allow(clippy::too_many_arguments)]
     pub async fn subject_contest_claim(
         &mut self,
         handle: &str,
+        account: Option<&str>,
         csrf_token: &str,
         idempotency_key: &str,
         claim_id: &str,
@@ -1764,16 +1914,12 @@ impl<S: Store> PersistedService<S> {
             .read_authority()
             .live_session(handle, Some(csrf_token), now)
             .await?;
-        if !matches!(
-            live.anchor.class,
-            SubjectSessionClass::Ordinary | SubjectSessionClass::RightsRecovery
-        ) {
-            return Err(class_insufficient());
-        }
+        let account = self.read_authority().account_of(&live, account)?;
+        account.require_open()?;
         let membership = self
             .service
             .identity()
-            .membership(&live.anchor.membership)
+            .membership(&account.membership)
             .cloned()
             .ok_or_else(subject_refused)?;
         let claim_key = contribution_scope_key(
@@ -1806,7 +1952,7 @@ impl<S: Store> PersistedService<S> {
                 detail: "stored contribution claim could not be decoded".to_owned(),
             })?;
         let prepared = self.service.core.prepare_subject_claim_contest(
-            &live.anchor.membership,
+            &account.membership,
             idempotency_key,
             claim_id,
             reason,

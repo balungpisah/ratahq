@@ -118,6 +118,7 @@ use ratahq_tenancy::{
 pub mod evidence;
 pub mod registration_status;
 mod removals;
+pub mod returns;
 pub mod subject;
 pub mod trust;
 
@@ -248,6 +249,8 @@ pub struct PersistedService<S: Store> {
     /// Where departures and erasures are listed apart from the backups, once
     /// [`Self::settle_removals`] ran.
     removals: Option<Arc<crate::removals::RemovalsList>>,
+    /// Listed closings of access that wait for a listed split to be repeated.
+    waiting_closures: Arc<removals::WaitingClosures>,
 }
 
 /// Immutable authority from the last acknowledged, installed durable snapshot.
@@ -1225,6 +1228,11 @@ impl<S: Store> ReadAuthority<S> {
     ) -> Result<crate::consumer::AccessAnswer, ServiceError> {
         self.ensure_not_poisoned()?;
         self.core.access_answer(presented_token, now)
+    }
+
+    /// How many returns of an account are in which state, as last committed.
+    pub fn return_counts(&self, now: u64) -> ratahq_identity::ReturnCounts {
+        self.core.identity().return_counts(now)
     }
 
     /// When the operator's and the adjudicators' access ends, for the metrics.
@@ -2640,6 +2648,7 @@ impl<S: Store> PersistedService<S> {
             reads,
             evidence,
             removals: None,
+            waiting_closures: Arc::default(),
         };
         #[cfg(any(test, feature = "authority-shadow-oracle"))]
         started.assert_authority_shadow().await;
@@ -3379,8 +3388,14 @@ impl<S: Store> PersistedService<S> {
             command.with_operator_principal(self.operator.to_string()),
             now,
         )?;
-        self.run_consumer_operation(prepared, now, RataHqService::compromise_identity_person)
-            .await
+        let subject = ratahq_engine::SubjectId::new(prepared.command().subject.clone());
+        let view = self
+            .run_consumer_operation(prepared, now, RataHqService::compromise_identity_person)
+            .await?;
+        if let Ok(subject) = subject {
+            self.list_closed_access(&subject).await?;
+        }
+        Ok(view)
     }
 
     /// File a dual-control merge proposal as one adjudicator. Nothing in the register changes.
@@ -3430,8 +3445,19 @@ impl<S: Store> PersistedService<S> {
             command.with_operator_principal(self.operator.to_string()),
             now,
         )?;
+        // What waited for a split closes in the commit that makes it.
+        let waiting = Arc::clone(&self.waiting_closures);
         let view = self
-            .run_consumer_operation(prepared, now, RataHqService::approve_identity_proposal)
+            .run_consumer_operation(prepared, now, |service, prepared, now| {
+                let view = service.approve_identity_proposal(prepared, now)?;
+                if matches!(
+                    view.result.0.proposal.payload,
+                    crate::client_auth::IdentityProposalPayload::Split(_)
+                ) {
+                    waiting.apply(service, now)?;
+                }
+                Ok(view)
+            })
             .await?;
         if let Some(list) = &self.removals
             && let crate::client_auth::IdentityProposalPayload::Split(split) =
@@ -3445,6 +3471,9 @@ impl<S: Store> PersistedService<S> {
                     detail: "the approved split has no merge record".to_owned(),
                 })?;
             list.append(list.split(merge)).await?;
+            for holder in waiting.holders(self.service.identity()) {
+                self.list_closed_access(&holder).await?;
+            }
         }
         Ok(view)
     }
@@ -3705,11 +3734,13 @@ impl<S: Store> PersistedService<S> {
             self.service
                 .core
                 .prepare_owner_presentation_grant(presented_token, command, now)?;
-        self.run_consumer_operation(
-            prepared,
-            now,
-            RataHqService::register_owner_presentation_grant,
-        )
+        self.run_consumer_operation(prepared, now, |service, prepared, now| {
+            service.register_owner_presentation_grant(
+                prepared,
+                crate::consumer::Permits::Application,
+                now,
+            )
+        })
         .await
     }
 

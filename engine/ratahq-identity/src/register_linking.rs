@@ -5,10 +5,7 @@
 //! keeps the membership it declared.
 
 use super::*;
-use crate::{
-    passkey::PasskeyRefusal,
-    subject::{StepUpAction, StepUpProof},
-};
+use crate::subject::{StepUpAction, StepUpProof};
 
 impl IdentityRegister {
     /// Whether the person linked an account in `application`, so that its own sign-in opens
@@ -20,7 +17,7 @@ impl IdentityRegister {
     /// A merge that the removals list knows as undone joins nobody here, although its split has
     /// still to be repeated.
     pub fn product_sign_in_ended(&self, subject: &SubjectId, application: &ApplicationId) -> bool {
-        self.ended_by(subject, application, |_| true)
+        self.ended_by(subject, application, None, |_| true)
     }
 
     /// As [`Self::product_sign_in_ended`], without what others linked whom a merge joined to them.
@@ -29,13 +26,20 @@ impl IdentityRegister {
         subject: &SubjectId,
         application: &ApplicationId,
     ) -> bool {
-        self.ended_by(subject, application, |_| false)
+        self.ended_by(subject, application, None, |_| false)
+    }
+
+    /// As [`Self::product_sign_in_ended`], by any other account than `account`.
+    pub(super) fn ended_by_another(&self, subject: &SubjectId, account: &MembershipRecord) -> bool {
+        let but = Some(&account.membership_id);
+        self.ended_by(subject, &account.application, but, |_| true)
     }
 
     fn ended_by(
         &self,
         subject: &SubjectId,
         application: &ApplicationId,
+        but: Option<&MembershipId>,
         counts: impl Fn(&MergeRecord) -> bool + Copy,
     ) -> bool {
         let counts = |merge: &MergeRecord| !merge.added_access_ended && counts(merge);
@@ -46,6 +50,7 @@ impl IdentityRegister {
             .flat_map(|person| self.memberships_of(person))
             .filter(|held| &held.application == application)
             .map(|held| &held.membership_id)
+            .filter(|id| Some(*id) != but)
             .collect();
         self.carried_memberships_by(held, counts)
             .into_iter()
@@ -140,7 +145,7 @@ impl IdentityRegister {
             .iter()
             .filter(|merged| {
                 self.is_marked(&merged.origin_membership)
-                    || self.ended_by(&merged.origin_subject, &merged.application, |other| {
+                    || self.ended_by(&merged.origin_subject, &merged.application, None, |other| {
                         other.case != merge.case
                     })
                     || matches!(
@@ -180,7 +185,7 @@ impl IdentityRegister {
                                 split.assignments.get(&held.membership_id),
                                 Some(SplitAssignment::Ambiguous)
                             )
-                            && !self.ended_by(&held.subject, &held.application, counts)
+                            && !self.ended_by(&held.subject, &held.application, None, counts)
                             && self
                                 .carried_memberships_by(vec![&held.membership_id], |merge| {
                                     !merge.added_access_ended && counts(merge)
@@ -305,7 +310,7 @@ impl IdentityRegister {
     }
 
     /// `first`, and the memberships that merges opened for it and that splits gave back for it.
-    fn made_of(&self, first: &MembershipId) -> BTreeSet<MembershipId> {
+    pub(super) fn made_of(&self, first: &MembershipId) -> BTreeSet<MembershipId> {
         let mut made = BTreeSet::new();
         let mut open = vec![first.clone()];
         while let Some(id) = open.pop() {
@@ -359,21 +364,6 @@ impl IdentityRegister {
         Ok(())
     }
 
-    /// Confirm linking `account`, and nothing else, with a checked passkey use.
-    pub fn step_up_to_link(
-        &mut self,
-        cap: SubjectCapability,
-        used: &ratahq_passkey::PasskeyUse,
-        account: &MembershipId,
-        now: u64,
-    ) -> Result<SubjectCapability, IdentityError> {
-        let mut cap = self.step_up_with_passkey(cap, used, StepUpAction::LinkAccount, now)?;
-        if let StepUpProof::Fresh(step_up) = &mut cap.step_up {
-            step_up.account = membership_ordinal(account);
-        }
-        Ok(cap)
-    }
-
     /// Refuses `account` where `subject` has an account in that application already, linked or
     /// not: a person has one in each.
     pub fn check_no_account_there(
@@ -421,26 +411,7 @@ impl IdentityRegister {
             });
         }
         self.require_step_up(cap, StepUpAction::LinkAccount)?;
-        if let Some(step_up) = cap.step_up.recorded()
-            && (step_up.account.is_none() || step_up.account != membership_ordinal(account))
-        {
-            return Err(IdentityError::SubjectStepUpRequired {
-                action: StepUpAction::LinkAccount.as_token(),
-            });
-        }
-        match (cap.step_up, cap.step_up.passkey()) {
-            (_, Some(passkey)) => {
-                let passkey = self.live_passkey(&cap.subject, passkey, now)?;
-                Self::check_not_leaving(passkey, StepUpAction::LinkAccount)?;
-            }
-            #[cfg(any(test, feature = "test-support"))]
-            (StepUpProof::TestSupport, None) => {}
-            _ => {
-                return Err(IdentityError::PasskeyRefused {
-                    refusal: PasskeyRefusal::ConfirmWithPasskey,
-                });
-            }
-        }
+        self.require_named_passkey(cap, StepUpAction::LinkAccount, account, now)?;
         if !self.has_saved_recovery_codes(&cap.subject) {
             return Err(IdentityError::LinkNeedsRecoveryCodes);
         }
@@ -515,6 +486,14 @@ impl IdentityRegister {
             .provider_bindings_of(membership)
             .map(|binding| (binding.binding_id.clone(), binding.state, binding.fenced_by))
             .collect();
+        let worked = sign_ins
+            .iter()
+            .filter(|(_, state, _)| *state == BindingState::Active)
+            .map(|(id, ..)| id.clone())
+            .collect();
+        if let Some(record) = self.memberships.get_mut(membership) {
+            record.link.ended_sign_ins = worked;
+        }
         for (id, state, fence) in sign_ins {
             if next_binding_state(state, BindingTransition::Revoke).is_some() {
                 self.settle_binding(cap, &id, BindingTransition::Revoke, "link-ended-sign-in")?;
@@ -541,54 +520,6 @@ impl IdentityRegister {
             &BTreeSet::from([membership.clone()]),
             "link-withdrew-invitation",
         )
-    }
-
-    /// End the application's own sign-in on each of `memberships` of a copy from before their
-    /// people linked them, as the links did. Only that is replayed: who holds a membership is not
-    /// decided here, so the person links it again. Nothing where it already ended.
-    ///
-    /// All of them together, and the register is checked once at the end: one that was merged into
-    /// a linked account ends the application for the same person as that account, whose sign-in
-    /// works until its own turn.
-    ///
-    /// A merge that was undone before the link may still stand on the copy. Its listed split is
-    /// settled first ([`Self::settle_listed_split`]): then it joins nobody any more, and what it
-    /// made of the linked account ends like that one. The other way round is refused.
-    pub fn end_listed_links(
-        &mut self,
-        cap: &RoleCapability,
-        memberships: &BTreeSet<MembershipId>,
-    ) -> Result<(), IdentityError> {
-        require_capability(
-            cap,
-            &[IdentityActorRole::ConstitutionalPolicyAuthority],
-            "listed-link",
-        )?;
-        self.preflighted(|register| {
-            register.transact(|working| {
-                for membership in memberships {
-                    let record = working.memberships.get(membership).ok_or_else(|| {
-                        IdentityError::UnknownMembership {
-                            membership: membership.to_string(),
-                        }
-                    })?;
-                    if record.sign_in_ended_by_link {
-                        continue;
-                    }
-                    for id in working.made_of(membership) {
-                        let Some(subject) =
-                            working.memberships.get(&id).map(|row| row.subject.clone())
-                        else {
-                            continue;
-                        };
-                        working.end_recovery_through(cap, &subject, &id, "listed-link")?;
-                        working.end_product_sign_in(cap, &id)?;
-                        working.advance_epochs(cap, &id, "listed-link")?;
-                    }
-                }
-                working.check_linked_sign_ins()
-            })
-        })
     }
 
     /// Test support: the session as confirmed for a link, without a passkey. Recovery codes are
@@ -618,13 +549,17 @@ impl IdentityRegister {
         Ok(cap)
     }
 
-    /// Every membership its person linked. One where only the end of the application's sign-in was
-    /// replayed is none.
+    /// Every membership its person linked, or unlinked since. One where only the end of the
+    /// application's sign-in, or only the unlink, was repeated is none, nor one that the list
+    /// knows as unlinked.
     pub fn linked_memberships(&self) -> impl Iterator<Item = &MembershipRecord> {
         self.memberships
             .sorted_iter()
             .map(|(_, membership)| membership)
-            .filter(|membership| membership.claimed.is_some())
+            .filter(|membership| {
+                (membership.claimed.is_some() && !membership.link.unlink_listed)
+                    || membership.unlinked_by_person()
+            })
     }
 
     /// A claimed membership was linked, and where a person linked one, no sign-in of the
@@ -679,22 +614,26 @@ fn works_although_linked(binding: &BindingRecord) -> IdentityError {
 }
 
 #[cfg(test)]
+#[path = "register_unlinking_tests.rs"]
+mod unlinking_tests;
+
+#[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
 
     use pretty_assertions::assert_eq;
 
     use super::{super::test_support::*, *};
-    use crate::{passkey::PasskeyRefusal, subject::StepUp};
+    use crate::{membership::ListedLink, passkey::PasskeyRefusal, subject::StepUp};
 
     /// RataHQ itself in these tests; [`APP_A`] is a product.
-    const CORE: &str = APP_B;
-    const NOW: u64 = tokens::NOW;
-    const LATER: u64 = NOW + crate::recovery::RECOVERY_QUARANTINE_SECONDS;
+    pub(super) const CORE: &str = APP_B;
+    pub(super) const NOW: u64 = tokens::NOW;
+    pub(super) const LATER: u64 = NOW + crate::recovery::RECOVERY_QUARANTINE_SECONDS;
 
     /// Alice has a RataHQ account; the product declared a membership, which somebody uses
     /// through the product's own sign-in `sub-declared`.
-    fn before_link() -> (RegisterHarness, MembershipId) {
+    pub(super) fn before_link() -> (RegisterHarness, MembershipId) {
         let mut register = register();
         with_core_and_application_route(&mut register, CORE);
         with_route(&mut register, APP_A);
@@ -710,34 +649,58 @@ mod tests {
         (register, declared)
     }
 
-    fn alice(register: &IdentityRegister) -> VerifiedProviderLogin {
+    pub(super) fn alice(register: &IdentityRegister) -> VerifiedProviderLogin {
         core_login(register, CORE, "sub-alice")
     }
 
-    fn accept(
-        register: &mut RegisterHarness,
+    pub(super) fn accept(
+        register: &mut IdentityRegister,
         cap: &SubjectCapability,
         target: &MembershipId,
     ) -> Result<MembershipRecord, IdentityError> {
         register.claim_unclaimed_membership(cap, target, "ceremony-1", NOW)
     }
 
-    fn linked() -> (RegisterHarness, MembershipId) {
+    pub(super) fn linked() -> (RegisterHarness, MembershipId) {
         let (mut register, declared) = before_link();
         let cap = ready_to_link(&mut register, alice, &declared);
         accept(&mut register, &cap, &declared).unwrap();
         (register, declared)
     }
 
+    /// What a list with only alice's link of `declared` says.
+    pub(super) fn only_link(
+        copy: &IdentityRegister,
+        declared: &MembershipId,
+    ) -> BTreeMap<MembershipId, ListedLink> {
+        let mut linked = copy.membership(declared).unwrap().clone();
+        linked.subject = subject("alice");
+        let entry = ListedLink {
+            line: 1,
+            turn: 1,
+            linked_by: Some(copy.linker_of(&linked)),
+            kept_closed: BTreeMap::new(),
+        };
+        BTreeMap::from([(declared.clone(), entry)])
+    }
+
+    fn apply_link(
+        copy: &mut IdentityRegister,
+        declared: &MembershipId,
+    ) -> Result<(), IdentityError> {
+        let listed = only_link(copy, declared);
+        copy.apply_listed_links(&policy(), &listed)
+    }
+
     /// The session a sign-in of the product gives.
-    fn product_session(
+    pub(super) fn product_session(
         register: &IdentityRegister,
         sub: &str,
     ) -> Result<SubjectCapability, IdentityError> {
         register.login_session_capability(fresh_login(register, APP_A, sub), NOW)
     }
 
-    fn product_step_up(
+    pub(super) fn product_step_up(
         register: &IdentityRegister,
         sub: &str,
         action: StepUpAction,
@@ -749,20 +712,24 @@ mod tests {
             .unwrap()
     }
 
-    fn enrol(register: &mut RegisterHarness, cap: &SubjectCapability, seed: u8) -> Vec<String> {
+    pub(super) fn enrol(
+        register: &mut RegisterHarness,
+        cap: &SubjectCapability,
+        seed: u8,
+    ) -> Vec<String> {
         let material = codes(seed);
         register.enroll_recovery_codes(cap, &material, NOW).unwrap();
         material.expose_once()
     }
 
-    fn sign_in_of(register: &IdentityRegister, sub: &str) -> BindingRecord {
+    pub(super) fn sign_in_of(register: &IdentityRegister, sub: &str) -> BindingRecord {
         let principal = fresh_login(register, APP_A, sub).principal;
         let key = BindingKey::ExternalPrincipal(principal).canonical();
         let last = register.indexes.bindings_with_key(&key).max().unwrap();
         register.binding(last).unwrap().clone()
     }
 
-    fn merge_people(
+    pub(super) fn merge_people(
         register: &mut RegisterHarness,
         continuing: &str,
         duplicate: &str,
@@ -771,7 +738,7 @@ mod tests {
         merge_as(register, "case-merge", continuing, duplicate, rebind);
     }
 
-    fn merge_as(
+    pub(super) fn merge_as(
         register: &mut RegisterHarness,
         name: &str,
         continuing: &str,
@@ -800,12 +767,12 @@ mod tests {
             .unwrap();
     }
 
-    fn split_again(register: &mut RegisterHarness) {
+    pub(super) fn split_again(register: &mut RegisterHarness) {
         split_as(register, "case-merge", &[]);
     }
 
     /// The split of the merge `name` that says for each account whose it is, except `ambiguous`.
-    fn split_of(
+    pub(super) fn split_of(
         register: &IdentityRegister,
         name: &str,
         ambiguous: &[MembershipId],
@@ -836,7 +803,7 @@ mod tests {
         }
     }
 
-    fn split_as(register: &mut RegisterHarness, name: &str, ambiguous: &[MembershipId]) {
+    pub(super) fn split_as(register: &mut RegisterHarness, name: &str, ambiguous: &[MembershipId]) {
         let split = split_of(register, name, ambiguous);
         let listed = register
             .merge_record(&case(name))
@@ -855,7 +822,7 @@ mod tests {
     }
 
     /// The account `who` holds at the product, made usable where a merge or a split opened it.
-    fn account_of(register: &mut RegisterHarness, who: &str) -> MembershipId {
+    pub(super) fn account_of(register: &mut RegisterHarness, who: &str) -> MembershipId {
         let account = register
             .pair_reserving_membership(&subject(who), &application(APP_A))
             .unwrap()
@@ -876,7 +843,7 @@ mod tests {
     }
 
     /// Alice linked an account and has no passkey, so that a merge can take her in.
-    fn linked_without_passkey() -> (RegisterHarness, MembershipId) {
+    pub(super) fn linked_without_passkey() -> (RegisterHarness, MembershipId) {
         let (mut register, declared) = before_link();
         let cap = register
             .login_session_capability(alice(&register), NOW)
@@ -887,16 +854,16 @@ mod tests {
     }
 
     /// `who` signs up at RataHQ only.
-    fn at_ratahq(register: &mut RegisterHarness, who: &str) {
+    pub(super) fn at_ratahq(register: &mut RegisterHarness, who: &str) {
         let login = core_login(register, CORE, &format!("sub-{who}-core"));
         sign_up(register, who, login);
     }
 
     /// The person of [`declared_too`].
-    const OTHER: &str = "enr-1123456789abcdef0123456789abcdef";
+    pub(super) const OTHER: &str = "enr-1123456789abcdef0123456789abcdef";
 
     /// Another account the product declared, whose person nobody knows yet.
-    fn declared_too(register: &mut RegisterHarness) -> MembershipId {
+    pub(super) fn declared_too(register: &mut RegisterHarness) -> MembershipId {
         let theirs = test_bootstrap().grant_enrolment(
             tenant_one(),
             application(APP_A),
@@ -916,7 +883,7 @@ mod tests {
     }
 
     /// The product's own sign-in cannot come to `membership` by any command.
-    fn stays_closed(register: &mut RegisterHarness, membership: &MembershipId) {
+    pub(super) fn stays_closed(register: &mut RegisterHarness, membership: &MembershipId) {
         let before = register.clone();
         assert!(
             register
@@ -2042,12 +2009,11 @@ mod tests {
                 copy.leave_as(&holder, &application(APP_A)).unwrap();
             }
             assert!(product_session(&copy, "sub-declared").is_ok());
-            let refused =
-                copy.end_listed_links(&adjudicator(), &BTreeSet::from([declared.clone()]));
+            let entry = only_link(&copy, &declared);
+            let refused = copy.apply_listed_links(&adjudicator(), &entry);
             assert!(refused.is_err());
 
-            copy.end_listed_links(&policy(), &BTreeSet::from([declared.clone()]))
-                .unwrap();
+            apply_link(&mut copy, &declared).unwrap();
             copy.register = rows_roundtrip(&copy);
             assert!(product_session(&copy, "sub-declared").is_err());
             assert!(copy.capability_from_anchor(&session).is_err());
@@ -2056,8 +2022,7 @@ mod tests {
             assert!(copy.product_sign_in_ended(&holder, &application(APP_A)));
             // Replaying it again changes nothing.
             let once = copy.clone();
-            copy.end_listed_links(&policy(), &BTreeSet::from([declared.clone()]))
-                .unwrap();
+            apply_link(&mut copy, &declared).unwrap();
             assert_whole_state_eq(&copy, &once);
             if leaving {
                 // Cancelling the leave brings the account back and no sign-in.
@@ -2104,7 +2069,7 @@ mod tests {
             if existing {
                 let before = copy.clone();
                 assert!(matches!(
-                    copy.end_listed_links(&policy(), &BTreeSet::from([declared.clone()])),
+                    apply_link(&mut copy, &declared),
                     Err(IdentityError::RestoreInvariantViolated { .. })
                 ));
                 assert_whole_state_eq(&copy, &before);
@@ -2118,8 +2083,7 @@ mod tests {
                 &ListedLeaves::default(),
             )
             .unwrap();
-            copy.end_listed_links(&policy(), &BTreeSet::from([declared.clone()]))
-                .unwrap();
+            apply_link(&mut copy, &declared).unwrap();
             copy.register = rows_roundtrip(&copy);
             assert!(product_session(&copy, "sub-declared").is_err());
             assert_eq!(product_session(&copy, "sub-carol").is_ok(), existing);
@@ -2162,8 +2126,7 @@ mod tests {
         let shown = enrol(&mut copy, &enrols, 23);
         copy.begin_recovery_with_code(&shown[0], NOW).unwrap();
         let before = copy.membership(&declared).unwrap().clone();
-        copy.end_listed_links(&policy(), &BTreeSet::from([declared.clone()]))
-            .unwrap();
+        apply_link(&mut copy, &declared).unwrap();
         copy.register = rows_roundtrip(&copy);
         assert!(copy.recovery_attempts.get(&holder).is_none());
         // A permission names the epoch it was given in.
@@ -2195,7 +2158,7 @@ mod tests {
     }
 
     /// `cap` as confirmed for `action` with the passkey `with`, or with a sign-in.
-    fn confirmed(
+    pub(super) fn confirmed(
         mut cap: SubjectCapability,
         action: StepUpAction,
         with: Option<u64>,
@@ -2212,14 +2175,19 @@ mod tests {
     }
 
     /// The session that the RataHQ sign-in `sub` gives.
-    fn at_core(register: &IdentityRegister, sub: &str) -> SubjectCapability {
+    pub(super) fn at_core(register: &IdentityRegister, sub: &str) -> SubjectCapability {
         register
             .login_session_capability(core_login(register, CORE, sub), NOW)
             .unwrap()
     }
 
     /// Adds a passkey of the device `seed`, confirmed with the passkey `with`.
-    fn adds_passkey(register: &mut RegisterHarness, sub: &str, with: Option<u64>, seed: u8) -> u64 {
+    pub(super) fn adds_passkey(
+        register: &mut IdentityRegister,
+        sub: &str,
+        with: Option<u64>,
+        seed: u8,
+    ) -> u64 {
         let cap = at_core(register, sub);
         let handle = register.passkeys.get(cap.subject()).map_or([7; 16], |set| {
             hex::decode(&set.user_handle).unwrap().try_into().unwrap()
@@ -2231,9 +2199,9 @@ mod tests {
             .unwrap()
     }
 
-    const HOUR: u64 = 60 * 60;
+    pub(super) const HOUR: u64 = 60 * 60;
     /// A passkey added at `NOW` is no longer new.
-    const OLD: u64 = NOW + 73 * HOUR;
+    pub(super) const OLD: u64 = NOW + 73 * HOUR;
     /// A removal asked for at `OLD` has taken effect.
     const REMOVED: u64 = OLD + 73 * HOUR;
 
@@ -2307,7 +2275,9 @@ mod tests {
         assert_eq!(offered(StepUpAction::LinkAccount), 1);
         let before = register.clone();
         assert_eq!(
-            register.step_up_to_link(cap, &used, &declared, OLD).err(),
+            register
+                .step_up_for_account(cap, &used, StepUpAction::LinkAccount, &declared, OLD)
+                .err(),
             Some(IdentityError::PasskeyRefused {
                 refusal: PasskeyRefusal::RemovalPending
             })
@@ -2419,9 +2389,21 @@ mod tests {
             None,
             OLD,
         );
+        // Whoever leaves decides about the linked account; the leave of both is alice's.
+        let leave_id = |seed| DepartureId::for_test([seed; 32]);
+        let choice = (crate::LinkedAccountChoice::Leave, leave_id(2));
         register
-            .leave_application_at(&leaves, &subject("carol"), &application(CORE), OLD)
+            .leave_ratahq(
+                &leaves,
+                BTreeMap::from([(declared.clone(), choice)]),
+                leave_id(1),
+                OLD,
+            )
             .unwrap();
+        assert_eq!(
+            register.membership(&declared).unwrap().state,
+            MembershipState::Leaving
+        );
         assert!(!register.has_usable_passkeys(&subject("carol"), OLD));
         register.register = rows_roundtrip(&register);
 
@@ -2438,6 +2420,10 @@ mod tests {
             .map(|(number, _)| number)
             .collect();
         assert_eq!(back, [first, second]);
+        assert_ne!(
+            register.membership(&declared).unwrap().state,
+            MembershipState::Leaving
+        );
         stays_closed(&mut register, &declared);
         assert!(product_session(&register, "sub-declared").is_err());
         assert!(!register.product_sign_in_ended(&subject("alice"), &application(APP_A)));

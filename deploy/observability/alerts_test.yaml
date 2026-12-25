@@ -232,3 +232,76 @@ tests:
             exp_annotations:
               summary: "Retention-bounded capacity (operation-capacity-exhausted) is exhausted"
               description: "The service-owned retention policy is saturating. Do not delete rows by hand; review the configured bounds."
+  - name: one return waits a day for its notice, and an expired one is named soon
+    interval: 5m
+    input_series:
+      # Two returns in turn wait 13 hours each. The third waits longer than a day.
+      - series: 'ratahq_identity_return_notice_due_age_seconds'
+        values: "0+300x156 0+300x156 0+300x300 0x40"
+      - series: 'ratahq_identity_returns{state="expired"}'
+        values: "0x47 1x47 0x250"
+      - series: 'ratahq_identity_returns{state="waiting"}'
+        values: "3x350"
+    alert_rule_test:
+      - {eval_time: 12h, alertname: RataHQReturnNoticeDue, exp_alerts: []}
+      - {eval_time: 26h, alertname: RataHQReturnNoticeDue, exp_alerts: []}
+      - {eval_time: 50h, alertname: RataHQReturnNoticeDue, exp_alerts: []}
+      - eval_time: 51h
+        alertname: RataHQReturnNoticeDue
+        exp_alerts:
+          - exp_labels: {severity: warn}
+            exp_annotations:
+              summary: "An approved return of an account waits for its notice"
+              description: "The wait begins only after an adjudicator records that the person was told. Send the notice and record it, or stop the return."
+              runbook: operations/production-consumer-v1.md#return-of-an-account
+      - {eval_time: 52h, alertname: RataHQReturnNoticeDue, exp_alerts: []}
+      - {eval_time: 3h, alertname: RataHQReturnExpired, exp_alerts: []}
+      - eval_time: 7h
+        alertname: RataHQReturnExpired
+        exp_alerts:
+          - exp_labels: {state: expired, severity: warn}
+            exp_annotations:
+              summary: "A return of an account ran out of time"
+              description: "The person did not sign in within 30 days after the wait. An adjudicator closes it; a new return needs two adjudicators again."
+              runbook: operations/production-consumer-v1.md#return-of-an-account
+      - {eval_time: 12h, alertname: RataHQReturnExpired, exp_alerts: []}
+  - name: each return after an objection pages at once, also while another one is open
+    interval: 1m
+    input_series:
+      - series: 'ratahq_identity_returns_overruling_new'
+        values: "0x2 1x59 0x100 1x59 0x5"
+    alert_rule_test:
+      - {eval_time: 2m, alertname: RataHQReturnOverrulesObjection, exp_alerts: []}
+      - {eval_time: 100m, alertname: RataHQReturnOverrulesObjection, exp_alerts: []}
+      - {eval_time: 226m, alertname: RataHQReturnOverrulesObjection, exp_alerts: []}
+      - eval_time: 4m
+        alertname: RataHQReturnOverrulesObjection
+        exp_alerts:
+          - exp_labels: {severity: page}
+            exp_annotations:
+              summary: "A return of an account goes on after an objection"
+              description: "Two adjudicators approved it within the last hour although somebody stopped the last one. Check with both that the person was checked again. A second one within the same hour does not page again, so look for more than one."
+              runbook: operations/production-consumer-v1.md#return-of-an-account
+      - eval_time: 170m
+        alertname: RataHQReturnOverrulesObjection
+        exp_alerts:
+          - exp_labels: {severity: page}
+            exp_annotations:
+              summary: "A return of an account goes on after an objection"
+              description: "Two adjudicators approved it within the last hour although somebody stopped the last one. Check with both that the person was checked again. A second one within the same hour does not page again, so look for more than one."
+              runbook: operations/production-consumer-v1.md#return-of-an-account
+  - name: a few mistyped objection codes are quiet and a burst is not
+    interval: 1m
+    input_series:
+      - series: 'ratahq_identity_return_objections_refused_total'
+        values: "0x20 5x40 45x20"
+    alert_rule_test:
+      - {eval_time: 25m, alertname: RataHQReturnObjectionCodesRefused, exp_alerts: []}
+      - eval_time: 65m
+        alertname: RataHQReturnObjectionCodesRefused
+        exp_alerts:
+          - exp_labels: {severity: warn}
+            exp_annotations:
+              summary: "Many wrong objection codes were presented"
+              description: "A code cannot be guessed. A burst means automated traffic, or people whose notice has an old code after the history cursor secret was replaced."
+              runbook: operations/production-consumer-v1.md#return-of-an-account

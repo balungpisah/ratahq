@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { AgentStatusPill } from "../../lib/agent-bridge";
 import { apiFetch, formatProblemSummary } from "../../lib/api";
 import {
@@ -35,6 +35,24 @@ import {
   formatPasskeyTime,
   validName,
 } from "./passkeys";
+import {
+  type AccountReturnNotice,
+  type OpenLeave,
+  LostAccess,
+  OpenLeaves,
+  StopReturn,
+  describeReturn,
+  readRequestCode,
+} from "./returning";
+import {
+  type AccountDecision,
+  AccountsPanel,
+  type AccountsPanelProps,
+  ComingBack,
+  LinkedAccountDecisions,
+  type SubjectAccount,
+  type UnlinkPreview,
+} from "./accounts";
 
 interface SubjectSession {
   application: string;
@@ -44,11 +62,16 @@ interface SubjectSession {
   absolute_expires_at_unix_seconds: number;
   step_up_action?: string | null;
   step_up_expires_at_unix_seconds?: number | null;
+  /** The account the confirmation is for; absent where it can be only this session's own. */
+  step_up_account?: string | null;
   recovery_code_session?: boolean;
   recovery?: {
     quarantine_until_unix_seconds: number;
     contested: boolean;
   } | null;
+  account_return?: AccountReturnNotice | null;
+  /** The account came back, and its person has made no recovery codes since. */
+  account_returned?: boolean;
 }
 
 interface SubjectClaim {
@@ -80,6 +103,9 @@ interface SubjectGrant {
   period_starts_at_unix_seconds: number;
   period_ends_at_unix_seconds: number;
 }
+
+/** What a confirmation is about, if it is not the account the session signed in to. */
+type About = { claim_token: string } | { account: string };
 
 /** What a claim link would link, as the service told the person before they agree. */
 interface ClaimLink {
@@ -120,12 +146,24 @@ const URL_OUTCOMES: Record<string, Record<string, string>> = {
     "remove-passkey": "Confirmed. You can now remove a passkey (for five minutes).",
     "cancel-passkey-removal": "Confirmed. You can now keep the passkey (for five minutes).",
     "create-grant": "Confirmed. You can now create one presentation grant (for five minutes).",
+    "open-account": "Confirmed. The record of this account is open (for five minutes).",
+    "unlink-account": "Confirmed. You can now unlink this account (for five minutes).",
     failed: "Confirmation could not be completed. Nothing was changed.",
   },
   link: {
     ok: "The account is linked.",
     conflict: "That account is already linked elsewhere. Nothing was changed.",
     failed: "Linking could not be completed. Nothing was changed.",
+  },
+  return: {
+    code: "Signed in for a request code. Nothing was opened.",
+    "no-code":
+      "You got no request code. Try again with an account that you never used for RataHQ.",
+    // Whether an account came back is for the session to say, and not for an address.
+    ok: "Signed in.",
+    done: "Sign in with your new account now.",
+    failed:
+      "This did not work. Your account may still be waiting, or the return was stopped. Ask the people who check it.",
   },
 };
 
@@ -175,6 +213,9 @@ function withOlderClaims(
   });
 }
 
+const ofAccount = (account: string | null) =>
+  account ? `?account=${encodeURIComponent(account)}` : "";
+
 export function MeApp() {
   const [outcome, setOutcome] = useState<string>(() => readInitialOutcome());
   const [outcomeTone, setOutcomeTone] = useState<"info" | "ok" | "warn" | "danger">("info");
@@ -203,6 +244,10 @@ export function MeApp() {
   const replaceAfterRecovery = passkeyList?.replacement_after_recovery === true && passkeys?.length === 0;
   const [passkeysUnread, setPasskeysUnread] = useState(false);
   const [generatedCodes, setGeneratedCodes] = useState<string[]>([]);
+  const [requestCode, setRequestCode] = useState<string | null>(null);
+  const [openLeaves, setOpenLeaves] = useState<OpenLeave[]>([]);
+  // Kept while the page shows the new codes: after that the session does not say it any more.
+  const [returned, setReturned] = useState(false);
 
   // Where the account to link signs in; often not the route of this session.
   const [linkRouteId, setLinkRouteId] = useState(routeId);
@@ -210,8 +255,19 @@ export function MeApp() {
   // Claim link form
   const [claimToken, setClaimToken] = useState("");
   const [claimLink, setClaimLink] = useState<ClaimLink | null>(null);
-  // The token of the account the person confirmed linking: the confirmation counts for no other.
+  // The claim token the person confirmed for: the confirmation counts for no other.
   const [confirmedToken, setConfirmedToken] = useState<string | null>(null);
+
+  // The accounts this session may see; more than its own one only after signing in to RataHQ.
+  const [accounts, setAccounts] = useState<SubjectAccount[]>([]);
+  // The linked account the page shows and acts on; null for the session's own.
+  const [account, setAccount] = useState<string | null>(null);
+  const [recordClosed, setRecordClosed] = useState(false);
+  const [previews, setPreviews] = useState<Record<string, UnlinkPreview>>({});
+  const [decisions, setDecisions] = useState<Record<string, AccountDecision>>({});
+  const accountsRef = useRef<HTMLDivElement>(null);
+  // Only the latest reading of the data may fill the page; an older answer can come after it.
+  const reading = useRef(0);
 
   // Grant creation form
   const [grantId, setGrantId] = useState("");
@@ -245,39 +301,75 @@ export function MeApp() {
     return { application: app, route: rt };
   };
 
-  const steppedUpFor = (action: string): boolean => {
+  /** `about` is a linked account, or for `link-account` the claim token. */
+  const steppedUpFor = (action: string, about: string | null = null): boolean => {
     if (!session || session.step_up_action !== action) return false;
+    const own = session.membership_handle;
+    const same =
+      action === "link-account"
+        ? confirmedToken === about
+        : (session.step_up_account ?? own) === (about ?? own);
+    if (!same) return false;
     return (session.step_up_expires_at_unix_seconds ?? 0) * 1000 > Date.now();
   };
 
-  const refresh = useCallback(async () => {
+  /** The accounts it read, or null when they are not known now. */
+  const refresh = useCallback(async (shown: string | null): Promise<SubjectAccount[] | null> => {
+    const mine = ++reading.current;
+    const late = () => mine !== reading.current;
     const res = await apiFetch<SubjectSession>("/api/v1/subject/session");
+    if (late()) return null;
     const s = res.ok ? res.data : null;
     // Only a refusal says that nobody is signed in; any other failure leaves that open.
     const unread = !s && res.status !== 401;
     setSessionUnread(unread);
-    if (unread) return;
+    if (unread) return null;
     const ordinary = s?.class === "ordinary";
     const readsRecord = ordinary || s?.class === "rights-recovery";
     // The session appears together with its passkeys: they decide how it confirms an action.
     const passkeyRes = ordinary
       ? await apiFetch<NonNullable<typeof passkeyList>>("/api/v1/subject/passkeys")
       : null;
+    if (late()) return null;
     setSession(s);
+    setReturned((before) => s?.account_returned === true || (s !== null && before));
     setPasskeyList(passkeyRes?.ok ? passkeyRes.data ?? null : null);
     // A refusal means the session has none; any other failure leaves that open.
     setPasskeysUnread(!!passkeyRes && (passkeyRes.networkError || passkeyRes.status >= 500));
+    // While leaving RataHQ too: a merge may have brought an account to decide about.
+    const accountRes =
+      s && (ordinary || s.class === "departure")
+        ? await apiFetch<{ accounts?: SubjectAccount[] }>("/api/v1/subject/accounts")
+        : null;
+    if (late()) return null;
+    const held = accountRes?.ok ? accountRes.data?.accounts ?? [] : [];
+    setAccounts(held);
+    const open = held.some((one) => one.membership_handle === shown) ? shown : null;
+    setAccount(open);
     if (!readsRecord) {
       setMemberships([]);
       setNextCursor(null);
       setGrants([]);
     }
-    if (!ordinary) setBindings([]);
+    if (!ordinary) {
+      setBindings([]);
+      setOpenLeaves([]);
+    }
     if (readsRecord) {
       const [recRes, grantRes] = await Promise.all([
-        apiFetch<{ memberships: SubjectMembershipRecord[] }>("/api/v1/subject/record"),
-        apiFetch<{ grants?: SubjectGrant[]; consent_revision?: number }>("/api/v1/subject/grants"),
+        apiFetch<{ memberships: SubjectMembershipRecord[] }>(`/api/v1/subject/record${ofAccount(open)}`),
+        apiFetch<{ grants?: SubjectGrant[]; consent_revision?: number }>(
+          `/api/v1/subject/grants${ofAccount(open)}`,
+        ),
       ]);
+      if (late()) return null;
+      // The record of a linked account closes again after five minutes or the next confirmation.
+      setRecordClosed(open !== null && !recRes.ok);
+      if (open && !recRes.ok) {
+        setMemberships([]);
+        setNextCursor(null);
+      }
+      if (open && !grantRes.ok) setGrants([]);
       if (recRes.ok && recRes.data) {
         const loaded = recRes.data.memberships ?? [];
         setMemberships(loaded);
@@ -290,15 +382,40 @@ export function MeApp() {
     }
     if (ordinary) {
       const bindRes = await apiFetch<{ bindings: SubjectBinding[] }>("/api/v1/subject/bindings");
+      if (late()) return null;
       if (bindRes.ok && bindRes.data) {
         setBindings(bindRes.data.bindings ?? []);
       }
+      // Only a session signed in to RataHQ itself has any.
+      const leaves = await apiFetch<{ leaves?: OpenLeave[] }>("/api/v1/subject/open-leaves");
+      if (late()) return null;
+      setOpenLeaves((leaves.ok && leaves.data?.leaves) || []);
     }
+    return accountRes?.ok ? held : null;
   }, []);
 
   useEffect(() => {
-    void refresh();
+    void readRequestCode().then(setRequestCode);
+  }, []);
+
+  useEffect(() => {
+    void refresh(null);
   }, [refresh]);
+
+  // The record of a linked account is open for as long as its confirmation, also on the screen.
+  const recordEnds = session?.step_up_expires_at_unix_seconds ?? 0;
+  useEffect(() => {
+    if (!account || recordClosed) return;
+    const timer = setTimeout(
+      () => {
+        setRecordClosed(true);
+        setMemberships([]);
+        setNextCursor(null);
+      },
+      Math.max(0, recordEnds * 1000 - Date.now()),
+    );
+    return () => clearTimeout(timer);
+  }, [account, recordClosed, recordEnds, memberships]);
 
   const beginRedirectFlow = async (
     path: string,
@@ -327,8 +444,9 @@ export function MeApp() {
     beginRedirectFlow("/api/v1/subject/step-up", { route: routeId.trim(), action }, true);
 
   /** Whether the ceremony succeeded; says so when it did not. The session is read again. */
-  const finishCeremony = async (end: CeremonyEnd): Promise<boolean> => {
-    await refresh();
+  const finishCeremony = async (end: CeremonyEnd, shown = account): Promise<boolean> => {
+    const answered = end.ended === "answered" && end.response.ok;
+    await refresh(answered ? shown : account);
     if (end.ended !== "answered") {
       say(DEVICE_OUTCOMES[end.ended], "warn");
       return false;
@@ -339,7 +457,7 @@ export function MeApp() {
   };
 
   /** Confirm it is the person: with a passkey once the account has one, else by signing in. */
-  const confirm = async (action: string, link?: ClaimLink) => {
+  const confirm = async (action: string, about?: About) => {
     if (!session) return;
     if (passkeysUnread) {
       say("Your passkeys could not be read. Reload the page and try again.", "warn");
@@ -349,9 +467,10 @@ export function MeApp() {
       await confirmBySignIn(action);
       return;
     }
-    const confirmed = await confirmWithPasskey(action, session.csrf_token, link?.token);
-    if (await finishCeremony(confirmed)) {
-      setConfirmedToken(link?.token ?? null);
+    const confirmed = await confirmWithPasskey(action, session.csrf_token, about);
+    const opened = action === "open-account" && about && "account" in about ? about.account : account;
+    if (await finishCeremony(confirmed, opened)) {
+      setConfirmedToken(about && "claim_token" in about ? about.claim_token : null);
       say(URL_OUTCOMES.stepup[action], "ok");
     }
   };
@@ -369,6 +488,34 @@ export function MeApp() {
       );
     }
     return added;
+  };
+
+  /** What unlinking `handle` ends now. Without an answer nothing is decided about it either. */
+  const loadPreview = async (handle: string) => {
+    const res = await apiFetch<UnlinkPreview>(
+      `/api/v1/subject/accounts/${pathSegment(handle)}/unlink`,
+    );
+    const seen = res.ok ? res.data : null;
+    if (!seen) {
+      say(formatProblemSummary(res), "danger");
+      setDecisions(({ [handle]: decision, ...others }) =>
+        decision === "leave" ? { ...others, [handle]: decision } : others,
+      );
+    }
+    setPreviews(({ [handle]: _old, ...others }) => (seen ? { ...others, [handle]: seen } : others));
+  };
+
+  /** Any change can change what an unlink ends, so what the page says of that is read again. */
+  const refreshWithPreviews = async () => {
+    const held = await refresh(account);
+    if (!held) return;
+    const open = held
+      .filter((one) => one.linked && one.state !== "leaving")
+      .map((one) => one.membership_handle);
+    const known = (one: [string, unknown]) => open.includes(one[0]);
+    setDecisions((old) => Object.fromEntries(Object.entries(old).filter(known)));
+    setPreviews((old) => Object.fromEntries(Object.entries(old).filter(known)));
+    await Promise.all(Object.keys(previews).filter((one) => open.includes(one)).map(loadPreview));
   };
 
   const act = async <T = Record<string, unknown>>(
@@ -390,24 +537,29 @@ export function MeApp() {
         say("What this does has changed. Review it and confirm again.", "warn");
       } else if (code === "subject-account-already-held") {
         say(ALREADY_HELD, "warn");
+      } else if (code === "subject-linked-accounts-undecided") {
+        // The service names the account; what the person saw of the others may be old as well.
+        setDecisions({});
+        say(formatProblemSummary(res), "warn");
       } else if (code === "subject-session-class-insufficient") {
         say("This session cannot perform that action.", "danger");
       } else {
         say(formatProblemSummary(res), "danger");
       }
-      await refresh();
+      await refreshWithPreviews();
       return null;
     }
-    await refresh();
+    await refreshWithPreviews();
     return res.data;
   };
 
   const handleLoadNextPage = async () => {
     if (!nextCursor) return;
+    const mine = reading.current;
     const res = await apiFetch<{ memberships: SubjectMembershipRecord[] }>(
-      `/api/v1/subject/record?after_claim_id=${encodeURIComponent(nextCursor)}`,
+      `/api/v1/subject/record?after_claim_id=${encodeURIComponent(nextCursor)}${account ? `&account=${encodeURIComponent(account)}` : ""}`,
     );
-    if (res.ok && res.data) {
+    if (res.ok && res.data && mine === reading.current) {
       const older = res.data.memberships ?? [];
       setMemberships((prev) => withOlderClaims(prev, older));
       setNextCursor(cursorAfter(older));
@@ -450,7 +602,7 @@ export function MeApp() {
   const stepUpRequest = (
     action: string,
     before: string,
-    link?: ClaimLink,
+    about?: About,
   ): PreparedRequest | UnpreparedRequest => {
     if (passkeysUnread) {
       return cannotSend("Your passkeys could not be read. Reload the page and try again.");
@@ -459,12 +611,18 @@ export function MeApp() {
       return {
         summary: `Asks for your passkey first; it does not yet ${before}`,
         path: "/api/v1/subject/passkeys/confirmation/start",
-        body: link ? { action, claim_token: link.token } : { action },
-        send: () => confirm(action, link),
+        body: { action, ...about },
+        send: () => confirm(action, about),
       };
     }
+    if (about) return cannotSend("This needs a passkey, and this account has none.");
     return signInRequest(action, before);
   };
+
+  /** Names the linked account the page shows, in a request about it. */
+  const onAccount = account ? { account } : {};
+  const shownAccount = accounts.find((one) => one.membership_handle === account);
+  const atShown = shownAccount ? ` on your account at ${named(shownAccount.application)}` : "";
 
   // Two passkeys may have one name, so the question also says the id.
   const thePasskey = ({ passkey, name }: SubjectPasskey) => `passkey ${passkey}, ${named(name)}`;
@@ -564,8 +722,8 @@ export function MeApp() {
         return cannotSend("Linking needs a passkey, and this account has none.");
       }
       const does = `link your account at ${named(link.application)}`;
-      if (!steppedUpFor("link-account") || confirmedToken !== link.token) {
-        return stepUpRequest("link-account", does, link);
+      if (!steppedUpFor("link-account", link.token)) {
+        return stepUpRequest("link-account", does, { claim_token: link.token });
       }
       return subjectRequest(
         `Links your account at ${named(link.application)} to RataHQ: its own sign-in stops working for this account, and its permission to use its facts about you ends`,
@@ -580,8 +738,12 @@ export function MeApp() {
     };
 
   const createGrantRequest: PrepareRequest = () => {
-    if (!steppedUpFor("create-grant")) {
-      return stepUpRequest("create-grant", "create a presentation grant");
+    if (!steppedUpFor("create-grant", account)) {
+      return stepUpRequest(
+        "create-grant",
+        `create a presentation grant${atShown}`,
+        account ? { account } : undefined,
+      );
     }
     const start = Number.parseInt(grantStart, 10);
     const end = Number.parseInt(grantEnd, 10);
@@ -591,7 +753,7 @@ export function MeApp() {
       return cannotSend("Complete Grant ID, Recipient, and valid Unix period bounds.");
     }
     return subjectRequest(
-      `Creates presentation grant ${named(id)} for recipient ${named(recipient)} and purpose ${named(grantPurpose)}`,
+      `Creates presentation grant ${named(id)} for recipient ${named(recipient)} and purpose ${named(grantPurpose)}${atShown}`,
       "/api/v1/subject/grants",
       {
         owner_presentation_grant_id: id,
@@ -599,6 +761,7 @@ export function MeApp() {
         recipient,
         period: { starts_at_unix_seconds: start, ends_at_unix_seconds: end },
         expected_consent_revision: consentRevision,
+        ...onAccount,
       },
       () => {
         say(`Created presentation grant ${id}.`, "ok");
@@ -612,9 +775,9 @@ export function MeApp() {
     (id: string): PrepareRequest =>
     () =>
       subjectRequest(
-        `Revokes owner presentation grant ${id}`,
+        `Revokes owner presentation grant ${id}${atShown}`,
         `/api/v1/subject/grants/${encodeURIComponent(id)}/withdraw`,
-        { expected_consent_revision: consentRevision },
+        { expected_consent_revision: consentRevision, ...onAccount },
         () => say(`Withdrew presentation grant ${id}.`, "ok"),
       );
 
@@ -624,9 +787,9 @@ export function MeApp() {
       const target = id.trim();
       if (!target) return cannotSend("Enter a claim ID to contest.");
       return subjectRequest(
-        `Files a formal dispute on claim ${named(target)}`,
+        `Files a formal dispute on claim ${named(target)}${atShown}`,
         `/api/v1/subject/claims/${pathSegment(target)}/contest`,
-        { reason: reasonText.trim() || "subject-direct-contestation" },
+        { reason: reasonText.trim() || "subject-direct-contestation", ...onAccount },
         () => {
           say(`Dispute recorded directly for claim ${target}.`, "ok");
           setContestClaimId("");
@@ -666,9 +829,97 @@ export function MeApp() {
           )
         : stepUpRequest("unlink", `remove sign-in method ${binding.issuer}, ${named(binding.binding_ref)}`);
 
+  const accountPath = (one: SubjectAccount, action: string) =>
+    `/api/v1/subject/accounts/${pathSegment(one.membership_handle)}/${action}`;
+  const theAccount = (one: SubjectAccount) => `your account at ${named(one.application)}`;
+  /** The change itself once it is confirmed for this very account, else its confirmation. */
+  const onceConfirmed = (
+    action: string,
+    one: SubjectAccount,
+    before: string,
+    request: () => PreparedRequest,
+  ) =>
+    steppedUpFor(action, one.membership_handle)
+      ? request()
+      : stepUpRequest(action, before, { account: one.membership_handle });
+
+  /** The button that did it is gone, so the keyboard goes on from the list. */
+  const accountDone = (message: string) => {
+    say(message, "ok");
+    accountsRef.current?.focus();
+  };
+
+  const accountRequests: AccountsPanelProps["requests"] = {
+    open: (one) => () =>
+      stepUpRequest("open-account", `show the record of ${theAccount(one)}`, {
+        account: one.membership_handle,
+      }),
+    unlink: (one, preview) => () =>
+      onceConfirmed("unlink-account", one, `unlink ${theAccount(one)}`, () =>
+        subjectRequest(
+          `Unlinks ${theAccount(one)} from RataHQ and ends ${preview.permissions_end.length} permission(s); the account goes on by itself`,
+          accountPath(one, "unlink"),
+          { consequence: preview.consequence },
+          () => accountDone(`Your account at ${one.application} is unlinked.`),
+        ),
+      ),
+    leave: (one) => () =>
+      onceConfirmed("leave", one, `leave ${theAccount(one)}`, () =>
+        subjectRequest(
+          `Leaves ${theAccount(one)}, which then closes for good, and ends ${one.permissions.length + one.permissions_elsewhere.length} permission(s); your RataHQ account stays`,
+          accountPath(one, "leave"),
+          undefined,
+          () => accountDone(`You left ${one.application}. Finish leaving to close the account.`),
+        ),
+      ),
+    finishLeaving: (one) => () =>
+      onceConfirmed("leave", one, `close ${theAccount(one)} for good`, () =>
+        subjectRequest(
+          `Closes ${theAccount(one)} for good (cannot be undone)`,
+          accountPath(one, "close-departure"),
+          undefined,
+          () => accountDone(`Your account at ${one.application} is closed.`),
+        ),
+      ),
+  };
+
+  // The accounts that nobody could open once this session's own account is left.
+  const toDecide = accounts.filter((one) => one.linked && one.state !== "leaving");
+  const decide = (one: SubjectAccount, decision: AccountDecision | null) => {
+    setDecisions(({ [one.membership_handle]: _old, ...others }) =>
+      decision ? { ...others, [one.membership_handle]: decision } : others,
+    );
+    if (decision === "unlink") void loadPreview(one.membership_handle);
+  };
+
+  /** Leaving, or its end, with the decision for every linked account in the same request. */
+  const leavingRequest = (summary: string, path: string): PreparedRequest | UnpreparedRequest => {
+    const decided = [];
+    const said = [];
+    for (const one of toDecide) {
+      const handle = one.membership_handle;
+      const decision = decisions[handle];
+      const preview = previews[handle];
+      if (!decision || (decision === "unlink" && !preview)) {
+        return cannotSend(`Decide first what happens to ${theAccount(one)}.`);
+      }
+      decided.push({
+        membership_handle: handle,
+        decision,
+        ...(decision === "unlink" ? { consequence: preview.consequence } : {}),
+      });
+      said.push(`${decision === "unlink" ? "unlinks" : "also leaves"} ${theAccount(one)}`);
+    }
+    return subjectRequest(
+      [summary, ...said].join("; "),
+      path,
+      decided.length ? { linked_accounts: decided } : undefined,
+    );
+  };
+
   const leaveRequest: PrepareRequest = () =>
     steppedUpFor("leave")
-      ? subjectRequest(
+      ? leavingRequest(
           "Ends every session and sign-in method of this membership",
           "/api/v1/subject/memberships/current/leave",
         )
@@ -676,11 +927,42 @@ export function MeApp() {
 
   const closeDepartureRequest: PrepareRequest = () =>
     steppedUpFor("leave")
-      ? subjectRequest(
+      ? leavingRequest(
           "Permanently terminates this membership (cannot be undone)",
           "/api/v1/subject/memberships/current/close-departure",
         )
       : stepUpRequest("leave", "close this departure permanently");
+
+  const openLeaveRequest =
+    (leave: OpenLeave, decision: "finish" | "cancel"): PrepareRequest =>
+    () => {
+      const what =
+        decision === "finish"
+          ? `leave ${leave.application} for good`
+          : `stay in ${leave.application} and cancel the leave`;
+      return steppedUpFor("leave")
+        ? subjectRequest(
+            `Decides to ${what}`,
+            `/api/v1/subject/open-leaves/${pathSegment(leave.membership_handle)}/decision`,
+            { decision },
+            () =>
+              say(
+                decision === "finish"
+                  ? `You left ${leave.application}.`
+                  : `You stay in ${leave.application}.`,
+                "ok",
+              ),
+          )
+        : stepUpRequest("leave", what);
+    };
+
+  const stopReturnRequest: PrepareRequest = () =>
+    subjectRequest(
+      "Stops the return of this account to another sign-in",
+      "/api/v1/subject/recovery/contest",
+      undefined,
+      () => say("The return is stopped. Nobody got into your account.", "ok"),
+    );
 
   const stopRecoveryRequest: PrepareRequest = () =>
     subjectRequest(
@@ -696,8 +978,10 @@ export function MeApp() {
     });
     setGeneratedCodes([]);
     say("Signed out.", "info");
-    await refresh();
+    await refresh(account);
   };
+
+  const linkedAccounts = accounts.some((one) => !one.current_session);
 
   // Summary counters across loaded claims
   const allClaims = memberships.flatMap((m) => m.projection?.claims ?? []);
@@ -799,6 +1083,44 @@ export function MeApp() {
                 </div>
               </Notice>
             ) : null}
+            {session.account_return ? (
+              <Notice tone="danger">
+                <div className="row-between">
+                  <span>{describeReturn(session.account_return)}</span>
+                  <Button variant="danger" size="sm" request={stopReturnRequest}>
+                    Stop the return
+                  </Button>
+                </div>
+              </Notice>
+            ) : null}
+            {returned && session.class === "ordinary" ? (
+              generatedCodes.length ? (
+                <Notice tone="ok">
+                  Keep these new recovery codes somewhere safe. They are shown only once.
+                  <ul className="mono">
+                    {generatedCodes.map((code) => (
+                      <li key={code}>{code}</li>
+                    ))}
+                  </ul>
+                  {replaceAfterRecovery ? "Then add a new passkey below." : null}
+                </Notice>
+              ) : session.account_returned ? (
+                <Notice tone="warn">
+                  <div className="row-between">
+                    <span>
+                      Your account came back, and your old recovery codes and passkeys are gone. Make
+                      new recovery codes now and keep them somewhere safe.
+                      {replaceAfterRecovery ? " Then add a new passkey below." : ""}
+                    </span>
+                    <Button size="sm" request={recoveryCodesRequest}>
+                      {steppedUpFor("recovery-codes")
+                        ? "Make new codes"
+                        : "Confirm to make new codes"}
+                    </Button>
+                  </div>
+                </Notice>
+              ) : null
+            ) : null}
           </section>
         ) : sessionUnread ? null : (
           <section className="card stack-md" aria-label="Sign in">
@@ -884,7 +1206,7 @@ export function MeApp() {
                         : "That recovery code could not be used.",
                       res.ok ? "ok" : "danger",
                     );
-                    await refresh();
+                    await refresh(account);
                   }}
                 >
                   Start recovery
@@ -893,6 +1215,40 @@ export function MeApp() {
             </div>
           </section>
         )}
+
+        {sessionUnread ? null : (
+          <LostAccess
+            signedIn={session !== null}
+            requestCode={requestCode}
+            onRequest={() =>
+              void beginRedirectFlow("/api/v1/subject/returns/request", persistCoordinates())
+            }
+            onFinish={() =>
+              void beginRedirectFlow("/api/v1/subject/returns/complete", persistCoordinates())
+            }
+          />
+        )}
+        <StopReturn say={say} />
+
+        <OpenLeaves
+          leaves={openLeaves}
+          confirmed={steppedUpFor("leave")}
+          request={openLeaveRequest}
+        />
+
+        {shownAccount ? (
+          <Notice tone="info">
+            <div className="row-between">
+              <span>
+                You see your account at {shownAccount.application}: its record, permissions and
+                disputes.
+              </span>
+              <Button size="sm" onPress={() => void refresh(null)}>
+                Back to {session?.application}
+              </Button>
+            </div>
+          </Notice>
+        ) : null}
 
         {replaceAfterRecovery ? passkeyPanel : null}
         <Tabs defaultValue="record">
@@ -923,7 +1279,9 @@ export function MeApp() {
             {memberships.length === 0 ? (
               <div className="card">
                 <p className="card-subtitle">
-                  {session
+                  {recordClosed && shownAccount
+                    ? `Open ${shownAccount.application} again to see its record.`
+                    : session
                     ? "No contribution records are loaded yet."
                     : "Sign in above to view your contribution record."}
                 </p>
@@ -1013,64 +1371,86 @@ export function MeApp() {
           </TabsPanel>
 
           <TabsPanel value="memberships" className="stack-md">
-            <section className="card stack-sm">
-              <h2 className="card-title">Link an Account</h2>
-              <p className="card-subtitle">
-                Paste the claim token an application gave you to link your account there to RataHQ.
-                It works until it expires or the account is linked. Checking it changes nothing.
-              </p>
-              <Field>
-                <FieldLabel>Claim link token</FieldLabel>
-                <Input
-                  data-agent-secret=""
-                  value={claimToken}
-                  onValueChange={(value) => {
-                    setClaimToken(value);
-                    setClaimLink(null);
-                  }}
-                  placeholder="Paste claim token"
+            <div
+              ref={accountsRef}
+              tabIndex={-1}
+              className="stack-md"
+              role="group"
+              aria-label="Accounts and links"
+            >
+              {linkedAccounts ? (
+                <AccountsPanel
+                  accounts={accounts}
+                  shown={account ?? session?.membership_handle ?? ""}
+                  previews={previews}
+                  departing={session?.class === "departure"}
+                  undecided={openLeaves.map((leave) => leave.membership_handle)}
+                  onPreview={(one) => void loadPreview(one.membership_handle)}
+                  onShowOwn={() => void refresh(null)}
+                  requests={accountRequests}
                 />
-              </Field>
-              <div>
-                <Button disabled={!session} onPress={() => void previewClaimLink()}>
-                  Check claim link
-                </Button>
-              </div>
-              {claimLink ? (
-                <div className="card-subtle stack-sm" role="group" aria-label="What linking does">
-                  <strong>Linking your account at {claimLink.application} to RataHQ:</strong>
-                  <ul>
-                    <li>
-                      {claimLink.application}: its own sign-in stops working for this account, and
-                      so do its recovery codes and invitations.
-                    </li>
-                    <li>
-                      {claimLink.application}: its permission to use its facts about you ends.
-                    </li>
-                    <li>You sign in through RataHQ from then on. This cannot be undone yet.</li>
-                    <li>You cannot see or leave this account from RataHQ yet.</li>
-                    <li>It needs your passkey and saved recovery codes.</li>
-                    {passkeys?.some((passkey) => passkey.removal_effective_at_unix_seconds) ? (
-                      <li>A passkey that is being removed cannot link it. Use another one.</li>
-                    ) : null}
-                  </ul>
-                  {claimLink.recovery_codes_saved ? null : (
-                    <p className="card-subtitle">
-                      You have no recovery codes yet. Create them under Recovery Codes.
-                    </p>
-                  )}
-                  <div>
-                    <Button
-                      variant="primary"
-                      disabled={!session}
-                      request={acceptClaimRequest(claimLink)}
-                    >
-                      Link this account
-                    </Button>
-                  </div>
-                </div>
               ) : null}
-            </section>
+              <section className="card stack-sm">
+                <h2 className="card-title">Link an Account</h2>
+                <p className="card-subtitle">
+                  Paste the claim token an application gave you to link your account there to RataHQ.
+                  It works until it expires or the account is linked. Checking it changes nothing.
+                </p>
+                <Field>
+                  <FieldLabel>Claim link token</FieldLabel>
+                  <Input
+                    data-agent-secret=""
+                    value={claimToken}
+                    onValueChange={(value) => {
+                      setClaimToken(value);
+                      setClaimLink(null);
+                    }}
+                    placeholder="Paste claim token"
+                  />
+                </Field>
+                <div>
+                  <Button disabled={!session} onPress={() => void previewClaimLink()}>
+                    Check claim link
+                  </Button>
+                </div>
+                {claimLink ? (
+                  <div className="card-subtle stack-sm" role="group" aria-label="What linking does">
+                    <strong>Linking your account at {claimLink.application} to RataHQ:</strong>
+                    <ul>
+                      <li>
+                        {claimLink.application}: its own sign-in stops working for this account, and
+                        so do its recovery codes and invitations.
+                      </li>
+                      <li>
+                        {claimLink.application}: its permission to use its facts about you ends.
+                      </li>
+                      <li>
+                        You sign in through RataHQ from then on. There you see this account, control
+                        it, leave it or unlink it again.
+                      </li>
+                      <li>It needs your passkey and saved recovery codes.</li>
+                      {passkeys?.some((passkey) => passkey.removal_effective_at_unix_seconds) ? (
+                        <li>A passkey that is being removed cannot link it. Use another one.</li>
+                      ) : null}
+                    </ul>
+                    {claimLink.recovery_codes_saved ? null : (
+                      <p className="card-subtitle">
+                        You have no recovery codes yet. Create them under Recovery Codes.
+                      </p>
+                    )}
+                    <div>
+                      <Button
+                        variant="primary"
+                        disabled={!session}
+                        request={acceptClaimRequest(claimLink)}
+                      >
+                        Link this account
+                      </Button>
+                    </div>
+                  </div>
+                ) : null}
+              </section>
+            </div>
 
             <section className="card stack-sm">
               <div className="row-between">
@@ -1293,6 +1673,16 @@ export function MeApp() {
                   Leaving ends every session and sign-in method for this membership after step-up
                   confirmation.
                 </p>
+                {toDecide.length ? (
+                  <LinkedAccountDecisions
+                    accounts={toDecide}
+                    decisions={decisions}
+                    previews={previews}
+                    canUnlink={session.class === "ordinary"}
+                    onDecide={decide}
+                  />
+                ) : null}
+                {passkeys ? <ComingBack /> : null}
                 <div className="row">
                   <Button
                     variant="danger"

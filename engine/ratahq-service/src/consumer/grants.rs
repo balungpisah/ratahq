@@ -187,6 +187,29 @@ pub struct OwnerPresentationGrantTerms {
     pub registered_at_unix_seconds: u64,
 }
 
+impl OwnerPresentationGrantTerms {
+    pub(super) fn of(stored: &StoredOwnerPresentationGrant) -> Self {
+        Self {
+            grant_id: stored.grant_id.clone(),
+            subject: stored.subject.clone(),
+            purpose: stored.purpose,
+            recipient: stored.recipient.clone(),
+            period_starts_at_unix_seconds: stored.period_start,
+            period_ends_at_unix_seconds: stored.period_end,
+            registered_at_unix_seconds: stored.registered_at_unix_seconds,
+        }
+    }
+}
+
+/// Who gives a permission.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Permits {
+    /// The application, as its person allowed it there.
+    Application,
+    /// The person themselves, from a session of theirs.
+    Person,
+}
+
 /// One membership's view of a grant id: the stored terms when a grant exists, and always
 /// the membership's current consent revision — the value lifecycle mutations compare
 /// and swap against.
@@ -201,6 +224,7 @@ impl RataHqService {
     pub(crate) fn register_owner_presentation_grant(
         &mut self,
         prepared: PreparedConsumerOperation<RegisterOwnerPresentationGrantCommand>,
+        by: Permits,
         now: u64,
     ) -> Result<OperationView<OwnerPresentationGrantResult>, ServiceError> {
         let PreparedConsumerOperation {
@@ -211,9 +235,14 @@ impl RataHqService {
         // The stored subject is the caller's admitted membership handle, resolved under the
         // same staged command as the insert: the grant authorizes that application's own
         // membership scope, not a free-text subject other applications could reinterpret.
-        let admitted = self
-            .core
-            .admit_application_permission(workload, &command.subject)?;
+        let admitted = match by {
+            Permits::Application => self
+                .core
+                .admit_application_permission(workload, &command.subject)?,
+            Permits::Person => self
+                .core
+                .admit_membership_subject(workload, &command.subject)?,
+        };
         let stored_subject = admitted.handle.as_str().to_owned();
         let consent_revision = self
             .owner_grants_mut()
@@ -631,15 +660,7 @@ impl ReadCore {
         let grants = self
             .owner_grants()
             .membership_grants(tenant_id, application_id, membership_handle)
-            .map(|stored| OwnerPresentationGrantTerms {
-                grant_id: stored.grant_id.clone(),
-                subject: stored.subject.clone(),
-                purpose: stored.purpose,
-                recipient: stored.recipient.clone(),
-                period_starts_at_unix_seconds: stored.period_start,
-                period_ends_at_unix_seconds: stored.period_end,
-                registered_at_unix_seconds: stored.registered_at_unix_seconds,
-            })
+            .map(OwnerPresentationGrantTerms::of)
             .collect();
         let consent_revision = self.owner_grants().owner_grant_consent_revision(
             tenant_id,

@@ -1,0 +1,173 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ratahq:production-consumer-v1:subject-accounts-response",
+  "description": "The accounts this session may see: from a RataHQ sign-in all open accounts of the person, from any other sign-in only the account it signed in to. From a session that has left RataHQ also the linked accounts it must still decide about before it closes the departure.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "accounts"
+  ],
+  "properties": {
+    "accounts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "application",
+          "membership_handle",
+          "state",
+          "current_session",
+          "linked",
+          "permissions",
+          "permissions_elsewhere"
+        ],
+        "properties": {
+          "application": {
+            "$ref": "urn:ratahq:production-consumer-v1:common#/$defs/identifier"
+          },
+          "membership_handle": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}$",
+            "description": "The membership handle; never a canonical person id."
+          },
+          "state": {
+            "enum": [
+              "provisional",
+              "active",
+              "restricted",
+              "suspended",
+              "leaving"
+            ]
+          },
+          "current_session": {
+            "type": "boolean",
+            "description": "This session signed in to it."
+          },
+          "linked": {
+            "type": "boolean",
+            "description": "The person linked it, so only their RataHQ sign-in opens it."
+          },
+          "linked_since_unix_seconds": {
+            "$ref": "urn:ratahq:production-consumer-v1:common#/$defs/unixSeconds"
+          },
+          "permissions": {
+            "type": "array",
+            "description": "Every permission on the account that a read can still use. One whose period is over lets the records of that period be read until it is withdrawn.",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "grant_id",
+                "subject",
+                "purpose",
+                "recipient",
+                "period_starts_at_unix_seconds",
+                "period_ends_at_unix_seconds",
+                "registered_at_unix_seconds"
+              ],
+              "properties": {
+                "grant_id": {
+                  "$ref": "urn:ratahq:production-consumer-v1:contribution-common#/$defs/text512"
+                },
+                "subject": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{32}$",
+                  "description": "The membership handle; never a canonical person id."
+                },
+                "purpose": {
+                  "$ref": "urn:ratahq:production-consumer-v1:contribution-common#/$defs/purpose"
+                },
+                "recipient": {
+                  "$ref": "urn:ratahq:production-consumer-v1:contribution-common#/$defs/text512"
+                },
+                "period_starts_at_unix_seconds": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 18446744073709551615
+                },
+                "period_ends_at_unix_seconds": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 18446744073709551615
+                },
+                "registered_at_unix_seconds": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 18446744073709551615
+                }
+              }
+            }
+          },
+          "permissions_elsewhere": {
+            "type": "array",
+            "description": "For a linked account, the permissions on the person's other accounts that name its application. They end when the person leaves or unlinks it. Empty while the person has another account there.",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "application",
+                "membership_handle",
+                "permission"
+              ],
+              "properties": {
+                "application": {
+                  "$ref": "urn:ratahq:production-consumer-v1:common#/$defs/identifier"
+                },
+                "membership_handle": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{32}$",
+                  "description": "The account the permission is on."
+                },
+                "permission": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "grant_id",
+                    "subject",
+                    "purpose",
+                    "recipient",
+                    "period_starts_at_unix_seconds",
+                    "period_ends_at_unix_seconds",
+                    "registered_at_unix_seconds"
+                  ],
+                  "properties": {
+                    "grant_id": {
+                      "$ref": "urn:ratahq:production-consumer-v1:contribution-common#/$defs/text512"
+                    },
+                    "subject": {
+                      "type": "string",
+                      "pattern": "^[0-9a-f]{32}$",
+                      "description": "The membership handle; never a canonical person id."
+                    },
+                    "purpose": {
+                      "$ref": "urn:ratahq:production-consumer-v1:contribution-common#/$defs/purpose"
+                    },
+                    "recipient": {
+                      "$ref": "urn:ratahq:production-consumer-v1:contribution-common#/$defs/text512"
+                    },
+                    "period_starts_at_unix_seconds": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 18446744073709551615
+                    },
+                    "period_ends_at_unix_seconds": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 18446744073709551615
+                    },
+                    "registered_at_unix_seconds": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 18446744073709551615
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

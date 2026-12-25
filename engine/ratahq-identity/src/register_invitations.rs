@@ -15,6 +15,16 @@ fn refused(reason: &'static str) -> IdentityError {
     IdentityError::InvitationRefused { reason }
 }
 
+/// Whose use of an account counts for the person who holds it now.
+#[derive(Clone, Copy)]
+pub(super) enum History {
+    /// Anybody's, whoever held it then.
+    Anybody,
+    /// Not that of whoever held it by a mistake that a split undid by name. What they added is
+    /// their own.
+    NotGivenBack,
+}
+
 impl IdentityRegister {
     /// Whether an invitation may let somebody in: only for a true first sign-in. An
     /// application issues invitations by itself, so one must never give an account back.
@@ -38,12 +48,20 @@ impl IdentityRegister {
             .memberships_of(&membership.subject)
             .flat_map(|held| self.provider_bindings_of(&held.membership_id))
             .any(|binding| self.sign_in_works(binding));
-        if !signs_in && !self.sign_ins_behind(&membership.subject).is_empty() {
+        if !signs_in
+            && !self
+                .sign_ins_behind(&membership.subject, History::Anybody)
+                .is_empty()
+        {
             return false;
         }
-        self.account_history(&membership.subject, &membership.application)
-            .into_iter()
-            .all(|id| self.provider_bindings_of(id).next().is_none())
+        self.account_history(
+            &membership.subject,
+            &membership.application,
+            History::Anybody,
+        )
+        .into_iter()
+        .all(|id| self.provider_bindings_of(id).next().is_none())
     }
 
     /// The memberships that `subject`, or somebody merged into them, holds or held, and those
@@ -65,18 +83,26 @@ impl IdentityRegister {
         &'a self,
         subject: &'a SubjectId,
         application: &ApplicationId,
+        history: History,
     ) -> BTreeSet<&'a MembershipId> {
-        self.ever_carried(
-            self.memberships_ever_of(subject)
-                .filter(|held| &held.application == application)
-                .map(|held| &held.membership_id)
-                .collect(),
-        )
+        let own = self
+            .memberships_ever_of(subject)
+            .filter(|held| &held.application == application)
+            .map(|held| &held.membership_id)
+            .collect();
+        match history {
+            History::Anybody => self.ever_carried(own, None),
+            History::NotGivenBack => self.ever_carried(own, Some(&self.merged_people(subject))),
+        }
     }
 
-    /// Every provider sign-in there ever was, in any state, to an account that `subject` holds
-    /// now, whoever held it then, or that `subject` themselves had.
-    pub(super) fn sign_ins_behind(&self, subject: &SubjectId) -> Vec<&BindingRecord> {
+    /// Every membership that was an account `subject` holds now, whoever held it then, or that
+    /// `subject` themselves had.
+    pub(super) fn memberships_behind<'a>(
+        &'a self,
+        subject: &'a SubjectId,
+        history: History,
+    ) -> BTreeSet<&'a MembershipId> {
         let mut behind = self.carried_memberships(
             self.memberships_ever_of(subject)
                 .map(|held| &held.membership_id)
@@ -84,10 +110,19 @@ impl IdentityRegister {
         );
         for held in self.memberships_of(subject) {
             if held.state.is_pair_reserving() {
-                behind.extend(self.account_history(subject, &held.application));
+                behind.extend(self.account_history(subject, &held.application, history));
             }
         }
         behind
+    }
+
+    /// Every provider sign-in there ever was, in any state, to one of them.
+    pub(super) fn sign_ins_behind(
+        &self,
+        subject: &SubjectId,
+        history: History,
+    ) -> Vec<&BindingRecord> {
+        self.memberships_behind(subject, history)
             .into_iter()
             .flat_map(|id| self.provider_bindings_of(id))
             .collect()
@@ -96,31 +131,68 @@ impl IdentityRegister {
     /// `memberships` and every membership whose account one of them ever took on: what it was
     /// opened in place of, and what any merge put into it. A split repairs who holds an account,
     /// not who used it.
+    ///
+    /// What a split gave back by name was never in the account it had been put into. A sign-in
+    /// that was moved there has a row of its own there, and an account that the merge opened
+    /// still names its predecessor. With `mine`, what happened to an account while somebody not
+    /// among them held it by such a mistake does not count either.
     pub(super) fn ever_carried<'a>(
         &'a self,
         memberships: Vec<&'a MembershipId>,
+        mine: Option<&BTreeSet<&SubjectId>>,
     ) -> BTreeSet<&'a MembershipId> {
         let mut seen = BTreeSet::new();
+        let mut mistaken = BTreeSet::new();
         let mut open = memberships;
         while let Some(id) = open.pop() {
-            if !seen.insert(id) {
+            if seen.contains(id) || mistaken.contains(id) {
                 continue;
             }
-            if let Some(membership) = self.memberships.get(id) {
-                // A split gives a declared account back in place of the original one, so what
-                // the merge opened for it meanwhile is found only from there.
-                open.extend(membership.predecessor.iter().chain(&membership.successor));
+            let Some(membership) = self.memberships.get(id) else {
+                continue;
+            };
+            if mine.is_some_and(|mine| !mine.contains(&membership.subject))
+                && let Some(origin) = self.given_back_from(id)
+            {
+                mistaken.insert(id);
+                open.push(origin);
+                continue;
             }
+            seen.insert(id);
+            // A split gives a declared account back in place of the original one, so what
+            // the merge opened for it meanwhile is found only from there.
+            open.extend(membership.predecessor.iter().chain(&membership.successor));
             open.extend(
-                self.indexes
-                    .merges_of(id)
-                    .filter_map(|case| self.merges.get(case))
-                    .flat_map(|merge| &merge.memberships)
-                    .filter(|merged| indexes::merge_target(&merged.outcome) == Some(id))
-                    .map(|merged| &merged.origin_membership),
+                self.merged_into(id)
+                    .filter(|(merge, merged)| !merge.gave_back(merged))
+                    .map(|(_, merged)| &merged.origin_membership),
             );
         }
         seen
+    }
+
+    /// What any merge put into the membership.
+    fn merged_into<'a>(
+        &'a self,
+        id: &'a MembershipId,
+    ) -> impl Iterator<Item = (&'a MergeRecord, &'a MergedMembership)> {
+        self.indexes
+            .merges_of(id)
+            .filter_map(|case| self.merges.get(case))
+            .flat_map(|merge| merge.memberships.iter().map(move |merged| (merge, merged)))
+            .filter(move |(_, merged)| indexes::merge_target(&merged.outcome) == Some(id))
+    }
+
+    /// The membership whose account a merge continued as `id`, if a split gave it back by name.
+    fn given_back_from<'a>(&'a self, id: &'a MembershipId) -> Option<&'a MembershipId> {
+        self.merged_into(id)
+            .find(|(merge, merged)| {
+                matches!(
+                    merged.outcome,
+                    MergeMembershipOutcome::SupersededWithSuccessor { .. }
+                ) && merge.gave_back(merged)
+            })
+            .map(|(_, merged)| &merged.origin_membership)
     }
 
     /// `memberships` and every membership a standing merge put into one of them.
@@ -835,8 +907,6 @@ mod tests {
         all.push(("ambiguous, new account", h, held));
         let (h, held) = after_a_repaired_merge(true, false);
         all.push(("ambiguous, existing account", h, held));
-        let (h, held) = after_a_repaired_merge(true, true);
-        all.push(("undone, existing account", h, held));
 
         // The new account went with the split; she joined again by herself.
         let (mut h, _) = after_a_repaired_merge(false, true);
@@ -936,6 +1006,33 @@ mod tests {
         let (again, _) = h.join_existing("carol", APP_A, "user-carol").unwrap();
         all.push(("merged after leaving", h, again));
 
+        // The earlier holder had left and joined again before somebody claimed it.
+        let mut h = register();
+        with_core_and_application_route(&mut h, APP_B);
+        with_route(&mut h, APP_A);
+        let login = core_login(&h, APP_B, "sub-dana");
+        sign_up(&mut h, "dana", login);
+        let declared = unclaimed(&mut h);
+        let holder = h.membership(&declared).unwrap().subject.clone();
+        first_sign_in(&mut h, &declared, APP_A, "sub-holder");
+        h.leave_as(&holder, &application(APP_A)).unwrap();
+        h.close_departure_as(&declared).unwrap();
+        let again = h
+            .join_application(
+                &provisioner(),
+                &holder,
+                &application(APP_A),
+                CreationRoute::DirectSignup,
+            )
+            .unwrap();
+        let cap = h
+            .login_session_capability(core_login(&h, APP_B, "sub-dana"), tokens::NOW)
+            .unwrap();
+        let cap = confirmed_to_link(&mut h, cap);
+        h.claim_unclaimed_membership(&cap, &again, "ceremony-001", tokens::NOW)
+            .unwrap();
+        all.push(("used before the claimed one", h, again));
+
         // Somebody claimed the account the earlier holder had signed in to.
         for app in [APP_A, "app-three"] {
             let mut h = register();
@@ -961,12 +1058,88 @@ mod tests {
         all
     }
 
-    /// Merge `duplicate` into `continuing` without any sign-in. The split that repairs it gives
-    /// each account to its own person if `named`, else what it moved is ambiguous.
+    /// The account carol had before a merge that was undone by name is hers again: whoever used
+    /// the other one never signed in to hers, unless the merge moved that sign-in there. Every
+    /// other combination keeps what somebody used closed to an invitation.
+    #[test]
+    fn a_merge_undone_by_name_leaves_the_account_that_was_there_before_it() {
+        let mut wrong = Vec::new();
+        for bits in 0..16 {
+            let [existing, used, moved, named] = [1, 2, 4, 8].map(|bit| bits & bit != 0);
+            let mut h = register();
+            with_core_and_application_route(&mut h, APP_B);
+            with_route(&mut h, APP_A);
+            let login = core_login(&h, APP_B, "sub-carol");
+            sign_up(&mut h, "carol", login);
+            if existing {
+                h.join_existing("carol", APP_A, "user-carol").unwrap();
+            }
+            let theirs = settled_person(&mut h, "alias", APP_A, "user-alias");
+            let sign_in = used.then(|| first_sign_in(&mut h, &theirs, APP_A, "sub-alias"));
+            let rebind = sign_in.into_iter().filter(|_| moved).collect();
+            let split = merge_moving(&mut h, "carol", "alias", rebind, named);
+            h.split_merge(&adjudicator(), split).unwrap();
+            for who in ["carol", "alias"] {
+                if who == "alias" && !named {
+                    continue;
+                }
+                let held = match h.pair_reserving_membership(&subject(who), &application(APP_A)) {
+                    Some(held) => held.membership_id.clone(),
+                    None => h.join_existing(who, APP_A, "user-again").unwrap().0,
+                };
+                if h.membership(&held).unwrap().state == MembershipState::Suspended {
+                    h.transition_membership(
+                        &adjudicator(),
+                        &held,
+                        MembershipTransition::Reactivate,
+                        "x",
+                    )
+                    .unwrap();
+                }
+                h.person_mut(&subject(who)).unwrap().control = ControlState::Controlled;
+                let hers_alone = who == "carol" && existing && named && !moved;
+                let mut loaded = rows_roundtrip(&h);
+                let invited = loaded
+                    .issue_invitation(&provisioner(), &held, &secret(1), tokens::NOW)
+                    .is_ok();
+                if invited != (!used || hers_alone) {
+                    wrong.push(format!(
+                        "{who}: existing={existing} used={used} moved={moved} named={named}"
+                    ));
+                }
+            }
+        }
+        assert_eq!(wrong, [""; 0]);
+    }
+
+    #[test]
+    fn restore_refuses_an_account_given_back_that_the_merge_did_not_take() {
+        let (register, _) = after_a_repaired_merge(true, true);
+        restore_forged(&register, |_| {}).unwrap();
+        let own = held_in_app_a(&register, "carol").to_string();
+        let forged = restore_forged(&register, |snapshot| {
+            snapshot["merges"]["case-alias"]["given_back"] = serde_json::json!([own]);
+        });
+        assert!(forged.unwrap_err().to_string().contains("gives back"));
+    }
+
+    /// [`merge_moving`] no sign-in.
     fn merge_and_plan_split(
         h: &mut RegisterHarness,
         continuing: &str,
         duplicate: &str,
+        named: bool,
+    ) -> SplitAuthorization {
+        merge_moving(h, continuing, duplicate, BTreeSet::new(), named)
+    }
+
+    /// Merge `duplicate` into `continuing` with the sign-ins in `rebind`. The split that repairs it gives
+    /// each account to its own person if `named`, else what it moved is ambiguous.
+    fn merge_moving(
+        h: &mut RegisterHarness,
+        continuing: &str,
+        duplicate: &str,
+        rebind: BTreeSet<BindingId>,
         named: bool,
     ) -> SplitAuthorization {
         let id = case(&format!("case-{duplicate}"));
@@ -985,7 +1158,7 @@ mod tests {
                     case: id.clone(),
                     continuing: subject(continuing),
                     duplicate: subject(duplicate),
-                    rebind: BTreeSet::new(),
+                    rebind,
                 },
             )
             .unwrap();

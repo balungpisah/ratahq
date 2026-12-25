@@ -49,18 +49,18 @@ function post<T>(path: string, csrfToken: string, body?: unknown, idempotencyKey
 
 /**
  * Confirm one action with a passkey of the account. The service rotates the session.
- * `claimToken` names the account that `link-account` links.
+ * `about` names the account to link, by its claim link, or the linked account it is for.
  */
 export async function confirmWithPasskey(
   action: string,
   csrfToken: string,
-  claimToken?: string,
+  about?: { claim_token: string } | { account: string },
 ): Promise<CeremonyEnd> {
   if (!supported()) return { ended: "unsupported" };
   const started = await post<StartedCeremony<PublicKeyCredentialRequestOptionsJSON>>(
     `${PATH}/confirmation/start`,
     csrfToken,
-    claimToken ? { action, claim_token: claimToken } : { action },
+    { action, ...about },
   );
   if (!started.ok || !started.data) return { ended: "answered", response: started };
   let credential: Credential | null;

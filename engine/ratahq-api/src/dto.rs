@@ -440,6 +440,88 @@ impl ProposeSplitRequest {
     }
 }
 
+/// Body of `POST /management/identity/return-proposals`.
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProposeReturnRequest {
+    pub created_at_unix_seconds: u64,
+    #[serde(deserialize_with = "consumer_identifier::deserialize")]
+    pub subject: String,
+    /// What the person gave this adjudicator.
+    pub request_code: String,
+    #[serde(default)]
+    pub memberships: Vec<String>,
+    #[serde(default)]
+    pub superseded: Vec<String>,
+    #[serde(default)]
+    pub lifted:
+        std::collections::BTreeMap<String, std::collections::BTreeSet<ratahq_identity::ReturnHold>>,
+    pub contact: ratahq_identity::ReturnContact,
+    #[serde(default)]
+    pub person_check: Option<ratahq_identity::PersonCheck>,
+    #[serde(default)]
+    pub overrules: Option<String>,
+    #[serde(deserialize_with = "reason_class::deserialize")]
+    pub reason_class: String,
+}
+
+impl ProposeReturnRequest {
+    pub fn into_command(self, idempotency_key: String) -> ratahq_service::ProposeReturnCommand {
+        ratahq_service::ProposeReturnCommand {
+            idempotency_key,
+            created_at_unix_seconds: self.created_at_unix_seconds,
+            subject: self.subject,
+            request_code: self.request_code,
+            memberships: self.memberships,
+            superseded: self.superseded,
+            lifted: self.lifted,
+            contact: self.contact,
+            person_check: self.person_check,
+            overrules: self.overrules,
+            reason_class: self.reason_class,
+            operator_principal: String::new(),
+        }
+    }
+}
+
+/// Body of `POST /management/identity/return-proposals/{proposal_id}/approve`.
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApproveReturnRequest {
+    pub created_at_unix_seconds: u64,
+    #[serde(deserialize_with = "reason_class::deserialize")]
+    pub reason_class: String,
+    /// The digest of the proposal as this adjudicator read it.
+    pub expected_payload_digest: String,
+    /// What the person gave this adjudicator, not what the proposer passed on.
+    pub request_code: String,
+    #[serde(default)]
+    pub person_check: Option<ratahq_identity::PersonCheck>,
+}
+
+impl ApproveReturnRequest {
+    pub fn into_decision_command(
+        self,
+        idempotency_key: String,
+        proposal_id: String,
+    ) -> ratahq_service::DecideProposalCommand {
+        ratahq_service::DecideProposalCommand {
+            idempotency_key,
+            created_at_unix_seconds: self.created_at_unix_seconds,
+            kind: "return".to_owned(),
+            proposal_id,
+            decision: ratahq_service::ProposalDecision::Approve,
+            reason_class: self.reason_class,
+            expected_payload_digest: Some(self.expected_payload_digest),
+            confirmation: Some(ratahq_service::ReturnConfirmation {
+                request_code: self.request_code,
+                person_check: self.person_check,
+            }),
+            operator_principal: String::new(),
+        }
+    }
+}
+
 /// Body of a dual-control proposal decision (approve, withdraw, refuse).
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -468,6 +550,7 @@ impl ProposalDecisionRequest {
             decision,
             reason_class: self.reason_class,
             expected_payload_digest: self.expected_payload_digest,
+            confirmation: None,
             operator_principal: String::new(),
         }
     }
@@ -495,6 +578,20 @@ impl IdentityAdjudicationRequest {
             created_at_unix_seconds: self.created_at_unix_seconds,
             subject,
             case,
+            reason_class: self.reason_class,
+            operator_principal: String::new(),
+        }
+    }
+
+    pub fn into_return_command(
+        self,
+        idempotency_key: String,
+        return_id: String,
+    ) -> ratahq_service::DecideReturnCommand {
+        ratahq_service::DecideReturnCommand {
+            idempotency_key,
+            created_at_unix_seconds: self.created_at_unix_seconds,
+            return_id,
             reason_class: self.reason_class,
             operator_principal: String::new(),
         }

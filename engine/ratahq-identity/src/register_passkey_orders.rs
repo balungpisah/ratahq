@@ -208,10 +208,12 @@ impl World {
         Ok("added a passkey")
     }
 
-    /// Whoever has a passkey confirms a link with one, any they ever had. Returns which.
-    pub(super) fn confirms_link(
+    /// Whoever has a passkey confirms a link or an unlink with one, any they ever had. Returns
+    /// which.
+    pub(super) fn confirms_with_key(
         &self,
         cap: &mut SubjectCapability,
+        action: StepUpAction,
         account: &MembershipId,
     ) -> Option<u64> {
         let who = cap.subject().clone();
@@ -226,7 +228,7 @@ impl World {
             .collect();
         let key = *own.get(self.count as usize % own.len().max(1))?;
         cap.step_up = StepUpProof::Fresh(StepUp {
-            action: StepUpAction::LinkAccount,
+            action,
             authenticated_at: self.now,
             passkey: Some(key),
             account: membership_ordinal(account),

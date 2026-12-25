@@ -316,7 +316,7 @@
 
 	@subject_document {
 		method GET
-		path /me /static/me.js /static/me.css /api/v1/subject/login/callback /api/v1/subject/session /api/v1/subject/record /api/v1/subject/bindings /api/v1/subject/grants /api/v1/subject/passkeys
+		path /me /static/me.js /static/me.css /api/v1/subject/login/callback /api/v1/subject/session /api/v1/subject/accounts /api/v1/subject/record /api/v1/subject/bindings /api/v1/subject/grants /api/v1/subject/passkeys /api/v1/subject/returns/request-code /api/v1/subject/open-leaves
 	}
 	handle @subject_document {
 		import api_proxy
@@ -324,7 +324,7 @@
 
 	@subject_write {
 		method POST
-		path /api/v1/subject/login /api/v1/subject/invitations/redeem /api/v1/subject/logout /api/v1/subject/step-up /api/v1/subject/bindings/link /api/v1/subject/bindings/unlink /api/v1/subject/memberships/current/leave /api/v1/subject/memberships/current/close-departure /api/v1/subject/recovery-codes /api/v1/subject/recovery/attempts /api/v1/subject/recovery/contest /api/v1/subject/claims/preview /api/v1/subject/claims/accept /api/v1/subject/grants /api/v1/subject/passkeys /api/v1/subject/passkeys/start /api/v1/subject/passkeys/confirmation /api/v1/subject/passkeys/confirmation/start
+		path /api/v1/subject/login /api/v1/subject/invitations/redeem /api/v1/subject/logout /api/v1/subject/step-up /api/v1/subject/bindings/link /api/v1/subject/bindings/unlink /api/v1/subject/memberships/current/leave /api/v1/subject/memberships/current/close-departure /api/v1/subject/recovery-codes /api/v1/subject/recovery/attempts /api/v1/subject/recovery/contest /api/v1/subject/claims/preview /api/v1/subject/claims/accept /api/v1/subject/grants /api/v1/subject/passkeys /api/v1/subject/passkeys/start /api/v1/subject/passkeys/confirmation /api/v1/subject/passkeys/confirmation/start /api/v1/subject/returns/request /api/v1/subject/returns/complete /api/v1/subject/returns/object
 	}
 	handle @subject_write {
 		import api_proxy
@@ -338,11 +338,35 @@
 		import api_proxy
 	}
 
+	@subject_open_leave {
+		method POST
+		path_regexp subject_open_leave ^/api/v1/subject/open-leaves/[^/]+/decision$
+	}
+	handle @subject_open_leave {
+		import api_proxy
+	}
+
 	@subject_passkey_removal {
 		method POST
 		path_regexp subject_passkey_removal ^/api/v1/subject/passkeys/[^/]+/removal(/cancel)?$
 	}
 	handle @subject_passkey_removal {
+		import api_proxy
+	}
+
+	@subject_account_unlink_preview {
+		method GET
+		path_regexp subject_account_unlink_preview ^/api/v1/subject/accounts/[^/]+/unlink$
+	}
+	handle @subject_account_unlink_preview {
+		import api_proxy
+	}
+
+	@subject_account_commands {
+		method POST
+		path_regexp subject_account_commands ^/api/v1/subject/accounts/[^/]+/(unlink|leave|close-departure)$
+	}
+	handle @subject_account_commands {
 		import api_proxy
 	}
 

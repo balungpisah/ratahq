@@ -35,6 +35,11 @@ case "$kind" in
     *) usage ;;
 esac
 
+# For a test target that needs features of its package, set RATAHQ_NAMED_TEST_FEATURES.
+if [ -n "${RATAHQ_NAMED_TEST_FEATURES:-}" ]; then
+    cargo_target+=(--features "$RATAHQ_NAMED_TEST_FEATURES")
+fi
+
 output=$(mktemp "${TMPDIR:-/tmp}/ratahq-named-test.XXXXXX")
 trap 'rm -f -- "$output"' EXIT HUP INT TERM
 

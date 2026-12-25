@@ -256,6 +256,15 @@ pub enum IdentityError {
     /// The person already has an account in this application, and nobody has two.
     #[error("this person already has an account in {application}")]
     AccountAlreadyHeld { application: String },
+    /// The account cannot be unlinked now.
+    #[error("the account cannot be unlinked: {refusal}")]
+    UnlinkRefused {
+        refusal: crate::membership::UnlinkRefusal,
+    },
+    /// Whoever leaves RataHQ says for each linked account whether to unlink or to leave it. Some
+    /// are missing, or one named is none of theirs.
+    #[error("leaving RataHQ needs a decision for each linked account")]
+    LinkedAccountsUndecided,
     /// The application asked for a permission on an account whose person linked it. Only they
     /// give one from then on.
     #[error("the account is linked: only its person permits its use")]

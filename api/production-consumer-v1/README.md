@@ -77,8 +77,9 @@ currently enabled adjudicator approves it. The approval applies exactly that pay
 same command that journals the dual control (proposer, approver, both reasons). The proposer
 may withdraw; any other adjudicator may refuse. A proposal expires seven days after filing.
 A split proposal names in `left_without_sign_in` each person it separates again, in the answer
-to filing it, to reading it and to deciding it. Approval leaves them without any sign-in: there
-is no way yet to give one back, and no application invitation, recovery or claim does. This is a
+to filing it, to reading it and to deciding it. Approval leaves them without any sign-in. Only the
+return of the account can give one back; no application invitation, recovery or claim does. **No
+deployment can finish a return yet**: it needs a sign-in to RataHQ itself, which does not exist yet. This is a
 notice for both adjudicators, not a refusal; it is absent when a split separates nobody. When a
 split marks everything of the merged person `ambiguous`, nobody restores them: `not_restored` names
 them, they get no account back, and the merge cannot be split a second time. The exception is the
@@ -91,8 +92,8 @@ fit. It names in `sign_ins_given_back` each sign-in that its merge closed only b
 person had linked an account there, and which works again after the approval. It names in
 `kept_closed_by_link` each membership it assigns whose application's own sign-in stays ended because
 of a link: whoever signed in there before the link stays out for good, also where the assignment is
-`ambiguous` and the adjudicators settle it later. These fields are absent when there is none, and no
-route completes a return yet. A client must show all six fields to the approver before it approves.
+`ambiguous` and the adjudicators settle it later. These fields are absent when there is none. A client
+must show all six fields to the approver before it approves.
 A refused approval, including one the identity register refuses because a precondition
 changed, leaves the proposal pending. A proposal whose proposer was revoked after filing is
 `409 identity-proposal-closed`, even if the proposer was later rotated back in. Other refusals:
@@ -271,8 +272,8 @@ or unlinked sign-in counts, and so does one by an earlier holder, or from before
 merge or a new start after leaving), and its person is in control of their account and has not lost
 every sign-in elsewhere. It never gives an account back, and a recorded compromise withdraws what is
 outstanding. After a merge with an account in use, no invitation opens the account the merge
-touched, also when the merge was undone. Whoever has no sign-in there then has no other way in until
-the return of an account can be used; the application goes on working with the record. An account its person linked takes none either. Any other membership, and a handle outside the caller's application, is
+touched, also when the merge was undone. Whoever has no sign-in there then has no other way in than
+the return of the account, which no deployment can finish yet; the application goes on working with the record. An account its person linked takes none either. Any other membership, and a handle outside the caller's application, is
 `422 membership-not-admitted`; management and adjudicator credentials are refused. History records `identity-invitation-issued` by handle.
 Recovering a lost issuing response: if the response never reached you (timeout, dropped
 connection), the invitation it carried cannot be retrieved — replaying the same
@@ -342,6 +343,13 @@ departure session steps up again with the account that left.
   within 5 minutes returns the original receipt with a fresh departure session (any earlier
   departure session is revoked), or signing in again with that account opens a departure
   session.
+  Leaving RataHQ itself says what becomes of every linked account, in the same command:
+  `{"linked_accounts":[{membership_handle, decision, consequence}]}` with `decision` `unlink`
+  (and the `consequence` of its preview, below) or `leave`. A missing, unknown or changed account
+  is `409 subject-linked-accounts-undecided`, which names it, and nothing was changed. A session that
+  has left RataHQ finds an account it must still decide about in `GET /subject/accounts`, and there
+  the only `decision` is `leave`, because unlinking needs a passkey in an ordinary session. The leaves
+  of linked accounts end with the one of RataHQ. Without linked accounts no body is needed.
 - Link takes two transactions: a `link` step-up, then `POST /subject/bindings/link`
   (`{route}`), the new account's own fresh sign-in. The callback answers
   `/me?link=ok|conflict|failed`; `conflict` means that account is already bound somewhere and
@@ -364,8 +372,7 @@ departure session steps up again with the account that left.
   unchanged as `after_claim_id` to read them. Confidential claims are shown to the
   person, marked `confidential: true`; they stay hidden from other platforms. It names no other
   person (no actor, witness or affected party), carries no canonical id, and is not journaled.
-  Decided 2026-12-23, not built: after a RataHQ sign-in the person will see all linked accounts
-  ([decisions](../../knowledge/passport/person-control-decisions-2026-12-23.md)).
+  With `?account=` it is the record of a linked account instead (below).
 - `POST /subject/claims/{claim_id}/contest` (ordinary or rights session; `x-csrf-token`,
   `Idempotency-Key`; optional `{reason}`, at most 512 bytes) records a `Dispute` lifecycle event on
   a claim about this membership and returns the lifecycle receipt platforms get. A claim that is not
@@ -377,6 +384,45 @@ departure session steps up again with the account that left.
   `Idempotency-Key` and `expected_consent_revision`; a stale revision is
   `409 owner-presentation-revision`. The period is a nested object here
   (`"period":{"starts_at_unix_seconds","ends_at_unix_seconds"}`).
+
+Linked accounts. Once a person linked an account, only their RataHQ sign-in opens it. A session
+of a product sees its own account only, and nothing tells it that there are others. An account is
+named by its `membership_handle`; one that is not an open account of the person is
+`404 not-found`, whether or not somebody else has it.
+
+- `GET /subject/accounts` lists the accounts the session may see: from a RataHQ sign-in all open
+  ones, each with `state`, `linked`, `linked_since_unix_seconds`, its `permissions`, and in
+  `permissions_elsewhere` those on the person's other accounts that end with it; from any other
+  sign-in only its own. A permission whose period is over is still listed: until it is withdrawn,
+  the records of that period can be read with it. Show the period with it.
+- `GET /subject/record?account=` shows the record of a linked account for 300 s after an
+  `open-account` confirmation for it. `GET /subject/grants?account=` needs none. Creating,
+  narrowing and withdrawing a grant and contesting a claim take `account` in the body: creating
+  needs a `create-grant` confirmation for that account, the others need none, as for the person's
+  own account.
+- `POST /subject/accounts/{account}/leave` and then `.../close-departure` leave a linked account,
+  each with its own `leave` confirmation for it. The session goes on. Leaving is final: say so, and
+  what ends, before the person starts. The `permissions` and `permissions_elsewhere` of the account
+  end with the leave. Somebody who left RataHQ and got a linked account since, because a merge
+  joined another person to them, leaves that account from the `departure` session before they
+  close the departure. They cannot unlink it there.
+- `GET /subject/session` names in `step_up_account` the linked account that the last confirmation is
+  for. For the session's own account it is absent.
+- `GET /subject/accounts/{account}/unlink` says what unlinking ends: `permissions_end`, and
+  whether the application's own sign-in opens the account again. `POST` to the same path with its
+  `consequence`, after an `unlink-account` confirmation for the account, unlinks it. It keeps its
+  handle, facts and disputes and goes on by itself: whoever has the application's sign-in can
+  read them. Every permission on it ends, and so does every permission on another account of the
+  person for this application, unless they have another account there. A later link brings none of
+  them back. The application reads the account as `unclaimed`. Changed since the preview:
+  `409 subject-confirmation-required`. While a merge that made the account stands, or
+  while the account itself is held or being left: `409 subject-unlink-refused`. While a leave, a
+  recovery, an account return or a check holds the person themselves, their session is not an
+  ordinary one: `403 subject-session-class-insufficient`.
+- After the service was restored from a copy of before a link, only the person who had linked an
+  account can link it again.
+- A confirmation for a linked account is made with a passkey and names the account when it
+  starts (`account`). It counts for that account and that action only.
 
 Passkeys belong to the person's RataHQ account, so only an ordinary session signed in to RataHQ
 itself has them (any other is `403 subject-session-class-insufficient`). RataHQ accepts ES256
@@ -399,8 +445,8 @@ first.
   sign-in confirms `add-passkey` once. Until that replacement, it also confirms
   `leave`, `link`, `unlink`, `recovery-codes` and `create-grant`.
 - To confirm an action with a passkey:
-  `POST /subject/passkeys/confirmation/start` (`{action}`, and for `link-account` also the
-  `claim_token` of the account) returns `{ceremony, options}`; give
+  `POST /subject/passkeys/confirmation/start` (`{action}`, for `link-account` also the
+  `claim_token` of the account, and for a linked account its `account`) returns `{ceremony, options}`; give
   `options.publicKey` to `navigator.credentials.get()` and send the result to
   `POST /subject/passkeys/confirmation` (`{ceremony, credential}`). This is the step-up for that
   action: the session cookie is rotated, and the step-up is single use and expires after 300 s. A
@@ -453,12 +499,58 @@ records `PasskeysEnded` in identity history when there were keys to end. A code
 does not sign the person in to add a replacement. Completion revives no
 terminal membership, reactivates nothing and resolves no case. Where a compromise quarantined every
 sign-in, completion gives no new one, and an application's invitation never does: invitations are
-only for a first sign-in. Giving a person their account back after two adjudicators have checked
-them is planned and not in this release. History records
+only for a first sign-in. Two adjudicators can give a person their account back, as below. History
+records
 `subject-recovery-codes-enrolled`, `subject-recovery-begun`, `subject-recovery-contested` by
 handle and `identity-recovery-completed` without any canonical id. RataHQ has no delivery
 channel, so the card's "old and new channels receive actionable notice" is not met; notice is
 in-band only.
+
+Return of an account. A person whose RataHQ account has no sign-in that they can use gets it back
+through two adjudicators, a notice, a wait and a new sign-in. **No deployment can finish a return
+yet**: it needs a sign-in to RataHQ itself, which does not exist yet. No application's sign-in or
+invitation can do it.
+
+1. The person signs in with the provider account they want to come back with:
+   `POST /subject/returns/request` (`{application, route}`, public), then the callback with
+   `return=code`, or `return=no-code` where it gave none, whatever the reason: the person tries again
+   with a provider account they never used for RataHQ. It opens no account. For one hour the same browser reads
+   `GET /subject/returns/request-code`. The person gives the `request_code` to each of the two
+   adjudicators themselves. It names a provider account, is valid for seven days and gives no access.
+2. One adjudicator reads `GET /management/identity/persons/{subject}/return` and files
+   `POST /management/identity/return-proposals`. The answer names the open proposal and the open return
+   of the person (`open_proposal_id`, `open_return_id`): there is one at a time, and the refusal of
+   another filing names it too. A second approves with the code the person gave
+   *them* (`409 identity-return-request-code-mismatch`) and, where required, their own check of the
+   person. The approval opens the return and gives no access. The return has the proposal's id.
+   A return that goes on after a stopped one names it in `overrules`. **Its approval also closes every
+   sign-in the person has left**, so that nobody objects with one again. They stay closed when that
+   return is stopped or runs out. No command opens them again; the person then needs a new return.
+   Tell both adjudicators before they decide.
+3. `POST /management/identity/returns/{return_id}/notice` records that an adjudicator makes the
+   notice and answers with its `objection_code`. No other answer, receipt or history event has that
+   code. After the person was told, `…/notice/recorded` begins the wait of 72 hours. Where nobody
+   could be told, the approval itself begins it, and both adjudicators check the person. `GET …/returns/{return_id}` shows the
+   deadlines, who recorded the notice and who was shown the code.
+4. During the wait a sign-in of the person that still works sees `account_return` in
+   `GET /subject/session` and stops the return with `POST /subject/recovery/contest`. Whoever has
+   the notice stops it with `POST /subject/returns/object` (`{objection_code}`, public, limited per
+   client address), and any one adjudicator with `…/stop`. An objection gives nobody access.
+   Until the return ends, the person's own sign-ins can only read. That holds after the 30 days too,
+   until an adjudicator closes the expired return.
+5. After the wait and within 30 days the person signs in with the same provider account once more
+   (`POST /subject/returns/complete`, `return=ok`). Every earlier sign-in, code, passkey and session
+   ends. The person makes new recovery codes and a new passkey; `GET /subject/session` has
+   `account_returned: true` until there are codes.
+6. A leave that was begun before the return waits for the person: `GET /subject/open-leaves`, then
+   `POST /subject/open-leaves/{membership_handle}/decision` (`{decision: finish | cancel}`,
+   `x-csrf-token`, `Idempotency-Key`, a `leave` step-up).
+
+Every refusal of the public calls in 1, 4 and 5 is the same `401 invalid-token`, also for an unknown
+return, an exhausted limit and a failure of the service. History records
+`identity-return-notice-made`, `identity-return-notice-recorded`, `identity-return-stopped` and
+`identity-return-objected` by return id, and `subject-return-completed` and
+`subject-open-leave-decided` by membership handle; none has a canonical person id or a code.
 
 Contribution claims enter through `/contribution/typed-claims` as a platform-neutral flat signal
 wire and complete fifteen-field envelope. `signal_type` is the submitting platform's bounded,

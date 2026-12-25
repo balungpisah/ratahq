@@ -7,7 +7,11 @@ use std::{
     sync::Arc,
 };
 
-use ratahq_identity::{DepartureStage, ListedLeaves, MergeMembershipOutcome, domain::MembershipId};
+use ratahq_engine::SubjectId;
+use ratahq_identity::{
+    AccessClosure, ClosedPerson, DepartureStage, IdentityRegister, ListedLeaves, ListedLink,
+    MergeMembershipOutcome, domain::MembershipId,
+};
 use ratahq_store::Store;
 
 use super::PersistedService;
@@ -16,10 +20,49 @@ use crate::{
     evidence_intake::evidence_refusal,
     evidence_persistence::{EvidencePersistenceError, ReappliedErasure},
     removals::{EarlierMembership, ListedMembership, Removal, RemovalsList, RemovalsSettled},
+    service::RataHqService,
 };
 
 /// Departures applied in one commit.
 const DEPARTURES_PER_COMMIT: usize = 100;
+/// Closings of access that the list has and this copy cannot apply yet: the split that the list
+/// has of a standing merge must be repeated first, or it would close the wrong person's access.
+#[derive(Default)]
+pub(super) struct WaitingClosures {
+    people: Vec<ClosedPerson>,
+    /// The merges that the list says were undone.
+    undone: BTreeSet<String>,
+    list: Option<Arc<RemovalsList>>,
+}
+
+impl WaitingClosures {
+    /// What is due for whoever holds the access now, for each closing that waits for no split
+    /// any more.
+    fn due<'a>(
+        &'a self,
+        register: &'a IdentityRegister,
+    ) -> impl Iterator<Item = ClosedPerson> + 'a {
+        self.people.iter().filter_map(move |person| {
+            let list = self.list.as_ref()?;
+            register.closing_due(person, |merge| self.undone.contains(&list.merge_tag(merge)))
+        })
+    }
+
+    pub(super) fn holders(&self, register: &IdentityRegister) -> BTreeSet<SubjectId> {
+        self.due(register).map(|person| person.subject).collect()
+    }
+
+    /// Close whatever waits for no split any more. What was closed before is left alone.
+    pub(super) fn apply(&self, service: &mut RataHqService, now: u64) -> Result<(), ServiceError> {
+        let closing: Vec<_> = self.due(service.identity()).collect();
+        // Every listed return that was open here was stopped at the start.
+        service.close_listed_access(&closing, &BTreeSet::new(), now)?;
+        Ok(())
+    }
+}
+
+/// People whose access is closed in one commit.
+const PEOPLE_PER_COMMIT: usize = 100;
 
 fn settle_refusal(error: EvidencePersistenceError) -> ServiceError {
     match error {
@@ -134,6 +177,43 @@ impl<S: Store + 'static> PersistedService<S> {
             .filter(|(_, stage)| *stage == DepartureStage::Closed)
             .filter_map(|(row, _)| row.departure_id().map(str::to_owned))
             .collect();
+        // What returns closed. A completed one may have reached disk before its list appends, and
+        // a leave it cancelled must not be applied again.
+        let mut returned_leaves = BTreeSet::new();
+        for subject in self.service.identity().subjects() {
+            for entry in list.closed_access(self.service.identity(), subject) {
+                if let Removal::LeaveCancelled { leave } = entry {
+                    returned_leaves.insert(leave);
+                }
+            }
+        }
+        let mut returns_over = BTreeSet::new();
+        let mut access = BTreeMap::<String, BTreeMap<String, AccessClosure>>::new();
+        for entry in &removals {
+            match entry {
+                Removal::ReturnOver { return_id } => {
+                    returns_over.insert(return_id.clone());
+                }
+                Removal::AccessClosed {
+                    person_check,
+                    closure,
+                    for_good,
+                    recorders,
+                } => {
+                    access.entry(person_check.clone()).or_default().insert(
+                        closure.clone(),
+                        AccessClosure {
+                            for_good: *for_good,
+                            recorders: recorders.clone(),
+                        },
+                    );
+                }
+                Removal::LeaveCancelled { leave } => {
+                    returned_leaves.insert(leave.clone());
+                }
+                _ => {}
+            }
+        }
         for entry in repairs.iter().chain(&removals) {
             if let Removal::Departure {
                 leave,
@@ -173,6 +253,7 @@ impl<S: Store + 'static> PersistedService<S> {
         let cancelled: BTreeSet<_> = cancellations
             .values()
             .flatten()
+            .chain(&returned_leaves)
             .filter(|id| !closed.contains(*id))
             .cloned()
             .collect();
@@ -213,11 +294,12 @@ impl<S: Store + 'static> PersistedService<S> {
         // The furthest stage each listed person reached.
         let mut departures: BTreeMap<MembershipId, DepartureStage> = BTreeMap::new();
         let mut erasures = Vec::new();
-        // Memberships here whose application's own sign-in a link ended.
-        let mut links = BTreeSet::new();
+        // The last link or unlink of each membership here, where this copy lacks it.
+        let mut links = BTreeMap::<MembershipId, ListedLink>::new();
         // The highest listed id that an older copy of the register would give out again.
         let mut reissuable: Option<MembershipId> = None;
         for (index, removal) in removals.into_iter().enumerate() {
+            let line = index as u64 + 1;
             match removal {
                 Removal::Departure {
                     leave,
@@ -284,20 +366,53 @@ impl<S: Store + 'static> PersistedService<S> {
                     }
                     settled.not_present += u64::from(!present);
                 }
-                Removal::Link {
-                    membership,
-                    earlier,
-                } => {
+                link @ (Removal::Link { .. } | Removal::Unlink { .. }) => {
+                    let (what, membership, earlier, turn, linked_by, kept_closed) = match link {
+                        Removal::Link {
+                            membership,
+                            earlier,
+                            turn,
+                            linked_by,
+                        } => {
+                            let by = Some(linked_by);
+                            ("link", membership, earlier, turn, by, BTreeMap::new())
+                        }
+                        Removal::Unlink {
+                            membership,
+                            earlier,
+                            turn,
+                            kept_closed,
+                        } => ("unlink", membership, earlier, turn, None, kept_closed),
+                        _ => continue,
+                    };
+                    // The copy that has this one has what became of the earlier ones too.
+                    let known = self
+                        .service
+                        .identity()
+                        .membership(&listed_id(&membership, index)?)
+                        .is_some_and(|held| held.link_turn() >= turn);
                     let mut present = false;
                     for listed in applicable(&membership, &earlier, &split) {
                         let id = listed_id(listed, index)?;
                         if let Some(held) = self.service.identity().membership(&id) {
                             if !list.is_listed(listed, held) {
-                                return Err(other_person(index, "link"));
+                                return Err(other_person(index, what));
                             }
                             present = true;
-                            if !held.sign_in_ended_by_link() {
-                                links.insert(id.clone());
+                            if !known && held.applied_line() < line {
+                                let last = links.entry(id.clone()).or_insert(ListedLink {
+                                    line,
+                                    turn,
+                                    linked_by: None,
+                                    kept_closed: BTreeMap::new(),
+                                });
+                                last.line = line;
+                                last.turn = last.turn.max(turn);
+                                last.linked_by.clone_from(&linked_by);
+                                for (account, closed) in &kept_closed {
+                                    let kept = last.kept_closed.entry(account.clone());
+                                    kept.or_default().extend(closed.iter().cloned());
+                                }
                             }
                         }
                         if self.service.identity().would_reissue(&id) {
@@ -306,7 +421,10 @@ impl<S: Store + 'static> PersistedService<S> {
                     }
                     settled.not_present += u64::from(!present);
                 }
-                Removal::Split { .. } => {}
+                Removal::Split { .. }
+                | Removal::ReturnOver { .. }
+                | Removal::AccessClosed { .. }
+                | Removal::LeaveCancelled { .. } => {}
                 Removal::Erasure {
                     tenant_id,
                     transition,
@@ -354,7 +472,18 @@ impl<S: Store + 'static> PersistedService<S> {
         //
         // One commit and one check at its end: each part may need another one, which its place
         // in the list says nothing about, before the rows are ones a start accepts.
-        if stale || !pending.is_empty() || !links.is_empty() || reissuable.is_some() {
+        // An unlink may still wait for something that has ended since the last start.
+        let waiting = |owner: &Self| -> BTreeSet<_> {
+            let rows = owner.service.identity().waiting_unlinks();
+            rows.map(|row| row.membership_id.clone()).collect()
+        };
+        let mut unlinks = waiting(self);
+        if stale
+            || !pending.is_empty()
+            || !links.is_empty()
+            || !unlinks.is_empty()
+            || reissuable.is_some()
+        {
             let now = settlement_time()?;
             self.settle(|owner| {
                 for (case, leaves) in &pending {
@@ -363,16 +492,29 @@ impl<S: Store + 'static> PersistedService<S> {
                 if stale {
                     owner.cancel_listed_leaves(&cancelled, now)?;
                 }
-                if !links.is_empty() {
-                    owner.end_listed_links(&links)?;
-                }
+                owner.apply_listed_links(&links)?;
                 if let Some(departed) = &reissuable {
                     owner.retire_membership_id(departed)?;
                 }
                 Ok(())
             })
             .await?;
-            settled.links_applied = links.len() as u64;
+            for (id, last) in links {
+                if last.linked_by.is_some() {
+                    settled.links_applied += 1;
+                } else if self
+                    .service
+                    .identity()
+                    .membership(&id)
+                    .is_some_and(|row| !row.state.is_terminal())
+                {
+                    // The entry also reaches those it took the place of, which ended before.
+                    unlinks.insert(id);
+                }
+            }
+            let waits = waiting(self);
+            settled.unlinks_waiting = waits.len() as u64;
+            settled.unlinks_applied = unlinks.difference(&waits).count() as u64;
         }
         // Apart from those, in parts that a commit can hold: a departure only ends sign-ins, so
         // every part of them leaves rows that a start accepts.
@@ -397,6 +539,54 @@ impl<S: Store + 'static> PersistedService<S> {
             })
             .await?;
             settled.departures_applied += batch.len() as u64;
+        }
+
+        // Only now: a leave that is open or cancelled again must not bring a sign-in back.
+        let open_and_over = |owner: &Self| {
+            returns_over
+                .iter()
+                .filter(|id| owner.service.identity().open_return_by_id(id).is_some())
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        settled.returns_stopped = open_and_over(self).len() as u64;
+        // By whoever holds the access in this copy.
+        let mut closing = BTreeMap::<SubjectId, BTreeMap<_, _>>::new();
+        let mut waiting = Vec::new();
+        if !access.is_empty() {
+            let register = self.service.identity();
+            for subject in register.subjects() {
+                let Some(entries) = access.remove(&list.closed_person_check(subject)) else {
+                    continue;
+                };
+                let listed = ClosedPerson {
+                    subject: subject.clone(),
+                    closures: entries,
+                };
+                match register.closing_due(&listed, |merge| split.contains(&list.merge_tag(merge)))
+                {
+                    Some(due) if due.closures.is_empty() => {}
+                    Some(due) => closing.entry(due.subject).or_default().extend(due.closures),
+                    None => waiting.push(listed),
+                }
+            }
+            settled.not_present += access.len() as u64;
+        }
+        let closing: Vec<_> = closing
+            .into_iter()
+            .map(|(subject, closures)| ClosedPerson { subject, closures })
+            .collect();
+        for batch in closing.chunks(PEOPLE_PER_COMMIT) {
+            let now = settlement_time()?;
+            settled.access_closed += self
+                .settle(|owner| owner.close_listed_access(batch, &returns_over, now))
+                .await?;
+        }
+        let stopping = open_and_over(self);
+        if !stopping.is_empty() {
+            let now = settlement_time()?;
+            self.settle(|owner| owner.stop_listed_returns(&stopping, now))
+                .await?;
         }
 
         for (tenant, erasure) in erasures {
@@ -438,7 +628,14 @@ impl<S: Store + 'static> PersistedService<S> {
         for departure in departures {
             list.append(departure?).await?;
         }
-        // What was only applied again here is already listed under the link itself.
+        let closed: Vec<_> = register
+            .subjects()
+            .flat_map(|subject| list.closed_access(register, subject))
+            .collect();
+        for entry in closed {
+            list.append(entry).await?;
+        }
+        // What was only applied again here is already listed under the link or unlink itself.
         let linked: Vec<_> = self
             .service
             .identity()
@@ -471,15 +668,33 @@ impl<S: Store + 'static> PersistedService<S> {
 
         self.evidence.list_removals(Arc::clone(&list));
         self.health.watch_removals(Arc::clone(&list));
+        self.waiting_closures = Arc::new(WaitingClosures {
+            people: waiting,
+            undone: split,
+            list: Some(Arc::clone(&list)),
+        });
         self.removals = Some(list);
         self.service.core.split_departures = Some(split_departures);
+        self.service.core.returns_over = Some(Arc::new(returns_over));
         self.publish_read_authority();
         Ok(settled)
     }
 }
 
 impl<S: Store> PersistedService<S> {
-    /// List the link just committed for `membership`, like [`Self::list_departure`].
+    /// List what was just committed about this person's returns and closed access. Like
+    /// [`Self::list_departure`], and what is listed already stays as it is.
+    pub(crate) async fn list_closed_access(&self, subject: &SubjectId) -> Result<(), ServiceError> {
+        let Some(list) = &self.removals else {
+            return Ok(());
+        };
+        for entry in list.closed_access(self.service.identity(), subject) {
+            list.append(entry).await?;
+        }
+        Ok(())
+    }
+
+    /// List the link or unlink just committed for `membership`, like [`Self::list_departure`].
     pub(crate) async fn list_link(&self, membership: &MembershipId) -> Result<(), ServiceError> {
         let register = self.service.identity();
         if let Some(list) = &self.removals

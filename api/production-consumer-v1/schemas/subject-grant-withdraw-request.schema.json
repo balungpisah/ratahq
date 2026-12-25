@@ -13,6 +13,14 @@
       "minimum": 0,
       "maximum": 18446744073709551615,
       "description": "The consent_revision last read from GET /subject/grants; a stale value is refused with 409 owner-presentation-revision."
+    },
+    "account": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "maxLength": 64,
+      "description": "The membership handle of one of the person's accounts, from a RataHQ sign-in. Absent: the account the session signed in to."
     }
   }
 }

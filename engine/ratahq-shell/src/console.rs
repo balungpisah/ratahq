@@ -285,6 +285,12 @@ pub struct ProcessMetrics {
     pub provider_key_routes_failing: Option<u64>,
     pub provider_key_routes_expired: Option<u64>,
     pub startup_splits_pending: Option<u64>,
+    /// Returns of an account by state.
+    pub returns: BTreeMap<String, u64>,
+    pub returns_overruling_new: Option<u64>,
+    /// How long the return that waits longest for its notice has done so.
+    pub return_notice_due_age_seconds: Option<f64>,
+    pub return_objections_refused: u64,
 }
 
 impl ProcessMetrics {
@@ -1304,6 +1310,28 @@ pub fn process_metrics(samples: &[MetricSample]) -> Option<ProcessMetrics> {
                 known = true;
                 metrics.startup_splits_pending = Some(count(sample.value));
             }
+            metrics::IDENTITY_RETURNS => {
+                known = true;
+                if let Some(state) = sample.label("state") {
+                    metrics
+                        .returns
+                        .insert(state.to_owned(), count(sample.value));
+                }
+            }
+            metrics::IDENTITY_RETURNS_OVERRULING_NEW => {
+                known = true;
+                metrics.returns_overruling_new = Some(count(sample.value));
+            }
+            metrics::IDENTITY_RETURN_NOTICE_DUE_AGE_SECONDS => {
+                known = true;
+                metrics.return_notice_due_age_seconds = Some(sample.value);
+            }
+            metrics::IDENTITY_RETURN_OBJECTIONS_REFUSED_TOTAL => {
+                known = true;
+                metrics.return_objections_refused = metrics
+                    .return_objections_refused
+                    .saturating_add(count(sample.value));
+            }
             _ => {}
         }
     }
@@ -1365,6 +1393,8 @@ enum CounterSelector {
     StoreSsiRetries,
     /// `ratahq_subject_rate_limited_total`.
     SubjectRateLimited,
+    /// `ratahq_identity_return_objections_refused_total`.
+    ReturnObjectionsRefused,
 }
 
 impl CounterSelector {
@@ -1391,6 +1421,7 @@ impl CounterSelector {
             Self::TrustOpinionAbstained => metrics.trust_opinion_abstained,
             Self::StoreSsiRetries => metrics.store_ssi_retries,
             Self::SubjectRateLimited => metrics.subject_rate_limited,
+            Self::ReturnObjectionsRefused => metrics.return_objections_refused,
         }
     }
 }
@@ -1410,6 +1441,12 @@ enum Eval {
     ProviderKeysExpired,
     /// `ratahq_startup_splits_pending > 0`
     ListedSplitPending,
+    /// `ratahq_identity_returns{state="<state>"} > 0`
+    Returns(&'static str),
+    /// `ratahq_identity_returns_overruling_new > 0`
+    ReturnsOverruling,
+    /// `ratahq_identity_return_notice_due_age_seconds > <seconds>`
+    ReturnNoticeDue(u32),
     /// `ratahq_access_remaining_seconds > above <= limit`, for any role
     AccessRemaining {
         above: Option<u32>,
@@ -1450,6 +1487,7 @@ pub struct Rule {
 
 const RUNBOOK_STEADY: &str = "operations/production-consumer-v1.md#steady-state-operation";
 const RUNBOOK_REMOVALS: &str = "operations/production-consumer-v1.md#the-removals-list";
+const RUNBOOK_RETURN: &str = "operations/production-consumer-v1.md#return-of-an-account";
 const RUNBOOK_DATABASE: &str =
     "operations/production-consumer-v1.md#database-preparation-and-least-privilege";
 const RUNBOOK_INCIDENT: &str =
@@ -1753,6 +1791,42 @@ pub static RULES: &[Rule] = &[
         for_duration: Duration::from_secs(60),
         eval: Eval::ListedSplitPending,
     },
+    Rule {
+        id: "RataHQReturnNoticeDue",
+        severity: "warn",
+        summary: "An approved return of an account waits for its notice",
+        runbook: Some(RUNBOOK_RETURN),
+        for_duration: Duration::ZERO,
+        eval: Eval::ReturnNoticeDue(86_400),
+    },
+    Rule {
+        id: "RataHQReturnExpired",
+        severity: "warn",
+        summary: "A return of an account ran out of time",
+        runbook: Some(RUNBOOK_RETURN),
+        for_duration: Duration::from_secs(60),
+        eval: Eval::Returns("expired"),
+    },
+    Rule {
+        id: "RataHQReturnOverrulesObjection",
+        severity: "page",
+        summary: "A return of an account goes on after an objection",
+        runbook: Some(RUNBOOK_RETURN),
+        for_duration: Duration::ZERO,
+        eval: Eval::ReturnsOverruling,
+    },
+    Rule {
+        id: "RataHQReturnObjectionCodesRefused",
+        severity: "warn",
+        summary: "Many wrong objection codes were presented",
+        runbook: Some(RUNBOOK_RETURN),
+        for_duration: Duration::ZERO,
+        eval: Eval::Rate {
+            selector: CounterSelector::ReturnObjectionsRefused,
+            window: WINDOW_15M,
+            per_second: 0.02,
+        },
+    },
 ];
 
 fn firing(condition: bool) -> &'static str {
@@ -1785,6 +1859,15 @@ pub fn evaluate_alerts(
                 Eval::ListedSplitPending => metrics
                     .and_then(|m| m.startup_splits_pending)
                     .map_or("unknown", |splits| firing(splits > 0)),
+                Eval::Returns(state) => metrics
+                    .and_then(|m| m.returns.get(state))
+                    .map_or("unknown", |returns| firing(*returns > 0)),
+                Eval::ReturnsOverruling => metrics
+                    .and_then(|m| m.returns_overruling_new)
+                    .map_or("unknown", |returns| firing(returns > 0)),
+                Eval::ReturnNoticeDue(limit) => metrics
+                    .and_then(|m| m.return_notice_due_age_seconds)
+                    .map_or("unknown", |age| firing(age > f64::from(limit))),
                 Eval::AccessRemaining { above, limit } => metrics
                     .map(|m| &m.access_remaining_seconds)
                     .filter(|roles| !roles.is_empty())
@@ -1848,6 +1931,11 @@ ratahq_clock_steps_total{direction="forward"} 2
 ratahq_provider_key_routes{state="failing"} 1
 ratahq_provider_key_routes{state="expired"} 0
 ratahq_startup_splits_pending 1
+ratahq_identity_returns{state="notice-due"} 1
+ratahq_identity_returns{state="expired"} 0
+ratahq_identity_returns_overruling_new 1
+ratahq_identity_return_notice_due_age_seconds 86401
+ratahq_identity_return_objections_refused_total 7
 ratahq_http_requests_total{route="/api/v1/token",method="POST",status="200"} 3
 ratahq_http_requests_total{route="/api/v1/contribution/typed-claims",method="POST",status="200"} 40
 ratahq_http_problems_total{code="invalid-client"} 1
@@ -1905,6 +1993,7 @@ ratahq_http_request_duration_seconds_count{route="/slow"} 10
         assert_eq!(metrics.component("accepting"), Some(true));
         assert_eq!(metrics.clock_steps_forward, Some(2));
         assert_eq!(metrics.clock_steps_backward, Some(0));
+        assert_eq!(metrics.return_objections_refused, 7);
         assert!(metrics.requests.iter().any(|r| r.count == 40));
         assert!(metrics.problems.iter().any(|p| p.code == "claim-conflict"));
         let r = metrics.latency.iter().find(|l| l.route == "/r").unwrap();
@@ -1972,6 +2061,9 @@ ratahq_http_request_duration_seconds_count{route="/slow"} 10
         assert_eq!(states["RataHQSignInProviderKeyRefreshFailing"], "firing");
         assert_eq!(states["RataHQSignInProviderKeysExpired"], "ok");
         assert_eq!(states["RataHQListedSplitPending"], "firing");
+        assert_eq!(states["RataHQReturnNoticeDue"], "firing");
+        assert_eq!(states["RataHQReturnExpired"], "ok");
+        assert_eq!(states["RataHQReturnOverrulesObjection"], "firing");
         assert_eq!(states["ShellEdgeNotReady"], "ok");
         assert_eq!(
             states["RataHQServerErrors"], "unknown",
@@ -1992,6 +2084,8 @@ ratahq_http_request_duration_seconds_count{route="/slow"} 10
         assert_eq!(down["RataHQDatabaseUnhealthy"], "unknown");
         assert_eq!(down["RataHQRestarted"], "unknown");
         assert_eq!(down["RataHQSignInProviderKeyRefreshFailing"], "unknown");
+        assert_eq!(down["RataHQReturnExpired"], "unknown");
+        assert_eq!(down["RataHQReturnOverrulesObjection"], "unknown");
         assert_eq!(down["ShellEdgeNotReady"], "firing");
     }
 
@@ -2110,6 +2204,9 @@ ratahq_http_request_duration_seconds_count{route="/slow"} 10
             }
             CounterSelector::StoreSsiRetries => "ratahq_store_ssi_retries_total".to_owned(),
             CounterSelector::SubjectRateLimited => "ratahq_subject_rate_limited_total".to_owned(),
+            CounterSelector::ReturnObjectionsRefused => {
+                "ratahq_identity_return_objections_refused_total".to_owned()
+            }
         }
     }
 
@@ -2133,6 +2230,11 @@ ratahq_http_request_duration_seconds_count{route="/slow"} 10
                 "ratahq_provider_key_routes{state=\"expired\"} > 0".to_owned()
             }
             Eval::ListedSplitPending => "ratahq_startup_splits_pending > 0".to_owned(),
+            Eval::Returns(state) => format!("ratahq_identity_returns{{state=\"{state}\"}} > 0"),
+            Eval::ReturnsOverruling => "ratahq_identity_returns_overruling_new > 0".to_owned(),
+            Eval::ReturnNoticeDue(limit) => {
+                format!("ratahq_identity_return_notice_due_age_seconds > {limit}")
+            }
             Eval::Increase { selector, window } => format!(
                 "increase({}[{}]) > 0",
                 promql_selector(selector),

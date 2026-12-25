@@ -67,6 +67,9 @@ pub(crate) struct OwnerPresentationGrantQuery<'a> {
     /// resolves to at call time. A grant whose stored binding differs does not match.
     pub(crate) membership_epoch: u64,
     pub(crate) binding_epoch: u64,
+    /// A grant made at or before this time does not match. Set where its recipient reads through
+    /// an account that the person linked then: nothing is permitted in advance of a link.
+    pub(crate) made_after: Option<u64>,
 }
 
 /// The owner-grant state.
@@ -268,6 +271,33 @@ impl OwnerGrantAuthority {
                 expected_consent_revision,
             )
         })
+    }
+
+    /// Withdraw every grant on one membership that `ends` names. The consent revision advances for
+    /// each, so an earlier request brings none of them back.
+    pub(crate) fn withdraw_membership_grants(
+        &mut self,
+        tenant_id: &str,
+        application_id: &str,
+        subject: &str,
+        ends: impl Fn(&StoredOwnerPresentationGrant) -> bool,
+    ) -> Result<(), ClientAuthError> {
+        let ending: Vec<_> = self
+            .membership_grants(tenant_id, application_id, subject)
+            .filter(|grant| ends(grant))
+            .map(|grant| grant.grant_id.clone())
+            .collect();
+        for grant_id in ending {
+            let revision = self.owner_grant_consent_revision(tenant_id, application_id, subject);
+            self.withdraw_owner_presentation_grant(
+                tenant_id,
+                application_id,
+                &grant_id,
+                subject,
+                revision,
+            )?;
+        }
+        Ok(())
     }
 
     fn withdraw_owner_presentation_grant_now(
@@ -521,6 +551,9 @@ impl OwnerGrantAuthority {
                 && grant.period_end >= query.period.1
                 && grant.identity.membership_epoch == query.membership_epoch
                 && grant.identity.binding_epoch == query.binding_epoch
+                && query
+                    .made_after
+                    .is_none_or(|linked| grant.registered_at_unix_seconds > linked)
         })
     }
 
@@ -695,6 +728,14 @@ mod owner_grant_isolation_tests {
     /// queried one, and the epochs must equal the binding — so only the scope and
     /// membership instance that registered the grant can satisfy it.
     fn matches(authority: &OwnerGrantAuthority, grant: &StoredOwnerPresentationGrant) -> bool {
+        matches_after(authority, grant, None)
+    }
+
+    fn matches_after(
+        authority: &OwnerGrantAuthority,
+        grant: &StoredOwnerPresentationGrant,
+        made_after: Option<u64>,
+    ) -> bool {
         authority.matches_owner_presentation_grant(OwnerPresentationGrantQuery {
             tenant_id: &grant.tenant_id,
             application_id: &grant.application_id,
@@ -705,7 +746,21 @@ mod owner_grant_isolation_tests {
             period: (grant.period_start, grant.period_end),
             membership_epoch: grant.identity.membership_epoch,
             binding_epoch: grant.identity.binding_epoch,
+            made_after,
         })
+    }
+
+    /// Whoever permits a product to read before they link their account there has permitted
+    /// nothing.
+    #[test]
+    fn a_grant_from_before_a_link_does_not_match() {
+        let mut authority = OwnerGrantAuthority::default();
+        let made = grant("application-a", "grant-made-in-advance-01", "application-b");
+        authority
+            .insert_owner_presentation_grant(made.clone(), 0)
+            .unwrap();
+        assert!(matches_after(&authority, &made, Some(99)));
+        assert!(!matches_after(&authority, &made, Some(100)));
     }
 
     #[test]

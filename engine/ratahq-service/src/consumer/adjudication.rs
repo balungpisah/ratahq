@@ -13,7 +13,8 @@
 use ratahq_contract::case_embeds_subject;
 use ratahq_engine::{OperatorPrincipal, SubjectId};
 use ratahq_identity::{
-    DuplicateRiskDecision, IdentityError, PersonRecord, UncertaintyState, domain::ResolutionCaseId,
+    DuplicateRiskDecision, IdentityError, PersonRecord, ReturnRefusal, UncertaintyState,
+    domain::ResolutionCaseId,
 };
 use serde::{Deserialize, Serialize};
 
@@ -242,6 +243,10 @@ impl IdentityPersonState {
     }
 }
 
+/// The adjudicator did not get a request code from the person that fits: a wrong one, one that
+/// has expired, or not the one the other adjudicator got.
+pub(crate) const RETURN_REQUEST_CODE_MISMATCH: &str = "identity-return-request-code-mismatch";
+
 /// The public problem code for an identity refusal, if it has one. Unlisted identity errors
 /// stay the opaque `request-refused`.
 pub fn identity_problem_code(error: &IdentityError) -> Option<&'static str> {
@@ -266,6 +271,19 @@ pub fn identity_problem_code(error: &IdentityError) -> Option<&'static str> {
         | IdentityError::SplitAssignmentIncomplete { .. }
         | IdentityError::SplitAssignmentForeign { .. }
         | IdentityError::ClaimLaunderingRefused { .. } => Some("identity-transition-refused"),
+        IdentityError::ReturnRefused { refusal } => Some(match refusal {
+            ReturnRefusal::NotEligible | ReturnRefusal::SignInWorks => {
+                "identity-return-not-eligible"
+            }
+            ReturnRefusal::RequestMismatch => RETURN_REQUEST_CODE_MISMATCH,
+            ReturnRefusal::Cooldown => "identity-return-cooldown",
+            ReturnRefusal::NotOpen => "identity-return-closed",
+            ReturnRefusal::Expired => "identity-return-expired",
+            ReturnRefusal::NoticeNotMade | ReturnRefusal::NoticeDue => {
+                "identity-return-notice-required"
+            }
+            _ => "identity-transition-refused",
+        }),
         _ => None,
     }
 }
@@ -292,14 +310,13 @@ pub(crate) fn identity_refusal(error: IdentityError) -> ServiceError {
     match identity_problem_code(&error) {
         Some(code) => ServiceError::ConsumerRefused {
             code,
-            // Only adjudicators, who named these people themselves, can cause either.
-            detail: if matches!(
-                error,
-                IdentityError::SplitDepartureUndecided | IdentityError::PersonStandsNoMore { .. }
-            ) {
-                error.to_string()
-            } else {
-                identity_refusal_detail(code).to_owned()
+            detail: match error {
+                // Only adjudicators, who named these people themselves, can cause either.
+                IdentityError::SplitDepartureUndecided
+                | IdentityError::PersonStandsNoMore { .. } => error.to_string(),
+                // Fixed texts, each of which names what an adjudicator can do about it.
+                IdentityError::ReturnRefused { refusal } => refusal.to_string(),
+                _ => identity_refusal_detail(code).to_owned(),
             },
         },
         None => ServiceError::Identity(error),

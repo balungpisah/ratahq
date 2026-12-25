@@ -620,6 +620,38 @@ pub fn build_router(state: ShellState) -> axum::Router {
             post(crate::identity::decide_split),
         )
         .route(
+            "/identity/persons/{subject}/return",
+            get(crate::identity::return_candidate),
+        )
+        .route(
+            "/identity/return-proposals",
+            post(crate::identity::propose_return),
+        )
+        .route(
+            "/identity/return-proposals/{proposal_id}",
+            get(crate::identity::return_proposal),
+        )
+        .route(
+            "/identity/return-proposals/{proposal_id}/{decision}",
+            post(crate::identity::decide_return_proposal),
+        )
+        .route(
+            "/identity/returns/{return_id}",
+            get(crate::identity::account_return),
+        )
+        .route(
+            "/identity/returns/{return_id}/notice",
+            post(crate::identity::make_return_notice),
+        )
+        .route(
+            "/identity/returns/{return_id}/notice/recorded",
+            post(crate::identity::record_return_notice),
+        )
+        .route(
+            "/identity/returns/{return_id}/stop",
+            post(crate::identity::stop_return),
+        )
+        .route(
             "/trust-advisor/simulate",
             post(operator::trust_advisor_simulate),
         )

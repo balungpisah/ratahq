@@ -244,6 +244,20 @@ impl ReadCore {
         })
     }
 
+    /// A route through which an account can be returned: a RataHQ-level one.
+    pub(crate) fn return_login_route(
+        &self,
+        application: &str,
+        route: &str,
+    ) -> Result<SubjectLoginRoute, ServiceError> {
+        let (application_id, route_id) = parse_route_coordinates(application, route)?;
+        self.identity()
+            .provider_route(&application_id, &route_id)
+            .filter(|found| found.is_ratahq_core())
+            .ok_or_else(subject_refused)?;
+        self.subject_login_route(application, route)
+    }
+
     pub(crate) fn prepare_redeem_invitation(
         &self,
         command: RedeemInvitationCommand,

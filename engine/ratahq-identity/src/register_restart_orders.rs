@@ -3,10 +3,17 @@
 //! `ratahq-service` does (`persistence/removals.rs`).
 
 use super::*;
-use crate::DepartureStage;
+use crate::{
+    ClosedPerson, DepartureStage,
+    account_return::AccessClosure,
+    membership::{Linker, ListedLink, SignInChecks},
+};
 
 /// A membership that was one of another before a merge, and the merges on the way.
 type Origin = (MembershipId, BTreeSet<ResolutionCaseId>);
+
+/// Whom an entry names for each membership in it. The service writes keyed values of them.
+type People = BTreeMap<MembershipId, BTreeSet<SubjectId>>;
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct Left {
@@ -17,6 +24,98 @@ struct Left {
     notified: bool,
     earlier: Vec<Origin>,
     after_splits: BTreeSet<ResolutionCaseId>,
+    people: People,
+}
+
+/// One link, or one unlink where nobody is named who linked it.
+#[derive(Clone, Debug)]
+struct Turn {
+    membership: MembershipId,
+    turn: u64,
+    linked_by: Option<Linker>,
+    kept_closed: SignInChecks,
+    earlier: Vec<Origin>,
+    people: People,
+}
+
+/// What a start repeated of the links and unlinks that the copy lacked.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Repeated {
+    pub(super) links: usize,
+    pub(super) unlinks: usize,
+    /// Whether it closed any access or stopped a return.
+    pub(super) closed: bool,
+}
+
+/// What the list says about returns and closed access.
+#[derive(Clone, Default)]
+pub(super) struct Closings {
+    closed: BTreeMap<SubjectId, BTreeMap<String, AccessClosure>>,
+    pub(super) over: BTreeSet<ReturnId>,
+    /// The leaves that returns cancelled.
+    leaves: BTreeSet<String>,
+    undone: BTreeSet<String>,
+}
+
+impl Closings {
+    fn follow(&mut self, register: &IdentityRegister) {
+        for closed in register.all_closed() {
+            let known = self.closed.entry(closed.subject).or_default();
+            known.extend(closed.closures);
+        }
+        self.over.extend(register.all_returns_over());
+        self.leaves.extend(
+            register
+                .persons
+                .sorted_iter()
+                .filter_map(|(_, person)| person.closed_access())
+                .flat_map(|closed| closed.cancelled_leaves().keys().cloned()),
+        );
+        self.undone.extend(
+            register
+                .repaired_merges()
+                .map(|merge| merge.merge_id.clone()),
+        );
+    }
+
+    /// What `register` does not know, by whoever holds the access there.
+    pub(super) fn open_in(&self, register: &IdentityRegister) -> Vec<ClosedPerson> {
+        let mut open = BTreeMap::<SubjectId, BTreeMap<_, _>>::new();
+        for (subject, closures) in &self.closed {
+            let listed = ClosedPerson {
+                subject: subject.clone(),
+                closures: closures.clone(),
+            };
+            if let Some(due) =
+                register.closing_due(&listed, |merge| self.undone.contains(&merge.merge_id))
+                && !due.closures.is_empty()
+            {
+                open.entry(due.subject).or_default().extend(due.closures);
+            }
+        }
+        open.into_iter()
+            .map(|(subject, closures)| ClosedPerson { subject, closures })
+            .collect()
+    }
+
+    /// Whether anything had to change.
+    pub(super) fn settle(
+        &self,
+        register: &mut IdentityRegister,
+        now: u64,
+    ) -> Result<bool, IdentityError> {
+        let mut changed = false;
+        for closed in self.open_in(register) {
+            assert!(register.close_listed_access(&policy(), &closed, &self.over, now)?);
+            register.check_start_rules()?;
+            changed = true;
+        }
+        for id in &self.over {
+            changed |= register.stop_listed_return(&policy(), id, now)?;
+            register.check_start_rules()?;
+        }
+        Ok(changed)
+    }
 }
 
 /// What the removals list says. Entries are only ever added.
@@ -25,7 +124,9 @@ pub(super) struct Listed {
     /// By merge, the leaves its split cancelled, and those it kept.
     splits: BTreeMap<ResolutionCaseId, (BTreeSet<String>, BTreeSet<String>)>,
     departures: BTreeSet<Left>,
-    links: BTreeSet<(MembershipId, Vec<Origin>)>,
+    /// In the order in which they were listed.
+    links: Vec<Turn>,
+    pub(super) closings: Closings,
 }
 
 fn earlier(register: &IdentityRegister, membership: &MembershipId) -> Vec<Origin> {
@@ -39,9 +140,28 @@ fn earlier(register: &IdentityRegister, membership: &MembershipId) -> Vec<Origin
         .collect()
 }
 
+fn people(register: &IdentityRegister, membership: &MembershipId, earlier: &[Origin]) -> People {
+    std::iter::once(membership)
+        .chain(earlier.iter().map(|(id, _)| id))
+        .filter_map(|id| register.membership(id))
+        .map(|row| (row.membership_id.clone(), row.subjects().cloned().collect()))
+        .collect()
+}
+
+/// The service refuses to start where a row and its entry have nobody in common.
+fn names_same_person(copy: &IdentityRegister, id: &MembershipId, people: &People) {
+    let row = copy.membership(id).unwrap();
+    assert!(
+        row.subjects().any(|who| people[id].contains(who)),
+        "{id:?} is another person's in the list: {people:?}, here {:?}",
+        row.subjects().collect::<Vec<_>>()
+    );
+}
+
 impl Listed {
     /// List what `register` ended and the list lacks, as right after a commit.
     pub(super) fn follow(&mut self, register: &IdentityRegister) {
+        self.closings.follow(register);
         for (case, merge) in register.merges.sorted_iter() {
             if merge.split_repaired_by.is_some() || merge.added_access_ended {
                 let (cancelled, kept) = self.splits.entry(case.clone()).or_default();
@@ -51,19 +171,45 @@ impl Listed {
         }
         for (row, stage) in register.departures() {
             let after = register.splits_clear_of(row, &BTreeMap::new());
+            let leave = row.departure_id().unwrap().to_owned();
+            let earlier = earlier(register, &row.membership_id);
+            // The entry of a leave is written once and keeps whom it named then.
+            let written = self.departures.iter().find(|left| {
+                (&left.leave, left.stage, &left.membership) == (&leave, stage, &row.membership_id)
+            });
+            let mut people = people(register, &row.membership_id, &earlier);
+            if let Some(written) = written {
+                people.extend(written.people.clone());
+            }
             self.departures.insert(Left {
-                leave: row.departure_id().unwrap().to_owned(),
+                leave,
                 stage,
                 membership: row.membership_id.clone(),
                 starter: row.departure_starter().cloned(),
                 notified: row.departure_notified(),
-                earlier: earlier(register, &row.membership_id),
+                earlier,
+                people,
                 after_splits: after.into_iter().map(|merge| merge.case.clone()).collect(),
             });
         }
         for row in register.linked_memberships() {
             let id = &row.membership_id;
-            self.links.insert((id.clone(), earlier(register, id)));
+            let turn = row.link_turn();
+            if !self
+                .links
+                .iter()
+                .any(|known| &known.membership == id && known.turn == turn)
+            {
+                let earlier = earlier(register, id);
+                self.links.push(Turn {
+                    people: people(register, id, &earlier),
+                    membership: id.clone(),
+                    turn,
+                    linked_by: (!row.unlinked_by_person()).then(|| register.linker_of(row)),
+                    kept_closed: row.kept_closed().clone(),
+                    earlier,
+                });
+            }
         }
     }
 
@@ -80,12 +226,24 @@ impl Listed {
         std::iter::once(membership).chain(own).collect()
     }
 
-    /// Start `copy` with this list at `now`. Answers how many links it applied.
+    /// Start `copy` with this list at `now`. Answers what it repeated.
     pub(super) fn start(
         &self,
         copy: &IdentityRegister,
         now: u64,
-    ) -> Result<(IdentityRegister, usize), IdentityError> {
+    ) -> Result<(IdentityRegister, Repeated), IdentityError> {
+        let (mut copy, mut repeated) = self.start_open(copy, now)?;
+        // Only now: a leave that is open or cancelled again must not bring a sign-in back.
+        repeated.closed = self.closings.settle(&mut copy, now)?;
+        Ok((load_rows(&copy, stored_rows(&copy))?, repeated))
+    }
+
+    /// As [`Self::start`], up to what the list says about returns and closed access.
+    pub(super) fn start_open(
+        &self,
+        copy: &IdentityRegister,
+        now: u64,
+    ) -> Result<(IdentityRegister, Repeated), IdentityError> {
         let mut copy = rows_roundtrip(copy);
         let own_closed = copy
             .departures()
@@ -101,6 +259,7 @@ impl Listed {
             .splits
             .values()
             .flat_map(|(cancelled, _)| cancelled)
+            .chain(&self.closings.leaves)
             .filter(|leave| !closed.contains(*leave))
             .cloned()
             .collect();
@@ -117,6 +276,7 @@ impl Listed {
             }
             for id in self.applicable(&left.membership, &left.earlier) {
                 if copy.membership(id).is_some() {
+                    names_same_person(&copy, id, &left.people);
                     let known = departures.entry(id.clone()).or_insert((left.stage, left));
                     if left.stage > known.0 {
                         *known = (left.stage, left);
@@ -124,16 +284,34 @@ impl Listed {
                 }
             }
         }
-        let links: BTreeSet<_> = self
-            .links
-            .iter()
-            .flat_map(|(id, earlier)| self.applicable(id, earlier))
-            .filter(|id| {
-                copy.membership(id)
-                    .is_some_and(|held| !held.sign_in_ended_by_link())
-            })
-            .cloned()
-            .collect();
+        let mut links = BTreeMap::new();
+        for (at, entry) in self.links.iter().enumerate() {
+            let line = at as u64 + 1;
+            let known = copy
+                .membership(&entry.membership)
+                .is_some_and(|held| held.link_turn() >= entry.turn);
+            for id in self.applicable(&entry.membership, &entry.earlier) {
+                if copy.membership(id).is_some() {
+                    names_same_person(&copy, id, &entry.people);
+                    if known {
+                        continue;
+                    }
+                    let earlier: Option<ListedLink> = links.remove(id);
+                    let before = earlier.as_ref().map_or(0, |last| last.turn);
+                    let mut kept_closed = earlier.map_or_else(BTreeMap::new, |e| e.kept_closed);
+                    for (account, closed) in entry.kept_closed.clone() {
+                        kept_closed.entry(account).or_default().extend(closed);
+                    }
+                    let last = ListedLink {
+                        line,
+                        turn: entry.turn.max(before),
+                        linked_by: entry.linked_by.clone(),
+                        kept_closed,
+                    };
+                    links.insert(id.clone(), last);
+                }
+            }
+        }
 
         let pending: Vec<_> = copy
             .standing_merges()
@@ -163,7 +341,7 @@ impl Listed {
             copy.settle_listed_split(&policy(), case, now, &BTreeMap::new(), leaves)?;
         }
         copy.cancel_listed_leaves(&policy(), &cancelled, now)?;
-        copy.end_listed_links(&policy(), &links)?;
+        copy.apply_listed_links(&policy(), &links)?;
         copy.check_start_rules()?;
 
         // The service commits these in parts, so each one alone leaves rows that load.
@@ -181,12 +359,24 @@ impl Listed {
             }
         }
         let loaded = load_rows(&copy, stored_rows(&copy))?;
-        for id in &links {
+        let mut repeated = Repeated::default();
+        for (id, last) in &links {
             let row = loaded.membership(id).unwrap();
             let works =
                 |row: &BindingRecord| row.state == BindingState::Active && !is_account_name(row);
-            assert!(row.sign_in_ended_by_link() && !loaded.provider_bindings_of(id).any(works));
+            // An unlink that has to wait for a repeated split leaves nobody a way in.
+            let closed = row.sign_in_ended_by_link() && !loaded.provider_bindings_of(id).any(works);
+            if last.linked_by.is_some() {
+                repeated.links += 1;
+                assert!(closed, "{id:?} is linked and its product still opens it");
+            } else {
+                repeated.unlinks += 1;
+                assert!(
+                    row.claimed.is_none() || row.link.unlink_listed,
+                    "{id:?} was unlinked and is linked again"
+                );
+            }
         }
-        Ok((loaded, links.len()))
+        Ok((loaded, repeated))
     }
 }

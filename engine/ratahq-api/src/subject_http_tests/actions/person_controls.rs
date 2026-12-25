@@ -13,7 +13,7 @@ use super::{
 };
 use crate::test_support::{base64url, signing_key};
 
-async fn enrol(world: &World, account: &str, key: &str) -> Value {
+pub(super) async fn enrol(world: &World, account: &str, key: &str) -> Value {
     let (status, _, body) = send(
         &world.app,
         command_request(
@@ -28,7 +28,11 @@ async fn enrol(world: &World, account: &str, key: &str) -> Value {
     body["result"].clone()
 }
 
-async fn claim_link(world: &World, handle: &str, key: &str) -> (StatusCode, HeaderMap, Value) {
+pub(super) async fn claim_link(
+    world: &World,
+    handle: &str,
+    key: &str,
+) -> (StatusCode, HeaderMap, Value) {
     let mut link = request(
         "POST",
         &format!("/api/v1/memberships/{handle}/claim-links"),
@@ -41,7 +45,7 @@ async fn claim_link(world: &World, handle: &str, key: &str) -> (StatusCode, Head
 }
 
 /// Make the test provider a RataHQ sign-in route of `application`.
-async fn claim_token(world: &World, handle: &str, key: &str) -> Value {
+pub(super) async fn claim_token(world: &World, handle: &str, key: &str) -> Value {
     let (status, _, issued) = claim_link(world, handle, key).await;
     assert_eq!(status, StatusCode::OK, "{issued}");
     issued["result"]["claim_token"].clone()
@@ -83,23 +87,30 @@ async fn register_core_route(world: &World, application: &str) {
         .unwrap();
 }
 
-/// A new person signs up through that route, then signs in over HTTP: their session. The world
-/// must have no product route in the management application ([`ratahq_world`]).
-pub(super) async fn signed_in_to_ratahq(world: &World) -> String {
+/// What the test provider answers for `sub` now, and the nonce of it.
+pub(super) fn signed_id_token(world: &World, sub: &str) -> (String, &'static str) {
     let at = world.clock.load(Ordering::SeqCst);
-    register_core_route(world, MANAGEMENT_APPLICATION).await;
     let nonce = "nonce-0123456789abcdef";
     let part = |value: Value| base64url(value.to_string().as_bytes());
     let input = format!(
         "{}.{}",
         part(json!({"alg": "EdDSA", "kid": "test-idp-key-1"})),
         part(json!({
-            "iss": world.idp.issuer(), "aud": CLIENT, "sub": "idp-sub-dana",
+            "iss": world.idp.issuer(), "aud": CLIENT, "sub": sub,
             "iat": at, "exp": at + 300, "auth_time": at, "nonce": nonce,
         }))
     );
     let signature = signing_key(41).sign(input.as_bytes());
     let id_token = format!("{input}.{}", base64url(&signature.to_bytes()));
+    (id_token, nonce)
+}
+
+/// A new person signs up through that route, then signs in over HTTP: their session. The world
+/// must have no product route in the management application ([`ratahq_world`]).
+pub(super) async fn signed_in_to_ratahq(world: &World) -> String {
+    let at = world.clock.load(Ordering::SeqCst);
+    register_core_route(world, MANAGEMENT_APPLICATION).await;
+    let (id_token, nonce) = signed_id_token(world, "idp-sub-dana");
     world
         .service
         .lock()
@@ -514,7 +525,7 @@ async fn a_link_that_is_not_listed_stops_the_service() {
 }
 
 /// A person signed in to RataHQ who has saved recovery codes and confirmed the link `token`.
-async fn ready_to_link(world: &World, token: &Value) -> (String, SoftwarePasskey) {
+pub(super) async fn ready_to_link(world: &World, token: &Value) -> (String, SoftwarePasskey) {
     let (cookie, mut phone) = person_with_passkey(world).await;
     let cookie = with_codes(world, &cookie, &mut phone).await;
     let cookie = confirmed_link(world, &cookie, token, &mut phone).await;
@@ -536,7 +547,7 @@ async fn preview(world: &World, cookie: &str, token: &Value) -> (StatusCode, Hea
     subject_call(world, "POST", path, cookie, Some(&csrf), None, body).await
 }
 
-async fn accept(
+pub(super) async fn accept(
     world: &World,
     cookie: &str,
     key: &str,

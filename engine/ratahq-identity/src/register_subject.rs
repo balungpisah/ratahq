@@ -601,7 +601,15 @@ impl IdentityRegister {
         let mut cap = self.capability_from_anchor(anchor)?;
         let step_up = anchor
             .step_up
-            .filter(|step_up| step_up.action == action && self.step_up_counts(&cap, *step_up, now))
+            .filter(|step_up| {
+                step_up.action == action
+                    && self.step_up_counts(&cap, *step_up, now)
+                    // One that names another account confirms nothing for this one. A link and an
+                    // unlink name the account they are about, which is checked with them.
+                    && (matches!(action, StepUpAction::LinkAccount | StepUpAction::UnlinkAccount)
+                        || step_up.account.is_none()
+                        || step_up.account == membership_ordinal(&anchor.membership))
+            })
             .ok_or_else(|| step_up_required(action))?;
         cap.step_up = StepUpProof::Fresh(step_up);
         Ok(cap)
@@ -908,6 +916,48 @@ impl IdentityRegister {
             });
         }
         Ok(())
+    }
+
+    /// Test support: somebody whom a split restored proves the sign-in of `login` to their account
+    /// there again. Answers which account that is.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn test_signs_in_again(
+        &mut self,
+        cap: &RoleCapability,
+        subject: &SubjectId,
+        login: VerifiedProviderLogin,
+    ) -> Result<MembershipId, IdentityError> {
+        self.preflighted(|register| {
+            register.transact(|working| {
+                working.person_mut(subject)?.control = ControlState::Controlled;
+                let own = working
+                    .pair_reserving_membership(subject, &login.application)
+                    .map(|own| own.membership_id.clone())
+                    .ok_or_else(|| IdentityError::UnknownSubject {
+                        subject: subject.to_string(),
+                    })?;
+                let key = BindingKey::ExternalPrincipal(login.principal);
+                let before = working
+                    .indexes
+                    .bindings_with_key(&key.canonical())
+                    .max()
+                    .and_then(|id| working.bindings.get(id))
+                    .cloned()
+                    .ok_or_else(|| IdentityError::UnknownSubject {
+                        subject: subject.to_string(),
+                    })?;
+                working.attach_binding(
+                    cap,
+                    &own,
+                    before.key,
+                    before.sign_in_route,
+                    before.proof_class,
+                    before.cause,
+                    BindingState::Active,
+                )?;
+                Ok(own)
+            })
+        })
     }
 
     /// TEST SUPPORT ONLY — forges a subject capability with no login.

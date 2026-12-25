@@ -1,7 +1,9 @@
-//! The removals list: a file, kept apart from the database backups, with every departure and
-//! every erasure, and with every account a person linked. After a restore from an older backup it
-//! is applied again before the service opens, so a person who left stays gone, an erased record
-//! stays erased, and the application's own sign-in to a linked account stays ended.
+//! The removals list: a file, kept apart from the database backups, with every departure, every
+//! erasure, everybody whose access was closed, every account return that is over and every account
+//! a person linked or unlinked. After a restore from an older backup it is applied again before the
+//! service opens, so a person who left stays gone, an erased record stays erased, a closed sign-in
+//! stays closed, the application's own sign-in to a linked account stays ended, and an account that
+//! was unlinked stays unlinked.
 //!
 //! The database stays the source. The file is a copy of what it holds: each removal is appended
 //! right after its commit, and [`crate::persistence::PersistedService::settle_removals`] brings
@@ -21,9 +23,14 @@
 //! had. A claim changes the subject of a membership and a merge gives it a successor with another
 //! id, so an older database can hold the relation under any of them. A link names its membership
 //! in the same way. Only the end of the application's sign-in is applied again; the person links
-//! the account anew. An erasure is the signed
+//! the account anew, and nobody else can: the entry has keyed checks of who linked it. An unlink
+//! names its membership in the same way and is applied again whole, with a keyed check of every
+//! sign-in that a return had closed meanwhile and that stays closed. Links and unlinks of one
+//! membership are numbered, and the last one in the list decides. An erasure is the signed
 //! transition itself, which can carry the justification its author wrote; a record never changes
-//! its id or content, so that names it in any older database.
+//! its id or content, so that names it in any older database. A person whose access was closed is
+//! a keyed check over their id with the random id of that closure, and whoever recorded a
+//! compromise is a keyed check too.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -40,8 +47,8 @@ use ratahq_canonical::{encode_hex, signing_message};
 use ratahq_engine::{OperatorPrincipal, SubjectId};
 use ratahq_identity::domain::ResolutionCaseId;
 use ratahq_identity::{
-    DepartureStage, IdentityRegister, MembershipRecord, MergeMembershipOutcome, MergeRecord,
-    MergedMembership, SplitDepartureEvidence,
+    DepartureStage, IdentityRegister, Linker, MembershipRecord, MergeMembershipOutcome,
+    MergeRecord, MergedMembership, SignInChecks, SplitDepartureEvidence,
 };
 use ratahq_tenancy::domain::TenantId;
 use serde::{Deserialize, Serialize};
@@ -52,10 +59,11 @@ use crate::{
     authority_integrity::RemovalsKey, error::ServiceError, evidence_persistence::StoredErasure,
 };
 
-pub const REMOVALS_LIST_SCHEMA: &str = "ratahq-removals-list/7";
+pub const REMOVALS_LIST_SCHEMA: &str = "ratahq-removals-list/8";
 const HEADER_DOMAIN: &str = "ratahq:removals-list:header:v1";
 const LINE_DOMAIN: &str = "ratahq:removals-list:line:v1";
 const PERSON_DOMAIN: &str = "ratahq:removals-list:person:v1";
+const CLOSED_PERSON_DOMAIN: &str = "ratahq:removals-list:closed-person:v1";
 
 #[derive(Debug, Error)]
 pub enum RemovalsError {
@@ -123,15 +131,47 @@ pub(crate) enum Removal {
         tenant_id: TenantId,
         transition: Box<StoredErasure>,
     },
+    /// An account return that is over: stopped, ended by a compromise, or completed. An older
+    /// copy stops it where it is open and never approves it again.
+    ReturnOver {
+        return_id: ratahq_identity::domain::ReturnId,
+    },
+    /// One person's access was closed. An older copy, of this line of the database or of one
+    /// given up, does not have the `closure` and applies it.
+    AccessClosed {
+        person_check: String,
+        closure: String,
+        /// By a completed return, which ends every earlier sign-in, code and passkey. A
+        /// compromise only holds them.
+        for_good: bool,
+        /// Everybody who recorded a compromise since control was last current. None of them
+        /// approves the return that answers it, in no copy.
+        recorders: BTreeSet<ratahq_identity::RecorderCheck>,
+    },
+    /// A leave that a return, or the returned person, cancelled.
+    LeaveCancelled { leave: String },
     /// A person linked this membership, which ended the application's own sign-in to it.
     Link {
         membership: ListedMembership,
         /// The memberships that were the same relation before it.
         earlier: Vec<EarlierMembership>,
+        /// Which one of the links and unlinks of this membership it is.
+        turn: u64,
+        linked_by: Linker,
+    },
+    /// A person unlinked this membership again. An older copy must not hold on to the link.
+    Unlink {
+        membership: ListedMembership,
+        /// The memberships that were the same relation before it.
+        earlier: Vec<EarlierMembership>,
+        turn: u64,
+        /// The application's sign-ins that opened the account before and that the unlink left
+        /// closed. No older copy keeps them open.
+        kept_closed: SignInChecks,
     },
 }
 
-/// Every merge on this path must still stand for the departure or the link to apply.
+/// Every merge on this path must still stand for the entry to apply.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct EarlierMembership {
@@ -139,7 +179,7 @@ pub(crate) struct EarlierMembership {
     pub(crate) through: Vec<String>,
 }
 
-/// One membership of a departure or a link.
+/// One membership of a departure, a link or an unlink.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ListedMembership {
@@ -156,7 +196,11 @@ enum RemovalId {
     Departure(String, String, DepartureStage),
     Split(String, BTreeSet<String>, BTreeSet<String>),
     Erasure(TenantId, String),
-    Link(String),
+    ReturnOver(ratahq_identity::domain::ReturnId),
+    AccessClosed(String, String),
+    LeaveCancelled(String),
+    Link(String, u64),
+    Unlink(String, u64),
 }
 
 impl Removal {
@@ -177,7 +221,19 @@ impl Removal {
                 tenant_id,
                 transition,
             } => RemovalId::Erasure(tenant_id.clone(), transition.transition_id().to_owned()),
-            Self::Link { membership, .. } => RemovalId::Link(membership.membership_id.clone()),
+            Self::ReturnOver { return_id } => RemovalId::ReturnOver(return_id.clone()),
+            Self::AccessClosed {
+                person_check,
+                closure,
+                ..
+            } => RemovalId::AccessClosed(person_check.clone(), closure.clone()),
+            Self::LeaveCancelled { leave } => RemovalId::LeaveCancelled(leave.clone()),
+            Self::Link {
+                membership, turn, ..
+            } => RemovalId::Link(membership.membership_id.clone(), *turn),
+            Self::Unlink {
+                membership, turn, ..
+            } => RemovalId::Unlink(membership.membership_id.clone(), *turn),
         }
     }
 }
@@ -353,15 +409,29 @@ impl RemovalsList {
         })
     }
 
-    /// The entry of the link of `membership`.
+    /// The entry of the last link or unlink of `membership`.
     pub(crate) fn link(
         &self,
         register: &IdentityRegister,
         membership: &MembershipRecord,
     ) -> Removal {
-        Removal::Link {
-            membership: self.listed(membership),
-            earlier: self.earlier(register, membership),
+        let turn = membership.link_turn();
+        let listed = self.listed(membership);
+        let earlier = self.earlier(register, membership);
+        if membership.unlinked_by_person() {
+            Removal::Unlink {
+                membership: listed,
+                earlier,
+                turn,
+                kept_closed: membership.kept_closed().clone(),
+            }
+        } else {
+            Removal::Link {
+                membership: listed,
+                earlier,
+                turn,
+                linked_by: register.linker_of(membership),
+            }
         }
     }
 
@@ -391,6 +461,51 @@ impl RemovalsList {
             cancelled: merge.cancelled_leaves.keys().cloned().collect(),
             kept: merge.kept_leaves.clone(),
         }
+    }
+
+    /// Everything the register says about this person's closed access: the returns that are over,
+    /// the leaves they cancelled, and every closing of access.
+    pub(crate) fn closed_access(
+        &self,
+        register: &IdentityRegister,
+        subject: &SubjectId,
+    ) -> Vec<Removal> {
+        let over = register
+            .returns_over(subject)
+            .into_iter()
+            .map(|return_id| Removal::ReturnOver { return_id });
+        let leaves = register
+            .person(subject)
+            .and_then(|person| person.closed_access())
+            .into_iter()
+            .flat_map(|closed| closed.cancelled_leaves().keys())
+            .map(|leave| Removal::LeaveCancelled {
+                leave: leave.clone(),
+            });
+        let closed = register
+            .closed_with(subject)
+            .into_iter()
+            .flat_map(|closed| {
+                let person_check = self.closed_person_check(&closed.subject);
+                closed
+                    .closures
+                    .into_iter()
+                    .map(move |(closure, access)| Removal::AccessClosed {
+                        person_check: person_check.clone(),
+                        closure,
+                        for_good: access.for_good,
+                        recorders: access.recorders,
+                    })
+            });
+        over.chain(leaves).chain(closed).collect()
+    }
+
+    /// The keyed value that names a person whose access was closed, in any older copy.
+    pub(crate) fn closed_person_check(&self, subject: &SubjectId) -> String {
+        encode_hex(&self.key.tag(&signing_message(
+            CLOSED_PERSON_DOMAIN,
+            [subject.as_str().as_bytes()],
+        )))
     }
 
     pub(crate) fn merge_tag(&self, merge: &ratahq_identity::MergeRecord) -> String {
@@ -602,6 +717,7 @@ impl State {
                         | "ratahq-removals-list/4"
                         | "ratahq-removals-list/5"
                         | "ratahq-removals-list/6"
+                        | "ratahq-removals-list/7"
                 ) && header.operator == operator
                     && mac_matches(&header_mac(key, &header.schema, operator), &header.mac)
                 {
@@ -636,6 +752,26 @@ impl State {
                 Removal::Split {
                     cancelled, kept, ..
                 } if !cancelled.iter().chain(kept).all(valid_id) => {
+                    return Err(RemovalsError::Invalid { line: number });
+                }
+                Removal::Unlink { kept_closed, .. }
+                    if !kept_closed.values().flatten().all(valid_id) =>
+                {
+                    return Err(RemovalsError::Invalid { line: number });
+                }
+                Removal::LeaveCancelled { leave: id } if !valid_id(id) => {
+                    return Err(RemovalsError::Invalid { line: number });
+                }
+                Removal::AccessClosed {
+                    person_check,
+                    closure,
+                    recorders,
+                    ..
+                } if ![person_check, closure].into_iter().all(valid_id)
+                    || !recorders
+                        .iter()
+                        .all(ratahq_identity::RecorderCheck::is_sound) =>
+                {
                     return Err(RemovalsError::Invalid { line: number });
                 }
                 _ => {}
@@ -729,10 +865,18 @@ pub struct RemovalsSettled {
     pub departures_applied: u64,
     /// Links whose end of the application's own sign-in the database lacked and now has.
     pub links_applied: u64,
+    /// Unlinks the database lacked and now has.
+    pub unlinks_applied: u64,
+    /// Accounts whose listed unlink cannot be done yet. Nobody uses them until then.
+    pub unlinks_waiting: u64,
     /// Splits the adjudicators still need to repeat after restore.
     pub splits_pending: u64,
     pub erasures_applied: u64,
-    /// Removals of a membership or record this database does not hold.
+    /// People whose access was closed again.
+    pub access_closed: u64,
+    /// Open returns that were stopped because they are over.
+    pub returns_stopped: u64,
+    /// Removals of a membership, person or record this database does not hold.
     pub not_present: u64,
     /// Erasures of a record whose id this database holds with other content. That is another
     /// record: platforms choose record ids, and the erased content is not here.
@@ -814,7 +958,7 @@ mod tests {
         let path = directory.list();
         let key = removals_key(&custody()).unwrap();
         let operator = operator().as_str().to_owned();
-        for version in [1, 2, 3, 4, 5, 6, 8] {
+        for version in [1, 2, 3, 4, 5, 6, 7, 9] {
             let schema = format!("ratahq-removals-list/{version}");
             let header = Header {
                 mac: encode_hex(&key.tag(&signing_message(
@@ -826,7 +970,7 @@ mod tests {
             };
             std::fs::write(&path, encode_line(&header).unwrap()).unwrap();
             let error = open(&path).unwrap_err();
-            if version == 8 {
+            if version == 9 {
                 assert!(matches!(error, RemovalsError::Invalid { line: 1 }));
             } else {
                 let detail = error.to_string();
@@ -875,12 +1019,12 @@ mod tests {
         list.append(closed).await.unwrap();
         assert_eq!(open(&path).unwrap().1, 1);
         let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.contains("ratahq-removals-list/7"));
+        assert!(text.contains("ratahq-removals-list/8"));
         let flag = r#","replayed_close":true"#;
         assert!(text.contains(flag));
         for (invalid, line) in [
             (
-                text.replace("ratahq-removals-list/7", "ratahq-removals-list/4"),
+                text.replace("ratahq-removals-list/8", "ratahq-removals-list/4"),
                 1,
             ),
             (text.replace(flag, ""), 2),

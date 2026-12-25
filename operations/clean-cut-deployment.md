@@ -314,8 +314,9 @@ with the caller's `reason_class`. Nothing reverses it through this API. The subj
 P4 recovery ceremony (`POST /api/v1/subject/recovery/attempts` with an enrolled recovery code),
 which an adjudicator completes after the 72-hour quarantine and which can be contested via
 `POST /api/v1/subject/recovery/contest`. It restores control of the person; a
-recovery code gives no sign-in. The return of an account with a new sign-in is planned and has no
-route yet. Until control is restored the person stays fenced.
+recovery code gives no sign-in. A person without a usable sign-in gets one only through the
+[return of an account](production-consumer-v1.md#return-of-an-account). Until control is restored
+the person stays fenced.
 
 ### The operator console's identity section
 
@@ -357,8 +358,7 @@ that each is held by a different, separately accountable person, and never leave
 adjudicator seeds in one place.
 
 **One person with two clients does not count as two adjudicators.** This holds for every decision
-that needs two people, those of a later release included: merge, split, and the planned return of
-an account. Somebody who recorded a compromise, or proposed, with one client may not approve with
+that needs two people: merge, split, and the return of an account. Somebody who recorded a compromise, or proposed, with one client may not approve with
 another. The service compares clients and cannot see this, so agree on it, and check from time to
 time who holds which credential.
 
@@ -379,8 +379,10 @@ in total), so one cannot lock the others out. When approving or refusing, pass t
 `payload_digest` you reviewed as `expected_payload_digest`: a mismatch is refused with 409 and
 changes nothing.
 
-A split leaves each person it separates again without any sign-in, and there is no way yet to give
-one back. The proposal names them in `left_without_sign_in` before it is approved, and the console
+A split leaves each person it separates again without any sign-in. Afterwards only the
+[return of the account](production-consumer-v1.md#return-of-an-account) can give one back, and **no
+deployment can finish a return yet**: it needs a sign-in to RataHQ itself, which does not exist yet.
+The proposal names them in `left_without_sign_in` before it is approved, and the console
 says so above the decision. Check with the second adjudicator that this is meant.
 
 A split that marks everything of the merged person `ambiguous` gives them no account back at all, and

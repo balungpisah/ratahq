@@ -291,6 +291,8 @@ pub const MAX_CONCURRENT_SUBJECT_REQUESTS: usize = 16;
 pub const MAX_IN_FLIGHT_REQUESTS: usize = 64;
 pub const DEFAULT_HISTORY_LIMIT: u16 = ratahq_store::DEFAULT_BUSINESS_HISTORY_PAGE;
 
+#[path = "account_returns.rs"]
+mod account_returns;
 #[path = "provider_keys.rs"]
 mod provider_keys;
 #[path = "receiving.rs"]
@@ -346,6 +348,8 @@ pub struct ConsumerAppState<S: Store> {
         ratahq_service::persistence::registration_status::RegistrationStatusAuthority<S>,
     reads: ReadAuthorityHandle<S>,
     subject: Arc<subject::SubjectLogins>,
+    /// How often the notice of each return was made.
+    return_notices: Arc<crate::peer::KeyedRateLimiter<String>>,
     passkeys: Option<Arc<Passkeys>>,
     #[cfg(test)]
     test_unix_now: Option<Arc<std::sync::atomic::AtomicU64>>,
@@ -355,6 +359,13 @@ impl<S: Store> ConsumerAppState<S> {
     /// When the operator's and the adjudicators' access ends, as last committed.
     pub fn access_ends(&self) -> ratahq_service::AccessEnds {
         self.reads.read_authority().access_ends()
+    }
+
+    /// How many returns of an account are in which state, as last committed.
+    pub fn return_counts(&self) -> ratahq_identity::ReturnCounts {
+        self.trusted_unix_now()
+            .map(|now| self.reads.read_authority().return_counts(now))
+            .unwrap_or_default()
     }
 
     pub fn new(service: PersistedService<S>, public_issuer: &str) -> Result<Self, &'static str> {
@@ -427,6 +438,11 @@ impl<S: Store> ConsumerAppState<S> {
             registration_status,
             reads,
             subject: Arc::new(subject::SubjectLogins::new()?),
+            return_notices: Arc::new(crate::peer::KeyedRateLimiter::new(
+                account_returns::NOTICES_PER_SECOND_PER_RETURN,
+                account_returns::NOTICES_BURST_PER_RETURN,
+                4096,
+            )),
             passkeys: None,
             #[cfg(test)]
             test_unix_now,
@@ -792,6 +808,7 @@ impl<S: Store> Clone for ConsumerAppState<S> {
             registration_status: self.registration_status.clone(),
             reads: self.reads.clone(),
             subject: Arc::clone(&self.subject),
+            return_notices: Arc::clone(&self.return_notices),
             passkeys: self.passkeys.clone(),
             #[cfg(test)]
             test_unix_now: self.test_unix_now.clone(),
@@ -978,6 +995,47 @@ fn build_consumer_router<S: Store + Clone + 'static>(
             "/management/identity/split-proposals/{proposal_id}/refuse",
             post(refuse_identity_split_proposal::<S>),
         )
+        // The return of an account to its person, after two adjudicators.
+        .route(
+            "/management/identity/persons/{subject}/return",
+            get(account_returns::candidate::<S>),
+        )
+        .route(
+            "/management/identity/return-proposals",
+            post(account_returns::propose::<S>),
+        )
+        .route(
+            "/management/identity/return-proposals/{proposal_id}",
+            get(get_identity_return_proposal::<S>),
+        )
+        .route(
+            "/management/identity/return-proposals/{proposal_id}/approve",
+            post(account_returns::approve::<S>),
+        )
+        .route(
+            "/management/identity/return-proposals/{proposal_id}/withdraw",
+            post(withdraw_identity_return_proposal::<S>),
+        )
+        .route(
+            "/management/identity/return-proposals/{proposal_id}/refuse",
+            post(refuse_identity_return_proposal::<S>),
+        )
+        .route(
+            "/management/identity/returns/{return_id}",
+            get(account_returns::view::<S>),
+        )
+        .route(
+            "/management/identity/returns/{return_id}/notice",
+            post(account_returns::make_notice::<S>),
+        )
+        .route(
+            "/management/identity/returns/{return_id}/notice/recorded",
+            post(account_returns::record_notice::<S>),
+        )
+        .route(
+            "/management/identity/returns/{return_id}/stop",
+            post(account_returns::stop::<S>),
+        )
         // End-person login (P2). Public on the consumer site; the session is a `__Host-`
         // cookie, never a bearer token, and no management credential is involved.
         // First-binding invitations (owner decision 1): the application's own workload
@@ -1032,6 +1090,19 @@ fn build_consumer_router<S: Store + Clone + 'static>(
             "/subject/grants/{grant_id}/withdraw",
             post(subject::withdraw_grant::<S>),
         )
+        .route("/subject/accounts", get(subject::accounts::list::<S>))
+        .route(
+            "/subject/accounts/{account}/unlink",
+            get(subject::accounts::unlink_preview::<S>).post(subject::accounts::unlink::<S>),
+        )
+        .route(
+            "/subject/accounts/{account}/leave",
+            post(subject::accounts::leave::<S>),
+        )
+        .route(
+            "/subject/accounts/{account}/close-departure",
+            post(subject::accounts::close_departure::<S>),
+        )
         .route(
             "/subject/memberships/current/leave",
             post(subject::leave::<S>),
@@ -1053,6 +1124,33 @@ fn build_consumer_router<S: Store + Clone + 'static>(
         .route(
             "/subject/recovery/contest",
             post(subject::contest_recovery::<S>),
+        )
+        // The return of an account: a sign-in for the code that names the new account, the
+        // sign-in that completes an approved return, the objection by code, and what the
+        // returned person decides about a leave found begun.
+        .route(
+            "/subject/returns/request",
+            post(subject::returns::begin_request::<S>),
+        )
+        .route(
+            "/subject/returns/request-code",
+            get(subject::returns::request_code::<S>),
+        )
+        .route(
+            "/subject/returns/complete",
+            post(subject::returns::begin_completion::<S>),
+        )
+        .route(
+            "/subject/returns/object",
+            post(subject::returns::object::<S>),
+        )
+        .route(
+            "/subject/open-leaves",
+            get(subject::returns::open_leaves::<S>),
+        )
+        .route(
+            "/subject/open-leaves/{membership_handle}/decision",
+            post(subject::returns::decide_open_leave::<S>),
         )
         .route(
             "/subject/passkeys",
@@ -2547,16 +2645,7 @@ async fn decide_identity_proposal<S: Store + 'static>(
 
 macro_rules! identity_proposal_routes {
     ($kind:literal, $get:ident, $approve:ident, $withdraw:ident, $refuse:ident) => {
-        async fn $get<S: Store>(
-            State(state): State<ConsumerAppState<S>>,
-            token: BearerToken,
-            ApiPath(proposal_id): ApiPath<String>,
-        ) -> Result<Json<ratahq_service::IdentityProposalView>, ApiError> {
-            let (read, now) = state.read_for_authorized_now()?;
-            read.identity_proposal(token.expose_to_service(), $kind, &proposal_id, now)
-                .map(Json)
-                .map_err(map_protected_error)
-        }
+        identity_proposal_routes!($kind, $get, $withdraw, $refuse);
 
         async fn $approve<S: Store + 'static>(
             State(state): State<ConsumerAppState<S>>,
@@ -2573,6 +2662,18 @@ macro_rules! identity_proposal_routes {
                 ratahq_service::ProposalDecision::Approve,
             );
             decide_identity_proposal(&state, admission, token, command).await
+        }
+    };
+    ($kind:literal, $get:ident, $withdraw:ident, $refuse:ident) => {
+        async fn $get<S: Store>(
+            State(state): State<ConsumerAppState<S>>,
+            token: BearerToken,
+            ApiPath(proposal_id): ApiPath<String>,
+        ) -> Result<Json<ratahq_service::IdentityProposalView>, ApiError> {
+            let (read, now) = state.read_for_authorized_now()?;
+            read.identity_proposal(token.expose_to_service(), $kind, &proposal_id, now)
+                .map(Json)
+                .map_err(map_protected_error)
         }
 
         async fn $withdraw<S: Store + 'static>(
@@ -2624,6 +2725,13 @@ identity_proposal_routes!(
     approve_identity_split_proposal,
     withdraw_identity_split_proposal,
     refuse_identity_split_proposal
+);
+// Approving a return needs what the person gave the approver: `account_returns::approve`.
+identity_proposal_routes!(
+    "return",
+    get_identity_return_proposal,
+    withdraw_identity_return_proposal,
+    refuse_identity_return_proposal
 );
 
 async fn register_provider_route<S: Store + 'static>(

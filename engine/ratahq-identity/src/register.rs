@@ -98,10 +98,16 @@ mod rows;
 pub use rows::{IDENTITY_COLLECTIONS, RegisterLoader};
 #[path = "register_return.rs"]
 mod account_return;
+#[path = "register_return_listed.rs"]
+mod account_return_listed;
+pub use account_return_listed::ClosedPerson;
 #[path = "register_invitations.rs"]
 mod invitations;
 #[path = "register_linking.rs"]
 mod linking;
+#[path = "register_unlinking.rs"]
+mod unlinking;
+pub use unlinking::LinkedAccountChoice;
 #[path = "register_passkeys.rs"]
 mod passkeys;
 #[path = "register_recovery.rs"]
@@ -340,21 +346,26 @@ fn revalidate_membership_tenant(
     }
     Ok(())
 }
+
+fn random_id(field: &'static str) -> Result<[u8; 32], IdentityError> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut id = [0; 32];
+    SystemRandom::new()
+        .fill(&mut id)
+        .map_err(|_| IdentityError::InvalidIdentifier {
+            field,
+            reason: "random source unavailable".into(),
+        })?;
+    Ok(id)
+}
+
 /// A fresh command input consumed by exactly one departure. Restoring an
 /// older database must never issue an identifier from a discarded timeline.
 pub struct DepartureId([u8; 32]);
 
 impl DepartureId {
     pub fn fresh() -> Result<Self, IdentityError> {
-        use ring::rand::{SecureRandom, SystemRandom};
-        let mut id = [0; 32];
-        SystemRandom::new()
-            .fill(&mut id)
-            .map_err(|_| IdentityError::InvalidIdentifier {
-                field: "departure",
-                reason: "random source unavailable".into(),
-            })?;
-        Ok(Self(id))
+        random_id("departure").map(Self)
     }
 
     /// Deterministic input for comparing two executions of one command.
@@ -923,6 +934,8 @@ impl IdentityRegister {
             restored_by_split: None,
             compromise_recorders: BTreeSet::new(),
             compromise_held_names: BTreeSet::new(),
+            closures: BTreeMap::new(),
+            listed_recorders: BTreeSet::new(),
             closed_access: None,
             returns: BTreeSet::new(),
             stopped_return: None,
@@ -1291,6 +1304,7 @@ impl IdentityRegister {
                 reason_class,
                 DependencyFence::EXHAUSTIVE,
             )?;
+            register.settle_waiting_unlinks(cap);
             Ok(())
         })
     }
@@ -1314,6 +1328,11 @@ impl IdentityRegister {
     ) -> Result<MembershipState, IdentityError> {
         self.preflighted(|register| {
             let after = register.settle_membership(cap, membership_id, transition, reason_class)?;
+            if transition == MembershipTransition::Supersede
+                && let Some(ended) = register.memberships.get_mut(membership_id)
+            {
+                ended.superseded_alone_by = Some(cap.actor().actor_ref);
+            }
             if matches!(
                 transition,
                 MembershipTransition::Supersede | MembershipTransition::Tombstone
@@ -1596,6 +1615,15 @@ impl IdentityRegister {
                     .iter()
                     .filter_map(|id| self.bindings.get(id).map(|row| (id.clone(), row.state)))
                     .collect(),
+                waited: live
+                    .iter()
+                    .filter(|id| {
+                        self.bindings
+                            .get(id)
+                            .is_some_and(|row| row.left_out_by_link)
+                    })
+                    .cloned()
+                    .collect(),
                 starter: None,
                 notified: false,
                 person_decides: false,
@@ -1727,24 +1755,13 @@ impl IdentityRegister {
                 SubjectSessionClass::Ordinary,
             )?;
             register.require_step_up(cap, crate::subject::StepUpAction::Leave)?;
-            register.apply_leave_or_close(
-                &cap.role,
-                &membership_id,
-                MembershipTransition::Leave,
-                "authorized-departure",
-                Some(id),
-            )?;
-            if let Some(departure) = register
-                .memberships
-                .get_mut(&membership_id)
-                .and_then(|row| row.departure.as_mut())
+            // Nobody could open them any more ([`Self::leave_ratahq`]).
+            if register.is_ratahq_application(application)
+                && !register.accounts_to_decide(subject).is_empty()
             {
-                departure.starter = cap.binding().cloned();
-                departure.started_at = (leave_at > 0).then_some(leave_at);
+                return Err(IdentityError::LinkedAccountsUndecided);
             }
-            if leave_at > 0 {
-                register.prune_expired_departure_passkeys(&membership_id, leave_at);
-            }
+            register.begin_leave(cap, &membership_id, id, leave_at)?;
             Ok(membership_id)
         })
     }
@@ -1782,13 +1799,26 @@ impl IdentityRegister {
             }
             // Close is the second half of leave: the same `Leave` step-up covers it.
             register.require_step_up(cap, crate::subject::StepUpAction::Leave)?;
-            register.transition_membership(
-                &cap.role,
-                membership_id,
-                MembershipTransition::CloseTermination,
-                "departure-closed",
-            )?;
-            Ok(())
+            let from_ratahq = register
+                .memberships
+                .get(membership_id)
+                .is_some_and(|left| register.is_ratahq_application(&left.application));
+            // A merge can have brought one since the leave began.
+            if from_ratahq && !register.accounts_to_decide(&subject).is_empty() {
+                return Err(IdentityError::LinkedAccountsUndecided);
+            }
+            register.transact(|working| {
+                working.transition_membership(
+                    &cap.role,
+                    membership_id,
+                    MembershipTransition::CloseTermination,
+                    "departure-closed",
+                )?;
+                if from_ratahq {
+                    working.close_linked_departures(&cap.role, &subject)?;
+                }
+                Ok(())
+            })
         })
     }
 
@@ -2041,6 +2071,18 @@ impl IdentityRegister {
             required_binding_roles(transition),
             transition.as_token(),
         )?;
+        self.change_binding(cap, binding_id, transition, reason_class, fence)
+    }
+
+    /// The change itself, for a caller that another rule already allows what `transition` does.
+    fn change_binding(
+        &mut self,
+        cap: &RoleCapability,
+        binding_id: &BindingId,
+        transition: BindingTransition,
+        reason_class: &str,
+        fence: Option<BindingFence>,
+    ) -> Result<(), IdentityError> {
         let binding = self
             .bindings
             .get(binding_id)
@@ -2322,6 +2364,7 @@ impl IdentityRegister {
             departure: None,
             leave_cancelled: false,
             before_compromise: None,
+            superseded_alone_by: None,
             membership_epoch: 1,
             binding_epoch: 1,
             creation_route: route,
@@ -2334,6 +2377,7 @@ impl IdentityRegister {
             claimed_through: None,
             claimed_after: None,
             sign_in_ended_by_link: false,
+            link: crate::membership::LinkHistory::default(),
         };
         self.indexes.record_membership(&record);
         self.memberships.insert(membership_id.clone(), record);

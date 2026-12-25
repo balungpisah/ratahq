@@ -1501,6 +1501,30 @@ mod tests {
                 "POST",
                 format!("/api/v1/management/identity/merge-proposals/{proposal}/approve"),
             ),
+            (
+                "GET",
+                "/api/v1/management/identity/persons/subject-one/return".to_owned(),
+            ),
+            (
+                "POST",
+                format!("/api/v1/management/identity/return-proposals/{proposal}/approve"),
+            ),
+            (
+                "GET",
+                format!("/api/v1/management/identity/returns/{proposal}"),
+            ),
+            (
+                "POST",
+                format!("/api/v1/management/identity/returns/{proposal}/notice"),
+            ),
+            (
+                "POST",
+                format!("/api/v1/management/identity/returns/{proposal}/notice/recorded"),
+            ),
+            (
+                "POST",
+                format!("/api/v1/management/identity/returns/{proposal}/stop"),
+            ),
         ];
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
@@ -1578,6 +1602,27 @@ mod tests {
             .unwrap();
         client
             .decide_identity_proposal("merge", &proposal, "approve", &body, key)
+            .await
+            .unwrap();
+        client
+            .get_identity_return_candidate("subject-one")
+            .await
+            .unwrap();
+        client
+            .decide_identity_proposal("return", &proposal, "approve", &body, key)
+            .await
+            .unwrap();
+        client.get_identity_return(&proposal).await.unwrap();
+        client
+            .make_identity_return_notice(&proposal, &body, key)
+            .await
+            .unwrap();
+        client
+            .record_identity_return_notice(&proposal, &body, key)
+            .await
+            .unwrap();
+        client
+            .stop_identity_return(&proposal, &body, key)
             .await
             .unwrap();
         server.join().unwrap();

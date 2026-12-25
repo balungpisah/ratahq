@@ -23,10 +23,14 @@ export function createStandInApi(contract, meStatic) {
     applicationVersion: 0,
     session: null,
     passkeys: [],
+    accounts: [],
     replacementAfterRecovery: false,
     confirming: null,
     grants: [],
     revision: 2,
+    accountReturn: "notice-due",
+    lastReturn: "stopped",
+    openLeaves: [],
   };
 
   const problem = (status, code, detail) => ({ status, body: { code, detail } });
@@ -116,6 +120,13 @@ export function createStandInApi(contract, meStatic) {
       decision: decided,
     },
   });
+  // How a return is after a step; the person's notice and each stop change it.
+  const returnStep = (next) => ({ params }) => {
+    state.accountReturn = next;
+    const reply = contract.fixture("identity-return-operation-response");
+    Object.assign(reply.result, { return_id: params.return_id, state: next });
+    return reply;
+  };
   const proposalDecision = ({ body, params }) => {
     const proposal = contract.fixture("identity-proposal-response");
     if (body.expected_payload_digest && body.expected_payload_digest !== proposal.payload_digest) {
@@ -212,6 +223,30 @@ export function createStandInApi(contract, meStatic) {
     refuseMergeProposal: proposalDecision,
     approveSplitProposal: proposalDecision,
     refuseSplitProposal: proposalDecision,
+    getReturnProposal: () => contract.fixture("identity-proposal-response-return"),
+    approveReturnProposal: proposalDecision,
+    refuseReturnProposal: proposalDecision,
+    getIdentityReturnCandidate: () => {
+      const reply = contract.fixture("identity-return-candidate-response-stopped");
+      if (state.lastReturn === "none") reply.last_stopped = null;
+      return reply;
+    },
+    proposeReturn: () => contract.fixture("identity-proposal-operation-response"),
+    getIdentityReturn: ({ params }) => {
+      const over = state.accountReturn === "stopped";
+      const reply = contract.fixture(
+        over ? "identity-return-response-stopped" : "identity-return-response",
+      );
+      Object.assign(reply, { return_id: params.return_id, state: state.accountReturn });
+      return reply;
+    },
+    makeIdentityReturnNotice: ({ params }) => {
+      const reply = contract.fixture("identity-return-notice-response");
+      reply.result.return_id = params.return_id;
+      return reply;
+    },
+    recordIdentityReturnNotice: returnStep("waiting"),
+    stopIdentityReturn: returnStep("stopped"),
     // Join
     fileRegistrationRequest: () => contract.fixture("registration-filing-operation-response"),
     issueRegistrationStatusChallenge: () => ({
@@ -303,6 +338,12 @@ export function createStandInApi(contract, meStatic) {
         : contract.fixture("subject-login-start-response"),
     beginSubjectLink: () => contract.fixture("subject-login-start-response"),
     beginSubjectRecovery: () => contract.fixture("subject-recovery-attempt-response"),
+    beginSubjectReturnRequest: () => contract.fixture("subject-login-start-response"),
+    beginSubjectReturnCompletion: () => contract.fixture("subject-login-start-response"),
+    getSubjectReturnRequestCode: () => contract.fixture("subject-return-code-response"),
+    objectToReturn: () => contract.fixture("subject-return-objection-response"),
+    listSubjectOpenLeaves: () => ({ leaves: state.openLeaves }),
+    decideSubjectOpenLeave: () => contract.fixture("subject-open-leave-decision-response"),
     contestSubjectRecovery: () => contract.fixture("subject-action-operation-response"),
     getSubjectRecord: ({ query }) => {
       const reply = contract.fixture("subject-record-response");
@@ -322,11 +363,13 @@ export function createStandInApi(contract, meStatic) {
     }),
     startSubjectPasskeyConfirmation: ({ body }) => {
       state.confirming = body.action;
+      state.confirmingFor = body.account ?? state.session.membership_handle;
       return contract.fixture("subject-passkey-start-response");
     },
     confirmSubjectPasskey: () => {
       Object.assign(state.session, {
         step_up_action: state.confirming,
+        step_up_account: state.confirmingFor,
         step_up_expires_at_unix_seconds: now() + 300,
       });
       return { action: state.confirming };
@@ -340,6 +383,11 @@ export function createStandInApi(contract, meStatic) {
       state.session = null;
       return null;
     },
+    listSubjectAccounts: () => ({ accounts: state.accounts }),
+    previewSubjectAccountUnlink: () => contract.fixture("subject-account-unlink-preview-response"),
+    unlinkSubjectAccount: () => contract.fixture("subject-action-operation-response"),
+    leaveSubjectAccount: () => contract.fixture("subject-action-operation-response"),
+    closeSubjectAccountDeparture: () => contract.fixture("subject-action-operation-response"),
     leaveSubjectMembership: () => contract.fixture("subject-action-operation-response"),
     closeSubjectDeparture: () => contract.fixture("subject-action-operation-response"),
     enrollSubjectRecoveryCodes: () => contract.fixture("subject-recovery-codes-response"),

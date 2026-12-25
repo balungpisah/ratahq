@@ -180,7 +180,70 @@ impl ConsumerClient {
         self.post_url(&url, body, idempotency, None, None).await
     }
 
-    /// File a dual-control `merge` or `split` proposal.
+    /// Read what there is to return of one person's account.
+    pub async fn get_identity_return_candidate(&self, subject: &str) -> Result<Value, Error> {
+        let url = endpoints::identity_url(
+            &self.origin,
+            &["persons", identity_segment(subject)?, "return"],
+        )?;
+        self.get_with_retry(&url).await
+    }
+
+    /// Read one approved return of an account.
+    pub async fn get_identity_return(&self, return_id: &str) -> Result<Value, Error> {
+        validate_operation_id(return_id)?;
+        let url = endpoints::identity_url(&self.origin, &["returns", return_id])?;
+        self.get_with_retry(&url).await
+    }
+
+    /// Make the notice of an approved return. The answer is the only one with its objection
+    /// code: put it into the notice and nowhere else.
+    pub async fn make_identity_return_notice(
+        &self,
+        return_id: &str,
+        body: &Value,
+        idempotency: Option<&str>,
+    ) -> Result<Value, Error> {
+        self.decide_return(return_id, &["notice"], body, idempotency)
+            .await
+    }
+
+    /// Record that the person was told of the return. The wait begins.
+    pub async fn record_identity_return_notice(
+        &self,
+        return_id: &str,
+        body: &Value,
+        idempotency: Option<&str>,
+    ) -> Result<Value, Error> {
+        self.decide_return(return_id, &["notice", "recorded"], body, idempotency)
+            .await
+    }
+
+    /// Stop an open return.
+    pub async fn stop_identity_return(
+        &self,
+        return_id: &str,
+        body: &Value,
+        idempotency: Option<&str>,
+    ) -> Result<Value, Error> {
+        self.decide_return(return_id, &["stop"], body, idempotency)
+            .await
+    }
+
+    async fn decide_return(
+        &self,
+        return_id: &str,
+        step: &[&str],
+        body: &Value,
+        idempotency: Option<&str>,
+    ) -> Result<Value, Error> {
+        validate_operation_id(return_id)?;
+        let segments = [&["returns", return_id], step].concat();
+        let url = endpoints::identity_url(&self.origin, &segments)?;
+        self.post_url(&url, body, idempotency, None, None).await
+    }
+
+    /// File a dual-control `merge`, `split` or `return` proposal.
     pub async fn propose_identity_change(
         &self,
         kind: &str,
@@ -235,6 +298,7 @@ fn proposals(kind: &str) -> Result<&'static str, Error> {
     match kind {
         "merge" => Ok("merge-proposals"),
         "split" => Ok("split-proposals"),
+        "return" => Ok("return-proposals"),
         _ => Err(Error::InvalidIdentityCoordinate),
     }
 }

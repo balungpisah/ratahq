@@ -12,6 +12,7 @@ mod claims;
 mod evidence;
 mod grants;
 mod history;
+mod linked_accounts;
 mod memberships;
 mod onboarding;
 mod operation;
@@ -19,6 +20,7 @@ mod projection;
 mod proposals;
 mod provider_routes;
 mod registration;
+mod returns;
 mod subject_actions;
 mod subject_invitations;
 mod subject_passkeys;
@@ -49,6 +51,7 @@ pub use evidence::{
     EvidenceRecordRequest, EvidenceTransitionRequest, PlatformHandleAnswer,
     SubmittedEvidenceRecord, SubmittedProtectedReference, SubmittedProvenance,
 };
+pub(crate) use grants::Permits;
 pub use grants::{
     NarrowOwnerPresentationGrantCommand, OwnerPresentationGrantNarrowedResult,
     OwnerPresentationGrantResult, OwnerPresentationGrantStatus,
@@ -61,6 +64,13 @@ pub use history::{
     OperationHistoryDescriptor,
 };
 pub(crate) use history::{ClaimSummaryBindings, registration_history_scope};
+pub use linked_accounts::{
+    EndingPermission, LinkedAccountDecision, SubjectAccount, SubjectAccountUnlinkedResult,
+    SubjectAccountsView, SubjectUnlinkPreview,
+};
+pub(crate) use linked_accounts::{
+    LinkedAccountChoices, account_named, left_with, linked_accounts_undecided,
+};
 pub use memberships::{
     EnrolMemberCommand, EnrolledMemberResult, MembershipView, PreparedClaimLink,
     SubjectClaimAcceptedResult, SubjectClaimPreview,
@@ -102,12 +112,20 @@ pub use registration::{
     RegistrationFilingCommand, RegistrationFilingResult, RegistrationRequestListView,
     RegistrationRequestView,
 };
+pub(crate) use returns::parse_return;
+pub use returns::{
+    DecideReturnCommand, IdentityReturnCandidate, IdentityReturnCandidateView,
+    IdentityReturnNotice, IdentityReturnOutcome, IdentityReturnView, OpenReturnView,
+    ProposeReturnCommand, ReturnConfirmation, ReturnNoticeMadeResult, ReturnNoticeRecordedResult,
+    ReturnObjectedResult, ReturnStoppedResult, ReturnableMembership,
+};
 pub use subject_actions::{
     SELF_VIEW_CLAIM_LIMIT, SubjectActionCommand, SubjectBindingLinkedResult,
     SubjectBindingUnlinkedResult, SubjectDepartureClosedResult, SubjectLeftResult,
-    SubjectRecordClaim, SubjectRecordCounts, SubjectRecordMembership, SubjectRecordProjection,
-    SubjectRecordView, SubjectRecoveryBegunResult, SubjectRecoveryCodesResult,
-    SubjectRecoveryContestedResult,
+    SubjectOpenLeaveDecidedResult, SubjectRecordClaim, SubjectRecordCounts,
+    SubjectRecordMembership, SubjectRecordProjection, SubjectRecordView,
+    SubjectRecoveryBegunResult, SubjectRecoveryCodesResult, SubjectRecoveryContestedResult,
+    SubjectReturnCompletedResult,
 };
 pub(crate) use subject_actions::{
     binding_not_found, class_insufficient, confirmation_required, nothing_to_contest,

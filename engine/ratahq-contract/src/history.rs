@@ -153,6 +153,12 @@ business_event_kinds! {
     SubjectPasskeyAdded => "subject-passkey-added",
     SubjectPasskeyRemovalRequested => "subject-passkey-removal-requested",
     SubjectPasskeyRemovalCancelled => "subject-passkey-removal-cancelled",
+    IdentityReturnNoticeMade => "identity-return-notice-made",
+    IdentityReturnNoticeRecorded => "identity-return-notice-recorded",
+    IdentityReturnStopped => "identity-return-stopped",
+    IdentityReturnObjected => "identity-return-objected",
+    SubjectReturnCompleted => "subject-return-completed",
+    SubjectOpenLeaveDecided => "subject-open-leave-decided",
 }
 
 #[cfg(test)]

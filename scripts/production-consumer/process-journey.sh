@@ -223,6 +223,16 @@ tests=(
     process_proves_zero_configuration_trust_from_platform_and_member_signals
     process_proves_the_operator_renews_its_own_access_on_the_server
 )
+# These need a second build with the test provider allowed, and a clock that only Linux can move.
+return_tests=(
+    process_returns_an_account_after_two_approvals_a_notice_and_the_wait
+    process_stops_the_return_of_an_account_after_an_objection
+)
+if [ "$(uname -s)" = Linux ]; then
+    tests+=("${return_tests[@]}")
+else
+    printf 'note: the return of an account runs on Linux only: %s\n' "${return_tests[*]}" >&2
+fi
 
 if [ "$#" -gt 1 ]; then
     fail 'usage: process-journey.sh [exact-process-test-name]'
@@ -236,6 +246,8 @@ if [ "$#" -eq 1 ]; then
         process_proves_the_operator_renews_its_own_access_on_the_server | \
         process_proves_backup_restore_into_isolated_database | \
         process_proves_live_trust_opinions_match_an_independent_engine_run | \
+        process_returns_an_account_after_two_approvals_a_notice_and_the_wait | \
+        process_stops_the_return_of_an_account_after_an_objection | \
         process_proves_zero_configuration_trust_from_platform_and_member_signals)
             tests=("$selected_test")
             ;;
@@ -245,6 +257,14 @@ fi
 
 for test_name in "${tests[@]}"; do
     output="$WORK_DIR/${test_name}.out"
+    target=production_consumer_process
+    features=
+    case " ${return_tests[*]} " in
+        *" $test_name "*)
+            target=account_return_process
+            features=dev-identity
+            ;;
+    esac
     set +e
     (
         cd "$ENGINE_ROOT"
@@ -253,8 +273,9 @@ for test_name in "${tests[@]}"; do
         export RATAHQ_PROCESS_POSTGRES_CONTAINER="$CONTAINER_NAME"
         export RATAHQ_PROCESS_POSTGRES_ENDPOINT="$expected_endpoint"
         export RATAHQ_PROCESS_POSTGRES_VOLUME="$VOLUME_NAME"
+        export RATAHQ_NAMED_TEST_FEATURES="$features"
         run_bounded 1200 "$SCRIPT_DIR/run-named-test.sh" ratahq-api \
-            test production_consumer_process "$test_name"
+            test "$target" "$test_name"
     ) 2>&1 | tee "$output"
     test_status=${PIPESTATUS[0]}
     set -e
@@ -269,7 +290,8 @@ for test_name in "${tests[@]}"; do
 done
 
 if rg -n 'RATAHQ_OPERATOR_TOKEN|maintenance[_ -]?token|direct SQL|sqlx::query|psql' \
-    "$ENGINE_ROOT/ratahq-api/tests/production_consumer_process.rs"; then
+    "$ENGINE_ROOT/ratahq-api/tests/production_consumer_process.rs" \
+    "$ENGINE_ROOT/ratahq-api/tests/account_return_process.rs"; then
     fail 'process fixture contains a normal-path bypass or direct SQL'
 fi
 

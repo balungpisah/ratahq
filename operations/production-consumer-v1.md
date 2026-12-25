@@ -107,8 +107,8 @@ dev-identity`), for local work with the dev-only `ratahq-test-idp`. The API proc
 exchange and the key refresh itself: it needs direct HTTPS egress to each route's public token
 endpoint and, when the route has one, its `jwks_uri`, which may be on another host (no proxy is
 used, so the address check sees the real destination). The subject-session key is HKDF-derived
-from `history_cursor_secret`; rotating that secret signs every person out and invalidates history
-cursors. Set `RATAHQ_API_TRUSTED_PROXY` to the edge (for example `caddy`) so per-client sign-in
+from `history_cursor_secret`; rotating that secret signs every person out, invalidates history
+cursors and ends the open codes of a [return](#return-of-an-account). Set `RATAHQ_API_TRUSTED_PROXY` to the edge (for example `caddy`) so per-client sign-in
 limits key on the real client address.
 
 Set `RATAHQ_API_SUBJECT_ORIGIN` to the https address of the person's page (compose derives
@@ -204,8 +204,9 @@ shape — `{"membership": "..."}` directly, or `{"application": "...", "subject"
 resolved through the pair reservation — and applies the transition through the ordinary
 commit path. `actor` is the client id of whoever decided it: the operator's own client or an
 identity adjudicator; any other is refused. The command cannot check who runs it, so name the
-person who really decided: history shows them, and whoever ends a membership may not approve
-the planned return of its person's account. Address the membership directly once it is terminal. `leave` and `close-termination` are refused: departure is the subject's own act and
+person who really decided: whoever ends a membership may not approve the return of its
+person's account. History shows the name that was given here, which is a claim and no proof;
+whoever can run commands on this host already controls the service. Address the membership directly once it is terminal. `leave` and `close-termination` are refused: departure is the subject's own act and
 needs that subject's capability, which the operator channel cannot hold
 (`docs/plans/end-person-authentication.md`, decision 2).
 
@@ -629,7 +630,12 @@ token, custody value or database URL, and the gate
   closed consumer problem vocabulary, the `ratahq_http_request_duration_seconds` histogram
   by route, `ratahq_work_duration_seconds{phase="service_lock_wait|mutation"}`,
   `ratahq_provider_key_refresh_total{outcome="changed|unchanged|failed"}` and
-  `ratahq_provider_key_routes{state="failing|expired"}`.
+  `ratahq_provider_key_routes{state="failing|expired"}`,
+  `ratahq_identity_returns{state="notice-due|waiting|ready|expired"}`,
+  `ratahq_identity_returns_overruling_new` (approved within the last hour),
+  `ratahq_identity_return_notice_due_age_seconds` (of the one that waits longest) and
+  `ratahq_identity_return_objections_refused_total` (see
+  [Return of an account](#return-of-an-account)).
   Work duration distinguishes lock contention from execution, including timeout observations;
   it does not separate synchronous staging from database time. Buckets extend through 60 seconds.
   Unregistered codes collapse into one `unregistered` label so a caller cannot grow cardinality.
@@ -640,7 +646,8 @@ token, custody value or database URL, and the gate
 readiness withdrawn, database unhealthy, a restart, a restart loop,
 authentication/authorization/stale-authority refusal surges, idempotency conflicts, capacity
 exhaustion, oversized requests, dependency failures, 5xx responses, p99 latency, access that is about
-to end, and sign-in provider keys that cannot be refreshed or ran out. Load them
+to end, sign-in provider keys that cannot be refreshed or ran out, and account returns that need an
+adjudicator. Load them
 unchanged; extend them only with rules over exported series.
 
 ### Sign-in provider keys
@@ -801,6 +808,153 @@ The console shows the same alerts without the role; read the metric for it.
 The alerts stop at the first scrape after the renewal. If the value is missing, the operator's access
 is disabled, or the process does not answer or is older than this metric.
 
+## Return of an account
+
+A person who lost every way to sign in to their RataHQ account can get it back with a new sign-in.
+Two adjudicators check the person, somebody tells the person, and after a wait the person finishes
+it. One adjudicator alone never finishes a return, and an objection never gives anybody access.
+
+**No deployment can finish a return yet**: it needs a sign-in to RataHQ itself, which does not exist
+yet. No command or request creates such a sign-in route. An application's own route does not count.
+Until it exists, do not file a return: nobody could give you a request code. Contain a stolen
+account with a recorded compromise instead.
+
+### Who can ask for it
+
+`GET /api/v1/management/identity/persons/{subject}/return`, or **Read what can come back** in the
+console, names the `ground`: the account was compromised, a split left the person without a sign-in,
+or the person has no sign-in to RataHQ. It is empty while the person can still sign in, or while a
+recovery or a return is open. A person whose memberships were all superseded by one adjudicator alone
+may ask too; they are listed in `superseded_alone`, both adjudicators record their check, and whoever
+superseded them may not approve. Do not end the last membership of a person who may want to come
+back: without any current membership there is no account to return.
+
+### Check the person
+
+Each adjudicator checks alone, and before looking at what the other one found.
+
+- Agree on a call in which you see the person, or meet them. An e-mail or a chat message is no check.
+- Compare an identity document with the person in front of you, or ask somebody who knows them.
+- Ask about the account: which products, since when, roughly which records. Do not say what you see.
+- Record only the kind of check: `known-in-person`, `video-with-document`,
+  `document-and-account-history` or `other-recorded-offline`. Keep notes about the person outside
+  RataHQ, and never write names or addresses into `reason_class`. History shows it.
+- Refuse when you are not sure. The person can ask again.
+- Never file or approve the return of your own account, or of somebody you act for. The service
+  cannot know whose account it is. Two other adjudicators do it.
+
+Both must record a check where the person never had a sign-in, where one adjudicator alone superseded
+their memberships, and where there is no contact or it is disputed. `needs_both_checks` names the
+first two. Without a contact the service asks for both when you file. Check in every other case too.
+
+**The request code comes from the person, to each adjudicator separately.** The person signs in on
+the `/me` page with a provider account that they never used for RataHQ, and reads the code there.
+Never pass it on to the other adjudicator, and do not accept it from them. Two codes that came
+separately are what shows that nobody exchanged the provider account; the service cannot check how
+you got yours. The code is valid for seven days, names the provider account and lets nobody in.
+
+### File, approve and tell the person
+
+1. The first adjudicator files the return: which memberships come back, which holds end, and how the
+   person can be told. The RataHQ account always comes back. Name the contact truthfully:
+   `application-record`, `adjudicator-record`, `none-on-record` or `contact-disputed`.
+2. The second adjudicator reads the proposal, checks the person, enters the code that the person gave
+   *them*, and approves. The approval opens the return. Nobody has access yet.
+3. **The adjudicator who did not file it sends the notice.** Use the contact that was on record before
+   the return, never one that the person gave during the check. **Make the notice** shows an
+   objection code. Put it into the notice and nowhere else, not into a ticket or a chat.
+4. Say in the notice that somebody asked for this account to come back with a new sign-in, that this
+   can be finished 72 hours after this notice was recorded, and that the reader can stop it on the `/me` page with the code, under
+   "I Did Not Ask for a New Sign-In", without signing in. Somebody who still signs in can only read
+   until the return ends.
+5. After sending it, choose **Record that the person was told**. Only then do the 72 hours begin. The
+   service cannot see whether anything was sent, so the return names who recorded it and when. The
+   other adjudicator reads that and asks.
+
+Where there is no contact or it is disputed, the 72 hours begin with the approval and the owner may
+hear nothing. The two checks are then the only protection.
+
+`RataHQReturnNoticeDue` means that one approved return waited a day for its notice. Making the notice
+again gives the same code as long as `history_cursor_secret` is the same. After that secret is
+replaced, every open code is useless: make and send a new notice for each open return. The number of
+notices is limited; `429 identity-return-notice-limited` says when to try again.
+
+### Finish
+
+After the wait the person has 30 days to sign in once more with the same provider account, under
+"I Lost Access". Then every earlier sign-in, session, recovery code and passkey is gone. The page
+asks for new recovery codes and a new passkey. A leave of a product that was begun before the return
+waits for the person, who stays or leaves after a separate confirmation.
+
+The person always gets the same refusal, whatever the reason. If they say that it does not work, read
+the return: it says whether the wait is still running, the time is over, or a sign-in was taken away.
+
+- **It ran out of time** (`RataHQReturnExpired`): choose **Close the expired return**. Do it soon: until
+  then a sign-in of the person that still works can only read. A new one needs two adjudicators
+  again, and nothing has to be overruled.
+- **`sign_in_taken`**: one adjudicator alone may always take a sign-in away, also while a return is
+  open, because a thief's sign-in must be closable at once. The return can then not be finished. It is
+  also shown when the new provider account came into use in the meantime. Two adjudicators stop the
+  return and approve a new one that names it as overruled. Whoever took the sign-in away
+  cannot approve it. The same holds when that return has run out of time: it counts as stopped.
+- **An adjudicator who filed or approved it lost the role**: a pending proposal of a revoked
+  adjudicator can no longer be approved, so file it again. For an approved return, have another
+  adjudicator check the person again, and stop the return if the revocation had to do with misuse.
+
+### Objections
+
+A sign-in of the person that still works, the objection code, or any one adjudicator stops a return
+at any time before it is finished. The return names which of them it was, and who had been shown the
+code. The next return has to name the stopped one, or wait 30 days.
+
+1. Ask the person over the contact on record whether they objected. The code can also have been used
+   by an adjudicator who saw it.
+2. If they objected, somebody else asked for their account. Record a compromise if a sign-in may be
+   in the wrong hands, and file nothing.
+3. If they did not, check the person again from the start. Two adjudicators can then go on by naming
+   the stopped return. `RataHQReturnOverrulesObjection` pages for each of them, so that somebody else
+   looks at it too. A second one approved within the same hour does not page again.
+
+**Going on after an objection closes every sign-in the person has left**, at the approval and not only
+at the end: whoever objected with one could otherwise stop every return. If the objection was the
+owner's own, they are locked out by it. The sign-ins stay closed when that return is stopped or runs
+out, and no command opens them again. What is left is a new return, with the owner's own request
+code. Where that return was stopped, name it, or wait 30 days; where it ran out, nothing has to be
+named. So go on only after a new check, and stop such a return as soon as there is a doubt.
+
+`RataHQReturnObjectionCodesRefused` means many wrong codes. A code cannot be guessed. Look for
+automated traffic, or for people whose notice still has a code from before the secret was replaced.
+
+Wrong objection codes are checked in the same queue as every change, so they are answered later while
+the service is busy. This is a known limit. A wrong and a right code take the same way through the
+service, and the limit for each address (five at once, then one a minute) keeps the queue short.
+
+### Find an open proposal or return
+
+The view of the person names both, by `open_proposal_id` and `open_return_id`: read
+`GET …/persons/{subject}/return`, or choose **Read what can come back**. The refusal of a second filing
+names the id too. There is no list of all of them, and an alert names nobody. Where you do not know
+the person, ask whoever holds the management credential for the history
+(`GET /api/v1/management/history`): `identity-proposal-approved` and the `identity-return-…` events have
+the id of the return and name no person. `GET …/returns/{return_id}` then says whose it is, its state
+and who acted on it.
+
+### Compromise, held names and leaves
+
+- A product account name that the compromise already quarantined cannot be quarantined a second time
+  to record a separate decision about it, so a return brings it back. Keeping it
+  out takes a restore of the name and a second quarantine, and no command does either yet.
+- After a code recovery the record of the compromise is gone, but the account names that it
+  quarantined stay quarantined. A later return lists them in `names_held` and leaves them out. No
+  command restores one yet.
+- Answer a leave that a thief began by recording the compromise first, and record it again after a
+  code recovery. The recovery gives control back, so the thief's sign-in could open a session, finish
+  the leave or object to a return. Recording the compromise again closes it.
+- Whoever recorded the compromise cannot approve the return.
+
+After a restore, read [the removals list](#the-removals-list) for what happens to open and finished
+returns.
+
 ## Rotation and revocation
 
 An authenticated management bearer rotates or disables a consumer client through
@@ -825,7 +979,7 @@ suspension does not replace a key. Both actions are in business history, and
 **The secrets that authenticate stored data cannot be rotated.** The stored rows, the authority
 head, the evidence and the removals list are verified with the secrets they were written under, and
 the service keeps no older ones. Only `history_cursor_secret` (every person signs in again, history
-cursors end) and the provider client secrets can be replaced. If any other custody secret leaks,
+cursors end, and every open [return](#return-of-an-account) needs a new notice) and the provider client secrets can be replaced. If any other custody secret leaks,
 start a new ledger with new custody (`operations/clean-cut-deployment.md`); what the old ledger
 holds does not move over. Management-bootstrap changes require a reviewed ceremony. Do not replace
 mounted signing material underneath a running process and do not edit authority rows.
@@ -893,7 +1047,7 @@ Starting recovery, expiry of the code session and an objection leave them intact
 After completion the person must sign in to RataHQ again to add a replacement.
 
 **Restoring a backup from before completion brings the old passkeys back.**
-The removals list does not replay a recovery. Check recovery records after a
+The removals list does not replay a recovery with a code. Check recovery records after a
 restore. Repeat the affected recovery, including the waiting period and independent
 review, before relying on the reset. If the restored copy already has a pending
 attempt, review that attempt and complete it only if eligible. Have the person
@@ -908,16 +1062,34 @@ one replacement again. Ask the person to sign in and register a new passkey.
 A backup is older than what happened after it. Without more, a restore brings back a person who
 left after the backup was taken, and the content of a record that was erased after it. The
 removals list prevents this. It is one file, kept apart from the database backups, with every
-departure, every erasure and every account a person linked. At each start, before the service
-answers anybody, it applies what the database lacks. `seed` and the offline commands that write do
-the same before they write. Without a list the service does not start.
+departure, every cancelled leave, every undone merge, every erasure, every person whose access was
+closed, every account return that is over and every account a person linked or unlinked. At each
+start, before the service answers anybody, it applies what the database lacks. `seed` and the
+offline commands that write do the same before they write. Without a list the service does not
+start.
 
-The file format is `ratahq-removals-list/7`. A copy from before a person linked an account still
-has the application's own sign-in to it. The start ends that sign-in again, with its sessions,
-recovery codes and open invitation, before anybody can use it. It does not repeat the link: the
-person links the account anew. A start first ends what the listed splits ended and then applies the
-links, because a merged person can link no account again before the split. It checks the rows by the
-rules of a start before each commit, so it never leaves a database that the next start refuses.
+The file format is `ratahq-removals-list/8`. A copy from before a person linked an account still has
+the application's own sign-in to it. The start ends that sign-in again, with its sessions, recovery
+codes and open invitation, before anybody can use it. It does not repeat the link: the person links
+the account anew. Nobody else can: the entry carries keyed checks of who linked it, and a link by
+another person is refused. If that person does not come back, the account stays closed.
+
+A copy from before an account was unlinked still has the link. The start ends it, with the
+permissions that end with an unlink, and the application's sign-in opens the account again. A
+sign-in that the unlink itself left closed does not: a completed return had closed it, somebody used
+it for another account by then, or it had been removed before. The entry carries a keyed check of
+each, and they stay closed on every copy, also on one from before the link. For an
+account that was linked and unlinked more than once the last entry in the file decides, whichever of
+them the copy has. The unlink waits while the copy still needs a split that the adjudicators have to
+repeat, or while a check, a recovery, an account return or a compromise holds the person in it.
+Until then nobody uses the account and nobody links it. It is done as soon as nothing holds the
+person any more, at the latest at the next start. `startup-removals-settled` counts those that wait
+as `unlinks_waiting` and is then a warning: finish what holds the person.
+
+A start first ends what the listed splits ended and then applies the links and unlinks, because a
+merged person can link no account again before the split. After the departures it closes the access
+that was closed and stops the returns that are over. It checks the rows by the rules of a start
+before each commit, so it never leaves a database that the next start refuses.
 
 Each leave has its own identifier.
 The opening and closure share it. A split records the identifiers it cancelled
@@ -937,6 +1109,49 @@ cancellation event is sent, so the application must read the current state after
 a restore. If a copy from before a merge lacks the sign-in a person left with,
 and that merge is then undone for the first time, their leave is cancelled. The
 person sees the notice and can leave again.
+**Closed access.** A recorded compromise and a completed account return each add an entry for
+the person, by a keyed check and not by name. Each closing has a random identifier of its own, and
+the database keeps those that a person's access already had. At the start, every listed closing
+that the copy does not know closes the access there: the sign-ins that were open stop working, and
+the person is compromised in that copy. It does not matter how far the copy went on, so this also
+holds when an older backup was started and used, and another one is restored after that.
+An entry of a return also ends their codes and passkeys. Whoever was merged into the person by then
+has an entry of their own, and where the copy has a merge, whoever holds the access is closed. A
+person who recovered with a code after a compromise is closed again in a copy from before the
+compromise, so repeat the recovery after such a restore. A copy from after the recovery knows the
+compromise and stays as it was.
+The entry also has a keyed check of each adjudicator who recorded the compromise since the person
+last had control. After the restore they still cannot approve that person's recovery or return.
+Each check also covers the identifier of the closing it was written for, so the list does not show
+which closings had the same adjudicator. The checks are made with the handle key. If that key were
+ever changed, none of them would match any more: whoever recorded a compromise could then approve
+after a restore, without any warning. Do not change the handle key while the list is in use.
+
+**Account returns.** [Return of an account](#return-of-an-account) says how one goes. A return that was stopped or completed is listed with its identifier. A copy in
+which it is still open stops it, and its proposal can no longer be approved. A copy that lacks a
+completed return does not get the new sign-in: the person needs a new return. Where the person's
+view names a stopped return, the new one must name it. A return with no entry goes on in the copy
+with the deadlines it had. A leave that a return or the returned person cancelled is listed too and
+stays cancelled.
+After a restore, read each open return again before anybody acts on it, and tell each person whose
+return is gone from the copy that they need a new one.
+
+A person has one open proposal for a return at a time. It lasts up to seven days, and a wrong one
+keeps a right one out. [The view of the person](#find-an-open-proposal-or-return) names it, and the
+proposal names the client id of whoever filed it. Any other adjudicator can refuse it, and the right one can be filed at once.
+After the approval any adjudicator can stop the return. The next one then has to name the stopped
+one, or wait 30 days. If the same adjudicator keeps filing wrong proposals or keeps stopping
+returns, no command prevents it: history names them each time. Have another adjudicator refuse or
+overrule, and take the adjudicator role from that client if it goes on.
+Where there is no contact on record, or it is disputed, nobody can be told. The wait then starts with
+the approval, and the return can be completed without any notice, so its owner may hear nothing of
+it. That is why both adjudicators have to record how they checked the person. The view of the return
+says which of the two began the wait: `approved_without_contact`, or `notice_recorded_by_client_id`
+and `notice_recorded_at_unix_seconds`.
+Only the adjudicator who makes the notice is shown the objection code. History and the view of the
+return name each of them with the time. An objection says "somebody with the objection code": it can
+have been the person or one of those adjudicators, so ask the person before you file again.
+
 A leave that the repeated split cancels does not count as evidence of who left,
 so it is no reason to refuse a named assignment.
 The database rows have one form too, and there is no reader for an earlier one. A release that
@@ -976,6 +1191,15 @@ On `RataHQListedSplitPending`, have two adjudicators repeat each outstanding spl
 using the original evidence. Restart after approval to refresh the startup gauge
 `ratahq_startup_splits_pending` and confirm that it is zero.
 
+A split is refused while one of its people is compromised or in a recovery or return. If the list
+closed the access of the person who goes on, use this order:
+
+1. Bring back the person who goes on, by a recovery or a return.
+2. Repeat the split. If the list also closed the access of the person who is separated, that closing
+   waits for the split and applies in the same step. They are compromised from then on, and whoever
+   recorded it cannot approve their return.
+3. Bring back the person who was separated.
+
 The list can name the merged membership that was left without identifying
 which of the two people left it. If approval of a named assignment is refused
 for that reason, a statement from the people cannot change the refusal; tell
@@ -998,9 +1222,9 @@ write and that is not part of the database or its backups. Then:
 | Situation | What happens |
 | --- | --- |
 | First start with an empty database | The list is created. |
-| Start with an existing database, and the file is missing | The start is refused. Put back the newest copy. Only if there never was a list, run `ratahq-api removals init`: it creates one from the departures, erasures and linked accounts the database holds. |
-| Normal start | Both sides are compared. The log event `startup-removals-settled` gives the counts: `listed`, `splits_pending`, `departures_applied`, `links_applied`, `erasures_applied`, `not_present`, `other_content`, `appended`. |
-| A person leaves or closes the departure, links an account, a merge is split, or a record is erased | The entry is on disk before the request is answered. If it cannot be written, the request fails and the process stops. The database already holds the change, and the next start adds it to the list or is refused. |
+| Start with an existing database, and the file is missing | The start is refused. Put back the newest copy. Only if there never was a list, run `ratahq-api removals init`: it creates one from what the database holds. |
+| Normal start | Both sides are compared. The log event `startup-removals-settled` gives the counts: `listed`, `splits_pending`, `departures_applied`, `links_applied`, `unlinks_applied`, `unlinks_waiting`, `access_closed`, `returns_stopped`, `erasures_applied`, `not_present`, `other_content`, `appended`. |
+| A person leaves, closes the departure or cancels the leave, links or unlinks an account, a merge is split, a record is erased, a compromise is recorded, or an account return is stopped or completed | The entry is on disk before the request is answered. If it cannot be written, the request fails and the process stops. The database already holds the change, and the next start adds it to the list or is refused. |
 | A changed, missing, reordered or foreign line | The start is refused. |
 | The database holds a listed membership id for another person | The start is refused, and the message gives the line. The database went on with an older copy of the list, or without one. Use the list this database ran with, or restore the backup again and start it with the newest list. |
 | `removals_file` is not set | The start is refused. Only a development setup without real people may set `"development_without_removals_list": true` instead; every start then logs the warning `startup-removals-disabled-for-development`, and a restore can undo a removal. |
@@ -1010,17 +1234,36 @@ sign-ins. Whoever signed in for the first time since then counts as never having
 invitation works for them again, also one that the copy still holds open. Before the application
 issues new invitations, check the open ones and find out, from its own records, who had signed in.
 
+A sign-in that a person removed after the copy was made comes back with it and opens the account
+again. The list does not record that either, except where the account was unlinked after the sign-in
+was removed. No command of an operator removes a single sign-in.
+
+1. If the newer database can still be served, read its history before you replace it:
+   `GET /api/v1/management/history?kind=subject-binding-unlinked&from=<time of the backup>`, the
+   time in Unix seconds. Each event names the application and the membership handle, not the person
+   or the sign-in. The restored copy does not have these events.
+2. Have the application tell each of these people, over the contact it has on record, to open `/me`
+   and remove the sign-in again. If the history cannot be read, have it tell everybody who may have
+   removed one since the backup.
+3. If the sign-in may be in the wrong hands, do not wait for the person: an adjudicator records a
+   compromise. That closes every sign-in of the person, not only this one, and a code recovery opens
+   none of them again. The command needs the id of the person, which the history does not show.
+
 To restore: put the **newest** copy of the list in place, then start the restored database or run
 an offline command on it. A listed erasure also erases a record that was corrected or revoked in
 that database. Lines that are missing at the end of an old copy cannot be noticed, so an old copy
 silently forgets the last removals. Copy the list off the host often, apart from the backups. Encrypt the copies: the
-file has no names or account references, but an erasure entry holds the signed transition with the
-reason its author wrote.
+file has no names or account references, but it has keyed checks of people and of the adjudicators
+who recorded a compromise, and an erasure entry holds the signed transition with the reason its
+author wrote.
 
 What the list does not do:
 
-- It covers departures, erasures and linked accounts, nothing else. Of a linked account it repeats
-  only that the application's own sign-in ended, not who linked it.
+- It covers departures, cancelled leaves, undone merges, erasures, closed access, account returns
+  that are over and accounts that were linked or unlinked, nothing else. Of a linked account it
+  repeats only that the application's own sign-in ended, not who linked it. A sign-in, a code
+  recovery, a new passkey or an open return from after the backup is lost, and a sign-in that a
+  person removed since then is back.
 - A removal of a membership or record that the restored database does not hold is counted as
   `not_present`; there is nothing to apply. A departure is looked up under every id and subject the
   membership had, so a backup from before a claim or a merge is covered.

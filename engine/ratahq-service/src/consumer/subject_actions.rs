@@ -16,8 +16,8 @@ use std::collections::BTreeMap;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use ratahq_identity::{
-    IdentityError, LoginExpectation, MembershipRecord, STEP_UP_MAX_AGE_SECONDS, StepUpAction,
-    SubjectSessionAnchor,
+    IdentityError, LoginExpectation, MembershipRecord, MembershipState, STEP_UP_MAX_AGE_SECONDS,
+    StepUpAction, SubjectSessionAnchor, domain::MembershipId,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -116,9 +116,10 @@ pub(crate) fn subject_action_refusal(error: IdentityError) -> ServiceError {
         IdentityError::ConfirmsOneMembership { .. } => other_accounts(),
         IdentityError::LinkNeedsRecoveryCodes => recovery_codes_required(),
         IdentityError::AccountAlreadyHeld { application } => account_already_held(&application),
-        IdentityError::SubjectMismatch { .. } | IdentityError::SubjectCapabilityRefused { .. } => {
-            subject_refused()
-        }
+        IdentityError::LinkedAccountsUndecided => super::linked_accounts_undecided(),
+        IdentityError::SubjectMismatch { .. }
+        | IdentityError::SubjectCapabilityRefused { .. }
+        | IdentityError::ReturnRefused { .. } => subject_refused(),
         other => ServiceError::Identity(other),
     }
 }
@@ -200,6 +201,41 @@ subject_result!(
     SubjectRecoveryContested
 );
 
+subject_result!(
+    SubjectReturnCompletedResult,
+    "subject-return-complete",
+    SubjectReturnCompleted
+);
+
+/// The receipt of what a returned person decided about a leave they found begun. It belongs to
+/// their RataHQ account; the product hears of its own membership separately.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubjectOpenLeaveDecidedResult {
+    pub operation_id: String,
+    /// `finished` or `cancelled`.
+    pub state: String,
+    /// The state of the membership the leave was of, right after.
+    pub membership_state: MembershipState,
+    /// Of the RataHQ account.
+    pub membership_handle: String,
+}
+
+impl ConsumerOperationResult for SubjectOpenLeaveDecidedResult {
+    const OPERATION_KIND: &'static str = "subject-open-leave-decide";
+
+    fn history_descriptor(&self) -> OperationHistoryDescriptor {
+        OperationHistoryDescriptor {
+            kind: ratahq_store::BusinessEventKind::SubjectOpenLeaveDecided,
+            target_id: Some(self.membership_handle.clone()),
+            target_secondary_id: None,
+            state: history_state(&self.state),
+            epoch: None,
+            affected_scope: AffectedHistoryScope::CallerWorkload,
+        }
+    }
+}
+
 fn history_state(state: &str) -> &'static str {
     match state {
         "cancelled" => "cancelled",
@@ -210,6 +246,10 @@ fn history_state(state: &str) -> &'static str {
         "enrolled" => "enrolled",
         "recovery-held" => "recovery-held",
         "contested" => "contested",
+        "active" => "active",
+        "restricted" => "restricted",
+        "suspended" => "suspended",
+        "finished" => "finished",
         _ => "recorded",
     }
 }
@@ -299,11 +339,11 @@ impl ReadCore {
 impl RataHqService {
     fn subject_result_parts(
         &self,
-        anchor: &SubjectSessionAnchor,
+        account: &MembershipId,
     ) -> Result<(String, String, String), ServiceError> {
         let membership = self
             .identity()
-            .membership(&anchor.membership)
+            .membership(account)
             .ok_or_else(subject_refused)?;
         Ok((
             membership.application.to_string(),
@@ -360,21 +400,53 @@ impl RataHqService {
             if self.pending_history().is_none() {
                 store_view(self, prepared.intent, now, now, result)?;
             } else {
-                let mut event = super::history::build_operation_history_event(
-                    self,
-                    &result.operation_id,
-                    &prepared.intent.key,
-                    result.history_descriptor(),
-                    now,
-                    None,
-                );
-                event.operation_id = None;
-                if let Some(history) = self.pending_history() {
-                    history.events.push(event);
-                }
+                self.publish_beside(&prepared.intent, &result, now);
             }
         }
         Ok(())
+    }
+
+    /// Tell another workload of `result` too, in the history of the operation already staged.
+    fn publish_beside(
+        &mut self,
+        intent: &ConsumerOperationIntent,
+        result: &impl ConsumerOperationResult,
+        now: u64,
+    ) {
+        let mut event = super::history::build_operation_history_event(
+            self,
+            &intent.operation_id,
+            &intent.key,
+            result.history_descriptor(),
+            now,
+            None,
+        );
+        event.operation_id = None;
+        if let Some(history) = self.pending_history() {
+            history.events.push(event);
+        }
+    }
+
+    /// The receipt of a completed return, for the person's RataHQ account.
+    pub(crate) fn record_completed_return(
+        &mut self,
+        completion: &ratahq_identity::ReturnCompletion,
+        now: u64,
+    ) -> Result<(), ServiceError> {
+        let prepared = self.core.prepare_subject_membership_action(
+            &completion.membership,
+            SubjectReturnCompletedResult::OPERATION_KIND,
+            "return",
+            completion.return_id.as_str(),
+            None,
+        )?;
+        let result = SubjectReturnCompletedResult {
+            operation_id: prepared.intent.operation_id.clone(),
+            application: prepared.command.application,
+            membership_handle: prepared.command.membership_handle,
+            state: completion.membership_state.as_token().to_owned(),
+        };
+        store_view(self, prepared.intent, now, now, result).map(|_| ())
     }
 
     /// Leave the session's membership with a fresh `Leave` step-up; returns the departure
@@ -383,6 +455,7 @@ impl RataHqService {
         &mut self,
         prepared: PreparedConsumerOperation<SubjectActionCommand>,
         anchor: &SubjectSessionAnchor,
+        choices: super::LinkedAccountChoices,
         now: u64,
     ) -> Result<(OperationView<SubjectLeftResult>, SubjectSessionAnchor), ServiceError> {
         let PreparedConsumerOperation { intent, .. } = prepared;
@@ -391,13 +464,22 @@ impl RataHqService {
             .identity()
             .stepped_up_capability_from_anchor(anchor, StepUpAction::Leave, now)
             .map_err(subject_action_refusal)?;
-        let departure = self.subject_leave_application_at(cap, now)?;
+        let left = super::left_with(&choices);
+        let departure = if choices.is_empty() {
+            self.subject_leave_application_at(cap, now)?
+        } else {
+            self.leave_with_choices(&cap, choices, now)?;
+            self.identity()
+                .departure_capability(cap)
+                .map_err(subject_action_refusal)?
+        };
         self.note_subject_leave(&anchor.membership)?;
         let departure_anchor = self
             .identity()
             .session_anchor(&departure)
             .map_err(subject_action_refusal)?;
-        let (application, membership_handle, state) = self.subject_result_parts(anchor)?;
+        let (application, membership_handle, state) =
+            self.subject_result_parts(&anchor.membership)?;
         let result = SubjectLeftResult {
             operation_id: intent.operation_id.clone(),
             application,
@@ -405,31 +487,136 @@ impl RataHqService {
             state,
         };
         let view = store_view(self, intent, now, now, result)?;
+        self.note_linked_accounts(&left, SubjectLeftResult::OPERATION_KIND, now)?;
         Ok((view, departure_anchor))
     }
 
-    /// Close the departure of the session's membership as `terminated`.
-    pub(crate) fn subject_close_departure_operation(
+    /// Leave one linked account, which the `Leave` step-up names, from the RataHQ session.
+    pub(crate) fn subject_leave_account_operation(
         &mut self,
         prepared: PreparedConsumerOperation<SubjectActionCommand>,
         anchor: &SubjectSessionAnchor,
+        account: &MembershipId,
         now: u64,
-    ) -> Result<OperationView<SubjectDepartureClosedResult>, ServiceError> {
+    ) -> Result<OperationView<SubjectLeftResult>, ServiceError> {
         let PreparedConsumerOperation { intent, .. } = prepared;
         self.client_authority_mut().observe_service_time(now)?;
         let cap = self
             .identity()
-            .stepped_up_capability_from_anchor(anchor, StepUpAction::Leave, now)
+            .stepped_up_capability_for_account(anchor, account, StepUpAction::Leave, now)
             .map_err(subject_action_refusal)?;
-        let state = self.subject_close_departure(&cap)?;
-        let (application, membership_handle, _) = self.subject_result_parts(anchor)?;
-        let result = SubjectDepartureClosedResult {
+        // Another one's own sign-in can still open it, and it ends as if left from there.
+        let linked_by = self
+            .identity()
+            .membership(account)
+            .filter(|held| self.identity().is_linked_account(held))
+            .map(|held| held.subject.clone());
+        self.subject_leave_application_at(cap, now)?;
+        self.note_subject_leave(account)?;
+        if let Some(person) = linked_by {
+            self.end_permissions_elsewhere(account, &person)?;
+        }
+        let (application, membership_handle, state) = self.subject_result_parts(account)?;
+        let result = SubjectLeftResult {
             operation_id: intent.operation_id.clone(),
             application,
             membership_handle,
             state,
         };
         store_view(self, intent, now, now, result)
+    }
+
+    /// Finish or cancel a leave the returned person found begun. A finished one is the same
+    /// closure for the product as one from a departure session.
+    pub(crate) fn subject_decide_open_leave(
+        &mut self,
+        prepared: PreparedConsumerOperation<SubjectActionCommand>,
+        anchor: &SubjectSessionAnchor,
+        membership: &ratahq_identity::domain::MembershipId,
+        decision: ratahq_identity::LeaveDecision,
+        now: u64,
+    ) -> Result<OperationView<SubjectOpenLeaveDecidedResult>, ServiceError> {
+        self.client_authority_mut().observe_service_time(now)?;
+        let cap = self
+            .identity()
+            .stepped_up_capability_from_anchor(anchor, StepUpAction::Leave, now)
+            .map_err(subject_action_refusal)?;
+        let decided = self.decide_open_leave(&cap, membership, decision)?;
+        let PreparedConsumerOperation {
+            command, intent, ..
+        } = prepared;
+        let result = SubjectOpenLeaveDecidedResult {
+            operation_id: intent.operation_id.clone(),
+            state: match decision {
+                ratahq_identity::LeaveDecision::Finish => "finished",
+                ratahq_identity::LeaveDecision::Cancel => "cancelled",
+            }
+            .to_owned(),
+            membership_state: decided.state,
+            membership_handle: command.membership_handle,
+        };
+        let operation = intent.operation_id.clone();
+        let view = store_view(self, intent, now, now, result)?;
+        if decision == ratahq_identity::LeaveDecision::Finish {
+            let closed = self.core.prepare_subject_membership_action(
+                membership,
+                SubjectDepartureClosedResult::OPERATION_KIND,
+                StepUpAction::Leave.as_token(),
+                &operation,
+                None,
+            )?;
+            let told = SubjectDepartureClosedResult {
+                operation_id: closed.intent.operation_id.clone(),
+                application: closed.command.application,
+                membership_handle: closed.command.membership_handle,
+                state: decided.state.as_token().to_owned(),
+            };
+            self.publish_beside(&closed.intent, &told, now);
+        }
+        self.publish_leave_cancellations(decided.cancelled, now)?;
+        Ok(view)
+    }
+
+    /// Close the departure of `account` as `terminated`: the one the session left, or a linked
+    /// one that its person left from RataHQ. `choices` are for linked accounts that a merge
+    /// brought since the person left RataHQ.
+    pub(crate) fn subject_close_departure_operation(
+        &mut self,
+        prepared: PreparedConsumerOperation<SubjectActionCommand>,
+        anchor: &SubjectSessionAnchor,
+        account: &MembershipId,
+        choices: super::LinkedAccountChoices,
+        now: u64,
+    ) -> Result<OperationView<SubjectDepartureClosedResult>, ServiceError> {
+        let PreparedConsumerOperation { intent, .. } = prepared;
+        self.client_authority_mut().observe_service_time(now)?;
+        let cap = self
+            .identity()
+            .stepped_up_capability_for_account(anchor, account, StepUpAction::Leave, now)
+            .map_err(subject_action_refusal)?;
+        if !choices.is_empty() {
+            self.leave_with_choices(&cap, choices, now)?;
+        }
+        let from_ratahq = self
+            .identity()
+            .membership(account)
+            .is_some_and(|held| self.identity().is_ratahq_account(held));
+        let linked = if from_ratahq {
+            self.identity().linked_departures(cap.subject())
+        } else {
+            Vec::new()
+        };
+        let state = self.subject_close_departure(&cap)?;
+        let (application, membership_handle, _) = self.subject_result_parts(account)?;
+        let result = SubjectDepartureClosedResult {
+            operation_id: intent.operation_id.clone(),
+            application,
+            membership_handle,
+            state,
+        };
+        let view = store_view(self, intent, now, now, result)?;
+        self.note_linked_accounts(&linked, SubjectDepartureClosedResult::OPERATION_KIND, now)?;
+        Ok(view)
     }
 
     /// Link the principal of a fresh `purpose=link` login into the session's membership. The
@@ -471,7 +658,7 @@ impl RataHqService {
         }
         self.subject_link_binding(&cap, verified, now)
             .map_err(subject_action_refusal)?;
-        let (application, membership_handle, _) = self.subject_result_parts(anchor)?;
+        let (application, membership_handle, _) = self.subject_result_parts(&anchor.membership)?;
         let result = SubjectBindingLinkedResult {
             operation_id: intent.operation_id.clone(),
             application,
@@ -497,7 +684,7 @@ impl RataHqService {
             .map_err(subject_action_refusal)?;
         self.subject_unlink_binding(&cap, binding)
             .map_err(subject_action_refusal)?;
-        let (application, membership_handle, _) = self.subject_result_parts(anchor)?;
+        let (application, membership_handle, _) = self.subject_result_parts(&anchor.membership)?;
         let result = SubjectBindingUnlinkedResult {
             operation_id: intent.operation_id.clone(),
             application,
@@ -526,7 +713,7 @@ impl RataHqService {
             .map_err(subject_action_refusal)?;
         self.subject_enroll_recovery_codes(&cap, material, now)
             .map_err(subject_action_refusal)?;
-        let (application, membership_handle, _) = self.subject_result_parts(anchor)?;
+        let (application, membership_handle, _) = self.subject_result_parts(&anchor.membership)?;
         let result = SubjectRecoveryCodesResult {
             operation_id: intent.operation_id.clone(),
             application,
@@ -565,7 +752,7 @@ impl RataHqService {
             .recovery_status(&cap)
             .map(|status| status.quarantine_until)
             .ok_or_else(subject_refused)?;
-        let (application, membership_handle, _) = self.subject_result_parts(&anchor)?;
+        let (application, membership_handle, _) = self.subject_result_parts(&anchor.membership)?;
         let result = SubjectRecoveryBegunResult {
             operation_id: intent.operation_id.clone(),
             application,
@@ -591,7 +778,7 @@ impl RataHqService {
             .map_err(|_| subject_refused())?;
         self.subject_contest_recovery(&cap, now)
             .map_err(|_| crate::consumer::nothing_to_contest())?;
-        let (application, membership_handle, _) = self.subject_result_parts(anchor)?;
+        let (application, membership_handle, _) = self.subject_result_parts(&anchor.membership)?;
         let result = SubjectRecoveryContestedResult {
             operation_id: intent.operation_id.clone(),
             application,

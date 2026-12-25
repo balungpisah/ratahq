@@ -84,6 +84,10 @@ pub struct MergeRecord {
     pub bindings: Vec<MergedBinding>,
     /// Protected lineage between the erroneous merge and its repair.
     pub split_repaired_by: Option<ResolutionCaseId>,
+    /// The merged memberships whose account the split gave back to their person by name. One
+    /// that it left ambiguous is not here.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(crate) given_back: BTreeSet<MembershipId>,
     /// The ordinal of the next binding when the merge was applied: every binding from it on
     /// was made since. Absent on a merge from before it was recorded, and on the copy
     /// [`IdentityRegister::merge_persons`] returns: only the register uses it.
@@ -128,6 +132,22 @@ impl MergeRecord {
 }
 
 impl MergeRecord {
+    /// Whether the split gave the account of `merged` back by name.
+    pub(super) fn gave_back(&self, merged: &MergedMembership) -> bool {
+        self.given_back.contains(&merged.origin_membership)
+    }
+
+    /// Only a split gives accounts back, and only those the merge took.
+    pub(super) fn given_back_is_sound(&self) -> bool {
+        (self.given_back.is_empty() || self.split_repaired_by.is_some())
+            && self.given_back.iter().all(|id| {
+                self.memberships.iter().any(|merged| {
+                    &merged.origin_membership == id
+                        && indexes::merge_target(&merged.outcome).is_some()
+                })
+            })
+    }
+
     /// The sign-ins invalidated when this merge is repaired, even if already unlinked.
     pub(super) fn rebound_bindings(&self) -> impl Iterator<Item = &BindingId> {
         self.bindings
@@ -714,6 +734,7 @@ impl IdentityRegister {
             memberships,
             bindings,
             split_repaired_by: None,
+            given_back: BTreeSet::new(),
             bindings_since,
             sign_ins_given_back: BTreeSet::new(),
             kept_closed_by_link: BTreeSet::new(),
@@ -1047,10 +1068,12 @@ impl IdentityRegister {
                     // Not what others linked: a merge that joins them still counts by itself.
                     let linked = self.is_marked(&merged.origin_membership)
                         || self.linked_there_themselves(subject, &merged.application);
+                    let link = self.link_given_back(&merged.origin_membership);
                     if let Some(record) = self.memberships.get_mut(&restored) {
                         record.predecessor = Some(predecessor);
                         record.leave_cancelled = carry_notice;
                         record.sign_in_ended_by_link = linked;
+                        record.link = link;
                     }
                 }
                 (SplitAssignment::RemainsWith { .. }, _) => {
@@ -1126,6 +1149,11 @@ impl IdentityRegister {
 
         if let Some(record) = self.merges.get_mut(&merge_case) {
             record.split_repaired_by = Some(case.clone());
+            record.given_back = assignments
+                .iter()
+                .filter(|(_, to)| matches!(to, SplitAssignment::AssignTo { .. }))
+                .map(|(origin, _)| origin.clone())
+                .collect();
             record.left_unclear = assignments
                 .iter()
                 .filter(|(_, to)| **to == SplitAssignment::Ambiguous)
@@ -1149,6 +1177,7 @@ impl IdentityRegister {
             record.sign_ins_given_back = given_back;
             record.kept_closed_by_link = kept_closed;
         }
+        self.settle_listed_unlinks(cap)?;
         self.append(
             cap,
             IdentityEventKind::ErroneousMergeSplit { case },
@@ -1791,9 +1820,12 @@ impl IdentityRegister {
         }
         let mut judged = JudgedLeaves::default();
         for (id, rows) in leaves {
-            let is_reached = rows
-                .iter()
-                .any(|(row, ..)| reached.contains(&row.membership_id));
+            let starter = rows.iter().find_map(|(_, leave, _)| leave.starter.as_ref());
+            // A linked account is left from its person's RataHQ sign-in, which is on another one.
+            let is_reached = starter.is_some_and(|starter| access.bindings.contains(starter))
+                || rows
+                    .iter()
+                    .any(|(row, ..)| reached.contains(&row.membership_id));
             if !is_reached
                 && !rows
                     .iter()
@@ -1804,7 +1836,6 @@ impl IdentityRegister {
             let open = rows
                 .iter()
                 .all(|(.., stage)| *stage == DepartureStage::Left);
-            let starter = rows.iter().find_map(|(_, leave, _)| leave.starter.as_ref());
             if starter.is_some_and(|starter| !access.bindings.contains(starter)) {
                 judged.known.insert(id.clone());
                 if open {
@@ -2185,7 +2216,7 @@ impl IdentityRegister {
                 DependencyFence::EXHAUSTIVE,
             )?;
             for (source, state) in d.bindings {
-                if state != BindingState::Active
+                if (state != BindingState::Active && !d.waited.contains(&source))
                     || !eligible.contains(&source)
                     || self
                         .persons

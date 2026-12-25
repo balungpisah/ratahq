@@ -5,7 +5,11 @@ use std::collections::BTreeSet;
 
 use axum::{
     Json,
-    extract::{FromRequest, FromRequestParts, Path, Query, Request, rejection::JsonRejection},
+    body::Bytes,
+    extract::{
+        FromRequest, FromRequestParts, OptionalFromRequest, Path, Query, Request,
+        rejection::JsonRejection,
+    },
     http::{HeaderName, StatusCode, header, request::Parts},
 };
 use serde::de::DeserializeOwned;
@@ -186,10 +190,34 @@ where
         if !media_type.eq_ignore_ascii_case("application/json") {
             return Err(ApiError::UnsupportedMediaType);
         }
-        let Json(value) = Json::<T>::from_request(request, state)
+        let Json(value) = <Json<T> as FromRequest<S>>::from_request(request, state)
             .await
             .map_err(map_json_rejection)?;
         Ok(Self(value))
+    }
+}
+
+/// A command that may come without a body, as where there is nothing to say in it. Some clients
+/// name the JSON type all the same.
+impl<T, S> OptionalFromRequest<S> for StrictJson<T>
+where
+    T: DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = ApiError;
+
+    async fn from_request(request: Request, state: &S) -> Result<Option<Self>, Self::Rejection> {
+        let (parts, body) = request.into_parts();
+        let body = Bytes::from_request(Request::from_parts(parts.clone(), body), state)
+            .await
+            .map_err(|refused| map_json_rejection(refused.into()))?;
+        if body.is_empty() {
+            return Ok(None);
+        }
+        let request = Request::from_parts(parts, body.into());
+        <Self as FromRequest<S>>::from_request(request, state)
+            .await
+            .map(Some)
     }
 }
 

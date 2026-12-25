@@ -23,6 +23,7 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
+use ratahq_identity::ReturnCounts;
 use ratahq_service::AccessEnds;
 pub use ratahq_telemetry::log::{Level, log};
 use ratahq_telemetry::metrics::{
@@ -246,6 +247,7 @@ pub struct Metrics {
     evidence_intake: [[AtomicU64; EvidenceIntakeOutcome::ALL.len()]; EvidenceIntakeKind::ALL.len()],
     trust_opinion: [[AtomicU64; TrustOpinionOutcome::ALL.len()]; TrustOpinionView::ALL.len()],
     subject_rate_limited: AtomicU64,
+    return_objections_refused: AtomicU64,
     provider_key_refresh: [AtomicU64; ProviderKeyRefreshOutcome::ALL.len()],
     splits_pending: AtomicU64,
     provider_key_routes_failing: AtomicU64,
@@ -272,6 +274,7 @@ impl Metrics {
             evidence_intake: Default::default(),
             trust_opinion: Default::default(),
             subject_rate_limited: AtomicU64::new(0),
+            return_objections_refused: AtomicU64::new(0),
             provider_key_refresh: Default::default(),
             splits_pending: AtomicU64::new(0),
             provider_key_routes_failing: AtomicU64::new(0),
@@ -338,6 +341,12 @@ impl Metrics {
 
     pub fn record_subject_rate_limited(&self) {
         self.subject_rate_limited.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A presented objection code stopped nothing.
+    pub fn record_return_objection_refused(&self) {
+        self.return_objections_refused
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn set_readiness(&self, component: Component, healthy: bool) {
@@ -500,6 +509,11 @@ impl Metrics {
             out,
             "# HELP ratahq_subject_rate_limited_total End-person subject requests rejected by rate limiting.\n# TYPE ratahq_subject_rate_limited_total counter\nratahq_subject_rate_limited_total {}",
             self.subject_rate_limited.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "# HELP ratahq_identity_return_objections_refused_total Presented objection codes that stopped no return.\n# TYPE ratahq_identity_return_objections_refused_total counter\nratahq_identity_return_objections_refused_total {}",
+            self.return_objections_refused.load(Ordering::Relaxed)
         );
         let _ = writeln!(
             out,
@@ -669,9 +683,37 @@ fn render_access_remaining(out: &mut String, ends: AccessEnds, now: f64) {
     }
 }
 
+/// The returns of accounts by state. No label names a person, a handle or a return.
+fn render_returns(out: &mut String, returns: ReturnCounts) {
+    let _ = writeln!(
+        out,
+        "# HELP ratahq_identity_returns Returns of an account by state; stopped counts people whose last return was stopped.\n# TYPE ratahq_identity_returns gauge"
+    );
+    for (state, count) in [
+        ("notice-due", returns.notice_due),
+        ("waiting", returns.waiting),
+        ("ready", returns.ready),
+        ("expired", returns.expired),
+        ("stopped", returns.stopped),
+    ] {
+        let _ = writeln!(out, "ratahq_identity_returns{{state=\"{state}\"}} {count}");
+    }
+    let _ = writeln!(
+        out,
+        "# HELP ratahq_identity_returns_overruling_new Open returns that go on after an objection and were approved within the last hour.\n# TYPE ratahq_identity_returns_overruling_new gauge\nratahq_identity_returns_overruling_new {}",
+        returns.overruling_new
+    );
+    let _ = writeln!(
+        out,
+        "# HELP ratahq_identity_return_notice_due_age_seconds How long the return that waits longest for its notice has done so; 0 without one.\n# TYPE ratahq_identity_return_notice_due_age_seconds gauge\nratahq_identity_return_notice_due_age_seconds {}",
+        returns.notice_due_age
+    );
+}
+
 /// `GET /metrics` handler. Plain text, never cached, no caller-influenced content.
-pub async fn metrics_handler(access_ends: AccessEnds) -> Response {
+pub async fn metrics_handler(access_ends: AccessEnds, returns: ReturnCounts) -> Response {
     let mut body = metrics().render();
+    render_returns(&mut body, returns);
     render_access_remaining(&mut body, access_ends, unix_seconds_f64());
     (
         StatusCode::OK,
@@ -695,6 +737,36 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
+
+    #[test]
+    fn returns_are_counted_by_state_only() {
+        let mut out = String::new();
+        render_returns(
+            &mut out,
+            ReturnCounts {
+                notice_due: 1,
+                waiting: 2,
+                ready: 3,
+                expired: 4,
+                stopped: 5,
+                overruling_new: 6,
+                notice_due_age: 7,
+            },
+        );
+        let samples: Vec<_> = out.lines().filter(|line| !line.starts_with('#')).collect();
+        assert_eq!(
+            samples,
+            [
+                "ratahq_identity_returns{state=\"notice-due\"} 1",
+                "ratahq_identity_returns{state=\"waiting\"} 2",
+                "ratahq_identity_returns{state=\"ready\"} 3",
+                "ratahq_identity_returns{state=\"expired\"} 4",
+                "ratahq_identity_returns{state=\"stopped\"} 5",
+                "ratahq_identity_returns_overruling_new 6",
+                "ratahq_identity_return_notice_due_age_seconds 7",
+            ]
+        );
+    }
 
     #[test]
     fn histogram_is_cumulative() {
@@ -830,7 +902,7 @@ mod tests {
 
     #[tokio::test]
     async fn metrics_endpoint_is_plain_text_and_uncached() {
-        let response = metrics_handler(AccessEnds::default()).await;
+        let response = metrics_handler(AccessEnds::default(), ReturnCounts::default()).await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
             response.headers()[header::CONTENT_TYPE],

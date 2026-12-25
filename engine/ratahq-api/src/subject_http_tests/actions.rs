@@ -14,9 +14,11 @@ use super::*;
 
 mod grants;
 mod journey;
+mod linked_accounts;
 mod passkeys;
 mod person_controls;
 mod recovery;
+mod returns;
 mod served_page;
 
 const LEFT: &str = "subject-left";
@@ -523,7 +525,8 @@ async fn served_from(
         Arc::clone(&world.clock),
         Duration::from_secs(5),
     )
-    .unwrap();
+    .unwrap()
+    .with_passkeys(Some(Passkeys::new(SITE).unwrap()));
     let service = Arc::clone(state.shared_service());
     let world = World {
         app: consumer_router(state),
@@ -1295,7 +1298,10 @@ fn the_me_script_renders_server_values_as_text_and_calls_only_subject_routes() {
     ] {
         assert!(!script.contains(forbidden), "{forbidden}");
     }
-    let authored_me_source = include_str!("../../../../web/src/surfaces/me/MeApp.tsx");
+    let authored_me_source = concat!(
+        include_str!("../../../../web/src/surfaces/me/MeApp.tsx"),
+        include_str!("../../../../web/src/surfaces/me/returning.tsx"),
+    );
     for forbidden in [
         "innerHTML",
         "dangerouslySetInnerHTML",
@@ -1306,7 +1312,7 @@ fn the_me_script_renders_server_values_as_text_and_calls_only_subject_routes() {
     ] {
         assert!(
             !authored_me_source.contains(forbidden),
-            "MeApp.tsx must not contain {forbidden}"
+            "the page must not contain {forbidden}"
         );
     }
     for route in [
@@ -1320,6 +1326,11 @@ fn the_me_script_renders_server_values_as_text_and_calls_only_subject_routes() {
         "/api/v1/subject/recovery-codes",
         "/api/v1/subject/recovery/attempts",
         "/api/v1/subject/recovery/contest",
+        "/api/v1/subject/returns/request",
+        "/api/v1/subject/returns/request-code",
+        "/api/v1/subject/returns/complete",
+        "/api/v1/subject/returns/object",
+        "/api/v1/subject/open-leaves",
     ] {
         assert!(script.contains(route), "{route}");
     }

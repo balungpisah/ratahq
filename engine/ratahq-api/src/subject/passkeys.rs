@@ -122,6 +122,10 @@ pub struct SubjectPasskeyConfirmationStartRequest {
     /// The claim link whose account `link-account` links; for that action only.
     #[serde(default)]
     pub claim_token: Option<String>,
+    /// The account that the action is about, by its membership handle, where it is not the one
+    /// the session signed in to. `open-account` and `unlink-account` always name it.
+    #[serde(default)]
+    pub account: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -169,9 +173,14 @@ pub(crate) async fn start_confirmation<S: Store + 'static>(
             reason: "claim_token belongs to link-account, and only to it".to_owned(),
         });
     }
+    if request.claim_token.is_some() && request.account.is_some() {
+        return Err(ApiError::MalformedRequest {
+            reason: "the claim link names the account already".to_owned(),
+        });
+    }
     let passkeys = configured(&state)?;
     let (handle, csrf) = session_and_csrf(&headers)?;
-    let account = request
+    let link = request
         .claim_token
         .map(|token| presented_claim_link(&state, &token))
         .transpose()?
@@ -185,7 +194,8 @@ pub(crate) async fn start_confirmation<S: Store + 'static>(
                         &handle,
                         &csrf,
                         action,
-                        account.as_ref(),
+                        link.as_ref(),
+                        request.account.as_deref(),
                         now,
                     )
                     .await
@@ -193,7 +203,7 @@ pub(crate) async fn start_confirmation<S: Store + 'static>(
                 let token = passkeys.hold(Ceremony {
                     session_verifier: begun.session_verifier,
                     started_at: now,
-                    pending: Pending::Confirm(action, account, begun.pending),
+                    pending: Pending::Confirm(action, begun.account, begun.pending),
                 })?;
                 Ok(started(token, begun.options))
             })

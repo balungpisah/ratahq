@@ -111,8 +111,11 @@ impl IdentityRegister {
                 return Some(membership);
             }
             pending.extend(membership.successor.iter().cloned());
+            // An unlink may have given the next one back to the person from before the link.
             pending.extend(
-                self.memberships_of(&membership.subject)
+                membership
+                    .subjects()
+                    .flat_map(|person| self.memberships_of(person))
                     .filter(|next| next.predecessor.as_ref() == Some(&id))
                     .map(|next| next.membership_id.clone()),
             );
@@ -185,14 +188,24 @@ impl IdentityRegister {
         let mut seen = BTreeSet::new();
         let mut open = vec![&membership.membership_id];
         while let Some(id) = open.pop() {
-            if !seen.insert(id) {
+            // Once it was unlinked, what it came from says nothing about it any more.
+            let unlinked = self
+                .memberships
+                .get(id)
+                .is_some_and(|row| row.link.unlinked.is_some());
+            if !seen.insert(id) || unlinked {
                 continue;
             }
             let carried = self.carried_memberships(vec![id]);
             for before in carried.iter().filter_map(|id| self.memberships.get(id)) {
                 // A mark without a claim is left where nobody could say whether it was linked. On
-                // the account itself it is from a listed link, which its person makes again.
-                let taken_in = &before.membership_id != id && before.sign_in_ended_by_link;
+                // the account itself it is from a listed link, which its person makes again. The
+                // same entry marks what the account had taken in by then, which nobody had linked.
+                let same_entry = self.memberships.get(id).is_some_and(|row| {
+                    row.link.applied_line > 0 && row.link.applied_line == before.link.applied_line
+                });
+                let taken_in =
+                    &before.membership_id != id && before.sign_in_ended_by_link && !same_entry;
                 if before.claimed.is_some() || taken_in {
                     return true;
                 }
@@ -382,6 +395,7 @@ impl IdentityRegister {
                     });
                 }
                 working.check_no_account_there(&canonical_subject, &target)?;
+                working.check_linked_by(cap, &target)?;
                 let new_pair = pair_key(&canonical_subject, &target.application);
                 let next_epoch = checked_advance(target.membership_epoch, "membership-epoch")?;
                 working.end_recovery_through(
@@ -406,6 +420,10 @@ impl IdentityRegister {
                 updated.participation_epoch = canonical_epoch;
                 updated.membership_epoch = next_epoch;
                 updated.controller_confirmed = true;
+                updated.link.turn = checked_advance(updated.link.turn, "link-turn")?;
+                updated.link.unlinked = None;
+                updated.link.linker = None;
+                updated.link.in_place_of = None;
                 updated.claimed_through = cap.binding().cloned();
                 updated.claimed_after = Some(claimed_after);
                 updated.claimed = Some(crate::membership::ClaimRecord {
@@ -438,6 +456,7 @@ impl IdentityRegister {
                     "membership-claimed",
                     DependencyFence::NONE,
                 )?;
+                working.forget_kept_closed(target_membership_id);
                 working.end_product_sign_in(&cap.role, target_membership_id)?;
                 working.check_start_rules_of(&cap.subject)?;
                 working

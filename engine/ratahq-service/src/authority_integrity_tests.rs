@@ -743,9 +743,9 @@ fn verify_load_refuses_unsupported_schema_version_before_mac() {
         )
         .unwrap();
     let verifying_key = verifying_key();
-    // Another form is never read, neither a later one nor an earlier one. 2 is the form before
-    // linking and the recorded removal requests.
-    for other in [ENTITY_SCHEMA_VERSION + 1, 2, 1] {
+    // Another form is never read, neither a later one nor an earlier one. 3 is the form of either
+    // the closed access or the linked accounts without the other.
+    for other in [ENTITY_SCHEMA_VERSION + 1, 3, 2, 1] {
         let mut row = inserted_row(&advance, 0);
         row.schema_version = other;
         let refused = verify_load(

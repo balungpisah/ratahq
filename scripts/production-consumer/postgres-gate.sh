@@ -61,6 +61,9 @@ if run_bounded 15 docker container inspect "$CONTAINER_NAME" >/dev/null 2>&1; th
     fail "generated container name already exists: $CONTAINER_NAME"
 fi
 
+# PostgreSQL keeps up to 1 GB of write-ahead log by default, which is more than the
+# whole memory disk below. The limit keeps the log from filling it.
+# Each database of a test keeps its own connections open, and several tests run at once.
 printf '%s\n' "starting disposable PostgreSQL container from $POSTGRES_IMAGE"
 run_bounded 300 docker run --detach --rm \
     --name "$CONTAINER_NAME" \
@@ -70,7 +73,8 @@ run_bounded 300 docker run --detach --rm \
     --env "POSTGRES_USER=$DATABASE_USER" \
     --env "POSTGRES_PASSWORD=$DATABASE_PASSWORD" \
     --env "POSTGRES_DB=$DATABASE_NAME" \
-    "$POSTGRES_IMAGE" -c max_pred_locks_per_transaction=256 >/dev/null \
+    "$POSTGRES_IMAGE" -c max_pred_locks_per_transaction=256 \
+    -c max_wal_size=128MB -c max_connections=300 >/dev/null \
     || fail 'disposable PostgreSQL container did not start'
 
 ready=0
@@ -187,5 +191,55 @@ set -e
 [ "$split_status" -eq 0 ] || fail "split PostgreSQL test failed with status $split_status"
 grep -Eq 'test result: ok\. 1 passed; 0 failed; 0 ignored' "$SPLIT_OUTPUT" || \
     fail 'split PostgreSQL test did not execute successfully'
+
+# The return of an account: commands that race, a restart and a crash in between, and backups from
+# before it.
+RETURNS_OUTPUT="$WORK_DIR/postgres-returns.out"
+printf 'running account return PostgreSQL tests\n'
+required_tests=(
+    returns::restore::postgres::an_objection_and_a_completion_race
+    returns::restore::postgres::two_approvals_make_one_return
+    returns::restore::postgres::an_approval_races_a_compromise_a_merge_and_a_claim
+    returns::restore::postgres::an_approval_and_a_code_recovery_race
+    returns::restore::postgres::a_stop_races_an_objection_and_a_completion
+    returns::restore::postgres::a_notice_and_an_objection_race
+    returns::restore::postgres::a_leave_and_a_compromise_race
+    returns::restore::postgres::a_leave_races_an_approval_and_a_completion
+    returns::restore::postgres::a_compromise_and_a_completion_race
+    returns::restore::postgres::a_completion_sent_twice_makes_one_sign_in
+    returns::restore::postgres::a_lost_completion_answer_leaves_a_working_sign_in
+    returns::restore::postgres::a_return_survives_a_restart_in_every_state
+    returns::restore::postgres::a_crash_before_the_list_is_repaired_at_start_up
+    returns::restore::postgres::a_restored_backup_brings_no_return_back
+    returns::restore::postgres::a_returned_person_replaces_passkeys_once
+    returns::restore::postgres::a_compromise_ends_a_code_recovery_for_good
+    returns::restore::postgres::a_restored_backup_keeps_a_compromise
+    returns::restore::postgres::a_repeated_split_knows_who_left
+    returns::restore::postgres::a_newer_backup_of_another_line_keeps_what_was_closed
+    returns::restore::postgres::a_restored_merge_closes_whoever_holds_the_access
+    returns::restore::postgres::a_repeated_split_closes_what_waited
+    returns::restore::postgres::a_split_waits_for_the_closed_person
+    returns::restore::postgres::a_restored_closing_is_applied_once
+    returns::restore::postgres::a_later_split_closes_nobody_again
+    returns::restore::postgres::a_repeated_split_lists_whom_it_closed
+    returns::restore::postgres::a_code_recovery_answers_a_compromise_for_good
+    returns::restore::postgres::a_restored_backup_keeps_who_recorded_a_compromise
+    returns::restore::postgres::a_restored_backup_keeps_an_unlinked_account_closed
+    returns::restore::postgres::no_code_reaches_the_database
+)
+set +e
+(
+    cd "$ENGINE_ROOT"
+    export RATAHQ_TEST_DATABASE_URL="$database_url"
+    export RATAHQ_REQUIRE_POSTGRES=1
+    # Each test holds several databases with their connection pools at once.
+    run_bounded 1200 cargo test --locked -p ratahq-service --lib -- \
+        --exact --test-threads=3 "${required_tests[@]/#/service::proposal_tests::}"
+) 2>&1 | tee "$RETURNS_OUTPUT"
+returns_status=${PIPESTATUS[0]}
+set -e
+[ "$returns_status" -eq 0 ] || fail "account return PostgreSQL tests failed with status $returns_status"
+grep -Eq "test result: ok\. ${#required_tests[@]} passed; 0 failed; 0 ignored" "$RETURNS_OUTPUT" || \
+    fail 'not every account return PostgreSQL test executed successfully'
 
 printf '%s\n' 'PRODUCTION_CONSUMER_POSTGRES_OK'

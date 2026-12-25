@@ -129,14 +129,18 @@ impl IdentityRegister {
         Ok(usable)
     }
 
-    /// Refuses to link an account with a passkey that somebody asked to remove. A link has no way
-    /// back, so whoever is about to lose the passkey confirms none. A removal that is held back
-    /// does not run, and that passkey may be the only one left.
+    /// Refuses to link or unlink an account with a passkey that somebody asked to remove. Both
+    /// change who opens the account, so whoever is about to lose the passkey confirms neither. A
+    /// removal that is held back does not run, and that passkey may be the only one left.
     pub(super) fn check_not_leaving(
         passkey: &PasskeyRecord,
         action: StepUpAction,
     ) -> Result<(), IdentityError> {
-        if action == StepUpAction::LinkAccount && passkey.removal.is_some() {
+        if matches!(
+            action,
+            StepUpAction::LinkAccount | StepUpAction::UnlinkAccount
+        ) && passkey.removal.is_some()
+        {
             return refused(PasskeyRefusal::RemovalPending);
         }
         Ok(())
@@ -186,6 +190,8 @@ impl IdentityRegister {
                 };
             }
             StepUpAction::LinkAccount
+            | StepUpAction::UnlinkAccount
+            | StepUpAction::OpenAccount
             | StepUpAction::AddPasskey
             | StepUpAction::RemovePasskey
             | StepUpAction::CancelPasskeyRemoval => {}
@@ -5402,6 +5408,7 @@ mod tests {
                     request: &req,
                     confirmed_request: &req,
                     memberships: &BTreeSet::new(),
+                    superseded: &BTreeSet::new(),
                     lifted: &BTreeSet::new(),
                     contact: crate::account_return::ReturnContact::ApplicationRecord,
                     proposer: &proposer,
@@ -5416,7 +5423,7 @@ mod tests {
             .unwrap();
         let told = SETTLED + 20;
         register
-            .record_return_notice(&adjudicator(), &alice, &ret_id, told)
+            .tell_of_return(&adjudicator(), &alice, &ret_id, told)
             .unwrap();
         let ready = told + crate::account_return::RETURN_WAIT_SECONDS + 10;
         let new_login = fresh_login_at(&register, "sub-alice-new", ready);
@@ -6190,6 +6197,7 @@ mod tests {
                         request: &bob_commit,
                         confirmed_request: &bob_commit,
                         memberships: &BTreeSet::new(),
+                        superseded: &BTreeSet::new(),
                         lifted: &BTreeSet::new(),
                         contact: ReturnContact::ApplicationRecord,
                         proposer: &ActorRef::new("adjudicator-third").unwrap(),
@@ -6203,7 +6211,7 @@ mod tests {
                 )
                 .unwrap();
                 let told = now + 60;
-                reg.record_return_notice(&adjudicator(), &subject("bob"), &bob_ret_id, told)
+                reg.tell_of_return(&adjudicator(), &subject("bob"), &bob_ret_id, told)
                     .unwrap();
                 now = told + RETURN_WAIT_SECONDS;
                 let bob_ret_login = fresh_login_at(&reg, "sub-bob-ret", now);

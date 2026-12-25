@@ -86,6 +86,7 @@ export function loadContract(root) {
         pattern: new RegExp(`^${pattern}$`),
         parameters: (operation.parameters ?? []).map(component),
         body: operation.requestBody?.content?.["application/json"]?.schema ?? null,
+        bodyRequired: operation.requestBody?.required !== false,
         success: success ? Number(success) : 302,
         reply:
           component(operation.responses[success])?.content?.["application/json"]?.schema ?? null,
@@ -138,8 +139,9 @@ export function loadContract(root) {
       if (operation.body) {
         if (isBareObject(operation.body)) {
           problems.push("the contract publishes no request fields for this operation");
-        } else if (body === undefined) problems.push("a JSON body is required");
-        else problems.push(...check(operation.body, body, "body"));
+        } else if (body === undefined) {
+          if (operation.bodyRequired) problems.push("a JSON body is required");
+        } else problems.push(...check(operation.body, body, "body"));
         problems.push(...(PROSE_RULES[operation.id]?.(body) ?? []));
       } else if (body !== undefined) {
         problems.push("this operation takes no body");

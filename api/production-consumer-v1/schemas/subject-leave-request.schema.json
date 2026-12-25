@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ratahq:production-consumer-v1:subject-leave-request",
+  "description": "A leave of RataHQ, or its end, with a decision for every linked account. An account elsewhere has none to make.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [],
+  "properties": {
+    "linked_accounts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "membership_handle",
+          "decision"
+        ],
+        "properties": {
+          "membership_handle": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}$",
+            "description": "The membership handle; never a canonical person id."
+          },
+          "decision": {
+            "enum": [
+              "unlink",
+              "leave"
+            ],
+            "description": "unlink: the account goes on by itself. leave: its person leaves it too."
+          },
+          "consequence": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 64,
+            "description": "For unlink: the consequence of the preview the person saw."
+          }
+        }
+      }
+    }
+  }
+}

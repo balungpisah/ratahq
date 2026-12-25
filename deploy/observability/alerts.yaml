@@ -265,3 +265,45 @@ groups:
           summary: "Sign-in is refused: a provider's keys reached their time limit"
           description: "No refresh succeeded for at least six days. Nobody can sign in through the route until a refresh succeeds or its administrator sets the current keys."
           runbook: operations/production-consumer-v1.md#sign-in-provider-keys
+
+  - name: ratahq-account-return
+    rules:
+      - alert: RataHQReturnNoticeDue
+        expr: ratahq_identity_return_notice_due_age_seconds > 86400
+        for: 0m
+        labels:
+          severity: warn
+        annotations:
+          summary: "An approved return of an account waits for its notice"
+          description: "The wait begins only after an adjudicator records that the person was told. Send the notice and record it, or stop the return."
+          runbook: operations/production-consumer-v1.md#return-of-an-account
+
+      - alert: RataHQReturnExpired
+        expr: ratahq_identity_returns{state="expired"} > 0
+        for: 1m
+        labels:
+          severity: warn
+        annotations:
+          summary: "A return of an account ran out of time"
+          description: "The person did not sign in within 30 days after the wait. An adjudicator closes it; a new return needs two adjudicators again."
+          runbook: operations/production-consumer-v1.md#return-of-an-account
+
+      - alert: RataHQReturnOverrulesObjection
+        expr: ratahq_identity_returns_overruling_new > 0
+        for: 0m
+        labels:
+          severity: page
+        annotations:
+          summary: "A return of an account goes on after an objection"
+          description: "Two adjudicators approved it within the last hour although somebody stopped the last one. Check with both that the person was checked again. A second one within the same hour does not page again, so look for more than one."
+          runbook: operations/production-consumer-v1.md#return-of-an-account
+
+      - alert: RataHQReturnObjectionCodesRefused
+        expr: sum(rate(ratahq_identity_return_objections_refused_total[15m])) > 0.02
+        for: 0m
+        labels:
+          severity: warn
+        annotations:
+          summary: "Many wrong objection codes were presented"
+          description: "A code cannot be guessed. A burst means automated traffic, or people whose notice has an old code after the history cursor secret was replaced."
+          runbook: operations/production-consumer-v1.md#return-of-an-account

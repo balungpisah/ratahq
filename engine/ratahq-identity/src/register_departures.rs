@@ -83,6 +83,11 @@ impl IdentityRegister {
             .memberships
             .get(membership)
             .is_some_and(|m| next_membership_state(m.state, MembershipTransition::Leave).is_some());
+        // A linked account is left from its person's RataHQ sign-in.
+        let from_ratahq = facts
+            .1
+            .zip(self.memberships.get(membership))
+            .is_some_and(|(id, left)| self.leaves_from_ratahq(id, left));
         let changed = self.reapply_departure(authority, actor, membership, stage)?;
         if begins
             && let Some(d) = self
@@ -93,7 +98,7 @@ impl IdentityRegister {
             d.id = facts.0.to_owned();
             d.starter = facts
                 .1
-                .filter(|id| d.bindings.get(*id) == Some(&BindingState::Active))
+                .filter(|id| from_ratahq || d.bindings.get(*id) == Some(&BindingState::Active))
                 .cloned();
             d.notified = facts.2;
             if let Some(at) = now {

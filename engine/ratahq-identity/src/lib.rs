@@ -195,9 +195,10 @@ pub mod register;
 pub mod subject;
 
 pub use account_return::{
-    ClosedAccess, LeaveDecision, PersonCheck, ReturnApproval, ReturnCommitment, ReturnCompletion,
-    ReturnContact, ReturnGround, ReturnHold, ReturnRefusal, ReturnState, ReturnStatus,
-    ReturnStopper, ReturnedMembership, StoppedReturn,
+    AccessClosure, ClosedAccess, DecidedLeave, LeaveDecision, OpenReturn, PersonCheck,
+    RecorderCheck, ReturnApproval, ReturnCommitment, ReturnCompletion, ReturnContact, ReturnCounts,
+    ReturnGround, ReturnHold, ReturnRefusal, ReturnState, ReturnStatus, ReturnStopper,
+    ReturnedMembership, StoppedReturn, WaitBegan,
 };
 pub use capability::{
     ConstitutionalBootstrap, EnrolmentCapability, EnrolmentOrigin, RoleCapability,
@@ -216,8 +217,9 @@ pub use event::{
 pub use invitation::{InvitationRecord, InvitationRedemption, InvitationSecret};
 pub use membership::{
     ApplicationMembershipView, BindingCause, BindingFence, BindingRecord, BindingState,
-    BindingTransition, BoundedParticipationStatus, ClaimRecord, CreationRoute, MembershipRecord,
-    MembershipState, MembershipTransition, next_binding_state, next_membership_state,
+    BindingTransition, BoundedParticipationStatus, ClaimRecord, CreationRoute, Linker, ListedLink,
+    MembershipRecord, MembershipState, MembershipTransition, SignInChecks, UnlinkRefusal,
+    next_binding_state, next_membership_state,
 };
 pub use passkey::{
     MAX_KEPT_REMOVED_PASSKEYS, MAX_PASSKEY_NAME_CHARS, NEW_PASSKEY_WAIT_SECONDS,
@@ -239,11 +241,12 @@ pub use provider_verify::{
 };
 pub use register::DualControlApproval;
 pub use register::{
-    CancelledLeaves, CeremonyBranch, CeremonyRecord, CreateOrBindRequest, DepartureStage,
-    DuplicateRiskDecision, Events, IDENTITY_COLLECTIONS, IdentityRegister, ListedLeaves,
-    MergeAuthorization, MergeBindingOutcome, MergeMembershipOutcome, MergeRecord, MergedBinding,
-    MergedMembership, RegisterLoader, ResolutionOutcome, RetainedEvents, SplitAssignment,
-    SplitAuthorization, SplitDepartureEvidence, required_membership_roles,
+    CancelledLeaves, CeremonyBranch, CeremonyRecord, ClosedPerson, CreateOrBindRequest,
+    DepartureStage, DuplicateRiskDecision, Events, IDENTITY_COLLECTIONS, IdentityRegister,
+    LinkedAccountChoice, ListedLeaves, MergeAuthorization, MergeBindingOutcome,
+    MergeMembershipOutcome, MergeRecord, MergedBinding, MergedMembership, RegisterLoader,
+    ResolutionOutcome, RetainedEvents, SplitAssignment, SplitAuthorization, SplitDepartureEvidence,
+    required_membership_roles,
 };
 pub use subject::{
     STEP_UP_MAX_AGE_SECONDS, StepUp, StepUpAction, SubjectCapability, SubjectSessionAnchor,

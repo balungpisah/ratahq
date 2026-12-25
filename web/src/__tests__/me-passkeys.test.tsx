@@ -662,7 +662,7 @@ describe("Linking an account", () => {
     expect(told).toMatch(/its own sign-in stops working for this account/);
     expect(told).toMatch(/permission to use its facts about you ends/);
     expect(told).toMatch(/sign in through RataHQ from then on/);
-    expect(told).toMatch(/cannot see or leave this account from RataHQ yet/);
+    expect(told).toMatch(/control it, leave it or unlink it again/);
     expect(writes).toEqual([
       { path: `${SUBJECT}/claims/preview`, body: { claim_token: "claim-token" }, csrf: "csrf-1" },
     ]);

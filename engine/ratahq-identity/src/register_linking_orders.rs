@@ -4,7 +4,7 @@
 use pretty_assertions::assert_eq;
 
 use super::*;
-use crate::domain::MembershipClaimState;
+use crate::{LinkedAccountChoice, domain::MembershipClaimState};
 
 /// One account of the product that a merge or a split made of another.
 #[derive(Clone)]
@@ -48,6 +48,14 @@ impl World {
             let (eve, declared) = eve(world);
             assert_eq!(world.link(&eve, &declared), Ok("link"));
         });
+        // Two people who can each link an account at any time.
+        from(&|world| {
+            eve(world);
+            world.declare(true).unwrap();
+            world.accounts.insert("zoe".to_owned());
+            let at = (CORE, "zoe".to_owned());
+            world.sign_up_with(&mut Dice(0), &[at]).unwrap();
+        });
         // The linked account goes to somebody who has none there, or to somebody who does. For
         // some, the split will not say whose anything is, or it ran already.
         for (into, unclear, split) in [
@@ -84,6 +92,26 @@ impl World {
                 }
             });
         }
+        // The same merge was undone, and she came back to RataHQ: what the split gave her in place
+        // of the linked account is another one, and she can unlink it.
+        from(&|world| {
+            let (eve, declared) = eve(world);
+            world.link(&eve, &declared).unwrap();
+            world.accounts.insert("zoe".to_owned());
+            let at = (CORE, "zoe".to_owned());
+            let signs_up = std::slice::from_ref(&at);
+            world.sign_up_with(&mut Dice(0), signs_up).unwrap();
+            world.observe();
+            let into = world.holder_of(&at);
+            world
+                .merge_with(&mut Dice(0), std::slice::from_ref(&eve), into, false)
+                .unwrap();
+            world.repair(0).unwrap();
+            world.approve(&eve, true, true).unwrap();
+            world.now += 4 * DAY;
+            world.complete(&eve).unwrap();
+            assert_eq!(world.reached(MembershipState::Active).len(), 1);
+        });
         // Eve, who linked an account, was merged into alice, who has two passkeys. In the other
         // order alice linked, and it is eve who uses the product.
         for alice_linked in [false, true] {
@@ -136,13 +164,16 @@ impl World {
             })
             .cloned()
             .collect();
-        match dice.below(11) {
-            8.. => self.passkey_step(dice),
-            0 => {
+        match dice.below(22) {
+            20 | 21 => self.use_elsewhere(dice),
+            8..=10 => self.passkey_step(dice),
+            11..=13 => self.unlink_step(dice),
+            14 | 15 => self.leave_linked_step(dice),
+            0 | 16 => {
                 let invited = dice.one_in(2);
                 self.declare(invited).map(|_| "declared")
             }
-            1..=3 => {
+            1..=3 | 17..=19 => {
                 let mut people: Vec<_> = self
                     .sessions()
                     .into_iter()
@@ -215,6 +246,22 @@ impl World {
         }
     }
 
+    /// Somebody signs up at the product with a sign-in that a link ended.
+    fn use_elsewhere(&mut self, dice: &mut Dice) -> Result<&'static str, IdentityError> {
+        let working = self.product_sessions();
+        let ended: Vec<_> = self
+            .before_link
+            .values()
+            .flat_map(|(_, opened)| opened)
+            .filter(|at| !working.contains_key(*at))
+            .cloned()
+            .collect();
+        Ok(match self.sign_up_with(dice, &ended)? {
+            "sign-up" => "used an ended sign-in for a new account",
+            nothing => nothing,
+        })
+    }
+
     /// The product declares an account. If `invited`, somebody comes in to it through the product.
     fn declare(&mut self, invited: bool) -> Result<MembershipId, IdentityError> {
         let sub = self.fresh("declared");
@@ -277,10 +324,11 @@ impl World {
             .map(|(at, ..)| at)
             .unwrap();
         let from = self.holder(account);
+        let opened: BTreeSet<_> = self.opening(account).into_iter().collect();
         let carried = self.carries(account);
         let cap = self.session(&at).unwrap();
         let mut cap = self.register.test_confirmed_to_link(cap, self.now)?;
-        let key = self.confirms_link(&mut cap, account);
+        let key = self.confirms_with_key(&mut cap, StepUpAction::LinkAccount, account);
         self.count += 1;
         let ceremony = format!("ceremony-{}", self.count);
         self.register
@@ -306,9 +354,262 @@ impl World {
             let row = register.binding(sign_in).unwrap();
             !mine.contains(&register.membership(&row.membership_id).unwrap().subject)
         });
+        self.before_link
+            .insert(account.clone(), (from.clone(), opened));
         self.names.insert(from);
         self.forget_names();
         Ok("link")
+    }
+
+    /// The sign-ins of the product that open `account`.
+    fn opening(&self, account: &MembershipId) -> Vec<SignIn> {
+        self.sign_ins()
+            .into_iter()
+            .filter(|at| at.0 == APP_A)
+            .filter(|at| {
+                self.session(at)
+                    .is_some_and(|cap| cap.membership() == Some(account))
+            })
+            .collect()
+    }
+
+    /// The linked account that `account` is or carries on, for the person who has it now.
+    fn first_linked(&self, account: &MembershipId) -> Option<MembershipId> {
+        let (mut open, mut seen) = (vec![account], BTreeSet::new());
+        while let Some(at) = open.pop().filter(|at| seen.insert(*at)) {
+            if self.before_link.contains_key(at) {
+                return Some(at.clone());
+            }
+            let from = self.passed_on.iter().filter(|step| &step.to == at);
+            open.extend(from.map(|step| &step.from));
+        }
+        None
+    }
+
+    /// The linked accounts that a RataHQ session reaches, with one such session.
+    fn reached(&self, state: MembershipState) -> Vec<(SignIn, SubjectId, MembershipId)> {
+        self.sessions()
+            .into_iter()
+            .filter(|(at, _, class)| at.0 == CORE && *class == SubjectSessionClass::Ordinary)
+            .flat_map(|(at, who, _)| {
+                self.register
+                    .memberships_of(&who)
+                    .filter(|row| row.application == application(APP_A) && row.state == state)
+                    .filter(|row| self.carries(&row.membership_id))
+                    .map(|row| (at.clone(), who.clone(), row.membership_id.clone()))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    fn unlink_step(&mut self, dice: &mut Dice) -> Result<&'static str, IdentityError> {
+        let Some((at, who, account)) = dice.pick(&self.reached(MembershipState::Active)) else {
+            return Ok("nothing");
+        };
+        self.trace.push(format!("{who:?} unlinks {account:?}"));
+        let mut cap = self.session(&at).unwrap();
+        cap.step_up = StepUpProof::TestSupport;
+        let key = self.confirms_with_key(&mut cap, StepUpAction::UnlinkAccount, &account);
+        let worked = self.product_sessions();
+        self.register.unlink_account(&cap, &account, self.now)?;
+        assert!(
+            key.is_none_or(|key| !self.is_leaving(&who, key)),
+            "{who:?} unlinks with a passkey that is being removed: {:#?}",
+            self.trace
+        );
+        self.unlinked(&who, &account, &worked);
+        Ok("unlinked an account")
+    }
+
+    fn product_sessions(&self) -> BTreeMap<SignIn, MembershipId> {
+        self.sign_ins()
+            .into_iter()
+            .filter(|at| at.0 == APP_A)
+            .filter_map(|at| {
+                let on = self.session(&at)?.membership()?.clone();
+                Some((at, on))
+            })
+            .collect()
+    }
+
+    /// `who` unlinked `account`; `worked` are the product's sign-ins from before. It is again what
+    /// it was before the link, and no other sign-in changed.
+    fn unlinked(
+        &mut self,
+        who: &SubjectId,
+        account: &MembershipId,
+        worked: &BTreeMap<SignIn, MembershipId>,
+    ) {
+        let first = self.first_linked(account);
+        let (person, opened) = first
+            .as_ref()
+            .and_then(|first| self.before_link.get(first).cloned())
+            .unwrap_or_else(|| panic!("nobody linked {account:?}: {:#?}", self.trace));
+        assert_eq!(self.holder(account), person, "{:#?}", self.trace);
+        let now = self.product_sessions();
+        for (at, on) in &now {
+            let back = on == account && opened.contains(at) && !worked.contains_key(at);
+            assert!(
+                back || worked.get(at) == Some(on),
+                "{at:?} opens {on:?} since {account:?} was unlinked: {:#?}",
+                self.trace
+            );
+        }
+        for at in worked.keys() {
+            assert!(now.contains_key(at), "{at:?} ended: {:#?}", self.trace);
+        }
+        for at in opened.iter().filter(|at| now.get(*at) != Some(account)) {
+            let key = login(&self.register, at, self.now).principal;
+            let key = BindingKey::ExternalPrincipal(key);
+            let held = key.canonical();
+            let since = self.register.indexes.bindings_with_key(&held);
+            let since = since.max().unwrap();
+            // A return closes what was there before it, also what the link had ended.
+            let returned = [who, &person].into_iter().any(|who| {
+                self.closed.contains_key(who) && self.register.closed_by_return(who, &key)
+            });
+            let taken = &self.register.binding(since).unwrap().membership_id != account;
+            assert!(
+                returned || taken,
+                "{at:?} does not open {account:?} again: {:#?}",
+                self.trace
+            );
+            let why = if returned {
+                SHUT_BY_RETURN
+            } else {
+                SHUT_BY_USE
+            };
+            let ids = std::iter::once(account).chain(&first);
+            self.shut
+                .extend(ids.map(|id| ((at.clone(), id.clone()), why)));
+        }
+        self.marked.remove(account);
+        self.passed_on.retain(|step| &step.to != account);
+        self.before_link.remove(account);
+        self.linked.remove(who);
+        self.names.remove(&person);
+    }
+
+    /// Leave a linked account from the RataHQ session, or finish that.
+    fn leave_linked_step(&mut self, dice: &mut Dice) -> Result<&'static str, IdentityError> {
+        let mut from = self.reached(MembershipState::Leaving);
+        if from.is_empty() || dice.one_in(3) {
+            from = self.reached(MembershipState::Active);
+        }
+        let Some((at, who, account)) = dice.pick(&from) else {
+            return Ok("nothing");
+        };
+        self.trace
+            .push(format!("{who:?} leaves the linked {account:?}"));
+        let mut cap = self.session(&at).unwrap();
+        cap.step_up = StepUpProof::TestSupport;
+        let cap = self.register.capability_for_account(cap, &account)?;
+        if cap.class() == SubjectSessionClass::Departure {
+            self.register.close_departure(&cap, &account)?;
+            return Ok("finished the leave of a linked account");
+        }
+        let id = self.leave_id();
+        self.register
+            .leave_application_with_id(&cap, &who, &application(APP_A), id)?;
+        Ok("left a linked account")
+    }
+
+    pub(super) fn leave_id(&mut self) -> DepartureId {
+        self.count += 1;
+        DepartureId::for_test([self.count as u8; 32])
+    }
+
+    pub(super) fn to_decide(&self, who: &SubjectId) -> Vec<MembershipId> {
+        let open = self.register.accounts_to_decide(who);
+        open.into_iter()
+            .map(|row| row.membership_id.clone())
+            .collect()
+    }
+
+    /// Leave RataHQ with a decision for each linked account; without one it is refused.
+    pub(super) fn decides(
+        &mut self,
+        dice: &mut Dice,
+        cap: &mut SubjectCapability,
+        id: DepartureId,
+    ) -> Result<(), IdentityError> {
+        let who = cap.subject().clone();
+        let undecided = self.register.clone().leave_ratahq(
+            cap,
+            BTreeMap::new(),
+            DepartureId::for_test([0xfe; 32]),
+            self.now,
+        );
+        assert_eq!(
+            undecided.err(),
+            Some(IdentityError::LinkedAccountsUndecided),
+            "{:#?}",
+            self.trace
+        );
+        let has_left = cap.class() == SubjectSessionClass::Departure;
+        let mut choices = BTreeMap::new();
+        for account in self.to_decide(&who) {
+            let choice = if has_left || dice.one_in(2) {
+                LinkedAccountChoice::Leave
+            } else {
+                LinkedAccountChoice::Unlink
+            };
+            self.trace.push(format!("{who:?}: {choice:?} {account:?}"));
+            choices.insert(account, (choice, self.leave_id()));
+        }
+        let unlinked: Vec<_> = choices
+            .iter()
+            .filter(|(_, (choice, _))| *choice == LinkedAccountChoice::Unlink)
+            .map(|(account, _)| account.clone())
+            .collect();
+        if !unlinked.is_empty() {
+            cap.step_up = StepUpProof::TestSupport;
+        }
+        let worked = self.product_sessions();
+        self.register.leave_ratahq(cap, choices, id, self.now)?;
+        for account in unlinked {
+            self.unlinked(&who, &account, &worked);
+        }
+        Ok(())
+    }
+
+    /// Whoever finishes to leave RataHQ decides first about what a merge brought them since.
+    pub(super) fn decides_before_the_end(
+        &mut self,
+        dice: &mut Dice,
+        cap: &mut SubjectCapability,
+    ) -> Result<(), IdentityError> {
+        let own = cap.membership().unwrap();
+        if cap.class() != SubjectSessionClass::Departure
+            || self.register.membership(own).unwrap().application != application(CORE)
+            || self.to_decide(cap.subject()).is_empty()
+        {
+            return Ok(());
+        }
+        assert_eq!(
+            self.register.clone().close_departure(cap, own).err(),
+            Some(IdentityError::LinkedAccountsUndecided),
+            "{:#?}",
+            self.trace
+        );
+        let id = self.leave_id();
+        self.decides(dice, cap, id)
+    }
+
+    /// After somebody left RataHQ no account of theirs is open that nobody opens.
+    pub(super) fn leaves_nothing_shut(&self, cap: &SubjectCapability) {
+        let own = self.register.membership(cap.membership().unwrap()).unwrap();
+        if own.application != application(CORE) {
+            return;
+        }
+        for row in self.register.memberships_of(&own.subject) {
+            assert!(
+                !row.state.is_pair_reserving() || !self.linked_there(&own.subject),
+                "nobody opens {:?} any more: {:#?}",
+                row.membership_id,
+                self.trace
+            );
+        }
     }
 
     /// Whom the product declared was only a name for the one who linked the account. Once they
@@ -366,7 +667,7 @@ impl World {
     /// Whether `who`, or somebody whom a merge joins to them, linked an account there, or held
     /// one that carries a linked one, or may do so. Not what a merge opened by mistake, once its
     /// split gave that to somebody else.
-    fn linked_there(&self, who: &SubjectId) -> bool {
+    pub(super) fn linked_there(&self, who: &SubjectId) -> bool {
         let joined = self.joined(who);
         !joined.is_disjoint(&self.linked)
             || joined
@@ -491,17 +792,19 @@ impl World {
             }
             if unclear {
                 self.unclear.insert(row.origin_membership.clone());
-                if let MergeMembershipOutcome::SupersededWithSuccessor {
-                    successor_membership,
-                } = &row.outcome
-                {
-                    self.unclear.insert(successor_membership.clone());
+                // What goes on is marked. One that ended in an account there already does not.
+                let goes_on = match &row.outcome {
+                    MergeMembershipOutcome::RemainedCurrent => Some(&row.origin_membership),
+                    MergeMembershipOutcome::SupersededWithSuccessor {
+                        successor_membership,
+                    } => Some(successor_membership),
+                    MergeMembershipOutcome::SupersededIntoExisting { .. } => None,
+                };
+                if let Some(goes_on) = goes_on {
+                    self.unclear.insert(goes_on.clone());
                     if either {
-                        self.marked.insert(successor_membership.clone());
+                        self.marked.insert(goes_on.clone());
                     }
-                }
-                if either {
-                    self.marked.insert(row.origin_membership.clone());
                 }
             }
             // What the split opened for whoever it separates goes on with their account.
@@ -540,8 +843,14 @@ impl World {
             {
                 continue;
             }
+            // A leave that was cancelled gives it back under a new number.
+            let key = row.key.canonical();
+            let works = |id| {
+                let now = self.register.binding(id).unwrap();
+                now.membership_id == row.membership_id && now.state == BindingState::Active
+            };
             assert!(
-                row.state == BindingState::Active,
+                self.register.indexes.bindings_with_key(&key).any(works),
                 "{:?} linked nothing and does not get {:?} back: {:#?}",
                 account.subject,
                 row.key,
@@ -683,9 +992,86 @@ fn a_command_whose_result_the_next_start_would_refuse_changes_nothing() {
     }
 }
 
+/// Eve linked an account and was merged into alice, and alice into alias, who had an account of
+/// their own. The split does not say whose alice's was, and alice is merged into alias again. Her
+/// account ended in the one of alias, and neither of them linked anything: once eve is separated
+/// too, the product deals with alias as before.
+#[test]
+fn an_unclear_account_that_ended_in_another_one_marks_nobody() {
+    let mut world = World::new();
+    world.linking = true;
+    let (alice, alias) = (subject("alice"), subject("alias"));
+    let declared = world.declare(true).unwrap();
+    let at = (CORE, "eve".to_owned());
+    world.accounts.insert("eve".to_owned());
+    let signs_up = std::slice::from_ref(&at);
+    world.sign_up_with(&mut Dice(0), signs_up).unwrap();
+    world.observe();
+    let eve = world.holder_of(&at);
+    world.link(&eve, &declared).unwrap();
+    let hers = world.product_of(&alice);
+    let merge = |world: &mut World, who: &SubjectId, into: &SubjectId| {
+        let who = std::slice::from_ref(who);
+        world
+            .merge_with(&mut Dice(0), who, into.clone(), false)
+            .unwrap();
+        world.check();
+    };
+    merge(&mut world, &eve, &alice);
+    merge(&mut world, &alice, &alias);
+    world.merges[1]
+        .split
+        .assignments
+        .insert(hers.clone(), SplitAssignment::Ambiguous);
+    world.repair(1).unwrap();
+    world.check();
+    merge(&mut world, &alice, &alias);
+    world.repair(0).unwrap();
+    world.check();
+
+    let app = application(APP_A);
+    assert!(world.register.product_sign_in_ended(&eve, &app));
+    assert!(!world.register.product_sign_in_ended(&alias, &app));
+    let ended = world.register.membership(&hers).unwrap();
+    assert_eq!(ended.state, MembershipState::Superseded);
+}
+
+/// The declared account took in another one of the product by a merge before somebody linked it.
+/// A copy from between the two ends the product's sign-in, and the same person links it anew.
+#[test]
+fn an_account_that_took_in_another_one_is_linked_again_after_a_restore() {
+    let mut world = World::new();
+    world.linking = true;
+    let alias = subject("alias");
+    let declared = world.declare(true).unwrap();
+    let at = (CORE, "eve".to_owned());
+    world.accounts.insert("eve".to_owned());
+    world
+        .sign_up_with(&mut Dice(0), std::slice::from_ref(&at))
+        .unwrap();
+    world.observe();
+    let eve = world.holder_of(&at);
+    let into = world.holder(&declared);
+    world
+        .merge_with(&mut Dice(0), std::slice::from_ref(&alias), into, false)
+        .unwrap();
+    let mut listed = restarts::Listed::default();
+    listed.follow(&world.register);
+    let mut copy = world.clone();
+    world.link(&eve, &declared).unwrap();
+    listed.follow(&world.register);
+
+    copy.register = listed.start(&copy.register, world.now).unwrap().0;
+    copy.count += 1000;
+    assert!(copy.product_sessions().values().all(|on| on != &declared));
+    copy.link(&eve, &declared).unwrap();
+    copy.check();
+    assert_eq!(copy.holder(&declared), eve);
+}
+
 #[test]
 fn no_order_of_commands_opens_a_linked_account_to_its_product() {
-    let done = run_all("LINKING_ORDERS", &World::linking_starts(), 140, 14);
+    let done = run_all("LINKING_ORDERS", &World::linking_starts(), 160, 18);
     for what in [
         "declared",
         "link",
@@ -706,6 +1092,15 @@ fn no_order_of_commands_opens_a_linked_account_to_its_product() {
         "a passkey came back",
         "restored and started",
         "a restore ended several links again",
+        "a restore closed access and ended a link again",
+        "a restore closed access and repeated an unlink",
+        "used an ended sign-in for a new account",
+        SHUT_BY_RETURN,
+        SHUT_BY_USE,
+        "unlinked an account",
+        "a restore repeated an unlink",
+        "left a linked account",
+        "finished the leave of a linked account",
         "refused a merge with somebody merged away",
     ] {
         assert!(done.contains_key(what), "no {what} in {done:?}");

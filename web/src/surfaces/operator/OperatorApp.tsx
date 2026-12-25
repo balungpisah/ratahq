@@ -26,6 +26,7 @@ import {
   TabsTab,
   Textarea,
 } from "../../lib/ui";
+import { AccountReturn, NOT_YET, OVERRULING_CLOSES, ReturnConfirmation } from "./AccountReturn";
 
 export interface OperationRecord {
   action?: string;
@@ -81,6 +82,8 @@ export interface GovernanceGate {
   auto_apply_permitted: boolean;
 }
 
+type ProposalKind = "merge" | "split" | "return";
+
 /** The parts of an identity proposal this page acts on; it shows the whole answer. */
 interface IdentityProposal {
   proposal_id?: string;
@@ -91,7 +94,9 @@ interface IdentityProposal {
   returned_since_merge?: string[];
   sign_ins_given_back?: string[];
   kept_closed_by_link?: string[];
-  payload?: { payload?: { assignments?: Record<string, { assignment?: string }> } };
+  payload?: {
+    payload?: { assignments?: Record<string, { assignment?: string }>; overrules?: string | null };
+  };
 }
 
 export interface ShadowDiffReport {
@@ -250,10 +255,12 @@ export function OperatorApp() {
   const [personSubject, setPersonSubject] = useState("");
   const [personResult, setPersonResult] = useState<unknown>(null);
   const [proposalId, setProposalId] = useState("");
-  const [proposalKind, setProposalKind] = useState<"merge" | "split">("merge");
+  const [proposalKind, setProposalKind] = useState<ProposalKind>("merge");
   const [reasonClass, setReasonClass] = useState("");
   const [proposalResult, setProposalResult] = useState<IdentityProposal | null>(null);
   const [expectedDigest, setExpectedDigest] = useState("");
+  const [returnCode, setReturnCode] = useState("");
+  const [returnCheck, setReturnCheck] = useState("");
   const [identityOutput, setIdentityOutput] = useState<unknown>(null);
 
   // Tab 5: LLM Advisor & Simulation Lab
@@ -508,6 +515,8 @@ export function OperatorApp() {
   const forgetProposal = () => {
     setProposalResult(null);
     setExpectedDigest("");
+    setReturnCode("");
+    setReturnCheck("");
   };
 
   const handleReadProposal = async () => {
@@ -528,10 +537,13 @@ export function OperatorApp() {
   const ambiguous = Object.entries(proposalResult?.payload?.payload?.assignments ?? {})
     .filter(([, { assignment }]) => assignment === "ambiguous")
     .map(([membership]) => membership);
+  const overrules = proposalResult?.payload?.payload?.overrules;
   const approvalHint = !proposalShown
     ? "Not available yet: read the proposal first. After a change to its type, ID or digest, read it again."
     : !reasonClass.trim()
       ? "Not available yet: enter a reason class."
+      : proposalKind === "return" && !returnCode.trim()
+        ? "Not available yet: enter the request code that the person gave you."
       : "The proposal shown above can be approved.";
 
   const proposalRequest =
@@ -555,6 +567,8 @@ export function OperatorApp() {
         givenBack.length > 0 && `, giving back ${givenBack.join(", ")}`,
         keptClosed.length > 0 &&
           `, keeping the application's sign-in ended for ${keptClosed.join(", ")}`,
+        overrules &&
+          `, although return ${overrules} was stopped; this closes every sign-in the person has left`,
         ambiguous.length > 0 && `, leaving the owner of ${ambiguous.join(", ")} undecided`,
       ];
       return operatorRequest(
@@ -563,6 +577,9 @@ export function OperatorApp() {
         {
           reason_class: reasonClass.trim(),
           expected_payload_digest: digest || undefined,
+          ...(proposalKind === "return" && decision === "approve"
+            ? { request_code: returnCode.trim(), person_check: returnCheck || undefined }
+            : {}),
         },
         setIdentityOutput,
         true,
@@ -1056,7 +1073,7 @@ export function OperatorApp() {
                   placeholder="duplicate-signal-review"
                 />
                 <FieldDescription>
-                  Required to complete a recovery and to approve or refuse a proposal.
+                  Required to complete a recovery, to decide a proposal and for every step of a return.
                 </FieldDescription>
               </Field>
 
@@ -1093,16 +1110,17 @@ export function OperatorApp() {
                 </div>
 
                 <div className="card-subtle stack-sm">
-                  <h3 className="card-title">Merge / Split Proposal Decision</h3>
+                  <h3 className="card-title">Proposal Decision</h3>
                   <SimpleSelect
                     label="Proposal type"
                     value={proposalKind}
                     options={[
                       { value: "merge", label: "Merge proposal" },
                       { value: "split", label: "Split proposal" },
+                      { value: "return", label: "Return proposal" },
                     ]}
                     onValueChange={(v) => {
-                      setProposalKind(v === "split" ? "split" : "merge");
+                      setProposalKind(v === "split" || v === "return" ? v : "merge");
                       forgetProposal();
                     }}
                   />
@@ -1127,8 +1145,14 @@ export function OperatorApp() {
                   {proposalResult?.left_without_sign_in?.length ? (
                     <Notice tone="warn" role="status">
                       <strong>This split leaves people without any sign-in:</strong>{" "}
-                      <code>{proposalResult.left_without_sign_in.join(", ")}</code>. There is no way
-                      yet to give one back.
+                      <code>{proposalResult.left_without_sign_in.join(", ")}</code>. Afterwards
+                      only a return of the account can give one back. {NOT_YET}
+                    </Notice>
+                  ) : null}
+                  {overrules ? (
+                    <Notice tone="warn" role="status">
+                      <strong>This return goes on although somebody stopped the last one,</strong>{" "}
+                      <code>{overrules}</code>. {OVERRULING_CLOSES}
                     </Notice>
                   ) : null}
                   {proposalResult?.not_restored ? (
@@ -1174,6 +1198,14 @@ export function OperatorApp() {
                       restore, one that nobody knows who left is closed instead.
                     </Notice>
                   ) : null}
+                  {proposalKind === "return" ? (
+                    <ReturnConfirmation
+                      code={returnCode}
+                      onCode={setReturnCode}
+                      check={returnCheck}
+                      onCheck={setReturnCheck}
+                    />
+                  ) : null}
                   <Field>
                     <FieldLabel>Expected payload digest</FieldLabel>
                     <Input
@@ -1196,7 +1228,12 @@ export function OperatorApp() {
                       variant="primary"
                       focusableWhenDisabled
                       aria-describedby="approval-hint"
-                      disabled={busy || !proposalShown || !reasonClass.trim()}
+                      disabled={
+                        busy ||
+                        !proposalShown ||
+                        !reasonClass.trim() ||
+                        (proposalKind === "return" && !returnCode.trim())
+                      }
                       request={proposalRequest("approve")}
                     >
                       Approve proposal
@@ -1212,6 +1249,15 @@ export function OperatorApp() {
                   </div>
                 </div>
               </div>
+              <AccountReturn
+                busy={busy}
+                reasonClass={reasonClass}
+                get={opGet}
+                request={(summary, path, input, onDone) =>
+                  operatorRequest(summary, path, input, onDone, true)
+                }
+                cannotSend={cannotSend}
+              />
               {identityOutput ? <pre>{JSON.stringify(identityOutput, null, 2)}</pre> : null}
             </section>
           </TabsPanel>

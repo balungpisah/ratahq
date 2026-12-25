@@ -109,6 +109,7 @@ pub mod owner_grants;
 pub mod persistence;
 pub mod reliability_derivation;
 pub mod removals;
+pub mod return_codes;
 pub mod room_moderation_projection;
 mod sealed_bytes;
 pub mod service;
@@ -204,7 +205,7 @@ pub use evidence_persistence::{
 
 pub use client_auth::{
     IDENTITY_PROPOSAL_TTL_SECONDS, IdentityProposalOutcome, IdentityProposalPayload,
-    MAX_OPEN_IDENTITY_PROPOSALS, MAX_RETAINED_CLOSED_IDENTITY_PROPOSALS,
+    MAX_OPEN_IDENTITY_PROPOSALS, MAX_RETAINED_CLOSED_IDENTITY_PROPOSALS, ReturnProposal,
 };
 pub use consumer::{
     ADJUDICATION_SCOPE, AccessAnswer, AccessEnds, AffectedParties, ApplicationActivationDecision,
@@ -243,6 +244,16 @@ pub use consumer::{
     ProposeSplitCommand,
 };
 pub use consumer::{
+    DecideReturnCommand, IdentityReturnCandidate, IdentityReturnCandidateView,
+    IdentityReturnNotice, IdentityReturnOutcome, IdentityReturnView, OpenReturnView,
+    ProposeReturnCommand, ReturnConfirmation, ReturnNoticeMadeResult, ReturnNoticeRecordedResult,
+    ReturnObjectedResult, ReturnStoppedResult, ReturnableMembership,
+};
+pub use consumer::{
+    EndingPermission, LinkedAccountDecision, SubjectAccount, SubjectAccountUnlinkedResult,
+    SubjectAccountsView, SubjectUnlinkPreview,
+};
+pub use consumer::{
     EvidenceRecordRequest, EvidenceTransitionRequest, PlatformHandleAnswer,
     SubmittedEvidenceRecord, SubmittedProtectedReference, SubmittedProvenance,
 };
@@ -259,11 +270,11 @@ pub use consumer::{
 pub use consumer::{
     SELF_VIEW_CLAIM_LIMIT, SubjectActionCommand, SubjectBindingLinkedResult,
     SubjectBindingUnlinkedResult, SubjectDepartureClosedResult, SubjectLeftResult,
-    SubjectPasskeyAddedResult, SubjectPasskeyRemovalCancelledResult,
+    SubjectOpenLeaveDecidedResult, SubjectPasskeyAddedResult, SubjectPasskeyRemovalCancelledResult,
     SubjectPasskeyRemovalRequestedResult, SubjectPasskeyView, SubjectPasskeysView,
     SubjectRecordClaim, SubjectRecordCounts, SubjectRecordMembership, SubjectRecordProjection,
     SubjectRecordView, SubjectRecoveryBegunResult, SubjectRecoveryCodesResult,
-    SubjectRecoveryContestedResult,
+    SubjectRecoveryContestedResult, SubjectReturnCompletedResult,
 };
 pub use custody::{
     ConsumerHistoryCursorMac, EvidenceCustodyMaterial, GovernorSeedMaterial, ProviderClientSecret,

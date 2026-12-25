@@ -1,0 +1,100 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ratahq:production-consumer-v1:subject-account-unlink-preview-response",
+  "description": "What unlinking one account ends. Reading it changes nothing.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "application",
+    "membership_handle",
+    "application_sign_in_opens",
+    "permissions_end",
+    "consequence"
+  ],
+  "properties": {
+    "application": {
+      "$ref": "urn:ratahq:production-consumer-v1:common#/$defs/identifier"
+    },
+    "membership_handle": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{32}$",
+      "description": "The membership handle; never a canonical person id."
+    },
+    "application_sign_in_opens": {
+      "type": "boolean",
+      "description": "The application's own sign-in opens the account again. Without that its person comes back to it only through the application."
+    },
+    "permissions_end": {
+      "type": "array",
+      "description": "The permissions that end: all on this account, and on the person's other accounts those for this application, unless the person has another account there.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "application",
+          "membership_handle",
+          "permission"
+        ],
+        "properties": {
+          "application": {
+            "$ref": "urn:ratahq:production-consumer-v1:common#/$defs/identifier"
+          },
+          "membership_handle": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}$",
+            "description": "The account the permission is on."
+          },
+          "permission": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "grant_id",
+              "subject",
+              "purpose",
+              "recipient",
+              "period_starts_at_unix_seconds",
+              "period_ends_at_unix_seconds",
+              "registered_at_unix_seconds"
+            ],
+            "properties": {
+              "grant_id": {
+                "$ref": "urn:ratahq:production-consumer-v1:contribution-common#/$defs/text512"
+              },
+              "subject": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{32}$",
+                "description": "The membership handle; never a canonical person id."
+              },
+              "purpose": {
+                "$ref": "urn:ratahq:production-consumer-v1:contribution-common#/$defs/purpose"
+              },
+              "recipient": {
+                "$ref": "urn:ratahq:production-consumer-v1:contribution-common#/$defs/text512"
+              },
+              "period_starts_at_unix_seconds": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 18446744073709551615
+              },
+              "period_ends_at_unix_seconds": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 18446744073709551615
+              },
+              "registered_at_unix_seconds": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 18446744073709551615
+              }
+            }
+          }
+        }
+      }
+    },
+    "consequence": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{43}$",
+      "description": "Send it with the unlink. It changes with everything above."
+    }
+  }
+}

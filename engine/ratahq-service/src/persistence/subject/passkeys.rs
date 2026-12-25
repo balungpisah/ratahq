@@ -23,6 +23,8 @@ pub struct StartedConfirmation {
     pub options: Value,
     pub pending: PendingUse,
     pub session_verifier: String,
+    /// The account it is about, where that is not the one the session signed in to.
+    pub account: Option<ratahq_identity::domain::MembershipId>,
 }
 
 /// A started addition.
@@ -128,23 +130,32 @@ impl<S: Store> PersistedService<S> {
             .map_err(subject_action_refusal)
     }
 
-    /// Start confirming `action` with one of the person's passkeys. Linking an application's
-    /// account, and only that, names the `account`, which the person must be able to link.
+    /// Start confirming `action` with one of the person's passkeys. A link names the account of
+    /// its claim link, which the person must be able to link. Anything about one of their linked
+    /// accounts names that one, by its handle.
+    #[allow(clippy::too_many_arguments)]
     pub async fn begin_passkey_confirmation(
         &mut self,
         site: &PasskeySite,
         handle: &str,
         csrf_token: &str,
         action: StepUpAction,
-        account: Option<&ratahq_identity::domain::MembershipId>,
+        link: Option<&ratahq_identity::domain::MembershipId>,
+        account: Option<&str>,
         now: u64,
     ) -> Result<StartedConfirmation, ServiceError> {
         let live = self.passkey_session(handle, csrf_token, now).await?;
-        if let Some(account) = account {
-            let identity = self.service.identity();
-            let cap = require_claimant(identity, &live)?;
-            linkable_account(identity, &cap, account)?;
-        }
+        let account = match link {
+            Some(target) => {
+                let identity = self.service.identity();
+                let cap = require_claimant(identity, &live)?;
+                linkable_account(identity, &cap, target)?;
+                Some(target.clone())
+            }
+            None => self
+                .read_authority()
+                .account_to_confirm(&live, action, account)?,
+        };
         let (options, pending) = site
             .start_use(&self.passkeys_for(&live, action, now)?)
             .map_err(|_| answer_refused())?;
@@ -152,6 +163,7 @@ impl<S: Store> PersistedService<S> {
             options,
             pending,
             session_verifier: live.record.verifier,
+            account,
         })
     }
 
@@ -188,7 +200,7 @@ impl<S: Store> PersistedService<S> {
                         .capability_from_anchor(&anchor)
                         .map_err(subject_action_refusal)?;
                     service
-                        .passkey_register()
+                        .identity_register()
                         .record_passkey_counter_refusal(&cap, &credential_id)
                         .map_err(subject_action_refusal)
                 })
@@ -204,9 +216,9 @@ impl<S: Store> PersistedService<S> {
                     .identity()
                     .capability_from_anchor(&anchor)
                     .map_err(subject_action_refusal)?;
-                let register = service.passkey_register();
+                let register = service.identity_register();
                 let stepped = match &account {
-                    Some(account) => register.step_up_to_link(cap, &used, account, now),
+                    Some(account) => register.step_up_for_account(cap, &used, action, account, now),
                     None => register.step_up_with_passkey(cap, &used, action, now),
                 }
                 .map_err(subject_action_refusal)?;

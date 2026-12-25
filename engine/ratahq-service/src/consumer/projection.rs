@@ -211,6 +211,7 @@ impl ReadCore {
             subject: membership.subject.clone(),
             membership_epoch: membership.membership_epoch,
             binding_epoch: membership.binding_epoch,
+            linked_at: membership.claimed.as_ref().map(|claim| claim.claimed_at),
         })
     }
 
@@ -238,6 +239,7 @@ impl ReadCore {
         let workload = self.authorize(presented_token, SUBMISSION_SCOPE, now)?;
         let admitted = self.admit_membership_subject(&workload, &request.subject)?;
         let caller_subject = admitted.handle.as_str();
+        let linked_at = admitted.linked_at;
         let mut scope_keys = vec![contribution_key(&workload, caller_subject)];
         let mut sources = Vec::with_capacity(request.sources.len());
         let tenant_id = workload.tenant_id.clone();
@@ -308,6 +310,7 @@ impl ReadCore {
                     ),
                     membership_epoch: membership.membership_epoch,
                     binding_epoch: membership.binding_epoch,
+                    made_after: linked_at,
                 })
             {
                 return consumer_refusal(
@@ -359,6 +362,7 @@ impl ReadCore {
                     ),
                     membership_epoch: admitted.membership_epoch,
                     binding_epoch: admitted.binding_epoch,
+                    made_after: None,
                 },
             ),
         };
@@ -692,6 +696,8 @@ pub(crate) struct AdmittedMembership {
     pub membership_epoch: u64,
     /// The binding epoch at admission: changes whenever a relation is rebound.
     pub binding_epoch: u64,
+    /// When its person linked it to RataHQ, if they did.
+    pub linked_at: Option<u64>,
 }
 
 /// One explicitly authorized cross-application source scope: the source application and the

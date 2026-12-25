@@ -170,6 +170,9 @@ pub(crate) struct ReadCore {
     history_retention_seconds: u64,
     /// Who left the relations of listed splits, once the removals list is settled.
     pub(crate) split_departures: Option<Arc<crate::removals::SplitDepartures>>,
+    /// Every return the removals list says is over, once it is settled.
+    pub(crate) returns_over:
+        Option<Arc<std::collections::BTreeSet<ratahq_identity::domain::ReturnId>>>,
     /// Whether a read may include another application's records. Sharing between applications
     /// is not published yet, so this is `false` in every build; only tests of the unpublished
     /// path change it (`PersistedService::publish_sharing_for_test`).
@@ -293,6 +296,7 @@ impl RataHqService {
                 contextual_evidence: contextual_evidence.map(Arc::new),
                 history_retention_seconds,
                 split_departures: None,
+                returns_over: None,
                 sharing_published: false,
             },
             bootstrap,
@@ -734,7 +738,25 @@ impl RataHqService {
                     detail: "the subject capability names no membership".to_owned(),
                 })?;
         let consent_scope = self.membership_consent_scope(&membership_id);
+        // Closing the one of RataHQ closes those of the linked accounts with it.
+        let linked: Vec<_> = self
+            .core
+            .identity
+            .linked_departures(cap.subject())
+            .into_iter()
+            .map(|linked| (self.membership_consent_scope(&linked), linked))
+            .collect();
         self.touch_identity().close_departure(cap, &membership_id)?;
+        for (scope, linked) in linked {
+            if let Some(after) = self
+                .core
+                .identity
+                .membership(&linked)
+                .map(|membership| membership.state)
+            {
+                self.reclaim_terminal_grants(after, scope)?;
+            }
+        }
         let after = self
             .core
             .identity
@@ -746,6 +768,101 @@ impl RataHqService {
             })?;
         self.reclaim_terminal_grants(after, consent_scope)?;
         Ok(after.as_token().to_owned())
+    }
+
+    /// The returned person's decision about an open leave. Grants of a membership that ends are
+    /// reclaimed as when a departure is closed.
+    pub(crate) fn decide_open_leave(
+        &mut self,
+        cap: &ratahq_identity::SubjectCapability,
+        membership: &ratahq_identity::domain::MembershipId,
+        decision: ratahq_identity::LeaveDecision,
+    ) -> Result<ratahq_identity::DecidedLeave, ServiceError> {
+        let consent_scope = self.membership_consent_scope(membership);
+        let decided = self
+            .touch_identity()
+            .decide_open_leave(cap, membership, decision)
+            .map_err(crate::consumer::subject_action_refusal)?;
+        self.reclaim_terminal_grants(decided.state, consent_scope)?;
+        Ok(decided)
+    }
+
+    /// Complete the return that waits for this login. Products told of a leave that ends with
+    /// it hear that it was cancelled. Answers whose account it is.
+    pub(crate) fn complete_account_return(
+        &mut self,
+        verified: ratahq_identity::VerifiedProviderLogin,
+        now: u64,
+    ) -> Result<ratahq_engine::SubjectId, ServiceError> {
+        self.client_authority_mut().observe_service_time(now)?;
+        let completion = self.touch_identity().complete_return(verified, now)?;
+        let subject = self
+            .identity()
+            .person_of_return(&completion.return_id)
+            .cloned()
+            .ok_or_else(|| ServiceError::PersistenceFailed {
+                detail: "a completed return names nobody".to_owned(),
+            })?;
+        self.record_completed_return(&completion, now)?;
+        self.publish_leave_cancellations(completion.cancelled_leaves, now)?;
+        Ok(subject)
+    }
+
+    /// Stop an open return for whoever has its objection code.
+    pub(crate) fn object_to_open_return(
+        &mut self,
+        return_id: &ratahq_identity::domain::ReturnId,
+        now: u64,
+    ) -> Result<(), ServiceError> {
+        // `touch_identity`, written out so that the bootstrap stays borrowable beside it.
+        let backup = self
+            .staging_backup
+            .as_deref_mut()
+            .map(|backup| &mut backup.components.identity);
+        Ok(
+            Self::touch_component(&mut self.core.identity, &mut self.dirty.identity, backup)
+                .object_to_return(&self.bootstrap, return_id, now)?,
+        )
+    }
+
+    /// Close the access that the removals list says was closed, where this copy still has it
+    /// open. Answers for how many people it was.
+    pub(crate) fn close_listed_access(
+        &mut self,
+        people: &[ratahq_identity::ClosedPerson],
+        over: &std::collections::BTreeSet<ratahq_identity::domain::ReturnId>,
+        now: u64,
+    ) -> Result<u64, ServiceError> {
+        let cap = self.removals_authority()?;
+        let mut closed = 0;
+        for person in people {
+            closed += u64::from(
+                self.touch_identity()
+                    .close_listed_access(&cap, person, over, now)?,
+            );
+        }
+        Ok(closed)
+    }
+
+    /// Stop the returns that the removals list says are over, where this copy still has them
+    /// open.
+    pub(crate) fn stop_listed_returns(
+        &mut self,
+        returns: &[ratahq_identity::domain::ReturnId],
+        now: u64,
+    ) -> Result<(), ServiceError> {
+        let cap = self.removals_authority()?;
+        for id in returns {
+            self.touch_identity().stop_listed_return(&cap, id, now)?;
+        }
+        Ok(())
+    }
+
+    fn removals_authority(&self) -> Result<ratahq_identity::RoleCapability, ServiceError> {
+        let actor = ratahq_identity::domain::ActorRef::new("removals-list")?;
+        Ok(self
+            .bootstrap
+            .grant(IdentityActorRole::ConstitutionalPolicyAuthority, actor)?)
     }
 
     /// Never give out the id of a listed departure again; see
@@ -779,16 +896,77 @@ impl RataHqService {
         Ok(())
     }
 
-    /// End the applications' own sign-ins that listed links ended, on a copy from before them.
-    pub(crate) fn end_listed_links(
+    /// Apply the listed links and unlinks that this copy lacks.
+    pub(crate) fn apply_listed_links(
         &mut self,
-        memberships: &std::collections::BTreeSet<ratahq_identity::domain::MembershipId>,
+        links: &std::collections::BTreeMap<
+            ratahq_identity::domain::MembershipId,
+            ratahq_identity::ListedLink,
+        >,
     ) -> Result<(), ServiceError> {
         let actor = ratahq_identity::domain::ActorRef::new("removals-list")?;
         let cap = self
             .bootstrap
             .grant(IdentityActorRole::ConstitutionalPolicyAuthority, actor)?;
-        Ok(self.touch_identity().end_listed_links(&cap, memberships)?)
+        // Whom this copy still has a link of, before it ends. Where the last entry is a link, the
+        // one here ended before that.
+        let linked: Vec<_> = links
+            .iter()
+            .filter_map(|(id, last)| {
+                let held = self.core.identity.membership(id)?;
+                (last.linked_by.is_none() || held.sign_in_ended_by_link()).then_some(held)
+            })
+            .map(|held| (held.membership_id.clone(), held.subject.clone()))
+            .collect();
+        self.touch_identity().apply_listed_links(&cap, links)?;
+        for (id, person) in linked {
+            self.end_unlinked_permissions(&id, &person)?;
+        }
+        Ok(())
+    }
+
+    /// End every permission that ends with the link of `account`: those on the account, and
+    /// [those elsewhere](Self::end_permissions_elsewhere).
+    pub(crate) fn end_unlinked_permissions(
+        &mut self,
+        account: &ratahq_identity::domain::MembershipId,
+        person: &ratahq_engine::SubjectId,
+    ) -> Result<(), ServiceError> {
+        let Some((tenant, application, handle)) = self.membership_consent_scope(account) else {
+            return Ok(());
+        };
+        self.end_permissions_elsewhere(account, person)?;
+        self.owner_grants_mut().withdraw_membership_grants(
+            &tenant,
+            &application,
+            &handle,
+            |_| true,
+        )?;
+        Ok(())
+    }
+
+    /// End the permissions on the other accounts of `person` that name the application of
+    /// `account`, which they unlink or leave. They stay where the person has another account
+    /// there.
+    pub(crate) fn end_permissions_elsewhere(
+        &mut self,
+        account: &ratahq_identity::domain::MembershipId,
+        person: &ratahq_engine::SubjectId,
+    ) -> Result<(), ServiceError> {
+        let Some((_, application, _)) = self.membership_consent_scope(account) else {
+            return Ok(());
+        };
+        for id in self.core.accounts_naming(person, account) {
+            if let Some((tenant, other, handle)) = self.membership_consent_scope(&id) {
+                self.owner_grants_mut().withdraw_membership_grants(
+                    &tenant,
+                    &other,
+                    &handle,
+                    |grant| grant.recipient == application,
+                )?;
+            }
+        }
+        Ok(())
     }
 
     /// Cancel leaves a listed split cancelled, where this copy lacks that split's merge.
@@ -827,6 +1005,13 @@ impl RataHqService {
     ) -> Result<bool, ServiceError> {
         let actor = ratahq_identity::domain::ActorRef::new("removals-list")?;
         let consent_scope = self.membership_consent_scope(membership_id);
+        // Whose linked account this copy still has open.
+        let linked_by = self
+            .core
+            .identity
+            .membership(membership_id)
+            .filter(|held| self.core.identity.is_linked_account(held))
+            .map(|held| held.subject.clone());
         // `touch_identity`, written out so that the bootstrap stays borrowable beside it.
         let backup = self
             .staging_backup
@@ -853,6 +1038,9 @@ impl RataHqService {
             .filter(|_| applied)
         {
             self.reclaim_terminal_grants(after, consent_scope)?;
+            if let Some(person) = linked_by {
+                self.end_permissions_elsewhere(membership_id, &person)?;
+            }
         }
         Ok(applied)
     }
@@ -882,7 +1070,7 @@ impl RataHqService {
     }
 
     /// The identity register, for the person's own passkey commands.
-    pub(crate) fn passkey_register(&mut self) -> &mut ratahq_identity::IdentityRegister {
+    pub(crate) fn identity_register(&mut self) -> &mut ratahq_identity::IdentityRegister {
         self.touch_identity()
     }
 
@@ -1120,6 +1308,43 @@ impl RataHqService {
     ) -> Result<ratahq_identity::capability::RoleCapability, ServiceError> {
         let actor = ratahq_identity::domain::ActorRef::new("test-operator".to_owned())?;
         Ok(self.bootstrap.grant(role, actor)?)
+    }
+
+    /// Test hook: end the sign-in behind a RataHQ session, as if the person had lost only that one.
+    #[cfg(any(test, feature = "authority-shadow-oracle"))]
+    #[doc(hidden)]
+    pub fn end_sign_in_for_test(
+        &mut self,
+        (application, route): (&str, &str),
+        (id_token, nonce): (&str, &str),
+        now: u64,
+    ) -> Result<(), ServiceError> {
+        use ratahq_identity::{
+            BindingTransition, LoginExpectation,
+            domain::{ApplicationId, ProviderRouteId},
+        };
+        let adjudicator = self.operator_for_test(IdentityActorRole::IdentityAdjudicator)?;
+        let identity = self.touch_identity();
+        let login = identity.verify_provider_login(
+            &ApplicationId::new(application.to_owned())?,
+            &ProviderRouteId::new(route.to_owned())?,
+            id_token,
+            &LoginExpectation {
+                nonce,
+                now_unix_seconds: now,
+                max_age_seconds: None,
+            },
+        )?;
+        let session = identity.login_session_capability(login, now)?;
+        if let Some(sign_in) = session.binding().cloned() {
+            identity.transition_binding(
+                &adjudicator,
+                &sign_in,
+                BindingTransition::Revoke,
+                "control-review",
+            )?;
+        }
+        Ok(())
     }
 
     /// Test hook: sign a new person up through a RataHQ-core route. No supported operation

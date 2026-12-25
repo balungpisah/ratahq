@@ -171,6 +171,28 @@ impl RegisterIndexes {
 
     /// `subject` claims the membership from its recorded person.
     pub(super) fn move_membership(&mut self, membership: &MembershipRecord, subject: &SubjectId) {
+        self.change_holder(membership, subject);
+        self.record_claim(&membership.subject, &membership.membership_id);
+    }
+
+    /// The membership goes back from whoever claimed it to `subject`.
+    pub(super) fn give_back_membership(
+        &mut self,
+        membership: &MembershipRecord,
+        subject: &SubjectId,
+    ) {
+        self.change_holder(membership, subject);
+        if let Some(claim) = &membership.claimed
+            && let Some(claimed) = self.claimed_from.get_mut(&claim.declared_subject)
+        {
+            claimed.remove(&membership.membership_id);
+            if claimed.is_empty() {
+                self.claimed_from.remove(&claim.declared_subject);
+            }
+        }
+    }
+
+    fn change_holder(&mut self, membership: &MembershipRecord, subject: &SubjectId) {
         if let Some(held) = self.memberships_of.get_mut(&membership.subject) {
             held.remove(&membership.membership_id);
             if held.is_empty() {
@@ -180,7 +202,6 @@ impl RegisterIndexes {
         self.memberships_of
             .get_or_insert_with(subject.clone(), BTreeSet::new)
             .insert(membership.membership_id.clone());
-        self.record_claim(&membership.subject, &membership.membership_id);
     }
 
     pub(super) fn record_binding(&mut self, binding: &BindingRecord) {

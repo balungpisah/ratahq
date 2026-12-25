@@ -13,6 +13,11 @@ path = "src/lib.rs"
 name = "ratahq-api"
 path = "src/main.rs"
 
+# The process under test signs people in at the local test provider.
+[[test]]
+name = "account_return_process"
+required-features = ["dev-identity"]
+
 [features]
 # DEVELOPMENT ONLY: loopback provider routes and token endpoints (the local test IdP), and the
 # operator-channel invitation commands (`seed` invitations, `membership invite`). Refused in
@@ -56,8 +61,9 @@ tokio = { workspace = true, features = ["net", "signal", "sync", "time"] }
 http-body = "1"
 # Turns the contract check on for unit, integration and spawned-process tests alike.
 ratahq-api = { path = ".", features = ["contract-conformance"] }
-# Test builds run the R8 phase 3 authority-row shadow oracle after every commit.
-ratahq-service = { path = "../ratahq-service", features = ["authority-shadow-oracle", "operator-join"] }
+# Test builds run the R8 phase 3 authority-row shadow oracle after every commit. One test turns on
+# reads across applications.
+ratahq-service = { path = "../ratahq-service", features = ["authority-shadow-oracle", "operator-join", "unpublished-sharing"] }
 # The operator console in front of this API, for writes that must replay through both.
 ratahq-shell = { path = "../ratahq-shell" }
 ratahq-consumer-client = { path = "../ratahq-consumer-client" }

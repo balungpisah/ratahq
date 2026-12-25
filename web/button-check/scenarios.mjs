@@ -10,6 +10,58 @@ const now = () => Math.floor(Date.now() / 1000);
 const VERIFYING_KEY = "A".repeat(43);
 const PERIOD = { start: "1700000000", end: String(now() + 86_400) };
 
+const REQUEST_CODE = `rr1_${"A".repeat(43)}`;
+
+/** File a return with every choice, then take one from its notice to its end. */
+async function accountReturn(page, api) {
+  const read = async () => {
+    await page.fill("Person whose account comes back", "");
+    await page.fill("Person whose account comes back", "subject-demo-alex");
+    await page.press("Read what can come back", ["GET /operator/identity/persons/*/return"]);
+    await page.fill("Request code from the person", REQUEST_CODE);
+  };
+  const file = async (label, option) => {
+    page.context = option;
+    await read();
+    await page.choose(/^app-alpha, membership /, "Comes back");
+    await page.choose(label, option);
+    await page.press("File the return", ["POST /operator/identity/return-proposals"]);
+  };
+  await read();
+  await page.press("File the return", ["POST /operator/identity/return-proposals"]);
+  await read();
+  for (const label of [
+    /^app-alpha, membership /,
+    "How the person can be told",
+    "How I checked the person",
+    "Go on although the last return was stopped",
+  ]) {
+    for (const option of await page.options(label)) {
+      page.context = option;
+      await page.choose(label, option);
+      await page.fill("Request code from the person", REQUEST_CODE);
+      await page.press("File the return", ["POST /operator/identity/return-proposals"]);
+    }
+  }
+  for (const option of ["Stays", "Ends with the return"]) await file(/^State "suspended" of /, option);
+  page.context = "";
+
+  const path = "/operator/identity/returns/*";
+  await page.fill("Return ID", PROPOSAL);
+  api.state.accountReturn = "notice-due";
+  await page.press("Read return", [`GET ${path}`]);
+  await page.press("Make the notice", [`POST ${path}/notice`, `GET ${path}`]);
+  if (!page.text().includes("Objection code for the notice")) page.missing("the objection code");
+  await page.press("Record that the person was told", [
+    `POST ${path}/notice/recorded`,
+    `GET ${path}`,
+  ]);
+  await page.press("Stop this return", [`POST ${path}/stop`, `GET ${path}`]);
+  api.state.accountReturn = "expired";
+  await page.press("Read return", [`GET ${path}`]);
+  await page.press("Close the expired return", [`POST ${path}/stop`, `GET ${path}`]);
+}
+
 async function inspectAgent(page) {
   await page.press("Agent Ready WebMCP inspector");
   await page.press("Refresh snapshot");
@@ -295,14 +347,31 @@ async function operator({ open, operatorSecret, repoRoot, api }) {
       page.missing("the evidence digest: approval is possible before the proposal was read");
     }
     await page.press("Read proposal", [`GET ${proposal}`]);
+    if (option === "Return proposal") {
+      if (!page.isDisabled("Approve proposal")) {
+        page.missing("the request code: approval is possible without the one from the person");
+      }
+      await page.fill("Request code from the person", REQUEST_CODE);
+    }
     api.calls.length = 0;
     await page.press("Approve proposal", [`POST ${proposal}/approve`]);
     if (!api.calls.every((call) => call.body?.expected_payload_digest)) {
       page.missing("the evidence digest in the approval request");
     }
     await page.press("Refuse proposal", [`POST ${proposal}/refuse`]);
+    if (option !== "Return proposal") continue;
+    for (const check of await page.options("How I checked the person")) {
+      page.context = check;
+      await page.press("Read proposal", [`GET ${proposal}`]);
+      await page.fill("Request code from the person", REQUEST_CODE);
+      await page.choose("How I checked the person", check);
+      await page.press("Approve proposal", [`POST ${proposal}/approve`]);
+    }
   }
   page.context = "";
+  await page.choose("Proposal type", "Merge proposal");
+  await page.press("Read proposal", ["GET /operator/identity/merge-proposals/*"]);
+  await accountReturn(page, api);
 
   await page.tab("LLM Advisor & Simulation Lab");
   await page.press("Run 6-scenario adversarial suite", ["POST /operator/trust-advisor/simulate"]);
@@ -374,7 +443,9 @@ async function me({ open, api }) {
     `GET ${subject}/record`,
     `GET ${subject}/grants`,
     `GET ${subject}/bindings`,
+    `GET ${subject}/accounts`,
     `GET ${subject}/passkeys`,
+    `GET ${subject}/open-leaves`,
   ];
   const stepUp = [`POST ${subject}/step-up`];
 
@@ -387,6 +458,15 @@ async function me({ open, api }) {
   await page.press("Redeem invitation", [`POST ${subject}/invitations/redeem`]);
   await page.fill("One-time recovery code", `rc1_${"A".repeat(22)}_${"B".repeat(22)}`);
   await page.press("Start recovery", [`POST ${subject}/recovery/attempts`, session]);
+
+  await page.press("Sign in for a request code", [`POST ${subject}/returns/request`]);
+  await page.press("Finish the return", [`POST ${subject}/returns/complete`]);
+  await page.fill("Objection code", `ob1_${"A".repeat(43)}`);
+  await page.press("Stop the return with this code", [`POST ${subject}/returns/object`]);
+  page = await open("/me?return=code");
+  if (!page.text().includes("Your request code:")) page.missing("the request code");
+  page = await open("/me?return=no-code");
+  if (!page.text().includes("You got no request code.")) page.missing("what to do without a code");
 
   // Signed in, nothing confirmed yet: protected actions first ask for a fresh confirmation.
   page = await signIn({ class: "ordinary" });
@@ -447,6 +527,7 @@ async function me({ open, api }) {
   await page.press("Close departure permanently", [
     `POST ${subject}/memberships/current/close-departure`,
     session,
+    `GET ${subject}/accounts`,
   ]);
 
   // An account with passkeys: one of them confirms. The page uses the sign-in to keep one being removed.
@@ -500,6 +581,73 @@ async function me({ open, api }) {
   await page.press("Check claim link", [`POST ${subject}/claims/preview`, ...refresh]);
   await page.press("Link this account", [...confirmed, ...refresh]);
   await page.press("Link this account", [`POST ${subject}/claims/accept`, ...refresh]);
+
+  // From RataHQ: the linked accounts, one of which is being left.
+  const [linked] = api.contract.fixture("subject-accounts-response").accounts;
+  const own = {
+    application: "app-ratahq",
+    membership_handle: "f".repeat(32),
+    state: "active",
+    current_session: true,
+    linked: false,
+    permissions: [],
+    permissions_elsewhere: [],
+  };
+  api.state.accounts = [
+    own,
+    linked,
+    { ...linked, application: "app-beta", membership_handle: "e".repeat(32), state: "leaving" },
+  ];
+  const accounts = `${subject}/accounts`;
+  page = await signIn({ class: "ordinary", membership_handle: own.membership_handle });
+  await page.tab("Memberships & Claim Link");
+  const consequences = `GET ${accounts}/*/unlink`;
+  await page.press("See what unlinking app-alpha ends", [consequences]);
+  await page.press("Unlink app-alpha", [...confirmed, ...refresh]);
+  await page.press("Unlink app-alpha", [
+    `POST ${accounts}/*/unlink`,
+    ...refresh,
+    consequences,
+  ]);
+  await page.press("See what leaving app-alpha ends", []);
+  await page.press("Leave app-alpha", [...confirmed, ...refresh]);
+  await page.press("Leave app-alpha", [
+    `POST ${accounts}/*/leave`,
+    ...refresh,
+    consequences,
+  ]);
+  await page.press("Finish leaving app-beta", [...confirmed, ...refresh]);
+  await page.press("Finish leaving app-beta", [
+    `POST ${accounts}/*/close-departure`,
+    ...refresh,
+    consequences,
+  ]);
+  await page.press("Open app-alpha", [...confirmed, ...refresh]);
+  await page.press("Show app-ratahq", refresh);
+  await page.press("Open app-alpha", [...confirmed, ...refresh]);
+  await page.press(/^Back to /, refresh);
+  await page.tab("Recovery Codes");
+  const alpha = "Your account at app-alpha";
+  // Only the confirmation goes out before the decision.
+  await page.choose(alpha, "Leave it too");
+  await page.choose(alpha, "Choose");
+  await page.press("Leave this membership", [...confirmed, ...refresh]);
+  await page.choose(alpha, "Leave it too");
+  await page.press("Leave this membership", [
+    `POST ${subject}/memberships/current/leave`,
+    ...refresh,
+    consequences,
+  ]);
+  page = await signIn({ class: "ordinary", membership_handle: own.membership_handle });
+  await page.tab("Recovery Codes");
+  await page.choose(alpha, "Unlink it first");
+  await page.press("Leave this membership", [...confirmed, ...refresh]);
+  await page.press("Leave this membership", [
+    `POST ${subject}/memberships/current/leave`,
+    ...refresh,
+    consequences,
+  ]);
+  api.state.accounts = [];
   api.state.passkeys = pending;
   page = await signIn(steppedUp("cancel-passkey-removal"));
   await page.tab("Memberships & Claim Link");
@@ -511,6 +659,30 @@ async function me({ open, api }) {
     recovery: { quarantine_until_unix_seconds: now() + 3600, contested: false },
   });
   await page.press("Stop recovery", [`POST ${subject}/recovery/contest`, ...refresh]);
+  page = await signIn({
+    class: "ordinary",
+    account_return: { state: "waiting", wait_until_unix_seconds: now() + 3600 },
+  });
+  await page.press("Stop the return", [`POST ${subject}/recovery/contest`, ...refresh]);
+
+  // After a return: new codes, and the leaves that somebody began before it.
+  page = await signIn({ class: "ordinary", account_returned: true });
+  await page.press("Confirm to make new codes", stepUp);
+  page = await signIn(steppedUp("recovery-codes", { account_returned: true }));
+  await page.press("Make new codes", [`POST ${subject}/recovery-codes`, ...refresh]);
+  api.state.openLeaves = api.contract.fixture("subject-open-leaves-response").leaves;
+  page = await signIn({ class: "ordinary" });
+  await page.press("Confirm to stay in app-alpha", stepUp);
+  await page.press("Confirm to leave app-alpha", stepUp);
+  page = await signIn(steppedUp("leave"));
+  const decide = [`POST ${subject}/open-leaves/*/decision`, ...refresh];
+  await page.press("Stay in app-alpha", decide);
+  await page.press("Leave app-alpha", decide);
+  api.state.openLeaves = [];
+  page = await signIn({ class: "ordinary" });
+  // Somebody else's notice can be answered from here, too.
+  await page.fill("Objection code", `ob1_${"A".repeat(43)}`);
+  await page.press("Stop the return with this code", [`POST ${subject}/returns/object`]);
   await page.press("Sign out", [`POST ${subject}/logout`, session]);
 }
 

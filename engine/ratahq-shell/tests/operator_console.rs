@@ -91,6 +91,17 @@ ratahq_clock_steps_total{{direction=\"forward\"}} 0\n\
 # TYPE ratahq_provider_key_routes gauge\n\
 ratahq_provider_key_routes{{state=\"failing\"}} 0\n\
 ratahq_provider_key_routes{{state=\"expired\"}} 0\n\
+# TYPE ratahq_identity_returns gauge\n\
+ratahq_identity_returns{{state=\"notice-due\"}} 0\n\
+ratahq_identity_returns{{state=\"waiting\"}} 0\n\
+ratahq_identity_returns{{state=\"ready\"}} 0\n\
+ratahq_identity_returns{{state=\"expired\"}} 0\n\
+# TYPE ratahq_identity_returns_overruling_new gauge\n\
+ratahq_identity_returns_overruling_new 0\n\
+# TYPE ratahq_identity_return_notice_due_age_seconds gauge\n\
+ratahq_identity_return_notice_due_age_seconds 0\n\
+# TYPE ratahq_identity_return_objections_refused_total counter\n\
+ratahq_identity_return_objections_refused_total 0\n\
 # TYPE ratahq_startup_splits_pending gauge\n\
 ratahq_startup_splits_pending 0\n\
 # TYPE ratahq_access_remaining_seconds gauge\n\

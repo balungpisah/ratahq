@@ -47,11 +47,12 @@ impl IdentityRegister {
                     action: "be recorded compromised again",
                 });
             }
-            register.apply_record_compromise(cap, subject, reason_class)
+            register.apply_record_compromise(cap, subject, reason_class)?;
+            register.record_closure(subject, false)
         })
     }
 
-    fn apply_record_compromise(
+    pub(super) fn apply_record_compromise(
         &mut self,
         cap: &RoleCapability,
         subject: &SubjectId,
@@ -551,6 +552,7 @@ impl IdentityRegister {
                 record.contested_at = Some(now);
                 record.contested_through = cap.binding().cloned();
             }
+            register.settle_waiting_unlinks(&cap.role);
             Ok(())
         })
     }
@@ -647,11 +649,13 @@ impl IdentityRegister {
                 .conflicted_adjudicators
                 .iter()
                 .any(|conflicted| conflicted == &cap.actor().actor_ref)
+                || register.is_listed_recorder(subject, &cap.actor().actor_ref)
             {
                 return Err(IdentityError::RecoveryAdjudicatorConflict);
             }
             register.apply_complete_recovery(cap, subject, now)?;
             register.recovery_attempts.remove(subject);
+            register.settle_waiting_unlinks(cap);
             Ok(())
         })
     }
@@ -726,6 +730,7 @@ impl IdentityRegister {
         person.person_epoch = person_epoch;
         if after.is_current() {
             person.compromise_recorders.clear();
+            person.listed_recorders.clear();
             person.compromise_held_names.clear();
         }
         self.append(

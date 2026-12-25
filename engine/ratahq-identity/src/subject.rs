@@ -37,6 +37,10 @@ pub enum StepUpAction {
     Link,
     /// Link one application's account to the person. The step-up names the account.
     LinkAccount,
+    /// Unlink one application's account from the person. The step-up names the account.
+    UnlinkAccount,
+    /// See the record of one linked account. The step-up names the account.
+    OpenAccount,
     Unlink,
     /// Enrol (or replace) the membership's recovery codes (plan §6).
     RecoveryCodes,
@@ -56,6 +60,8 @@ impl StepUpAction {
             Self::Leave => "leave",
             Self::Link => "link",
             Self::LinkAccount => "link-account",
+            Self::UnlinkAccount => "unlink-account",
+            Self::OpenAccount => "open-account",
             Self::Unlink => "unlink",
             Self::RecoveryCodes => "recovery-codes",
             Self::AddPasskey => "add-passkey",
@@ -70,6 +76,8 @@ impl StepUpAction {
             "leave" => Some(Self::Leave),
             "link" => Some(Self::Link),
             "link-account" => Some(Self::LinkAccount),
+            "unlink-account" => Some(Self::UnlinkAccount),
+            "open-account" => Some(Self::OpenAccount),
             "unlink" => Some(Self::Unlink),
             "recovery-codes" => Some(Self::RecoveryCodes),
             "add-passkey" => Some(Self::AddPasskey),
@@ -92,7 +100,8 @@ pub struct StepUp {
     /// The number of the passkey used; absent for a provider sign-in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passkey: Option<u64>,
-    /// The number of the account that a `link-account` step-up links; absent for the others.
+    /// The number of the account that the step-up concerns, where that is not the account the
+    /// session signed in to. It confirms nothing for any other one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<u64>,
 }

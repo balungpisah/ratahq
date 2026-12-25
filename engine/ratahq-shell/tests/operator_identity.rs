@@ -160,6 +160,49 @@ async fn decide(
         .into_response()
 }
 
+async fn return_candidate(
+    State(upstream): State<Upstream>,
+    Path(subject): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    record(
+        &upstream,
+        format!("GET return of {subject}"),
+        &headers,
+        &Bytes::new(),
+    );
+    Json(json!({"ground": "compromised", "returnable": []})).into_response()
+}
+
+async fn propose_return(
+    State(upstream): State<Upstream>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    record(&upstream, "POST propose return".to_owned(), &headers, &body);
+    Json(json!({"result": {"operation_id": OP_ID, "proposal": {"proposal_id": PROPOSAL, "state": "pending"}}}))
+        .into_response()
+}
+
+async fn return_step(
+    State(upstream): State<Upstream>,
+    Path((id, step)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    record(
+        &upstream,
+        format!("POST return {id} {step}"),
+        &headers,
+        &body,
+    );
+    let mut answer = json!({"result": {"operation_id": OP_ID, "return_id": id}});
+    if step == "notice" {
+        answer["objection_code"] = json!("ob1_shown-once");
+    }
+    Json(answer).into_response()
+}
+
 async fn spawn_upstream(upstream: Upstream) -> String {
     let identity = "/api/v1/management/identity";
     let app = Router::new()
@@ -172,6 +215,18 @@ async fn spawn_upstream(upstream: Upstream) -> String {
         .route(
             &format!("{identity}/persons/{{subject}}/recovery/complete"),
             post(complete_recovery),
+        )
+        .route(
+            &format!("{identity}/persons/{{subject}}/return"),
+            get(return_candidate),
+        )
+        .route(
+            &format!("{identity}/return-proposals"),
+            post(propose_return),
+        )
+        .route(
+            &format!("{identity}/returns/{{id}}/{{*step}}"),
+            post(return_step),
         )
         .route(&format!("{identity}/{{kind}}/{{id}}"), get(proposal))
         .route(
@@ -277,7 +332,16 @@ fn every_route() -> Vec<(reqwest::Method, String, Option<Value>)> {
         read("/operator/identity/persons/subject-one".to_owned()),
         write(RECOVERY.to_owned()),
     ];
-    for kind in ["merge", "split"] {
+    let returned = format!("/operator/identity/returns/{PROPOSAL}");
+    routes.push(read(
+        "/operator/identity/persons/subject-one/return".to_owned(),
+    ));
+    routes.push(write("/operator/identity/return-proposals".to_owned()));
+    routes.push(read(returned.clone()));
+    for step in ["notice", "notice/recorded", "stop"] {
+        routes.push(write(format!("{returned}/{step}")));
+    }
+    for kind in ["merge", "split", "return"] {
         let proposal = format!("/operator/identity/{kind}-proposals/{PROPOSAL}");
         routes.push(read(proposal.clone()));
         routes.push(write(format!("{proposal}/approve")));
@@ -662,5 +726,59 @@ async fn every_identity_problem_code_passes_through_with_its_registered_status()
             "{code}"
         );
         assert!(body["request_id"].as_str().is_some(), "{code}");
+    }
+}
+
+/// The request code goes to the API with the approval of a return and nowhere else. The objection
+/// code goes to the browser of whoever makes the notice, and into no journal.
+#[tokio::test]
+async fn the_codes_of_a_return_go_only_where_they_are_needed() {
+    let (shell, upstream) = identity_console().await;
+    let post = async |path: &str, more: Value| {
+        let mut body = reason("review", KEY);
+        for (field, value) in more.as_object().unwrap() {
+            body[field] = value.clone();
+        }
+        let path = format!("/operator/identity/{path}");
+        call(&shell, reqwest::Method::POST, &path, Some(body), true).await
+    };
+    let codes = json!({"request_code": "rr1_from-the-person", "person_check": "known-in-person"});
+    let mut filed = codes.clone();
+    filed["subject"] = json!("subject-one");
+    assert_eq!(post("return-proposals", filed).await.0, 200);
+    let returning = format!("return-proposals/{PROPOSAL}/approve");
+    assert_eq!(post(&returning, codes.clone()).await.0, 200);
+    let sent = upstream.calls.lock().unwrap().clone();
+    for (label, _, _, body) in &sent {
+        assert_eq!(body["request_code"], "rr1_from-the-person", "{label}");
+        assert_eq!(body["person_check"], "known-in-person", "{label}");
+    }
+    assert_eq!(sent[0].3["subject"], "subject-one");
+    // No other decision takes them.
+    for path in [
+        format!("return-proposals/{PROPOSAL}/refuse"),
+        format!("split-proposals/{PROPOSAL}/approve"),
+    ] {
+        let (status, problem) = post(&path, codes.clone()).await;
+        assert_eq!(
+            (status, problem["code"].as_str()),
+            (400, Some("malformed-request")),
+            "{path}"
+        );
+    }
+    let (status, _) = post(&format!("return-proposals/{PROPOSAL}/withdraw"), json!({})).await;
+    assert_eq!(status, 404);
+    assert_eq!(upstream.calls.lock().unwrap().len(), sent.len());
+
+    let notice = post(&format!("returns/{PROPOSAL}/notice"), json!({})).await;
+    assert_eq!(notice.0, 200);
+    assert_eq!(notice.1["objection_code"], "ob1_shown-once");
+    for path in ["/operator/operations", "/operator/activity?limit=500"] {
+        let (_, body) = call(&shell, reqwest::Method::GET, path, None, true).await;
+        let text = body.to_string();
+        assert!(text.contains("identity-return-notice-make"), "{text}");
+        for secret in ["ob1_", "rr1_", "subject-one"] {
+            assert!(!text.contains(secret), "{secret}: {text}");
+        }
     }
 }

@@ -47,7 +47,11 @@ ratahq-contract-conformance.workspace = true
 ratahq-service = { path = ".", features = ["authority-shadow-oracle", "operator-join", "unpublished-sharing"] }
 # Test-only subject-capability forging for setups that need a person-mediated state (for
 # example recovery-held) without a login. Never a normal dependency feature.
-ratahq-identity = { workspace = true, features = ["test-support"] }
+# The passkey feature lets a test add a first passkey after a sign-in alone; a release has
+# neither (scripts/security/check_release_features.py).
+ratahq-identity = { workspace = true, features = ["test-support", "first-passkey-by-sign-in"] }
+# Signs passkey answers.
+ratahq-test-idp = { path = "../ratahq-test-idp" }
 parking_lot = "0.12"
 pretty_assertions.workspace = true
 tokio = { workspace = true, features = ["sync", "time"] }

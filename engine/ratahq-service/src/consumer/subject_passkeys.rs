@@ -220,7 +220,7 @@ impl RataHqService {
         let intent = prepared.intent;
         let cap = self.passkey_capability(anchor, StepUpAction::AddPasskey, now)?;
         let ordinal = self
-            .passkey_register()
+            .identity_register()
             .add_passkey(&cap, new, name, now)
             .map_err(subject_action_refusal)?;
         let (application, membership_handle) = self.passkey_membership(anchor)?;
@@ -246,7 +246,7 @@ impl RataHqService {
         let intent = prepared.intent;
         let cap = self.passkey_capability(anchor, StepUpAction::RemovePasskey, now)?;
         let removal = self
-            .passkey_register()
+            .identity_register()
             .request_passkey_removal(&cap, ordinal, now)
             .map_err(subject_action_refusal)?;
         let (application, membership_handle) = self.passkey_membership(anchor)?;
@@ -271,7 +271,7 @@ impl RataHqService {
     ) -> Result<OperationView<SubjectPasskeyRemovalCancelledResult>, ServiceError> {
         let intent = prepared.intent;
         let cap = self.passkey_capability(anchor, StepUpAction::CancelPasskeyRemoval, now)?;
-        self.passkey_register()
+        self.identity_register()
             .cancel_passkey_removal(&cap, ordinal, now)
             .map_err(subject_action_refusal)?;
         let (application, membership_handle) = self.passkey_membership(anchor)?;

@@ -55,8 +55,10 @@ const HEAD_FORMAT_FIELD: &[u8] = b"format:11";
 /// a stored form changes: there is no reader for another one, and the start says so.
 ///
 /// 2: the identity rows of a return, and of a recovery that names its basis.
-/// 3: the identity rows of a linked account, and of the requests to remove a passkey.
-pub(crate) const ENTITY_SCHEMA_VERSION: u16 = 3;
+/// 3: never released.
+/// 4: the identity rows of a closed access, of a linked or unlinked account, and of the requests
+///    to remove a passkey.
+pub(crate) const ENTITY_SCHEMA_VERSION: u16 = 4;
 type Mac = [u8; AUTHORITY_ROW_MAC_BYTES];
 
 /// HMAC-SHA-256 with the key's inner and outer pad blocks absorbed once.

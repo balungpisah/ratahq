@@ -21,6 +21,9 @@ use ratahq_identity::{
 };
 use ratahq_store::InMemoryStore;
 
+#[path = "return_tests.rs"]
+mod returns;
+
 const FIRST: (&str, &str, u8) = (
     "client-adjudicator-one-write-path",
     "adjudicator-one-key",
@@ -236,6 +239,7 @@ fn decide(
         decision,
         reason_class: "second-review-concurs".to_owned(),
         expected_payload_digest: None,
+        confirmation: None,
         operator_principal: String::new(),
     }
 }
@@ -3515,6 +3519,7 @@ async fn split_ends_moved_access<S: ratahq_store::Store + Clone + 'static>(
                 period: (NOW, NOW),
                 membership_epoch: membership.membership_epoch,
                 binding_epoch: membership.binding_epoch,
+                made_after: None,
             })
     };
     let shown = codes.expose_once();
@@ -4039,7 +4044,7 @@ async fn repair_order<S: ratahq_store::Store + Clone + 'static>(
             )
             .unwrap();
         service
-            .commit(|owner| owner.subject_leave_operation(prepared, &anchor, NOW))
+            .commit(|owner| owner.subject_leave_operation(prepared, &anchor, BTreeMap::new(), NOW))
             .await
             .unwrap();
     } else {
@@ -4167,7 +4172,7 @@ async fn repair_list_survives_either_side_of_append() {
             )
             .unwrap();
         service
-            .commit(|owner| owner.subject_leave_operation(prepared, &anchor, NOW))
+            .commit(|owner| owner.subject_leave_operation(prepared, &anchor, BTreeMap::new(), NOW))
             .await
             .unwrap();
         service.settle_removals(&path).await.unwrap();
@@ -4410,7 +4415,7 @@ async fn repair_fence_lists_new_decisions_after_restore() {
             )
             .unwrap();
         service
-            .commit(|owner| owner.subject_leave_operation(prepared, &anchor, NOW))
+            .commit(|owner| owner.subject_leave_operation(prepared, &anchor, BTreeMap::new(), NOW))
             .await
             .unwrap();
         service.settle_removals(&path).await.unwrap();
@@ -4600,7 +4605,7 @@ impl Repeated {
             )
             .unwrap();
         self.service
-            .commit(|owner| owner.subject_leave_operation(prepared, &anchor, NOW))
+            .commit(|owner| owner.subject_leave_operation(prepared, &anchor, BTreeMap::new(), NOW))
             .await
             .unwrap();
         self.service.list_departure(&id).await.unwrap();
@@ -5747,6 +5752,293 @@ async fn a_start_repeats_a_split_before_the_link_that_came_after_it() {
         ratahq_identity::BindingState::Active
     );
     std::fs::remove_dir_all(&directory).unwrap();
+}
+
+/// A service with alice signed up, a removals list and a directory for that.
+async fn with_alice_and_a_list(
+    name: &str,
+) -> (
+    InMemoryStore,
+    PersistedService<InMemoryStore>,
+    std::path::PathBuf,
+) {
+    let directory = std::env::temp_dir().join(format!(
+        "ratahq-{name}-{}-{}",
+        std::process::id(),
+        ENTROPY.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir(&directory).unwrap();
+    let store = InMemoryStore::new();
+    let mut service = two_adjudicators(store.clone()).await;
+    let first = token(&mut service, FIRST).await;
+    signed_up_ready(&mut service, &first).await;
+    let list = directory.join("removals.jsonl");
+    service.create_removals(&list).unwrap();
+    service.settle_removals(&list).await.unwrap();
+    (store, service, list)
+}
+
+async fn links(service: &mut PersistedService<InMemoryStore>, there: &str) -> MembershipId {
+    let account = service
+        .commit(|owner| claim(owner, "sub-alice", there, NOW))
+        .await
+        .unwrap();
+    service.list_link(&account).await.unwrap();
+    account
+}
+
+async fn unlinks(service: &mut PersistedService<InMemoryStore>, account: &MembershipId) {
+    service
+        .commit(|owner| {
+            let cap = signed_in(owner.identity(), "sub-alice")?;
+            let cap = owner.touch_identity().test_confirmed_to_link(cap, NOW)?;
+            owner.touch_identity().unlink_account(&cap, account, NOW)?;
+            owner.end_unlinked_permissions(account, cap.subject())
+        })
+        .await
+        .unwrap();
+    service.list_link(account).await.unwrap();
+}
+
+async fn starts(
+    copy: &InMemoryStore,
+    list: &std::path::Path,
+) -> (
+    PersistedService<InMemoryStore>,
+    crate::removals::RemovalsSettled,
+) {
+    let mut service = PersistedService::start(config(), copy.clone())
+        .await
+        .unwrap();
+    let settled = service.settle_removals(list).await.unwrap();
+    (service, settled)
+}
+
+/// Alice linked an account and was merged by mistake. The split gave her another one in its place,
+/// which she unlinks. The backup is from just before that.
+#[tokio::test]
+async fn a_start_repeats_the_unlink_of_an_account_that_a_split_gave_back() {
+    let (store, mut service, list) = with_alice_and_a_list("split-then-unlink").await;
+    let first = token(&mut service, FIRST).await;
+    let account = links(&mut service, DECLARED[0]).await;
+    open_case_for(&mut service, &first, "alice", "case-7m2").await;
+    let merge = ("alice", "case-7m2");
+    let theirs = service
+        .commit(|owner| Ok(declare_there(owner, &somebody_else(), INVITED)?.1))
+        .await
+        .unwrap();
+    merge_and_split(&mut service, merge, &BTreeSet::from([theirs]), || ()).await;
+    let alice = SubjectId::new("alice").unwrap();
+    let application = ratahq_identity::domain::ApplicationId::new(DECLARED[0]).unwrap();
+    let given_back = service
+        .commit(|owner| {
+            regain_control(owner, "alice")?;
+            let provisioner = owner
+                .bootstrap
+                .grant(IdentityActorRole::IdentityProvisioner, test_actor())?;
+            let again = login(owner.identity(), "sub-alice");
+            owner
+                .touch_identity()
+                .test_signs_in_again(&provisioner, &alice, again)?;
+            let held = owner
+                .identity()
+                .pair_reserving_membership(&alice, &application);
+            let given_back = held.unwrap().membership_id.clone();
+            owner.transition_identity_membership(
+                MANAGEMENT_CLIENT,
+                given_back.as_str(),
+                ratahq_identity::MembershipTransition::Reactivate,
+                "approved",
+            )?;
+            Ok(given_back)
+        })
+        .await
+        .unwrap();
+    assert_ne!(given_back, account);
+    let older = store.detached_copy_for_test();
+    unlinks(&mut service, &given_back).await;
+    let (restored, settled) = starts(&older, &list).await;
+    assert_eq!((settled.unlinks_applied, settled.unlinks_waiting), (1, 0));
+    let row = restored
+        .service()
+        .identity()
+        .membership(&given_back)
+        .unwrap();
+    assert_eq!(row.subject.as_str(), format!("enr-{:032x}", 0));
+    std::fs::remove_dir_all(list.parent().unwrap()).unwrap();
+}
+
+/// A permission on `account` for `recipient`.
+async fn permits(
+    service: &mut PersistedService<InMemoryStore>,
+    account: &MembershipId,
+    grant_id: &str,
+    recipient: &str,
+) {
+    let revision = permitted(service, account).len() as u64;
+    service
+        .commit(|owner| {
+            let row = owner.identity().membership(account).unwrap().clone();
+            let grant = crate::owner_grants::StoredOwnerPresentationGrant {
+                grant_id: grant_id.to_owned(),
+                tenant_id: row.tenant.to_string(),
+                application_id: row.application.to_string(),
+                subject: row.handle.as_str().to_owned(),
+                purpose: crate::consumer::ContributionPurpose::LivingRecord,
+                recipient: recipient.to_owned(),
+                period_start: NOW,
+                period_end: NOW + 1000,
+                registered_at_unix_seconds: NOW,
+                identity: crate::owner_grants::StoredGrantIdentityBinding {
+                    membership_epoch: row.membership_epoch,
+                    binding_epoch: row.binding_epoch,
+                },
+            };
+            owner
+                .owner_grants_mut()
+                .insert_owner_presentation_grant(grant, revision)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+/// Whom the permissions on `account` are for.
+fn permitted(service: &PersistedService<InMemoryStore>, account: &MembershipId) -> Vec<String> {
+    let core = &service.service().core;
+    let row = core.identity().membership(account).unwrap();
+    let (tenant, application) = (row.tenant.as_str(), row.application.as_str());
+    core.owner_grants()
+        .membership_grants(tenant, application, row.handle.as_str())
+        .map(|grant| grant.recipient.clone())
+        .collect()
+}
+
+/// Alice leaves RataHQ and the account she linked. A further account of hers, which she never
+/// linked, goes on, and so does what it permits others, but not what it permits the product whose
+/// account she leaves.
+#[tokio::test]
+async fn leaving_ratahq_ends_what_a_further_account_permits_the_product_that_is_left() {
+    let (_, mut service, list) = with_alice_and_a_list("leave-with-a-further-account").await;
+    let one = links(&mut service, DECLARED[0]).await;
+    let further = service
+        .commit(|owner| {
+            let provisioner = owner
+                .bootstrap
+                .grant(IdentityActorRole::IdentityProvisioner, test_actor())?;
+            Ok(owner.touch_identity().join_application(
+                &provisioner,
+                &SubjectId::new("alice").unwrap(),
+                &ratahq_identity::domain::ApplicationId::new(DECLARED[1]).unwrap(),
+                ratahq_identity::CreationRoute::DirectSignup,
+            )?)
+        })
+        .await
+        .unwrap();
+    let somebody_else = "example://room/one";
+    permits(
+        &mut service,
+        &further,
+        "grant-for-the-product-01",
+        DECLARED[0],
+    )
+    .await;
+    permits(
+        &mut service,
+        &further,
+        "grant-for-somebody-else-1",
+        somebody_else,
+    )
+    .await;
+    service
+        .commit(|owner| {
+            let cap = signed_in(owner.identity(), "sub-alice")?;
+            let cap = owner.touch_identity().test_confirmed_to_link(cap, NOW)?;
+            let leave = ratahq_identity::register::DepartureId::fresh()?;
+            let choice = (ratahq_identity::LinkedAccountChoice::Leave, leave);
+            owner.leave_with_choices(&cap, BTreeMap::from([(one.clone(), choice)]), NOW)
+        })
+        .await
+        .unwrap();
+    let state = |id| service.service().identity().membership(id).unwrap().state;
+    assert_eq!(state(&one), ratahq_identity::MembershipState::Leaving);
+    assert!(state(&further).is_pair_reserving());
+    assert_ne!(state(&further), ratahq_identity::MembershipState::Leaving);
+    assert_eq!(permitted(&service, &further), [somebody_else]);
+    std::fs::remove_dir_all(list.parent().unwrap()).unwrap();
+}
+
+/// Alice's second account permits the first one's product something. That ended when she unlinked
+/// the first one, and linking it again gave nothing back.
+#[tokio::test]
+async fn a_start_ends_the_permissions_that_an_unlink_ended_before_a_new_link() {
+    for again in [false, true] {
+        let (store, mut service, list) = with_alice_and_a_list("permission-then-unlink").await;
+        let one = links(&mut service, DECLARED[0]).await;
+        let two = links(&mut service, DECLARED[1]).await;
+        permits(&mut service, &two, "grant-for-the-product-01", DECLARED[0]).await;
+        let count = |service: &PersistedService<InMemoryStore>| permitted(service, &two).len();
+        assert_eq!(count(&service), 1);
+        let older = store.detached_copy_for_test();
+        unlinks(&mut service, &one).await;
+        if again {
+            links(&mut service, DECLARED[0]).await;
+        }
+        let (restored, _) = starts(&older, &list).await;
+        assert_eq!(
+            [count(&service), count(&restored)],
+            [0, 0],
+            "again: {again}"
+        );
+        std::fs::remove_dir_all(list.parent().unwrap()).unwrap();
+    }
+}
+
+/// The person from before the link was being checked for a merge when the backup was made. Each
+/// start says that the unlink waits, and the end of the check gives the account back.
+#[tokio::test]
+async fn an_unlink_that_a_start_cannot_repeat_yet_is_counted_and_done_later() {
+    let (store, mut service, list) = with_alice_and_a_list("check-then-unlink").await;
+    let first = token(&mut service, FIRST).await;
+    let declared = format!("enr-{:032x}", 0);
+    open_case_for(&mut service, &first, &declared, "case-9c1").await;
+    let account = links(&mut service, DECLARED[0]).await;
+    let older = store.detached_copy_for_test();
+    let ends = || crate::consumer::CloseResolutionCaseCommand {
+        idempotency_key: key("no-duplicate"),
+        created_at_unix_seconds: NOW,
+        subject: declared.clone(),
+        case: "case-9c1".to_owned(),
+        reason_class: "no-duplicate".to_owned(),
+        operator_principal: String::new(),
+    };
+    service
+        .close_identity_resolution_case(&first, ends(), NOW)
+        .await
+        .unwrap();
+    unlinks(&mut service, &account).await;
+
+    let holder = |service: &PersistedService<InMemoryStore>| {
+        let row = service.service().identity().membership(&account).unwrap();
+        row.subject.to_string()
+    };
+    for _ in 0..2 {
+        let (restored, settled) = starts(&older, &list).await;
+        assert_eq!((settled.unlinks_applied, settled.unlinks_waiting), (0, 1));
+        assert_eq!(holder(&restored), "alice");
+    }
+    let (mut restored, _) = starts(&older, &list).await;
+    let first = token(&mut restored, FIRST).await;
+    restored
+        .close_identity_resolution_case(&first, ends(), NOW)
+        .await
+        .unwrap();
+    assert_eq!(holder(&restored), declared);
+    let (restored, settled) = starts(&older, &list).await;
+    assert_eq!((settled.unlinks_applied, settled.unlinks_waiting), (0, 0));
+    assert_eq!(settled.appended, 0);
+    assert_eq!(holder(&restored), declared);
+    std::fs::remove_dir_all(list.parent().unwrap()).unwrap();
 }
 
 /// Two accounts of one application were merged for good, and then the one that stays was linked.

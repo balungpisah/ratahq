@@ -27,7 +27,7 @@
 //! three: [`crate::register::IdentityRegister`] refuses a create while a pair-reserving
 //! membership exists rather than folding it into a reactivation.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ratahq_engine::SubjectId;
 use serde::{Deserialize, Serialize};
@@ -204,6 +204,10 @@ pub(crate) struct Departure {
     /// An independent suspension during the leave survives recovery.
     pub suspended_during_leave: bool,
     pub bindings: std::collections::BTreeMap<BindingId, BindingState>,
+    /// Of these, the sign-ins that waited for the end of a merge, whose other person had linked
+    /// an account in the application. They wait on once the leave is cancelled.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub waited: std::collections::BTreeSet<BindingId>,
     pub starter: Option<BindingId>,
     pub notified: bool,
     /// The return of the account ended every sign-in that could finish this leave, so its
@@ -249,6 +253,10 @@ pub struct MembershipRecord {
     /// it again. A suspension for another reason meanwhile takes its place.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) before_compromise: Option<MembershipState>,
+    /// The one person whose decision superseded this membership, until its person completes a
+    /// return. Absent where a merge or a split did: there the person continues elsewhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) superseded_alone_by: Option<ActorRef>,
     pub membership_epoch: u64,
     pub binding_epoch: u64,
     pub creation_route: CreationRoute,
@@ -274,6 +282,119 @@ pub struct MembershipRecord {
     /// has it without `claimed`, once the list of removals is replayed on it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) sign_in_ended_by_link: bool,
+    /// What an unlink of this membership, or a list of removals, has to know about its links.
+    #[serde(default, skip_serializing_if = "LinkHistory::is_empty")]
+    pub(crate) link: LinkHistory,
+}
+
+/// The links of one membership so far.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LinkHistory {
+    /// Counts each link and each unlink. An entry of the list of removals names its number.
+    pub turn: u64,
+    /// The last line of the list of removals that was applied here.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub applied_line: u64,
+    /// The application's sign-ins that worked until the link ended them. An unlink opens them
+    /// again.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub ended_sign_ins: BTreeSet<BindingId>,
+    /// How it was unlinked last. Absent while it is linked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unlinked: Option<Unlinked>,
+    /// The list of removals says that it was unlinked, which this copy has still to do. Its
+    /// person has no use of it meanwhile.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unlink_listed: bool,
+    /// Who linked it, on a copy from before that link. Only they link it again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linker: Option<Linker>,
+    /// A split gave this membership back in place of a linked one: that one, and the person an
+    /// unlink gives it back to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_place_of: Option<(MembershipId, SubjectId)>,
+    /// The application's sign-ins that an unlink left closed. No later one opens them, unless they
+    /// came back to the account since.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub kept_closed: SignInChecks,
+}
+
+/// Keyed values that recognise sign-ins to an account that its unlink left closed: a return had
+/// closed them, they were in use for another account, or they had ended before. They are kept by
+/// the number the account had when it was unlinked. That number is part of them, so two entries do
+/// not show that one person had both accounts.
+pub type SignInChecks = BTreeMap<MembershipId, BTreeSet<String>>;
+
+/// Where an unlink came from.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub(crate) enum Unlinked {
+    /// Its person did it.
+    ByPerson { at: u64 },
+    /// The list of removals repeated it on a copy.
+    Listed,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
+impl LinkHistory {
+    fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
+/// Keyed values that recognise who linked an account, without saying who that is. The account is
+/// part of them, so two entries do not show that one person linked both.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Linker {
+    pub(crate) account: MembershipId,
+    pub(crate) person: String,
+    /// Their RataHQ sign-in at the time: a copy may be older than their RataHQ account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) sign_in: Option<String>,
+}
+
+/// What a list of removals says about one membership: the last link or unlink that a copy lacks.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ListedLink {
+    pub line: u64,
+    /// The highest number that any entry about it has. A later link counts on from there.
+    pub turn: u64,
+    /// Who linked it; absent for an unlink.
+    pub linked_by: Option<Linker>,
+    /// What any unlink that the copy lacks left closed.
+    pub kept_closed: SignInChecks,
+}
+
+/// Why an account cannot be unlinked now.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UnlinkRefusal {
+    /// Nobody linked it.
+    NotLinked,
+    /// A merge that still stands made it out of others, or put another one into it.
+    Merged,
+    /// A leave, a recovery, a return, a compromise or a check for a merge is open.
+    Held,
+}
+
+impl UnlinkRefusal {
+    pub fn as_token(self) -> &'static str {
+        match self {
+            Self::NotLinked => "not-linked",
+            Self::Merged => "merged",
+            Self::Held => "held",
+        }
+    }
+}
+
+impl std::fmt::Display for UnlinkRefusal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_token())
+    }
 }
 
 /// How and when a person claimed one membership.
@@ -337,10 +458,47 @@ impl MembershipRecord {
         self.sign_in_ended_by_link
     }
 
-    /// Every subject this membership ever had, the present one first.
+    /// How many links and unlinks there were so far.
+    pub fn link_turn(&self) -> u64 {
+        self.link.turn
+    }
+
+    /// Whether its person unlinked it, and nobody linked it since. Not where the list of removals
+    /// only repeated that.
+    pub fn unlinked_by_person(&self) -> bool {
+        matches!(self.link.unlinked, Some(Unlinked::ByPerson { .. }))
+    }
+
+    /// The last line of the list of removals about its links that was applied here.
+    pub fn applied_line(&self) -> u64 {
+        self.link.applied_line
+    }
+
+    /// The membership in whose place a split gave this one back, while it was linked.
+    pub fn in_place_of(&self) -> Option<&MembershipId> {
+        self.link.in_place_of.as_ref().map(|(id, _)| id)
+    }
+
+    /// The application's sign-ins that a return closed and that no unlink opens again.
+    pub fn kept_closed(&self) -> &SignInChecks {
+        &self.link.kept_closed
+    }
+
+    /// The person an unlink gives it back to.
+    pub(crate) fn earlier_holder(&self) -> Option<&SubjectId> {
+        match &self.claimed {
+            Some(claim) => Some(&claim.declared_subject),
+            None => self.link.in_place_of.as_ref().map(|(_, person)| person),
+        }
+    }
+
+    /// Every subject this membership ever had, the present one first. One that a split gave back
+    /// in place of a linked one had the person from before that link too: an unlink goes there.
     pub fn subjects(&self) -> impl Iterator<Item = &SubjectId> {
+        let earlier = self.link.in_place_of.iter().map(|(_, person)| person);
         std::iter::once(&self.subject)
             .chain(self.claimed.iter().map(|claim| &claim.declared_subject))
+            .chain(earlier)
     }
 
     /// The only application-visible projection of this relation.
@@ -486,6 +644,8 @@ pub enum BindingCause {
     /// Moved by the split of an erroneous merge to an account of the person whose sign-in it
     /// is, because the one it was on goes back to somebody else.
     SplitMove,
+    /// The application's own sign-in opened again, because the person unlinked the account.
+    Unlinked,
 }
 
 impl BindingCause {
@@ -500,6 +660,7 @@ impl BindingCause {
             Self::MergeRebind => "merge-rebind",
             Self::LeaveCancelled => "leave-cancelled",
             Self::SplitMove => "split-move",
+            Self::Unlinked => "unlinked",
         }
     }
 }

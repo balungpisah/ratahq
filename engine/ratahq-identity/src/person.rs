@@ -22,13 +22,13 @@
 //! `StoredPersonRecord`, which only [`crate::register::RegisterLoader`] can reach and which
 //! is revalidated there.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ratahq_engine::SubjectId;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    account_return::{ClosedAccess, StoppedReturn},
+    account_return::{AccessClosure, ClosedAccess, RecorderCheck, StoppedReturn},
     domain::{ActorRef, BindingId, ParticipationEpochId, ResolutionCaseId, ReturnId},
 };
 
@@ -207,6 +207,16 @@ pub struct PersonRecord {
     /// return restores these and no other. Like the recorders, it ends when control is current.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub(crate) compromise_held_names: BTreeSet<BindingId>,
+    /// Every closing of this person's access that this copy knows, by its id. It is never
+    /// applied again, also after the person got their control back. It grows by one for each
+    /// recorded compromise and completed return, as [`Self::returns`] does: adjudicators decide
+    /// each of them.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) closures: BTreeMap<String, AccessClosure>,
+    /// Whoever recorded, in another copy of the register, a compromise that the removals list
+    /// brought back. They are excluded as [`Self::compromise_recorders`] are, and as long.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub(crate) listed_recorders: BTreeSet<RecorderCheck>,
     /// What completed returns closed for good.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) closed_access: Option<ClosedAccess>,
@@ -246,6 +256,10 @@ pub(crate) struct StoredPersonRecord {
     #[serde(default)]
     compromise_held_names: BTreeSet<BindingId>,
     #[serde(default)]
+    closures: BTreeMap<String, AccessClosure>,
+    #[serde(default)]
+    listed_recorders: BTreeSet<RecorderCheck>,
+    #[serde(default)]
     closed_access: Option<ClosedAccess>,
     #[serde(default)]
     returns: BTreeSet<ReturnId>,
@@ -269,6 +283,8 @@ impl StoredPersonRecord {
             restored_by_split: self.restored_by_split,
             compromise_recorders: self.compromise_recorders,
             compromise_held_names: self.compromise_held_names,
+            closures: self.closures,
+            listed_recorders: self.listed_recorders,
             closed_access: self.closed_access,
             returns: self.returns,
             stopped_return: self.stopped_return,
@@ -300,6 +316,11 @@ impl PersonRecord {
 
     pub fn person_epoch(&self) -> u64 {
         self.person_epoch
+    }
+
+    /// Every closing of this person's access that this copy knows, by its id.
+    pub fn closures(&self) -> &BTreeMap<String, AccessClosure> {
+        &self.closures
     }
 
     /// What completed returns closed for good, if there were any.
@@ -370,6 +391,8 @@ mod tests {
             restored_by_split: None,
             compromise_recorders: BTreeSet::new(),
             compromise_held_names: BTreeSet::new(),
+            closures: BTreeMap::new(),
+            listed_recorders: BTreeSet::new(),
             closed_access: None,
             returns: BTreeSet::new(),
             stopped_return: None,

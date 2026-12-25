@@ -1,6 +1,7 @@
-//! Operator console identity section: person lookup, recovery completion, and approving or
-//! refusing a merge or split proposal, behind `/operator/identity/*`. Every other adjudication
-//! act (cases, canonicalize, compromise, proposing and withdrawing) goes to the API itself; see
+//! Operator console identity section: person lookup, recovery completion, approving or refusing a
+//! proposal, and the return of an account from its filing to its notice or stop, behind
+//! `/operator/identity/*`. Every other adjudication act (cases, canonicalize, compromise,
+//! proposing a merge or split, and withdrawing) goes to the API itself; see
 //! `docs/plans/identity-adjudication-api.md`.
 //!
 //! The section exists only when the shell was given its own adjudicator credential
@@ -32,7 +33,7 @@ use crate::{
     extract::{ShellBody, ShellPath},
     operator::{gate, gate_mutation},
     request_id::RequestId,
-    wire::{parse_json, read, required_idempotency_key, write},
+    wire::{malformed_body, parse_json, read, required_idempotency_key, write},
 };
 
 /// Journal subject for person writes: the canonical id is never journaled.
@@ -253,6 +254,11 @@ struct DecisionBody {
     idempotency_key: String,
     #[serde(default)]
     expected_payload_digest: Option<String>,
+    /// Of the approval of a return only: what the person gave this adjudicator.
+    #[serde(default)]
+    request_code: Option<String>,
+    #[serde(default)]
+    person_check: Option<String>,
 }
 
 async fn decide(
@@ -269,6 +275,8 @@ async fn decide(
         ("merge", "refuse") => "identity-merge-refuse",
         ("split", "approve") => "identity-split-approve",
         ("split", "refuse") => "identity-split-refuse",
+        ("return", "approve") => "identity-return-approve",
+        ("return", "refuse") => "identity-return-refuse",
         _ => {
             return problem_response(
                 StatusCode::NOT_FOUND,
@@ -290,6 +298,14 @@ async fn decide(
     });
     if let Some(digest) = parsed.expected_payload_digest {
         upstream["expected_payload_digest"] = Value::String(digest);
+    }
+    if action == "identity-return-approve" {
+        upstream["request_code"] = parsed.request_code.into();
+        if let Some(check) = parsed.person_check {
+            upstream["person_check"] = Value::String(check);
+        }
+    } else if parsed.request_code.is_some() || parsed.person_check.is_some() {
+        return malformed_body(request_id);
     }
     let key = parsed.idempotency_key;
     journaled(
@@ -339,6 +355,223 @@ pub async fn decide_split(
         &headers,
         &adjudicator,
         ("split", &proposal_id, &decision),
+        &body,
+    )
+    .await
+}
+
+// The return of an account.
+
+/// The write's own fields besides the two that the console adds to each upstream body.
+fn upstream_body(mut body: Value) -> Result<(Value, String), ()> {
+    let fields = body.as_object_mut().ok_or(())?;
+    let Some(Value::String(key)) = fields.remove("idempotency_key") else {
+        return Err(());
+    };
+    Ok((body, key))
+}
+
+pub async fn return_candidate(
+    State(state): State<ShellState>,
+    request_id: RequestId,
+    AdjudicatorRead(adjudicator): AdjudicatorRead,
+    ShellPath(subject): ShellPath<String>,
+) -> Response {
+    read(&state, &request_id, || {
+        adjudicator.client.get_identity_return_candidate(&subject)
+    })
+    .await
+}
+
+/// `POST /operator/identity/return-proposals`: the API's own body and the idempotency key. The
+/// API checks every field.
+pub async fn propose_return(
+    State(state): State<ShellState>,
+    request_id: RequestId,
+    headers: HeaderMap,
+    AdjudicatorWrite(adjudicator): AdjudicatorWrite,
+    ShellBody(body): ShellBody,
+) -> Response {
+    let parsed: Value = match parse_json(&headers, &body, &request_id) {
+        Ok(parsed) => parsed,
+        Err(refusal) => return *refusal,
+    };
+    let Ok((upstream, key)) = upstream_body(parsed) else {
+        return malformed_body(&request_id);
+    };
+    let key = match required_idempotency_key(key, &request_id) {
+        Ok(key) => key,
+        Err(refusal) => return *refusal,
+    };
+    journaled(
+        &state,
+        &request_id,
+        "identity-return-propose",
+        (PERSON_JOURNAL_SUBJECT, PERSON_JOURNAL_SUBJECT),
+        None,
+        || {
+            adjudicator
+                .client
+                .propose_identity_change("return", &upstream, Some(&key))
+        },
+    )
+    .await
+}
+
+pub async fn return_proposal(
+    State(state): State<ShellState>,
+    request_id: RequestId,
+    AdjudicatorRead(adjudicator): AdjudicatorRead,
+    ShellPath(proposal_id): ShellPath<String>,
+) -> Response {
+    proposal(&state, &request_id, &adjudicator, "return", &proposal_id).await
+}
+
+pub async fn decide_return_proposal(
+    State(state): State<ShellState>,
+    request_id: RequestId,
+    headers: HeaderMap,
+    AdjudicatorWrite(adjudicator): AdjudicatorWrite,
+    ShellPath((proposal_id, decision)): ShellPath<(String, String)>,
+    ShellBody(body): ShellBody,
+) -> Response {
+    decide(
+        &state,
+        &request_id,
+        &headers,
+        &adjudicator,
+        ("return", &proposal_id, &decision),
+        &body,
+    )
+    .await
+}
+
+pub async fn account_return(
+    State(state): State<ShellState>,
+    request_id: RequestId,
+    AdjudicatorRead(adjudicator): AdjudicatorRead,
+    ShellPath(return_id): ShellPath<String>,
+) -> Response {
+    read(&state, &request_id, || {
+        adjudicator.client.get_identity_return(&return_id)
+    })
+    .await
+}
+
+#[derive(Clone, Copy)]
+enum ReturnStep {
+    MakeNotice,
+    RecordNotice,
+    Stop,
+}
+
+/// One step with an approved return. The answer to making the notice has the objection code: it
+/// goes to the browser and into no journal.
+async fn return_step(
+    state: &ShellState,
+    request_id: &RequestId,
+    headers: &HeaderMap,
+    adjudicator: &Adjudicator,
+    (return_id, step): (&str, ReturnStep),
+    body: &[u8],
+) -> Response {
+    let parsed: ReasonBody = match parse_body(headers, body, request_id, |b: &ReasonBody| {
+        &b.idempotency_key
+    }) {
+        Ok(parsed) => parsed,
+        Err(refusal) => return *refusal,
+    };
+    let upstream = serde_json::json!({
+        "created_at_unix_seconds": parsed.created_at_unix_seconds,
+        "reason_class": parsed.reason_class,
+    });
+    let key = Some(parsed.idempotency_key.as_str());
+    let client = &adjudicator.client;
+    let action = match step {
+        ReturnStep::MakeNotice => "identity-return-notice-make",
+        ReturnStep::RecordNotice => "identity-return-notice-record",
+        ReturnStep::Stop => "identity-return-stop",
+    };
+    journaled(
+        state,
+        request_id,
+        action,
+        (
+            journal_proposal(return_id).unwrap_or(PROPOSAL_JOURNAL_PLACEHOLDER),
+            PROPOSAL_JOURNAL_PLACEHOLDER,
+        ),
+        journal_proposal(return_id),
+        || async {
+            match step {
+                ReturnStep::MakeNotice => {
+                    client
+                        .make_identity_return_notice(return_id, &upstream, key)
+                        .await
+                }
+                ReturnStep::RecordNotice => {
+                    client
+                        .record_identity_return_notice(return_id, &upstream, key)
+                        .await
+                }
+                ReturnStep::Stop => client.stop_identity_return(return_id, &upstream, key).await,
+            }
+        },
+    )
+    .await
+}
+
+pub async fn make_return_notice(
+    State(state): State<ShellState>,
+    request_id: RequestId,
+    headers: HeaderMap,
+    AdjudicatorWrite(adjudicator): AdjudicatorWrite,
+    ShellPath(return_id): ShellPath<String>,
+    ShellBody(body): ShellBody,
+) -> Response {
+    return_step(
+        &state,
+        &request_id,
+        &headers,
+        &adjudicator,
+        (&return_id, ReturnStep::MakeNotice),
+        &body,
+    )
+    .await
+}
+
+pub async fn record_return_notice(
+    State(state): State<ShellState>,
+    request_id: RequestId,
+    headers: HeaderMap,
+    AdjudicatorWrite(adjudicator): AdjudicatorWrite,
+    ShellPath(return_id): ShellPath<String>,
+    ShellBody(body): ShellBody,
+) -> Response {
+    return_step(
+        &state,
+        &request_id,
+        &headers,
+        &adjudicator,
+        (&return_id, ReturnStep::RecordNotice),
+        &body,
+    )
+    .await
+}
+
+pub async fn stop_return(
+    State(state): State<ShellState>,
+    request_id: RequestId,
+    headers: HeaderMap,
+    AdjudicatorWrite(adjudicator): AdjudicatorWrite,
+    ShellPath(return_id): ShellPath<String>,
+    ShellBody(body): ShellBody,
+) -> Response {
+    return_step(
+        &state,
+        &request_id,
+        &headers,
+        &adjudicator,
+        (&return_id, ReturnStep::Stop),
         &body,
     )
     .await

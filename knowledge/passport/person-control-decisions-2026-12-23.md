@@ -123,3 +123,12 @@ again and confirms one replacement with a fresh RataHQ sign-in. This permission
 has no time limit and ends when the first new passkey is added. Further additions
 require an existing passkey. An account that has never had a passkey gains
 no permission to add one through recovery.
+
+## Implementation note for section 2 (2026-12-25)
+
+After a RataHQ sign-in the person sees all accounts they linked. The record of a linked account
+opens for five minutes after a passkey confirmation that names it. From there the person gives and
+withdraws permissions, contests a typed claim, leaves the account or unlinks it. An unlinked
+account keeps its handle, its facts and its disputes and goes on by itself. Every permission that
+used the link ends, and a later link brings none of them back. Leaving RataHQ takes a decision for
+every linked account. Evidence records are not on the page yet.

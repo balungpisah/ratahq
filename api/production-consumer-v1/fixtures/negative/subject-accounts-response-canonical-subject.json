@@ -1,0 +1,25 @@
+{
+  "accounts": [
+    {
+      "application": "app-alpha",
+      "membership_handle": "00112233445566778899aabbccddeeff",
+      "state": "active",
+      "current_session": false,
+      "linked": true,
+      "linked_since_unix_seconds": 1792000000,
+      "permissions": [
+        {
+          "grant_id": "owner-grant-example-0001",
+          "subject": "00112233445566778899aabbccddeeff",
+          "purpose": "living_record",
+          "recipient": "example://room/one",
+          "period_starts_at_unix_seconds": 1792000000,
+          "period_ends_at_unix_seconds": 1794000000,
+          "registered_at_unix_seconds": 1792000001
+        }
+      ],
+      "subject": "subject-dana",
+      "permissions_elsewhere": []
+    }
+  ]
+}

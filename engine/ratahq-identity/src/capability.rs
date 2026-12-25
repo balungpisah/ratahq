@@ -42,7 +42,8 @@ impl ConstitutionalBootstrap {
     /// Mint one role capability for an accountable actor reference.
     ///
     /// [`IdentityActorRole::SubjectController`] is refused: acting for a person is never an
-    /// operator grant. That role exists only inside a [`crate::subject::SubjectCapability`],
+    /// operator grant. [`IdentityActorRole::ObjectionCodeHolder`] is refused too: only a code
+    /// makes one. The first role exists only inside a [`crate::subject::SubjectCapability`],
     /// which the register mints from a verified login of the exact subject it names
     /// (`docs/plans/end-person-authentication.md`, decision 2).
     pub fn grant(
@@ -50,7 +51,10 @@ impl ConstitutionalBootstrap {
         role: IdentityActorRole,
         actor_ref: ActorRef,
     ) -> Result<RoleCapability, IdentityError> {
-        if role == IdentityActorRole::SubjectController {
+        if matches!(
+            role,
+            IdentityActorRole::SubjectController | IdentityActorRole::ObjectionCodeHolder
+        ) {
             return Err(IdentityError::RoleNotGrantable {
                 role: role.as_token(),
             });
@@ -129,6 +133,15 @@ impl RoleCapability {
         Self {
             role: IdentityActorRole::IdentityAdjudicator,
             actor_ref: approver,
+        }
+    }
+
+    /// Whoever presents the objection code of an open return, for which there is no accountable
+    /// principal. Crate-private: the only caller stops that return.
+    pub(crate) fn of_objection_code(actor_ref: ActorRef) -> Self {
+        Self {
+            role: IdentityActorRole::ObjectionCodeHolder,
+            actor_ref,
         }
     }
 

@@ -2491,7 +2491,7 @@
     "/subject/login/callback": {
       "get": {
         "operationId": "subjectLoginCallback",
-        "description": "The provider's redirect back. Single-use transaction, browser-binding cookie, iss mix-up check, code exchange with the route's registered token endpoint only, offline ID-token verification. 303 to /me, or 503 dependency-unavailable before the callback is handled when the service is busy or unavailable: signin=ok, redeemed or failed for a sign-in (on ok a __Host- session cookie, HttpOnly, Secure, SameSite=Strict, replaces any presented session); stepup=<action> or failed for a step-up (the session is rotated); link=ok, conflict or failed for a link.",
+        "description": "The provider's redirect back. Single-use transaction, browser-binding cookie, iss mix-up check, code exchange with the route's registered token endpoint only, offline ID-token verification. 303 to /me, or 503 dependency-unavailable before the callback is handled when the service is busy or unavailable: signin=ok, redeemed or failed for a sign-in (on ok a __Host- session cookie, HttpOnly, Secure, SameSite=Strict, replaces any presented session); stepup=<action> or failed for a step-up (the session is rotated); link=ok, conflict or failed for a link; return=code, no-code, ok, done or failed for the return of an account (code: this browser can read its request code; no-code: it got none, whatever the reason, and the person tries again with a provider account they never used for RataHQ; ok: completed and signed in; done: completed, sign in as usual).",
         "security": [],
         "parameters": [
           {
@@ -2654,7 +2654,7 @@
     "/subject/record": {
       "get": {
         "operationId": "getSubjectRecord",
-        "description": "The person's own record, read-only and without step-up, for an ordinary or rights-recovery session: exactly the membership this session signed in through (never the person's memberships in another application or tenant), with its application, state and, unless terminal, its claims newest first with their lifecycle state and contest_path; confidential claims are shown to the person marked confidential. Nothing about any other person, no canonical id, and the read is not journaled.",
+        "description": "The person's own record, read-only, for an ordinary or rights-recovery session: one membership, the one this session signed in through or, from a RataHQ sign-in, the one `account` names. Another account than the session's own needs an open-account confirmation made with a passkey that names it (401 subject-step-up-required), and stays readable for 300 s after it. The record has the application, the state and, unless terminal, the claims newest first with their lifecycle state and contest_path; confidential claims are shown to the person marked confidential. Nothing about any other person, no canonical id, and the read is not journaled.",
         "security": [
           {
             "subjectSession": []
@@ -2671,6 +2671,9 @@
             "$ref": "#/components/responses/Problem"
           },
           "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
             "$ref": "#/components/responses/Problem"
           },
           "503": {
@@ -2699,6 +2702,17 @@
               "minimum": 1,
               "maximum": 200,
               "default": 200
+            }
+          },
+          {
+            "name": "account",
+            "in": "query",
+            "required": false,
+            "description": "The membership handle of one of the person's accounts, from a RataHQ sign-in. Absent: the account the session signed in to.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
             }
           }
         ]
@@ -2848,16 +2862,192 @@
         }
       }
     },
-    "/subject/memberships/current/leave": {
-      "post": {
-        "operationId": "leaveSubjectMembership",
-        "description": "Leave the session's membership: ordinary session and a fresh leave step-up (401 subject-step-up-required). Every session of the membership is revoked and every binding fenced; the response sets a departure-class session (without step-up) that alone may close the departure. An exact replay from a live session returns the original receipt and no new session; a replay from the session this leave revoked (same x-csrf-token and Idempotency-Key, within 300 s) returns the original receipt with a fresh departure session. Tenant history records subject-left (leaving) by handle. Readers must handle subject-leave-cancelled for that handle and refresh the membership.",
+    "/subject/accounts": {
+      "get": {
+        "operationId": "listSubjectAccounts",
+        "description": "The accounts this session may see, each with its state, since when it is linked, the permissions on it that a read can still use, and those on the person's other accounts that end with it. A RataHQ sign-in sees all open accounts of its person; a session that has left RataHQ sees its own and the linked accounts it must still decide about; any other sign-in sees the account it signed in to and nothing that would show there are others. No step-up.",
+        "security": [
+          {
+            "subjectSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Accounts",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/subject-accounts-response.schema.json"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/subject/accounts/{account}/unlink": {
+      "get": {
+        "operationId": "previewSubjectAccountUnlink",
+        "description": "What unlinking a linked account ends, from a RataHQ sign-in. Changes nothing. 409 subject-unlink-refused while a merge that made the account stands, or while the account itself is held or being left; 403 subject-session-class-insufficient while a leave, a recovery, an account return or a check holds the person; 404 not-found for a handle that is not an open account of the person.",
         "security": [
           {
             "subjectSession": []
           }
         ],
         "parameters": [
+          {
+            "name": "account",
+            "in": "path",
+            "required": true,
+            "description": "The membership handle of one of the person's accounts.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "What ends",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schemas/subject-account-unlink-preview-response.schema.json"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "409": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      },
+      "post": {
+        "operationId": "unlinkSubjectAccount",
+        "description": "Unlink one account from a RataHQ sign-in, with a fresh unlink-account confirmation made with a passkey that names it, and the consequence of the preview (409 subject-confirmation-required when anything in it changed). The account goes on by itself with its handle, facts and disputes: the application's own sign-in opens it again and shows nothing of the person's other accounts. The permissions in the preview end and do not come back with a later link. The step-up is consumed: the response sets a rotated session cookie. The receipt is in the history of RataHQ's own application; the application sees the account as unclaimed.",
+        "security": [
+          {
+            "subjectSession": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "account",
+            "in": "path",
+            "required": true,
+            "description": "The membership handle of one of the person's accounts.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            }
+          },
+          {
+            "name": "x-csrf-token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{43}$"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "schemas/subject-account-unlink-request.schema.json"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/SubjectActionOperation"
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "409": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "413": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "415": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "422": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "429": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/subject/accounts/{account}/leave": {
+      "post": {
+        "operationId": "leaveSubjectAccount",
+        "description": "Leave a linked account from a RataHQ sign-in, with a fresh leave confirmation made with a passkey that names it. The application reads it as any other leave. It also ends every permission on another account of the person for this application, unless they have another account there. The step-up is consumed: the response sets a rotated session cookie, and the session goes on.",
+        "security": [
+          {
+            "subjectSession": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "account",
+            "in": "path",
+            "required": true,
+            "description": "The membership handle of one of the person's accounts.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            }
+          },
           {
             "name": "x-csrf-token",
             "in": "header",
@@ -2884,10 +3074,151 @@
           "403": {
             "$ref": "#/components/responses/Problem"
           },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          },
           "409": {
             "$ref": "#/components/responses/Problem"
           },
           "413": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "422": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "429": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/subject/accounts/{account}/close-departure": {
+      "post": {
+        "operationId": "closeSubjectAccountDeparture",
+        "description": "Finish the leave of a linked account from a RataHQ sign-in, confirmed as the leave (terminated). The account closes for good. The session goes on. An exact replay returns the original receipt.",
+        "security": [
+          {
+            "subjectSession": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "account",
+            "in": "path",
+            "required": true,
+            "description": "The membership handle of one of the person's accounts.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            }
+          },
+          {
+            "name": "x-csrf-token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{43}$"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/SubjectActionOperation"
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "409": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "413": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "422": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "429": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/subject/memberships/current/leave": {
+      "post": {
+        "operationId": "leaveSubjectMembership",
+        "description": "Leave the session's membership: ordinary session and a fresh leave step-up (401 subject-step-up-required). Every session of the membership is revoked and every binding fenced; the response sets a departure-class session (without step-up) that alone may close the departure. An exact replay from a live session returns the original receipt and no new session; a replay from the session this leave revoked (same x-csrf-token and Idempotency-Key, within 300 s) returns the original receipt with a fresh departure session. Tenant history records subject-left (leaving) by handle. Readers must handle subject-leave-cancelled for that handle and refresh the membership. Leaving RataHQ names what becomes of every linked account: unlink it (with the consequence of its preview) or leave it too, all in this one command. 409 subject-linked-accounts-undecided names an account that is missing or changed; then nothing was changed.",
+        "security": [
+          {
+            "subjectSession": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "x-csrf-token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{43}$"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "schemas/subject-leave-request.schema.json"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/SubjectActionOperation"
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "409": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "413": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "415": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "422": {
             "$ref": "#/components/responses/Problem"
           },
           "503": {
@@ -2899,7 +3230,7 @@
     "/subject/memberships/current/close-departure": {
       "post": {
         "operationId": "closeSubjectDeparture",
-        "description": "Close the departure as terminated: departure session and a fresh leave step-up (a departure session re-proves the account that left). Every session of the membership ends and the cookie is cleared. Tenant history records subject-left (terminated) by handle.",
+        "description": "Close the departure as terminated: departure session and a fresh leave step-up (a departure session re-proves the account that left). Every session of the membership ends and the cookie is cleared. Tenant history records subject-left (terminated) by handle. The leaves of linked accounts that were begun with the one of RataHQ end with it. If a merge brought the person another linked account since, 409 subject-linked-accounts-undecided asks for a decision about it first. In this session the only one possible is leave, because unlinking needs a passkey in an ordinary session. GET /subject/accounts lists the account.",
         "security": [
           {
             "subjectSession": []
@@ -2919,6 +3250,16 @@
             "$ref": "#/components/parameters/IdempotencyKey"
           }
         ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "schemas/subject-leave-request.schema.json"
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "$ref": "#/components/responses/SubjectActionOperation"
@@ -2936,6 +3277,12 @@
             "$ref": "#/components/responses/Problem"
           },
           "413": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "415": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "422": {
             "$ref": "#/components/responses/Problem"
           },
           "503": {
@@ -3242,7 +3589,7 @@
     "/subject/passkeys/confirmation/start": {
       "post": {
         "operationId": "startSubjectPasskeyConfirmation",
-        "description": "Start confirming one action with a passkey of the account. link-account needs the claim_token of the account to link (401 invalid-token when it is not a usable one), and the confirmation counts for that account only; 409 subject-account-already-held when the person already has an account in that application. For its first 72 hours a passkey confirms neither remove-passkey nor cancel-passkey-removal.",
+        "description": "Start confirming one action with a passkey of the account. link-account needs the claim_token of the account to link (401 invalid-token when it is not a usable one), and the confirmation counts for that account only; 409 subject-account-already-held when the person already has an account in that application. For its first 72 hours a passkey confirms neither remove-passkey nor cancel-passkey-removal. open-account and unlink-account need the membership handle of the account, and leave and create-grant take one for a linked account; each confirmation counts for that account only.",
         "security": [
           {
             "subjectSession": []
@@ -5363,10 +5710,23 @@
     "/subject/grants": {
       "get": {
         "operationId": "listSubjectGrants",
-        "description": "Lists live owner-presentation grants and current consent_revision for the signed-in subject's membership.",
+        "description": "Lists live owner-presentation grants and current consent_revision for the signed-in subject's membership, or for the one `account` names.",
         "security": [
           {
             "subjectSession": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "account",
+            "in": "query",
+            "required": false,
+            "description": "The membership handle of one of the person's accounts, from a RataHQ sign-in. Absent: the account the session signed in to.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            }
           }
         ],
         "responses": {
@@ -5657,6 +6017,801 @@
           }
         }
       }
+    },
+    "/management/identity/persons/{subject}/return": {
+      "get": {
+        "operationId": "getIdentityReturnCandidate",
+        "description": "Identity adjudicator only: whether this person's account can be returned to a new sign-in, which memberships could come back, and the last return that was stopped, and the id of the open proposal and of the open return, if there is one.",
+        "security": [
+          {
+            "workloadBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/CanonicalSubject"
+          }
+        ],
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/IdentityReturnCandidate"
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "422": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/management/identity/return-proposals": {
+      "post": {
+        "operationId": "proposeReturn",
+        "description": "Identity adjudicator only. Files the return of a person's account to the provider account behind request_code, with a frozen payload. Nothing changes until a second, distinct adjudicator approves with the same request code, which each of them gets from the person. Refused while a proposal or a return of this person is open; the detail names its id.",
+        "security": [
+          {
+            "workloadBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "schemas/identity-return-proposal-request.schema.json"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/IdentityProposalOperation"
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "409": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "413": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "415": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "422": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "429": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/management/identity/return-proposals/{proposal_id}": {
+      "get": {
+        "operationId": "getReturnProposal",
+        "description": "Identity adjudicator only: one return proposal and, while it is pending, what there is to return now.",
+        "security": [
+          {
+            "workloadBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ProposalId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/IdentityProposal"
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "422": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/management/identity/return-proposals/{proposal_id}/approve": {
+      "post": {
+        "operationId": "approveReturnProposal",
+        "description": "Identity adjudicator only. A second, distinct, enabled adjudicator approves the frozen payload and confirms it with the request code the person gave them (409 identity-return-request-code-mismatch). The approval gives nobody access: it opens a return whose person is told, waits and signs in. The return has the id of the proposal. Where the return goes on after a stopped one (overrules), the approval also closes every sign-in the person has left. They stay closed if that return is stopped or runs out, and only a new return gives a sign-in.",
+        "security": [
+          {
+            "workloadBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ProposalId"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "schemas/identity-return-approval-request.schema.json"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/IdentityProposalOperation"
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "409": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "413": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "415": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "422": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "429": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/management/identity/return-proposals/{proposal_id}/withdraw": {
+      "post": {
+        "operationId": "withdrawReturnProposal",
+        "description": "Identity adjudicator only. The proposer ends its own pending proposal without effect.",
+        "security": [
+          {
+            "workloadBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ProposalId"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "schemas/identity-proposal-decision-request.schema.json"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/IdentityProposalOperation"
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "409": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "413": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "415": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "422": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "429": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/management/identity/return-proposals/{proposal_id}/refuse": {
+      "post": {
+        "operationId": "refuseReturnProposal",
+        "description": "Identity adjudicator only. Another adjudicator ends a pending proposal without effect.",
+        "security": [
+          {
+            "workloadBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ProposalId"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "schemas/identity-proposal-decision-request.schema.json"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/IdentityProposalOperation"
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "409": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "413": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "415": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "422": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "429": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/management/identity/returns/{return_id}": {
+      "get": {
+        "operationId": "getIdentityReturn",
+        "description": "Identity adjudicator only: one approved return, its deadlines, who filed and approved it, who recorded the notice and when, and who was shown the objection code. It never contains that code.",
+        "security": [
+          {
+            "workloadBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ReturnId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/IdentityReturn"
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "422": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/management/identity/returns/{return_id}/notice": {
+      "post": {
+        "operationId": "makeIdentityReturnNotice",
+        "description": "Identity adjudicator only. Records that this adjudicator makes the notice and answers with the objection code for it. This is the only answer with that code; it is not stored and not repeated anywhere else. Limited per return (429 identity-return-notice-limited).",
+        "security": [
+          {
+            "workloadBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ReturnId"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "schemas/identity-adjudication-request.schema.json"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/IdentityReturnNotice"
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "409": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "413": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "415": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "422": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "429": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/management/identity/returns/{return_id}/notice/recorded": {
+      "post": {
+        "operationId": "recordIdentityReturnNotice",
+        "description": "Identity adjudicator only. Records that the person was told, which begins the wait. Refused until somebody has made the notice (409 identity-return-notice-required).",
+        "security": [
+          {
+            "workloadBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ReturnId"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "schemas/identity-adjudication-request.schema.json"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/IdentityReturnOperation"
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "409": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "413": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "415": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "422": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "429": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/management/identity/returns/{return_id}/stop": {
+      "post": {
+        "operationId": "stopIdentityReturn",
+        "description": "Identity adjudicator only. Any one adjudicator stops an open return. Nobody gets access. Sign-ins that the approval of an overruling return closed stay closed.",
+        "security": [
+          {
+            "workloadBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ReturnId"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "schemas/identity-adjudication-request.schema.json"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/IdentityReturnOperation"
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "409": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "413": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "415": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "422": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "429": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/subject/returns/request": {
+      "post": {
+        "operationId": "beginSubjectReturnRequest",
+        "description": "A person who lost access signs in with the provider account they want to come back with. It opens no account. The callback then gives this browser a request code to read. Every refusal is the collapsed 401 invalid-token.",
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "schemas/subject-login-request.schema.json"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/SubjectLoginStart"
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "413": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "415": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/subject/returns/request-code": {
+      "get": {
+        "operationId": "getSubjectReturnRequestCode",
+        "description": "The request code, for the browser that signed in for it and for one hour. The person gives it to each of the two adjudicators; it gives no access. Otherwise 401 invalid-token.",
+        "security": [],
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/SubjectReturnCode"
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/subject/returns/complete": {
+      "post": {
+        "operationId": "beginSubjectReturnCompletion",
+        "description": "After the wait the person signs in with the same provider account again, which completes the return at the callback. Every refusal, whatever its reason, is the collapsed 401 invalid-token.",
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "schemas/subject-login-request.schema.json"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/SubjectLoginStart"
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "413": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "415": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/subject/returns/object": {
+      "post": {
+        "operationId": "objectToReturn",
+        "description": "Stop the return that the notice was about, with the objection code from it. It gives nobody access. Limited per client address; every refusal, also an exhausted limit, is the collapsed 401 invalid-token.",
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "schemas/subject-return-objection-request.schema.json"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/SubjectReturnObjection"
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "413": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "415": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/subject/open-leaves": {
+      "get": {
+        "operationId": "listSubjectOpenLeaves",
+        "description": "For a returned person: the leaves that were begun before the return and that they have not decided about.",
+        "security": [
+          {
+            "subjectSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/SubjectOpenLeaves"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/subject/open-leaves/{membership_handle}/decision": {
+      "post": {
+        "operationId": "decideSubjectOpenLeave",
+        "description": "Finish or cancel one of those leaves: ordinary session of the RataHQ account and a fresh leave step-up (401 subject-step-up-required), which rotates the session.",
+        "security": [
+          {
+            "subjectSession": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "membership_handle",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{32}$"
+            }
+          },
+          {
+            "name": "x-csrf-token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{43}$"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "schemas/subject-open-leave-decision-request.schema.json"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/SubjectOpenLeaveDecision"
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "409": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "413": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "415": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "422": {
+            "$ref": "#/components/responses/Problem"
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -5823,6 +6978,16 @@
           "minLength": 1,
           "maxLength": 128,
           "pattern": "^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$"
+        }
+      },
+      "ReturnId": {
+        "name": "return_id",
+        "in": "path",
+        "required": true,
+        "description": "The return's id: that of its proposal.",
+        "schema": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
         }
       }
     },
@@ -6073,6 +7238,86 @@
           "application/json": {
             "schema": {
               "$ref": "schemas/membership-invitation-operation-response.schema.json"
+            }
+          }
+        }
+      },
+      "IdentityReturnCandidate": {
+        "description": "What there is to return of one person's account",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "schemas/identity-return-candidate-response.schema.json"
+            }
+          }
+        }
+      },
+      "IdentityReturn": {
+        "description": "One approved return of an account",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "schemas/identity-return-response.schema.json"
+            }
+          }
+        }
+      },
+      "IdentityReturnOperation": {
+        "description": "Completed durable step of an approved return",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "schemas/identity-return-operation-response.schema.json"
+            }
+          }
+        }
+      },
+      "IdentityReturnNotice": {
+        "description": "The recorded making of the notice, with the objection code for it",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "schemas/identity-return-notice-response.schema.json"
+            }
+          }
+        }
+      },
+      "SubjectReturnCode": {
+        "description": "The request code of this browser",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "schemas/subject-return-code-response.schema.json"
+            }
+          }
+        }
+      },
+      "SubjectReturnObjection": {
+        "description": "The return is stopped",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "schemas/subject-return-objection-response.schema.json"
+            }
+          }
+        }
+      },
+      "SubjectOpenLeaves": {
+        "description": "The leaves the returned person decides about",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "schemas/subject-open-leaves-response.schema.json"
+            }
+          }
+        }
+      },
+      "SubjectOpenLeaveDecision": {
+        "description": "The decision about one open leave",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "schemas/subject-open-leave-decision-response.schema.json"
             }
           }
         }

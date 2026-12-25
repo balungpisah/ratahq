@@ -47,8 +47,9 @@ fn adjudicator_authority(
             mandate_epoch: 1,
             grant_epoch: 1,
             policy_root_epoch: 1,
-            // Outlives multi-day quarantine and passkey removal windows.
-            expires_at: at + 30 * 86_400,
+            // Outlives the 72 h quarantine and the time to complete a return, and the
+            // removal of a passkey.
+            expires_at: at + QUARANTINE + 40 * 86_400,
         },
     }
 }
@@ -89,7 +90,7 @@ pub(super) async fn adjudicator_token(
     response["access_token"].as_str().unwrap().to_owned()
 }
 
-async fn adjudicate(
+pub(super) async fn adjudicate(
     world: &World,
     token: &str,
     subject: &str,
@@ -111,7 +112,7 @@ async fn adjudicate(
 }
 
 /// Enrol codes from an ordinary session: the rotated cookie and the shown codes.
-async fn enrol(world: &World, cookie: &str, key: &str) -> (String, Vec<String>) {
+pub(super) async fn enrol(world: &World, cookie: &str, key: &str) -> (String, Vec<String>) {
     let cookie = step_up(world, cookie, "recovery-codes").await;
     let (status, headers, body) = post_action(
         world,
