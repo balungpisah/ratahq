@@ -56,7 +56,7 @@ def extract_ci_alarm_jq_filters() -> tuple[str, str]:
     """Extract the two jq programs verbatim from .github/workflows/ci-alarm.yml."""
     text = (repo_root() / ".github/workflows/ci-alarm.yml").read_text(encoding="utf-8")
     stuck_match = re.search(
-        r'stuck=\$\(jq -c --arg repo "\$GITHUB_REPOSITORY" \'\n(.*?)\' <<<"\$runs"\)',
+        r'stuck=\$\(jq -c --arg repo "\$GITHUB_REPOSITORY" --argjson job_starts "\$job_starts" \'\n(.*?)\' <<<"\$runs"\)',
         text,
         re.DOTALL,
     )
@@ -70,21 +70,21 @@ def extract_ci_alarm_jq_filters() -> tuple[str, str]:
     return stuck_match.group(1), lines_match.group(1)
 
 
-def extract_failure_step_script() -> str:
-    """Extract the Send the failure to Telegram run block from .github/workflows/ci-alarm.yml."""
+def extract_step_script(step_name: str) -> str:
+    """Extract a named step's `run: |` block verbatim from .github/workflows/ci-alarm.yml."""
     lines = (repo_root() / ".github/workflows/ci-alarm.yml").read_text(encoding="utf-8").splitlines()
     start = None
     for index, line in enumerate(lines):
-        if line.strip() == "- name: Send the failure to Telegram":
+        if line.strip() == f"- name: {step_name}":
             start = index
             break
-    assert start is not None, "could not find Send the failure to Telegram step"
+    assert start is not None, f"could not find step {step_name!r}"
     run_line = None
     for index in range(start + 1, len(lines)):
         if lines[index] == "        run: |":
             run_line = index
             break
-    assert run_line is not None, "could not find Send the failure to Telegram run block"
+    assert run_line is not None, f"could not find run block for step {step_name!r}"
     body: list[str] = []
     for line in lines[run_line + 1 :]:
         if line == "":
@@ -272,7 +272,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn('workflows: ["Verification", "Release image"]', text)
 
     def test_failure_message_names_workflow_and_omits_fork_title_and_branch(self):
-        script = extract_failure_step_script()
+        script = extract_step_script("Send the failure to Telegram")
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             capture = tmp_path / "curl-args.txt"
@@ -370,6 +370,7 @@ class WorkflowTests(unittest.TestCase):
 
         def sample_run(
             *,
+            run_id: int,
             name: str,
             status: str,
             minutes_ago: int,
@@ -382,6 +383,7 @@ class WorkflowTests(unittest.TestCase):
         ) -> dict:
             ts = iso_ago(now, minutes=minutes_ago)
             return {
+                "id": run_id,
                 "name": name,
                 "status": status,
                 "created_at": ts,
@@ -397,6 +399,7 @@ class WorkflowTests(unittest.TestCase):
             "workflow_runs": [
                 # Overdue Verification queued (using created_at fallback when run_started_at is null)
                 sample_run(
+                    run_id=1,
                     name="Verification",
                     status="queued",
                     minutes_ago=25,
@@ -407,6 +410,7 @@ class WorkflowTests(unittest.TestCase):
                 ),
                 # Fresh Verification queued (must NOT alert)
                 sample_run(
+                    run_id=2,
                     name="Verification",
                     status="queued",
                     minutes_ago=10,
@@ -416,24 +420,27 @@ class WorkflowTests(unittest.TestCase):
                 ),
                 # Overdue Release image in_progress (> 105m; timeout-minutes is 90)
                 sample_run(
+                    run_id=3,
                     name="Release image",
                     status="in_progress",
-                    minutes_ago=110,
+                    minutes_ago=240,
                     url="https://github.com/o/r/actions/runs/3",
                     title="Release v1.2.3",
                     branch="v1.2.3",
                 ),
-                # Release image in_progress within limit (95m <= 105m; must NOT alert)
+                # Release image in_progress: waited 2h for approval, job started 20m ago (must NOT alert)
                 sample_run(
+                    run_id=4,
                     name="Release image",
                     status="in_progress",
-                    minutes_ago=95,
+                    minutes_ago=150,
                     url="https://github.com/o/r/actions/runs/4",
                     title="Release v1.2.4",
                     branch="v1.2.4",
                 ),
                 # Release image waiting for release environment approval (must NEVER alert)
                 sample_run(
+                    run_id=5,
                     name="Release image",
                     status="waiting",
                     minutes_ago=300,
@@ -443,6 +450,7 @@ class WorkflowTests(unittest.TestCase):
                 ),
                 # Release image queued overdue (> 20m)
                 sample_run(
+                    run_id=6,
                     name="Release image",
                     status="queued",
                     minutes_ago=25,
@@ -452,6 +460,7 @@ class WorkflowTests(unittest.TestCase):
                 ),
                 # Overdue Verification from a fork (must omit BOTH title and branch)
                 sample_run(
+                    run_id=7,
                     name="Verification",
                     status="queued",
                     minutes_ago=30,
@@ -462,6 +471,7 @@ class WorkflowTests(unittest.TestCase):
                 ),
                 # Overdue Verification from a deleted fork (head_repository is null)
                 sample_run(
+                    run_id=8,
                     name="Verification",
                     status="in_progress",
                     minutes_ago=120,
@@ -472,6 +482,7 @@ class WorkflowTests(unittest.TestCase):
                 ),
                 # Unwatched workflow (must NOT alert)
                 sample_run(
+                    run_id=9,
                     name="CI alarm",
                     status="in_progress",
                     minutes_ago=200,
@@ -481,6 +492,7 @@ class WorkflowTests(unittest.TestCase):
                 ),
                 # Completed run (must NOT alert)
                 sample_run(
+                    run_id=10,
                     name="Release image",
                     status="completed",
                     minutes_ago=200,
@@ -491,8 +503,13 @@ class WorkflowTests(unittest.TestCase):
             ]
         }
 
+        job_starts = {
+            "3": iso_ago(now, minutes=110),
+            "4": iso_ago(now, minutes=20),
+        }
+
         stuck_proc = subprocess.run(
-            ["jq", "-c", "--arg", "repo", "o/r", stuck_filter],
+            ["jq", "-c", "--arg", "repo", "o/r", "--argjson", "job_starts", json.dumps(job_starts), stuck_filter],
             input=json.dumps(payload),
             capture_output=True,
             text=True,
@@ -515,6 +532,8 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(by_url["https://github.com/o/r/actions/runs/1"]["workflow"], "Verification")
         self.assertEqual(by_url["https://github.com/o/r/actions/runs/3"]["workflow"], "Release image")
         self.assertEqual(by_url["https://github.com/o/r/actions/runs/3"]["branch"], "v1.2.3")
+        self.assertLess(by_url["https://github.com/o/r/actions/runs/3"]["minutes"], 120)
+        self.assertGreaterEqual(by_url["https://github.com/o/r/actions/runs/3"]["minutes"], 109)
         self.assertFalse(by_url["https://github.com/o/r/actions/runs/3"]["fork"])
 
         for fork_url in (
@@ -545,6 +564,156 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn("DELETED_FORK_TITLE", lines)
         self.assertNotIn("deleted-fork-branch", lines)
         self.assertNotIn("Awaiting release approval", lines)
+        self.assertNotIn("Release v1.2.4", lines)
+
+    def test_overdue_step_uses_running_job_start_and_fails_safe_on_jobs_lookup_error(self):
+        script = extract_step_script("Alert on queued or long-running workflows")
+        now = datetime.datetime.now(datetime.timezone.utc)
+
+        def run_overdue_step(runs_payload: dict, jobs_responses: dict[str, tuple[int, str]]):
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                runs_file = tmp_path / "runs.json"
+                runs_file.write_text(json.dumps(runs_payload), encoding="utf-8")
+                jobs_file = tmp_path / "jobs.json"
+                jobs_file.write_text(json.dumps(jobs_responses), encoding="utf-8")
+                gh_calls = tmp_path / "gh-calls.txt"
+                curl_args = tmp_path / "curl-args.txt"
+
+                fake_gh = tmp_path / "gh"
+                fake_gh.write_text(
+                    "#!/usr/bin/env python3\n"
+                    "import json, pathlib, sys\n"
+                    f"with open({str(gh_calls)!r}, 'a', encoding='utf-8') as f:\n"
+                    "    f.write(' '.join(sys.argv[1:]) + '\\n')\n"
+                    "path = sys.argv[2]\n"
+                    "if path.endswith('/actions/runs?per_page=100'):\n"
+                    f"    sys.stdout.write(pathlib.Path({str(runs_file)!r}).read_text(encoding='utf-8'))\n"
+                    "    raise SystemExit(0)\n"
+                    f"responses = json.loads(pathlib.Path({str(jobs_file)!r}).read_text(encoding='utf-8'))\n"
+                    "code, body = responses[path]\n"
+                    "sys.stdout.write(body)\n"
+                    "raise SystemExit(code)\n",
+                    encoding="utf-8",
+                )
+                fake_gh.chmod(0o755)
+
+                fake_curl = tmp_path / "curl"
+                fake_curl.write_text(
+                    f"#!/usr/bin/env bash\nprintf '%s\\0' \"$@\" > {curl_args}\n",
+                    encoding="utf-8",
+                )
+                fake_curl.chmod(0o755)
+
+                env = {
+                    "PATH": f"{tmp_path}:{os.environ['PATH']}",
+                    "GITHUB_REPOSITORY": "o/r",
+                    "GH_TOKEN": "test-gh-token",
+                    "BOT": "test-bot-token",
+                    "CHAT": "12345",
+                }
+                completed = subprocess.run(
+                    ["bash", "-euo", "pipefail", "-c", script],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                calls = gh_calls.read_text(encoding="utf-8").splitlines() if gh_calls.exists() else []
+                sent_text = None
+                if curl_args.exists():
+                    args = curl_args.read_text(encoding="utf-8").split("\0")
+                    text_args = [a for a in args if a.startswith("text=")]
+                    self.assertEqual(len(text_args), 1)
+                    sent_text = text_args[0].removeprefix("text=")
+                return completed, calls, sent_text
+
+        def release_run(run_id: int, run_minutes_ago: int, branch: str = "v1.2.3") -> dict:
+            ts = iso_ago(now, minutes=run_minutes_ago)
+            return {
+                "id": run_id,
+                "name": "Release image",
+                "status": "in_progress",
+                "created_at": ts,
+                "run_started_at": ts,
+                "display_title": f"Release {branch}",
+                "head_branch": branch,
+                "html_url": f"https://github.com/o/r/actions/runs/{run_id}",
+                "head_repository": {"full_name": "o/r"},
+                "repository": {"full_name": "o/r"},
+            }
+
+        # 1. Approved after 2h wait: run_started_at is 150m ago, active job started 20m ago -> silent.
+        completed, calls, sent_text = run_overdue_step(
+            {"workflow_runs": [release_run(501, 150)]},
+            {
+                "/repos/o/r/actions/runs/501/jobs?per_page=100": (
+                    0,
+                    json.dumps(
+                        {
+                            "jobs": [
+                                {
+                                    "id": 9001,
+                                    "name": "build-sign-scan",
+                                    "status": "in_progress",
+                                    "started_at": iso_ago(now, minutes=20),
+                                }
+                            ]
+                        }
+                    ),
+                )
+            },
+        )
+        self.assertIn("ci-overdue-runs: 0", completed.stdout)
+        self.assertIsNone(sent_text)
+        self.assertIn("api /repos/o/r/actions/runs/501/jobs?per_page=100", calls)
+
+        # 2. Approved after 2h wait, active job itself has been running 110m (> 105m) -> alarms with ~110m.
+        completed, _, sent_text = run_overdue_step(
+            {"workflow_runs": [release_run(502, 240)]},
+            {
+                "/repos/o/r/actions/runs/502/jobs?per_page=100": (
+                    0,
+                    json.dumps(
+                        {
+                            "jobs": [
+                                {
+                                    "id": 9002,
+                                    "name": "build-sign-scan",
+                                    "status": "in_progress",
+                                    "started_at": iso_ago(now, minutes=110),
+                                }
+                            ]
+                        }
+                    ),
+                )
+            },
+        )
+        self.assertIn("ci-overdue-runs: 1", completed.stdout)
+        self.assertIsNotNone(sent_text)
+        self.assertIn("Release image in_progress 110m on v1.2.3: Release v1.2.3", sent_text)
+
+        # 3. Jobs API lookup fails (non-zero exit) -> fail safe, raise alarm rather than silence.
+        completed, _, sent_text = run_overdue_step(
+            {"workflow_runs": [release_run(503, 150)]},
+            {"/repos/o/r/actions/runs/503/jobs?per_page=100": (1, "")},
+        )
+        self.assertIn("CI_ALARM_JOBS_LOOKUP_FAILED", completed.stderr)
+        self.assertIn("ci-overdue-runs: 1", completed.stdout)
+        self.assertIsNotNone(sent_text)
+        self.assertIn("Release image in_progress 150m on v1.2.3: Release v1.2.3", sent_text)
+
+        # 4. Jobs API returns invalid JSON or no in_progress job -> fail safe, raise alarm.
+        for label, body in (("invalid json", "not-json"), ("empty jobs", json.dumps({"jobs": []}))):
+            with self.subTest(jobs_failure=label):
+                completed, _, sent_text = run_overdue_step(
+                    {"workflow_runs": [release_run(504, 150)]},
+                    {"/repos/o/r/actions/runs/504/jobs?per_page=100": (0, body)},
+                )
+                self.assertIn("CI_ALARM_JOBS_LOOKUP_FAILED", completed.stderr)
+                self.assertIn("ci-overdue-runs: 1", completed.stdout)
+                self.assertIsNotNone(sent_text)
+                self.assertIn("https://github.com/o/r/actions/runs/504", sent_text)
 
 
 if __name__ == "__main__":

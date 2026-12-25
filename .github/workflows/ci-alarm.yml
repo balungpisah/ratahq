@@ -126,12 +126,31 @@ jobs:
         run: |
           set -euo pipefail
           runs=$(gh api "/repos/${GITHUB_REPOSITORY}/actions/runs?per_page=100")
+          # A Release image run can wait hours for approval of the `release` environment,
+          # and GitHub counts that waiting time in `run_started_at`. For each currently
+          # running Release image run, read the start of its active job from the jobs API;
+          # if that lookup fails or finds no running job, fall back to `run_started_at` so
+          # an overdue run raises the alarm rather than failing silently.
+          job_starts='{}'
+          while IFS= read -r run_id; do
+            [ -n "$run_id" ] || continue
+            if jobs_json=$(gh api "/repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/jobs?per_page=100"); then
+              started=$(jq -r '[.jobs[]? | select(.status == "in_progress" and ((.started_at? | try fromdateiso8601 catch null) != null)) | .started_at] | min // empty' <<<"$jobs_json" 2>/dev/null || true)
+              if [ -n "$started" ]; then
+                job_starts=$(jq -c --arg id "$run_id" --arg started "$started" '.[$id] = $started' <<<"$job_starts")
+              else
+                echo "CI_ALARM_JOBS_LOOKUP_FAILED: no in_progress job with started_at for run ${run_id}" >&2
+              fi
+            else
+              echo "CI_ALARM_JOBS_LOOKUP_FAILED: could not read jobs for run ${run_id}" >&2
+            fi
+          done < <(jq -r '.workflow_runs[] | select(.name == "Release image" and .status == "in_progress") | .id' <<<"$runs")
           # Overdue limits: queued > 20m (1200s); in_progress > 105m (6300s) for both
           # Verification (longest job timeout 45m) and Release image (build-sign-scan
           # timeout-minutes: 90, plus 15m margin for setup and always() evidence upload).
           # Runs with status "waiting" (e.g. awaiting release environment approval) are
           # excluded because only "queued" and "in_progress" are selected.
-          stuck=$(jq -c --arg repo "$GITHUB_REPOSITORY" '
+          stuck=$(jq -c --arg repo "$GITHUB_REPOSITORY" --argjson job_starts "$job_starts" '
             ({
               "Verification": {queued: 1200, in_progress: 6300},
               "Release image": {queued: 1200, in_progress: 6300}
@@ -140,7 +159,10 @@ jobs:
                | select($limits[.name] != null)
                | select(.status == "queued" or .status == "in_progress")
                | . as $run
-               | (($run.run_started_at // $run.created_at) | fromdateiso8601) as $start
+               | ((if $run.name == "Release image" and $run.status == "in_progress"
+                   then ($job_starts[$run.id // "" | tostring] // $run.run_started_at // $run.created_at)
+                   else ($run.run_started_at // $run.created_at)
+                   end) | fromdateiso8601) as $start
                | (now - $start) as $age
                | select($age > $limits[$run.name][$run.status])
                | (($run.head_repository.full_name? // "") != ""
