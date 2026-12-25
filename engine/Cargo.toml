@@ -25,6 +25,14 @@ members = [
 edition = "2024"
 publish = false
 
+# The tests sign, hash and replay thousands of generated stories. Unoptimised, they do not fit into
+# the workspace suite's time limit. Debug assertions and overflow checks stay on in our own crates.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.dev.package.ratahq-identity]
+opt-level = 2
+
 # LLVM shipped with Rust 1.97.1 can produce misaligned Mach-O string tables when
 # stripping proc-macros on macOS 27 (rust-lang/rust#157750).
 [profile.dev.build-override]
