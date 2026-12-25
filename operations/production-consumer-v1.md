@@ -1109,7 +1109,7 @@ independently, and then tagged; a refused image stays an untagged, unsigned dige
 signature status. Deployments pin `ghcr.io/<owner>/ratahq@sha256:...` from that record and
 never a tag; `deploy/kubernetes/ratahq.yaml` ships with a placeholder that must be replaced.
 Verify before admission with
-`cosign verify --certificate-oidc-issuer https://token.actions.githubusercontent.com --certificate-identity-regexp '^https://github.com/<owner>/ratahq/.github/workflows/release-image.yml@' <pinned reference>`.
+`cosign verify --certificate-oidc-issuer https://token.actions.githubusercontent.com --certificate-identity-regexp '^https://github\.com/<owner>/ratahq/\.github/workflows/release-image\.yml@(refs/heads/main|refs/tags/v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?)$' <pinned reference>`.
 Keyless signing publishes the workflow identity and digest to the public Rekor log; the release
 owners must accept that or replace it with a custody-held signing key before the first governed
 release. The workflow is release-integration evidence only once it has run for the exact

@@ -1,11 +1,14 @@
 # CI alarm: make failures and stuck queues scream instead of sitting quietly red.
 #
 # Verification was failing from 2026-09-03 to 2026-09-07 and nobody was told. This workflow is
-# the voice. It reads CI state with the built-in token and sends Telegram messages with two
-# repository secrets. The only other repository code it runs is scripts/ci_alarm_decision.py from
-# `main`, never from the run that triggered it, so there is nothing for a pull request to poison.
-# A cancelled run on a pull request is not a failure: a newer push replaces it. A cancelled run on
-# `main` raises the alarm unless a newer run for `main` exists, whose own end then decides.
+# the voice for both Verification and Release image. It reads CI state with the built-in token and
+# sends Telegram messages with two repository secrets. The only other repository code it runs is
+# scripts/ci_alarm_decision.py from `main`, never from the run that triggered it, so there is
+# nothing for a pull request to poison.
+# A cancelled run on a pull request is not a failure: a newer push replaces it. A cancelled
+# Verification run on `main`, or a cancelled Release image run on `main` or a tag, raises the alarm
+# unless a newer run or attempt for that same workflow and ref exists, whose own end then decides.
+# Runs from a fork omit both title and branch name because the fork author chooses both.
 #
 # Secrets (Settings → Secrets and variables → Actions):
 #   TELEGRAM_BOT_TOKEN  — from @BotFather
@@ -17,7 +20,7 @@ name: CI alarm
 
 on:
   workflow_run:
-    workflows: ["Verification"]
+    workflows: ["Verification", "Release image"]
     types: [completed]
   schedule:
     - cron: "*/30 * * * *"
@@ -54,8 +57,9 @@ jobs:
       github.event_name == 'workflow_run' &&
       (contains(fromJSON('["failure","timed_out","startup_failure"]'), github.event.workflow_run.conclusion) ||
        (github.event.workflow_run.conclusion == 'cancelled' &&
-        github.event.workflow_run.head_branch == 'main' &&
-        github.event.workflow_run.event != 'pull_request'))
+        github.event.workflow_run.event != 'pull_request' &&
+        (github.event.workflow_run.head_branch == 'main' ||
+         github.event.workflow_run.name == 'Release image')))
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -73,6 +77,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           WORKFLOW_ID: ${{ github.event.workflow_run.workflow_id }}
           RUN_NUMBER: ${{ github.event.workflow_run.run_number }}
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
         run: python3 scripts/ci_alarm_decision.py | tee -a "$GITHUB_OUTPUT"
       # Only an explicit `false` is silent: a failed checkout or lookup still sends the message.
       - name: Send the failure to Telegram
@@ -80,61 +86,116 @@ jobs:
         env:
           BOT: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           CHAT: ${{ secrets.TELEGRAM_CHAT_ID }}
+          WORKFLOW: ${{ github.event.workflow_run.name }}
           CONCLUSION: ${{ github.event.workflow_run.conclusion }}
           TITLE: ${{ github.event.workflow_run.display_title }}
           URL: ${{ github.event.workflow_run.html_url }}
           BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+          BASE_REPO: ${{ github.event.workflow_run.repository.full_name }}
         run: |
           if [ -z "$BOT" ] || [ -z "$CHAT" ]; then
             echo "CI_ALARM_UNCONFIGURED: set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID"
             exit 0
           fi
-          text="🔴 RataHQ verification ${CONCLUSION} on ${BRANCH}
-          ${TITLE}
-          ${URL}"
+          if [ -n "$HEAD_REPO" ] && [ "$HEAD_REPO" = "$BASE_REPO" ]; then
+            if [ -n "$BRANCH" ]; then
+              text=$(printf '🔴 RataHQ %s %s on %s\n%s\n%s' "$WORKFLOW" "$CONCLUSION" "$BRANCH" "$TITLE" "$URL")
+            else
+              text=$(printf '🔴 RataHQ %s %s\n%s\n%s' "$WORKFLOW" "$CONCLUSION" "$TITLE" "$URL")
+            fi
+          else
+            text=$(printf '🔴 RataHQ %s %s (fork)\n%s' "$WORKFLOW" "$CONCLUSION" "$URL")
+          fi
           curl -sS --fail --max-time 20 \
             "https://api.telegram.org/bot${BOT}/sendMessage" \
             --data-urlencode "chat_id=${CHAT}" \
             --data-urlencode "text=${text}" >/dev/null
-          echo "CI_ALARM_SENT: ${CONCLUSION}"
+          echo "CI_ALARM_SENT: ${WORKFLOW} ${CONCLUSION}"
 
   alarm-on-stuck-queue:
     if: github.event_name == 'schedule'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Alert on queued or long-running verification
+      - name: Alert on queued or long-running workflows
         env:
           GH_TOKEN: ${{ github.token }}
           BOT: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           CHAT: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
           set -euo pipefail
-          runs=$(gh api "/repos/${GITHUB_REPOSITORY}/actions/runs?per_page=50")
-          stuck=$(jq -c '
-            [.workflow_runs[]
-             | select(.name == "Verification")
-             | select(.status == "queued" or .status == "in_progress")
-             | . as $run
-             | (($run.run_started_at // $run.created_at) | fromdateiso8601) as $start
-             | (now - $start) as $age
-             | select((.status == "queued" and $age > 1200) or
-                      (.status == "in_progress" and $age > 6300))
-             | {status, title: .display_title, url: .html_url,
-                minutes: (($age / 60) | floor)}]' <<<"$runs")
+          runs=$(gh api "/repos/${GITHUB_REPOSITORY}/actions/runs?per_page=100")
+          # A Release image run can wait hours for approval of the `release` environment,
+          # and GitHub counts that waiting time in `run_started_at`. For each currently
+          # running Release image run, read the start of its active job from the jobs API;
+          # if that lookup fails or finds no running job, fall back to `run_started_at` so
+          # an overdue run raises the alarm rather than failing silently.
+          job_starts='{}'
+          while IFS= read -r run_id; do
+            [ -n "$run_id" ] || continue
+            if jobs_json=$(gh api "/repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/jobs?per_page=100"); then
+              started=$(jq -r '[.jobs[]? | select(.status == "in_progress" and ((.started_at? | try fromdateiso8601 catch null) != null)) | .started_at] | min // empty' <<<"$jobs_json" 2>/dev/null || true)
+              if [ -n "$started" ]; then
+                job_starts=$(jq -c --arg id "$run_id" --arg started "$started" '.[$id] = $started' <<<"$job_starts")
+              else
+                echo "CI_ALARM_JOBS_LOOKUP_FAILED: no in_progress job with started_at for run ${run_id}" >&2
+              fi
+            else
+              echo "CI_ALARM_JOBS_LOOKUP_FAILED: could not read jobs for run ${run_id}" >&2
+            fi
+          done < <(jq -r '.workflow_runs[] | select(.name == "Release image" and .status == "in_progress") | .id' <<<"$runs")
+          # Overdue limits: queued > 20m (1200s); in_progress > 105m (6300s) for both
+          # Verification (longest job timeout 45m) and Release image (build-sign-scan
+          # timeout-minutes: 90, plus 15m margin for setup and always() evidence upload).
+          # Runs with status "waiting" (e.g. awaiting release environment approval) are
+          # excluded because only "queued" and "in_progress" are selected.
+          stuck=$(jq -c --arg repo "$GITHUB_REPOSITORY" --argjson job_starts "$job_starts" '
+            ({
+              "Verification": {queued: 1200, in_progress: 6300},
+              "Release image": {queued: 1200, in_progress: 6300}
+            }) as $limits
+            | [.workflow_runs[]
+               | select($limits[.name] != null)
+               | select(.status == "queued" or .status == "in_progress")
+               | . as $run
+               | ((if $run.name == "Release image" and $run.status == "in_progress"
+                   then ($job_starts[$run.id // "" | tostring] // $run.run_started_at // $run.created_at)
+                   else ($run.run_started_at // $run.created_at)
+                   end) | fromdateiso8601) as $start
+               | (now - $start) as $age
+               | select($age > $limits[$run.name][$run.status])
+               | (($run.head_repository.full_name? // "") != ""
+                  and ($run.head_repository.full_name == ($run.repository.full_name? // $repo))) as $same_repo
+               | {
+                   workflow: .name,
+                   status,
+                   fork: ($same_repo | not),
+                   branch: (if $same_repo then .head_branch else null end),
+                   title: (if $same_repo then .display_title else null end),
+                   url: .html_url,
+                   minutes: (($age / 60) | floor)
+                 }]' <<<"$runs")
           count=$(jq 'length' <<<"$stuck")
-          echo "verification-overdue-runs: $count"
+          echo "ci-overdue-runs: $count"
           [[ "$count" == 0 ]] && exit 0
           jq . <<<"$stuck"
           if [[ -z "$BOT" || -z "$CHAT" ]]; then
             echo "CI_ALARM_UNCONFIGURED: set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID"
             exit 0
           fi
-          lines=$(jq -r '.[] | "- \(.status) \(.minutes)m: \(.title)\n  \(.url)"' <<<"$stuck")
-          text="RataHQ verification overdue run(s) (runner or job likely wedged)
-          ${lines}"
+          lines=$(jq -r '
+            .[]
+            | if .fork then
+                "- \(.workflow) \(.status) \(.minutes)m (fork)\n  \(.url)"
+              else
+                "- \(.workflow) \(.status) \(.minutes)m"
+                + (if (.branch // "") != "" then " on \(.branch)" else "" end)
+                + ": \(.title)\n  \(.url)"
+              end' <<<"$stuck")
+          text=$(printf 'RataHQ CI overdue run(s) (runner or job likely wedged)\n%s' "$lines")
           curl -sS --fail --max-time 20 \
             "https://api.telegram.org/bot${BOT}/sendMessage" \
             --data-urlencode "chat_id=${CHAT}" \
             --data-urlencode "text=${text}" >/dev/null
-          echo "CI_ALARM_SENT: overdue verification"
+          echo "CI_ALARM_SENT: overdue"
