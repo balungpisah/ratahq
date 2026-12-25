@@ -157,6 +157,27 @@ impl ReadCore {
             .ok_or_else(membership_not_admitted)
     }
 
+    /// As [`Self::admit_membership_subject`], for a permission the application gives itself, or
+    /// widens, as its person allowed it there. Refused once the person linked the account.
+    pub(crate) fn admit_application_permission(
+        &self,
+        workload: &AuthorizedWorkload,
+        subject: &str,
+    ) -> Result<AdmittedMembership, ServiceError> {
+        let admitted = self.admit_membership_subject(workload, subject)?;
+        let identity = self.identity();
+        IdentityApplicationId::new(workload.application_id.clone())
+            .ok()
+            .and_then(|application| identity.membership_by_handle(&application, &admitted.handle))
+            .ok_or_else(membership_not_admitted)
+            .and_then(|account| {
+                identity
+                    .check_application_permits(account)
+                    .map_err(|_| super::permission_needs_person())
+            })?;
+        Ok(admitted)
+    }
+
     /// The currently admitted membership `subject` holds in `application` of `tenant`: Active,
     /// of a canonical person whose control and participation are current.
     pub(crate) fn admitted_membership(

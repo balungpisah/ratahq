@@ -132,18 +132,34 @@ async fn all_shell_pages_carry_csp_nonce_and_no_inline_code() {
     }
 }
 
+fn bundle_temp_path_at(nanos: u128) -> std::path::PathBuf {
+    static BUNDLE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let counter = BUNDLE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    std::env::temp_dir().join(format!(
+        "ratahq-noble-served-{}-{nanos}-{counter}.js",
+        std::process::id(),
+    ))
+}
+
+#[test]
+fn bundle_temp_paths_stay_unique_at_the_same_clock_tick() {
+    let fixed_nanos = 1_798_167_032_486_778_729;
+    assert_ne!(
+        bundle_temp_path_at(fixed_nanos),
+        bundle_temp_path_at(fixed_nanos)
+    );
+}
+
 /// The page's two assertions verify here: same fields, same order, same
 /// encoding, valid ed25519 signatures — the JWT the Rust client would sign.
 #[tokio::test]
 async fn page_signed_assertions_verify_with_exact_bytes() {
     let served = served_bundle().await;
-    let bundle_path = std::env::temp_dir().join(format!(
-        "ratahq-noble-served-{}-{}.js",
-        std::process::id(),
+    let bundle_path = bundle_temp_path_at(
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |elapsed| elapsed.as_nanos())
-    ));
+            .map_or(0, |elapsed| elapsed.as_nanos()),
+    );
     std::fs::write(&bundle_path, &served).unwrap();
     let output = std::process::Command::new("node")
         .arg(manifest_dir().join("tests/consumer_signing_harness.mjs"))

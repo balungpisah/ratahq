@@ -13,8 +13,22 @@ use thiserror::Error;
 pub const PASSKEY_REMOVAL_WAIT_SECONDS: u64 = 72 * 60 * 60;
 /// How long a new passkey waits before it may remove a passkey or cancel a removal.
 pub const NEW_PASSKEY_WAIT_SECONDS: u64 = 72 * 60 * 60;
-/// Passkeys one person may hold.
+/// Passkeys one person may hold when adding new passkeys.
 pub const MAX_PASSKEYS: usize = 10;
+/// Expired-removal records each group (the unmerged keys or one innermost standing merge) may
+/// keep; when exceeded, that group's own oldest record is dropped permanently (never refusing
+/// additions and never dropping records of another group).
+pub const MAX_KEPT_REMOVED_PASSKEYS: usize = 10;
+/// Maximum stored passkeys (usable plus kept expired-removal records) one person may hold given
+/// `standing_merges` standing merges in their merge component: `MAX_PASSKEYS` plus up to
+/// `MAX_KEPT_REMOVED_PASSKEYS` per group (`standing_merges + 1`).
+pub const fn max_stored_passkeys(standing_merges: usize) -> usize {
+    MAX_PASSKEYS.saturating_add(
+        standing_merges
+            .saturating_add(1)
+            .saturating_mul(MAX_KEPT_REMOVED_PASSKEYS),
+    )
+}
 /// Characters in the name a person gives a passkey.
 pub const MAX_PASSKEY_NAME_CHARS: usize = 64;
 
@@ -45,12 +59,45 @@ pub enum PasskeyRefusal {
     SamePasskey,
 }
 
+/// What a sign-in last asked for on a passkey's removal.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PasskeyRemovalActKind {
+    Request,
+    Cancel,
+}
+
+/// The latest removal act (request or cancel) made through one sign-in, with its time and a
+/// per-passkey causal sequence number so acts in the same second still have an exact order.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PasskeyRemovalAct {
+    pub kind: PasskeyRemovalActKind,
+    pub at: u64,
+    pub order: u64,
+}
+
+/// Notice on the passkeys page when a split changed this key's removal state.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PasskeySplitNotice {
+    /// This passkey works again after an account merge was undone.
+    Restored,
+    /// A waiting or held-back removal on this passkey was dropped after an account merge was
+    /// undone (the passkey never stopped working).
+    RemovalDropped,
+    /// Removal of this passkey waits again for 72 hours after an account merge was undone.
+    RemovalReinstated,
+}
+
 /// A requested removal.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PasskeyRemoval {
     pub requested_at: u64,
     pub effective_at: u64,
+    /// Per-passkey act order at which this running removal started without a break.
+    pub started_order: u64,
 }
 
 /// One passkey of a person.
@@ -71,6 +118,19 @@ pub struct PasskeyRecord {
     pub last_used_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub removal: Option<PasskeyRemoval>,
+    /// True while this key's removal is held back because following every removal would leave no
+    /// usable passkey. Acts stay intact so a later split, addition, or cancellation can decide
+    /// again and run the removal with a full 72 hours.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub removal_held_back: bool,
+    /// For each sign-in that has ever requested or cancelled removal of this key, its latest act.
+    /// Bounded by the person's sign-ins.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub removal_acts: BTreeMap<crate::domain::BindingId, PasskeyRemovalAct>,
+    /// Set by a split when this key starts working again or its removal waits again; cleared by
+    /// the next removal act on this key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split_notice: Option<PasskeySplitNotice>,
 }
 
 impl PasskeyRecord {
@@ -83,17 +143,57 @@ impl PasskeyRecord {
     pub(crate) fn is_new(&self, now: u64) -> bool {
         now < self.added_at.saturating_add(NEW_PASSKEY_WAIT_SECONDS)
     }
+
+    /// Whether `binding` already has an active request for this passkey's current waiting removal
+    /// (`None` when no removal is pending).
+    pub fn removal_requested_by(&self, binding: Option<&crate::domain::BindingId>) -> Option<bool> {
+        let running = self.removal?;
+        Some(binding.is_some_and(|id| {
+            self.removal_acts.get(id).is_some_and(|act| {
+                act.kind == PasskeyRemovalActKind::Request && act.order >= running.started_order
+            })
+        }))
+    }
+
+    /// The latest removal act recorded on this key across all sign-ins, by causal order.
+    pub(crate) fn latest_removal_act(
+        &self,
+    ) -> Option<(&crate::domain::BindingId, PasskeyRemovalAct)> {
+        self.removal_acts
+            .iter()
+            .max_by_key(|(_, act)| act.order)
+            .map(|(binding, act)| (binding, *act))
+    }
+
+    /// Next strictly increasing per-passkey act order.
+    pub(crate) fn next_act_order(&self) -> Result<u64, crate::IdentityError> {
+        let max_order = self
+            .removal_acts
+            .values()
+            .map(|act| act.order)
+            .chain(self.removal.map(|r| r.started_order))
+            .max()
+            .unwrap_or(0);
+        max_order
+            .checked_add(1)
+            .filter(|&next| next < u64::MAX)
+            .ok_or(crate::IdentityError::OrdinalCeilingReached {
+                counter: "passkey-removal-act",
+            })
+    }
 }
 
-/// Every passkey of one person. An empty set allows a fresh RataHQ sign-in
-/// to confirm one replacement after recovery. That permission has no time
-/// limit and ends when the first new passkey is added.
+/// Every passkey of one person. `replacement_due` allows a fresh RataHQ sign-in to confirm one
+/// replacement after completed recovery (or a split ending that replacement). That permission has
+/// no time limit and ends when a live passkey exists again.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PasskeySet {
     /// The person's random handle on their devices, 32 hexadecimal characters.
     pub user_handle: String,
     pub next_ordinal: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replacement_due: bool,
     pub passkeys: BTreeMap<u64, PasskeyRecord>,
 }
 
@@ -103,6 +203,10 @@ impl PasskeySet {
             .iter()
             .filter(move |(_, passkey)| passkey.is_live(now))
             .map(|(ordinal, passkey)| (*ordinal, passkey))
+    }
+
+    pub(crate) fn has_live(&self, now: u64) -> bool {
+        self.live(now).next().is_some()
     }
 }
 

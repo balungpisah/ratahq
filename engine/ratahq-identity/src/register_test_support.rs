@@ -859,7 +859,8 @@ pub(super) fn generated_register() -> (RegisterHarness, ShownCodes) {
                 .link_as(&subject(&who), &application(home), &principal)
                 .unwrap();
         }
-        if index % 6 == 0 {
+        // Of those with one membership: codes saved there count for the whole person.
+        if index % 6 == 1 {
             let cap = register.cap_for(
                 &subject(&who),
                 Some(&application(home)),
@@ -929,7 +930,7 @@ pub(super) fn rich_register() -> RegisterHarness {
         .unwrap();
     let (shown, _) = &shown_codes[0];
     register
-        .record_compromise(&adjudicator(), &subject("person-00"), "account-takeover")
+        .record_compromise(&adjudicator(), &subject("person-01"), "account-takeover")
         .unwrap();
     register
         .begin_recovery_with_code(&shown[0], RECOVERY_BEGUN_AT)
@@ -1061,4 +1062,70 @@ pub(super) fn new_passkey(
     let (options, pending) = site.start_adding(handle, "RataHQ account", &[]).unwrap();
     site.finish_adding(pending, &device.create(&options))
         .unwrap()
+}
+
+/// The session of `login`'s person, ready to link an account: they have saved recovery codes
+/// and a passkey, both made through this sign-in, and confirmed linking `account` with that
+/// passkey.
+pub(super) fn ready_to_link(
+    register: &mut RegisterHarness,
+    login: impl Fn(&IdentityRegister) -> VerifiedProviderLogin,
+    account: &MembershipId,
+) -> SubjectCapability {
+    let session = |register: &IdentityRegister, action, now| {
+        let mut cap = register
+            .login_session_capability(login(register), now)
+            .unwrap();
+        cap.step_up = StepUpProof::Fresh(StepUp {
+            action,
+            authenticated_at: now,
+            passkey: None,
+            account: None,
+        });
+        cap
+    };
+    let now = login(register).verified_at;
+    let mut cap = session(register, StepUpAction::RecoveryCodes, now);
+    // The codes and the passkey differ between people.
+    let seed = cap
+        .subject
+        .as_str()
+        .bytes()
+        .fold(0_u8, |seed, byte| seed.wrapping_mul(31).wrapping_add(byte));
+    if !register
+        .recovery_codes
+        .contains_key(cap.membership().unwrap())
+    {
+        register
+            .enroll_recovery_codes(&cap, &codes(seed), now)
+            .unwrap();
+    }
+    if !register.has_passkeys(&cap.subject, now) {
+        let adds = session(register, StepUpAction::AddPasskey, now);
+        let new = new_passkey(&mut device(seed), [seed; 16]);
+        register
+            .add_passkey_when(true, &adds, &new, "phone", now)
+            .unwrap();
+    }
+    let passkey = register
+        .passkeys
+        .get(&cap.subject)
+        .and_then(|set| set.passkeys.keys().next())
+        .copied();
+    cap.step_up = StepUpProof::Fresh(StepUp {
+        action: StepUpAction::LinkAccount,
+        authenticated_at: now,
+        passkey,
+        account: membership_ordinal(account),
+    });
+    cap
+}
+
+/// [`ready_to_link`] for tests of what follows a link: `cap` without a passkey, whose person
+/// can be merged into somebody else.
+pub(super) fn confirmed_to_link(
+    register: &mut IdentityRegister,
+    cap: SubjectCapability,
+) -> SubjectCapability {
+    register.test_confirmed_to_link(cap, tokens::NOW).unwrap()
 }

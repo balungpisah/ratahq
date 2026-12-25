@@ -5,7 +5,7 @@
 //! is held in memory, belongs to one session, lives five minutes and is used once. The site
 //! address comes from the operator's configuration only.
 
-use ratahq_identity::StepUpAction;
+use ratahq_identity::{StepUpAction, domain::MembershipId};
 use ratahq_passkey::{PasskeySite, PendingPasskey, PendingUse};
 use ratahq_service::persistence::subject::PasskeyConfirmation;
 use serde_json::Value;
@@ -19,7 +19,8 @@ const MAX_CEREMONIES: usize = 4096;
 
 enum Pending {
     Add(PendingPasskey),
-    Confirm(StepUpAction, PendingUse),
+    /// With the account that a `link-account` confirmation names.
+    Confirm(StepUpAction, Option<MembershipId>, PendingUse),
 }
 
 struct Ceremony {
@@ -118,6 +119,9 @@ fn receipt(
 #[serde(deny_unknown_fields)]
 pub struct SubjectPasskeyConfirmationStartRequest {
     pub action: String,
+    /// The claim link whose account `link-account` links; for that action only.
+    #[serde(default)]
+    pub claim_token: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -160,19 +164,36 @@ pub(crate) async fn start_confirmation<S: Store + 'static>(
         StepUpAction::from_token(&request.action).ok_or_else(|| ApiError::MalformedRequest {
             reason: "action is not one a passkey confirms".to_owned(),
         })?;
+    if request.claim_token.is_some() != (action == StepUpAction::LinkAccount) {
+        return Err(ApiError::MalformedRequest {
+            reason: "claim_token belongs to link-account, and only to it".to_owned(),
+        });
+    }
     let passkeys = configured(&state)?;
     let (handle, csrf) = session_and_csrf(&headers)?;
+    let account = request
+        .claim_token
+        .map(|token| presented_claim_link(&state, &token))
+        .transpose()?
+        .map(|link| link.membership_id);
     state
         .run_mutation(move |service, now| {
             Box::pin(async move {
                 let begun = service
-                    .begin_passkey_confirmation(&passkeys.site, &handle, &csrf, action, now)
+                    .begin_passkey_confirmation(
+                        &passkeys.site,
+                        &handle,
+                        &csrf,
+                        action,
+                        account.as_ref(),
+                        now,
+                    )
                     .await
                     .map_err(map_protected_error)?;
                 let token = passkeys.hold(Ceremony {
                     session_verifier: begun.session_verifier,
                     started_at: now,
-                    pending: Pending::Confirm(action, begun.pending),
+                    pending: Pending::Confirm(action, account, begun.pending),
                 })?;
                 Ok(started(token, begun.options))
             })
@@ -194,7 +215,7 @@ pub(crate) async fn confirm<S: Store + 'static>(
             Box::pin(async move {
                 let Some(Ceremony {
                     session_verifier,
-                    pending: Pending::Confirm(action, pending),
+                    pending: Pending::Confirm(action, account, pending),
                     ..
                 }) = passkeys.take(&request.ceremony, now)
                 else {
@@ -208,6 +229,7 @@ pub(crate) async fn confirm<S: Store + 'static>(
                         &session_verifier,
                         pending,
                         action,
+                        account,
                         &request.credential,
                         now,
                     )

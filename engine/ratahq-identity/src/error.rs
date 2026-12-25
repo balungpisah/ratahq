@@ -131,6 +131,15 @@ pub enum IdentityError {
     /// A merge case identifier was reused, or a split named a merge that never happened.
     #[error("merge case {case} {detail}")]
     MergeCaseRefused { case: String, detail: String },
+    /// A merge or a recorded compromise named somebody who no longer stands for themselves:
+    /// merged away, retired or refused. Only adjudicators can cause it, so `now` says who stands
+    /// for them, or which split must be repeated before anybody can say so.
+    #[error("subject {subject} is {state}; {now}")]
+    PersonStandsNoMore {
+        subject: String,
+        state: &'static str,
+        now: String,
+    },
     /// A split tried to assign a membership to a human other than the one it belonged to
     /// before the erroneous merge. Repair reattributes; it never launders a relation, and
     /// with it a claim history, onto a different person.
@@ -241,6 +250,24 @@ pub enum IdentityError {
     PasskeyRefused {
         refusal: crate::passkey::PasskeyRefusal,
     },
+    /// A person links an account only while they have saved recovery codes for RataHQ itself.
+    #[error("linking an account needs saved recovery codes")]
+    LinkNeedsRecoveryCodes,
+    /// The person already has an account in this application, and nobody has two.
+    #[error("this person already has an account in {application}")]
+    AccountAlreadyHeld { application: String },
+    /// The application asked for a permission on an account whose person linked it. Only they
+    /// give one from then on.
+    #[error("the account is linked: only its person permits its use")]
+    PermissionNeedsPerson,
+    /// A sign-in that confirms only its own membership asked for something that concerns the
+    /// whole person, who has other accounts.
+    #[error("{action} needs a RataHQ sign-in, because this person has other accounts")]
+    ConfirmsOneMembership { action: &'static str },
+    /// The person linked their account in this application, so no sign-in of the application
+    /// opens anything for them any more.
+    #[error("the account in {application} is linked: its own sign-in has ended")]
+    ProductSignInEnded { application: String },
     /// A command about the return of an account was refused.
     #[error("account return refused: {refusal}")]
     ReturnRefused {

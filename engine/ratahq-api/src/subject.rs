@@ -1016,7 +1016,7 @@ pub(crate) async fn begin_step_up<S: Store + 'static>(
 ) -> Result<Response, ApiError> {
     let action = ratahq_identity::StepUpAction::from_token(&request.action).ok_or_else(|| {
         ApiError::MalformedRequest {
-            reason: "action must be leave, link, unlink, recovery-codes, create-grant, add-passkey or cancel-passkey-removal"
+            reason: "action must be leave, link, unlink, recovery-codes, create-grant, add-passkey or cancel-passkey-removal; a passkey confirms link-account"
                 .to_owned(),
         }
     })?;
@@ -1380,28 +1380,61 @@ pub struct SubjectClaimAcceptRequest {
     pub claim_token: String,
 }
 
+/// The live claim link of a request, or the collapsed refusal.
+fn presented_claim_link<S>(
+    state: &ConsumerAppState<S>,
+    claim_token: &str,
+) -> Result<PendingClaimLink, ApiError>
+where
+    S: Store + 'static,
+{
+    if claim_token.is_empty() || claim_token.len() > 128 {
+        return Err(ApiError::MalformedRequest {
+            reason: "claim_token must be 1..=128 characters".to_owned(),
+        });
+    }
+    let now = state.trusted_unix_now()?;
+    state
+        .subject
+        .claim_link(&digest(claim_token), now)
+        .ok_or_else(refused)
+}
+
+/// `POST /subject/claims/preview`: which application a claim link is for, before the person
+/// accepts it. The token stays out of the URL; nothing changes.
+pub(crate) async fn preview_claim_link<S: Store + 'static>(
+    State(state): State<ConsumerAppState<S>>,
+    headers: HeaderMap,
+    StrictJson(request): StrictJson<SubjectClaimAcceptRequest>,
+) -> Result<Response, ApiError> {
+    let (handle, csrf) = session_and_csrf(&headers)?;
+    let link = presented_claim_link(&state, &request.claim_token)?;
+    let (read, now) = state.read_for_authorized_now()?;
+    let preview = read
+        .subject_claim_preview(&handle, &csrf, &link.membership_id, now)
+        .await
+        .map_err(map_protected_error)?;
+    Ok(json_no_store(serde_json::json!({
+        "application": preview.application,
+        "recovery_codes_saved": preview.recovery_codes_saved,
+        "expires_at_unix_seconds": link.expires_at,
+    })))
+}
+
 /// `POST /subject/claims/accept`: signed-in subject (authenticated via a RataHQ-core OIDC
 /// route) accepts a workload-initiated claim link, re-parenting the `Unclaimed` membership
-/// onto their canonical `SubjectId` without changing `membership_handle`.
+/// onto their canonical `SubjectId` without changing `membership_handle`. Confirmed with a
+/// passkey; the application's own sign-in ends, and the session is rotated.
 pub(crate) async fn accept_claim_link<S: Store + 'static>(
     State(state): State<ConsumerAppState<S>>,
     headers: HeaderMap,
     idempotency_key: IdempotencyKey,
     StrictJson(request): StrictJson<SubjectClaimAcceptRequest>,
 ) -> Result<Response, ApiError> {
-    if request.claim_token.is_empty() || request.claim_token.len() > 128 {
-        return Err(ApiError::MalformedRequest {
-            reason: "claim_token must be 1..=128 characters".to_owned(),
-        });
-    }
     let (handle, csrf) = session_and_csrf(&headers)?;
-    let now = state.trusted_unix_now()?;
-    let link = state
-        .subject
-        .claim_link(&digest(&request.claim_token), now)
-        .ok_or_else(refused)?;
+    let link = presented_claim_link(&state, &request.claim_token)?;
     let key = idempotency_key.into_inner();
-    let view = state
+    let (view, successor) = state
         .run_mutation(move |service, now| {
             Box::pin(async move {
                 service
@@ -1418,7 +1451,11 @@ pub(crate) async fn accept_claim_link<S: Store + 'static>(
             })
         })
         .await?;
-    Ok(json_no_store(serde_json::json!({ "result": view.result })))
+    let mut response = json_no_store(serde_json::json!({ "result": view.result }));
+    if let Some(issued) = successor {
+        set_session_cookie(&mut response, &issued.handle);
+    }
+    Ok(response)
 }
 
 /// `GET /subject/grants`: list all live presentation grants on the subject's current membership.

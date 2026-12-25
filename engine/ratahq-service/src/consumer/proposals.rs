@@ -147,6 +147,14 @@ pub struct IdentityProposalView {
     /// The people in the merge that a split repairs who came back by a completed return since it.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub returned_since_merge: BTreeSet<SubjectId>,
+    /// The sign-ins a split gives back: its merge closed them only because the other person had
+    /// linked an account there.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub sign_ins_given_back: BTreeSet<BindingId>,
+    /// The memberships a split assigns whose application's own sign-in stays ended because of a
+    /// link. Whoever signed in there before it stays out, also where the assignment is ambiguous.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub kept_closed_by_link: BTreeSet<MembershipId>,
 }
 
 impl IdentityProposalView {
@@ -156,12 +164,16 @@ impl IdentityProposalView {
         let decision = proposal.decision.as_ref();
         let mut sign_ins_left_out = BTreeSet::new();
         let mut returned_since_merge = BTreeSet::new();
+        let mut sign_ins_given_back = BTreeSet::new();
+        let mut kept_closed_by_link = BTreeSet::new();
         let (left_without_sign_in, not_restored) = match &proposal.payload {
             IdentityProposalPayload::Merge(merge) => {
                 sign_ins_left_out = identity.sign_ins_left_out(merge);
                 (BTreeSet::new(), None)
             }
             IdentityProposalPayload::Split(split) => {
+                sign_ins_given_back = identity.sign_ins_given_back(split);
+                kept_closed_by_link = identity.kept_closed_by_link(split);
                 let mut restored: BTreeSet<_> = split
                     .assignments
                     .values()
@@ -202,6 +214,8 @@ impl IdentityProposalView {
             not_restored,
             sign_ins_left_out,
             returned_since_merge,
+            sign_ins_given_back,
+            kept_closed_by_link,
         }
     }
 }
@@ -577,6 +591,11 @@ impl RataHqService {
             }
         }
         for subject in [&payload.continuing, &payload.duplicate] {
+            identity
+                .require_standing(subject)
+                .map_err(identity_refusal)?;
+        }
+        for subject in [&payload.continuing, &payload.duplicate] {
             refuse_frozen(identity, subject)?;
         }
         let duplicate_case = identity
@@ -875,7 +894,7 @@ impl RataHqService {
                         })?;
                         merge_record = Some(
                             identity
-                                .merge_persons_with_id(&capability, merge, random_id)
+                                .merge_persons_with_id(&capability, merge, random_id, now)
                                 .map_err(identity_refusal)?,
                         );
                     }

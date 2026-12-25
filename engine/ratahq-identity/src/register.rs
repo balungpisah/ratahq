@@ -39,6 +39,17 @@ pub use departures::DepartureStage;
 #[path = "register_enrolment.rs"]
 mod enrolment;
 
+/// One standing merge in a subject's merge/claim component, used to group kept expired passkey
+/// records by the innermost standing merge (deepest merged person in the chain).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct StandingMergeGroup {
+    pub(super) case: ResolutionCaseId,
+    /// Depth of `merge.duplicate` in the chain from the passkey owner (`1` for a direct merge
+    /// into the owner, `2` for a merge into that merged person, and so on).
+    pub(super) depth: usize,
+    pub(super) ended: BTreeSet<BindingId>,
+}
+
 use ratahq_engine::{OperatorPrincipal, SubjectId};
 use ratahq_state::{CowMap, CowSet, Depth};
 use serde::{Deserialize, Serialize};
@@ -89,6 +100,8 @@ pub use rows::{IDENTITY_COLLECTIONS, RegisterLoader};
 mod account_return;
 #[path = "register_invitations.rs"]
 mod invitations;
+#[path = "register_linking.rs"]
+mod linking;
 #[path = "register_passkeys.rs"]
 mod passkeys;
 #[path = "register_recovery.rs"]
@@ -353,8 +366,9 @@ impl DepartureId {
 
 impl IdentityRegister {
     /// Apply a command to a working copy of the whole register and install it only after the
-    /// command succeeds. Used only by merge and split, whose chains of individually authorized
-    /// transitions are not preflighted as a whole. The copy shares every collection with the
+    /// command succeeds. For merge and split, whose chains of individually authorized
+    /// transitions are not preflighted as a whole, and for commands that prove at their end that
+    /// the next start accepts the result. The copy shares every collection with the
     /// register, so it costs one reference count per collection; a refusal drops it with the
     /// keys it touched.
     fn transact<T>(
@@ -1337,13 +1351,15 @@ impl IdentityRegister {
                     None,
                 );
             }
-            register.apply_single_membership_transition(
-                cap,
-                membership_id,
-                transition,
-                reason_class,
-                None,
-            )
+            register
+                .apply_single_membership_transition(
+                    cap,
+                    membership_id,
+                    transition,
+                    reason_class,
+                    None,
+                )
+                .map(|(after, _)| after)
         })
     }
 
@@ -1354,7 +1370,13 @@ impl IdentityRegister {
         transition: MembershipTransition,
         reason_class: &str,
         listed_split: Option<&MergeRecord>,
-    ) -> Result<MembershipState, IdentityError> {
+    ) -> Result<
+        (
+            MembershipState,
+            BTreeMap<SubjectId, crate::passkey::PasskeySet>,
+        ),
+        IdentityError,
+    > {
         require_capability(
             cap,
             required_membership_roles(transition),
@@ -1420,13 +1442,15 @@ impl IdentityRegister {
             && membership.state == MembershipState::Terminated);
         let erase = erase && self.has_departing_passkeys(&membership);
         self.require_sequence_headroom(1 + u64::from(erase))?;
-        if erase {
+        let ended_passkeys = if erase {
             self.end_passkeys(
                 cap,
                 &membership.subject,
                 passkeys::PasskeyEnd::Departure(reason_class),
-            )?;
-        }
+            )?
+        } else {
+            BTreeMap::new()
+        };
         let membership_mut = self.memberships.get_mut(membership_id).ok_or_else(|| {
             IdentityError::UnknownMembership {
                 membership: membership_id.to_string(),
@@ -1437,6 +1461,11 @@ impl IdentityRegister {
         }
         if after == MembershipState::Superseded {
             membership_mut.departure_replayed = false;
+        }
+        if after != MembershipState::Leaving
+            && let Some(departure) = membership_mut.departure.as_mut()
+        {
+            departure.ended_passkeys.clear();
         }
         membership_mut.state = after;
         // A leave can be cancelled, so it keeps what a compromise suspended.
@@ -1470,7 +1499,7 @@ impl IdentityRegister {
             reason_class,
             fence,
         )?;
-        Ok(after)
+        Ok((after, ended_passkeys))
     }
 
     fn require_activation_predicate(
@@ -1554,7 +1583,7 @@ impl IdentityRegister {
         self.require_sequence_headroom(
             1 + live.len() as u64 + u64::from(self.has_departing_passkeys(&membership)),
         )?;
-        let departure = if leaving {
+        let mut departure = if leaving {
             let id = match departure_id {
                 Some(id) => id,
                 None => DepartureId::fresh()?,
@@ -1570,18 +1599,24 @@ impl IdentityRegister {
                 starter: None,
                 notified: false,
                 person_decides: false,
+                started_at: None,
+                ended_passkeys: BTreeMap::new(),
             })
         } else {
             None
         };
         let after = if leaving {
-            Some(self.apply_single_membership_transition(
+            let (after, ended_passkeys) = self.apply_single_membership_transition(
                 cap,
                 membership_id,
                 transition,
                 reason_class,
                 None,
-            )?)
+            )?;
+            if let Some(record) = departure.as_mut() {
+                record.ended_passkeys = ended_passkeys;
+            }
+            Some(after)
         } else {
             None
         };
@@ -1603,13 +1638,15 @@ impl IdentityRegister {
                 }
                 Ok(after)
             }
-            None => self.apply_single_membership_transition(
-                cap,
-                membership_id,
-                transition,
-                reason_class,
-                None,
-            ),
+            None => self
+                .apply_single_membership_transition(
+                    cap,
+                    membership_id,
+                    transition,
+                    reason_class,
+                    None,
+                )
+                .map(|(after, _)| after),
         }
     }
 
@@ -1628,6 +1665,17 @@ impl IdentityRegister {
         self.leave_application_with_id(cap, subject, application, DepartureId::fresh()?)
     }
 
+    /// Same checks as [`Self::leave_application`], recording `now` as when the leave began.
+    pub fn leave_application_at(
+        &mut self,
+        cap: &SubjectCapability,
+        subject: &SubjectId,
+        application: &ApplicationId,
+        now: u64,
+    ) -> Result<MembershipId, IdentityError> {
+        self.leave_application_with_id_at(cap, subject, application, DepartureId::fresh()?, now)
+    }
+
     /// Same checks as [`Self::leave_application`], with the command's entropy
     /// already supplied by its caller.
     pub fn leave_application_with_id(
@@ -1637,6 +1685,32 @@ impl IdentityRegister {
         application: &ApplicationId,
         id: DepartureId,
     ) -> Result<MembershipId, IdentityError> {
+        let leave_at = cap
+            .step_up
+            .recorded()
+            .map_or(cap.authenticated_at(), |step_up| {
+                step_up.authenticated_at.max(cap.authenticated_at())
+            });
+        self.leave_application_with_id_at(cap, subject, application, id, leave_at)
+    }
+
+    /// Same checks as [`Self::leave_application_with_id`], recording `now` as when the leave
+    /// began (never earlier than the capability's own confirmation time).
+    pub fn leave_application_with_id_at(
+        &mut self,
+        cap: &SubjectCapability,
+        subject: &SubjectId,
+        application: &ApplicationId,
+        id: DepartureId,
+        now: u64,
+    ) -> Result<MembershipId, IdentityError> {
+        let leave_at = cap
+            .step_up
+            .recorded()
+            .map_or(cap.authenticated_at(), |step_up| {
+                step_up.authenticated_at.max(cap.authenticated_at())
+            })
+            .max(now);
         self.preflighted(|register| {
             register.require_subject(cap, "leave", subject)?;
             let membership_id = register
@@ -1666,6 +1740,10 @@ impl IdentityRegister {
                 .and_then(|row| row.departure.as_mut())
             {
                 departure.starter = cap.binding().cloned();
+                departure.started_at = (leave_at > 0).then_some(leave_at);
+            }
+            if leave_at > 0 {
+                register.prune_expired_departure_passkeys(&membership_id, leave_at);
             }
             Ok(membership_id)
         })
@@ -1731,7 +1809,11 @@ impl IdentityRegister {
         self.preflighted(|register| {
             let application = verified.application.clone();
             let authenticated = register.authenticate_provider_login(verified, now)?;
-            register.link_principal(cap, subject, &application, &authenticated)
+            register.transact(|working| {
+                let id = working.link_principal(cap, subject, &application, &authenticated)?;
+                working.check_start_rules_of(subject)?;
+                Ok(id)
+            })
         })
     }
 
@@ -1832,6 +1914,9 @@ impl IdentityRegister {
             return Err(IdentityError::ReturnRefused {
                 refusal: crate::account_return::ReturnRefusal::OldSignIn,
             });
+        }
+        if let Some(membership) = self.memberships.get(&reserved) {
+            self.require_product_sign_in(membership, authenticated.key())?;
         }
         self.preflight_attach(&reserved, &authenticated.key().canonical())?;
         Ok(reserved)
@@ -1991,6 +2076,7 @@ impl IdentityRegister {
         }
         if transition == BindingTransition::Restore {
             self.require_restorable(&binding, &membership.subject)?;
+            self.require_product_sign_in(&membership, &binding.key)?;
         }
         // Pre-validate every counter this transition will advance, so a ceiling refusal cannot
         // land after the binding state has already been written.
@@ -2008,6 +2094,7 @@ impl IdentityRegister {
                 })?;
         binding_mut.state = after;
         binding_mut.binding_revision = next_revision;
+        binding_mut.left_out_by_link = false;
         if after == BindingState::Active {
             binding_mut.taken_by.clear();
         }
@@ -2246,6 +2333,7 @@ impl IdentityRegister {
             rejoin_ordinal,
             claimed_through: None,
             claimed_after: None,
+            sign_in_ended_by_link: false,
         };
         self.indexes.record_membership(&record);
         self.memberships.insert(membership_id.clone(), record);
@@ -2351,20 +2439,21 @@ impl IdentityRegister {
     ) -> Result<BindingId, IdentityError> {
         let canonical = key.canonical();
         let next_binding_epoch = self.preflight_attach(membership_id, &canonical)?;
-        // Whatever command asks: a completed return closed it for good. Every command proves
-        // this before its first write, or runs on a working copy.
+        // Whatever command asks: a completed return or a link closed it for good. Every command
+        // proves this before its first write, or runs on a working copy.
         // A split moves the person's own sign-ins to an account of their own, in the state they
         // have. One that works opens nothing new, and a quarantined one stays so: restoring it is
         // checked again. Refusing here would leave the mistaken merge unrepaired.
-        if cause != BindingCause::SplitMove
-            && self
-                .memberships
-                .get(membership_id)
-                .is_some_and(|membership| self.closed_by_return(&membership.subject, &key))
-        {
-            return Err(IdentityError::ReturnRefused {
-                refusal: crate::account_return::ReturnRefusal::OldSignIn,
-            });
+        if let Some(membership) = self.memberships.get(membership_id) {
+            if cause != BindingCause::SplitMove && self.closed_by_return(&membership.subject, &key)
+            {
+                return Err(IdentityError::ReturnRefused {
+                    refusal: crate::account_return::ReturnRefusal::OldSignIn,
+                });
+            }
+            if state == BindingState::Active {
+                self.require_product_sign_in(membership, &key)?;
+            }
         }
         let ordinal = self.next_binding_ordinal;
         let next_ordinal = checked_advance(ordinal, "binding")?;
@@ -2386,6 +2475,7 @@ impl IdentityRegister {
         let binding_epoch = membership_mut.binding_epoch;
         let record = BindingRecord {
             taken_by: BTreeSet::new(),
+            left_out_by_link: false,
             binding_id: binding_id.clone(),
             membership_id: membership_id.clone(),
             key,

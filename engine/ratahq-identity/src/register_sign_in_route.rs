@@ -212,6 +212,7 @@ mod tests {
             .login_session_capability(core_login(&register, APP_B, "sub-bob"), tokens::NOW)
             .unwrap();
         assert!(register.is_ratahq_core_session(&core_session));
+        let core_session = confirmed_to_link(&mut register, core_session);
         register
             .claim_unclaimed_membership(&core_session, &declared, "ceremony-2", tokens::NOW)
             .unwrap();

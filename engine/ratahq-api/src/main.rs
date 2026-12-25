@@ -431,6 +431,7 @@ async fn serve(runtime: LoadedRuntime) -> Result<(), &'static str> {
                         "departures_applied",
                         Value::from(settled.departures_applied),
                     ),
+                    ("links_applied", Value::from(settled.links_applied)),
                     ("erasures_applied", Value::from(settled.erasures_applied)),
                     ("not_present", Value::from(settled.not_present)),
                     ("other_content", Value::from(settled.other_content)),

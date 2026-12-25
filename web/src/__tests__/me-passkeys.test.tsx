@@ -17,10 +17,13 @@ let replacementAfterRecovery: boolean;
 let passkeys: Record<string, unknown>[] | null;
 let writes: Array<{ path: string; body: unknown; csrf: string | null }>;
 let deviceError: string | null;
+let codesSaved: boolean;
 let confirming: string;
 /** What listing the passkeys answers when the session has none. */
 let listStatus: number;
 let refusal: string | null;
+/** Whether the person already has an account in the application of a claim link. */
+let alreadyHeld: boolean;
 let sessionStatus: number;
 /** What the record answers, by the claim it is asked to continue after. */
 let record: Record<string, unknown>;
@@ -79,6 +82,16 @@ function answer(path: string, init?: RequestInit): Response {
     };
     return json({ action: confirming });
   }
+  if (alreadyHeld && [`${SUBJECT}/claims/preview`, `${SUBJECT}/passkeys/confirmation/start`].includes(path)) {
+    return json({ code: "subject-account-already-held", detail: "held" }, 409);
+  }
+  if (path === `${SUBJECT}/claims/preview`) {
+    return json({
+      application: "product-one",
+      recovery_codes_saved: codesSaved,
+      expires_at_unix_seconds: 1_900_000_000,
+    });
+  }
   if (path.endsWith("/start")) {
     if (body?.action) confirming = body.action;
     return json({ ceremony: "ceremony-1", options: { publicKey: { challenge: "AQ" } } });
@@ -90,8 +103,10 @@ beforeEach(() => {
   replacementAfterRecovery = false;
   writes = [];
   deviceError = null;
+  codesSaved = true;
   listStatus = 403;
   refusal = null;
+  alreadyHeld = false;
   sessionStatus = 200;
   record = {};
   holdPasskeys = null;
@@ -503,5 +518,243 @@ describe("The person's page", () => {
     press("Sign out");
     await screen.findByRole("button", { name: "Sign in with OIDC" });
     expect(screen.queryByText(/Your passkeys could not be read/)).toBeNull();
+  });
+
+  it("shows restored keys, waiting-again removals, held-back removals, and lets the owner request removal beside a waiting one with the real date", async () => {
+    const requestedAt = 1_800_000_000;
+    const effectiveAt = 1_800_100_000;
+    passkeys = [
+      { ...PHONE, split_notice: "restored" },
+      {
+        ...LAPTOP,
+        removal_requested_at_unix_seconds: requestedAt,
+        removal_effective_at_unix_seconds: effectiveAt,
+        split_notice: "removal-reinstated",
+      },
+      {
+        ...PHONE,
+        passkey: "passkey-3",
+        name: "Backup",
+        removal_held_back: true,
+      },
+    ];
+    await openTab(/Memberships/);
+    await screen.findByText(/Works again after a separation/);
+    await screen.findByText(/Waiting again after a separation/);
+    await screen.findByText(/Removal held back/);
+    await screen.findByText(/All your other passkeys are being removed, so this one stays for now\./);
+    // Owner can keep the held-back key.
+    expect(screen.getByRole("button", { name: "Sign in to keep Backup" })).toBeTruthy();
+    // Owner can also add her own removal request beside somebody else's waiting removal on Laptop.
+    press("Confirm to remove Laptop");
+    await screen.findByText(/You can now remove a passkey/);
+    // When the removal response includes a real effective_at date, show that date rather than
+    // always saying "in 72 hours".
+    vi.stubGlobal("fetch", async (path: string, init?: RequestInit) => {
+      if (init?.method === "POST" && path === `${SUBJECT}/passkeys/passkey-2/removal`) {
+        writes.push({ path, body: undefined, csrf: new Headers(init.headers).get("x-csrf-token") });
+        return json({
+          result: {
+            passkey: "passkey-2",
+            state: "removal-requested",
+            removal_requested_at_unix_seconds: requestedAt,
+            removal_effective_at_unix_seconds: effectiveAt,
+          },
+        });
+      }
+      return answer(path, init);
+    });
+    press("Remove Laptop");
+    const expectedDate = new Date(effectiveAt * 1000).toLocaleString();
+    await screen.findByText((text) => text.includes(expectedDate) && /will be removed/i.test(text));
+  });
+
+  it("uses exact wording for held-back removals, dropped removals, own waiting requests, and adding while held back", async () => {
+    const requestedAt = 1_800_000_000;
+    const effectiveAt = 1_800_100_000;
+    passkeys = [
+      { ...PHONE, split_notice: "removal-dropped" },
+      {
+        ...LAPTOP,
+        removal_requested_at_unix_seconds: requestedAt,
+        removal_effective_at_unix_seconds: effectiveAt,
+        removal_requested_by_this_sign_in: true,
+      },
+      {
+        ...PHONE,
+        passkey: "passkey-3",
+        name: "Backup",
+        removal_held_back: true,
+      },
+    ];
+    await openTab(/Memberships/);
+    // 1. Held-back wording when other passkeys are listed as being removed:
+    await screen.findByText(/All your other passkeys are being removed, so this one stays for now\./);
+    // 2. Dropped waiting/held-back removal does not claim the key stopped working:
+    await screen.findByText(/Removal dropped after a separation/);
+    expect(screen.queryByText(/Works again after a separation/)).toBeNull();
+    // 3. When this sign-in already requested removal of Laptop, Remove is NOT offered:
+    expect(screen.queryByRole("button", { name: /remove Laptop/i })).toBeNull();
+    expect(screen.getByRole("button", { name: "Sign in to keep Laptop" })).toBeTruthy();
+    await screen.findByText(/Requested from this sign-in/);
+    // 4. Adding a key while Backup is held back warns in the confirmation question AND success message:
+    session = {
+      ...session,
+      step_up_action: "add-passkey",
+      step_up_expires_at_unix_seconds: Math.floor(Date.now() / 1000) + 300,
+    };
+    cleanup();
+    await openTab(/Memberships/);
+    fireEvent.input(await screen.findByLabelText("Name of the new passkey"), {
+      target: { value: "Key4" },
+    });
+    const createBtn = screen.getByRole("button", { name: "Create passkey" });
+    expect(createBtn.getAttribute("data-agent-confirm")).toMatch(
+      /also starts the held-back 72-hour removal of passkey passkey-3, "Backup"/i,
+    );
+    fireEvent.click(createBtn);
+    await screen.findByText(
+      /Passkey Key4 was added\. The held-back removal of passkey passkey-3, "Backup" now waits 72 hours/i,
+    );
+    // 5. Keeping another key while Backup is held back also warns in question and success message:
+    session = {
+      ...session,
+      step_up_action: "cancel-passkey-removal",
+      step_up_expires_at_unix_seconds: Math.floor(Date.now() / 1000) + 300,
+    };
+    cleanup();
+    await openTab(/Memberships/);
+    const keepBtn = await screen.findByRole("button", { name: "Keep Laptop" });
+    expect(keepBtn.getAttribute("data-agent-confirm")).toMatch(
+      /also starts the held-back 72-hour removal of passkey passkey-3, "Backup"/i,
+    );
+    fireEvent.click(keepBtn);
+    await screen.findByText(
+      /The passkey stays\. The held-back removal of passkey passkey-3, "Backup" now waits 72 hours/i,
+    );
+    // 6. Sole held-back key uses exact wording for a single passkey:
+    passkeys = [{ ...PHONE, passkey: "passkey-3", name: "Backup", removal_held_back: true }];
+    cleanup();
+    await openTab(/Memberships/);
+    await screen.findByText(/This is your only passkey, so it stays for now\./);
+  });
+});
+
+describe("Linking an account", () => {
+  async function checkLink() {
+    await openTab(/Memberships/);
+    fireEvent.input(await screen.findByLabelText("Claim link token"), {
+      target: { value: " claim-token " },
+    });
+    press("Check claim link");
+    await screen.findByText(/Linking your account at/);
+  }
+
+  it("says what ends before the person agrees, then asks for the passkey first", async () => {
+    await openTab(/Memberships/);
+    await screen.findByLabelText("Claim link token");
+    expect(screen.queryByRole("button", { name: "Link this account" })).toBeNull();
+    cleanup();
+
+    await checkLink();
+    const told = screen.getByRole("group", { name: "What linking does" }).textContent!;
+    expect(told).toContain("product-one");
+    expect(told).toMatch(/its own sign-in stops working for this account/);
+    expect(told).toMatch(/permission to use its facts about you ends/);
+    expect(told).toMatch(/sign in through RataHQ from then on/);
+    expect(told).toMatch(/cannot see or leave this account from RataHQ yet/);
+    expect(writes).toEqual([
+      { path: `${SUBJECT}/claims/preview`, body: { claim_token: "claim-token" }, csrf: "csrf-1" },
+    ]);
+
+    press("Link this account");
+    await screen.findByText(/Confirmed\./);
+    const start = `${SUBJECT}/passkeys/confirmation/start`;
+    expect(paths().slice(1)).toEqual([start, `${SUBJECT}/passkeys/confirmation`]);
+    expect(writes[1].body).toEqual({ action: "link-account", claim_token: "claim-token" });
+    const link = screen.getByRole("button", { name: "Link this account" });
+    expect(link.getAttribute("data-agent-confirm")).toMatch(/its own sign-in stops working/);
+
+    press("Link this account");
+    await screen.findByText(/product-one is linked/);
+    expect(writes.at(-1)).toEqual({
+      path: `${SUBJECT}/claims/accept`,
+      body: { claim_token: "claim-token" },
+      csrf: "csrf-2",
+    });
+    expect(screen.queryByRole("button", { name: "Link this account" })).toBeNull();
+  });
+
+  it("says that a passkey which is being removed links nothing", async () => {
+    passkeys = [PHONE, LAPTOP];
+    await checkLink();
+    expect(screen.queryByText(/being removed cannot link/)).toBeNull();
+    cleanup();
+
+    passkeys = [PHONE, { ...LAPTOP, removal_effective_at_unix_seconds: 1_900_000_000 }];
+    await checkLink();
+    screen.getByText(/being removed cannot link/);
+  });
+
+  it("asks for the passkey again when another account is to be linked", async () => {
+    await checkLink();
+    press("Link this account");
+    await screen.findByText(/Confirmed\./);
+    fireEvent.input(screen.getByLabelText("Claim link token"), { target: { value: "other" } });
+    press("Check claim link");
+    await screen.findByText(/Linking your account at/);
+    writes = [];
+    press("Link this account");
+    await waitFor(() => expect(writes).toHaveLength(2));
+    expect(writes[0].body).toEqual({ action: "link-account", claim_token: "other" });
+  });
+
+  it("does not take the confirmation of a new sign-in for one of a link", async () => {
+    session = { ...session, step_up_action: "link", step_up_expires_at_unix_seconds: 1_900_000_000 };
+    await checkLink();
+    writes = [];
+    press("Link this account");
+    await waitFor(() => expect(writes).toHaveLength(2));
+    expect(paths()).not.toContain(`${SUBJECT}/claims/accept`);
+  });
+
+  it("says in its own words that the person has an account there", async () => {
+    alreadyHeld = true;
+    await openTab(/Memberships/);
+    fireEvent.input(await screen.findByLabelText("Claim link token"), {
+      target: { value: "claim-token" },
+    });
+    press("Check claim link");
+    await screen.findByText(/You already have an account in that application/);
+    expect(screen.queryByText(/Linking your account at/)).toBeNull();
+    cleanup();
+
+    alreadyHeld = false;
+    await checkLink();
+    alreadyHeld = true;
+    press("Link this account");
+    await screen.findByText(/You already have an account in that application/);
+  });
+
+  it("asks for recovery codes first", async () => {
+    codesSaved = false;
+    await checkLink();
+    press("Link this account");
+    await screen.findByText(/Create your recovery codes first/);
+    expect(paths()).toEqual([`${SUBJECT}/claims/preview`]);
+  });
+
+  it("asks for a passkey first", async () => {
+    passkeys = [];
+    await checkLink();
+    press("Link this account");
+    await screen.findByText(/Linking needs a passkey/);
+    expect(paths()).toEqual([`${SUBJECT}/claims/preview`]);
+  });
+
+  it("forgets what it said when the token changes", async () => {
+    await checkLink();
+    fireEvent.input(screen.getByLabelText("Claim link token"), { target: { value: "other" } });
+    await waitFor(() => expect(screen.queryByText(/Linking your account at/)).toBeNull());
   });
 });

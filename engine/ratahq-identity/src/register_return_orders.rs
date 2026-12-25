@@ -1,6 +1,7 @@
 //! Generated orders of merge, split, repeated split, leave, compromise, code recovery and
-//! return, joining and invitations. Whatever the order, after every step what a return closed stays closed, a decided
-//! hold stands, a disputed account name stays out, what ended stays ended, the rows load back,
+//! return, joining, invitations and linking. Whatever the order, after every step what a return
+//! closed stays closed, a decided hold stands, a disputed account name stays out, a product's own
+//! sign-in opens no linked account, what ended stays ended, the rows load back,
 //! whoever can still sign in is not returned and can object, and nobody who signed in before is
 //! left without a way back. Nor does anybody come back whose sign-in one adjudicator alone took
 //! while the return was open. Some orders start where a longer story already happened. No clock and no random source: a failure names its seed and steps.
@@ -14,8 +15,16 @@ use pretty_assertions::assert_eq;
 use super::{super::test_support::*, *};
 use crate::{
     account_return::{PersonCheck, RETURN_EXPIRED, ReturnContact},
+    capability::EnrolmentOrigin,
     person::PersonDisposition,
 };
+
+#[path = "register_linking_orders.rs"]
+mod linking;
+#[path = "register_passkey_orders.rs"]
+mod passkeys;
+#[path = "register_restart_orders.rs"]
+mod restarts;
 
 /// RataHQ itself in these tests; [`APP_A`] is a product.
 const CORE: &str = APP_B;
@@ -66,9 +75,32 @@ struct World {
     cut: BTreeSet<MembershipId>,
     /// Whom a completed return gave which provider account.
     owners: BTreeMap<String, SubjectId>,
+    /// Who linked their account at the product.
+    linked: BTreeSet<SubjectId>,
+    /// Whether the order has the commands about linked accounts, and what those observed:
+    linking: bool,
+    /// Accounts of the product that were linked, or of which it is unclear whether they were.
+    marked: BTreeSet<MembershipId>,
+    /// Whom the product declared, of accounts that somebody linked.
+    names: BTreeSet<SubjectId>,
+    /// Accounts a merge opened that, as its split says, were never of whoever continued.
+    mistaken: BTreeSet<MembershipId>,
+    /// What merges and splits made of an account of the product.
+    passed_on: Vec<linking::Carried>,
+    /// Accounts of which an adjudicator could not say whose they are.
+    unclear: BTreeSet<MembershipId>,
+    /// Sign-ins that a merge took from somebody because the other person had linked.
+    lost: BTreeSet<BindingId>,
+    /// How many of them came back.
+    back: usize,
+    /// The passkeys people added, and who asked to remove them.
+    keys: Vec<passkeys::Key>,
+    /// How many of them only a split brought back.
+    keys_back: usize,
     codes: BTreeMap<SubjectId, Vec<String>>,
     asked: BTreeMap<SubjectId, (String, ReturnId, BTreeSet<MembershipId>)>,
     trace: Vec<String>,
+    refused_merges: usize,
 }
 
 /// Tells the steps of an order where the register itself, not a check here, fails.
@@ -184,9 +216,21 @@ impl World {
             spoiled: BTreeSet::new(),
             cut: BTreeSet::new(),
             owners: BTreeMap::new(),
+            linked: BTreeSet::new(),
+            linking: false,
+            marked: BTreeSet::new(),
+            mistaken: BTreeSet::new(),
+            names: BTreeSet::new(),
+            passed_on: Vec::new(),
+            unclear: BTreeSet::new(),
+            lost: BTreeSet::new(),
+            back: 0,
+            keys: Vec::new(),
+            keys_back: 0,
             codes: codes_of,
             asked: BTreeMap::new(),
             trace: Vec::new(),
+            refused_merges: 0,
         };
         world.observe();
         world
@@ -303,6 +347,27 @@ impl World {
         from(&|world| {
             let at = (APP_A, "alice".to_owned());
             world.leave(&at, &alice).unwrap();
+        });
+        // Eve linked the account the product had declared, which somebody used through it.
+        from(&|world| {
+            let mut register = RegisterHarness::new();
+            register.register = world.register.clone();
+            let declared = unclaimed(&mut register);
+            let_in_by_invitation(&mut register, &declared, APP_A, "declared");
+            let first = core_login(&register, CORE, "eve");
+            sign_up(&mut register, "eve", first);
+            let first = core_login(&register, CORE, "eve");
+            let cap = register.login_session_capability(first, world.now).unwrap();
+            let cap = confirmed_to_link(&mut register, cap);
+            register
+                .claim_unclaimed_membership(&cap, &declared, "ceremony-eve", world.now)
+                .unwrap();
+            world.register = register.register;
+            world
+                .accounts
+                .extend(["eve", "declared"].map(str::to_owned));
+            world.linked.insert(subject("eve"));
+            world.marked.insert(declared);
         });
         starts
     }
@@ -430,6 +495,9 @@ impl World {
     /// One command of a random kind. Refused is fine: the register proves that a refusal
     /// changed nothing.
     fn step(&mut self, dice: &mut Dice) -> Result<&'static str, IdentityError> {
+        if self.linking && dice.one_in(3) {
+            return self.link_step(dice);
+        }
         let people = self.canonical();
         // Whoever waits for something comes up more often.
         let waiting: Vec<_> = people
@@ -492,6 +560,7 @@ impl World {
                 self.trace.push(format!("complete recovery {who:?}"));
                 self.register.complete_recovery(&approver(), &who, now)?;
                 self.due.remove(&who);
+                self.forget_keys(&who);
                 Ok("recovery")
             }
             10 | 16 => {
@@ -686,6 +755,9 @@ impl World {
             DepartureId::for_test([self.count as u8 + 1; 32]),
         )?;
         self.count += 1;
+        if at.0 == CORE {
+            self.forget_keys(who);
+        }
         Ok("leave")
     }
 
@@ -704,6 +776,7 @@ impl World {
         self.register
             .record_compromise(recorder, who, "account-takeover")?;
         self.due.entry(who.clone()).or_default().extend(names);
+        self.decided_about(who, None);
         self.asked.remove(who);
         Ok("compromise")
     }
@@ -795,6 +868,7 @@ impl World {
             return Ok("disputed name");
         }
         let who = self.holder(&row.membership_id);
+        self.decided_about(&who, Some(&row.binding_id));
         Ok(if self.took(by, &who, [row.binding_id]) {
             "took a sign-in away during a return"
         } else {
@@ -830,6 +904,9 @@ impl World {
             .provider_bindings_of(&id)
             .map(|row| row.binding_id.clone())
             .collect();
+        if self.register.membership(&id).unwrap().application == application(CORE) {
+            self.forget_keys(who);
+        }
         self.cut.insert(id);
         Ok(if self.took(by, who, sign_ins) {
             "superseded during a return"
@@ -1013,7 +1090,84 @@ impl World {
         people: &[SubjectId],
         continuing: SubjectId,
     ) -> Result<&'static str, IdentityError> {
+        self.no_merge_with_the_merged_away(&continuing);
         self.merge_with(dice, people, continuing, true)
+    }
+
+    /// Whoever was merged away takes part in no merge with `who`, on either side. The refusal
+    /// names the one whom this test's own record of merges and splits says they belong to.
+    fn no_merge_with_the_merged_away(&mut self, who: &SubjectId) {
+        for merge in self.merges.iter().filter(|merge| !merge.repaired) {
+            // Up to one that a listed split undid, or to the last one.
+            let mut last = merge;
+            while !last.listed
+                && let Some(next) = self
+                    .merges
+                    .iter()
+                    .find(|next| !next.repaired && next.duplicate == last.continuing)
+            {
+                last = next;
+            }
+            let gone = &merge.duplicate;
+            let stands = if last.listed {
+                let undone = &last.split.merge_case;
+                format!(
+                    "subject {gone} is superseded; the split of merge {undone} must be repeated \
+                     first"
+                )
+            } else {
+                let now = &last.continuing;
+                format!("subject {gone} is superseded; {now} stands for them now")
+            };
+            let compromise =
+                self.register
+                    .clone()
+                    .record_compromise(&adjudicator(), gone, "account-takeover");
+            assert_eq!(
+                compromise.map_err(|refused| refused.to_string()),
+                Err(stands.clone()),
+                "{:#?}",
+                self.trace
+            );
+            for (continuing, duplicate) in [(gone, who), (who, gone)] {
+                let mut register = self.register.clone();
+                let case = match register.person(duplicate).unwrap().resolution().case() {
+                    Some(open) => open.clone(),
+                    None => {
+                        let new = case("case-with-the-merged-away");
+                        let suspected = DuplicateRiskDecision::SuspectedDuplicate;
+                        register
+                            .open_resolution_case(
+                                &adjudicator(),
+                                duplicate,
+                                new.clone(),
+                                suspected,
+                                "review",
+                            )
+                            .unwrap();
+                        new
+                    }
+                };
+                let merge = MergeAuthorization {
+                    case,
+                    continuing: continuing.clone(),
+                    duplicate: duplicate.clone(),
+                    rebind: BTreeSet::new(),
+                };
+                let Err(refused) = register.merge_persons_at(&adjudicator(), merge, self.now)
+                else {
+                    panic!("{duplicate:?} into {continuing:?}: {:#?}", self.trace);
+                };
+                let applied =
+                    matches!(refused, IdentityError::MergeCaseRefused { .. }) && duplicate == gone;
+                assert!(
+                    applied || refused.to_string() == stands,
+                    "{refused}, not {stands}: {:#?}",
+                    self.trace
+                );
+                self.refused_merges += 1;
+            }
+        }
     }
 
     /// With `doubts` it leaves some sign-ins behind and some memberships ambiguous.
@@ -1057,8 +1211,11 @@ impl World {
             duplicate: duplicate.clone(),
             rebind,
         };
+        let before = self.before();
         let left_out = self.register.sign_ins_left_out(&merge);
-        let record = self.register.merge_persons(&adjudicator(), merge)?;
+        let record = self
+            .register
+            .merge_persons_at(&adjudicator(), merge, self.now)?;
         for binding in left_out {
             assert!(self.register.binding(&binding).unwrap().state != BindingState::Active);
         }
@@ -1093,6 +1250,7 @@ impl World {
             listed: false,
             repaired: false,
         });
+        self.merged(&before);
         Ok("merge")
     }
 
@@ -1107,6 +1265,7 @@ impl World {
         if !merge.listed && dice.one_in(3) {
             self.trace
                 .push(format!("listed split {:?}", merge.split.case));
+            let keys = self.keys_before_split();
             self.register.settle_listed_split(
                 &policy(),
                 &merge.split.merge_case,
@@ -1115,6 +1274,7 @@ impl World {
                 &ListedLeaves::default(),
             )?;
             self.merges[at].listed = true;
+            self.keys_after_split(&keys);
             return Ok("listed split");
         }
         self.repair(at)
@@ -1141,6 +1301,8 @@ impl World {
                 decided && !separated.contains(owner) && self.session(at).is_some_and(ordinary)
             })
             .collect();
+        let before = self.before();
+        let keys = self.keys_before_split();
         let origins: Vec<_> = merge.split.assignments.keys().cloned().collect();
         let known: BTreeSet<_> = self
             .register
@@ -1156,6 +1318,8 @@ impl World {
             &BTreeMap::new(),
         )?;
         self.merges[at].repaired = true;
+        self.separated(at, &before);
+        self.keys_after_split(&keys);
         for origin in origins {
             // What the merge opened for it. An account that was there already stays its holder's.
             let successor = &self.register.membership(&origin).unwrap().successor;
@@ -1495,6 +1659,7 @@ impl World {
             self.trace
         );
         self.asked.remove(who);
+        self.forget_keys(who);
         self.closed.entry(who.clone()).or_default().extend(old);
         for id in named {
             self.held.remove(&id);
@@ -1534,6 +1699,9 @@ impl World {
                 self.trace
             );
         }
+        self.check_links(&sessions);
+        self.check_keys();
+        self.forget_what_came_back();
         for id in &self.ended {
             assert!(
                 !self
@@ -1713,7 +1881,11 @@ fn run(seed: u64, steps: u64, starts: &[World], done: &mut BTreeMap<&'static str
     let mut world = starts[seed as usize % starts.len()].clone();
     world.trace.push(format!("seed {seed}"));
     let mut dice = Dice(seed);
-    for _ in 0..steps {
+    // A backup of every point so far, and the removals list, which goes on.
+    let mut backups = vec![(0, world.register.clone())];
+    let mut listed = restarts::Listed::default();
+    listed.follow(&world.register);
+    for step in 1..=steps {
         // A command of several parts counts only as a whole.
         let mut next = world.clone();
         next.now += [60, DAY, 4 * DAY][dice.below(3)];
@@ -1727,8 +1899,17 @@ fn run(seed: u64, steps: u64, starts: &[World], done: &mut BTreeMap<&'static str
         match what {
             Ok(what) => {
                 *done.entry(what).or_default() += 1;
+                if next.keys_back > world.keys_back {
+                    *done.entry("a passkey came back").or_default() +=
+                        next.keys_back - world.keys_back;
+                }
+                if next.back > world.back {
+                    *done.entry("a sign-in came back").or_default() += next.back - world.back;
+                }
                 world = next;
                 world.check();
+                listed.follow(&world.register);
+                backups.push((step, world.register.clone()));
             }
             Err(error) => {
                 world.now = next.now;
@@ -1740,23 +1921,52 @@ fn run(seed: u64, steps: u64, starts: &[World], done: &mut BTreeMap<&'static str
             }
         }
     }
+    restart(&world, &backups, &listed, done);
 }
 
-#[test]
-fn no_order_of_commands_strands_a_person_or_revives_a_sign_in() {
+/// Start each of `backups`, with the number of steps before it, with the list of what happened
+/// since.
+fn restart(
+    world: &World,
+    backups: &[(u64, IdentityRegister)],
+    listed: &restarts::Listed,
+    done: &mut BTreeMap<&'static str, usize>,
+) {
+    let _steps = Steps(world.trace.clone());
+    if world.refused_merges > 0 {
+        *done
+            .entry("refused a merge with somebody merged away")
+            .or_default() += world.refused_merges;
+    }
+    for (after, backup) in backups {
+        let (_, links) = listed.start(backup, world.now).unwrap_or_else(|error| {
+            panic!("the copy from after step {after} does not start: {error}")
+        });
+        *done.entry("restored and started").or_default() += 1;
+        if links > 0 {
+            *done.entry("a restore ended a link again").or_default() += 1;
+        }
+        if links > 1 {
+            *done
+                .entry("a restore ended several links again")
+                .or_default() += 1;
+        }
+    }
+}
+
+/// Runs the usual `seeds` orders of up to `steps` commands, or what the environment sets for a
+/// longer search by hand: `name`, `name_FROM` and `name_STEPS`.
+fn run_all(name: &str, starts: &[World], seeds: u64, steps: u64) -> BTreeMap<&'static str, usize> {
     let mut done = BTreeMap::<&str, usize>::new();
-    // A longer search by hand sets more of them.
     let set = |name: &str, usual| std::env::var(name).map_or(usual, |n| n.parse::<u64>().unwrap());
-    let first = set("RETURN_ORDERS_FROM", 0);
-    let (seeds, steps) = (set("RETURN_ORDERS", 96), set("RETURN_ORDERS_STEPS", 14));
-    let starts = World::starts();
+    let first = set(&format!("{name}_FROM"), 0);
+    let (seeds, steps) = (set(name, seeds), set(&format!("{name}_STEPS"), steps));
     let seeds: Vec<u64> = (first..first + seeds).collect();
     // Each order stands alone, so they run side by side.
     std::thread::scope(|scope| {
         let parts: Vec<_> = (0..4)
             .map(|part| {
                 let own = seeds.iter().skip(part).step_by(4);
-                let starts = &starts;
                 scope.spawn(move || {
                     let mut done = BTreeMap::new();
                     for seed in own {
@@ -1773,6 +1983,12 @@ fn no_order_of_commands_strands_a_person_or_revives_a_sign_in() {
         }
     });
     println!("{done:#?}");
+    done
+}
+
+#[test]
+fn no_order_of_commands_strands_a_person_or_revives_a_sign_in() {
+    let done = run_all("RETURN_ORDERS", &World::starts(), 140, 14);
     // The orders reach what they are for.
     for what in [
         "merge",

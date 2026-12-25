@@ -252,7 +252,7 @@ step readiness "ready $(( ready_epoch - started_epoch ))s after rehearsal start"
 if [[ -n $removals_file ]]; then
     settled=$(docker logs "$app" 2>&1 | grep -F '"event":"startup-removals-settled"' | tail -n 1) \
         || fail_step removals "the process did not report the removals list"
-    step removals "$(jq -c '{listed, departures_applied, erasures_applied, not_present, other_content, appended, splits_pending}' <<<"$settled")"
+    step removals "$(jq -c '{listed, departures_applied, links_applied, erasures_applied, not_present, other_content, appended, splits_pending}' <<<"$settled")"
     # Applying removals writes to the database; the restart below must then change nothing more.
     expected_counts=$(row_counts)
 fi

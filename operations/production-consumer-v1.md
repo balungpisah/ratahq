@@ -908,11 +908,18 @@ one replacement again. Ask the person to sign in and register a new passkey.
 A backup is older than what happened after it. Without more, a restore brings back a person who
 left after the backup was taken, and the content of a record that was erased after it. The
 removals list prevents this. It is one file, kept apart from the database backups, with every
-departure and every erasure. At each start, before the service answers anybody, it applies what
-the database lacks. `seed` and the offline commands that write do the same before they write.
-Without a list the service does not start.
+departure, every erasure and every account a person linked. At each start, before the service
+answers anybody, it applies what the database lacks. `seed` and the offline commands that write do
+the same before they write. Without a list the service does not start.
 
-The file format is `ratahq-removals-list/6`. Each leave has its own identifier.
+The file format is `ratahq-removals-list/7`. A copy from before a person linked an account still
+has the application's own sign-in to it. The start ends that sign-in again, with its sessions,
+recovery codes and open invitation, before anybody can use it. It does not repeat the link: the
+person links the account anew. A start first ends what the listed splits ended and then applies the
+links, because a merged person can link no account again before the split. It checks the rows by the
+rules of a start before each commit, so it never leaves a database that the next start refuses.
+
+Each leave has its own identifier.
 The opening and closure share it. A split records the identifiers it cancelled
 in the same authenticated entry. On restore a closure takes precedence, a
 cancelled opening stays cancelled and a later departure has a new identifier.
@@ -991,9 +998,9 @@ write and that is not part of the database or its backups. Then:
 | Situation | What happens |
 | --- | --- |
 | First start with an empty database | The list is created. |
-| Start with an existing database, and the file is missing | The start is refused. Put back the newest copy. Only if there never was a list, run `ratahq-api removals init`: it creates one from the departures and erasures the database holds. |
-| Normal start | Both sides are compared. The log event `startup-removals-settled` gives the counts: `listed`, `splits_pending`, `departures_applied`, `erasures_applied`, `not_present`, `other_content`, `appended`. |
-| A person leaves or closes the departure, a merge is split, or a record is erased | The entry is on disk before the request is answered. If it cannot be written, the request fails and the process stops. The database already holds the removal, and the next start adds it to the list or is refused. |
+| Start with an existing database, and the file is missing | The start is refused. Put back the newest copy. Only if there never was a list, run `ratahq-api removals init`: it creates one from the departures, erasures and linked accounts the database holds. |
+| Normal start | Both sides are compared. The log event `startup-removals-settled` gives the counts: `listed`, `splits_pending`, `departures_applied`, `links_applied`, `erasures_applied`, `not_present`, `other_content`, `appended`. |
+| A person leaves or closes the departure, links an account, a merge is split, or a record is erased | The entry is on disk before the request is answered. If it cannot be written, the request fails and the process stops. The database already holds the change, and the next start adds it to the list or is refused. |
 | A changed, missing, reordered or foreign line | The start is refused. |
 | The database holds a listed membership id for another person | The start is refused, and the message gives the line. The database went on with an older copy of the list, or without one. Use the list this database ran with, or restore the backup again and start it with the newest list. |
 | `removals_file` is not set | The start is refused. Only a development setup without real people may set `"development_without_removals_list": true` instead; every start then logs the warning `startup-removals-disabled-for-development`, and a restore can undo a removal. |
@@ -1012,7 +1019,8 @@ reason its author wrote.
 
 What the list does not do:
 
-- It covers departures and erasures, nothing else.
+- It covers departures, erasures and linked accounts, nothing else. Of a linked account it repeats
+  only that the application's own sign-in ended, not who linked it.
 - A removal of a membership or record that the restored database does not hold is counted as
   `not_present`; there is nothing to apply. A departure is looked up under every id and subject the
   membership had, so a backup from before a claim or a merge is covered.

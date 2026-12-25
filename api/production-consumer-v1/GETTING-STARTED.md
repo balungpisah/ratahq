@@ -254,6 +254,9 @@ Lifecycle routes take `Idempotency-Key` and the grant id in the path:
   period_ends_at_unix_seconds}` naming a strict subinterval; purpose and
   recipient cannot change and narrowing never revives an invalidated grant.
 
+Once the person linked the account to RataHQ, only `narrow` and `withdraw` remain for you:
+registering or superseding a grant on it is `403 owner-presentation-needs-person`.
+
 Two invariants to plan around. **Period containment is strict**: a read or
 submission is authorized only when the grant's period fully contains the
 requested interval — a wider request is refused, never clipped, so size the

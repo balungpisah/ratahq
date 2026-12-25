@@ -210,6 +210,14 @@ pub(crate) struct Departure {
     /// person finishes or cancels it from their RataHQ account.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub person_decides: bool,
+    /// When this departure began, when known. Used when a cancelled departure restores passkeys
+    /// so a removal that had already taken effect before the leave stays ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<u64>,
+    /// Passkey sets that this departure itself ended, kept only while the leave is open so
+    /// cancelling it can bring back only the keys that remain valid.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub ended_passkeys: std::collections::BTreeMap<SubjectId, crate::passkey::PasskeySet>,
 }
 
 /// One application membership. Every field the card requires a membership to record and that
@@ -261,6 +269,11 @@ pub struct MembershipRecord {
     /// the membership while it was still that person's. Absent like `claimed_through`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) claimed_after: Option<BTreeSet<ResolutionCaseId>>,
+    /// The person linked this membership, which ended the application's own sign-in for them
+    /// here. It stays set whatever happens to the membership later. A copy from before the link
+    /// has it without `claimed`, once the list of removals is replayed on it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) sign_in_ended_by_link: bool,
 }
 
 /// How and when a person claimed one membership.
@@ -316,6 +329,12 @@ impl MembershipRecord {
     /// Whether a list replay began this departure, even after it was closed.
     pub fn departure_was_replayed(&self) -> bool {
         self.departure_replayed
+    }
+
+    /// Whether its person linked it, or a list replay ended the application's own sign-in here
+    /// as that link did.
+    pub fn sign_in_ended_by_link(&self) -> bool {
+        self.sign_in_ended_by_link
     }
 
     /// Every subject this membership ever had, the present one first.
@@ -497,6 +516,8 @@ pub enum BindingFence {
     Split,
     /// Revoked by the leave of its membership, then ended by the return of the account.
     Return,
+    /// Revoked by the leave of its membership, then ended because the person linked it.
+    Link,
 }
 
 impl BindingFence {
@@ -506,6 +527,7 @@ impl BindingFence {
             Self::Departure => "departure-fence",
             Self::Split => "split-ended-departure-sign-in",
             Self::Return => "return-ended-departure-sign-in",
+            Self::Link => "link-ended-departure-sign-in",
         }
     }
 }
@@ -545,6 +567,11 @@ pub struct BindingRecord {
     /// decided, as in a merge, a split or an overruling return, names nobody.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub(crate) taken_by: BTreeSet<ActorRef>,
+    /// Quarantined only because somebody else linked an account in this application and a merge
+    /// joined the two people. The split that ends this gives the sign-in back; any decision
+    /// about it since, or a compromise, takes that away.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) left_out_by_link: bool,
 }
 
 /// Crate-private deserialization mirror of [`BindingRecord`] for store rehydration only. The
@@ -571,6 +598,8 @@ pub(crate) struct StoredBindingRecord {
     sign_in_route: Option<SignInRoute>,
     #[serde(default)]
     taken_by: BTreeSet<ActorRef>,
+    #[serde(default)]
+    left_out_by_link: bool,
 }
 
 impl StoredBindingRecord {
@@ -590,6 +619,7 @@ impl StoredBindingRecord {
             added_through: self.added_through,
             sign_in_route: self.sign_in_route,
             taken_by: self.taken_by,
+            left_out_by_link: self.left_out_by_link,
         }
     }
 }

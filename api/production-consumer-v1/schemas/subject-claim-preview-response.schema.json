@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ratahq:production-consumer-v1:subject-claim-preview-response",
+  "description": "What the person is asked to agree to before linking an account.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "application",
+    "recovery_codes_saved",
+    "expires_at_unix_seconds"
+  ],
+  "properties": {
+    "application": {
+      "$ref": "urn:ratahq:production-consumer-v1:common#/$defs/identifier",
+      "description": "The application whose account is linked. Its own sign-in stops working for this account."
+    },
+    "recovery_codes_saved": {
+      "type": "boolean",
+      "description": "Whether the person has saved the recovery codes that linking needs."
+    },
+    "expires_at_unix_seconds": {
+      "$ref": "urn:ratahq:production-consumer-v1:common#/$defs/unixSeconds"
+    }
+  }
+}

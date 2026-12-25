@@ -3,8 +3,8 @@
 //! and public key stay in the identity register.
 
 use ratahq_identity::{
-    NEW_PASSKEY_WAIT_SECONDS, PasskeyRecord, PasskeyRefusal, StepUpAction, SubjectCapability,
-    SubjectSessionAnchor,
+    BindingId, NEW_PASSKEY_WAIT_SECONDS, PasskeyRecord, PasskeyRefusal, PasskeySplitNotice,
+    StepUpAction, SubjectCapability, SubjectSessionAnchor,
 };
 use ratahq_passkey::NewPasskey;
 use serde::{Deserialize, Serialize};
@@ -58,9 +58,24 @@ pub struct SubjectPasskeyView {
     pub synced: bool,
     /// From when it may ask for a removal or cancel one.
     pub manages_from_unix_seconds: u64,
+    /// When a requested removal was first requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removal_requested_at_unix_seconds: Option<u64>,
     /// When a requested removal takes effect.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub removal_effective_at_unix_seconds: Option<u64>,
+    /// Present while a removal is pending: whether this sign-in has already requested it
+    /// (`true` or `false` only; never names who asked).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removal_requested_by_this_sign_in: Option<bool>,
+    /// True while this key's removal is held back because every other usable passkey is also being
+    /// removed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub removal_held_back: bool,
+    /// Present after a split changed this key's state (`restored`, `removal-dropped`, or
+    /// `removal-reinstated`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split_notice: Option<PasskeySplitNotice>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -75,6 +90,7 @@ impl SubjectPasskeysView {
     pub(crate) fn new(
         passkeys: Vec<(u64, &PasskeyRecord)>,
         replacement_after_recovery: bool,
+        current_binding: Option<&BindingId>,
     ) -> Self {
         Self {
             replacement_after_recovery,
@@ -89,9 +105,16 @@ impl SubjectPasskeysView {
                     manages_from_unix_seconds: passkey
                         .added_at
                         .saturating_add(NEW_PASSKEY_WAIT_SECONDS),
+                    removal_requested_at_unix_seconds: passkey
+                        .removal
+                        .map(|removal| removal.requested_at),
                     removal_effective_at_unix_seconds: passkey
                         .removal
                         .map(|removal| removal.effective_at),
+                    removal_requested_by_this_sign_in: passkey
+                        .removal_requested_by(current_binding),
+                    removal_held_back: passkey.removal_held_back,
+                    split_notice: passkey.split_notice,
                 })
                 .collect(),
         }
@@ -110,6 +133,9 @@ macro_rules! passkey_result {
             pub membership_handle: String,
             pub passkey: String,
             pub state: String,
+            /// Only for a requested removal: since when the removal has been waiting.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub removal_requested_at_unix_seconds: Option<u64>,
             /// Only for a requested removal.
             #[serde(default, skip_serializing_if = "Option::is_none")]
             pub removal_effective_at_unix_seconds: Option<u64>,
@@ -204,6 +230,7 @@ impl RataHqService {
             membership_handle,
             passkey: passkey_ref(ordinal),
             state: SubjectPasskeyAddedResult::STATE.to_owned(),
+            removal_requested_at_unix_seconds: None,
             removal_effective_at_unix_seconds: None,
         };
         store_view(self, intent, now, now, result)
@@ -229,6 +256,7 @@ impl RataHqService {
             membership_handle,
             passkey: passkey_ref(ordinal),
             state: SubjectPasskeyRemovalRequestedResult::STATE.to_owned(),
+            removal_requested_at_unix_seconds: Some(removal.requested_at),
             removal_effective_at_unix_seconds: Some(removal.effective_at),
         };
         store_view(self, intent, now, now, result)
@@ -253,6 +281,7 @@ impl RataHqService {
             membership_handle,
             passkey: passkey_ref(ordinal),
             state: SubjectPasskeyRemovalCancelledResult::STATE.to_owned(),
+            removal_requested_at_unix_seconds: None,
             removal_effective_at_unix_seconds: None,
         };
         store_view(self, intent, now, now, result)

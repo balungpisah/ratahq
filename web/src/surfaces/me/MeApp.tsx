@@ -32,6 +32,7 @@ import {
   type PasskeysPanelProps,
   addPasskey,
   confirmWithPasskey,
+  formatPasskeyTime,
   validName,
 } from "./passkeys";
 
@@ -80,6 +81,13 @@ interface SubjectGrant {
   period_ends_at_unix_seconds: number;
 }
 
+/** What a claim link would link, as the service told the person before they agree. */
+interface ClaimLink {
+  token: string;
+  application: string;
+  recovery_codes_saved: boolean;
+}
+
 interface SubjectBinding {
   binding_ref: string;
   issuer: string;
@@ -93,6 +101,9 @@ const DEVICE_OUTCOMES: Record<DeviceEnd, string> = {
   unsupported: "This browser cannot use passkeys. Nothing was changed.",
 };
 
+const ALREADY_HELD =
+  "You already have an account in that application, and RataHQ keeps one for each. Nothing was changed.";
+
 const URL_OUTCOMES: Record<string, Record<string, string>> = {
   signin: {
     ok: "Signed in.",
@@ -101,7 +112,8 @@ const URL_OUTCOMES: Record<string, Record<string, string>> = {
   },
   stepup: {
     leave: "Confirmed. You can now leave (for five minutes).",
-    link: "Confirmed. Now sign in with the account you want to link.",
+    link: "Confirmed. You can now add a sign-in (for five minutes).",
+    "link-account": "Confirmed. You can now link this account (for five minutes).",
     unlink: "Confirmed. You can now remove a sign-in method (for five minutes).",
     "recovery-codes": "Confirmed. You can now create recovery codes (for five minutes).",
     "add-passkey": "Confirmed. Name the new passkey and create it (for five minutes).",
@@ -197,6 +209,9 @@ export function MeApp() {
 
   // Claim link form
   const [claimToken, setClaimToken] = useState("");
+  const [claimLink, setClaimLink] = useState<ClaimLink | null>(null);
+  // The token of the account the person confirmed linking: the confirmation counts for no other.
+  const [confirmedToken, setConfirmedToken] = useState<string | null>(null);
 
   // Grant creation form
   const [grantId, setGrantId] = useState("");
@@ -318,12 +333,13 @@ export function MeApp() {
       say(DEVICE_OUTCOMES[end.ended], "warn");
       return false;
     }
-    if (!end.response.ok) say(formatProblemSummary(end.response), "danger");
+    if (end.response.problem?.code === "subject-account-already-held") say(ALREADY_HELD, "warn");
+    else if (!end.response.ok) say(formatProblemSummary(end.response), "danger");
     return end.response.ok;
   };
 
   /** Confirm it is the person: with a passkey once the account has one, else by signing in. */
-  const confirm = async (action: string) => {
+  const confirm = async (action: string, link?: ClaimLink) => {
     if (!session) return;
     if (passkeysUnread) {
       say("Your passkeys could not be read. Reload the page and try again.", "warn");
@@ -333,15 +349,25 @@ export function MeApp() {
       await confirmBySignIn(action);
       return;
     }
-    if (await finishCeremony(await confirmWithPasskey(action, session.csrf_token))) {
+    const confirmed = await confirmWithPasskey(action, session.csrf_token, link?.token);
+    if (await finishCeremony(confirmed)) {
+      setConfirmedToken(link?.token ?? null);
       say(URL_OUTCOMES.stepup[action], "ok");
     }
   };
 
   const handleAddPasskey = async (name: string): Promise<boolean> => {
     if (!session) return false;
+    const heldBack = passkeys?.find((p) => p.removal_held_back);
     const added = await finishCeremony(await addPasskey(name, session.csrf_token));
-    if (added) say(`Passkey ${name} was added.`, "ok");
+    if (added) {
+      say(
+        heldBack
+          ? `Passkey ${name} was added. The held-back removal of ${thePasskey(heldBack)} now waits 72 hours; until then you can keep it.`
+          : `Passkey ${name} was added.`,
+        "ok",
+      );
+    }
     return added;
   };
 
@@ -362,6 +388,8 @@ export function MeApp() {
         say("Please confirm it is you again first (step-up required).", "warn");
       } else if (code === "subject-confirmation-required") {
         say("What this does has changed. Review it and confirm again.", "warn");
+      } else if (code === "subject-account-already-held") {
+        say(ALREADY_HELD, "warn");
       } else if (code === "subject-session-class-insufficient") {
         say("This session cannot perform that action.", "danger");
       } else {
@@ -419,7 +447,11 @@ export function MeApp() {
   };
 
   /** A protected action is confirmed first, the way [`confirm`] does it, and does nothing else. */
-  const stepUpRequest = (action: string, before: string): PreparedRequest | UnpreparedRequest => {
+  const stepUpRequest = (
+    action: string,
+    before: string,
+    link?: ClaimLink,
+  ): PreparedRequest | UnpreparedRequest => {
     if (passkeysUnread) {
       return cannotSend("Your passkeys could not be read. Reload the page and try again.");
     }
@@ -427,8 +459,8 @@ export function MeApp() {
       return {
         summary: `Asks for your passkey first; it does not yet ${before}`,
         path: "/api/v1/subject/passkeys/confirmation/start",
-        body: { action },
-        send: () => confirm(action),
+        body: link ? { action, claim_token: link.token } : { action },
+        send: () => confirm(action, link),
       };
     }
     return signInRequest(action, before);
@@ -436,12 +468,15 @@ export function MeApp() {
 
   // Two passkeys may have one name, so the question also says the id.
   const thePasskey = ({ passkey, name }: SubjectPasskey) => `passkey ${passkey}, ${named(name)}`;
+  const heldBackPasskey = passkeys?.find((p) => p.removal_held_back);
   const passkeyRequests: PasskeysPanelProps["requests"] = {
     addAnother: () => stepUpRequest("add-passkey", "add a passkey"),
     create: (name, onAdded) => () =>
       validName(name)
         ? {
-            summary: `Makes passkey ${named(name)} on this device and adds it to this account`,
+            summary: heldBackPasskey
+              ? `Makes passkey ${named(name)} on this device and adds it to this account. This also starts the held-back 72-hour removal of ${thePasskey(heldBackPasskey)}.`
+              : `Makes passkey ${named(name)} on this device and adds it to this account`,
             path: "/api/v1/subject/passkeys",
             body: { ceremony: MADE_WHEN_SENT, name, credential: MADE_WHEN_SENT },
             send: async () => {
@@ -452,41 +487,97 @@ export function MeApp() {
     remove: (passkey) => () =>
       steppedUpFor("remove-passkey")
         ? subjectRequest(
-            `Removes ${thePasskey(passkey)}, in 72 hours; until then you can keep it`,
+            passkey.removal_effective_at_unix_seconds
+              ? `Records your request to remove ${thePasskey(passkey)}, set to be removed on ${formatPasskeyTime(passkey.removal_effective_at_unix_seconds)}; until then you can keep it`
+              : `Removes ${thePasskey(passkey)}, in 72 hours; until then you can keep it`,
             `/api/v1/subject/passkeys/${passkey.passkey}/removal`,
             undefined,
-            () => say("The passkey will be removed in 72 hours. Until then you can keep it.", "ok"),
+            (answer) => {
+              const result = answer.result as
+                | {
+                    removal_effective_at_unix_seconds?: number;
+                    removal_requested_at_unix_seconds?: number;
+                  }
+                | undefined;
+              const effectiveAt = result?.removal_effective_at_unix_seconds;
+              const requestedAt = result?.removal_requested_at_unix_seconds;
+              if (typeof effectiveAt === "number") {
+                const since =
+                  typeof requestedAt === "number"
+                    ? ` (waiting since ${formatPasskeyTime(requestedAt)})`
+                    : "";
+                say(
+                  `The passkey will be removed on ${formatPasskeyTime(effectiveAt)}${since}. Until then you can keep it.`,
+                  "ok",
+                );
+              } else {
+                say("The passkey will be removed in 72 hours. Until then you can keep it.", "ok");
+              }
+            },
           )
         : stepUpRequest("remove-passkey", `remove ${thePasskey(passkey)}`),
     // A passkey cannot save another one: this is confirmed by signing in.
-    keep: (passkey) => () =>
-      steppedUpFor("cancel-passkey-removal")
+    keep: (passkey) => () => {
+      const releasesHeldBack =
+        heldBackPasskey && heldBackPasskey.passkey !== passkey.passkey
+          ? heldBackPasskey
+          : undefined;
+      return steppedUpFor("cancel-passkey-removal")
         ? subjectRequest(
-            `Cancels the removal of ${thePasskey(passkey)}`,
+            releasesHeldBack
+              ? `Cancels the removal of ${thePasskey(passkey)}. This also starts the held-back 72-hour removal of ${thePasskey(releasesHeldBack)}.`
+              : `Cancels the removal of ${thePasskey(passkey)}`,
             `/api/v1/subject/passkeys/${passkey.passkey}/removal/cancel`,
             undefined,
-            () => say("The passkey stays.", "ok"),
+            () =>
+              say(
+                releasesHeldBack
+                  ? `The passkey stays. The held-back removal of ${thePasskey(releasesHeldBack)} now waits 72 hours; until then you can keep it.`
+                  : "The passkey stays.",
+                "ok",
+              ),
           )
-        : signInRequest("cancel-passkey-removal", `cancel the removal of ${thePasskey(passkey)}`),
+        : signInRequest("cancel-passkey-removal", `cancel the removal of ${thePasskey(passkey)}`);
+    },
   };
 
-  const acceptClaimRequest: PrepareRequest = () => {
+  const previewClaimLink = async () => {
     const token = claimToken.trim();
-    if (!token) return cannotSend("Enter a claim token issued by the platform.");
-    const request = subjectRequest(
-      "Links the membership this claim token was issued for to your RataHQ identity",
-      "/api/v1/subject/claims/accept",
-      { claim_token: token },
-      () => say("Membership claimed and linked to your RataHQ identity.", "ok"),
-    );
-    return {
-      ...request,
-      send: () => {
-        setClaimToken("");
-        return request.send();
-      },
-    };
+    if (!token) {
+      say("Enter a claim token issued by the platform.", "warn");
+      return;
+    }
+    const link = await act<Omit<ClaimLink, "token">>("/api/v1/subject/claims/preview", {
+      claim_token: token,
+    });
+    if (link) setClaimLink({ ...link, token });
   };
+
+  /** Only for a link the person has seen: which product it is, and what linking ends. */
+  const acceptClaimRequest =
+    (link: ClaimLink): PrepareRequest =>
+    () => {
+      if (!link.recovery_codes_saved) {
+        return cannotSend("Create your recovery codes first, then check the claim link again.");
+      }
+      if (!passkeysUnread && !passkeys?.length) {
+        return cannotSend("Linking needs a passkey, and this account has none.");
+      }
+      const does = `link your account at ${named(link.application)}`;
+      if (!steppedUpFor("link-account") || confirmedToken !== link.token) {
+        return stepUpRequest("link-account", does, link);
+      }
+      return subjectRequest(
+        `Links your account at ${named(link.application)} to RataHQ: its own sign-in stops working for this account, and its permission to use its facts about you ends`,
+        "/api/v1/subject/claims/accept",
+        { claim_token: link.token },
+        () => {
+          setClaimToken("");
+          setClaimLink(null);
+          say(`Your account at ${link.application} is linked. Sign in through RataHQ.`, "ok");
+        },
+      );
+    };
 
   const createGrantRequest: PrepareRequest = () => {
     if (!steppedUpFor("create-grant")) {
@@ -923,29 +1014,62 @@ export function MeApp() {
 
           <TabsPanel value="memberships" className="stack-md">
             <section className="card stack-sm">
-              <h2 className="card-title">Accept a Platform Claim Link</h2>
+              <h2 className="card-title">Link an Account</h2>
               <p className="card-subtitle">
-                Paste the claim token an application gave you to link that membership to your RataHQ
-                identity. It works until it expires or the membership is claimed.
+                Paste the claim token an application gave you to link your account there to RataHQ.
+                It works until it expires or the account is linked. Checking it changes nothing.
               </p>
               <Field>
                 <FieldLabel>Claim link token</FieldLabel>
                 <Input
                   data-agent-secret=""
                   value={claimToken}
-                  onValueChange={setClaimToken}
+                  onValueChange={(value) => {
+                    setClaimToken(value);
+                    setClaimLink(null);
+                  }}
                   placeholder="Paste claim token"
                 />
               </Field>
               <div>
-                <Button
-                  variant="primary"
-                  disabled={!session}
-                  request={acceptClaimRequest}
-                >
-                  Accept claim link
+                <Button disabled={!session} onPress={() => void previewClaimLink()}>
+                  Check claim link
                 </Button>
               </div>
+              {claimLink ? (
+                <div className="card-subtle stack-sm" role="group" aria-label="What linking does">
+                  <strong>Linking your account at {claimLink.application} to RataHQ:</strong>
+                  <ul>
+                    <li>
+                      {claimLink.application}: its own sign-in stops working for this account, and
+                      so do its recovery codes and invitations.
+                    </li>
+                    <li>
+                      {claimLink.application}: its permission to use its facts about you ends.
+                    </li>
+                    <li>You sign in through RataHQ from then on. This cannot be undone yet.</li>
+                    <li>You cannot see or leave this account from RataHQ yet.</li>
+                    <li>It needs your passkey and saved recovery codes.</li>
+                    {passkeys?.some((passkey) => passkey.removal_effective_at_unix_seconds) ? (
+                      <li>A passkey that is being removed cannot link it. Use another one.</li>
+                    ) : null}
+                  </ul>
+                  {claimLink.recovery_codes_saved ? null : (
+                    <p className="card-subtitle">
+                      You have no recovery codes yet. Create them under Recovery Codes.
+                    </p>
+                  )}
+                  <div>
+                    <Button
+                      variant="primary"
+                      disabled={!session}
+                      request={acceptClaimRequest(claimLink)}
+                    >
+                      Link this account
+                    </Button>
+                  </div>
+                </div>
+              ) : null}
             </section>
 
             <section className="card stack-sm">

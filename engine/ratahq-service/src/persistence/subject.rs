@@ -27,8 +27,8 @@ use crate::{
         OwnerPresentationGrantResult, OwnerPresentationGrantWithdrawResult, PreparedClaimLink,
         RedeemInvitationCommand, RegisterOwnerPresentationGrantCommand, SELF_VIEW_CLAIM_LIMIT,
         SubjectBindingLinkedResult, SubjectBindingUnlinkedResult, SubjectClaimAcceptedResult,
-        SubjectDepartureClosedResult, SubjectGrantsView, SubjectLeftResult, SubjectLoginRoute,
-        SubjectRecordMembership, SubjectRecordView, SubjectRecoveryBegunResult,
+        SubjectClaimPreview, SubjectDepartureClosedResult, SubjectGrantsView, SubjectLeftResult,
+        SubjectLoginRoute, SubjectRecordMembership, SubjectRecordView, SubjectRecoveryBegunResult,
         SubjectRecoveryCodesResult, SubjectRecoveryContestedResult,
         WithdrawOwnerPresentationGrantCommand, binding_not_found, class_insufficient,
         confirmation_required, contribution_scope_key, parse_contribution_key,
@@ -619,6 +619,26 @@ impl<S: Store> ReadAuthority<S> {
         ))
     }
 
+    /// What accepting a claim link for `target` would do, for the signed-in person who holds it.
+    /// Changes nothing. A membership that can no longer be claimed refuses like an unknown link.
+    pub async fn subject_claim_preview(
+        &self,
+        handle: &str,
+        csrf_token: &str,
+        target: &ratahq_identity::domain::MembershipId,
+        now: u64,
+    ) -> Result<SubjectClaimPreview, ServiceError> {
+        self.ensure_not_poisoned()?;
+        let live = self.live_session(handle, Some(csrf_token), now).await?;
+        let identity = self.core.identity();
+        let cap = require_claimant(identity, &live)?;
+        let membership = linkable_account(identity, &cap, target)?;
+        Ok(SubjectClaimPreview {
+            application: membership.application.to_string(),
+            recovery_codes_saved: identity.has_saved_recovery_codes(cap.subject()),
+        })
+    }
+
     /// Authorize a workload to initiate a short-lived claim link for one `Unclaimed`,
     /// `Active` membership in its own application.
     pub fn prepare_membership_claim_link(
@@ -631,6 +651,44 @@ impl<S: Store> ReadAuthority<S> {
         self.core
             .prepare_membership_claim_link(presented_token, handle, now)
     }
+}
+
+/// The account `target`, if the person could link it now, whatever they still have to confirm or
+/// save for it. One that can no longer be linked refuses like an unknown link.
+fn linkable_account<'a>(
+    identity: &'a ratahq_identity::IdentityRegister,
+    cap: &ratahq_identity::SubjectCapability,
+    target: &ratahq_identity::domain::MembershipId,
+) -> Result<&'a ratahq_identity::MembershipRecord, ServiceError> {
+    let account = identity
+        .membership(target)
+        .filter(|account| {
+            account.state == ratahq_identity::MembershipState::Active
+                && identity.membership_claim_state(target)
+                    == Some(ratahq_identity::domain::MembershipClaimState::Unclaimed)
+        })
+        .ok_or_else(subject_refused)?;
+    identity
+        .check_no_account_there(cap.subject(), account)
+        .map_err(subject_action_refusal)?;
+    Ok(account)
+}
+
+/// Only an ordinary session signed in to RataHQ itself links an account.
+fn require_claimant(
+    identity: &ratahq_identity::IdentityRegister,
+    live: &LiveSession,
+) -> Result<ratahq_identity::SubjectCapability, ServiceError> {
+    if live.anchor.class != SubjectSessionClass::Ordinary {
+        return Err(class_insufficient());
+    }
+    let cap = identity
+        .capability_from_anchor(&live.anchor)
+        .map_err(|_| subject_refused())?;
+    if !identity.is_ratahq_core_session(&cap) {
+        return Err(class_insufficient());
+    }
+    Ok(cap)
 }
 
 impl<S: Store> PersistedService<S> {
@@ -1786,7 +1844,9 @@ impl<S: Store> PersistedService<S> {
     /// Execute the person-consented half of the two-sided claim ceremony: accept a verified
     /// workload-initiated claim link from a RataHQ-core OIDC session, re-parenting
     /// `target_membership_id` onto the signed-in human's canonical `SubjectId` without
-    /// changing its `membership_handle`.
+    /// changing its `membership_handle`. It needs a `link` step-up made with a passkey (consumed:
+    /// the session is rotated) and saved recovery codes. The application's own sign-in for that
+    /// membership ends with it.
     pub async fn subject_accept_claim(
         &mut self,
         handle: &str,
@@ -1795,23 +1855,19 @@ impl<S: Store> PersistedService<S> {
         target_membership_id: ratahq_identity::domain::MembershipId,
         ceremony_id: String,
         now: u64,
-    ) -> Result<OperationView<SubjectClaimAcceptedResult>, ServiceError> {
+    ) -> Result<
+        (
+            OperationView<SubjectClaimAcceptedResult>,
+            Option<IssuedSubjectSession>,
+        ),
+        ServiceError,
+    > {
         self.ensure_command_ready()?;
         let live = self
             .read_authority()
             .live_session(handle, Some(csrf_token), now)
             .await?;
-        if live.anchor.class != SubjectSessionClass::Ordinary {
-            return Err(class_insufficient());
-        }
-        let cap = self
-            .service
-            .identity()
-            .capability_from_anchor(&live.anchor)
-            .map_err(|_| subject_refused())?;
-        if !self.service.identity().is_ratahq_core_session(&cap) {
-            return Err(class_insufficient());
-        }
+        require_claimant(self.service.identity(), &live)?;
         let prepared = self.service.core.prepare_subject_membership_action(
             &live.anchor.membership,
             SubjectClaimAcceptedResult::OPERATION_KIND,
@@ -1820,19 +1876,26 @@ impl<S: Store> PersistedService<S> {
             Some(ceremony_id.clone()),
         )?;
         if let Some(original) = self.existing_consumer_operation(&prepared, now).await? {
-            return Ok(original);
+            return Ok((original, None));
         }
-        let anchor = live.anchor.clone();
-        self.run(move |service| {
-            service.subject_accept_claim_operation(
-                prepared,
-                &anchor,
-                &target_membership_id,
-                &ceremony_id,
-                now,
-            )
-        })
-        .await
+        let identity = self.service.identity();
+        identity
+            .stepped_up_capability_from_anchor(&live.anchor, StepUpAction::LinkAccount, now)
+            .and_then(|cap| identity.check_ready_to_link(&cap, &target_membership_id, now))
+            .map_err(subject_action_refusal)?;
+        let answer = self
+            .run_with_step_up(&live.record, &live.anchor, now, |service| {
+                service.subject_accept_claim_operation(
+                    prepared.clone(),
+                    &live.anchor,
+                    &target_membership_id,
+                    &ceremony_id,
+                    now,
+                )
+            })
+            .await?;
+        self.list_link(&target_membership_id).await?;
+        Ok(answer)
     }
 
     /// Redeem a first-binding invitation with the ID token of a completed code exchange

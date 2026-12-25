@@ -10,8 +10,10 @@ use super::*;
 use crate::test_support::{TOKEN_AUDIENCE, exported, signing_key};
 
 const QUARANTINE: u64 = ratahq_identity::recovery::RECOVERY_QUARANTINE_SECONDS;
-const ADJUDICATOR_A: (&str, &str, u8) = ("client-http-adjudicator-a", "adjudicator-a-key", 21);
-const ADJUDICATOR_B: (&str, &str, u8) = ("client-http-adjudicator-b", "adjudicator-b-key", 22);
+pub(super) const ADJUDICATOR_A: (&str, &str, u8) =
+    ("client-http-adjudicator-a", "adjudicator-a-key", 21);
+pub(super) const ADJUDICATOR_B: (&str, &str, u8) =
+    ("client-http-adjudicator-b", "adjudicator-b-key", 22);
 
 fn adjudicator_authority(
     (client, key, seed): (&str, &str, u8),
@@ -45,14 +47,14 @@ fn adjudicator_authority(
             mandate_epoch: 1,
             grant_epoch: 1,
             policy_root_epoch: 1,
-            // Outlives the 72 h quarantine these tests sit out.
-            expires_at: at + QUARANTINE + 86_400,
+            // Outlives multi-day quarantine and passkey removal windows.
+            expires_at: at + 30 * 86_400,
         },
     }
 }
 
 /// Install two independent adjudicators.
-async fn install_adjudicators(world: &World) {
+pub(super) async fn install_adjudicators(world: &World) {
     let at = world.clock.load(Ordering::SeqCst);
     world
         .service
@@ -68,7 +70,10 @@ async fn install_adjudicators(world: &World) {
         .unwrap();
 }
 
-async fn adjudicator_token(world: &World, (client, key, seed): (&str, &str, u8)) -> String {
+pub(super) async fn adjudicator_token(
+    world: &World,
+    (client, key, seed): (&str, &str, u8),
+) -> String {
     let at = world.clock.load(Ordering::SeqCst);
     let body = json!({
         "client_id": client,

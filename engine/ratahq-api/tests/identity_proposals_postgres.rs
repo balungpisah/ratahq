@@ -563,24 +563,40 @@ async fn file_merge(app: &Router, adjudicator: &str, label: &str) -> String {
         .to_owned()
 }
 
+fn schema_name_at(nanos: u128) -> String {
+    static SCHEMA_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let counter = SCHEMA_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let schema = format!(
+        "ratahq_proposals_{}_{}_{}",
+        std::process::id(),
+        nanos,
+        counter
+    );
+    assert!(
+        schema
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+    );
+    schema
+}
+
+#[test]
+fn schema_names_stay_unique_at_the_same_clock_tick() {
+    let fixed_nanos = 1_798_167_032_486_778_729;
+    assert_ne!(schema_name_at(fixed_nanos), schema_name_at(fixed_nanos));
+}
+
 async fn postgres_store() -> (ratahq_store_postgres::PostgresStore, sqlx::PgPool, String) {
     use std::str::FromStr as _;
     let url = std::env::var("RATAHQ_TEST_DATABASE_URL").expect(
         "RATAHQ_TEST_DATABASE_URL is required for identity proposal PostgreSQL evidence; it never skips",
     );
     let admin = sqlx::PgPool::connect(&url).await.unwrap();
-    let schema = format!(
-        "ratahq_proposals_{}_{}",
-        std::process::id(),
+    let schema = schema_name_at(
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
-            .as_nanos()
-    );
-    assert!(
-        schema
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+            .as_nanos(),
     );
     sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA \"{schema}\"")))
         .execute(&admin)

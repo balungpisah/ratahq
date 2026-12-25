@@ -21,7 +21,8 @@ impl IdentityRegister {
     ///
     /// The membership takes bindings and is not suspended, its person is in control, nobody
     /// ever signed in to its account (whoever held it then, and whatever became of that sign-in
-    /// or of a merge), and its person did not lose every sign-in to what they hold.
+    /// or of a merge), its person did not lose every sign-in to what they hold, and they did not
+    /// link an account in this application.
     pub fn awaits_first_sign_in(&self, membership: &MembershipRecord) -> bool {
         if !membership.state.admits_attach_or_restore_binding()
             || membership.state == MembershipState::Suspended
@@ -29,6 +30,7 @@ impl IdentityRegister {
                 .persons
                 .get(&membership.subject)
                 .is_some_and(|person| person.control.is_current())
+            || self.product_sign_in_ended(&membership.subject, &membership.application)
         {
             return false;
         }
@@ -126,6 +128,15 @@ impl IdentityRegister {
         &'a self,
         memberships: Vec<&'a MembershipId>,
     ) -> BTreeSet<&'a MembershipId> {
+        self.carried_memberships_by(memberships, |_| true)
+    }
+
+    /// As [`Self::carried_memberships`], by the merges for which `counts` holds.
+    pub(super) fn carried_memberships_by<'a>(
+        &'a self,
+        memberships: Vec<&'a MembershipId>,
+        counts: impl Fn(&MergeRecord) -> bool,
+    ) -> BTreeSet<&'a MembershipId> {
         let mut seen = BTreeSet::new();
         let mut open = memberships;
         while let Some(id) = open.pop() {
@@ -136,7 +147,7 @@ impl IdentityRegister {
                 self.indexes
                     .merges_of(id)
                     .filter_map(|case| self.merges.get(case))
-                    .filter(|merge| merge.split_repaired_by.is_none())
+                    .filter(|merge| merge.split_repaired_by.is_none() && counts(merge))
                     .flat_map(|merge| &merge.memberships)
                     .filter(|merged| indexes::merge_target(&merged.outcome) == Some(id))
                     .map(|merged| &merged.origin_membership),
@@ -941,6 +952,7 @@ mod tests {
             let cap = h
                 .login_session_capability(core_login(&h, APP_B, "sub-dana"), tokens::NOW)
                 .unwrap();
+            let cap = confirmed_to_link(&mut h, cap);
             h.claim_unclaimed_membership(&cap, &declared, "ceremony-001", tokens::NOW)
                 .unwrap();
             let (again, _) = h.join_existing(&holder, app, "user-again").unwrap();

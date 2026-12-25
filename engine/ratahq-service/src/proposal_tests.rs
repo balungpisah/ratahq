@@ -9,13 +9,16 @@ use super::*;
 use crate::{
     client_auth::{ClientAuthError, RegisteredWorkloadClient, WorkloadGrant},
     consumer::{
-        ADJUDICATION_SCOPE, DecideProposalCommand, InitialAdjudicationAuthority,
-        OpenResolutionCaseCommand, ProposalDecision, ProposeMergeCommand, ProposeSplitCommand,
+        ADJUDICATION_SCOPE, DecideProposalCommand, IdentityProposalView,
+        InitialAdjudicationAuthority, OpenResolutionCaseCommand, ProposalDecision,
+        ProposeMergeCommand, ProposeSplitCommand,
     },
     persistence::PersistedService,
     test_fixtures::*,
 };
-use ratahq_identity::{DuplicateRiskDecision, IdentityEventKind, SplitAssignment};
+use ratahq_identity::{
+    BindingId, DuplicateRiskDecision, IdentityEventKind, MembershipId, SplitAssignment,
+};
 use ratahq_store::InMemoryStore;
 
 const FIRST: (&str, &str, u8) = (
@@ -179,13 +182,22 @@ async fn open_bobs_case_as<S: ratahq_store::Store>(
     first: &str,
     case: &str,
 ) {
+    open_case_for(service, first, "bob", case).await;
+}
+
+async fn open_case_for<S: ratahq_store::Store>(
+    service: &mut PersistedService<S>,
+    first: &str,
+    who: &str,
+    case: &str,
+) {
     service
         .open_identity_resolution_case(
             first,
             OpenResolutionCaseCommand {
                 idempotency_key: key(&format!("open-{case}")),
                 created_at_unix_seconds: NOW,
-                subject: "bob".to_owned(),
+                subject: who.to_owned(),
                 case: case.to_owned(),
                 decision: DuplicateRiskDecision::SuspectedDuplicate,
                 reason_class: "duplicate-signal".to_owned(),
@@ -1137,6 +1149,144 @@ async fn a_frozen_person_cannot_be_proposed_for_merge() {
     }
 }
 
+/// Somebody who was merged away takes part in no other merge, whether that merge is filed after or
+/// was filed before. The adjudicators read who stands for them now, and the service starts again.
+#[tokio::test]
+async fn somebody_merged_away_takes_part_in_no_other_merge() {
+    let store = InMemoryStore::new();
+    let mut service = two_adjudicators(store.clone()).await;
+    let first = token(&mut service, FIRST).await;
+    let second = token(&mut service, SECOND).await;
+    signed_up_ready(&mut service, &first).await;
+    let (account, _) = service
+        .commit(|owner| {
+            let there = declare_there(owner, &somebody_else(), INVITED)?;
+            claim(owner, "sub-alice", DECLARED[0], NOW)?;
+            Ok(there)
+        })
+        .await
+        .unwrap();
+    open_case_for(&mut service, &first, "alice", "case-8m1").await;
+    let alice_into_bob = |label: &str| ProposeMergeCommand {
+        continuing: "bob".to_owned(),
+        duplicate: "alice".to_owned(),
+        case: "case-8m1".to_owned(),
+        ..propose_merge(label)
+    };
+    let filed_before = service
+        .propose_identity_merge(&first, alice_into_bob("alice-early"), NOW)
+        .await
+        .unwrap()
+        .result
+        .0
+        .proposal;
+    let bob_away = ProposeMergeCommand {
+        continuing: somebody_else().to_string(),
+        ..propose_merge("bob-away")
+    };
+    let bob_away = service
+        .propose_identity_merge(&first, bob_away, NOW)
+        .await
+        .unwrap()
+        .result
+        .0
+        .proposal;
+    let approve = |label: &str, id: &str| decide(label, "merge", id, ProposalDecision::Approve);
+    service
+        .approve_identity_proposal(&second, approve("approve-away", &bob_away.proposal_id), NOW)
+        .await
+        .unwrap();
+
+    let named = format!(
+        "subject bob is superseded; {} stands for them now",
+        somebody_else()
+    );
+    let events = service.service().identity().events().len();
+    let approval = service
+        .approve_identity_proposal(
+            &second,
+            approve("approve-early", &filed_before.proposal_id),
+            NOW,
+        )
+        .await
+        .map(|_| ());
+    let filing = service
+        .propose_identity_merge(&first, alice_into_bob("alice-late"), NOW)
+        .await
+        .map(|_| ());
+    for (step, refused) in [("approval", approval), ("filing", filing)] {
+        match refused {
+            Err(ServiceError::ConsumerRefused { code, detail }) => {
+                assert_eq!((code, &detail), ("identity-transition-refused", &named));
+            }
+            other => panic!("{step}: {other:?}"),
+        }
+    }
+    assert_eq!(service.service().identity().events().len(), events);
+    let pending = service
+        .read_authority()
+        .identity_proposal(&second, "merge", &filed_before.proposal_id, NOW)
+        .unwrap();
+    assert_eq!(pending.state, "pending");
+    let account = service.service().identity().membership(&account).unwrap();
+    assert_eq!(account.subject, somebody_else());
+    PersistedService::start(config(), store.detached_copy_for_test())
+        .await
+        .unwrap();
+}
+
+/// A compromise is recorded for whoever stands, not for somebody merged into them: that would stop
+/// no sign-in and block the split.
+#[tokio::test]
+async fn a_compromise_of_somebody_merged_away_is_refused_and_names_who_stands() {
+    let compromise = |who: &str| crate::consumer::CompromisePersonCommand {
+        idempotency_key: key(&format!("compromise-{who}")),
+        created_at_unix_seconds: NOW,
+        subject: who.to_owned(),
+        reason_class: "account-takeover".to_owned(),
+        operator_principal: String::new(),
+    };
+    for split in [true, false] {
+        let mut service = two_adjudicators(InMemoryStore::new()).await;
+        let first = token(&mut service, FIRST).await;
+        let second = token(&mut service, SECOND).await;
+        let moved = signed_up_ready(&mut service, &first).await;
+        let record = merge_moving(&mut service, &first, &second, &moved).await;
+        let events = service.service().identity().events().len();
+        let refused = service
+            .compromise_identity_person(&first, compromise("bob"), NOW)
+            .await
+            .map(|_| ());
+        match refused {
+            Err(ServiceError::ConsumerRefused { code, detail }) => assert_eq!(
+                (code, detail.as_str()),
+                (
+                    "identity-transition-refused",
+                    "subject bob is superseded; alice stands for them now"
+                )
+            ),
+            other => panic!("{other:?}"),
+        }
+        let identity = service.service().identity();
+        assert_eq!(identity.events().len(), events);
+        assert!(signed_in(identity, "sub-bob").is_ok());
+        if split {
+            let id = file_repair(&mut service, &second, &record).await;
+            let approve = decide("approve-split", "split", &id, ProposalDecision::Approve);
+            service
+                .approve_identity_proposal(&first, approve, NOW)
+                .await
+                .unwrap();
+        } else {
+            service
+                .compromise_identity_person(&first, compromise("alice"), NOW)
+                .await
+                .unwrap();
+            assert!(signed_in(service.service().identity(), "sub-bob").is_err());
+        }
+    }
+}
+
 /// A split is frozen the same way, at propose time and at approval.
 #[tokio::test]
 async fn a_frozen_person_refuses_a_split_at_proposal_and_at_approval() {
@@ -2051,6 +2201,9 @@ async fn claim_replacement(
             let cap = owner
                 .identity()
                 .login_session_capability(verify(owner)?, after_recovery)?;
+            let cap = owner
+                .touch_identity()
+                .test_confirmed_to_link(cap, after_recovery)?;
             owner.subject_claim_membership(&cap, replacement, "ceremony-001", after_recovery)?;
             Ok(())
         })
@@ -2931,9 +3084,18 @@ fn login(identity: &IdentityRegister, sub: &str) -> ratahq_identity::VerifiedPro
     } else {
         LOGIN_ROUTE
     };
+    login_at(identity, &consumer_application(), route, sub)
+}
+
+fn login_at(
+    identity: &IdentityRegister,
+    application: &ratahq_identity::domain::ApplicationId,
+    route: &str,
+    sub: &str,
+) -> ratahq_identity::VerifiedProviderLogin {
     identity
         .verify_provider_login(
-            &consumer_application(),
+            application,
             &ratahq_identity::domain::ProviderRouteId::new(route).unwrap(),
             &id_token(sub),
             &ratahq_identity::LoginExpectation {
@@ -3128,6 +3290,7 @@ fn claim(
     now: u64,
 ) -> Result<ratahq_identity::domain::MembershipId, ServiceError> {
     let cap = signed_in(owner.identity(), sub)?;
+    let cap = owner.touch_identity().test_confirmed_to_link(cap, now)?;
     let index = DECLARED
         .iter()
         .position(|declared| *declared == application)
@@ -5297,4 +5460,474 @@ async fn a_chain_undone_keeps_the_last_persons_own_leave() {
     for forwards in [true, false] {
         undo_a_chain("sub-dave", forwards, &[]).await;
     }
+}
+
+/// Declares the account of `who` in the first declared application, which gets its own sign-in,
+/// and lets `sub` in to it by an invitation. Returns the account and the sign-in.
+fn declare_there(
+    owner: &mut RataHqService,
+    who: &SubjectId,
+    sub: &str,
+) -> Result<(MembershipId, BindingId), ServiceError> {
+    open_route_there(owner)?;
+    enrol_there(owner, who, sub)
+}
+
+/// The first declared application gets its own sign-in.
+fn open_route_there(owner: &mut RataHqService) -> Result<(), ServiceError> {
+    let tenant = ratahq_identity::domain::TenantId::new("tenant-management").unwrap();
+    let administrator = owner
+        .bootstrap
+        .grant(IdentityActorRole::TenantAdministrator, test_actor())?;
+    let mut route = login_route(INVITED_ROUTE);
+    route.application = ratahq_identity::domain::ApplicationId::new(DECLARED[0]).unwrap();
+    owner
+        .touch_identity()
+        .register_provider_route(&administrator, &tenant, route)?;
+    Ok(())
+}
+
+/// As [`declare_there`], where the application has its own sign-in already.
+fn enrol_there(
+    owner: &mut RataHqService,
+    who: &SubjectId,
+    sub: &str,
+) -> Result<(MembershipId, BindingId), ServiceError> {
+    let tenant = ratahq_identity::domain::TenantId::new("tenant-management").unwrap();
+    let application = ratahq_identity::domain::ApplicationId::new(DECLARED[0]).unwrap();
+    let enrolment = owner.bootstrap.grant_enrolment(
+        tenant.clone(),
+        application.clone(),
+        test_actor(),
+        ratahq_identity::EnrolmentOrigin::Workload,
+    );
+    let identity = owner.touch_identity();
+    let account = identity
+        .enrol_application_account(
+            &enrolment,
+            ratahq_identity::domain::ApplicationUserId::new(sub).unwrap(),
+            who.clone(),
+            ratahq_identity::domain::ParticipationEpochId::new(format!("epoch-{sub}")).unwrap(),
+        )?
+        .membership
+        .unwrap();
+    let login = login_at(identity, &application, INVITED_ROUTE, sub);
+    let sign_in = identity.test_let_in_by_invitation(&account, login)?;
+    Ok((account, sign_in))
+}
+
+fn somebody_else() -> SubjectId {
+    SubjectId::new("enr-1123456789abcdef0123456789abcdef").unwrap()
+}
+
+/// `duplicate`, with the case `case`, is merged into [`somebody_else`] and the merge is split again. The split is filed
+/// and approved; both answers are returned, and `between` runs right before.
+async fn merge_and_split<S: ratahq_store::Store>(
+    service: &mut PersistedService<S>,
+    (duplicate, case): (&str, &str),
+    left_out: &BTreeSet<BindingId>,
+    between: impl FnOnce(),
+) -> [IdentityProposalView; 2] {
+    let first = token(service, FIRST).await;
+    let second = token(service, SECOND).await;
+    let merge = ProposeMergeCommand {
+        continuing: somebody_else().to_string(),
+        duplicate: duplicate.to_owned(),
+        case: case.to_owned(),
+        ..propose_merge("merge-other")
+    };
+    let filed = service
+        .propose_identity_merge(&first, merge, NOW)
+        .await
+        .unwrap()
+        .result
+        .0
+        .proposal;
+    assert_eq!(&filed.sign_ins_left_out, left_out);
+    let approve = decide(
+        "approve-other",
+        "merge",
+        &filed.proposal_id,
+        ProposalDecision::Approve,
+    );
+    let record = service
+        .approve_identity_proposal(&second, approve, NOW)
+        .await
+        .unwrap()
+        .result
+        .0
+        .merge_record
+        .unwrap();
+    // No field of the register's own reaches the answer.
+    let shown = serde_json::to_value(&record).unwrap();
+    for own in ["sign_ins_given_back", "kept_closed_by_link", "left_unclear"] {
+        assert!(shown.get(own).is_none());
+    }
+    between();
+    let split = ProposeSplitCommand {
+        idempotency_key: key("split-other"),
+        created_at_unix_seconds: NOW,
+        case: "case-7s1".to_owned(),
+        merge_case: case.to_owned(),
+        assignments: record
+            .memberships
+            .iter()
+            .map(|merged| {
+                let subject = merged.origin_subject.clone();
+                let assignment = if subject == somebody_else() {
+                    SplitAssignment::RemainsWith { subject }
+                } else {
+                    SplitAssignment::AssignTo { subject }
+                };
+                (merged.origin_membership.to_string(), assignment)
+            })
+            .collect(),
+        reason_class: "erroneous-merge".to_owned(),
+        operator_principal: String::new(),
+    };
+    let filed = service
+        .propose_identity_split(&second, split, NOW)
+        .await
+        .unwrap()
+        .result
+        .0
+        .proposal;
+    let approve = decide(
+        "approve-split-other",
+        "split",
+        &filed.proposal_id,
+        ProposalDecision::Approve,
+    );
+    let approved = service
+        .approve_identity_proposal(&first, approve, NOW)
+        .await
+        .unwrap()
+        .result
+        .0
+        .proposal;
+    [filed, approved]
+}
+
+fn sign_in_state<S: ratahq_store::Store>(
+    service: &PersistedService<S>,
+    sign_in: &BindingId,
+) -> ratahq_identity::BindingState {
+    service.service().identity().binding(sign_in).unwrap().state
+}
+
+/// Alice linked an account and is merged by mistake into somebody who signs in there themselves.
+#[tokio::test]
+async fn a_split_proposal_names_what_a_link_ended_and_what_comes_back() {
+    let mut service = two_adjudicators(InMemoryStore::new()).await;
+    let first = token(&mut service, FIRST).await;
+    signed_up_ready(&mut service, &first).await;
+    let (linked, theirs) = service
+        .commit(|owner| {
+            let (_, theirs) = declare_there(owner, &somebody_else(), INVITED)?;
+            Ok((claim(owner, "sub-alice", DECLARED[0], NOW)?, theirs))
+        })
+        .await
+        .unwrap();
+    open_case_for(&mut service, &first, "alice", "case-7m2").await;
+    let theirs_only = BTreeSet::from([theirs.clone()]);
+    for view in merge_and_split(&mut service, ("alice", "case-7m2"), &theirs_only, || ()).await {
+        assert_eq!(view.sign_ins_given_back, theirs_only);
+        assert_eq!(view.kept_closed_by_link, BTreeSet::from([linked.clone()]));
+    }
+    assert_eq!(
+        sign_in_state(&service, &theirs),
+        ratahq_identity::BindingState::Active
+    );
+}
+
+/// The backup is from between a mistaken merge and its split, and the account that the split gave
+/// back was linked afterwards. In the other order the link would close the sign-in of the person
+/// whom the merge joined by mistake.
+#[tokio::test]
+async fn a_start_repeats_a_split_before_the_link_that_came_after_it() {
+    let directory = std::env::temp_dir().join(format!(
+        "ratahq-split-then-link-{}-{}",
+        std::process::id(),
+        ENTROPY.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir(&directory).unwrap();
+    let list = directory.join("removals.jsonl");
+    let store = InMemoryStore::new();
+    let mut service = two_adjudicators(store.clone()).await;
+    let first = token(&mut service, FIRST).await;
+    signed_up_ready(&mut service, &first).await;
+    let application = ratahq_identity::domain::ApplicationId::new(DECLARED[0]).unwrap();
+    let declared = SubjectId::new(format!("enr-{:032x}", 0)).unwrap();
+    let theirs = service
+        .commit(|owner| Ok(declare_there(owner, &somebody_else(), INVITED)?.1))
+        .await
+        .unwrap();
+    open_case_for(&mut service, &first, declared.as_str(), "case-7m2").await;
+    service.create_removals(&list).unwrap();
+    service.settle_removals(&list).await.unwrap();
+    let mut older = None;
+    merge_and_split(
+        &mut service,
+        (declared.as_str(), "case-7m2"),
+        &BTreeSet::new(),
+        || {
+            older = Some(store.detached_copy_for_test());
+        },
+    )
+    .await;
+    let given_back = service
+        .service()
+        .identity()
+        .pair_reserving_membership(&declared, &application)
+        .unwrap()
+        .membership_id
+        .clone();
+    // The split left the declared person without control, so a review settles it first.
+    service
+        .commit(|owner| {
+            let adjudicator = owner.operator_for_test(IdentityActorRole::IdentityAdjudicator)?;
+            let recorder = owner.bootstrap.grant(
+                IdentityActorRole::IdentityAdjudicator,
+                ratahq_identity::domain::ActorRef::new("reviewer")?,
+            )?;
+            owner
+                .touch_identity()
+                .record_compromise(&recorder, &declared, "control-review")?;
+            let rights = owner.identity().test_subject_capability(
+                &declared,
+                None,
+                ratahq_identity::SubjectSessionClass::RightsRecovery,
+            )?;
+            let later = NOW + ratahq_identity::recovery::RECOVERY_QUARANTINE_SECONDS;
+            let identity = owner.touch_identity();
+            identity.begin_recovery(&rights, &declared, NOW)?;
+            identity.complete_recovery(&adjudicator, &declared, later)?;
+            owner.transition_identity_membership(
+                MANAGEMENT_CLIENT,
+                given_back.as_str(),
+                ratahq_identity::MembershipTransition::Reactivate,
+                "approved",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    service
+        .commit(|owner| {
+            let cap = signed_in(owner.identity(), "sub-alice")?;
+            let cap = owner.touch_identity().test_confirmed_to_link(cap, NOW)?;
+            Ok(owner.subject_claim_membership(&cap, &given_back, "ceremony-001", NOW)?)
+        })
+        .await
+        .unwrap();
+    service.list_link(&given_back).await.unwrap();
+
+    let older = older.unwrap();
+    let mut restored = PersistedService::start(config(), older.clone())
+        .await
+        .unwrap();
+    let settled = restored.settle_removals(&list).await.unwrap();
+    assert_eq!((settled.splits_pending, settled.links_applied), (1, 1));
+    // The next start accepts what this one left, and finds nothing more to do.
+    let mut again = PersistedService::start(config(), older).await.unwrap();
+    let settled = again.settle_removals(&list).await.unwrap();
+    assert_eq!(
+        (
+            settled.splits_pending,
+            settled.links_applied,
+            settled.appended
+        ),
+        (1, 0, 0)
+    );
+    let identity = again.service().identity();
+    assert!(identity.product_sign_in_ended(&declared, &application));
+    assert!(!identity.product_sign_in_ended(&somebody_else(), &application));
+    assert_eq!(
+        sign_in_state(&again, &theirs),
+        ratahq_identity::BindingState::Active
+    );
+    std::fs::remove_dir_all(&directory).unwrap();
+}
+
+/// Two accounts of one application were merged for good, and then the one that stays was linked.
+/// On a backup from in between, the earlier account ends the product for the same person as the
+/// linked one, whose sign-in still works there. Neither the order of the ids nor the number of
+/// links before these two may leave the start with only half of it.
+#[tokio::test]
+async fn a_start_ends_a_linked_account_together_with_what_was_merged_into_it() {
+    for others in [0, 99] {
+        for earlier_first in [true, false] {
+            let directory = std::env::temp_dir().join(format!(
+                "ratahq-merged-then-link-{}-{}",
+                std::process::id(),
+                ENTROPY.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&directory).unwrap();
+            let list = directory.join("removals.jsonl");
+            let store = InMemoryStore::new();
+            let mut service = two_adjudicators(store.clone()).await;
+            let first = token(&mut service, FIRST).await;
+            signed_up_ready(&mut service, &first).await;
+            service.create_removals(&list).unwrap();
+            service.settle_removals(&list).await.unwrap();
+
+            let mut links = service
+                .commit(|owner| {
+                    open_route_there(owner)?;
+                    (0..others)
+                        .map(|index| {
+                            let (who, sub) = (format!("other-{index}"), format!("sub-o-{index}"));
+                            sign_up(owner, &who, &sub)?;
+                            let named =
+                                SubjectId::new(format!("enr-{:032x}", 1000 + index)).unwrap();
+                            Ok((
+                                sub.clone(),
+                                enrol_there(owner, &named, &format!("in-{sub}"))?.0,
+                            ))
+                        })
+                        .collect::<Result<Vec<_>, ServiceError>>()
+                })
+                .await
+                .unwrap();
+            let people = [7, 8].map(|n| SubjectId::new(format!("enr-{n:032x}")).unwrap());
+            let (stays, gone) = if earlier_first { (1, 0) } else { (0, 1) };
+            let (accounts, sign_in) = service
+                .commit(|owner| {
+                    let made = [
+                        enrol_there(owner, &people[0], "sub-first")?,
+                        enrol_there(owner, &people[1], "sub-second")?,
+                    ];
+                    let adjudicator =
+                        owner.operator_for_test(IdentityActorRole::IdentityAdjudicator)?;
+                    let case = ratahq_identity::domain::ResolutionCaseId::new("case-pair").unwrap();
+                    let identity = owner.touch_identity();
+                    identity.open_resolution_case(
+                        &adjudicator,
+                        &people[gone],
+                        case.clone(),
+                        DuplicateRiskDecision::SuspectedDuplicate,
+                        "suspected-duplicate",
+                    )?;
+                    identity.merge_persons_with_id(
+                        &adjudicator,
+                        ratahq_identity::MergeAuthorization {
+                            case,
+                            continuing: people[stays].clone(),
+                            duplicate: people[gone].clone(),
+                            rebind: BTreeSet::new(),
+                        },
+                        [9; 32],
+                        NOW,
+                    )?;
+                    let sign_in = made[stays].1.clone();
+                    Ok((made.map(|(account, _)| account), sign_in))
+                })
+                .await
+                .unwrap();
+            assert!(accounts[0] < accounts[1]);
+            let older = store.detached_copy_for_test();
+            links.push(("sub-alice".to_owned(), accounts[stays].clone()));
+            service
+                .commit(|owner| {
+                    for (sub, account) in &links {
+                        let cap = signed_in(owner.identity(), sub)?;
+                        let cap = owner.touch_identity().test_confirmed_to_link(cap, NOW)?;
+                        owner.subject_claim_membership(&cap, account, "ceremony-001", NOW)?;
+                    }
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            for (_, account) in &links {
+                service.list_link(account).await.unwrap();
+            }
+
+            let case = format!("{others} others, earlier first: {earlier_first}");
+            let mut restored = PersistedService::start(config(), older.clone())
+                .await
+                .unwrap();
+            assert_eq!(
+                sign_in_state(&restored, &sign_in),
+                ratahq_identity::BindingState::Active
+            );
+            let settled = restored
+                .settle_removals(&list)
+                .await
+                .unwrap_or_else(|error| panic!("{case}: {error}"));
+            assert_eq!(settled.links_applied, others + 2, "{case}");
+            // The next start accepts what this one left, and finds nothing more to do.
+            let mut again = PersistedService::start(config(), older).await.unwrap();
+            let settled = again.settle_removals(&list).await.unwrap();
+            assert_eq!((settled.links_applied, settled.appended), (0, 0), "{case}");
+            assert_eq!(
+                sign_in_state(&again, &sign_in),
+                ratahq_identity::BindingState::Revoked,
+                "{case}"
+            );
+            for account in links.iter().map(|(_, account)| account).chain(&accounts) {
+                let row = again.service().identity().membership(account).unwrap();
+                assert!(row.sign_in_ended_by_link(), "{case}: {account:?}");
+            }
+            std::fs::remove_dir_all(&directory).unwrap();
+        }
+    }
+}
+
+/// A database that went on without its list gave the id of the linked account to somebody else.
+/// Applying the entry would end their sign-in, and skipping it could bring an ended one back.
+#[tokio::test]
+async fn a_link_listed_for_another_person_refuses_the_start() {
+    let directory = std::env::temp_dir().join(format!(
+        "ratahq-foreign-link-{}-{}",
+        std::process::id(),
+        ENTROPY.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir(&directory).unwrap();
+    let list = directory.join("removals.jsonl");
+    let store = InMemoryStore::new();
+    let mut service = two_adjudicators(store.clone()).await;
+    let first = token(&mut service, FIRST).await;
+    signed_up_ready(&mut service, &first).await;
+    let older = store.detached_copy_for_test();
+    service.create_removals(&list).unwrap();
+    service.settle_removals(&list).await.unwrap();
+    let (linked, _) = service
+        .commit(|owner| declare_there(owner, &somebody_else(), INVITED))
+        .await
+        .unwrap();
+    service
+        .commit(|owner| {
+            let cap = signed_in(owner.identity(), "sub-alice")?;
+            let cap = owner.touch_identity().test_confirmed_to_link(cap, NOW)?;
+            Ok(owner.subject_claim_membership(&cap, &linked, "ceremony-001", NOW)?)
+        })
+        .await
+        .unwrap();
+    service.list_link(&linked).await.unwrap();
+
+    let mut other = PersistedService::start(config(), older.clone())
+        .await
+        .unwrap();
+    let third = SubjectId::new("enr-2123456789abcdef0123456789abcdef").unwrap();
+    let (reused, theirs) = other
+        .commit(|owner| declare_there(owner, &third, INVITED))
+        .await
+        .unwrap();
+    assert_eq!(reused, linked);
+    let before = other.service().identity().clone();
+    let written = std::fs::read(&list).unwrap();
+    let error = other.settle_removals(&list).await.unwrap_err().to_string();
+    assert!(
+        error.contains("line 2 is the link of a membership whose id this database holds"),
+        "{error}"
+    );
+    assert_eq!(*other.service().identity(), before);
+    assert_eq!(std::fs::read(&list).unwrap(), written);
+    let again = PersistedService::start(config(), older).await.unwrap();
+    assert_eq!(*again.service().identity(), before);
+    assert_eq!(
+        sign_in_state(&again, &theirs),
+        ratahq_identity::BindingState::Active
+    );
+    std::fs::remove_dir_all(&directory).unwrap();
 }

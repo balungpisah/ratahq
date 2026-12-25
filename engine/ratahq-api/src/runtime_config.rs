@@ -730,15 +730,30 @@ mod tests {
 
     use super::*;
 
+    fn temporary_directory_at(label: &str, nonce: u128) -> PathBuf {
+        static DIR_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let counter = DIR_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        env::temp_dir().join(format!(
+            "ratahq-runtime-{label}-{}-{nonce}-{counter}",
+            std::process::id()
+        ))
+    }
+
     fn temporary_directory(label: &str) -> PathBuf {
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        env::temp_dir().join(format!(
-            "ratahq-runtime-{label}-{}-{nonce}",
-            std::process::id()
-        ))
+        temporary_directory_at(label, nonce)
+    }
+
+    #[test]
+    fn temporary_directories_stay_unique_at_the_same_clock_tick() {
+        let fixed_nanos = 1_798_167_032_486_778_729;
+        assert_ne!(
+            temporary_directory_at("same", fixed_nanos),
+            temporary_directory_at("same", fixed_nanos)
+        );
     }
 
     fn initialize(directory: &Path, with_adjudicator: bool) {

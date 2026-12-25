@@ -30,8 +30,11 @@ async fn listed(world: &World, cookie: &str) -> Vec<Value> {
 }
 
 async fn start_confirming(world: &World, cookie: &str, action: &str) -> Answer {
-    let path = format!("{CONFIRMATION}/start");
-    call(world, &path, cookie, Some(json!({ "action": action }))).await
+    start(world, cookie, json!({ "action": action })).await
+}
+
+pub(super) async fn start(world: &World, cookie: &str, body: Value) -> Answer {
+    call(world, &format!("{CONFIRMATION}/start"), cookie, Some(body)).await
 }
 
 /// Confirm `action` with the passkey: the whole answer.
@@ -43,6 +46,15 @@ async fn confirming(
 ) -> Answer {
     let (status, _, begun) = start_confirming(world, cookie, action).await;
     assert_eq!(status, StatusCode::OK, "{begun}");
+    finish(world, cookie, &begun, passkey).await
+}
+
+async fn finish(
+    world: &World,
+    cookie: &str,
+    begun: &Value,
+    passkey: &mut SoftwarePasskey,
+) -> Answer {
     let credential = passkey.get(&begun["options"]);
     call(
         world,
@@ -54,13 +66,32 @@ async fn confirming(
 }
 
 /// The rotated session after a confirmation that worked.
-async fn confirmed(
+pub(super) async fn confirmed(
     world: &World,
     cookie: &str,
     action: &str,
     passkey: &mut SoftwarePasskey,
 ) -> String {
-    let (status, headers, body) = confirming(world, cookie, action, passkey).await;
+    let answer = confirming(world, cookie, action, passkey).await;
+    rotated(world, cookie, action, answer).await
+}
+
+/// The same for linking the account of the claim link `token`.
+pub(super) async fn confirmed_link(
+    world: &World,
+    cookie: &str,
+    token: &Value,
+    passkey: &mut SoftwarePasskey,
+) -> String {
+    let body = json!({"action": "link-account", "claim_token": token});
+    let (status, _, begun) = start(world, cookie, body).await;
+    assert_eq!(status, StatusCode::OK, "{begun}");
+    let answer = finish(world, cookie, &begun, passkey).await;
+    rotated(world, cookie, "link-account", answer).await
+}
+
+async fn rotated(world: &World, cookie: &str, action: &str, answer: Answer) -> String {
+    let (status, headers, body) = answer;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body, json!({ "action": action }));
     let rotated = set_cookie_value(&headers, SESSION).unwrap();
@@ -96,7 +127,7 @@ pub(super) async fn added(
 }
 
 /// A person with one passkey.
-async fn person_with_passkey(world: &World) -> (String, SoftwarePasskey) {
+pub(super) async fn person_with_passkey(world: &World) -> (String, SoftwarePasskey) {
     let cookie = signed_in_to_ratahq(world).await;
     let cookie = step_up(world, &cookie, "add-passkey").await;
     let mut phone = SoftwarePasskey::new(SITE, 1);
@@ -123,7 +154,14 @@ async fn begin_step_up(world: &World, cookie: &str, action: &str) -> (StatusCode
 async fn once_there_is_a_passkey_it_confirms_what_the_account_does() {
     let world = ratahq_world().await;
     let (cookie, mut phone) = person_with_passkey(&world).await;
-    for action in ["leave", "link", "unlink", "recovery-codes", "create-grant"] {
+    for action in [
+        "leave",
+        "link",
+        "link-account",
+        "unlink",
+        "recovery-codes",
+        "create-grant",
+    ] {
         let refused = begin_step_up(&world, &cookie, action).await;
         assert_eq!((refused.0, refused.1["code"].as_str().unwrap()), REFUSED);
     }
@@ -322,12 +360,18 @@ async fn a_removal_takes_effect_after_72_hours_unless_another_method_cancels_it(
     assert_eq!(status, StatusCode::OK, "{asked}");
     assert_eq!(asked["result"]["state"], "removal-requested");
     assert_eq!(
+        asked["result"]["removal_requested_at_unix_seconds"],
+        asked_at
+    );
+    assert_eq!(
         asked["result"]["removal_effective_at_unix_seconds"],
         asked_at + HOURS_72
     );
     let cookie = set_cookie_value(&headers, SESSION).unwrap();
+    let second_view = &listed(&world, &cookie).await[1];
+    assert_eq!(second_view["removal_requested_at_unix_seconds"], asked_at);
     assert_eq!(
-        listed(&world, &cookie).await[1]["removal_effective_at_unix_seconds"],
+        second_view["removal_effective_at_unix_seconds"],
         asked_at + HOURS_72
     );
 
@@ -564,4 +608,405 @@ async fn leaving_erases_the_passkey_row_across_service_restarts() {
     let after = world.store.detached_copy_for_test();
     let (world, _) = served_from(world, after, None).await;
     assert_eq!(passkey_rows(&world).await, 0);
+}
+
+#[tokio::test]
+async fn split_restoring_keys_above_ten_answers_within_published_schema_and_blocks_adds_until_below_ten()
+ {
+    use std::collections::BTreeSet;
+
+    use super::recovery::{ADJUDICATOR_A, ADJUDICATOR_B, adjudicator_token, install_adjudicators};
+
+    let world = ratahq_world().await;
+    install_adjudicators(&world).await;
+    // Dana signs up on RataHQ and adds Phone (passkey-1).
+    let (_, mut phone) = person_with_passkey(&world).await;
+    // Sign up Carol on RataHQ through the core route so Carol has a RataHQ sign-in to rebind.
+    {
+        let at = world.clock.load(Ordering::SeqCst);
+        let nonce = "nonce-carol-core-0001";
+        let part = |value: Value| crate::test_support::base64url(value.to_string().as_bytes());
+        let input = format!(
+            "{}.{}",
+            part(json!({"alg": "EdDSA", "kid": "test-idp-key-1"})),
+            part(json!({
+                "iss": world.idp.issuer(), "aud": CLIENT, "sub": "idp-sub-carol",
+                "iat": at, "exp": at + 300, "auth_time": at, "nonce": nonce,
+            }))
+        );
+        let signature =
+            ed25519_dalek::Signer::sign(&crate::test_support::signing_key(41), input.as_bytes());
+        let id_token = format!(
+            "{input}.{}",
+            crate::test_support::base64url(&signature.to_bytes())
+        );
+        world
+            .service
+            .lock()
+            .await
+            .commit(move |owner| {
+                owner.sign_up_through_core_route_for_test(
+                    (MANAGEMENT_APPLICATION, ROUTE),
+                    "subject-carol-two",
+                    (&id_token, nonce),
+                    at,
+                )
+            })
+            .await
+            .unwrap();
+    }
+
+    // Find Carol's active binding id on MANAGEMENT_APPLICATION, open a resolution case, and
+    // merge Carol into Dana via real management HTTP endpoints.
+    let carol_binding = {
+        let svc = world.service.lock().await;
+        let id = svc.service().identity();
+        let mut carol_mem = None;
+        id.rows(&mut |row| {
+            if row.collection == "identity/membership"
+                && let Some(bytes) = row.value.as_deref()
+                && let Ok(val) = serde_json::from_slice::<Value>(bytes)
+                && val["subject"].as_str() == Some("subject-carol-two")
+                && val["application"].as_str() == Some(MANAGEMENT_APPLICATION)
+            {
+                carol_mem = Some(row.key.clone());
+            }
+        })
+        .unwrap();
+        let mem = carol_mem.unwrap();
+        let mut found = None;
+        id.rows(&mut |row| {
+            if row.collection == "identity/binding"
+                && let Some(bytes) = row.value.as_deref()
+                && let Ok(val) = serde_json::from_slice::<Value>(bytes)
+                && val["membership_id"].as_str() == Some(mem.as_str())
+            {
+                found = Some(row.key.clone());
+            }
+        })
+        .unwrap();
+        found.unwrap()
+    };
+    let tok_a = adjudicator_token(&world, ADJUDICATOR_A).await;
+    let tok_b = adjudicator_token(&world, ADJUDICATOR_B).await;
+    let at = world.clock.load(Ordering::SeqCst);
+    let (status, _, opened) = send(
+        &world.app,
+        command_request(
+            "/api/v1/management/identity/persons/subject-carol-two/resolution-cases",
+            json!({
+                "created_at_unix_seconds": at,
+                "case": "case-m-passkeys-001",
+                "decision": "suspected-duplicate",
+                "reason_class": "duplicate-review"
+            }),
+            &tok_a,
+            "open-case-merge-passkeys-001",
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{opened}");
+    let (status, _, proposed) = send(
+        &world.app,
+        command_request(
+            "/api/v1/management/identity/merge-proposals",
+            json!({
+                "created_at_unix_seconds": at,
+                "case": "case-m-passkeys-001",
+                "continuing": "subject-dana",
+                "duplicate": "subject-carol-two",
+                "rebind": [carol_binding],
+                "reason_class": "duplicate-review"
+            }),
+            &tok_a,
+            "propose-merge-passkeys-001",
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{proposed}");
+    let proposal_id = proposed["result"]["proposal"]["proposal_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (status, _, approved) = send(
+        &world.app,
+        command_request(
+            &format!("/api/v1/management/identity/merge-proposals/{proposal_id}/approve"),
+            json!({
+                "created_at_unix_seconds": at,
+                "reason_class": "duplicate-review-confirmed"
+            }),
+            &tok_b,
+            "approve-merge-passkeys-001",
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{approved}");
+    let mut assignments = serde_json::Map::new();
+    for entry in approved["result"]["merge_record"]["memberships"]
+        .as_array()
+        .unwrap()
+    {
+        let mem_id = entry["origin_membership"].as_str().unwrap().to_owned();
+        let origin_sub = entry["origin_subject"].as_str().unwrap();
+        let to = if origin_sub == "subject-dana" {
+            json!({"assignment": "remains-with", "subject": origin_sub})
+        } else {
+            json!({"assignment": "assign-to", "subject": origin_sub})
+        };
+        assignments.insert(mem_id, to);
+    }
+
+    // Advance past Phone's 72-hour new-passkey wait.
+    advance(&world, HOURS_72 + 60);
+
+    // Dana adds 3 passkeys, then Carol's moved sign-in removes all 3 so they expire as kept records.
+    let mut seed = 2u8;
+    let mut carol_targets = Vec::new();
+    world.idp.set_subject("idp-sub-dana");
+    let mut dana_cookie = signed_in_again(&world).await;
+    for i in 0..3 {
+        dana_cookie = confirmed(&world, &dana_cookie, "add-passkey", &mut phone).await;
+        let mut dev = SoftwarePasskey::new(SITE, seed);
+        seed += 1;
+        let (next, body) = added(
+            &world,
+            &dana_cookie,
+            &format!("Removed-{i}"),
+            &format!("add-removed-{i}"),
+            &mut dev,
+        )
+        .await;
+        dana_cookie = next;
+        carol_targets.push(body["result"]["passkey"].as_str().unwrap().to_owned());
+    }
+    world.idp.set_subject("idp-sub-carol");
+    let mut carol_cookie = signed_in_again(&world).await;
+    for (i, pk_id) in carol_targets.iter().enumerate() {
+        carol_cookie = confirmed(&world, &carol_cookie, "remove-passkey", &mut phone).await;
+        let (status, headers, asked) = post_action(
+            &world,
+            &removal(pk_id),
+            &carol_cookie,
+            &format!("carol-remove-{i}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{asked}");
+        carol_cookie = set_cookie_value(&headers, SESSION).unwrap();
+    }
+    advance(&world, HOURS_72 + 60);
+
+    // Dana fills up to 10 usable passkeys over HTTP.
+    world.idp.set_subject("idp-sub-dana");
+    let mut cookie = signed_in_again(&world).await;
+    for i in 0..9 {
+        cookie = confirmed(&world, &cookie, "add-passkey", &mut phone).await;
+        let mut dev = SoftwarePasskey::new(SITE, seed);
+        seed += 1;
+        let (next, _) = added(
+            &world,
+            &cookie,
+            &format!("Kept-{i}"),
+            &format!("add-kept-{i}"),
+            &mut dev,
+        )
+        .await;
+        cookie = next;
+    }
+    assert_eq!(listed(&world, &cookie).await.len(), 10);
+
+    // Split Carol's merge via management HTTP endpoints -> brings back the 3 removed keys (13 total).
+    let tok_a = adjudicator_token(&world, ADJUDICATOR_A).await;
+    let tok_b = adjudicator_token(&world, ADJUDICATOR_B).await;
+    let at = world.clock.load(Ordering::SeqCst);
+    let (status, _, split_prop) = send(
+        &world.app,
+        command_request(
+            "/api/v1/management/identity/split-proposals",
+            json!({
+                "created_at_unix_seconds": at,
+                "case": "case-s-passkeys-001",
+                "merge_case": "case-m-passkeys-001",
+                "assignments": assignments,
+                "reason_class": "erroneous-merge"
+            }),
+            &tok_a,
+            "propose-split-passkeys-001",
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{split_prop}");
+    let split_id = split_prop["result"]["proposal"]["proposal_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (status, _, split_ok) = send(
+        &world.app,
+        command_request(
+            &format!("/api/v1/management/identity/split-proposals/{split_id}/approve"),
+            json!({
+                "created_at_unix_seconds": at,
+                "reason_class": "erroneous-merge-confirmed"
+            }),
+            &tok_b,
+            "approve-split-carol-keys",
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{split_ok}");
+
+    // Read GET /api/v1/subject/passkeys over HTTP and validate directly against the published schema!
+    world.idp.set_subject("idp-sub-dana");
+    cookie = signed_in_again(&world).await;
+    let (status, _, body) = subject_call(&world, "GET", LIST, &cookie, None, None, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let schema: Value = serde_json::from_str(include_str!(
+        "../../../../../api/production-consumer-v1/schemas/subject-passkeys-response.schema.json"
+    ))
+    .unwrap();
+    assert!(
+        schema["properties"]["passkeys"].get("maxItems").is_none(),
+        "per-group kept limits have no fixed constant maxItems on passkeys"
+    );
+    let keys = body["passkeys"].as_array().unwrap();
+    assert_eq!(keys.len(), 13);
+    assert!(keys.len() <= ratahq_identity::max_stored_passkeys(0));
+    let allowed: BTreeSet<&str> = schema["properties"]["passkeys"]["items"]["properties"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    let required: BTreeSet<&str> = schema["properties"]["passkeys"]["items"]["required"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    let mut restored_count = 0usize;
+    for item in keys {
+        let obj = item.as_object().unwrap();
+        for key in obj.keys() {
+            assert!(
+                allowed.contains(key.as_str()),
+                "unexpected field {key} in {item}"
+            );
+        }
+        for req in &required {
+            assert!(
+                obj.contains_key(*req),
+                "missing required field {req} in {item}"
+            );
+        }
+        if obj.get("split_notice").and_then(Value::as_str) == Some("restored") {
+            restored_count += 1;
+        }
+    }
+    assert_eq!(restored_count, 3);
+    assert_eq!(body["replacement_after_recovery"], false);
+
+    // Adding another key while >= 10 are usable is refused with 422 passkey-refused.
+    cookie = confirmed(&world, &cookie, "add-passkey", &mut phone).await;
+    assert_problem(
+        &call(&world, &format!("{LIST}/start"), &cookie, None).await,
+        REFUSED.0,
+        REFUSED.1,
+    );
+
+    // Remove 4 keys so only 9 (< 10) remain usable, then adding a new passkey succeeds again.
+    let to_remove: Vec<String> = keys[1..=4]
+        .iter()
+        .map(|item| item["passkey"].as_str().unwrap().to_owned())
+        .collect();
+    for (i, pk_id) in to_remove.iter().enumerate() {
+        cookie = confirmed(&world, &cookie, "remove-passkey", &mut phone).await;
+        let (status, headers, res) = post_action(
+            &world,
+            &removal(pk_id),
+            &cookie,
+            &format!("trim-over-ten-{i}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{res}");
+        cookie = set_cookie_value(&headers, SESSION).unwrap();
+    }
+    advance(&world, HOURS_72 + 60);
+    cookie = signed_in_again(&world).await;
+    assert_eq!(listed(&world, &cookie).await.len(), 9);
+    cookie = confirmed(&world, &cookie, "add-passkey", &mut phone).await;
+    let mut fresh = SoftwarePasskey::new(SITE, seed);
+    let (cookie, _) = added(
+        &world,
+        &cookie,
+        "BackUnderTen",
+        "add-back-under-ten",
+        &mut fresh,
+    )
+    .await;
+    assert_eq!(listed(&world, &cookie).await.len(), 10);
+}
+
+#[tokio::test]
+async fn passkey_list_tells_only_whether_this_sign_in_already_asked_for_waiting_removal() {
+    let world = ratahq_world().await;
+    let (cookie, mut phone) = person_with_passkey(&world).await;
+    let cookie = confirmed(&world, &cookie, "add-passkey", &mut phone).await;
+    let mut laptop = SoftwarePasskey::new(SITE, 2);
+    let (cookie, _) = added(&world, &cookie, "Laptop", "add-laptop", &mut laptop).await;
+    let cookie = confirmed(&world, &cookie, "link", &mut phone).await;
+    let (outcome, cookie) = link_with(&world, &cookie, "idp-sub-dana-second").await;
+    assert_eq!(outcome, "/me?link=ok");
+    let _ = cookie.unwrap();
+
+    advance(&world, HOURS_72);
+    world.idp.set_subject("idp-sub-dana");
+    let cookie1 = signed_in_again(&world).await;
+    // Before any removal: field is absent.
+    let before = listed(&world, &cookie1).await;
+    assert!(before[0].get("removal_requested_by_this_sign_in").is_none());
+    assert!(before[1].get("removal_requested_by_this_sign_in").is_none());
+
+    // First sign-in requests removal of passkey-2.
+    let cookie1 = confirmed(&world, &cookie1, "remove-passkey", &mut phone).await;
+    let (status, headers, res) = post_action(
+        &world,
+        &removal("passkey-2"),
+        &cookie1,
+        "req-first-signin",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    let cookie1 = set_cookie_value(&headers, SESSION).unwrap();
+
+    // First sign-in sees true on passkey-2 and absent on passkey-1.
+    let list1 = listed(&world, &cookie1).await;
+    assert!(list1[0].get("removal_requested_by_this_sign_in").is_none());
+    assert_eq!(list1[1]["removal_requested_by_this_sign_in"], json!(true));
+
+    // Second sign-in sees false on passkey-2 (boolean only, never who asked).
+    world.idp.set_subject("idp-sub-dana-second");
+    let cookie2 = signed_in_again(&world).await;
+    let list2 = listed(&world, &cookie2).await;
+    assert_eq!(list2[1]["removal_requested_by_this_sign_in"], json!(false));
+
+    // Second sign-in records its own request beside the waiting removal -> now sees true.
+    let cookie2 = confirmed(&world, &cookie2, "remove-passkey", &mut phone).await;
+    let (status, headers, res) = post_action(
+        &world,
+        &removal("passkey-2"),
+        &cookie2,
+        "req-second-signin",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    let cookie2 = set_cookie_value(&headers, SESSION).unwrap();
+    let list2_after = listed(&world, &cookie2).await;
+    assert_eq!(
+        list2_after[1]["removal_requested_by_this_sign_in"],
+        json!(true)
+    );
 }

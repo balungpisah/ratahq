@@ -89,6 +89,8 @@ interface IdentityProposal {
   not_restored?: string;
   sign_ins_left_out?: string[];
   returned_since_merge?: string[];
+  sign_ins_given_back?: string[];
+  kept_closed_by_link?: string[];
   payload?: { payload?: { assignments?: Record<string, { assignment?: string }> } };
 }
 
@@ -542,12 +544,17 @@ export function OperatorApp() {
       const separated = proposalResult?.left_without_sign_in ?? [];
       const leftOut = proposalResult?.sign_ins_left_out ?? [];
       const returned = proposalResult?.returned_since_merge ?? [];
+      const givenBack = proposalResult?.sign_ins_given_back ?? [];
+      const keptClosed = proposalResult?.kept_closed_by_link ?? [];
       const notice = [
         separated.length > 0 && `, leaving ${separated.join(", ")} without any sign-in`,
         proposalResult?.not_restored &&
           `, giving ${proposalResult.not_restored} no account back for good`,
         leftOut.length > 0 && `, leaving out ${leftOut.join(", ")}`,
         returned.length > 0 && `, after a return of ${returned.join(", ")}`,
+        givenBack.length > 0 && `, giving back ${givenBack.join(", ")}`,
+        keptClosed.length > 0 &&
+          `, keeping the application's sign-in ended for ${keptClosed.join(", ")}`,
         ambiguous.length > 0 && `, leaving the owner of ${ambiguous.join(", ")} undecided`,
       ];
       return operatorRequest(
@@ -1134,7 +1141,7 @@ export function OperatorApp() {
                     <Notice tone="warn" role="status">
                       <strong>This merge leaves out sign-ins:</strong>{" "}
                       <code>{proposalResult.sign_ins_left_out.join(", ")}</code>. A return of the
-                      account closed them, and they stay closed.
+                      account closed them, or their account was linked to RataHQ. They stay closed.
                     </Notice>
                   ) : null}
                   {proposalResult?.returned_since_merge?.length ? (
@@ -1142,6 +1149,21 @@ export function OperatorApp() {
                       <strong>An account came back since this merge:</strong>{" "}
                       <code>{proposalResult.returned_since_merge.join(", ")}</code>. Check that the
                       assignments still fit the person it was returned to.
+                    </Notice>
+                  ) : null}
+                  {proposalResult?.sign_ins_given_back?.length ? (
+                    <Notice tone="warn" role="status">
+                      <strong>These sign-ins work again after this split:</strong>{" "}
+                      <code>{proposalResult.sign_ins_given_back.join(", ")}</code>. The merge closed
+                      them only because the other person had linked an account there.
+                    </Notice>
+                  ) : null}
+                  {proposalResult?.kept_closed_by_link?.length ? (
+                    <Notice tone="warn" role="status">
+                      <strong>The application's own sign-in stays ended for:</strong>{" "}
+                      <code>{proposalResult.kept_closed_by_link.join(", ")}</code>. An account was
+                      linked to RataHQ there. Whoever signed in before that stays out, also after an
+                      ambiguous membership is settled.
                     </Notice>
                   ) : null}
                   {ambiguous.length > 0 ? (

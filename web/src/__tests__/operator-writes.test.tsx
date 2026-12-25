@@ -45,6 +45,12 @@ const REPLIES: Record<string, unknown> = {
     payload_digest: DIGEST,
     sign_ins_left_out: ["binding-0001"],
   },
+  [`/operator/identity/split-proposals/${LEFT_OUT}`]: {
+    proposal_id: LEFT_OUT,
+    payload_digest: DIGEST,
+    sign_ins_given_back: ["binding-0002"],
+    kept_closed_by_link: ["mem-linked"],
+  },
   [`/operator/identity/split-proposals/${OTHER}`]: {
     proposal_id: OTHER,
     payload_digest: DIGEST,
@@ -234,6 +240,22 @@ describe("identity decisions", () => {
     expect(button("Approve proposal").getAttribute("data-agent-confirm")).toContain(
       "after a return of subject-kim",
     );
+  });
+
+  it("tells what a split gives back and what a link keeps closed", async () => {
+    await openTab("Identity & Recovery");
+    type("Reason class", "same-human-evidence");
+    await choose("Proposal type", "Split proposal");
+    type("Proposal ID", LEFT_OUT);
+    press("Read proposal");
+    const back = (await screen.findByText(/work again after this split/)).parentElement;
+    expect(back?.textContent).toContain("binding-0002");
+    const closed = screen.getByText(/own sign-in stays ended for/).parentElement;
+    expect(closed?.textContent).toContain("mem-linked");
+    expect(closed?.textContent).toContain("stays out");
+    const confirm = button("Approve proposal").getAttribute("data-agent-confirm");
+    expect(confirm).toContain("giving back binding-0002");
+    expect(confirm).toContain("keeping the application's sign-in ended for mem-linked");
   });
 
   it("tells which sign-ins a merge leaves out", async () => {

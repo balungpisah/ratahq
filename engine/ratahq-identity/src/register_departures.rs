@@ -65,6 +65,20 @@ impl IdentityRegister {
         stage: DepartureStage,
         facts: (&str, Option<&BindingId>, bool),
     ) -> Result<bool, IdentityError> {
+        self.replay_listed_departure_at(authority, actor, membership, stage, facts, None)
+    }
+
+    /// As [`Self::replay_listed_departure`], recording `now` as an upper bound on when the leave
+    /// began so already-expired owner removals can never return.
+    pub fn replay_listed_departure_at(
+        &mut self,
+        authority: &ConstitutionalBootstrap,
+        actor: crate::domain::ActorRef,
+        membership: &MembershipId,
+        stage: DepartureStage,
+        facts: (&str, Option<&BindingId>, bool),
+        now: Option<u64>,
+    ) -> Result<bool, IdentityError> {
         let begins = self
             .memberships
             .get(membership)
@@ -82,6 +96,12 @@ impl IdentityRegister {
                 .filter(|id| d.bindings.get(*id) == Some(&BindingState::Active))
                 .cloned();
             d.notified = facts.2;
+            if let Some(at) = now {
+                d.started_at = Some(at);
+            }
+        }
+        if begins && let Some(at) = now {
+            self.prune_expired_departure_passkeys(membership, at);
         }
         Ok(changed)
     }
@@ -247,12 +267,23 @@ impl IdentityRegister {
         let cap = RoleCapability::subject_controller(actor_ref);
         if transitions.is_empty() && self.departure_is_missing(membership_id, stage) {
             let subject = membership.subject.clone();
+            let leaving = membership.state == MembershipState::Leaving;
             self.require_sequence_headroom(1)?;
-            self.end_passkeys(
+            let ended = self.end_passkeys(
                 &cap,
                 &subject,
                 passkeys::PasskeyEnd::Departure("departure-reapplied"),
             )?;
+            if leaving
+                && let Some(departure) = self
+                    .memberships
+                    .get_mut(membership_id)
+                    .and_then(|row| row.departure.as_mut())
+            {
+                for (owner, set) in ended {
+                    departure.ended_passkeys.entry(owner).or_insert(set);
+                }
+            }
             return Ok(true);
         }
         for transition in &transitions {

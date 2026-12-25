@@ -285,6 +285,15 @@ impl RestoredRegisterView<'_> {
     /// have been tombstoned, the one edge out of `revoked`).
     fn check_binding_fences(&self) -> Result<(), IdentityError> {
         for binding in self.bindings.values() {
+            if binding.left_out_by_link
+                && (binding.state != BindingState::Quarantined
+                    || !matches!(binding.key, BindingKey::ExternalPrincipal(_)))
+            {
+                return Self::refuse_restore(format!(
+                    "binding {} waits for a split and is no quarantined sign-in",
+                    binding.binding_id
+                ));
+            }
             if binding.fenced_by.is_some()
                 && !matches!(
                     binding.state,
@@ -552,48 +561,263 @@ impl RestoredRegisterView<'_> {
     /// Every passkey set belongs to a known person, every passkey is one this service would have
     /// stored under its own credential id, and no two passkeys share one.
     fn check_passkeys(&self) -> Result<(), IdentityError> {
+        use crate::passkey::{PASSKEY_REMOVAL_WAIT_SECONDS, PasskeyRemovalActKind};
         let repaired: BTreeSet<_> = self
             .merges
             .values()
             .filter(|merge| merge.split_repaired_by.is_some() || merge.rebound_access_ended)
             .flat_map(MergeRecord::rebound_bindings)
             .collect();
-        let mut credential_ids = BTreeSet::new();
-        for (subject, set) in self.passkeys {
-            let handle_ok = hex::decode(&set.user_handle).is_ok_and(|handle| handle.len() == 16);
-            let passkeys_ok = set.passkeys.iter().all(|(ordinal, passkey)| {
-                let binding_ok = self
+        let any_repaired_merge = self
+            .merges
+            .values()
+            .any(|merge| merge.split_repaired_by.is_some() || merge.rebound_access_ended);
+        let merged_into_subject = |candidate: &SubjectId, target: &SubjectId| -> bool {
+            let mut pending = vec![target];
+            let mut seen = BTreeSet::from([target]);
+            while let Some(owner) = pending.pop() {
+                for merge in self.merges.values() {
+                    if &merge.continuing == owner && seen.insert(&merge.duplicate) {
+                        if &merge.duplicate == candidate {
+                            return true;
+                        }
+                        pending.push(&merge.duplicate);
+                    }
+                }
+            }
+            false
+        };
+        let standing_merge_count = |subject: &SubjectId| -> usize {
+            let mut people = BTreeSet::from([subject]);
+            let mut queue = vec![subject];
+            let mut seen_cases = BTreeSet::new();
+            let mut count = 0usize;
+            while let Some(person) = queue.pop() {
+                for merge in self.merges.values() {
+                    if &merge.continuing == person && seen_cases.insert(&merge.case) {
+                        if merge.split_repaired_by.is_none() {
+                            count += 1;
+                        }
+                        if people.insert(&merge.duplicate) {
+                            queue.push(&merge.duplicate);
+                        }
+                    }
+                }
+                for membership in self.memberships.values() {
+                    if &membership.subject == person
+                        && let Some(claim) = &membership.claimed
+                        && people.insert(&claim.declared_subject)
+                    {
+                        queue.push(&claim.declared_subject);
+                    }
+                }
+            }
+            count
+        };
+        let has_standing_merge_for =
+            |subject: &SubjectId| -> bool { standing_merge_count(subject) > 0 };
+        let binding_ok = |subject: &SubjectId, id: &BindingId| {
+            !repaired.contains(id)
+                && self
                     .bindings
-                    .get(&passkey.added_through)
+                    .get(id)
                     .filter(|binding| matches!(binding.key, BindingKey::ExternalPrincipal(_)))
                     .and_then(|binding| self.memberships.get(&binding.membership_id))
-                    .is_some_and(|membership| &membership.subject == subject);
-                binding_ok
-                    && !repaired.contains(&passkey.added_through)
-                    && *ordinal > 0
-                    && *ordinal < set.next_ordinal
-                    && passkey.key.credential_id().as_deref() == Ok(&passkey.credential_id)
-                    && credential_ids.insert(&passkey.credential_id)
-                    && crate::passkey::valid_name(&passkey.name)
-                    && passkey
-                        .removal
-                        .is_none_or(|removal| removal.requested_at <= removal.effective_at)
-            });
+                    .is_some_and(|membership| &membership.subject == subject)
+        };
+        let check_set = |subject: &SubjectId,
+                         set: &crate::passkey::PasskeySet,
+                         credential_ids: &mut BTreeSet<String>|
+         -> Result<(), IdentityError> {
+            let handle_ok = hex::decode(&set.user_handle).is_ok_and(|handle| handle.len() == 16);
             if !self.persons.contains_key(subject)
                 || !handle_ok
-                || !passkeys_ok
                 || set.next_ordinal < 2
                 || set.next_ordinal == u64::MAX
             {
                 return Self::refuse_restore("passkey state fails revalidation".to_owned());
+            }
+            if set.passkeys.len()
+                > crate::passkey::max_stored_passkeys(standing_merge_count(subject))
+            {
+                return Self::refuse_restore("passkey set exceeds stored limit".to_owned());
+            }
+            for (ordinal, passkey) in &set.passkeys {
+                let mut orders = BTreeSet::new();
+                let acts_ok = passkey.removal_acts.iter().all(|(binding, act)| {
+                    binding_ok(subject, binding)
+                        && act.order > 0
+                        && act.order < u64::MAX
+                        && orders.insert(act.order)
+                });
+                let latest_act = passkey.latest_removal_act().map(|(_, act)| act);
+                let removal_ok = match (passkey.removal, passkey.removal_held_back, latest_act) {
+                    (None, false, None) => true,
+                    (
+                        None,
+                        false,
+                        Some(crate::passkey::PasskeyRemovalAct {
+                            kind: PasskeyRemovalActKind::Cancel,
+                            ..
+                        }),
+                    ) => true,
+                    (
+                        None,
+                        true,
+                        Some(crate::passkey::PasskeyRemovalAct {
+                            kind: PasskeyRemovalActKind::Request,
+                            ..
+                        }),
+                    ) => true,
+                    (
+                        Some(removal),
+                        false,
+                        Some(crate::passkey::PasskeyRemovalAct {
+                            kind: PasskeyRemovalActKind::Request,
+                            order,
+                            ..
+                        }),
+                    ) => {
+                        removal.requested_at <= removal.effective_at
+                            && removal.started_order > 0
+                            && order >= removal.started_order
+                    }
+                    _ => false,
+                };
+                if !binding_ok(subject, &passkey.added_through)
+                    || !acts_ok
+                    || !removal_ok
+                    || *ordinal == 0
+                    || *ordinal >= set.next_ordinal
+                    || passkey.key.credential_id().as_deref() != Ok(&passkey.credential_id)
+                    || !credential_ids.insert(passkey.credential_id.clone())
+                    || !crate::passkey::valid_name(&passkey.name)
+                {
+                    return Self::refuse_restore("passkey state fails revalidation".to_owned());
+                }
+            }
+            let held_back_count = set
+                .passkeys
+                .values()
+                .filter(|key| key.removal_held_back)
+                .count();
+            if held_back_count > 1 {
+                return Self::refuse_restore(
+                    "passkey set has more than one held-back removal".to_owned(),
+                );
+            }
+            if held_back_count == 1
+                && (set.replacement_due
+                    || set
+                        .passkeys
+                        .values()
+                        .any(|key| !key.removal_held_back && key.removal.is_none()))
+            {
+                return Self::refuse_restore(
+                    "held-back removal cannot coexist with another unscheduled passkey".to_owned(),
+                );
+            }
+            if set.replacement_due {
+                if !set.passkeys.is_empty()
+                    && (!set.passkeys.values().all(|key| key.removal.is_some())
+                        || !has_standing_merge_for(subject))
+                {
+                    return Self::refuse_restore(
+                        "passkey replacement_due set cannot hold live keys".to_owned(),
+                    );
+                }
+            } else {
+                if set.passkeys.is_empty() {
+                    return Self::refuse_restore(
+                        "empty passkey set without replacement_due".to_owned(),
+                    );
+                }
+                let all_removing = set.passkeys.values().all(|key| key.removal.is_some());
+                if all_removing && !(any_repaired_merge && has_standing_merge_for(subject)) {
+                    return Self::refuse_restore(
+                        "passkey set has no usable key without a removal".to_owned(),
+                    );
+                }
+            }
+            Ok(())
+        };
+        let mut credential_ids = BTreeSet::new();
+        for (subject, set) in self.passkeys {
+            check_set(subject, set, &mut credential_ids)?;
+        }
+        for membership in self.memberships.values() {
+            let Some(departure) = &membership.departure else {
+                continue;
+            };
+            if let Some(started_at) = departure.started_at
+                && started_at
+                    .checked_add(PASSKEY_REMOVAL_WAIT_SECONDS)
+                    .is_none()
+            {
+                return Self::refuse_restore("departure started_at is out of bounds".to_owned());
+            }
+            if departure.ended_passkeys.is_empty() {
+                continue;
+            }
+            let is_ratahq = self.provider_routes.values().any(|route| {
+                route.is_ratahq_core() && route.application() == &membership.application
+            });
+            if membership.state != MembershipState::Leaving {
+                return Self::refuse_restore(
+                    "departure ended_passkeys are only valid on an open leave".to_owned(),
+                );
+            }
+            if !is_ratahq {
+                return Self::refuse_restore(
+                    "departure ended_passkeys are only valid on the RataHQ application".to_owned(),
+                );
+            }
+            let mut departure_credentials = BTreeSet::new();
+            for (owner, set) in &departure.ended_passkeys {
+                if owner == &membership.subject {
+                    if self.passkeys.contains_key(owner) {
+                        return Self::refuse_restore(
+                            "departure ended_passkeys overlap live passkeys".to_owned(),
+                        );
+                    }
+                } else if !set.passkeys.is_empty()
+                    || !set.replacement_due
+                    || !merged_into_subject(owner, &membership.subject)
+                {
+                    return Self::refuse_restore(
+                        "departure ended_passkeys name an unrelated person".to_owned(),
+                    );
+                }
+                check_set(owner, set, &mut departure_credentials)?;
+                if let Some(started_at) = departure.started_at {
+                    for passkey in set.passkeys.values() {
+                        let timestamps_ok = passkey.added_at <= started_at
+                            && passkey.last_used_at.is_none_or(|used| used <= started_at)
+                            && passkey
+                                .removal_acts
+                                .values()
+                                .all(|act| act.at <= started_at)
+                            && passkey.removal.is_none_or(|r| r.requested_at <= started_at);
+                        let expired_before_leave_ok = passkey.removal.is_none_or(|r| {
+                            started_at < r.effective_at || has_standing_merge_for(owner)
+                        });
+                        if !timestamps_ok || !expired_before_leave_ok {
+                            return Self::refuse_restore(
+                                "departure started_at disagrees with ended passkeys".to_owned(),
+                            );
+                        }
+                    }
+                }
             }
         }
         Ok(())
     }
 
     /// Every route is filed under its own `application|route` key and belongs to a
-    /// registered application whose owning tenant is the route's tenant.
+    /// registered application whose owning tenant is the route's tenant. At most one application
+    /// may carry RataHQ-core routes.
     fn check_provider_routes(&self) -> Result<(), IdentityError> {
+        let mut ratahq_app: Option<&ApplicationId> = None;
         for (key, route) in self.provider_routes {
             if key != &ProviderRoute::registry_key(route.application(), route.route()) {
                 return Self::refuse_restore(format!(
@@ -604,6 +828,17 @@ impl RestoredRegisterView<'_> {
                 return Self::refuse_restore(format!(
                     "provider route {key} names an application not owned by its tenant"
                 ));
+            }
+            if route.is_ratahq_core() {
+                if let Some(existing) = ratahq_app
+                    && existing != route.application()
+                {
+                    return Self::refuse_restore(format!(
+                        "multiple applications carry RataHQ-core routes ({existing} and {})",
+                        route.application()
+                    ));
+                }
+                ratahq_app = Some(route.application());
             }
         }
         Ok(())
@@ -1073,9 +1308,26 @@ impl RegisterParts {
             events: RetainedEvents::from_ordered(self.events, self.next_sequence),
             indexes,
         };
-        register.check_open_requests()?;
-        register.check_closed_sign_ins()?;
+        register.check_start_rules()?;
         Ok(register)
+    }
+}
+
+impl IdentityRegister {
+    /// What a loaded register must also hold about returned and linked accounts. A start that
+    /// changes the register proves it before each commit, so the next start loads what it wrote.
+    pub fn check_start_rules(&self) -> Result<(), IdentityError> {
+        self.check_open_requests()?;
+        self.check_closed_sign_ins()?;
+        self.check_linked_sign_ins()
+    }
+
+    /// As [`Self::check_start_rules`], where a command changed only what `subject` holds. It costs
+    /// what that one person holds, whatever the size of the register.
+    pub(super) fn check_start_rules_of(&self, subject: &SubjectId) -> Result<(), IdentityError> {
+        self.check_open_request_of(subject)?;
+        self.check_closed_sign_ins_of(subject)?;
+        self.check_linked_sign_ins_of(subject)
     }
 }
 

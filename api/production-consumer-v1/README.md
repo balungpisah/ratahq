@@ -63,7 +63,9 @@ the idempotency window. A new `case` id must be opaque: it appears in tenant man
 so an id that carries the subject id as whole `-`/`_`/`.`/`:`-separated tokens
 (case-insensitive) is refused as `400 malformed-request`. `compromise` is narrowing only:
 control becomes `compromised`, every membership is suspended and every binding quarantined. A
-second compromise of a compromised person is `422 identity-transition-refused`. Recovery must
+second compromise of a compromised person is `422 identity-transition-refused`. So is one of a
+person who was merged away, retired or refused: it would stop no sign-in. Record it for the person
+whom `detail` names. Recovery must
 begin with the subject's own recovery code through `/subject/recovery/attempts`. An adjudicator
 may only complete that recovery after its quarantine and other P4 checks described below;
 there is no adjudicator recovery-begin route.
@@ -82,11 +84,15 @@ split marks everything of the merged person `ambiguous`, nobody restores them: `
 them, they get no account back, and the merge cannot be split a second time. The exception is the
 split of a restored database where it is unknown who left: `ambiguous` separates the two people
 there, so `left_without_sign_in` names the person. A merge proposal names in `sign_ins_left_out`
-each sign-in that a completed return of an account closed for one of the two people: the merge goes
-ahead without it, and it stays closed. A split proposal names in `returned_since_merge` each person
+each sign-in that a completed return of an account closed for one of the two people, or that belongs
+to an account one of them linked: the merge goes ahead without it, and it stays closed. A split proposal names in `returned_since_merge` each person
 whose account came back by a completed return since the merge, because the assignments may no longer
-fit. Both fields are absent when there is none, and no route completes a return yet. A client must
-show all four fields to the approver before it approves.
+fit. It names in `sign_ins_given_back` each sign-in that its merge closed only because the other
+person had linked an account there, and which works again after the approval. It names in
+`kept_closed_by_link` each membership it assigns whose application's own sign-in stays ended because
+of a link: whoever signed in there before the link stays out for good, also where the assignment is
+`ambiguous` and the adjudicators settle it later. These fields are absent when there is none, and no
+route completes a return yet. A client must show all six fields to the approver before it approves.
 A refused approval, including one the identity register refuses because a precondition
 changed, leaves the proposal pending. A proposal whose proposer was revoked after filing is
 `409 identity-proposal-closed`, even if the proposer was later rotated back in. Other refusals:
@@ -103,8 +109,26 @@ A departure covers earlier memberships connected by a merge only while that merg
 After the adjudicators approve a split, restoring an older database with the current
 removals list preserves the other person's membership. The split does not reverse a
 departure that person made independently. A split revokes passkeys added through
-rebound sign-ins. If all remaining live passkeys are pending removal, it cancels
-those removals. Expired passkeys stay expired. When a backup predates a listed
+rebound sign-ins, drops passkey removal requests and cancellations made through
+ended sign-ins (reinstating any remaining owner removal for a full 72 hours),
+and restores only eligible passkeys ended by a leave that the split cancels.
+If following all removals would leave no usable passkey, exactly one passkey stays usable
+with `removal_held_back: true` (keeping its removal acts intact) while every other removal
+runs; as soon as another usable passkey exists (through a split, an addition, or cancelling
+another removal), the held-back removal runs for a full 72 hours.
+Keys changed by a split report `split_notice` (`restored`, `removal-dropped`, or
+`removal-reinstated`) on `GET /subject/passkeys`, and waiting removals report
+`removal_requested_by_this_sign_in` (`true` or `false` only, never naming who asked).
+Expired-removal records are kept only when splitting one or more standing merges would
+really make the key work again, with an independent limit of ten records per group
+(one group per innermost standing merge that brought the sign-in to the person, plus one
+group for passkeys added without a merge; no act on one group drops a record of another,
+and within her own unmerged group the owner gets back at most the newest ten removed keys).
+Adding passkeys is refused from ten usable keys onward, while splits may restore up to
+`10 + 10 * (standing merges + 1)` usable keys in total (no fixed twenty-key cap).
+Kept expired-removal records of a person merged into someone who completes an account
+return or finishes a leave stay under that merged person so one person's act never ends
+another person's key before a split. When a backup predates a listed
 split but contains its merge, startup ends rebound access immediately. Two
 adjudicators must repeat the split to assign memberships again.
 
@@ -120,7 +144,9 @@ verify that two adjudicators are different *humans*; that is the operator's cust
 `compromised` or `recovery-held` person takes part in no merge or split (the emergency fence and
 high-risk recovery freeze them): proposing is `422 identity-transition-refused`, and so is
 approving if the person became frozen after the proposal, which then stays pending. A merge also returns
-`422 identity-transition-refused` if the duplicate has passkeys. The merge and split
+`422 identity-transition-refused` if the duplicate has passkeys, or if either person no longer
+stands for themselves (merged away, retired or refused); `detail` then names who stands for them
+now, or the merge whose split must be repeated first after a restore. The merge and split
 authorizations cover bindings but cannot assign passkeys. Once recovery has ended
 the duplicate's passkeys, the empty set does not block a merge. Refusals use `identity-subject-unknown` (404),
 `identity-case-already-open` and `identity-case-absent` (409), `identity-transition-refused`
@@ -207,6 +233,28 @@ valid for 15 minutes. It stops working once the membership is claimed. It is hel
 new link and a restart ends it. The person accepts it while signed in to RataHQ itself with
 `POST /api/v1/subject/claims/accept` (`{claim_token}`, `x-csrf-token`, `Idempotency-Key`); a
 session from the platform's own provider is refused with `403 subject-session-class-insufficient`.
+Before that, `POST /api/v1/subject/claims/preview` (`{claim_token}`, `x-csrf-token`) changes nothing
+and returns `{application, recovery_codes_saved, expires_at_unix_seconds}`, so the person knows what
+they agree to. Accepting needs a `link-account` confirmation made with a passkey for this very claim
+link, and saved recovery codes of the RataHQ account (`409 subject-recovery-codes-required`). A
+passkey whose removal is waiting is not offered for it and confirms no link (`422 passkey-refused`),
+because a link has no way back. One whose removal is held back does. A
+`link` step-up, which adds a sign-in, does not count, and neither does the confirmation of another
+account (`401 subject-step-up-required`). It consumes the step-up and rotates the session. A person
+who already has an account in that application is told so by the preview and at the start of the
+confirmation: `409 subject-account-already-held`.
+
+Linking ends the application's own sign-in for that account, in the same command: every provider
+sign-in, session, pending confirmation, recovery code and outstanding invitation. From then on the
+person signs in through RataHQ, and nothing opens the application's sign-in again: an invitation is
+`422 membership-not-admitted`, and a merge, its split, a compromise and a restored backup leave it
+ended. The permission to show the application's facts ends too: a presentation grant from before
+the link no longer matches. The workload can narrow or withdraw what it registered, but neither
+registers nor supersedes a grant on a linked account: `403 owner-presentation-needs-person`. There
+is no route yet by which an application asks for a new permission and the person agrees from RataHQ.
+The application's workload keeps its access to the membership it
+declared, under the same handle, and to what it submits about it. An account that carries a linked
+one, after a merge, is treated the same, and nobody else can link it.
 The receipt reports `state: "claimed"` under the same membership handle. A refused accept leaves the
 link usable; repeating an accepted one under its `Idempotency-Key` returns the receipt, for as long as
 the link is valid. This release has no
@@ -224,7 +272,7 @@ merge or a new start after leaving), and its person is in control of their accou
 every sign-in elsewhere. It never gives an account back, and a recorded compromise withdraws what is
 outstanding. After a merge with an account in use, no invitation opens the account the merge
 touched, also when the merge was undone. Whoever has no sign-in there then has no other way in until
-the return of an account can be used; the application goes on working with the record. Any other membership, and a handle outside the caller's application, is
+the return of an account can be used; the application goes on working with the record. An account its person linked takes none either. Any other membership, and a handle outside the caller's application, is
 `422 membership-not-admitted`; management and adjudicator credentials are refused. History records `identity-invitation-issued` by handle.
 Recovering a lost issuing response: if the response never reached you (timeout, dropped
 connection), the invitation it carried cannot be retrieved — replaying the same
@@ -267,7 +315,7 @@ callback requires `auth_time` present and no earlier than that start, answers
 `303 /me?stepup=<action>|failed` and rotates the session cookie. A step-up is **single use**
 and expires after 300 s (`GET /subject/session` shows `step_up_action` and
 `step_up_expires_at_unix_seconds`): the action it authorises consumes it — leave hands over a
-departure session without it, and link, unlink and creating a grant rotate the session (new cookie) without it —
+departure session without it, and link, unlink, accepting a claim link and creating a grant rotate the session (new cookie) without it —
 so a second action needs a new step-up.
 Without one the action is `401 subject-step-up-required`; the wrong session class is
 `403 subject-session-class-insufficient`. Close-departure is covered by a `leave` step-up; a
@@ -342,13 +390,17 @@ removed. Sessions of a product's application keep the provider step-up. A sessio
 application that did not begin with a RataHQ sign-in can use neither, and signs in to RataHQ
 first.
 
-- `GET /subject/passkeys` lists up to ten keys with the person's own names.
+- `GET /subject/passkeys` lists the account's usable passkeys with the person's own names:
+  new passkeys may be added while fewer than ten are usable, and after a split restores
+  keys removed through ended access more than ten usable passkeys can appear until removals
+  bring the count below ten again.
   `replacement_after_recovery` is true only when a completed recovery ended the
   old passkeys and none has been added since. The list is then empty. A fresh RataHQ
   sign-in confirms `add-passkey` once. Until that replacement, it also confirms
   `leave`, `link`, `unlink`, `recovery-codes` and `create-grant`.
 - To confirm an action with a passkey:
-  `POST /subject/passkeys/confirmation/start` (`{action}`) returns `{ceremony, options}`; give
+  `POST /subject/passkeys/confirmation/start` (`{action}`, and for `link-account` also the
+  `claim_token` of the account) returns `{ceremony, options}`; give
   `options.publicKey` to `navigator.credentials.get()` and send the result to
   `POST /subject/passkeys/confirmation` (`{ceremony, credential}`). This is the step-up for that
   action: the session cookie is rotated, and the step-up is single use and expires after 300 s. A
@@ -358,11 +410,13 @@ first.
   `POST /subject/passkeys` (`{ceremony, name, credential}`, `Idempotency-Key`). An account that never
   had a passkey cannot use this step to add its first one.
 - Removing one: a `remove-passkey` step-up, then `POST /subject/passkeys/{passkey}/removal`
-  (`Idempotency-Key`). The removal takes effect after 72 hours, and the passkey works until then.
-  The last passkey cannot be removed. Any other sign-in method can cancel it before that, with a
-  `cancel-passkey-removal` step-up and `POST /subject/passkeys/{passkey}/removal/cancel`
-  (`Idempotency-Key`). For its first 72 hours a new passkey can neither ask for a removal nor
-  cancel one.
+  (`Idempotency-Key`). The removal takes effect after 72 hours, and the passkey works until then;
+  the receipt reports `removal_requested_at_unix_seconds` and `removal_effective_at_unix_seconds`.
+  A request made through another sign-in while a removal is already waiting is recorded without
+  changing the running 72 hours. The last passkey cannot be removed. Any other sign-in method can
+  cancel it before that, with a `cancel-passkey-removal` step-up and
+  `POST /subject/passkeys/{passkey}/removal/cancel` (`Idempotency-Key`). For its first 72 hours a
+  new passkey can neither ask for a removal nor cancel one.
 - A device's use counter must go forward. A use whose counter went back is refused and recorded; a
   device that always reports zero keeps working.
 
@@ -375,6 +429,11 @@ Recovery (P4). From an ordinary session with a `recovery-codes` step-up,
 `POST /subject/recovery-codes` (`x-csrf-token`, `Idempotency-Key`) enrols ten codes
 (`rc1_<lookup>_<secret>`, 128-bit secrets) and shows them in that response only; RataHQ keeps
 only keyed verifiers, an exact replay omits the codes, and enrolling again replaces the set.
+While the person has more than one account, this needs a session signed in to RataHQ itself
+(`403 subject-session-class-insufficient` otherwise): an application's own sign-in confirms what
+concerns its account, not the whole person. A code saved earlier through such a sign-in begins no
+recovery either once the person has other accounts. Leaving that one account, and contesting a
+recovery, stay possible with any sign-in.
 `POST /subject/recovery/attempts` (`{application, code}`, public, no provider account needed)
 begins recovery: using any code consumes every code set of the person, control becomes
 `recovery-held`, every session of the person is revoked, a 72 h quarantine starts, and the
@@ -465,7 +524,9 @@ header identifies the owner's platform-declared consent grant. It is deliberatel
 Standalone grants enter through `POST /api/v1/passport/grants` and are keyed by tenant,
 application, and grant ID. Exact tuple replays are idempotent; conflicting reuse refuses.
 Admission is bounded per membership at 64 live grants per application and refuses atomically
-with `422 owner-presentation-capacity` rather than evicting retained grants.
+with `422 owner-presentation-capacity` rather than evicting retained grants. On an account that a
+person linked to RataHQ a workload can only narrow and withdraw: registering and superseding are
+`403 owner-presentation-needs-person`.
 
 First-party consumer SDKs implementing this contract live in `engine/ratahq-consumer-client`
 (Rust), `sdk/elixir` (Elixir), `sdk/typescript` (TypeScript / Node.js), and `sdk/python`

@@ -1009,6 +1009,10 @@ fn build_consumer_router<S: Store + Clone + 'static>(
         .route("/subject/bindings/link", post(subject::begin_link::<S>))
         .route("/subject/bindings/unlink", post(subject::unlink::<S>))
         .route(
+            "/subject/claims/preview",
+            post(subject::preview_claim_link::<S>),
+        )
+        .route(
             "/subject/claims/accept",
             post(subject::accept_claim_link::<S>),
         )

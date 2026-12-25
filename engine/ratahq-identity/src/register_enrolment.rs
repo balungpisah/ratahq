@@ -158,7 +158,7 @@ impl IdentityRegister {
     ///   RataHQ-core claim ceremony.
     /// - [`MembershipClaimState::Unclaimed`] when created by a workload declaration and not
     ///   yet claimed via that ceremony (application-route logins and invitations never claim),
-    ///   neither itself nor as an earlier membership of the same person.
+    ///   neither itself nor as a membership it carries on or a standing merge put into it.
     /// - [`MembershipClaimState::OperatorDeclared`] when provisioned directly by an operator.
     pub fn membership_claim_state(
         &self,
@@ -171,27 +171,33 @@ impl IdentityRegister {
                 ceremony_id: claim.ceremony_id.clone(),
             });
         }
-        if self.membership_claim(membership).is_some() && !self.follows_own_claim(record) {
+        if self.membership_claim(membership).is_some() && !self.carries_claim(record) {
             Some(MembershipClaimState::Unclaimed)
         } else {
             Some(MembershipClaimState::OperatorDeclared)
         }
     }
 
-    /// Whether `membership` goes on with one its own person had claimed, as after a split.
-    fn follows_own_claim(&self, membership: &MembershipRecord) -> bool {
-        let mut current = membership;
-        while let Some(before) = current
-            .predecessor
-            .as_ref()
-            .filter(|before| **before < current.membership_id)
-            .and_then(|before| self.memberships.get(before))
-            .filter(|before| before.subject == membership.subject)
-        {
-            if before.claimed.is_some() {
-                return true;
+    /// Whether `membership` carries on one that somebody claimed: it came from there, by a split
+    /// or by joining again, or a standing merge put that one into it. The same goes for one that a
+    /// standing merge put into it and that may have been linked.
+    fn carries_claim(&self, membership: &MembershipRecord) -> bool {
+        let mut seen = BTreeSet::new();
+        let mut open = vec![&membership.membership_id];
+        while let Some(id) = open.pop() {
+            if !seen.insert(id) {
+                continue;
             }
-            current = before;
+            let carried = self.carried_memberships(vec![id]);
+            for before in carried.iter().filter_map(|id| self.memberships.get(id)) {
+                // A mark without a claim is left where nobody could say whether it was linked. On
+                // the account itself it is from a listed link, which its person makes again.
+                let taken_in = &before.membership_id != id && before.sign_in_ended_by_link;
+                if before.claimed.is_some() || taken_in {
+                    return true;
+                }
+                open.extend(&before.predecessor);
+            }
         }
         false
     }
@@ -226,6 +232,13 @@ impl IdentityRegister {
             if register.provider_routes.contains_key(&key) {
                 return Err(IdentityError::ProviderRouteConflict {
                     reason: "the route id is already registered for this application",
+                });
+            }
+            if register.provider_routes.unordered_iter().any(|(_, route)| {
+                route.is_ratahq_core() && route.application() != &config.application
+            }) {
+                return Err(IdentityError::ProviderRouteConflict {
+                    reason: "another application is already the RataHQ application",
                 });
             }
             if !register.is_ratahq_application(&config.application)
@@ -282,7 +295,12 @@ impl IdentityRegister {
     /// - `target_membership_id` must be `Active`, in the same tenant, currently `Unclaimed`,
     ///   and not already owned by `cap.subject`.
     /// - `cap.subject` must not already hold a pair-reserving membership in the target
-    ///   membership's application.
+    ///   membership's application, which is not the RataHQ application.
+    /// - `cap` confirmed linking this membership with a passkey, and its person has saved recovery codes
+    ///   ([`Self::check_ready_to_link`]).
+    ///
+    /// The same command ends everything that came through the application's own sign-in there
+    /// ([`Self::product_sign_in_ended`]).
     pub fn claim_unclaimed_membership(
         &mut self,
         cap: &SubjectCapability,
@@ -292,12 +310,7 @@ impl IdentityRegister {
     ) -> Result<MembershipRecord, IdentityError> {
         self.preflighted(|register| {
             register.transact(|working| {
-                working.require_subject(cap, "claim-membership", &cap.subject)?;
-                if !working.is_ratahq_core_session(cap) {
-                    return Err(IdentityError::SubjectCapabilityRefused {
-                        reason: "claiming requires a RataHQ-core OIDC session",
-                    });
-                }
+                working.check_ready_to_link(cap, target_membership_id, now)?;
                 let session_membership_id = cap
                     .relation
                     .as_ref()
@@ -341,6 +354,11 @@ impl IdentityRegister {
                         reason: "target membership belongs to another tenant",
                     });
                 }
+                if working.is_ratahq_application(&target.application) {
+                    return Err(IdentityError::SubjectCapabilityRefused {
+                        reason: "a RataHQ account is not linked",
+                    });
+                }
                 if target.state != MembershipState::Active {
                     return Err(IdentityError::SubjectCapabilityRefused {
                         reason: "target membership is not active",
@@ -363,12 +381,8 @@ impl IdentityRegister {
                         reason: "the account of the membership's person is being returned",
                     });
                 }
+                working.check_no_account_there(&canonical_subject, &target)?;
                 let new_pair = pair_key(&canonical_subject, &target.application);
-                if working.pair_reservations.contains_key(&new_pair) {
-                    return Err(IdentityError::SubjectCapabilityRefused {
-                        reason: "canonical person already holds a membership in this application",
-                    });
-                }
                 let next_epoch = checked_advance(target.membership_epoch, "membership-epoch")?;
                 working.end_recovery_through(
                     &cap.role,
@@ -424,23 +438,8 @@ impl IdentityRegister {
                     "membership-claimed",
                     DependencyFence::NONE,
                 )?;
-                // A sign-in that a return of the claimant closed is no way back in through it.
-                let closed: Vec<BindingId> = working
-                    .provider_bindings_of(target_membership_id)
-                    .filter(|binding| {
-                        binding.state.holds_reservation()
-                            && working.closed_by_return(&updated.subject, &binding.key)
-                    })
-                    .map(|binding| binding.binding_id.clone())
-                    .collect();
-                for binding in closed {
-                    working.transition_binding(
-                        &cap.role,
-                        &binding,
-                        BindingTransition::Revoke,
-                        "claim-closed-sign-in",
-                    )?;
-                }
+                working.end_product_sign_in(&cap.role, target_membership_id)?;
+                working.check_start_rules_of(&cap.subject)?;
                 working
                     .memberships
                     .get(target_membership_id)
@@ -506,7 +505,7 @@ impl IdentityRegister {
     /// A repaired merge's terminal successor is a mistaken attribution, not the
     /// continuing human's history. A still-live ambiguous successor remains confined
     /// by its declaration until adjudication resolves it.
-    fn is_repaired_terminal_merge_successor(&self, membership: &MembershipId) -> bool {
+    pub(super) fn is_repaired_terminal_merge_successor(&self, membership: &MembershipId) -> bool {
         self.memberships
             .get(membership)
             .is_some_and(|record| record.state.is_terminal())
@@ -1412,6 +1411,7 @@ mod tests {
             .unwrap();
         let core_session_cap = harness.login_session_capability(core_login, now).unwrap();
         assert!(harness.is_ratahq_core_session(&core_session_cap));
+        let core_session_cap = confirmed_to_link(&mut harness, core_session_cap);
 
         let claimed = harness
             .claim_unclaimed_membership(&core_session_cap, &unclaimed_id, "ceremony-001", now)
@@ -1553,6 +1553,7 @@ mod tests {
         let cap = h
             .login_session_capability(fresh_login(h, APP_B, sub), tokens::NOW)
             .unwrap();
+        let cap = confirmed_to_link(h, cap);
         h.claim_unclaimed_membership(&cap, target, "ceremony-001", now)
             .unwrap();
     }
@@ -1824,6 +1825,7 @@ mod tests {
             let cap = h
                 .login_session_capability(fresh_login(&h, APP_B, "sub-dana"), tokens::NOW)
                 .unwrap();
+            let cap = confirmed_to_link(&mut h, cap);
             assert!(matches!(
                 h.claim_unclaimed_membership(&cap, &id, "ceremony-001", tokens::NOW),
                 Err(IdentityError::SubjectCapabilityRefused {
@@ -1861,10 +1863,12 @@ mod tests {
                 link(&mut h, "sub-invited", "sub-linked"),
             ];
             ended.extend(moved);
-            enrol_codes(&mut h, "sub-linked", 23);
+            // Only somebody with no other account saves codes through the application.
+            if app == APP_A {
+                enrol_codes(&mut h, "sub-linked", 23);
+            }
             outstanding_invitation(&mut h, &declared, 3);
             claim(&mut h, "sub-dana", &declared, tokens::NOW);
-            ended.push(link(&mut h, "sub-linked", "sub-later"));
 
             let after = repair(&h, recorded);
             for binding in &ended {
@@ -1872,11 +1876,11 @@ mod tests {
             }
             assert!(!after.recovery_codes.contains_key(&declared));
             assert!(!invited_to(&after, &declared));
-            // The membership stays hers, with the sign-in from before the merge.
+            // The membership stays hers. Her claim ended the sign-in from before the merge too.
             let kept = after.membership(&declared).unwrap();
             assert_eq!(kept.subject, subject("dana"));
             assert_eq!(kept.state, MembershipState::Active);
-            assert!(after.provider_principal_bound(&fresh_login(&after, APP_A, "sub-declared")));
+            assert!(!after.provider_principal_bound(&fresh_login(&after, APP_A, "sub-declared")));
         }
     }
 
@@ -1900,7 +1904,7 @@ mod tests {
     }
 
     #[test]
-    fn a_split_follows_a_claimed_membership_through_a_merge_of_its_claimant() {
+    fn a_split_opens_no_sign_in_of_a_claimed_membership_after_a_merge_of_its_claimant() {
         for recorded in [true, false] {
             let (mut h, declared) = with_declared();
             core_member(&mut h, "dana", "sub-dana");
@@ -1908,16 +1912,15 @@ mod tests {
             merge_into_declared(&mut h, &declared, APP_A, true);
             let let_in = invited(&mut h, &declared, "sub-invited");
             claim(&mut h, "sub-dana", &declared, tokens::NOW);
-            merge_into(&mut h, "case-later", "eve", "dana", Some(&let_in));
-            let carried = h.binding(&let_in).unwrap().successor.clone().unwrap();
-            let successor = h.binding(&carried).unwrap().membership_id.clone();
-            let again = invited(&mut h, &successor, "sub-again");
+            merge_into(&mut h, "case-later", "eve", "dana", []);
             let own = link_core(&mut h, "eve", "sub-eve", "sub-eve-second");
 
             let after = repair(&h, recorded);
-            for binding in [&carried, &again] {
-                assert_eq!(after.binding(binding).unwrap().state, BindingState::Revoked);
+            assert_eq!(after.binding(&let_in).unwrap().state, BindingState::Revoked);
+            for sub in ["sub-declared", "sub-other", "sub-invited"] {
+                assert!(!after.provider_principal_bound(&fresh_login(&after, APP_A, sub)));
             }
+            assert!(after.product_sign_in_ended(&subject("eve"), &application(APP_A)));
             assert_eq!(after.binding(&own).unwrap().state, BindingState::Active);
         }
     }
@@ -1936,16 +1939,17 @@ mod tests {
             "alias",
             Some(&sign_in),
         );
-        let own = invited(&mut h, &declared, "sub-dana-invited");
-        // Without a record, only a claim known to be older than the merge stays.
-        for (recorded, merged_at, state) in [
-            (true, None, BindingState::Active),
-            (false, Some(tokens::NOW + 1), BindingState::Active),
-            (false, Some(tokens::NOW), BindingState::Revoked),
-            (false, None, BindingState::Revoked),
+        for (recorded, merged_at) in [
+            (true, None),
+            (false, Some(tokens::NOW + 1)),
+            (false, Some(tokens::NOW)),
+            (false, None),
         ] {
             let after = repair_knowing(&h, recorded, merged_at);
-            assert_eq!(after.binding(&own).unwrap().state, state);
+            let kept = after.membership(&declared).unwrap();
+            assert_eq!(kept.subject, subject("dana"));
+            assert_eq!(kept.state, MembershipState::Active);
+            assert!(kept.sign_in_ended_by_link());
         }
     }
 
@@ -2001,15 +2005,14 @@ mod tests {
             );
             let state = after.membership(&target).unwrap().state;
             let login = fresh_login(&after, APP_A, "sub-declared");
+            // Either way the claim ended the login there, and it opens nothing.
+            assert!(!after.provider_principal_bound(&login));
+            assert!(after.login_session_capability(login, tokens::NOW).is_err());
             if !suspended {
                 assert_eq!(state, MembershipState::Active);
-                assert!(after.provider_principal_bound(&login));
                 continue;
             }
             assert_eq!(state, MembershipState::Suspended);
-            // The login there is free to be proved again, and opens nothing meanwhile.
-            assert!(!after.provider_principal_bound(&login));
-            assert!(after.login_session_capability(login, tokens::NOW).is_err());
             // The application's own account stays reserved, so it is not enrolled anew.
             for id in after.indexes.bindings_of(&target) {
                 let binding = after.binding(id).unwrap();
@@ -2022,164 +2025,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_split_leaves_a_membership_somebody_claimed_after_it_moved_on() {
-        for recorded in [true, false] {
-            // The moved sign-in claims the membership for alice, who is merged into carol.
-            let (mut h, target) = with_declared();
-            core_member(&mut h, "alice", "sub-alice");
-            let (_, moved) = core_member(&mut h, "alias", "sub-other");
-            core_member(&mut h, "carol", "sub-carol");
-            core_member(&mut h, "dana", "sub-dana");
-            let own = h
-                .indexes
-                .bindings_of(&target)
-                .find(|id| matches!(h.binding(id).unwrap().key, BindingKey::ExternalPrincipal(_)))
-                .unwrap()
-                .clone();
-            merge_into(&mut h, "case-merge", "alice", "alias", Some(&moved));
-            claim(&mut h, "sub-other", &target, tokens::NOW);
-            let let_in = invited(&mut h, &target, "sub-invited");
-            merge_into(&mut h, "case-later", "carol", "alice", [&own, &let_in]);
-            let next = |id: &BindingId| h.binding(id).unwrap().successor.clone().unwrap();
-            let (own, let_in) = (next(&own), next(&let_in));
-            let carried = h.binding(&own).unwrap().membership_id.clone();
-            h.transition_membership(
-                &provisioner(),
-                &carried,
-                MembershipTransition::Activate,
-                "provisioning-activated",
-            )
-            .unwrap();
-            let linked = link(&mut h, "sub-invited", "sub-linked");
-            claim(&mut h, "sub-dana", &carried, tokens::NOW);
-
-            let after = repair(&h, recorded);
-            let kept = after.membership(&carried).unwrap();
-            assert_eq!(kept.subject, subject("dana"));
-            assert_eq!(kept.state, MembershipState::Active);
-            let state = |id: &BindingId| after.binding(id).unwrap().state;
-            // What the mistaken merge let in before her claim still ends.
-            assert_eq!(state(&let_in), BindingState::Revoked);
-            assert_eq!(state(&linked), BindingState::Revoked);
-            // Without a record nothing tells that this one is older.
-            assert_eq!(state(&own) == BindingState::Active, recorded);
-        }
-    }
-
-    #[test]
-    fn a_split_finds_somebody_elses_claim_anywhere_along_later_merges() {
-        for recorded in [true, false] {
-            // Dana claims after the first later merge, or after the second one.
-            for first in [true, false] {
-                let (mut h, target) = with_declared();
-                core_member(&mut h, "alice", "sub-alice");
-                let (_, moved) = core_member(&mut h, "alias", "sub-other");
-                for (who, sub) in [
-                    ("carol", "sub-carol"),
-                    ("dana", "sub-dana"),
-                    ("eve", "sub-eve"),
-                ] {
-                    core_member(&mut h, who, sub);
-                }
-                let mut own = h
-                    .indexes
-                    .bindings_of(&target)
-                    .find(|id| {
-                        matches!(h.binding(id).unwrap().key, BindingKey::ExternalPrincipal(_))
-                    })
-                    .unwrap()
-                    .clone();
-                merge_into(&mut h, "case-merge", "alice", "alias", Some(&moved));
-                claim(&mut h, "sub-other", &target, tokens::NOW);
-                let mut let_in = invited(&mut h, &target, "sub-invited");
-                let mut carried = target;
-                for (name, into, from, claimed) in [
-                    ("case-later", "carol", "alice", first),
-                    (
-                        "case-last",
-                        "eve",
-                        if first { "dana" } else { "carol" },
-                        !first,
-                    ),
-                ] {
-                    merge_into(&mut h, name, into, from, [&own, &let_in]);
-                    own = h.binding(&own).unwrap().successor.clone().unwrap();
-                    let_in = h.binding(&let_in).unwrap().successor.clone().unwrap();
-                    carried = h.binding(&own).unwrap().membership_id.clone();
-                    h.transition_membership(
-                        &provisioner(),
-                        &carried,
-                        MembershipTransition::Activate,
-                        "provisioning-activated",
-                    )
-                    .unwrap();
-                    if claimed {
-                        claim(&mut h, "sub-dana", &carried, tokens::NOW);
-                    }
-                }
-
-                let after = repair(&h, recorded);
-                let kept = after.membership(&carried).unwrap();
-                assert_eq!(kept.subject, subject(if first { "eve" } else { "dana" }));
-                assert_eq!(kept.state, MembershipState::Active, "{recorded} {first}");
-                let state = |id: &BindingId| after.binding(id).unwrap().state;
-                assert_eq!(state(&let_in), BindingState::Revoked);
-                assert_eq!(state(&own) == BindingState::Active, recorded);
-            }
-        }
-    }
-
-    #[test]
-    fn a_split_ends_a_later_claim_made_through_a_moved_sign_in() {
-        let (mut h, _) = with_declared();
-        // A declared person of APP_B, whose membership there takes RataHQ-level sign-ins.
-        let holder = "enr-1123456789abcdef0123456789abcdef";
-        let elsewhere = application("app-three");
-        h.register_application(&registry(), elsewhere.clone(), tenant_one())
-            .unwrap();
-        let mut declare = |app: &str, who: &str| {
-            let cap = test_bootstrap().grant_enrolment(
-                tenant_one(),
-                application(app),
-                crate::domain::ActorRef::new("workload").unwrap(),
-                EnrolmentOrigin::Workload,
-            );
-            h.enrol_application_account(
-                &cap,
-                ApplicationUserId::new("declared-later").unwrap(),
-                subject(who),
-                epoch(&format!("epoch-{app}")),
-            )
-            .unwrap()
-            .membership
-            .unwrap()
-        };
-        let own = declare(APP_B, holder);
-        let target = declare("app-three", "enr-2123456789abcdef0123456789abcdef");
-        let (_, moved) = core_member(&mut h, "alias", "sub-other");
-        merge_into(&mut h, "case-merge", holder, "alias", Some(&moved));
-        claim(&mut h, "sub-other", &target, tokens::NOW);
-        // Dana takes over the membership the moved sign-in is on, so it now signs in as her.
-        h.register_application(&registry(), application("app-four"), tenant_one())
-            .unwrap();
-        h.register_ratahq_core_provider_route(
-            &policy(),
-            &tenant_one(),
-            tokens::route_config("app-four", "primary"),
-        )
-        .unwrap();
-        let (dana, _) = core_member_of(&mut h, "app-four", "dana", "sub-dana");
-        assert_eq!(h.membership(&dana).unwrap().subject, subject("dana"));
-        let cap = h
-            .login_session_capability(fresh_login(&h, "app-four", "sub-dana"), tokens::NOW)
-            .unwrap();
-        h.claim_unclaimed_membership(&cap, &own, "ceremony-002", tokens::NOW)
-            .unwrap();
-        core_member_of(&mut h, "app-four", "carol", "sub-carol");
-        merge_into(&mut h, "case-later", "carol", holder, []);
+    /// The membership `who` holds in APP_A after a merge carried it to them, in use.
+    fn carried_to(h: &mut RegisterHarness, who: &str) -> MembershipId {
         let carried = h
-            .pair_reserving_membership(&subject("carol"), &elsewhere)
+            .pair_reserving_membership(&subject(who), &application(APP_A))
             .unwrap()
             .membership_id
             .clone();
@@ -2190,22 +2039,98 @@ mod tests {
             "provisioning-activated",
         )
         .unwrap();
-        claim(&mut h, "sub-other", &carried, tokens::NOW);
-        assert_eq!(h.membership(&carried).unwrap().subject, subject("dana"));
+        carried
+    }
 
-        let after = repair(&h, true);
+    #[test]
+    fn nobody_claims_what_a_merge_made_of_a_claimed_membership() {
+        // The moved sign-in claims the membership for alice, who is merged into carol.
+        let (mut h, target) = with_declared();
+        core_member(&mut h, "alice", "sub-alice");
+        let (_, moved) = core_member(&mut h, "alias", "sub-other");
+        core_member(&mut h, "carol", "sub-carol");
+        core_member(&mut h, "dana", "sub-dana");
+        merge_into(&mut h, "case-merge", "alice", "alias", Some(&moved));
+        claim(&mut h, "sub-other", &target, tokens::NOW);
+        merge_into(&mut h, "case-later", "carol", "alice", []);
+        let carried = carried_to(&mut h, "carol");
+        let cap = h
+            .login_session_capability(fresh_login(&h, APP_B, "sub-dana"), tokens::NOW)
+            .unwrap();
+        let cap = confirmed_to_link(&mut h, cap);
+        let before = rows_roundtrip(&h);
         assert_eq!(
-            after.membership(&carried).unwrap().state,
-            MembershipState::Suspended
+            h.claim_unclaimed_membership(&cap, &carried, "ceremony-001", tokens::NOW),
+            Err(IdentityError::SubjectCapabilityRefused {
+                reason: "target membership is not unclaimed"
+            })
         );
-        assert_eq!(
-            after.membership(&own).unwrap().state,
-            MembershipState::Active
-        );
-        assert_eq!(
-            after.membership(&dana).unwrap().state,
-            MembershipState::Active
-        );
+        assert_eq!(*h, before);
+    }
+
+    #[test]
+    fn a_split_finds_somebody_elses_claim_anywhere_along_later_merges() {
+        for recorded in [true, false] {
+            // Dana claims after the first later merge, or after the second one.
+            for first in [true, false] {
+                let (mut h, target) = with_declared();
+                for (who, sub) in [
+                    ("carol", "sub-carol"),
+                    ("dana", "sub-dana"),
+                    ("eve", "sub-eve"),
+                ] {
+                    core_member(&mut h, who, sub);
+                }
+                merge_into_declared(&mut h, &target, APP_A, true);
+                let holder = h.membership(&target).unwrap().subject.clone();
+                let mut carried = target;
+                for (name, into, from, claimed) in [
+                    ("case-later", "carol", holder.as_str(), first),
+                    (
+                        "case-last",
+                        "eve",
+                        if first { "dana" } else { "carol" },
+                        !first,
+                    ),
+                ] {
+                    merge_into(&mut h, name, into, from, []);
+                    carried = carried_to(&mut h, into);
+                    if claimed {
+                        claim(&mut h, "sub-dana", &carried, tokens::NOW);
+                    }
+                }
+
+                let after = repair(&h, recorded);
+                let kept = after.membership(&carried).unwrap();
+                assert_eq!(kept.subject, subject(if first { "eve" } else { "dana" }));
+                assert_eq!(kept.state, MembershipState::Active, "{recorded} {first}");
+                for ended in ["sub-declared", "sub-other"] {
+                    let login = fresh_login(&after, APP_A, ended);
+                    assert!(after.login_session_capability(login, tokens::NOW).is_err());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_split_ends_a_later_claim_made_through_a_moved_sign_in() {
+        for recorded in [true, false] {
+            // The moved sign-in goes on to carol, and claims the membership for her.
+            let (mut h, target) = with_declared();
+            core_member(&mut h, "alice", "sub-alice");
+            let (_, moved) = core_member(&mut h, "alias", "sub-other");
+            let (own, _) = core_member(&mut h, "carol", "sub-carol");
+            merge_into(&mut h, "case-merge", "alice", "alias", Some(&moved));
+            let moved = h.binding(&moved).unwrap().successor.clone().unwrap();
+            merge_into(&mut h, "case-later", "carol", "alice", Some(&moved));
+            claim(&mut h, "sub-other", &target, tokens::NOW);
+            assert_eq!(h.membership(&target).unwrap().subject, subject("carol"));
+
+            let after = repair(&h, recorded);
+            let state = |id: &MembershipId| after.membership(id).unwrap().state;
+            assert_eq!(state(&target), MembershipState::Suspended);
+            assert_eq!(state(&own), MembershipState::Active);
+        }
     }
 
     #[test]
@@ -2303,6 +2228,14 @@ mod tests {
         let (mut register, holder, restored, _) = separated();
         // The second pass starts from the stored rows.
         for _ in 0..2 {
+            let mut sessions = Vec::new();
+            for sub in ["sub-alice", "sub-dana"] {
+                let login = fresh_login(&register, APP_B, sub);
+                let cap = register
+                    .login_session_capability(login, tokens::NOW)
+                    .unwrap();
+                sessions.push(confirmed_to_link(&mut register, cap));
+            }
             let before = register.clone();
             // The declaration came back with the relation, so only its state holds a claim off.
             assert_eq!(
@@ -2340,13 +2273,10 @@ mod tests {
                     .unwrap_err(),
                 IdentityError::ControlNotCurrent { .. }
             ));
-            for sub in ["sub-alice", "sub-dana"] {
-                let cap = register
-                    .login_session_capability(fresh_login(&register, APP_B, sub), tokens::NOW)
-                    .unwrap();
+            for cap in &sessions {
                 assert!(matches!(
                     register
-                        .claim_unclaimed_membership(&cap, &restored, "ceremony-002", tokens::NOW)
+                        .claim_unclaimed_membership(cap, &restored, "ceremony-002", tokens::NOW)
                         .unwrap_err(),
                     IdentityError::SubjectCapabilityRefused {
                         reason: "target membership is not active"
@@ -2461,6 +2391,7 @@ mod tests {
             let cap = after
                 .login_session_capability(fresh_login(&after, APP_B, "sub-dana"), tokens::NOW)
                 .unwrap();
+            let cap = confirmed_to_link(&mut after, cap);
             assert!(
                 after
                     .claim_unclaimed_membership(&cap, &restored, "ceremony-002", tokens::NOW)

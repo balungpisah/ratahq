@@ -15,7 +15,7 @@ use crate::{
     error::ServiceError,
     evidence_intake::evidence_refusal,
     evidence_persistence::{EvidencePersistenceError, ReappliedErasure},
-    removals::{Removal, RemovalsList, RemovalsSettled},
+    removals::{EarlierMembership, ListedMembership, Removal, RemovalsList, RemovalsSettled},
 };
 
 /// Departures applied in one commit.
@@ -34,10 +34,42 @@ fn settle_refusal(error: EvidencePersistenceError) -> ServiceError {
 fn settlement_time() -> Result<u64, ServiceError> {
     match crate::evidence_persistence::system_evidence_clock()() {
         0 => Err(ServiceError::RemovalsRefused {
-            detail: "clock unavailable for listed split".to_owned(),
+            detail: "the clock is unavailable".to_owned(),
         }),
         now => Ok(now),
     }
+}
+
+fn listed_id(listed: &ListedMembership, index: usize) -> Result<MembershipId, ServiceError> {
+    MembershipId::new(listed.membership_id.clone()).map_err(|_| ServiceError::RemovalsRefused {
+        detail: format!("invalid membership on line {}", index + 2),
+    })
+}
+
+fn other_person(index: usize, what: &str) -> ServiceError {
+    ServiceError::RemovalsRefused {
+        detail: format!(
+            "line {} is the {what} of a membership whose id this database holds for another \
+             person, so the list and the database do not belong together",
+            index + 2
+        ),
+    }
+}
+
+/// The memberships an entry names, without those reached through a merge that was split.
+fn applicable<'a>(
+    membership: &'a ListedMembership,
+    earlier: &'a [EarlierMembership],
+    split: &BTreeSet<String>,
+) -> Vec<&'a ListedMembership> {
+    std::iter::once(membership)
+        .chain(
+            earlier
+                .iter()
+                .filter(|origin| origin.through.iter().all(|merge| !split.contains(merge)))
+                .map(|origin| &origin.membership),
+        )
+        .collect()
 }
 
 impl<S: Store + 'static> PersistedService<S> {
@@ -58,6 +90,19 @@ impl<S: Store + 'static> PersistedService<S> {
             self.create_removals(path)?;
         }
         Ok(())
+    }
+
+    /// Commit one step of the settlement, once the rows it leaves are ones a start accepts.
+    async fn settle<Outcome>(
+        &mut self,
+        step: impl FnOnce(&mut crate::RataHqService) -> Result<Outcome, ServiceError>,
+    ) -> Result<Outcome, ServiceError> {
+        self.commit(|owner| {
+            let outcome = step(owner)?;
+            owner.identity().check_start_rules()?;
+            Ok(outcome)
+        })
+        .await
     }
 
     /// Open the removals list, apply every removal this database lacks, then list every removal
@@ -168,7 +213,9 @@ impl<S: Store + 'static> PersistedService<S> {
         // The furthest stage each listed person reached.
         let mut departures: BTreeMap<MembershipId, DepartureStage> = BTreeMap::new();
         let mut erasures = Vec::new();
-        // The highest departed id that an older copy of the register would give out again.
+        // Memberships here whose application's own sign-in a link ended.
+        let mut links = BTreeSet::new();
+        // The highest listed id that an older copy of the register would give out again.
         let mut reissuable: Option<MembershipId> = None;
         for (index, removal) in removals.into_iter().enumerate() {
             match removal {
@@ -195,35 +242,15 @@ impl<S: Store + 'static> PersistedService<S> {
                     // takes the one a repeated split still has to judge.
                     let judged = own.values().any(|leaves| leaves.contains(&leave));
                     let mut present = false;
-                    let applicable = std::iter::once(&membership)
-                        .chain(
-                            earlier
-                                .iter()
-                                .filter(|origin| {
-                                    origin.through.iter().all(|merge| !split.contains(merge))
-                                })
-                                .map(|origin| &origin.membership),
-                        )
-                        .collect::<Vec<_>>();
+                    let applicable = applicable(&membership, &earlier, &split);
                     for listed in &applicable {
-                        let id = MembershipId::new(listed.membership_id.clone()).map_err(|_| {
-                            ServiceError::RemovalsRefused {
-                                detail: format!("invalid membership on line {}", index + 2),
-                            }
-                        })?;
+                        let id = listed_id(listed, index)?;
                         if let Some(held) = self.service.identity().membership(&id) {
                             // Nothing is written yet. Skipping the entry could let a person
                             // back in who left; applying it could end somebody else's
                             // membership.
                             if !list.is_listed(listed, held) {
-                                return Err(ServiceError::RemovalsRefused {
-                                    detail: format!(
-                                        "line {} is the departure of a membership whose id this \
-                                         database holds for another person, so the list and the \
-                                         database do not belong together",
-                                        index + 2
-                                    ),
-                                });
+                                return Err(other_person(index, "departure"));
                             }
                             // A closure still advances the stage. If the leave was
                             // replayed, only its original entries identify who left.
@@ -250,6 +277,28 @@ impl<S: Store + 'static> PersistedService<S> {
                                 *current = candidate;
                             }
                             *furthest = (*furthest).max(stage);
+                        }
+                        if self.service.identity().would_reissue(&id) {
+                            reissuable = reissuable.max(Some(id));
+                        }
+                    }
+                    settled.not_present += u64::from(!present);
+                }
+                Removal::Link {
+                    membership,
+                    earlier,
+                } => {
+                    let mut present = false;
+                    for listed in applicable(&membership, &earlier, &split) {
+                        let id = listed_id(listed, index)?;
+                        if let Some(held) = self.service.identity().membership(&id) {
+                            if !list.is_listed(listed, held) {
+                                return Err(other_person(index, "link"));
+                            }
+                            present = true;
+                            if !held.sign_in_ended_by_link() {
+                                links.insert(id.clone());
+                            }
                         }
                         if self.service.identity().would_reissue(&id) {
                             reissuable = reissuable.max(Some(id));
@@ -290,11 +339,6 @@ impl<S: Store + 'static> PersistedService<S> {
                 }
             }
         }
-        for (case, leaves) in pending {
-            let now = settlement_time()?;
-            self.commit(|owner| owner.end_listed_split_access(&case, now, &leaves))
-                .await?;
-        }
         // A backup can hold a cancelled leave open without the merge whose split cancelled it.
         let stale = self.service.identity().departures().any(|(row, stage)| {
             stage == DepartureStage::Left
@@ -302,28 +346,51 @@ impl<S: Store + 'static> PersistedService<S> {
                     .departure_id()
                     .is_some_and(|leave| cancelled.contains(leave))
         });
-        if stale {
+        // The links after the splits. A merge that was undone before the link still stands on this
+        // copy, and the link must not close the sign-in of the person it joined by mistake. The
+        // order follows from the rules: a linked account that was merged is not linked again, so a
+        // merge that stands here is older than every link this copy lacks.
+        // A leave cancelled here may give back a sign-in that a link ends.
+        //
+        // One commit and one check at its end: each part may need another one, which its place
+        // in the list says nothing about, before the rows are ones a start accepts.
+        if stale || !pending.is_empty() || !links.is_empty() || reissuable.is_some() {
             let now = settlement_time()?;
-            self.commit(|owner| owner.cancel_listed_leaves(&cancelled, now))
-                .await?;
+            self.settle(|owner| {
+                for (case, leaves) in &pending {
+                    owner.end_listed_split_access(case, now, leaves)?;
+                }
+                if stale {
+                    owner.cancel_listed_leaves(&cancelled, now)?;
+                }
+                if !links.is_empty() {
+                    owner.end_listed_links(&links)?;
+                }
+                if let Some(departed) = &reissuable {
+                    owner.retire_membership_id(departed)?;
+                }
+                Ok(())
+            })
+            .await?;
+            settled.links_applied = links.len() as u64;
         }
-        if let Some(departed) = reissuable {
-            self.commit(|owner| owner.retire_membership_id(&departed))
-                .await?;
-        }
+        // Apart from those, in parts that a commit can hold: a departure only ends sign-ins, so
+        // every part of them leaves rows that a start accepts.
         let missing: Vec<_> = departures
             .iter()
             .filter(|(id, stage)| self.service.identity().departure_is_missing(id, **stage))
             .map(|(id, stage)| (id.clone(), *stage))
             .collect();
         for batch in missing.chunks(DEPARTURES_PER_COMMIT) {
-            self.commit(|owner| {
+            let now = settlement_time()?;
+            self.settle(|owner| {
                 for (membership, stage) in batch {
                     let (_, _, id, starter, notified) = &facts[membership];
                     owner.apply_recorded_departure(
                         membership,
                         *stage,
                         Some((id, starter.as_ref(), *notified)),
+                        Some(now),
                     )?;
                 }
                 Ok(())
@@ -371,6 +438,16 @@ impl<S: Store + 'static> PersistedService<S> {
         for departure in departures {
             list.append(departure?).await?;
         }
+        // What was only applied again here is already listed under the link itself.
+        let linked: Vec<_> = self
+            .service
+            .identity()
+            .linked_memberships()
+            .map(|membership| list.link(self.service.identity(), membership))
+            .collect();
+        for link in linked {
+            list.append(link).await?;
+        }
         let mut tenants: BTreeSet<_> = self.service.registry().tenant_ids().cloned().collect();
         if let Some(catalog) = self.service.core.contextual_evidence() {
             tenants.extend(catalog.keys().signer_tenants());
@@ -402,6 +479,17 @@ impl<S: Store + 'static> PersistedService<S> {
 }
 
 impl<S: Store> PersistedService<S> {
+    /// List the link just committed for `membership`, like [`Self::list_departure`].
+    pub(crate) async fn list_link(&self, membership: &MembershipId) -> Result<(), ServiceError> {
+        let register = self.service.identity();
+        if let Some(list) = &self.removals
+            && let Some(membership) = register.membership(membership)
+        {
+            list.append(list.link(register, membership)).await?;
+        }
+        Ok(())
+    }
+
     /// List the departure just committed for `membership`. A failure is reported by
     /// [`super::PersistenceHealth`], which stops the process.
     pub(crate) async fn list_departure(

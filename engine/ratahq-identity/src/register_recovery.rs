@@ -13,6 +13,9 @@ impl IdentityRegister {
     /// kept on the person with every earlier one since control was last current: none of them
     /// may complete the recovery that answers this compromise. Each membership keeps what it
     /// was before.
+    ///
+    /// Somebody merged away is refused: their sign-ins belong to whoever they were merged into,
+    /// so it would stop none of them, and the merge could never be split again.
     pub fn record_compromise(
         &mut self,
         cap: &RoleCapability,
@@ -28,6 +31,7 @@ impl IdentityRegister {
                 ],
                 "record-compromise",
             )?;
+            register.require_standing(subject)?;
             // A compromise is a real narrowing: recording it again for a person whose control is
             // already compromised would only re-fence what is fenced and advance its epochs. The
             // one exception is a compromise whose recorder is unknown: recording it again is how
@@ -117,6 +121,18 @@ impl IdentityRegister {
         self.person_mut(subject)?
             .compromise_held_names
             .extend(names);
+        // Its person came by none of them safely any more, so no split gives one back.
+        let waiting: Vec<BindingId> = self
+            .memberships_of(subject)
+            .flat_map(|membership| self.provider_bindings_of(&membership.membership_id))
+            .filter(|binding| binding.left_out_by_link)
+            .map(|binding| binding.binding_id.clone())
+            .collect();
+        for id in waiting {
+            if let Some(binding) = self.bindings.get_mut(&id) {
+                binding.left_out_by_link = false;
+            }
+        }
         Ok(())
     }
 
@@ -214,10 +230,15 @@ impl IdentityRegister {
             .ok_or(IdentityError::RecoveryRefused {
                 reason: "the quarantine end overflows",
             })?;
-        let added_through = self
-            .recovery_codes
-            .get(membership)
-            .and_then(|set| set.added_through.clone());
+        let codes = self.recovery_codes.get(membership);
+        if codes.is_some_and(|set| {
+            !self.confirms_for_person(subject, membership, set.added_through.as_ref())
+        }) {
+            return Err(IdentityError::ConfirmsOneMembership {
+                action: "begin-recovery",
+            });
+        }
+        let added_through = codes.and_then(|set| set.added_through.clone());
         let revoked: Vec<MembershipId> = self
             .indexes
             .memberships_of(subject)
@@ -290,7 +311,9 @@ impl IdentityRegister {
 
     /// Enrol (or replace) the recovery codes of the capability's own membership: an ordinary
     /// session with a fresh `recovery-codes` step-up, current person control, and a membership
-    /// that is neither terminal nor leaving. Only lookups and keyed verifiers are kept.
+    /// that is neither terminal nor leaving. The codes recover the whole person, so the session's
+    /// sign-in must count for the whole person (`confirms_for_person`). Only lookups and
+    /// keyed verifiers are kept.
     /// Returns the set's generation.
     pub fn enroll_recovery_codes(
         &mut self,
@@ -315,6 +338,7 @@ impl IdentityRegister {
                 SubjectSessionClass::Ordinary,
             )?;
             register.require_step_up(cap, crate::subject::StepUpAction::RecoveryCodes)?;
+            register.require_confirms_for_person(cap, "recovery-codes")?;
             let membership = register.memberships.get(&membership_id).ok_or_else(|| {
                 IdentityError::UnknownMembership {
                     membership: membership_id.to_string(),
@@ -380,7 +404,8 @@ impl IdentityRegister {
     /// Begin recovery with a presented recovery code; no provider account is needed. The
     /// code must verify against an enrolled set of a non-terminal, non-leaving membership of a
     /// person who may begin (not already recovery-held, not uncontrolled, refused, retired or
-    /// superseded). The whole set of that membership — and every other set of the person — is
+    /// superseded), and must have been saved through a sign-in that counts for the whole person
+    /// as they are now. The whole set of that membership — and every other set of the person — is
     /// consumed, control becomes recovery-held and the quarantine starts. Every refusal is the
     /// same [`IdentityError::RecoveryRefused`].
     ///
@@ -625,7 +650,7 @@ impl IdentityRegister {
             {
                 return Err(IdentityError::RecoveryAdjudicatorConflict);
             }
-            register.apply_complete_recovery(cap, subject)?;
+            register.apply_complete_recovery(cap, subject, now)?;
             register.recovery_attempts.remove(subject);
             Ok(())
         })
@@ -635,6 +660,7 @@ impl IdentityRegister {
         &mut self,
         cap: &RoleCapability,
         subject: &SubjectId,
+        now: u64,
     ) -> Result<(), IdentityError> {
         require_capability(
             cap,
@@ -665,14 +691,17 @@ impl IdentityRegister {
             checked_advance(membership.binding_epoch, "binding-epoch")?;
         }
         // Reserve every event before changing credentials or control.
-        let end_passkeys = self.has_passkeys(subject);
+        let end_passkeys = self.has_usable_passkeys(subject, now);
         self.require_sequence_headroom(1 + live.len() as u64 + u64::from(end_passkeys))?;
+        self.clear_departure_passkeys_for_recovery(subject, now);
         if end_passkeys {
             self.end_passkeys(
                 cap,
                 subject,
-                passkeys::PasskeyEnd::Recovery("recovery-completed"),
+                passkeys::PasskeyEnd::Recovery("recovery-completed", now),
             )?;
+        } else {
+            self.drop_expired_passkeys_for_recovery(subject, now);
         }
 
         let person_epoch =

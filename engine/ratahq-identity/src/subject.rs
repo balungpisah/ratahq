@@ -33,7 +33,10 @@ pub const STEP_UP_MAX_AGE_SECONDS: u64 = 300;
 #[serde(rename_all = "kebab-case")]
 pub enum StepUpAction {
     Leave,
+    /// Link another sign-in method to the session's membership.
     Link,
+    /// Link one application's account to the person. The step-up names the account.
+    LinkAccount,
     Unlink,
     /// Enrol (or replace) the membership's recovery codes (plan §6).
     RecoveryCodes,
@@ -52,6 +55,7 @@ impl StepUpAction {
         match self {
             Self::Leave => "leave",
             Self::Link => "link",
+            Self::LinkAccount => "link-account",
             Self::Unlink => "unlink",
             Self::RecoveryCodes => "recovery-codes",
             Self::AddPasskey => "add-passkey",
@@ -65,6 +69,7 @@ impl StepUpAction {
         match token {
             "leave" => Some(Self::Leave),
             "link" => Some(Self::Link),
+            "link-account" => Some(Self::LinkAccount),
             "unlink" => Some(Self::Unlink),
             "recovery-codes" => Some(Self::RecoveryCodes),
             "add-passkey" => Some(Self::AddPasskey),
@@ -87,6 +92,9 @@ pub struct StepUp {
     /// The number of the passkey used; absent for a provider sign-in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passkey: Option<u64>,
+    /// The number of the account that a `link-account` step-up links; absent for the others.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<u64>,
 }
 
 /// What a durable subject session stores to re-derive its capability at every use
@@ -152,8 +160,8 @@ impl SubjectSessionAnchor {
             &step_up_at,
         ];
         let mut message = Vec::new();
-        // A recovery-code origin, a recorded route and the passkey behind a step-up are covered
-        // too, each behind its own label; an anchor with none of them keeps its v2 bytes.
+        // A recovery-code origin, a recorded route, and the passkey behind a step-up and the
+        // account it names are covered too, each behind its own label; an anchor with none of them keeps its v2 bytes.
         let mut fields = fields.to_vec();
         if self.recovery_code {
             fields.push("recovery-code");
@@ -167,6 +175,13 @@ impl SubjectSessionAnchor {
             .map(|ordinal| ordinal.to_string());
         if let Some(ordinal) = &passkey {
             fields.extend(["passkey", ordinal]);
+        }
+        let account = self
+            .step_up
+            .and_then(|step_up| step_up.account)
+            .map(|ordinal| ordinal.to_string());
+        if let Some(ordinal) = &account {
+            fields.extend(["account", ordinal]);
         }
         for field in fields {
             message.extend_from_slice(&(field.len() as u64).to_be_bytes());

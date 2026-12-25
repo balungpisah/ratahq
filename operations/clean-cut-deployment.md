@@ -388,12 +388,24 @@ a merge can be split only once. The proposal names that person in `not_restored`
 known to be theirs to them instead. Only where a restored database cannot tell who left does
 `ambiguous` separate the two people; the proposal then names that person in `left_without_sign_in`.
 
+A split gives back each sign-in that its merge closed only because the other person had linked an
+account in that application: whoever linked nothing signs in there as before. The proposal names
+them in `sign_ins_given_back`. A sign-in that something else ended since, such as a return, a
+recorded compromise or an adjudicator's decision, stays ended. A linked account stays closed to the
+application's own sign-in, whoever the split leaves it with; `kept_closed_by_link` names those
+memberships. Marked `ambiguous`, both people's accounts there stay closed for good, also for whoever
+used one before it was linked. Assign what is known to be theirs instead.
+
 A split cancels an unfinished leave started through access the split ends or
 whose starter cannot be established. The membership returns to its earlier
 state, including any restriction. Independent holds still apply. The owner's
 own leave stands, also when you repeat a split after a restore and only the
 removals list shows whose leave it is. A finished departure cannot be undone.
-Cancelling a leave does not restore any passkeys that the leave ended.
+Cancelling a leave brings back the passkeys that this leave ended. It does not
+bring back one that was added through access the split ends, one whose removal
+had taken effect before, or any after a recovery completed in between. A removal
+that was waiting waits 72 hours again. The application's own sign-in on a linked
+account stays ended.
 
 Check the identity journal for `leave-cancelled` alongside the original leave.
 Where the application received the leave, its tenant management history also

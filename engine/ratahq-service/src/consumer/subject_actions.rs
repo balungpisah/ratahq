@@ -55,6 +55,41 @@ pub(crate) fn class_insufficient() -> ServiceError {
     }
 }
 
+/// The sign-in counts for its own membership only, and the action concerns the whole person.
+fn other_accounts() -> ServiceError {
+    ServiceError::ConsumerRefused {
+        code: "subject-session-class-insufficient",
+        detail: "this sign-in is for one of your accounts; sign in to RataHQ itself for what \
+                 concerns all of them"
+            .to_owned(),
+    }
+}
+
+pub(crate) fn recovery_codes_required() -> ServiceError {
+    ServiceError::ConsumerRefused {
+        code: "subject-recovery-codes-required",
+        detail: "save recovery codes for your RataHQ account first".to_owned(),
+    }
+}
+
+fn account_already_held(application: &str) -> ServiceError {
+    ServiceError::ConsumerRefused {
+        code: "subject-account-already-held",
+        detail: format!(
+            "you already have an account at {application}, and a person has one there; nothing \
+             was changed"
+        ),
+    }
+}
+
+/// The person linked the account, so its application no longer speaks for their permission.
+pub(crate) fn permission_needs_person() -> ServiceError {
+    ServiceError::ConsumerRefused {
+        code: "owner-presentation-needs-person",
+        detail: "the account is linked: only its person can permit this, from RataHQ".to_owned(),
+    }
+}
+
 pub(crate) fn confirmation_required() -> ServiceError {
     ServiceError::ConsumerRefused {
         code: "subject-confirmation-required",
@@ -78,6 +113,9 @@ pub(crate) fn subject_action_refusal(error: IdentityError) -> ServiceError {
         IdentityError::PasskeyRefused { refusal } => {
             super::subject_passkeys::passkey_refusal(refusal)
         }
+        IdentityError::ConfirmsOneMembership { .. } => other_accounts(),
+        IdentityError::LinkNeedsRecoveryCodes => recovery_codes_required(),
+        IdentityError::AccountAlreadyHeld { application } => account_already_held(&application),
         IdentityError::SubjectMismatch { .. } | IdentityError::SubjectCapabilityRefused { .. } => {
             subject_refused()
         }
@@ -353,7 +391,7 @@ impl RataHqService {
             .identity()
             .stepped_up_capability_from_anchor(anchor, StepUpAction::Leave, now)
             .map_err(subject_action_refusal)?;
-        let departure = self.subject_leave_application(cap)?;
+        let departure = self.subject_leave_application_at(cap, now)?;
         self.note_subject_leave(&anchor.membership)?;
         let departure_anchor = self
             .identity()

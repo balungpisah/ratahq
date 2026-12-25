@@ -110,6 +110,17 @@ pub struct PreparedClaimLink {
     pub membership_handle: String,
 }
 
+/// What a person sees about a claim link before they accept it.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubjectClaimPreview {
+    /// The application whose account the link is for. Its own sign-in ends for this person when
+    /// they accept.
+    pub application: String,
+    /// Whether the person has the saved recovery codes that accepting needs.
+    pub recovery_codes_saved: bool,
+}
+
 /// The durable result of a subject accepting a workload-initiated claim link.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -283,7 +294,8 @@ impl RataHqService {
 
     /// Execute the person-consented half of the two-sided claim ceremony inside a durable
     /// operation, re-parenting `target_membership_id` onto the signed-in human's canonical
-    /// subject without changing its membership handle.
+    /// subject without changing its membership handle. The application's own sign-in there ends in
+    /// the same operation.
     pub(crate) fn subject_accept_claim_operation(
         &mut self,
         prepared: PreparedConsumerOperation<super::SubjectActionCommand>,
@@ -296,7 +308,11 @@ impl RataHqService {
         self.client_authority_mut().observe_service_time(now)?;
         let cap = self
             .identity()
-            .capability_from_anchor(anchor)
+            .stepped_up_capability_from_anchor(
+                anchor,
+                ratahq_identity::StepUpAction::LinkAccount,
+                now,
+            )
             .map_err(super::subject_action_refusal)?;
         let claimed = self
             .subject_claim_membership(&cap, target_membership_id, ceremony_id, now)

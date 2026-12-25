@@ -259,7 +259,9 @@ pub fn identity_problem_code(error: &IdentityError) -> Option<&'static str> {
         | IdentityError::ControlNotCurrent { .. }
         | IdentityError::InvalidMembershipTransition { .. }
         | IdentityError::InvalidBindingTransition { .. }
+        | IdentityError::ProductSignInEnded { .. }
         | IdentityError::SplitDepartureUndecided
+        | IdentityError::PersonStandsNoMore { .. }
         | IdentityError::MergeCaseRefused { .. }
         | IdentityError::SplitAssignmentIncomplete { .. }
         | IdentityError::SplitAssignmentForeign { .. }
@@ -290,7 +292,11 @@ pub(crate) fn identity_refusal(error: IdentityError) -> ServiceError {
     match identity_problem_code(&error) {
         Some(code) => ServiceError::ConsumerRefused {
             code,
-            detail: if matches!(error, IdentityError::SplitDepartureUndecided) {
+            // Only adjudicators, who named these people themselves, can cause either.
+            detail: if matches!(
+                error,
+                IdentityError::SplitDepartureUndecided | IdentityError::PersonStandsNoMore { .. }
+            ) {
                 error.to_string()
             } else {
                 identity_refusal_detail(code).to_owned()

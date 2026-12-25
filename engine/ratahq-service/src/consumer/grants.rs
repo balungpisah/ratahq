@@ -213,7 +213,7 @@ impl RataHqService {
         // membership scope, not a free-text subject other applications could reinterpret.
         let admitted = self
             .core
-            .admit_membership_subject(workload, &command.subject)?;
+            .admit_application_permission(workload, &command.subject)?;
         let stored_subject = admitted.handle.as_str().to_owned();
         let consent_revision = self
             .owner_grants_mut()
@@ -332,7 +332,7 @@ impl RataHqService {
         // identity binding together.
         let admitted = self
             .core
-            .admit_membership_subject(workload, &command.subject)?;
+            .admit_application_permission(workload, &command.subject)?;
         let stored_subject = admitted.handle.as_str().to_owned();
         let consent_revision = self
             .owner_grants_mut()

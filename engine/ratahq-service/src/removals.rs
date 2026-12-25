@@ -1,6 +1,7 @@
 //! The removals list: a file, kept apart from the database backups, with every departure and
-//! every erasure. After a restore from an older backup it is applied again before the service
-//! opens, so a person who left stays gone and an erased record stays erased.
+//! every erasure, and with every account a person linked. After a restore from an older backup it
+//! is applied again before the service opens, so a person who left stays gone, an erased record
+//! stays erased, and the application's own sign-in to a linked account stays ended.
 //!
 //! The database stays the source. The file is a copy of what it holds: each removal is appended
 //! right after its commit, and [`crate::persistence::PersistedService::settle_removals`] brings
@@ -18,7 +19,9 @@
 //! The file holds no names and no account references. A departure is the ids of the memberships
 //! that were one person's relation to one application, each with keyed checks over the subjects it
 //! had. A claim changes the subject of a membership and a merge gives it a successor with another
-//! id, so an older database can hold the relation under any of them. An erasure is the signed
+//! id, so an older database can hold the relation under any of them. A link names its membership
+//! in the same way. Only the end of the application's sign-in is applied again; the person links
+//! the account anew. An erasure is the signed
 //! transition itself, which can carry the justification its author wrote; a record never changes
 //! its id or content, so that names it in any older database.
 
@@ -49,7 +52,7 @@ use crate::{
     authority_integrity::RemovalsKey, error::ServiceError, evidence_persistence::StoredErasure,
 };
 
-pub const REMOVALS_LIST_SCHEMA: &str = "ratahq-removals-list/6";
+pub const REMOVALS_LIST_SCHEMA: &str = "ratahq-removals-list/7";
 const HEADER_DOMAIN: &str = "ratahq:removals-list:header:v1";
 const LINE_DOMAIN: &str = "ratahq:removals-list:line:v1";
 const PERSON_DOMAIN: &str = "ratahq:removals-list:person:v1";
@@ -120,9 +123,15 @@ pub(crate) enum Removal {
         tenant_id: TenantId,
         transition: Box<StoredErasure>,
     },
+    /// A person linked this membership, which ended the application's own sign-in to it.
+    Link {
+        membership: ListedMembership,
+        /// The memberships that were the same relation before it.
+        earlier: Vec<EarlierMembership>,
+    },
 }
 
-/// Every merge on this path must still stand for the departure to apply.
+/// Every merge on this path must still stand for the departure or the link to apply.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct EarlierMembership {
@@ -130,7 +139,7 @@ pub(crate) struct EarlierMembership {
     pub(crate) through: Vec<String>,
 }
 
-/// One membership of a departure.
+/// One membership of a departure or a link.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ListedMembership {
@@ -147,6 +156,7 @@ enum RemovalId {
     Departure(String, String, DepartureStage),
     Split(String, BTreeSet<String>, BTreeSet<String>),
     Erasure(TenantId, String),
+    Link(String),
 }
 
 impl Removal {
@@ -167,6 +177,7 @@ impl Removal {
                 tenant_id,
                 transition,
             } => RemovalId::Erasure(tenant_id.clone(), transition.transition_id().to_owned()),
+            Self::Link { membership, .. } => RemovalId::Link(membership.membership_id.clone()),
         }
     }
 }
@@ -329,17 +340,7 @@ impl RemovalsList {
             starter: membership.departure_starter().cloned(),
             notified: membership.departure_notified(),
             membership: self.listed(membership),
-            earlier: register
-                .departure_origins(&membership.membership_id)
-                .into_iter()
-                .map(|(earlier, through)| EarlierMembership {
-                    membership: self.listed(earlier),
-                    through: through
-                        .into_iter()
-                        .map(|merge| self.merge_tag(merge))
-                        .collect(),
-                })
-                .collect(),
+            earlier: self.earlier(register, membership),
             stage,
             replayed_close: stage == DepartureStage::Closed
                 && listed_leave
@@ -350,6 +351,37 @@ impl RemovalsList {
                 .map(|merge| self.merge_tag(merge))
                 .collect(),
         })
+    }
+
+    /// The entry of the link of `membership`.
+    pub(crate) fn link(
+        &self,
+        register: &IdentityRegister,
+        membership: &MembershipRecord,
+    ) -> Removal {
+        Removal::Link {
+            membership: self.listed(membership),
+            earlier: self.earlier(register, membership),
+        }
+    }
+
+    /// The memberships that were the relation of `membership` before it.
+    fn earlier(
+        &self,
+        register: &IdentityRegister,
+        membership: &MembershipRecord,
+    ) -> Vec<EarlierMembership> {
+        register
+            .departure_origins(&membership.membership_id)
+            .into_iter()
+            .map(|(earlier, through)| EarlierMembership {
+                membership: self.listed(earlier),
+                through: through
+                    .into_iter()
+                    .map(|merge| self.merge_tag(merge))
+                    .collect(),
+            })
+            .collect()
     }
 
     /// The entry of the split of `merge`.
@@ -569,6 +601,7 @@ impl State {
                         | "ratahq-removals-list/3"
                         | "ratahq-removals-list/4"
                         | "ratahq-removals-list/5"
+                        | "ratahq-removals-list/6"
                 ) && header.operator == operator
                     && mac_matches(&header_mac(key, &header.schema, operator), &header.mac)
                 {
@@ -694,6 +727,8 @@ pub struct RemovalsSettled {
     pub listed: u64,
     /// Departures and erasures the database lacked and now has.
     pub departures_applied: u64,
+    /// Links whose end of the application's own sign-in the database lacked and now has.
+    pub links_applied: u64,
     /// Splits the adjudicators still need to repeat after restore.
     pub splits_pending: u64,
     pub erasures_applied: u64,
@@ -779,7 +814,7 @@ mod tests {
         let path = directory.list();
         let key = removals_key(&custody()).unwrap();
         let operator = operator().as_str().to_owned();
-        for version in [1, 2, 3, 4, 5, 7] {
+        for version in [1, 2, 3, 4, 5, 6, 8] {
             let schema = format!("ratahq-removals-list/{version}");
             let header = Header {
                 mac: encode_hex(&key.tag(&signing_message(
@@ -791,7 +826,7 @@ mod tests {
             };
             std::fs::write(&path, encode_line(&header).unwrap()).unwrap();
             let error = open(&path).unwrap_err();
-            if version == 7 {
+            if version == 8 {
                 assert!(matches!(error, RemovalsError::Invalid { line: 1 }));
             } else {
                 let detail = error.to_string();
@@ -840,12 +875,12 @@ mod tests {
         list.append(closed).await.unwrap();
         assert_eq!(open(&path).unwrap().1, 1);
         let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.contains("ratahq-removals-list/6"));
+        assert!(text.contains("ratahq-removals-list/7"));
         let flag = r#","replayed_close":true"#;
         assert!(text.contains(flag));
         for (invalid, line) in [
             (
-                text.replace("ratahq-removals-list/6", "ratahq-removals-list/4"),
+                text.replace("ratahq-removals-list/7", "ratahq-removals-list/4"),
                 1,
             ),
             (text.replace(flag, ""), 2),

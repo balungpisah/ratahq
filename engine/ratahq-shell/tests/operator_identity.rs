@@ -550,18 +550,34 @@ async fn the_adjudicator_credential_must_be_distinct_and_needs_the_operator_role
     assert!(without.is_err());
 }
 
+fn adjudicator_temp_dir_at(nanos: u128) -> std::path::PathBuf {
+    static DIR_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let counter = DIR_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    std::env::temp_dir().join(format!(
+        "ratahq-shell-adjudicator-{}-{nanos}-{counter}",
+        std::process::id(),
+    ))
+}
+
+#[test]
+fn adjudicator_temp_dirs_stay_unique_at_the_same_clock_tick() {
+    let fixed_nanos = 1_798_167_032_486_778_729;
+    assert_ne!(
+        adjudicator_temp_dir_at(fixed_nanos),
+        adjudicator_temp_dir_at(fixed_nanos)
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn the_adjudicator_credential_file_must_be_owner_only() {
     use std::os::unix::fs::PermissionsExt;
-    let directory = std::env::temp_dir().join(format!(
-        "ratahq-shell-adjudicator-{}-{}",
-        std::process::id(),
+    let directory = adjudicator_temp_dir_at(
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
-            .as_nanos()
-    ));
+            .as_nanos(),
+    );
     std::fs::create_dir(&directory).unwrap();
     let path = directory.join("adjudicator-credential.json");
     Credential::generate(ADJUDICATOR, "key-local-adjudicator")

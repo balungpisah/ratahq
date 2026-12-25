@@ -220,8 +220,9 @@ pub use membership::{
     MembershipState, MembershipTransition, next_binding_state, next_membership_state,
 };
 pub use passkey::{
-    MAX_PASSKEY_NAME_CHARS, NEW_PASSKEY_WAIT_SECONDS, PASSKEY_REMOVAL_WAIT_SECONDS,
-    PasskeyAddition, PasskeyRecord, PasskeyRefusal, PasskeyRemoval, PasskeySet,
+    MAX_KEPT_REMOVED_PASSKEYS, MAX_PASSKEY_NAME_CHARS, NEW_PASSKEY_WAIT_SECONDS,
+    PASSKEY_REMOVAL_WAIT_SECONDS, PasskeyAddition, PasskeyRecord, PasskeyRefusal, PasskeyRemoval,
+    PasskeyRemovalAct, PasskeyRemovalActKind, PasskeySet, PasskeySplitNotice, max_stored_passkeys,
 };
 pub use person::{
     ControlState, ParticipationEpochRecord, ParticipationEpochStatus, PersonDisposition,

@@ -675,10 +675,31 @@ impl RataHqService {
         self.subject_leave_with_id(cap, ratahq_identity::register::DepartureId::fresh()?)
     }
 
+    pub(crate) fn subject_leave_application_at(
+        &mut self,
+        cap: ratahq_identity::SubjectCapability,
+        now: u64,
+    ) -> Result<ratahq_identity::SubjectCapability, ServiceError> {
+        self.subject_leave_with_id_at(
+            cap,
+            ratahq_identity::register::DepartureId::fresh()?,
+            Some(now),
+        )
+    }
+
     pub(crate) fn subject_leave_with_id(
         &mut self,
         cap: ratahq_identity::SubjectCapability,
         id: ratahq_identity::register::DepartureId,
+    ) -> Result<ratahq_identity::SubjectCapability, ServiceError> {
+        self.subject_leave_with_id_at(cap, id, None)
+    }
+
+    fn subject_leave_with_id_at(
+        &mut self,
+        cap: ratahq_identity::SubjectCapability,
+        id: ratahq_identity::register::DepartureId,
+        now: Option<u64>,
     ) -> Result<ratahq_identity::SubjectCapability, ServiceError> {
         let subject = cap.subject().clone();
         let application =
@@ -689,7 +710,12 @@ impl RataHqService {
                     detail: "the subject capability names no membership".to_owned(),
                 })?;
         let identity = self.touch_identity();
-        identity.leave_application_with_id(&cap, &subject, &application, id)?;
+        match now {
+            Some(now) => {
+                identity.leave_application_with_id_at(&cap, &subject, &application, id, now)?
+            }
+            None => identity.leave_application_with_id(&cap, &subject, &application, id)?,
+        };
         Ok(identity.departure_capability(cap)?)
     }
 
@@ -753,6 +779,18 @@ impl RataHqService {
         Ok(())
     }
 
+    /// End the applications' own sign-ins that listed links ended, on a copy from before them.
+    pub(crate) fn end_listed_links(
+        &mut self,
+        memberships: &std::collections::BTreeSet<ratahq_identity::domain::MembershipId>,
+    ) -> Result<(), ServiceError> {
+        let actor = ratahq_identity::domain::ActorRef::new("removals-list")?;
+        let cap = self
+            .bootstrap
+            .grant(IdentityActorRole::ConstitutionalPolicyAuthority, actor)?;
+        Ok(self.touch_identity().end_listed_links(&cap, memberships)?)
+    }
+
     /// Cancel leaves a listed split cancelled, where this copy lacks that split's merge.
     pub(crate) fn cancel_listed_leaves(
         &mut self,
@@ -763,7 +801,9 @@ impl RataHqService {
         let cap = self
             .bootstrap
             .grant(IdentityActorRole::ConstitutionalPolicyAuthority, actor)?;
-        let cancelled = self.touch_identity().cancel_listed_leaves(&cap, leaves)?;
+        let cancelled = self
+            .touch_identity()
+            .cancel_listed_leaves(&cap, leaves, now)?;
         self.publish_leave_cancellations(cancelled, now)
     }
 
@@ -776,13 +816,14 @@ impl RataHqService {
         membership_id: &ratahq_identity::domain::MembershipId,
         stage: ratahq_identity::DepartureStage,
     ) -> Result<bool, ServiceError> {
-        self.apply_recorded_departure(membership_id, stage, None)
+        self.apply_recorded_departure(membership_id, stage, None, None)
     }
     pub(crate) fn apply_recorded_departure(
         &mut self,
         membership_id: &ratahq_identity::MembershipId,
         stage: ratahq_identity::DepartureStage,
         facts: Option<(&str, Option<&ratahq_identity::domain::BindingId>, bool)>,
+        now: Option<u64>,
     ) -> Result<bool, ServiceError> {
         let actor = ratahq_identity::domain::ActorRef::new("removals-list")?;
         let consent_scope = self.membership_consent_scope(membership_id);
@@ -794,12 +835,13 @@ impl RataHqService {
         let identity =
             Self::touch_component(&mut self.core.identity, &mut self.dirty.identity, backup);
         let applied = match facts {
-            Some(facts) => identity.replay_listed_departure(
+            Some(facts) => identity.replay_listed_departure_at(
                 &self.bootstrap,
                 actor,
                 membership_id,
                 stage,
                 facts,
+                now,
             )?,
             None => identity.reapply_departure(&self.bootstrap, actor, membership_id, stage)?,
         };

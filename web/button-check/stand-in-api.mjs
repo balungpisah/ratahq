@@ -343,6 +343,7 @@ export function createStandInApi(contract, meStatic) {
     leaveSubjectMembership: () => contract.fixture("subject-action-operation-response"),
     closeSubjectDeparture: () => contract.fixture("subject-action-operation-response"),
     enrollSubjectRecoveryCodes: () => contract.fixture("subject-recovery-codes-response"),
+    previewSubjectClaimLink: () => contract.fixture("subject-claim-preview-response"),
     acceptSubjectClaimLink: () => ({
       result: {
         operation_id: newOperation("workload"),

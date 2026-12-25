@@ -23,15 +23,30 @@ const FILES: [&str; 7] = [
     "bootstrap-summary.json",
 ];
 
+fn temporary_path_at(label: &str, nonce: u128) -> PathBuf {
+    static PATH_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let counter = PATH_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    std::env::temp_dir().join(format!(
+        "ratahq-bootstrap-{label}-{}-{nonce}-{counter}",
+        std::process::id()
+    ))
+}
+
 fn temporary_path(label: &str) -> PathBuf {
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    std::env::temp_dir().join(format!(
-        "ratahq-bootstrap-{label}-{}-{nonce}",
-        std::process::id()
-    ))
+    temporary_path_at(label, nonce)
+}
+
+#[test]
+fn temporary_paths_stay_unique_at_the_same_clock_tick() {
+    let fixed_nanos = 1_798_167_032_486_778_729;
+    assert_ne!(
+        temporary_path_at("same", fixed_nanos),
+        temporary_path_at("same", fixed_nanos)
+    );
 }
 
 fn init(directory: &Path, extra: &[&str]) -> Output {

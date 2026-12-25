@@ -269,6 +269,7 @@ describe("other surfaces", () => {
   it.each([
     [null, "Confirm to remove Phone", /passkey first; it does not yet remove passkey passkey-1, "Phone"/, "passkeys/confirmation/start"],
     ["remove-passkey", "Remove Phone", /^Removes passkey passkey-1, "Phone", in 72 hours/, "passkeys/passkey-1/removal"],
+    ["remove-passkey", "Remove Tablet", /^Records your request to remove passkey passkey-3, "Tablet", set to be removed on/, "passkeys/passkey-3/removal"],
     [null, "Sign in to keep Tablet", /sign in again first; it does not yet cancel the removal of passkey passkey-3/, "step-up"],
     ["cancel-passkey-removal", "Keep Tablet", /^Cancels the removal of passkey passkey-3/, "passkeys/passkey-3/removal/cancel"],
     [null, "Confirm to add another passkey", /passkey first; it does not yet add a passkey/, "passkeys/confirmation/start"],
@@ -328,17 +329,26 @@ describe("other surfaces", () => {
 
   it("me: keeps the claim token out of what an agent can read", async () => {
     replies["/api/v1/subject/session"] = {
-      class: "departure",
+      class: "ordinary",
       application: "app",
+      step_up_action: "link-account",
+      step_up_expires_at_unix_seconds: 2_000_000_000,
       csrf_token: "csrf",
       absolute_expires_at_unix_seconds: 2_000_000_000,
     };
+    replies["/api/v1/subject/passkeys"] = example("subject-passkeys-response");
+    replies["/api/v1/subject/claims/preview"] = example("subject-claim-preview-response");
     render(<MeApp />);
     await screen.findByText("Signed in");
     openTab("Memberships & Claim Link");
     type("Claim link token", "token-private");
-    const asked = await agentPresses("Accept claim link");
-    expect(asked.body).toEqual({ claim_token: "token-private" });
+    fireEvent.click(screen.getByRole("button", { name: "Check claim link" }));
+    await screen.findByText(/Linking your account at/);
+    writes = [];
+    const asked = await agentPresses("Link this account");
+    // The page does not know which account that confirmation was for, so it asks again.
+    expect(asked.text).toMatch(/Asks for your passkey first; it does not yet link your account at/);
+    expect(asked.body).toEqual({ action: "link-account", claim_token: "token-private" });
     expect(JSON.stringify(pageAgent.snapshot())).not.toContain("token-private");
     asked.answer("Cancel");
     expect(writes).toEqual([]);

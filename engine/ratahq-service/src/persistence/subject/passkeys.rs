@@ -64,7 +64,13 @@ impl<S: Store> ReadAuthority<S> {
         }
         identity
             .subject_passkeys(&cap, now)
-            .map(|keys| SubjectPasskeysView::new(keys, identity.replacement_after_recovery(&cap)))
+            .map(|keys| {
+                SubjectPasskeysView::new(
+                    keys,
+                    identity.replacement_after_recovery(&cap),
+                    cap.binding(),
+                )
+            })
             .map_err(subject_action_refusal)
     }
 }
@@ -122,16 +128,23 @@ impl<S: Store> PersistedService<S> {
             .map_err(subject_action_refusal)
     }
 
-    /// Start confirming `action` with one of the person's passkeys.
+    /// Start confirming `action` with one of the person's passkeys. Linking an application's
+    /// account, and only that, names the `account`, which the person must be able to link.
     pub async fn begin_passkey_confirmation(
         &mut self,
         site: &PasskeySite,
         handle: &str,
         csrf_token: &str,
         action: StepUpAction,
+        account: Option<&ratahq_identity::domain::MembershipId>,
         now: u64,
     ) -> Result<StartedConfirmation, ServiceError> {
         let live = self.passkey_session(handle, csrf_token, now).await?;
+        if let Some(account) = account {
+            let identity = self.service.identity();
+            let cap = require_claimant(identity, &live)?;
+            linkable_account(identity, &cap, account)?;
+        }
         let (options, pending) = site
             .start_use(&self.passkeys_for(&live, action, now)?)
             .map_err(|_| answer_refused())?;
@@ -153,6 +166,7 @@ impl<S: Store> PersistedService<S> {
         session_verifier: &str,
         pending: PendingUse,
         action: StepUpAction,
+        account: Option<ratahq_identity::domain::MembershipId>,
         answer: &Value,
         now: u64,
     ) -> Result<PasskeyConfirmation, ServiceError> {
@@ -190,10 +204,12 @@ impl<S: Store> PersistedService<S> {
                     .identity()
                     .capability_from_anchor(&anchor)
                     .map_err(subject_action_refusal)?;
-                let stepped = service
-                    .passkey_register()
-                    .step_up_with_passkey(cap, &used, action, now)
-                    .map_err(subject_action_refusal)?;
+                let register = service.passkey_register();
+                let stepped = match &account {
+                    Some(account) => register.step_up_to_link(cap, &used, account, now),
+                    None => register.step_up_with_passkey(cap, &used, action, now),
+                }
+                .map_err(subject_action_refusal)?;
                 service
                     .identity()
                     .session_anchor(&stepped)

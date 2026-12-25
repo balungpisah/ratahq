@@ -63,7 +63,7 @@ pub use history::{
 pub(crate) use history::{ClaimSummaryBindings, registration_history_scope};
 pub use memberships::{
     EnrolMemberCommand, EnrolledMemberResult, MembershipView, PreparedClaimLink,
-    SubjectClaimAcceptedResult,
+    SubjectClaimAcceptedResult, SubjectClaimPreview,
 };
 pub use onboarding::{
     AccessAnswer, AccessEnds, ApplicationActivationDecision, ApplicationLifecycleAction,
@@ -111,7 +111,8 @@ pub use subject_actions::{
 };
 pub(crate) use subject_actions::{
     binding_not_found, class_insufficient, confirmation_required, nothing_to_contest,
-    self_view_projection_page, self_view_scope_key, step_up_required, subject_action_refusal,
+    permission_needs_person, self_view_projection_page, self_view_scope_key, step_up_required,
+    subject_action_refusal,
 };
 pub use subject_invitations::{
     InvitationIssuedResult, InvitationRedeemedResult, IssueInvitationCommand,

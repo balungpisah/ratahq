@@ -11,7 +11,11 @@ export interface SubjectPasskey {
   last_used_at_unix_seconds?: number;
   synced: boolean;
   manages_from_unix_seconds: number;
+  removal_requested_at_unix_seconds?: number;
   removal_effective_at_unix_seconds?: number;
+  removal_requested_by_this_sign_in?: boolean;
+  removal_held_back?: boolean;
+  split_notice?: "restored" | "removal-dropped" | "removal-reinstated";
 }
 
 interface StartedCeremony<Options> {
@@ -43,13 +47,20 @@ function post<T>(path: string, csrfToken: string, body?: unknown, idempotencyKey
   return apiFetch<T>(path, { method: "POST", csrfToken, body, idempotencyKey });
 }
 
-/** Confirm one action with a passkey of the account. The service rotates the session. */
-export async function confirmWithPasskey(action: string, csrfToken: string): Promise<CeremonyEnd> {
+/**
+ * Confirm one action with a passkey of the account. The service rotates the session.
+ * `claimToken` names the account that `link-account` links.
+ */
+export async function confirmWithPasskey(
+  action: string,
+  csrfToken: string,
+  claimToken?: string,
+): Promise<CeremonyEnd> {
   if (!supported()) return { ended: "unsupported" };
   const started = await post<StartedCeremony<PublicKeyCredentialRequestOptionsJSON>>(
     `${PATH}/confirmation/start`,
     csrfToken,
-    { action },
+    claimToken ? { action, claim_token: claimToken } : { action },
   );
   if (!started.ok || !started.data) return { ended: "answered", response: started };
   let credential: Credential | null;
@@ -100,7 +111,8 @@ export async function addPasskey(name: string, csrfToken: string): Promise<Cerem
   };
 }
 
-const when = (seconds: number) => new Date(seconds * 1000).toLocaleString();
+export const formatPasskeyTime = (seconds: number) => new Date(seconds * 1000).toLocaleString();
+const when = formatPasskeyTime;
 
 export interface PasskeysPanelProps {
   passkeys: SubjectPasskey[];
@@ -160,23 +172,66 @@ export function PasskeysPanel({ passkeys, replaceAfterRecovery, confirmedFor, re
             <div className="row">
               <strong>{passkey.name}</strong>
               {passkey.synced ? <Badge tone="neutral">Synced between devices</Badge> : null}
+              {passkey.split_notice === "restored" ? (
+                <Badge tone="ok">Works again after a separation</Badge>
+              ) : null}
+              {passkey.split_notice === "removal-dropped" ? (
+                <Badge tone="ok">Removal dropped after a separation</Badge>
+              ) : null}
               {passkey.removal_effective_at_unix_seconds ? (
                 <Badge tone="warn">
                   Will be removed on {when(passkey.removal_effective_at_unix_seconds)}
                 </Badge>
               ) : null}
+              {passkey.removal_effective_at_unix_seconds &&
+              passkey.split_notice === "removal-reinstated" ? (
+                <Badge tone="warn">Waiting again after a separation</Badge>
+              ) : null}
+              {passkey.removal_held_back ? <Badge tone="warn">Removal held back</Badge> : null}
             </div>
             <span className="field-description">
               Added {when(passkey.added_at_unix_seconds)}
               {passkey.last_used_at_unix_seconds
                 ? ` · Last used ${when(passkey.last_used_at_unix_seconds)}`
                 : " · Not used yet"}
+              {passkey.removal_effective_at_unix_seconds &&
+              passkey.removal_requested_at_unix_seconds
+                ? ` · Removal requested ${when(passkey.removal_requested_at_unix_seconds)}`
+                : ""}
+              {passkey.removal_effective_at_unix_seconds &&
+              passkey.removal_requested_by_this_sign_in
+                ? " · Requested from this sign-in"
+                : ""}
               {passkey.manages_from_unix_seconds > now
                 ? ` · Can remove other passkeys from ${when(passkey.manages_from_unix_seconds)}`
                 : ""}
             </span>
+            {passkey.removal_held_back ? (
+              <span className="field-description">
+                {passkeys.length > 1
+                  ? "All your other passkeys are being removed, so this one stays for now. Add another passkey or keep another one to start its 72-hour removal."
+                  : "This is your only passkey, so it stays for now. Add another passkey to start its 72-hour removal."}
+              </span>
+            ) : null}
           </div>
           {passkey.removal_effective_at_unix_seconds ? (
+            <div className="row">
+              <Button size="sm"
+                disabled={busy.has("keep")}
+                request={once("keep", requests.keep(passkey))}
+              >
+                {confirmedFor("cancel-passkey-removal") ? "Keep" : "Sign in to keep"} {passkey.name}
+              </Button>
+              {!passkey.removal_requested_by_this_sign_in ? (
+                <Button size="sm" variant="danger"
+                  disabled={busy.has("remove")}
+                  request={once("remove", requests.remove(passkey))}
+                >
+                  {confirmedFor("remove-passkey") ? "Remove" : "Confirm to remove"} {passkey.name}
+                </Button>
+              ) : null}
+            </div>
+          ) : passkey.removal_held_back ? (
             <Button size="sm"
               disabled={busy.has("keep")}
               request={once("keep", requests.keep(passkey))}
@@ -185,7 +240,9 @@ export function PasskeysPanel({ passkeys, replaceAfterRecovery, confirmedFor, re
             </Button>
           ) : passkeys.some(
               (other) =>
-                other.passkey !== passkey.passkey && !other.removal_effective_at_unix_seconds,
+                other.passkey !== passkey.passkey &&
+                !other.removal_effective_at_unix_seconds &&
+                !other.removal_held_back,
             ) ? (
             <Button size="sm" variant="danger"
               disabled={busy.has("remove")}

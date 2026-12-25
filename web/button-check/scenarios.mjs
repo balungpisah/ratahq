@@ -394,7 +394,7 @@ async function me({ open, api }) {
   await page.press("Contest claim claim-2", [`POST ${subject}/claims/*/contest`, ...refresh]);
   await page.tab("Memberships & Claim Link");
   await page.fill("Claim link token", "claim-token-one");
-  await page.press("Accept claim link", [`POST ${subject}/claims/accept`, ...refresh]);
+  await page.press("Check claim link", [`POST ${subject}/claims/preview`, ...refresh]);
   await page.press("Link another account", stepUp);
   await page.press("Remove https://idp.example", stepUp);
   await page.tab("Presentation Grants");
@@ -463,11 +463,20 @@ async function me({ open, api }) {
   page = await signIn({ class: "ordinary" });
   await page.tab("Memberships & Claim Link");
   await page.press("Sign in to keep Laptop", stepUp);
+  await page.press("Confirm to remove Laptop", [...confirmed, ...refresh]);
+  await page.press("Remove Laptop", [`POST ${passkeys}/*/removal`, ...refresh]);
   await page.press("Confirm to add another passkey", [...confirmed, ...refresh]);
   await page.fill("Name of the new passkey", "Tablet");
   await page.press("Create passkey", [`POST ${passkeys}/start`, `POST ${passkeys}`, ...refresh]);
   // The last passkey that stays cannot be removed, so first there are two.
-  const [phone, { removal_effective_at_unix_seconds: _pending, ...laptop }] = api.state.passkeys;
+  const [
+    phone,
+    {
+      removal_effective_at_unix_seconds: _pending,
+      removal_requested_at_unix_seconds: _requested,
+      ...laptop
+    },
+  ] = api.state.passkeys;
   const pending = api.state.passkeys;
   api.state.passkeys = [phone, laptop];
   page = await signIn({ class: "ordinary" });
@@ -485,6 +494,12 @@ async function me({ open, api }) {
       await page.press(button, [...confirmed, ...refresh]);
     }
   }
+  page = await signIn({ class: "ordinary" });
+  await page.tab("Memberships & Claim Link");
+  await page.fill("Claim link token", "claim-token-one");
+  await page.press("Check claim link", [`POST ${subject}/claims/preview`, ...refresh]);
+  await page.press("Link this account", [...confirmed, ...refresh]);
+  await page.press("Link this account", [`POST ${subject}/claims/accept`, ...refresh]);
   api.state.passkeys = pending;
   page = await signIn(steppedUp("cancel-passkey-removal"));
   await page.tab("Memberships & Claim Link");
