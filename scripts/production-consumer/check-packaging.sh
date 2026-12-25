@@ -8,7 +8,7 @@ DOCKERFILE="$REPO_ROOT/Dockerfile"
 COMPOSE="$REPO_ROOT/deploy/development/compose.yaml"
 SHELL_CREDENTIAL_FIXTURE="$REPO_ROOT/deploy/development/fixtures/shell-credential.compose-config.json"
 ALERTMANAGER_FIXTURE="$REPO_ROOT/deploy/observability/alertmanager.yaml"
-RUNTIME_BASE_REF='debian:bookworm-slim@sha256:88200866dfff7ea7f5cbcb6ec7c8a701889efe6fe859fe64d6990e4b07ea4171'
+RUNTIME_BASE_REF='debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c'
 OWNER_LABEL_KEY='io.ratahq.packaging-run'
 
 command -v docker >/dev/null 2>&1 || fail 'docker is required'
