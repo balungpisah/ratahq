@@ -22,7 +22,140 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # Detect changed paths on pull requests using local git diff (no extra token scopes required,
+  # safe for fork and Dependabot pull requests). Downstream jobs fail closed via `!cancelled()` and
+  # `needs.changes.result != 'success' || needs.changes.outputs.<filter> != 'false'` while keeping
+  # all 9 required status checks satisfied on `pull_request`. On `push`, `merge_group`, `schedule`,
+  # and `workflow_dispatch`, every job runs unconditionally.
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      rust_static: ${{ steps.filter.outputs.rust_static }}
+      contextual_passport: ${{ steps.filter.outputs.contextual_passport }}
+      production_consumer: ${{ steps.filter.outputs.production_consumer }}
+      coverage: ${{ steps.filter.outputs.coverage }}
+      sdk_elixir: ${{ steps.filter.outputs.sdk_elixir }}
+      sdk_typescript: ${{ steps.filter.outputs.sdk_typescript }}
+      sdk_python: ${{ steps.filter.outputs.sdk_python }}
+      web_frontend: ${{ steps.filter.outputs.web_frontend }}
+    steps:
+      - if: github.event_name == 'pull_request'
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          clean: true
+      - name: Detect changed paths on pull requests
+        if: github.event_name == 'pull_request'
+        id: filter
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        with:
+          token: ""
+          filters: |
+            rust_static:
+              - 'engine/**'
+              - '.cargo/**'
+              - 'audit/**'
+              - 'api/**'
+              - 'Dockerfile'
+              - 'scripts/security/**'
+              - 'scripts/check_security_primitives.py'
+              - 'scripts/_gate_common.py'
+              - 'deploy/observability/alerts.yaml'
+              - 'docs/readiness.md'
+              - 'docs/readiness-journey.json'
+              - 'web/src/surfaces/me/MeApp.tsx'
+              - 'web/src/surfaces/me/returning.tsx'
+              - '.github/workflows/verification.yml'
+            contextual_passport:
+              - 'engine/**'
+              - '.cargo/**'
+              - 'api/**'
+              - 'deploy/development/compose.yaml'
+              - 'deploy/observability/alerts.yaml'
+              - 'deploy/sql/**'
+              - 'docs/readiness.md'
+              - 'docs/readiness-journey.json'
+              - 'docs/records/**'
+              - 'web/src/surfaces/me/MeApp.tsx'
+              - 'web/src/surfaces/me/returning.tsx'
+              - 'scripts/check_contextual_passport.py'
+              - 'scripts/generate_postgres_capabilities.py'
+              - 'scripts/check_gate_references.py'
+              - 'scripts/_gate_common.py'
+              - 'scripts/_rust_tests.py'
+              - 'scripts/production-consumer/**'
+              - '.github/workflows/verification.yml'
+            production_consumer:
+              - 'engine/**'
+              - '.cargo/**'
+              - 'api/**'
+              - 'Dockerfile'
+              - '.dockerignore'
+              - 'PLAN.md'
+              - '.qoder/**'
+              - '.commandcode/**'
+              - 'deploy/**'
+              - 'operations/production-consumer-v1.md'
+              - 'gates/production-consumer-v1/**'
+              - 'readiness-evidence/production-consumer-path/**'
+              - 'audit/**'
+              - 'docs/readiness.md'
+              - 'docs/readiness-journey.json'
+              - 'docs/records/**'
+              - 'sdk/**'
+              - 'skills/**'
+              - 'web/package.json'
+              - 'web/package-lock.json'
+              - 'web/button-check/**'
+              - 'web/src/surfaces/me/MeApp.tsx'
+              - 'web/src/surfaces/me/returning.tsx'
+              - 'scripts/requirements.txt'
+              - 'scripts/production-consumer/**'
+              - 'scripts/check_public_contract.py'
+              - 'scripts/check_python_dependencies.py'
+              - 'scripts/test_check_python_dependencies.py'
+              - 'scripts/check_diff_whitespace.sh'
+              - 'scripts/generate_postgres_capabilities.py'
+              - 'scripts/development/stress-local-stack.py'
+              - 'scripts/_gate_common.py'
+              - '.github/workflows/verification.yml'
+            coverage:
+              - 'engine/**'
+              - '.cargo/**'
+              - 'api/**'
+              - 'deploy/observability/alerts.yaml'
+              - 'docs/readiness.md'
+              - 'docs/readiness-journey.json'
+              - 'docs/records/**'
+              - 'web/src/surfaces/me/MeApp.tsx'
+              - 'web/src/surfaces/me/returning.tsx'
+              - 'scripts/check_coverage.sh'
+              - '.github/workflows/verification.yml'
+            sdk_elixir:
+              - 'sdk/elixir/**'
+              - 'api/**'
+              - '.github/workflows/verification.yml'
+            sdk_typescript:
+              - 'sdk/typescript/**'
+              - 'api/**'
+              - '.github/workflows/verification.yml'
+            sdk_python:
+              - 'sdk/python/**'
+              - 'api/**'
+              - '.github/workflows/verification.yml'
+            web_frontend:
+              - 'web/**'
+              - 'engine/**'
+              - '.cargo/**'
+              - 'api/**'
+              - 'sdk/typescript/**'
+              - '.github/workflows/verification.yml'
+
   static-and-documentation:
+    needs: [changes]
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -32,38 +165,58 @@ jobs:
           persist-credentials: false
           clean: true
       - name: Install pinned Rust toolchain
+        if: ${{ github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.rust_static != 'false' }}
         run: |
           channel=$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*$/\1/p' engine/rust-toolchain.toml | head -n 1)
           rustup toolchain install "$channel" --profile minimal --component rustfmt,clippy
           rustup default "$channel"
           rustc --version
           cargo --version
+      - name: Cache Rust dependencies
+        if: ${{ github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.rust_static != 'false' }}
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: "engine -> target"
+          shared-key: "static-and-documentation"
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Rust formatting, lint, and check
+        if: ${{ github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.rust_static != 'false' }}
         run: |
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets --all-features -- -D warnings
           cargo check --workspace --all-targets
         working-directory: engine
       - name: Compile opt-in write-path profiler
+        if: ${{ github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.rust_static != 'false' }}
         working-directory: engine
         env:
           RUSTFLAGS: --cfg ratahq_write_path_profile
         run: |
           env -u CARGO_ENCODED_RUSTFLAGS cargo test --release --locked -p ratahq-service --lib --no-run
           env -u CARGO_ENCODED_RUSTFLAGS cargo test --release --locked -p ratahq-telemetry --lib
-      # cargo-audit installs from crates.io, the same source the build already trusts for
-      # every dependency.
-      - name: Release feature guard and dependency vulnerability audit
+      - name: Release feature and crypto exposure guards
+        if: ${{ github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.rust_static != 'false' }}
         run: |
           python3 scripts/security/check_crypto_bigint_exposure.py
           python3 scripts/security/check_release_features.py
           python3 -m unittest discover -s scripts/security -p 'test_*.py'
-          cargo install --locked --version 0.22.2 cargo-audit
+      # Prebuilt checksum-verified cargo-audit binary avoids ~2.5 min of compiling from source.
+      - name: Install cargo-audit
+        if: ${{ github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.rust_static != 'false' }}
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        with:
+          tool: cargo-audit@0.22.2
+          fallback: none
+      - name: Dependency vulnerability audit
+        if: ${{ github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.rust_static != 'false' }}
+        run: |
           cargo audit --version
           cargo audit -f engine/Cargo.lock
       # Intra-doc links rotted silently (15 warnings, none denied) until the
       # 2026-09-08 sweep fixed them. Deny them here so stale links fail loudly.
       - name: Rust documentation links
+        if: ${{ github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.rust_static != 'false' }}
         run: |
           RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace
         working-directory: engine
@@ -72,6 +225,8 @@ jobs:
         run: bash scripts/test_production_docs.sh
 
   sdk-elixir:
+    needs: [changes]
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.sdk_elixir != 'false') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -92,6 +247,8 @@ jobs:
             sh -c 'mkdir /tmp/app && cp -R /source/lib /source/test /source/mix.exs /source/mix.lock /source/.formatter.exs /tmp/app/ && cd /tmp/app && mix local.hex 2.5.1 --force && mix deps.get --check-locked && mix format --check-formatted && mix compile --warnings-as-errors && mix test'
 
   sdk-typescript:
+    needs: [changes]
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.sdk_typescript != 'false') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -104,6 +261,8 @@ jobs:
         run: node --test sdk/typescript/test/client.test.mjs
 
   sdk-python:
+    needs: [changes]
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.sdk_python != 'false') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -119,6 +278,8 @@ jobs:
           PYTHONPATH=sdk/python .ci-sdk-py/bin/python -m unittest discover -s sdk/python/tests -v
 
   contextual-passport:
+    needs: [changes]
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.contextual_passport != 'false') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -134,11 +295,20 @@ jobs:
           rustup default "$channel"
           rustc --version
           cargo --version
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: "engine -> target"
+          shared-key: "contextual-passport"
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # The only job that runs the whole engine workspace, with PostgreSQL.
       - name: Whole workspace suite and required Contextual Passport tests
         run: python3 scripts/check_contextual_passport.py --workspace
 
   production-consumer:
+    needs: [changes]
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.production_consumer != 'false') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -155,6 +325,13 @@ jobs:
           rustup default "$channel"
           rustc --version
           cargo --version
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: "engine -> target"
+          shared-key: "production-consumer"
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install Python gate dependencies
         run: |
           python3 -m venv .ci-python
@@ -188,6 +365,13 @@ jobs:
           rustup default "$channel"
           rustc --version
           cargo --version
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: "engine -> target"
+          shared-key: "readiness"
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install Python gate dependencies
         run: |
           python3 -m venv .ci-python
@@ -195,6 +379,11 @@ jobs:
           echo "$PWD/.ci-python/bin" >> "$GITHUB_PATH"
       - name: Implemented readiness-row gates
         run: bash scripts/test_readiness_gates.sh
+      # Swatinem/rust-cache sets CARGO_INCREMENTAL=0 for clean workspace target caching. Guard
+      # falsification compiles dozens of single-line mutations in a separate disposable target dir,
+      # so incremental compilation cuts its runtime by ~11 min without touching `engine/target`.
+      - name: Re-enable incremental compilation for disposable guard falsification
+        run: echo "CARGO_INCREMENTAL=1" >> "$GITHUB_ENV"
       # Breaks each security guard in a disposable copy and requires its test to notice. It is a step
       # of this required job because a failed job that is not required would not stop a merge;
       # check_gate_wiring.py refuses a workflow in which this step is absent or can be skipped.
@@ -202,6 +391,8 @@ jobs:
         run: python3 scripts/falsify_guards.py
 
   coverage:
+    needs: [changes]
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.coverage != 'false') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -217,10 +408,24 @@ jobs:
           rustup default "$channel"
           rustc --version
           cargo --version
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: "engine -> target"
+          shared-key: "coverage"
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        with:
+          tool: cargo-llvm-cov@0.9.4
+          fallback: none
       - name: Engine lib line-coverage gate
         run: bash scripts/check_coverage.sh
 
   web-frontend:
+    needs: [changes]
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.web_frontend != 'false') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
