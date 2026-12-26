@@ -1,5 +1,7 @@
-# Weekly dependency updates with bounded open PR concurrency.
+# Weekly dependency updates with staggered schedules and bounded open PR concurrency.
 #
+# Ecosystems are staggered across Monday–Friday (at least 6 hours apart in UTC) so weekly
+# Dependabot runs do not burst simultaneously and saturate GitHub Actions runner concurrency.
 # Grouping is restricted to minor and patch updates (`update-types: ["minor", "patch"]`).
 # Major version bumps, PostgreSQL, toolchain/base images, and cryptography, WebAuthn, or SQL
 # dependencies are excluded from groups so each arrives as its own standalone pull request.
@@ -14,6 +16,9 @@ updates:
       - "audit/**"
     schedule:
       interval: "weekly"
+      day: "tuesday"
+      time: "03:00"
+      timezone: "UTC"
     open-pull-requests-limit: 2
     groups:
       github-actions-minor-patch:
@@ -32,6 +37,9 @@ updates:
       - "audit/**"
     schedule:
       interval: "weekly"
+      day: "tuesday"
+      time: "09:00"
+      timezone: "UTC"
     open-pull-requests-limit: 2
     groups:
       docker-minor-patch:
@@ -48,6 +56,9 @@ updates:
     directory: "/deploy/development"
     schedule:
       interval: "weekly"
+      day: "wednesday"
+      time: "03:00"
+      timezone: "UTC"
     open-pull-requests-limit: 2
     groups:
       docker-compose-minor-patch:
@@ -66,6 +77,9 @@ updates:
       - "audit/**"
     schedule:
       interval: "weekly"
+      day: "monday"
+      time: "03:00"
+      timezone: "UTC"
     open-pull-requests-limit: 2
     groups:
       cargo-minor-patch:
@@ -94,6 +108,9 @@ updates:
     directory: "/web"
     schedule:
       interval: "weekly"
+      day: "wednesday"
+      time: "09:00"
+      timezone: "UTC"
     open-pull-requests-limit: 2
     groups:
       npm-minor-patch:
@@ -110,6 +127,9 @@ updates:
       - "audit/**"
     schedule:
       interval: "weekly"
+      day: "thursday"
+      time: "03:00"
+      timezone: "UTC"
     open-pull-requests-limit: 2
     groups:
       pip-scripts-minor-patch:
@@ -129,6 +149,9 @@ updates:
       - "audit/**"
     schedule:
       interval: "weekly"
+      day: "thursday"
+      time: "09:00"
+      timezone: "UTC"
     open-pull-requests-limit: 2
     groups:
       pip-sdk-minor-patch:
@@ -144,6 +167,9 @@ updates:
     directory: "/sdk/elixir"
     schedule:
       interval: "weekly"
+      day: "friday"
+      time: "03:00"
+      timezone: "UTC"
     open-pull-requests-limit: 2
     groups:
       mix-minor-patch:
