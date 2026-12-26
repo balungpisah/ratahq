@@ -60,6 +60,8 @@ jobs:
               - 'api/**'
               - 'Dockerfile'
               - 'scripts/security/**'
+              - 'scripts/check_security_primitives.py'
+              - 'scripts/_gate_common.py'
               - 'deploy/observability/alerts.yaml'
               - 'docs/readiness.md'
               - 'docs/readiness-journey.json'
