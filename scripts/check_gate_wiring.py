@@ -23,22 +23,114 @@ SUBSTANTIVE_ROOT_GATES = {
 
 FALSIFICATION_JOB = "readiness"  # A required check; a job that is not required cannot stop a merge.
 FALSIFICATION_COMMAND = "python3 scripts/falsify_guards.py"  # No names: every guarantee runs.
+REQUIRED_JOBS = (
+    "production-consumer",
+    "static-and-documentation",
+    "contextual-passport",
+    "readiness",
+    "coverage",
+    "sdk-elixir",
+    "sdk-typescript",
+    "sdk-python",
+    "web-frontend",
+)
+
+
+def _job_block(workflow: str, job_name: str) -> str | None:
+    match = re.search(
+        rf"^  {re.escape(job_name)}:\n((?:(?:    .*| *)\n)*)",
+        workflow + "\n",
+        flags=re.MULTILINE,
+    )
+    return match[1] if match is not None else None
+
+
+def _job_needs(job_body: str) -> list[str]:
+    inline = re.search(r"^    needs:\s*(.+)$", job_body, flags=re.MULTILINE)
+    if inline is not None:
+        raw = inline[1].strip()
+        if raw:
+            if raw.startswith("[") and raw.endswith("]"):
+                return [item.strip().strip("'\"") for item in raw[1:-1].split(",") if item.strip()]
+            return [raw.strip("'\"")]
+    block = re.search(r"^    needs:\s*\n((?:      -\s+.+\n)+)", job_body, flags=re.MULTILINE)
+    if block is not None:
+        return [
+            line.split("-", 1)[1].strip().strip("'\"")
+            for line in block[1].splitlines()
+            if line.strip().startswith("-")
+        ]
+    return []
 
 
 def falsification_errors(workflow: str) -> list[str]:
     """Why Verification could pass without falsifying every security guard."""
-    job = re.search(
-        rf"^  {FALSIFICATION_JOB}:\n((?:(?:    .*| *)\n)*)", workflow + "\n", flags=re.MULTILINE
-    )
+    job = _job_block(workflow, FALSIFICATION_JOB)
     if job is None:
         return [f"verification.yml has no {FALSIFICATION_JOB} job"]
     errors = []
     step = rf"^      - name: .+\n        run: {re.escape(FALSIFICATION_COMMAND)}\n(?!        )"
-    if len(re.findall(step, job[1], flags=re.MULTILINE)) != 1:
+    if len(re.findall(step, job, flags=re.MULTILINE)) != 1:
         errors.append(f"the {FALSIFICATION_JOB} job must have one plain step `{FALSIFICATION_COMMAND}`")
     # GitHub reports a skipped required job as passed, and `needs` skips a job when another fails.
-    for key in sorted(set(re.findall(r"^ +(?:- )?(if|needs|continue-on-error) *:", job[1], flags=re.MULTILINE))):
+    for key in sorted(set(re.findall(r"^ +(?:- )?(if|needs|continue-on-error) *:", job, flags=re.MULTILINE))):
         errors.append(f"`{key}` in the {FALSIFICATION_JOB} job could skip or ignore guard falsification")
+    return errors
+
+
+def dependent_job_fail_closed_errors(workflow: str) -> list[str]:
+    """Every required job using `needs` must fail closed when its upstream dependency fails.
+
+    Without an explicit status check (`!cancelled()` or `always()`), GitHub Actions inserts an
+    implicit `success()`, skipping dependent required jobs when an upstream job fails or times
+    out — and GitHub Rulesets treats `skipped` as passing.
+    """
+    errors: list[str] = []
+    for job_name in REQUIRED_JOBS:
+        body = _job_block(workflow, job_name)
+        if body is None:
+            errors.append(f"verification.yml is missing required job `{job_name}`")
+            continue
+        deps = _job_needs(body)
+        if not deps:
+            continue
+        job_if_match = re.search(r"^    if:\s*(.+)$", body, flags=re.MULTILINE)
+        if job_if_match is None:
+            errors.append(
+                f"required job `{job_name}` uses `needs` without a job-level `if:` containing "
+                "`!cancelled()` or `always()` (implicit `success()` fails open)"
+            )
+            continue
+        job_if = job_if_match[1]
+        if "!cancelled()" not in job_if and "always()" not in job_if:
+            errors.append(
+                f"required job `{job_name}` job-level `if:` must explicitly include `!cancelled()` "
+                "or `always()` so an upstream failure cannot skip it"
+            )
+        for dep in deps:
+            if f"needs.{dep}.outputs." in job_if:
+                if f"needs.{dep}.result != 'success'" not in job_if:
+                    errors.append(
+                        f"required job `{job_name}` checks `needs.{dep}.outputs.*` without failing "
+                        f"closed on `needs.{dep}.result != 'success'`"
+                    )
+                if re.search(rf"needs\.{re.escape(dep)}\.outputs\.\w+\s*==\s*'true'", job_if):
+                    errors.append(
+                        f"required job `{job_name}` matches `needs.{dep}.outputs.* == 'true'` "
+                        "(use `!= 'false'` so missing/empty outputs fail closed)"
+                    )
+            for step_if in re.findall(r"^      (?:- |  )if:\s*(.+)$", body, flags=re.MULTILINE):
+                if f"needs.{dep}.outputs." in step_if:
+                    if f"needs.{dep}.result != 'success'" not in step_if:
+                        errors.append(
+                            f"required job `{job_name}` has a step `if:` checking `needs.{dep}.outputs.*` "
+                            f"without `needs.{dep}.result != 'success'`"
+                        )
+                    if re.search(rf"needs\.{re.escape(dep)}\.outputs\.\w+\s*==\s*'true'", step_if):
+                        errors.append(
+                            f"required job `{job_name}` has a step `if:` matching "
+                            f"`needs.{dep}.outputs.* == 'true'` (use `!= 'false'`)"
+                        )
     return errors
 
 
@@ -71,9 +163,9 @@ def main() -> int:
     if "CHECK: python3 scripts/check_final_review.py review-evidence.json" not in root_text:
         errors.append("G19 does not verify final review evidence")
 
-    errors += falsification_errors(
-        (repo / ".github/workflows/verification.yml").read_text(encoding="utf-8")
-    )
+    workflow_text = (repo / ".github/workflows/verification.yml").read_text(encoding="utf-8")
+    errors += falsification_errors(workflow_text)
+    errors += dependent_job_fail_closed_errors(workflow_text)
 
     if args.current_status:
         states = {

@@ -1,10 +1,13 @@
-# Weekly dependency updates with staggered schedules and bounded open PR concurrency.
+# Weekly dependency updates with staggered schedules and tightly bounded open PR concurrency.
 #
-# Ecosystems are staggered across Monday–Friday (at least 6 hours apart in UTC) so weekly
-# Dependabot runs do not burst simultaneously and saturate GitHub Actions runner concurrency.
-# Grouping is restricted to minor and patch updates (`update-types: ["minor", "patch"]`).
-# Major version bumps, PostgreSQL, toolchain/base images, and cryptography, WebAuthn, or SQL
-# dependencies are excluded from groups so each arrives as its own standalone pull request.
+# Ecosystems are staggered across Monday–Friday (at least 6 hours apart in UTC) with
+# `open-pull-requests-limit: 1` on tooling, container, SDK, and web ecosystems (`2` on `cargo`)
+# so weekly Dependabot runs do not burst simultaneously and saturate GitHub Actions concurrency.
+# Grouping is restricted to minor and patch updates (`update-types: ["minor", "patch"]`) except
+# for non-excluded Python tooling/SDK dependencies (`pip-scripts`, `pip-sdk`), which group across
+# requirement/range bumps so they do not split into separate PRs. Major version bumps elsewhere,
+# PostgreSQL, toolchain/base images, and cryptography, WebAuthn, or SQL dependencies are excluded
+# from groups so each arrives as its own standalone pull request.
 # Frozen historical manifests under `readiness-evidence/**` and `audit/**` are excluded from
 # Dependabot version updates via `exclude-paths`.
 version: 2
@@ -19,7 +22,7 @@ updates:
       day: "tuesday"
       time: "03:00"
       timezone: "UTC"
-    open-pull-requests-limit: 2
+    open-pull-requests-limit: 1
     groups:
       github-actions-minor-patch:
         update-types:
@@ -40,7 +43,7 @@ updates:
       day: "tuesday"
       time: "09:00"
       timezone: "UTC"
-    open-pull-requests-limit: 2
+    open-pull-requests-limit: 1
     groups:
       docker-minor-patch:
         update-types:
@@ -59,7 +62,7 @@ updates:
       day: "wednesday"
       time: "03:00"
       timezone: "UTC"
-    open-pull-requests-limit: 2
+    open-pull-requests-limit: 1
     groups:
       docker-compose-minor-patch:
         update-types:
@@ -111,7 +114,7 @@ updates:
       day: "wednesday"
       time: "09:00"
       timezone: "UTC"
-    open-pull-requests-limit: 2
+    open-pull-requests-limit: 1
     groups:
       npm-minor-patch:
         update-types:
@@ -130,12 +133,9 @@ updates:
       day: "thursday"
       time: "03:00"
       timezone: "UTC"
-    open-pull-requests-limit: 2
+    open-pull-requests-limit: 1
     groups:
-      pip-scripts-minor-patch:
-        update-types:
-          - "minor"
-          - "patch"
+      pip-scripts:
         patterns:
           - "*"
         exclude-patterns:
@@ -152,12 +152,9 @@ updates:
       day: "thursday"
       time: "09:00"
       timezone: "UTC"
-    open-pull-requests-limit: 2
+    open-pull-requests-limit: 1
     groups:
-      pip-sdk-minor-patch:
-        update-types:
-          - "minor"
-          - "patch"
+      pip-sdk:
         patterns:
           - "*"
         exclude-patterns:
@@ -170,7 +167,7 @@ updates:
       day: "friday"
       time: "03:00"
       timezone: "UTC"
-    open-pull-requests-limit: 2
+    open-pull-requests-limit: 1
     groups:
       mix-minor-patch:
         update-types:
