@@ -1209,39 +1209,274 @@ async fn a_repeated_split_that_restored_nobody<B: Backend>(backend: &B) {
 }
 
 /// Both were compromised after the split. In a copy from before it alice, who goes on, is closed
-/// at once, and nobody splits while she is. The order of the runbook: her return, the split, then
-/// carol's return.
-async fn a_split_is_repeated_after_the_closed_person_came_back<B: Backend>(backend: &B) {
-    let mut world = World::new(backend).await;
-    let record = world.merge_carol().await;
-    let merged = world.backup().await;
-    world.split_off(&record).await;
-    let first = world.first.clone();
-    world.compromise("alice", &first).await.unwrap();
-    world.compromise("carol", &first).await.unwrap();
-    let settled = world.restore(&merged).await;
-    assert_eq!((settled.access_closed, settled.splits_pending), (1, 1));
-    assert_eq!(world.control("alice"), ControlState::Compromised);
-    is_refused(
-        world.file_split_carol(&record).await,
-        REFUSED,
-        "compromised or recovery-held",
-    );
-    for (who, sub) in [("alice", NEW), ("carol", "sub-carol-new")] {
-        let bare = world.proposal(who, &world.request_code(sub));
+/// at once. The split is known, so it can be repeated before or after her return, and ends
+/// nobody's compromise.
+async fn a_split_is_repeated_while_the_closed_person_waits<B: Backend>(backend: &B) {
+    for split_first in [true, false] {
+        let mut world = World::new(backend).await;
+        let record = world.merge_carol().await;
+        let merged = world.backup().await;
+        world.split_off(&record).await;
+        let first = world.first.clone();
+        world.compromise("alice", &first).await.unwrap();
+        world.compromise("carol", &first).await.unwrap();
+        let settled = world.restore(&merged).await;
+        assert_eq!((settled.access_closed, settled.splits_pending), (1, 1));
+        assert_eq!(world.control("alice"), ControlState::Compromised);
+        if split_first {
+            world.split_off(&record).await;
+            assert_eq!(world.control("alice"), ControlState::Compromised);
+            assert_eq!(world.control("carol"), ControlState::Compromised);
+            assert!(!world.signs_in("sub-alice") && !world.signs_in("sub-carol"));
+        }
+        for (who, sub) in [("alice", NEW), ("carol", "sub-carol-new")] {
+            let bare = world.proposal(who, &world.request_code(sub));
+            let id = world.approved(bare).await;
+            world.tell(&id).await;
+            world.pass(RETURN_WAIT_SECONDS).await;
+            world.complete(sub).await.unwrap();
+            if who == "alice" && !split_first {
+                world.split_off(&record).await;
+                assert_eq!(world.control("carol"), ControlState::Compromised);
+                assert!(world.signs_in(NEW));
+            }
+        }
+        for _ in 0..2 {
+            assert_eq!(world.restart().await.access_closed, 0);
+            assert!(world.signs_in(NEW) && world.signs_in("sub-carol-new"));
+        }
+        drop(world);
+        backend.clear().await;
+    }
+}
+
+/// Carol was merged into somebody who had no RataHQ account, and who was compromised after the
+/// split. Either they came back by a return and left for good after that, so that on the copy
+/// nobody can bring them back, or somebody left while the merge stood. The split is repeated all
+/// the same. The list knows who left after the split, and carol gets the account back. For the
+/// other leave it takes the split that the runbook names, and a return gives carol an account.
+async fn a_split_is_repeated_although_the_closed_person_left<B: Backend>(backend: &B) {
+    let other = format!("enr-{:032x}", 1);
+    for while_merged in [false, true] {
+        let mut world = World::new(backend).await;
+        let record = world.merge("carol", "sub-carol", &other, "case-9c1").await;
+        let merged = world.backup().await;
+        let first = world.first.clone();
+        if while_merged {
+            world
+                .leaves_for_good(&other, Some(&consumer_application()))
+                .await;
+        }
+        world.split_off(&record).await;
+        world.compromise(&other, &first).await.unwrap();
+        if !while_merged {
+            let bare = world.proposal(&other, &world.request_code(NEW));
+            let id = world.approved(bare).await;
+            world.tell(&id).await;
+            world.pass(RETURN_WAIT_SECONDS).await;
+            world.complete(NEW).await.unwrap();
+            world.leaves_for_good(&other, None).await;
+        }
+
+        let settled = world.restore(&merged).await;
+        assert_eq!((settled.access_closed, settled.splits_pending), (1, 1));
+        assert_eq!(world.control(&other), ControlState::Compromised);
+        if while_merged {
+            let named = world.file_split_carol(&record).await.unwrap().proposal_id;
+            let approval = DecideProposalCommand {
+                created_at_unix_seconds: world.at,
+                ..decide("approve-named", "split", &named, ProposalDecision::Approve)
+            };
+            let second = world.second.clone();
+            is_refused(
+                world.approve(&second, approval.clone()).await,
+                REFUSED,
+                "ambiguous",
+            );
+            let refusal = DecideProposalCommand {
+                idempotency_key: fresh_key(),
+                decision: ProposalDecision::Refuse,
+                ..approval
+            };
+            world
+                .service
+                .refuse_identity_proposal(&second, refusal, world.at)
+                .await
+                .unwrap();
+            let again = world
+                .file_split_as(&record, "case-9c1-again", |_| SplitAssignment::Ambiguous)
+                .await
+                .unwrap();
+            world.approve_other("split", &again.proposal_id).await;
+        } else {
+            let bare = world.proposal(&other, &world.request_code(NEW));
+            is_refused(world.file(bare).await, NOT_ELIGIBLE, "");
+            world.split_off(&record).await;
+        }
+        assert_eq!(world.restart().await.splits_pending, 0);
+        assert_eq!(world.control(&other), ControlState::Compromised);
+        let carols = world
+            .identity()
+            .pair_reserving_membership(&subject("carol"), &consumer_application());
+        assert_eq!(carols.is_none(), while_merged);
+
+        let bare = world.proposal("carol", &world.request_code("sub-carol-new"));
         let id = world.approved(bare).await;
         world.tell(&id).await;
         world.pass(RETURN_WAIT_SECONDS).await;
-        world.complete(sub).await.unwrap();
-        if who == "alice" {
-            world.split_off(&record).await;
-            assert_eq!(world.control("carol"), ControlState::Compromised);
-            assert!(world.signs_in(NEW));
-        }
+        world.complete("sub-carol-new").await.unwrap();
+        assert!(world.signs_in("sub-carol-new") && !world.signs_in(NEW));
+        drop(world);
+        backend.clear().await;
     }
-    for _ in 0..2 {
-        assert_eq!(world.restart().await.access_closed, 0);
-        assert!(world.signs_in(NEW) && world.signs_in("sub-carol-new"));
+}
+
+/// Carol was merged into somebody by mistake, who came back by a return. Before or after the split
+/// they replaced that sign-in, and carol removed her last one on purpose. In a copy from before the
+/// split both accounts are still one: they keep their way in, marked, and carol has none.
+async fn whoever_empties_an_account_empties_nobody_elses<B: Backend>(backend: &B) {
+    const LATER: &str = "sub-alice-later";
+    let without_account = format!("enr-{:032x}", 1);
+    for (other, before_split) in [
+        ("alice", false),
+        ("alice", true),
+        (&without_account, false),
+        (&without_account, true),
+    ] {
+        let mut world = World::new(backend).await;
+        let record = world.merge("carol", "sub-carol", other, "case-9c1").await;
+        let first = world.first.clone();
+        world.compromise(other, &first).await.unwrap();
+        let bare = world.proposal(other, &world.request_code(NEW));
+        let id = world.approved(bare).await;
+        world.tell(&id).await;
+        world.pass(RETURN_WAIT_SECONDS).await;
+        world.complete(NEW).await.unwrap();
+        let merged = world.backup().await;
+
+        if before_split {
+            world.changes_sign_in(NEW, Some(LATER)).await;
+        }
+        world.split_off(&record).await;
+        if !before_split {
+            world.changes_sign_in(NEW, Some(LATER)).await;
+        }
+        let bare = world.proposal("carol", &world.request_code("sub-carol-new"));
+        let id = world.approved(bare).await;
+        world.tell(&id).await;
+        world.pass(RETURN_WAIT_SECONDS).await;
+        world.complete("sub-carol-new").await.unwrap();
+        world.changes_sign_in("sub-carol-new", None).await;
+        assert!(world.signs_in(LATER) && !world.signs_in(NEW));
+        world.restart().await;
+
+        // Each start counts it again, so this is not the usual restore that settles once.
+        world.database = world.backend.copy(&merged).await;
+        let settled = world.restart().await;
+        assert_eq!(settled.sign_ins_left_open, 1, "{other} {before_split}");
+        assert_eq!(world.restart().await.sign_ins_left_open, 1);
+        assert!(world.signs_in(NEW));
+        let open = world.identity().removed_sign_ins_open_of(&subject(other));
+        assert_eq!(open, 1);
+        drop(world);
+        backend.clear().await;
+    }
+}
+
+/// Carol's account went through two merges, the second one into alice's. A sign-in was replaced
+/// after the first one, and all that were left were removed after the second. A copy from before
+/// both lacks the account in between, and nothing is open there all the same.
+async fn an_emptied_account_stays_empty_in_an_early_copy<B: Backend>(backend: &B) {
+    const LATER: &str = "sub-carol-later";
+    let first = format!("enr-{:032x}", 1);
+    let mut world = World::new(backend).await;
+    let early = world.backup().await;
+    world.merge("carol", "sub-carol", &first, "case-9c1").await;
+    world.changes_sign_in("sub-carol", Some(LATER)).await;
+    world.merge(&first, LATER, "alice", "case-9c2").await;
+    world.changes_sign_in("sub-alice", None).await;
+    world.changes_sign_in(LATER, None).await;
+    world.restart().await;
+
+    let settled = world.restore(&early).await;
+    let (closed, open) = (settled.sign_ins_closed, settled.sign_ins_left_open);
+    assert_eq!((closed, open), (2, 0));
+    assert!(!world.signs_in("sub-carol") && !world.signs_in("sub-alice"));
+    drop(world);
+    backend.clear().await;
+}
+
+/// Carol linked a product's account, was merged into bob by mistake, and bob into alice. The
+/// second merge is split first, and bob comes back to what he seemed to have. Once the first one
+/// is split too, the product can give itself no permission on that. The same after a restore.
+async fn a_product_permits_itself_nothing_on_a_mistaken_account<B: Backend>(backend: &B) {
+    let mut world = World::new(backend).await;
+    let there = ratahq_identity::domain::ApplicationId::new(DECLARED[1]).unwrap();
+    let account = world
+        .service
+        .commit(|owner| claim(owner, "sub-carol", DECLARED[1], NOW))
+        .await
+        .unwrap();
+    world.service.list_link(&account).await.unwrap();
+    let of_carol = world.merge("carol", "sub-carol", "bob", "case-9c1").await;
+    let of_bob = world.merge("bob", "sub-bob", "alice", "case-7m1").await;
+    let merged = world.backup().await;
+    for restored in [false, true] {
+        if restored {
+            let settled = world.restore(&merged).await;
+            assert_eq!(settled.splits_pending, 2);
+            world.at = world.at.max(wall() + 1);
+            world.tokens().await;
+        }
+        world.split_off(&of_bob).await;
+        let held = |world: &World<'_, B>, who: &str| {
+            let row = world
+                .identity()
+                .pair_reserving_membership(&subject(who), &there)?;
+            Some((row.handle.as_str().to_owned(), row.state))
+        };
+        let candidate = world
+            .service
+            .read_authority()
+            .identity_return_candidate(&world.first, "bob", world.at)
+            .unwrap();
+        let sub = format!("sub-bob-{restored}");
+        let command = ProposeReturnCommand {
+            memberships: candidate
+                .account
+                .returnable
+                .iter()
+                .map(|one| one.membership.to_string())
+                .collect(),
+            ..world.proposal("bob", &world.request_code(&sub))
+        };
+        let id = world.approved(command).await;
+        world.tell(&id).await;
+        world.pass(RETURN_WAIT_SECONDS).await;
+        world.complete(&sub).await.unwrap();
+        let (handle, state) = held(&world, "bob").unwrap();
+        assert_eq!(state, ratahq_identity::MembershipState::Active);
+
+        world.split_off(&of_carol).await;
+        assert_eq!(held(&world, "bob"), None);
+        assert!(held(&world, "carol").is_some() && world.signs_in(&sub));
+        let workload = crate::client_auth::AuthorizedWorkload {
+            client_id: "client-there".to_owned(),
+            workload_id: "workload-there".to_owned(),
+            application_id: DECLARED[1].to_owned(),
+            tenant_id: "tenant-management".to_owned(),
+            environment: "development".to_owned(),
+            audience: String::new(),
+            purpose: String::new(),
+            scope: String::new(),
+        };
+        let core = &world.service.service().core;
+        assert!(
+            core.admit_application_permission(&workload, &handle)
+                .is_err()
+        );
+        let settled = world.restart().await;
+        assert_eq!((settled.splits_pending, settled.appended), (0, 0));
     }
     drop(world);
     backend.clear().await;
@@ -1470,6 +1705,20 @@ async fn a_restore_of_an_account_unlinked_after_a_return<B: Backend>(backend: &B
     let first = world.first.clone();
     world.compromise("carol", &first).await.unwrap();
     backups.push(world.backup().await);
+    // Both adjudicators see that only a return opens the account that she linked.
+    let candidate = world
+        .service
+        .read_authority()
+        .identity_return_candidate(&first, "carol", world.at)
+        .unwrap();
+    let linked: Vec<_> = candidate
+        .account
+        .returnable
+        .iter()
+        .filter(|one| one.linked)
+        .map(|one| &one.membership)
+        .collect();
+    assert_eq!(linked, [&account]);
     let mut command = world.proposal("carol", &world.request_code(NEW));
     command.memberships = vec![account.to_string()];
     let id = world.approved(command).await;
@@ -1649,8 +1898,28 @@ mod memory {
     }
 
     #[tokio::test]
-    async fn a_split_waits_for_the_closed_person() {
-        super::a_split_is_repeated_after_the_closed_person_came_back(&super::Memory).await;
+    async fn a_split_does_not_wait_for_the_closed_person() {
+        super::a_split_is_repeated_while_the_closed_person_waits(&super::Memory).await;
+    }
+
+    #[tokio::test]
+    async fn a_split_does_not_wait_for_whoever_left() {
+        super::a_split_is_repeated_although_the_closed_person_left(&super::Memory).await;
+    }
+
+    #[tokio::test]
+    async fn a_restore_mixes_up_nobodys_last_sign_in() {
+        super::whoever_empties_an_account_empties_nobody_elses(&super::Memory).await;
+    }
+
+    #[tokio::test]
+    async fn a_restore_fills_no_emptied_account() {
+        super::an_emptied_account_stays_empty_in_an_early_copy(&super::Memory).await;
+    }
+
+    #[tokio::test]
+    async fn a_product_gives_itself_nothing_after_two_mistakes() {
+        super::a_product_permits_itself_nothing_on_a_mistaken_account(&super::Memory).await;
     }
 
     #[tokio::test]
@@ -1803,8 +2072,28 @@ mod postgres {
     }
 
     #[tokio::test]
-    async fn a_split_waits_for_the_closed_person() {
-        with_database(super::a_split_is_repeated_after_the_closed_person_came_back).await;
+    async fn a_split_does_not_wait_for_the_closed_person() {
+        with_database(super::a_split_is_repeated_while_the_closed_person_waits).await;
+    }
+
+    #[tokio::test]
+    async fn a_split_does_not_wait_for_whoever_left() {
+        with_database(super::a_split_is_repeated_although_the_closed_person_left).await;
+    }
+
+    #[tokio::test]
+    async fn a_restore_mixes_up_nobodys_last_sign_in() {
+        with_database(super::whoever_empties_an_account_empties_nobody_elses).await;
+    }
+
+    #[tokio::test]
+    async fn a_restore_fills_no_emptied_account() {
+        with_database(super::an_emptied_account_stays_empty_in_an_early_copy).await;
+    }
+
+    #[tokio::test]
+    async fn a_product_gives_itself_nothing_after_two_mistakes() {
+        with_database(super::a_product_permits_itself_nothing_on_a_mistaken_account).await;
     }
 
     #[tokio::test]

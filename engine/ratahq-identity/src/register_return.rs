@@ -76,7 +76,7 @@ impl IdentityRegister {
             {
                 Ok(ReturnGround::Compromised)
             }
-            ControlState::Uncontrolled if person.restored_by_split.is_some() => {
+            ControlState::Uncontrolled if person.separated_by_split.is_some() => {
                 Ok(ReturnGround::Split)
             }
             ControlState::Controlled if self.lacks_sign_in(subject, ReturnGround::NoSignIn) => {
@@ -148,7 +148,7 @@ impl IdentityRegister {
             })
     }
 
-    fn route_yields(
+    pub(super) fn route_yields(
         &self,
         binding: &BindingRecord,
         principal: &ExternalPrincipalRef,
@@ -178,7 +178,7 @@ impl IdentityRegister {
         if person.disposition != PersonDisposition::Canonical
             || person.uncertainty().is_some()
             || person.participation.status != ParticipationEpochStatus::Active
-            || (person.restored_by_split.is_none()
+            || (person.separated_by_split.is_none()
                 && !self.memberships_of(&person.subject).any(|membership| {
                     membership.state.is_pair_reserving() || membership.superseded_alone_by.is_some()
                 })

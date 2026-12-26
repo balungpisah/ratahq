@@ -213,6 +213,8 @@ Problem responses retain the closed production-consumer Problem fields and regis
 
 RataHQ requires seven lifecycle semantics on every claim (`evidence/claim-lifecycle.md`). raya's acts map as follows; what has no word on one side is said so.
 
+> **2026-12-26.** Kept as it was written; two rows no longer hold. A disputed claim cannot be made final, so `rule: upheld` after `file_case` is refused as `lifecycle-transition-invalid`. And a person can dispute a claim that `verify` made final: final means only that the product itself no longer changes it.
+
 | raya | RataHQ | Note |
 |---|---|---|
 | `withdraw_vouch` (reason required) | **Withdrawal** | does not assert the vouch was false |

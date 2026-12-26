@@ -20,6 +20,10 @@ Claims change without silently rewriting prior meaning. Every claim facet must d
 
 > **2026-12-23.** Every disputed fact a product sent will be set aside at once, instead of case by case. See [person control decisions](../passport/person-control-decisions-2026-12-23.md). Decided, not built.
 
+> **2026-12-25.** Decided and built for the typed claims of a product. The person may dispute a claim that the product has marked final: "final" means only that the product itself no longer changes the claim. A claim whose dispute is not settled cannot be marked final. What replaces a claim that was ever disputed is held as disputed too, also when the product withdrew the claim first, and through a chain of replacements. The product may still withdraw its own disputed claim, and the history and the person's page keep showing that there was a dispute. A product never ends a dispute, and nobody can withdraw one yet.
+>
+> **2026-12-26.** Two ways around this are closed. A final claim cannot replace a disputed one, because the product would change its final claim that way. A claim is replaced only once, so that a product cannot pass a disputed replacement by naming another. The product may also withdraw a final claim while it is disputed, because that is in the person's favour; everything else about "final" stays. One limit stays and is documented: a new claim that the product does not link to the old one is not held, because RataHQ cannot know that they belong together.
+
 | Event | Required semantic |
 | --- | --- |
 | Withdrawal | The claimant asks to stop standing behind or presenting the claim. Where retention remains legitimate, the prior claim is historically addressable with its withdrawn state; erasure or restriction may instead leave only a minimal tombstone. Withdrawal does not assert that the original claim was false. |

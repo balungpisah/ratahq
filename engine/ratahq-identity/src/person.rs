@@ -194,8 +194,10 @@ pub struct PersonRecord {
     /// Monotonic person invalidation epoch. Every accepted material person transition
     /// advances it, so a dependent cache or projection can be fenced against it.
     pub(crate) person_epoch: u64,
-    /// Protected lineage: the erroneous-merge repair, if any, that restored this record.
-    pub(crate) restored_by_split: Option<ResolutionCaseId>,
+    /// Protected lineage: the split of a mistaken merge, if any, that set this person apart from
+    /// another one. It restored this record, or it took the last account that this person had,
+    /// because that was the other one's. Either may ask for a return without holding an account.
+    pub(crate) separated_by_split: Option<ResolutionCaseId>,
     /// Everybody who recorded a compromise of this person since control was last current. None
     /// of them may complete a recovery or approve a return that answers it (no
     /// investigate-and-approve), so the fact lives in state rather than in the bounded event
@@ -250,7 +252,7 @@ pub(crate) struct StoredPersonRecord {
     resolution: ResolutionState,
     participation: StoredParticipationEpochRecord,
     person_epoch: u64,
-    restored_by_split: Option<ResolutionCaseId>,
+    separated_by_split: Option<ResolutionCaseId>,
     #[serde(default)]
     compromise_recorders: BTreeSet<ActorRef>,
     #[serde(default)]
@@ -280,7 +282,7 @@ impl StoredPersonRecord {
                 ordinal: self.participation.ordinal,
             },
             person_epoch: self.person_epoch,
-            restored_by_split: self.restored_by_split,
+            separated_by_split: self.separated_by_split,
             compromise_recorders: self.compromise_recorders,
             compromise_held_names: self.compromise_held_names,
             closures: self.closures,
@@ -388,7 +390,7 @@ mod tests {
                 ordinal: 1,
             },
             person_epoch: 3,
-            restored_by_split: None,
+            separated_by_split: None,
             compromise_recorders: BTreeSet::new(),
             compromise_held_names: BTreeSet::new(),
             closures: BTreeMap::new(),

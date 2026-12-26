@@ -126,6 +126,8 @@ pub struct DisputeState {
     pub claim_id: String,
     pub participation_epoch: u64,
     pub state: ContributionClaimState,
+    /// This claim, or one that it replaces, was disputed, whatever happened to it since.
+    pub disputed: bool,
     pub lifecycle_event_ids: Vec<String>,
 }
 
@@ -628,6 +630,7 @@ impl ReadCore {
             claim_id: stored.claim.claim_id,
             participation_epoch: stored.participation_epoch,
             state: stored.state,
+            disputed: stored.disputed,
             lifecycle_event_ids: stored.lifecycle_event_ids,
         })
     }

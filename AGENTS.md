@@ -36,7 +36,11 @@ knowing which ones you need. This is that map.
    Supersession | Dispute | Revocation | Expiry | Finality` (PascalCase;
    anything else, e.g. `reinstate`, is refused as malformed). `Supersession`
    requires a distinct active `replacement_claim_id`; no `Reinstate` verb
-   exists.
+   exists. `Finality` means that the application no longer changes the claim: its
+   person can still dispute it, and while it is disputed the application may withdraw
+   it. A disputed claim cannot be made final, and what
+   replaces one is held as `disputed` too, so a final claim cannot replace one that was
+   ever disputed. A claim is replaced only once; replace its replacement after that.
 2. `api/production-consumer-v1/GETTING-STARTED.md` — the ceremony:
    credential file (`client_id`, `key_id`, Ed25519 `seed`) → signed
    `private_key_jwt` assertion (`EdDSA` JWT, ≤300 s, single-use `jti`) →

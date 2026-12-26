@@ -571,10 +571,20 @@ impl<'b, B: Backend> World<'b, B> {
         record: &ratahq_identity::MergeRecord,
         of_merged: impl Fn(SubjectId) -> SplitAssignment,
     ) -> Result<IdentityProposalView, ServiceError> {
+        let case = format!("{}-split", record.case.as_str());
+        self.file_split_as(record, &case, of_merged).await
+    }
+
+    async fn file_split_as(
+        &mut self,
+        record: &ratahq_identity::MergeRecord,
+        case: &str,
+        of_merged: impl Fn(SubjectId) -> SplitAssignment,
+    ) -> Result<IdentityProposalView, ServiceError> {
         let split = ProposeSplitCommand {
             idempotency_key: fresh_key(),
             created_at_unix_seconds: self.at,
-            case: format!("{}-split", record.case.as_str()),
+            case: case.to_owned(),
             merge_case: record.case.as_str().to_owned(),
             assignments: record
                 .memberships
@@ -625,6 +635,67 @@ impl<'b, B: Backend> World<'b, B> {
                 consequence: None,
             })
             .collect()
+    }
+
+    /// `who` leaves the application for good, or every one where they have an account.
+    async fn leaves_for_good(
+        &mut self,
+        who: &str,
+        only: Option<&ratahq_identity::domain::ApplicationId>,
+    ) {
+        for held in self.identity().returnable_memberships(&subject(who)) {
+            let account = self.identity().membership(&held.membership).unwrap();
+            let application = account.application.clone();
+            if only.is_some_and(|only| only != &application) {
+                continue;
+            }
+            let leaving = self
+                .service
+                .commit(|owner| {
+                    let own = owner.identity().test_subject_capability(
+                        &subject(who),
+                        Some(&application),
+                        ratahq_identity::SubjectSessionClass::Ordinary,
+                    )?;
+                    owner.subject_leave_application(own)
+                })
+                .await
+                .unwrap();
+            self.service
+                .commit(|owner| owner.subject_close_departure(&leaving))
+                .await
+                .unwrap();
+            let left = leaving.membership().unwrap();
+            self.service.list_departure(left).await.unwrap();
+        }
+    }
+
+    /// Whoever signs in with `old` adds `new` and signs in with that. Then they remove `old`.
+    async fn changes_sign_in(&mut self, old: &str, new: Option<&str>) {
+        let at = self.at;
+        let confirmed = |owner: &mut RataHqService, sub: &str, action| {
+            let identity = owner.touch_identity();
+            let session = identity.login_session_capability(login_at(identity, sub, at), at)?;
+            let again = login_at(identity, sub, at);
+            Ok::<_, ServiceError>(identity.step_up(session, again, action, at - 20, at)?)
+        };
+        self.service
+            .commit(|owner| {
+                let sign_in = sign_in_of(owner.identity(), old, at);
+                if let Some(new) = new {
+                    let cap = confirmed(owner, old, StepUpAction::Link)?;
+                    let login = login_at(owner.identity(), new, at);
+                    let who = cap.subject().clone();
+                    owner
+                        .touch_identity()
+                        .link_binding_from_login(&cap, &who, login, at)?;
+                }
+                let cap = confirmed(owner, new.unwrap_or(old), StepUpAction::Unlink)?;
+                Ok(owner.touch_identity().unlink_binding(&cap, &sign_in)?)
+            })
+            .await
+            .unwrap();
+        assert!(!self.signs_in(old));
     }
 
     fn request_code(&self, sub: &str) -> String {
@@ -810,6 +881,14 @@ async fn two_adjudicators_and_the_person_return_a_compromised_account() {
     assert_eq!(kinds.len(), 2);
     assert!(kinds.contains(&(false, &world.product)));
     assert!(kinds.iter().any(|(ratahq_account, _)| *ratahq_account));
+    // Alice linked the product's account, so nobody opens it unless it comes back.
+    assert!(
+        candidate
+            .account
+            .returnable
+            .iter()
+            .all(|one| one.linked != one.ratahq_account)
+    );
 
     let command = ProposeReturnCommand {
         memberships: vec![world.product.to_string()],
@@ -1598,4 +1677,61 @@ async fn merge_and_split_proposals_show_a_completed_return() {
         filed.returned_since_merge,
         BTreeSet::from([subject("alice")])
     );
+}
+
+/// Carol is merged into alice by mistake, whose own accounts an adjudicator had ended. Alice comes
+/// back to the one that is carol's, and removes its only sign-in. The split gives it back to
+/// carol, and two adjudicators bring alice back to a new one.
+#[tokio::test]
+async fn whoever_a_split_leaves_without_an_account_comes_back_by_a_return() {
+    const LATER: &str = "sub-alice-later";
+    let mut world = World::new(&Memory).await;
+    world
+        .service
+        .commit(|owner| {
+            let cap = owner.operator_for_test(IdentityActorRole::IdentityAdjudicator)?;
+            let own = owner.identity().returnable_memberships(&subject("alice"));
+            for held in own {
+                owner.touch_identity().transition_membership(
+                    &cap,
+                    &held.membership,
+                    ratahq_identity::MembershipTransition::Supersede,
+                    "control-review",
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let record = world.merge_carol().await;
+    let superseded = world.identity().superseded_alone(&subject("alice"));
+    let first = world.first.clone();
+    world.compromise("alice", &first).await.unwrap();
+    let command = ProposeReturnCommand {
+        superseded: superseded.iter().map(ToString::to_string).collect(),
+        ..world.proposal("alice", &world.request_code(NEW))
+    };
+    let id = world.approved(command).await;
+    world.tell(&id).await;
+    world.pass(RETURN_WAIT_SECONDS).await;
+    world.complete(NEW).await.unwrap();
+    world.changes_sign_in(NEW, None).await;
+
+    world.split_off(&record).await;
+    world.restart().await;
+    world.tokens().await;
+    let accounts = |world: &World<'_, Memory>| {
+        let held = world.identity().returnable_memberships(&subject("alice"));
+        held.len()
+    };
+    assert_eq!(accounts(&world), 0);
+    let command = world.proposal("alice", &world.request_code(LATER));
+    let id = world.approved(command).await;
+    world.tell(&id).await;
+    world.pass(RETURN_WAIT_SECONDS).await;
+    world.complete(LATER).await.unwrap();
+    assert!(world.signs_in(LATER) && !world.signs_in(NEW) && !world.signs_in("sub-alice"));
+    assert_eq!(accounts(&world), 1);
+    world.restart().await;
+    assert!(world.signs_in(LATER));
 }

@@ -190,8 +190,12 @@ pub struct SubjectBindingView {
     pub binding_ref: String,
     pub issuer: String,
     pub current_session: bool,
+    /// The person removed it before. The service was restored from an older backup in which
+    /// nothing else opens the account, so it works again until there is another one.
+    pub removed_before_restore: bool,
     /// What unlinking it would do now: `removes-last-sign-in`, `ends-this-session` or
-    /// `removes-one-sign-in`. An unlink must acknowledge exactly this value.
+    /// `removes-one-sign-in`. Another one counts only while a login can come through it. An unlink
+    /// must acknowledge exactly this value.
     pub unlink_consequence: String,
 }
 
@@ -239,8 +243,8 @@ fn leave_target(
     })
 }
 
-fn unlink_consequence(active: usize, current: bool) -> &'static str {
-    if active <= 1 {
+fn unlink_consequence(another_works: bool, current: bool) -> &'static str {
+    if !another_works {
         "removes-last-sign-in"
     } else if current {
         "ends-this-session"
@@ -440,7 +444,6 @@ impl<S: Store> ReadAuthority<S> {
         let bindings = identity
             .subject_bindings(&cap)
             .map_err(|_| subject_refused())?;
-        let active = bindings.len();
         let custody = self.core.custody();
         Ok(bindings
             .into_iter()
@@ -460,7 +463,12 @@ impl<S: Store> ReadAuthority<S> {
                         ),
                         issuer,
                         current_session: current,
-                        unlink_consequence: unlink_consequence(active, current).to_owned(),
+                        removed_before_restore: identity.removed_and_open(binding),
+                        unlink_consequence: unlink_consequence(
+                            identity.leaves_a_sign_in(binding),
+                            current,
+                        )
+                        .to_owned(),
                     },
                 )
             })
@@ -1982,6 +1990,7 @@ impl<S: Store> PersistedService<S> {
             claim: Some(claim_row),
             event: event_row,
             replacement_claim: None,
+            by_person: true,
         };
         self.run(move |service| service.submit_contribution_lifecycle_event(prepared, rows, now))
             .await

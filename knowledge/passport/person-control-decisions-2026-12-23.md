@@ -132,3 +132,35 @@ withdraws permissions, contests a typed claim, leaves the account or unlinks it.
 account keeps its handle, its facts and its disputes and goes on by itself. Every permission that
 used the link ends, and a later link brings none of them back. Leaving RataHQ takes a decision for
 every linked account. Evidence records are not on the page yet.
+
+## A removed sign-in after a restore (2026-12-26)
+
+The removals list (`ratahq-removals-list/9`) also records each sign-in that a person removed. A
+service restored from an older backup closes it again. What the person did last counts: once the
+same sign-in came to that account again, by whatever command, no older copy closes it.
+
+Closing a sign-in must not lock out somebody who did nothing wrong. Where the older backup has no
+other sign-in that works for the account, because the person added theirs later, the removed one
+stays open. A sign-in works only while its provider's route is live. Another sign-in that was itself
+removed does not count, so more than one removed sign-in can stay open: otherwise the order of two
+removals would decide who gets in. The person sees that on their page and can remove it, an
+adjudicator sees it in the view of the person, and an alert says that there is one. The next start
+after another sign-in works closes it. Only a person who had knowingly removed the last one too
+finds them all closed. That counts for their own account and its earlier and later stages, not for
+an account that it was merged with by mistake.
+
+## Whom a split leaves without an account (2026-12-26)
+
+A split gives an account back to the person whose it was. If that was the last account of the person
+who continues, they may ask for a return, like the person whom the split separates, and two
+adjudicators decide. Removing a sign-in is not leaving, so correcting somebody else's mistake must
+not take the way back from them. Whoever had left their own accounts gets nothing from this, and
+leaving again after the return ends it.
+
+An account that somebody held only because of a mistaken merge ends when the split gives it back to
+its owner, also where a later split had made a new account of it for somebody else. No order of the
+splits leaves two people with it.
+
+A split that was decided before a restore may be repeated while one of its people is compromised.
+The decision is not new, and waiting could keep the other person merged for good. The compromise
+stays.

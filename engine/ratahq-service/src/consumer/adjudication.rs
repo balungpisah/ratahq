@@ -219,10 +219,13 @@ pub struct IdentityPersonState {
     pub open_case: Option<String>,
     pub person_epoch: u64,
     pub participation_epoch_status: String,
+    /// Sign-ins that the person had removed and that open an account of theirs again, because the
+    /// service was restored from an older backup and nothing else opens that account.
+    pub removed_sign_ins_open: u64,
 }
 
 impl IdentityPersonState {
-    fn of(person: &PersonRecord) -> Self {
+    fn of(register: &ratahq_identity::IdentityRegister, person: &PersonRecord) -> Self {
         Self {
             subject: person.subject().as_str().to_owned(),
             disposition: person.disposition().as_token().to_owned(),
@@ -239,6 +242,7 @@ impl IdentityPersonState {
             open_case: person.resolution().case().map(ToString::to_string),
             person_epoch: person.person_epoch(),
             participation_epoch_status: person.participation().status().as_token().to_owned(),
+            removed_sign_ins_open: register.removed_sign_ins_open_of(person.subject()) as u64,
         }
     }
 }
@@ -493,7 +497,7 @@ impl ReadCore {
         let subject = parse_subject(subject)?;
         self.identity()
             .person(&subject)
-            .map(IdentityPersonState::of)
+            .map(|person| IdentityPersonState::of(self.identity(), person))
             .ok_or_else(|| {
                 identity_refusal(IdentityError::UnknownSubject {
                     subject: subject.to_string(),
@@ -516,7 +520,7 @@ impl RataHqService {
                 subject: subject.to_string(),
             })
         })?;
-        let state = IdentityPersonState::of(person);
+        let state = IdentityPersonState::of(self.identity(), person);
         Ok(IdentityAdjudicationOutcome {
             operation_id: intent.operation_id.clone(),
             subject: state.subject,

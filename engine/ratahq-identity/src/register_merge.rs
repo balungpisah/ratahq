@@ -132,6 +132,13 @@ impl MergeRecord {
 }
 
 impl MergeRecord {
+    /// Whether the split can be applied although one of its people is in `control`. A split that
+    /// the removals list knows was decided before the restore, so a compromise that the copy has
+    /// does not hold it up. It ends no compromise.
+    pub fn is_repeated_despite(&self, control: ControlState) -> bool {
+        self.added_access_ended && control == ControlState::Compromised
+    }
+
     /// Whether the split gave the account of `merged` back by name.
     pub(super) fn gave_back(&self, merged: &MergedMembership) -> bool {
         self.given_back.contains(&merged.origin_membership)
@@ -417,18 +424,24 @@ impl IdentityRegister {
         // After a restore: a merge whose split is listed joins nobody any more, so whoever it
         // leads to does not stand for them.
         let mut undone = None;
+        // After a split that left open whose the accounts are: whoever it set apart is still
+        // superseded, and the other person does not stand for them any more.
+        let mut apart = false;
         while let PersonDisposition::Superseded { continuing } = &last.disposition {
-            undone = self
+            let merges: Vec<_> = self
                 .indexes
                 .merges_into(continuing)
                 .filter_map(|case| self.merges.get(case))
-                .find(|merge| {
-                    merge.duplicate == last.subject
-                        && merge.split_repaired_by.is_none()
-                        && merge.added_access_ended
-                });
+                .filter(|merge| merge.duplicate == last.subject)
+                .collect();
+            let mut standing = merges
+                .iter()
+                .filter(|merge| merge.split_repaired_by.is_none())
+                .peekable();
+            apart = !merges.is_empty() && standing.peek().is_none();
+            undone = standing.find(|merge| merge.added_access_ended).copied();
             match self.persons.get(continuing) {
-                Some(next) if undone.is_none() && seen.insert(continuing) => last = next,
+                Some(next) if undone.is_none() && !apart && seen.insert(continuing) => last = next,
                 _ => break,
             }
         }
@@ -437,7 +450,7 @@ impl IdentityRegister {
             state: named.disposition.as_token(),
             now: match undone {
                 Some(merge) => format!("the split of merge {} must be repeated first", merge.case),
-                None if last.admits_relation() => {
+                None if last.admits_relation() || (apart && last.subject != named.subject) => {
                     format!("{} stands for them now", last.subject)
                 }
                 None => "nobody stands for them now".to_owned(),
@@ -742,6 +755,7 @@ impl IdentityRegister {
         };
         self.indexes.record_merge(&record);
         self.merges.insert(case.clone(), record.clone());
+        self.end_removals_by_merge(&record);
         self.append(
             cap,
             IdentityEventKind::PersonsMerged { case },
@@ -832,7 +846,7 @@ impl IdentityRegister {
         let access = self.split_access(&merge, merged_at);
         self.end_split_recoveries(cap, &access)?;
         // The same freeze holds for the repair: no person the split touches may be compromised
-        // or recovery-held.
+        // or recovery-held, unless the list has the split already.
         let mut touched = vec![merge.continuing.clone(), merge.duplicate.clone()];
         touched.extend(given_back.iter().filter_map(|id| {
             let membership = &self.bindings.get(id)?.membership_id;
@@ -846,7 +860,9 @@ impl IdentityRegister {
             }
         }
         for subject in &touched {
-            if let Some(person) = self.persons.get(subject) {
+            if let Some(person) = self.persons.get(subject)
+                && !merge.is_repeated_despite(person.control)
+            {
                 refuse_frozen_control(subject, person, "take part in a split")?;
             }
         }
@@ -881,6 +897,7 @@ impl IdentityRegister {
             ..ListedLeaves::default()
         };
         let judged = self.cancel_leaves(cap, &merge, &access, &listed, now)?;
+        let holders = self.holders_with_accounts_of_their_own(&merge);
         // The undecided relations are ambiguous, or the split is refused.
         let undecided = self.split_undecided(&merge, departures, &judged);
         // Validate every assignment against the recorded origin BEFORE mutating anything, so
@@ -1029,11 +1046,29 @@ impl IdentityRegister {
                                     "erroneous-merge-repair",
                                 )?;
                             }
+                            // Nor was it theirs to whom the split of a later merge gave it.
+                            for given in self.made_for_others(&merged) {
+                                if self.memberships.get(&given).is_some_and(|record| {
+                                    next_membership_state(
+                                        record.state,
+                                        MembershipTransition::Supersede,
+                                    )
+                                    .is_some()
+                                }) {
+                                    left_behind.extend(self.own_account_to_leave(&given, &access));
+                                    self.settle_membership(
+                                        cap,
+                                        &given,
+                                        MembershipTransition::Supersede,
+                                        "erroneous-merge-repair",
+                                    )?;
+                                }
+                            }
                             successor_membership
                         }
                         _ => merged.origin_membership.clone(),
                     };
-                    if separate || left {
+                    if separate || left || self.went_back_to_another(&merged.origin_membership) {
                         continue;
                     }
                     let epoch = self
@@ -1178,6 +1213,17 @@ impl IdentityRegister {
             record.kept_closed_by_link = kept_closed;
         }
         self.settle_listed_unlinks(cap)?;
+        for who in holders {
+            let left_with_one = self
+                .memberships_of(&who)
+                .any(|held| held.state.is_pair_reserving());
+            if let Some(person) = self.persons.get_mut(&who)
+                && !left_with_one
+                && person.separated_by_split.is_none()
+            {
+                person.separated_by_split = Some(case.clone());
+            }
+        }
         self.append(
             cap,
             IdentityEventKind::ErroneousMergeSplit { case },
@@ -1189,6 +1235,110 @@ impl IdentityRegister {
             DependencyFence::EXHAUSTIVE,
         )?;
         Ok(())
+    }
+
+    /// Whoever now holds what `merge` brought, and may lose their last account when it is split.
+    /// Not somebody who is leaving that, nor somebody who left whatever they had themselves: the
+    /// split takes nothing from them that they had not given up.
+    fn holders_with_accounts_of_their_own(&self, merge: &MergeRecord) -> BTreeSet<SubjectId> {
+        let rows = merge.memberships.iter().filter(|row| {
+            matches!(
+                row.outcome,
+                MergeMembershipOutcome::SupersededWithSuccessor { .. }
+            )
+        });
+        let origins: BTreeSet<_> = rows
+            .clone()
+            .map(|row| row.origin_membership.clone())
+            .collect();
+        let holders: BTreeSet<_> = rows
+            .flat_map(|row| {
+                let current = self.latest_successor(&row.origin_membership);
+                self.made_for_others(row).into_iter().chain([current])
+            })
+            .filter_map(|id| self.memberships.get(&id))
+            .filter(|held| held.state.is_pair_reserving() && held.state != MembershipState::Leaving)
+            .map(|held| held.subject.clone())
+            .collect();
+        holders
+            .into_iter()
+            .filter(|who| {
+                // The last account of their own in each application.
+                let mut own: BTreeMap<&ApplicationId, &MembershipRecord> = BTreeMap::new();
+                for held in self.memberships_of(who) {
+                    if self.with_earlier(&held.membership_id).is_disjoint(&origins)
+                        && own
+                            .get(&held.application)
+                            .is_none_or(|last| last.membership_id < held.membership_id)
+                    {
+                        own.insert(&held.application, held);
+                    }
+                }
+                own.values().any(|held| DepartureStage::of(held).is_none())
+            })
+            .collect()
+    }
+
+    /// The accounts, as they are now, that later merges and their splits made of what the merge
+    /// opened for `merged`, and that somebody else holds.
+    fn made_for_others(&self, merged: &MergedMembership) -> BTreeSet<MembershipId> {
+        let MergeMembershipOutcome::SupersededWithSuccessor {
+            successor_membership,
+        } = &merged.outcome
+        else {
+            return BTreeSet::new();
+        };
+        self.made_of(successor_membership)
+            .iter()
+            .map(|id| self.latest_successor(id))
+            .filter(|id| {
+                self.memberships
+                    .get(id)
+                    .is_some_and(|held| held.subject != merged.origin_subject)
+            })
+            .collect()
+    }
+
+    /// Whether `account` is what a mistaken merge made of somebody else's, to whom its split gave
+    /// that back. Then it was never its holder's, and a later split owes them none for it.
+    fn went_back_to_another(&self, account: &MembershipId) -> bool {
+        let Some(holder) = self.memberships.get(account).map(|held| &held.subject) else {
+            return false;
+        };
+        self.repaired_merges().any(|merge| {
+            merge.memberships.iter().any(|merged| {
+                matches!(&merged.outcome, MergeMembershipOutcome::SupersededWithSuccessor {
+                    successor_membership,
+                } if merge.gave_back(merged)
+                    && &merged.origin_subject != holder
+                    && self.made_of(successor_membership).contains(account))
+            })
+        })
+    }
+
+    /// `who` has just left an account for good. If it was the last one of somebody whom a split
+    /// had left without any, the way back that the split gave them ends with it. Whoever a split
+    /// separates again keeps the mark, because a start reads from it that they were.
+    pub(super) fn end_way_back_after_leave(&mut self, who: &SubjectId) {
+        if self
+            .memberships_of(who)
+            .any(|held| held.state.is_pair_reserving())
+        {
+            return;
+        }
+        let split = self
+            .persons
+            .get(who)
+            .and_then(|person| person.separated_by_split.clone());
+        // Order-insensitive `any`.
+        if let Some(split) = split
+            && !self.merges.unordered_iter().any(|(_, merge)| {
+                merge.split_repaired_by.as_ref() == Some(&split) && &merge.duplicate == who
+            })
+            && let Some(person) = self.persons.get_mut(who)
+        {
+            person.separated_by_split = None;
+        }
     }
 
     /// The RataHQ account `current`, about to go back to somebody else, as it is now, with the
@@ -1378,7 +1528,7 @@ impl IdentityRegister {
         if merge.split_repaired_by.as_ref() == Some(&split.case) {
             return self.persons.get(&merge.duplicate).is_some_and(|person| {
                 // Merged again since, into the same person or another, it was still restored.
-                person.restored_by_split.as_ref() == Some(&split.case)
+                person.separated_by_split.as_ref() == Some(&split.case)
                     || person.disposition
                         != PersonDisposition::Superseded {
                             continuing: merge.continuing.clone(),
@@ -2968,7 +3118,7 @@ impl IdentityRegister {
         case: &ResolutionCaseId,
     ) -> Result<(), IdentityError> {
         let person = self.person_mut(subject)?;
-        if person.restored_by_split.as_ref() == Some(case) {
+        if person.separated_by_split.as_ref() == Some(case) {
             return Ok(());
         }
         let person_epoch = checked_advance(person.person_epoch, "person-epoch")?;
@@ -2978,8 +3128,10 @@ impl IdentityRegister {
         person.disposition = PersonDisposition::Canonical;
         // A restored human needs a fresh controller and recovery grant: nothing about control
         // is inherited from the merged record.
-        person.control = ControlState::Uncontrolled;
-        person.restored_by_split = Some(case.clone());
+        if person.control != ControlState::Compromised {
+            person.control = ControlState::Uncontrolled;
+        }
+        person.separated_by_split = Some(case.clone());
         person.person_epoch = person_epoch;
         self.append(
             cap,
@@ -3260,6 +3412,44 @@ mod tests {
         register
             .record_compromise(&adjudicator(), &subject("alias"), "account-takeover")
             .unwrap();
+    }
+
+    /// A split that leaves open whose the accounts are does not make carol stand for herself
+    /// again. Dave does not stand for her any more either, nor for bob, whom she took in before.
+    #[test]
+    fn after_an_unclear_split_a_refusal_does_not_name_the_other_person() {
+        let mut register = register();
+        for (name, user) in [("bob", "user-1"), ("carol", "user-2"), ("dave", "user-3")] {
+            settled_person(&mut register, name, APP_A, user);
+        }
+        let split = |register: &mut RegisterHarness, merge: &str| {
+            let origins = &register.merges.get(&case(merge)).unwrap().memberships;
+            let assignments = origins
+                .iter()
+                .map(|row| (row.origin_membership.clone(), SplitAssignment::Ambiguous))
+                .collect();
+            let split = SplitAuthorization {
+                case: case(&format!("{merge}-split")),
+                merge_case: case(merge),
+                assignments,
+            };
+            register.split_merge(&adjudicator(), split).unwrap();
+        };
+        let says = |register: &RegisterHarness, who: &str| {
+            let refused = register.require_standing(&subject(who)).unwrap_err();
+            refused.to_string()
+        };
+        merge_into(&mut register, "case-1", "carol", "bob", BTreeSet::new());
+        merge_into(&mut register, "case-2", "dave", "carol", BTreeSet::new());
+        split(&mut register, "case-2");
+        assert_eq!(
+            says(&register, "bob"),
+            "subject bob is superseded; carol stands for them now"
+        );
+        let nobody = |who: &str| format!("subject {who} is superseded; nobody stands for them now");
+        assert_eq!(says(&register, "carol"), nobody("carol"));
+        split(&mut register, "case-1");
+        assert_eq!(says(&register, "bob"), nobody("bob"));
     }
 
     /// A copy from before a split has the merge, and the start ends what the split ended. Until
@@ -4618,7 +4808,7 @@ mod tests {
         // The wrongly merged human is restored as a canonical record with fresh lineage.
         let alias = register.person(&subject("alias")).unwrap();
         assert_eq!(alias.disposition, PersonDisposition::Canonical);
-        assert_eq!(alias.restored_by_split, Some(case("case-split")));
+        assert_eq!(alias.separated_by_split, Some(case("case-split")));
         // Nothing favourable came back with it: control must be re-established.
         assert_eq!(alias.control, ControlState::Uncontrolled);
         // The relation is restored as a fresh provisional membership, never revived.

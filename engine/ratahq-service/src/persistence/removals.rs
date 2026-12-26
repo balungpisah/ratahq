@@ -10,7 +10,7 @@ use std::{
 use ratahq_engine::SubjectId;
 use ratahq_identity::{
     AccessClosure, ClosedPerson, DepartureStage, IdentityRegister, ListedLeaves, ListedLink,
-    MergeMembershipOutcome, domain::MembershipId,
+    ListedSignIn, MergeMembershipOutcome, domain::MembershipId,
 };
 use ratahq_store::Store;
 
@@ -25,6 +25,9 @@ use crate::{
 
 /// Departures applied in one commit.
 const DEPARTURES_PER_COMMIT: usize = 100;
+/// Removed sign-ins that are settled in one commit.
+const SIGN_INS_PER_COMMIT: usize = 100;
+
 /// Closings of access that the list has and this copy cannot apply yet: the split that the list
 /// has of a standing merge must be repeated first, or it would close the wrong person's access.
 #[derive(Default)]
@@ -188,11 +191,15 @@ impl<S: Store + 'static> PersistedService<S> {
             }
         }
         let mut returns_over = BTreeSet::new();
+        let mut sign_ins_back = BTreeSet::new();
         let mut access = BTreeMap::<String, BTreeMap<String, AccessClosure>>::new();
         for entry in &removals {
             match entry {
                 Removal::ReturnOver { return_id } => {
                     returns_over.insert(return_id.clone());
+                }
+                Removal::SignInBack { removal } => {
+                    sign_ins_back.insert(removal.clone());
                 }
                 Removal::AccessClosed {
                     person_check,
@@ -296,6 +303,8 @@ impl<S: Store + 'static> PersistedService<S> {
         let mut erasures = Vec::new();
         // The last link or unlink of each membership here, where this copy lacks it.
         let mut links = BTreeMap::<MembershipId, ListedLink>::new();
+        // Every sign-in that was removed, in the order of the list.
+        let mut sign_ins = Vec::new();
         // The highest listed id that an older copy of the register would give out again.
         let mut reissuable: Option<MembershipId> = None;
         for (index, removal) in removals.into_iter().enumerate() {
@@ -421,7 +430,40 @@ impl<S: Store + 'static> PersistedService<S> {
                     }
                     settled.not_present += u64::from(!present);
                 }
+                Removal::SignInRemoved {
+                    removal,
+                    membership,
+                    earlier,
+                    sign_in,
+                    last,
+                } => {
+                    let (mut memberships, mut named) = (BTreeSet::new(), BTreeSet::new());
+                    for listed in applicable(&membership, &earlier, &split) {
+                        let id = listed_id(listed, index)?;
+                        named.insert(id.clone());
+                        if self.service.identity().would_reissue(&id) {
+                            reissuable = reissuable.max(Some(id.clone()));
+                        }
+                        if let Some(held) = self.service.identity().membership(&id) {
+                            if !list.is_listed(listed, held) {
+                                return Err(other_person(index, "removed sign-in"));
+                            }
+                            memberships.insert(id);
+                        }
+                    }
+                    settled.not_present += u64::from(memberships.is_empty());
+                    sign_ins.push(ListedSignIn {
+                        back: sign_ins_back.contains(&removal),
+                        account: listed_id(&membership, index)?,
+                        id: removal,
+                        memberships,
+                        named,
+                        check: sign_in,
+                        last,
+                    });
+                }
                 Removal::Split { .. }
+                | Removal::SignInBack { .. }
                 | Removal::ReturnOver { .. }
                 | Removal::AccessClosed { .. }
                 | Removal::LeaveCancelled { .. } => {}
@@ -516,6 +558,14 @@ impl<S: Store + 'static> PersistedService<S> {
             settled.unlinks_waiting = waits.len() as u64;
             settled.unlinks_applied = unlinks.difference(&waits).count() as u64;
         }
+        // After the links and the cancelled leaves, which may open a removed sign-in again, and
+        // before the departures, which close whatever is left. In parts: each closes only what
+        // the account can do without.
+        while self.service.lacks_listed_sign_ins(&sign_ins)? {
+            settled.sign_ins_closed += self
+                .settle(|owner| owner.apply_listed_sign_ins(&sign_ins, SIGN_INS_PER_COMMIT))
+                .await?;
+        }
         // Apart from those, in parts that a commit can hold: a departure only ends sign-ins, so
         // every part of them leaves rows that a start accepts.
         let missing: Vec<_> = departures
@@ -603,6 +653,8 @@ impl<S: Store + 'static> PersistedService<S> {
             }
         }
 
+        settled.sign_ins_left_open = self.service.identity().removed_sign_ins_open().len() as u64;
+
         let listed_before = list.len();
         for repair in repairs {
             // The same case may have cancelled another leave on a restored copy.
@@ -644,6 +696,10 @@ impl<S: Store + 'static> PersistedService<S> {
             .collect();
         for link in linked {
             list.append(link).await?;
+        }
+        let register = self.service.identity();
+        for entry in list.removed_sign_ins(register, register.with_removed_sign_ins()) {
+            list.append(entry).await?;
         }
         let mut tenants: BTreeSet<_> = self.service.registry().tenant_ids().cloned().collect();
         if let Some(catalog) = self.service.core.contextual_evidence() {
@@ -701,6 +757,25 @@ impl<S: Store> PersistedService<S> {
             && let Some(membership) = register.membership(membership)
         {
             list.append(list.link(register, membership)).await?;
+        }
+        Ok(())
+    }
+
+    /// List what was just committed about the sign-ins that were removed from `memberships`: a new
+    /// removal, or that one of them came back. Every commit does this for the rows it wrote, since
+    /// many commands can bring a sign-in to an account. A failure is reported like the one of
+    /// [`Self::list_departure`].
+    pub(super) async fn list_sign_ins(
+        &self,
+        memberships: &[MembershipId],
+    ) -> Result<(), ServiceError> {
+        let Some(list) = &self.removals else {
+            return Ok(());
+        };
+        let register = self.service.identity();
+        let rows = memberships.iter().filter_map(|id| register.membership(id));
+        for entry in list.removed_sign_ins(register, rows) {
+            list.append(entry).await?;
         }
         Ok(())
     }

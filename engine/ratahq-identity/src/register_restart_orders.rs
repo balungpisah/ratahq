@@ -6,7 +6,7 @@ use super::*;
 use crate::{
     ClosedPerson, DepartureStage,
     account_return::AccessClosure,
-    membership::{Linker, ListedLink, SignInChecks},
+    membership::{Linker, ListedLink, RemovedSignInState, SignInChecks},
 };
 
 /// A membership that was one of another before a merge, and the merges on the way.
@@ -38,11 +38,24 @@ struct Turn {
     people: People,
 }
 
+/// One sign-in that its person removed.
+#[derive(Clone, Debug)]
+struct TakenOff {
+    id: String,
+    membership: MembershipId,
+    check: String,
+    last: bool,
+    earlier: Vec<Origin>,
+    people: People,
+}
+
 /// What a start repeated of the links and unlinks that the copy lacked.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Repeated {
     pub(super) links: usize,
     pub(super) unlinks: usize,
+    /// Removed sign-ins that it closed.
+    pub(super) sign_ins: usize,
     /// Whether it closed any access or stopped a return.
     pub(super) closed: bool,
 }
@@ -126,6 +139,9 @@ pub(super) struct Listed {
     departures: BTreeSet<Left>,
     /// In the order in which they were listed.
     links: Vec<Turn>,
+    /// Also in that order, and which of them came to their account again.
+    sign_ins: Vec<TakenOff>,
+    back: BTreeSet<String>,
     pub(super) closings: Closings,
 }
 
@@ -211,6 +227,51 @@ impl Listed {
                 });
             }
         }
+        let mut removed = Vec::new();
+        for row in register.with_removed_sign_ins() {
+            for (id, sign_in) in row.removed_sign_ins() {
+                if sign_in.state == RemovedSignInState::Back {
+                    self.back.insert(id.clone());
+                }
+                if sign_in.account == row.membership_id
+                    && !self.sign_ins.iter().any(|known| &known.id == id)
+                {
+                    let earlier = earlier(register, &row.membership_id);
+                    let entry = TakenOff {
+                        id: id.clone(),
+                        membership: row.membership_id.clone(),
+                        check: sign_in.check.clone(),
+                        last: sign_in.last,
+                        people: people(register, &row.membership_id, &earlier),
+                        earlier,
+                    };
+                    removed.push((sign_in.order, entry));
+                }
+            }
+        }
+        removed.sort_by_key(|(order, _)| *order);
+        self.sign_ins
+            .extend(removed.into_iter().map(|(_, entry)| entry));
+    }
+
+    /// The same list, had nobody written down which sign-ins were removed.
+    pub(super) fn without_sign_ins(&self) -> Self {
+        Self {
+            sign_ins: Vec::new(),
+            back: BTreeSet::new(),
+            ..self.clone()
+        }
+    }
+
+    /// The memberships that were `membership` before, in `register`, for the same person.
+    pub(super) fn own_before(
+        &self,
+        register: &IdentityRegister,
+        membership: &MembershipId,
+    ) -> BTreeSet<MembershipId> {
+        let earlier = earlier(register, membership);
+        let own = self.applicable(membership, &earlier);
+        own.into_iter().cloned().collect()
     }
 
     /// `membership` and those it was before, without what only an undone merge made one of them.
@@ -343,6 +404,40 @@ impl Listed {
         copy.cancel_listed_leaves(&policy(), &cancelled, now)?;
         copy.apply_listed_links(&policy(), &links)?;
         copy.check_start_rules()?;
+        let mut repeated = Repeated::default();
+        let taken_off: Vec<_> = self
+            .sign_ins
+            .iter()
+            .map(|entry| {
+                let named = self
+                    .applicable(&entry.membership, &entry.earlier)
+                    .into_iter();
+                let named: BTreeSet<_> = named.cloned().collect();
+                let here = named.iter().filter(|id| copy.membership(id).is_some());
+                let memberships: BTreeSet<_> = here.cloned().collect();
+                for id in &memberships {
+                    names_same_person(&copy, id, &entry.people);
+                }
+                ListedSignIn {
+                    id: entry.id.clone(),
+                    memberships,
+                    named,
+                    account: entry.membership.clone(),
+                    check: entry.check.clone(),
+                    last: entry.last,
+                    back: self.back.contains(&entry.id),
+                }
+            })
+            .collect();
+        // In small parts, which the next start would finish.
+        loop {
+            let applied = copy.apply_listed_sign_ins(&policy(), &taken_off, 2)?;
+            copy.check_start_rules()?;
+            repeated.sign_ins += applied.closed;
+            if applied.entries == 0 {
+                break;
+            }
+        }
 
         // The service commits these in parts, so each one alone leaves rows that load.
         for (id, (stage, left)) in &departures {
@@ -359,7 +454,6 @@ impl Listed {
             }
         }
         let loaded = load_rows(&copy, stored_rows(&copy))?;
-        let mut repeated = Repeated::default();
         for (id, last) in &links {
             let row = loaded.membership(id).unwrap();
             let works =

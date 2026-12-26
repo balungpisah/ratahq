@@ -169,6 +169,21 @@ tests:
               summary: "A restored merge needs a repeat split by two adjudicators"
               runbook: operations/production-consumer-v1.md#the-removals-list
       - {eval_time: 14m, alertname: RataHQListedSplitPending, exp_alerts: []}
+  - name: a removed sign-in that a restore opened again warns
+    interval: 1m
+    input_series:
+      - series: 'ratahq_startup_removed_sign_ins_open'
+        values: "0x4 2x5 0x5"
+    alert_rule_test:
+      - {eval_time: 4m, alertname: RataHQRemovedSignInOpen, exp_alerts: []}
+      - eval_time: 7m
+        alertname: RataHQRemovedSignInOpen
+        exp_alerts:
+          - exp_labels: {severity: warn}
+            exp_annotations:
+              summary: "A restore opened a sign-in that its person had removed"
+              runbook: operations/production-consumer-v1.md#a-removed-sign-in-that-works-again
+      - {eval_time: 14m, alertname: RataHQRemovedSignInOpen, exp_alerts: []}
   - name: one restart warns and a restart loop pages
     interval: 1m
     input_series:

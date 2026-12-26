@@ -104,6 +104,8 @@ ratahq_identity_return_notice_due_age_seconds 0\n\
 ratahq_identity_return_objections_refused_total 0\n\
 # TYPE ratahq_startup_splits_pending gauge\n\
 ratahq_startup_splits_pending 0\n\
+# TYPE ratahq_startup_removed_sign_ins_open gauge\n\
+ratahq_startup_removed_sign_ins_open 0\n\
 # TYPE ratahq_access_remaining_seconds gauge\n\
 ratahq_access_remaining_seconds{{role=\"operator\"}} 31536000\n\
 # TYPE ratahq_http_requests_total counter\n\

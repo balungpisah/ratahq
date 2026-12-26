@@ -850,6 +850,8 @@ pub struct SubjectRecordClaim {
     pub category: ContributionClaimType,
     pub state: ContributionClaimState,
     pub finalized: bool,
+    /// This claim, or one that it replaces, was disputed, whatever happened to it since.
+    pub disputed: bool,
     pub purpose: ContributionPurpose,
     pub activity_at_unix_seconds: u64,
     pub claimed_at_unix_seconds: u64,
@@ -890,6 +892,7 @@ pub(crate) fn self_view_projection_page(
             category: claim.category,
             state: stored.state,
             finalized: stored.finalized,
+            disputed: stored.disputed,
             purpose: claim.envelope.audience_purpose,
             activity_at_unix_seconds: claim.envelope.activity_at_unix_seconds,
             claimed_at_unix_seconds: claim.envelope.claimed_at_unix_seconds,

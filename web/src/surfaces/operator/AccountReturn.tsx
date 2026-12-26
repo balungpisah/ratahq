@@ -32,6 +32,7 @@ export interface ReturnCandidate {
     membership: string;
     application: string;
     ratahq_account: boolean;
+    linked: boolean;
     holds: string[];
     names_held?: string[];
   }>;
@@ -372,7 +373,7 @@ export function AccountReturn({ busy, reasonClass, get, request, cannotSend }: A
                   </p>
                 ) : (
                   <SimpleSelect
-                    label={`${entry.application}, membership ${entry.membership}`}
+                    label={`${entry.application}, ${entry.linked ? "linked by the person, " : ""}membership ${entry.membership}`}
                     value={comesBack(entry.membership) ? "back" : STAYS}
                     options={[
                       { value: STAYS, label: "Does not come back" },
@@ -383,6 +384,12 @@ export function AccountReturn({ busy, reasonClass, get, request, cannotSend }: A
                     }
                   />
                 )}
+                {entry.linked && !comesBack(entry.membership) ? (
+                  <p className="card-subtitle">
+                    The person linked this account, which ended its product’s sign-in. If it does not
+                    come back, nobody opens it.
+                  </p>
+                ) : null}
                 {entry.names_held?.length ? (
                   <p className="card-subtitle">
                     These account names stay held: <code>{entry.names_held.join(", ")}</code>

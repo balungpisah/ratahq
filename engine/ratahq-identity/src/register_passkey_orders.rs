@@ -254,6 +254,20 @@ impl World {
         self.keys.retain(|key| &key.owner != who);
     }
 
+    /// Somebody adds `at`. If it was in use before, its name does not tell any more who added a
+    /// passkey through it, or asked to remove one.
+    pub(super) fn new_holder_of(&mut self, at: &SignIn) {
+        let before = (at.0, format!("{} before", at.1));
+        for key in &mut self.keys {
+            for used in std::iter::once(&mut key.through)
+                .chain(key.acts.iter_mut().map(|(used, ..)| used))
+                .filter(|used| *used == at)
+            {
+                *used = before.clone();
+            }
+        }
+    }
+
     pub(super) fn keys_before_split(&self) -> KeysBefore {
         KeysBefore {
             opened: self.at_ratahq(),

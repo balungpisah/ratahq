@@ -811,7 +811,7 @@ mod tests {
         all.push(("joined again", h, again));
 
         // The merged person had signed in there; the sign-in was not moved.
-        for restored_by_split in [false, true] {
+        for separated_by_split in [false, true] {
             let mut h = register();
             with_route(&mut h, APP_A);
             with_route(&mut h, APP_B);
@@ -827,7 +827,7 @@ mod tests {
             )
             .unwrap();
             merge(&mut h, BTreeSet::new());
-            let holder = if restored_by_split {
+            let holder = if separated_by_split {
                 h.split_merge(
                     &adjudicator(),
                     SplitAuthorization {
@@ -853,7 +853,7 @@ mod tests {
                 .clone();
             assert_eq!(h.indexes.bindings_of(&membership).count(), 0);
             all.push((
-                if restored_by_split {
+                if separated_by_split {
                     "restored by a split"
                 } else {
                     "carried over by a merge"

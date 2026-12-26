@@ -676,6 +676,10 @@ impl RataHqService {
             if subject == &merge.continuing && self.identity().split_ends_hold(merge, &merged_at) {
                 continue;
             }
+            let person = self.identity().person(subject);
+            if person.is_some_and(|person| merge.is_repeated_despite(person.control())) {
+                continue;
+            }
             refuse_frozen(self.identity(), subject)?;
         }
         for subject in [&merge.continuing, &merge.duplicate] {

@@ -58,7 +58,8 @@ const HEAD_FORMAT_FIELD: &[u8] = b"format:11";
 /// 3: never released.
 /// 4: the identity rows of a closed access, of a linked or unlinked account, and of the requests
 ///    to remove a passkey.
-pub(crate) const ENTITY_SCHEMA_VERSION: u16 = 4;
+/// 5: the claims, which keep that they were disputed, and the sign-ins that people removed.
+pub(crate) const ENTITY_SCHEMA_VERSION: u16 = 5;
 type Mac = [u8; AUTHORITY_ROW_MAC_BYTES];
 
 /// HMAC-SHA-256 with the key's inner and outer pad blocks absorbed once.
@@ -624,6 +625,17 @@ impl AuthorityChanges {
             rows: rows.into_iter().map(CapturedRow::from).collect(),
             tokens: Vec::new(),
         }
+    }
+
+    /// The memberships whose rows this writes.
+    pub(crate) fn written_memberships(&self) -> Vec<ratahq_identity::MembershipId> {
+        self.rows
+            .iter()
+            .map(|row| &row.change)
+            .filter(|change| change.collection == ratahq_identity::MEMBERSHIP_COLLECTION)
+            .filter(|change| change.value.is_some())
+            .filter_map(|change| ratahq_identity::MembershipId::new(change.key.as_str()).ok())
+            .collect()
     }
 }
 

@@ -285,6 +285,37 @@ pub struct MembershipRecord {
     /// What an unlink of this membership, or a list of removals, has to know about its links.
     #[serde(default, skip_serializing_if = "LinkHistory::is_empty")]
     pub(crate) link: LinkHistory,
+    /// The sign-ins that its person removed from it, each by the random id of that removal.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub(crate) removed_sign_ins: std::collections::BTreeMap<String, RemovedSignIn>,
+}
+
+/// One sign-in that a person removed from an account.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemovedSignIn {
+    /// The account it was removed from. It is part of `check`.
+    pub account: MembershipId,
+    /// A keyed value that recognises the sign-in, without saying which one it is.
+    pub check: String,
+    /// Whether no other sign-in worked then: its person knowingly left none.
+    pub last: bool,
+    /// Grows with each removal that was made here. Zero for one from the list of removals.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub order: u64,
+    pub state: RemovedSignInState,
+}
+
+/// What became of a sign-in that a person removed.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RemovedSignInState {
+    /// It does not open the account.
+    Closed,
+    /// A copy from before the removal had no other sign-in that works, so it stays open there.
+    Open,
+    /// It came to the account again since, which ended the removal.
+    Back,
 }
 
 /// The links of one membership so far.
@@ -477,6 +508,11 @@ impl MembershipRecord {
     /// The membership in whose place a split gave this one back, while it was linked.
     pub fn in_place_of(&self) -> Option<&MembershipId> {
         self.link.in_place_of.as_ref().map(|(id, _)| id)
+    }
+
+    /// The sign-ins that were removed from it, each by the random id of its removal.
+    pub fn removed_sign_ins(&self) -> &std::collections::BTreeMap<String, RemovedSignIn> {
+        &self.removed_sign_ins
     }
 
     /// The application's sign-ins that a return closed and that no unlink opens again.

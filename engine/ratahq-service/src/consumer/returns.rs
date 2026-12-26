@@ -200,6 +200,9 @@ pub struct ReturnableMembership {
     pub application: String,
     /// The RataHQ account itself. It comes back with every return.
     pub ratahq_account: bool,
+    /// Whether the person linked it. Its product's sign-in ended with the link, so nobody opens
+    /// the account unless it comes back.
+    pub linked: bool,
     /// Each stays unless the approval names it.
     pub holds: BTreeSet<ReturnHold>,
     /// The account names that a separate decision quarantined. No return restores them.
@@ -247,10 +250,12 @@ impl IdentityReturnCandidate {
                 .returnable_memberships(subject)
                 .into_iter()
                 .filter_map(|returned| {
-                    let application = &identity.membership(&returned.membership)?.application;
+                    let account = identity.membership(&returned.membership)?;
+                    let application = &account.application;
                     Some(ReturnableMembership {
                         application: application.to_string(),
                         ratahq_account: identity.is_ratahq_application(application),
+                        linked: identity.is_linked_account(account),
                         membership: returned.membership,
                         holds: returned.holds,
                         names_held: returned.names_held,

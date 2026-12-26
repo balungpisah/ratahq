@@ -789,6 +789,17 @@ impl World {
             {
                 // With what a later merge made of it, for whomever.
                 self.mistaken.extend(self.made_of(successor_membership));
+                // Nor is that theirs which the split of a later merge gave somebody of it.
+                while let Some(to) = self.passed_on.iter().find_map(|step| {
+                    let more = !step.opened
+                        && step.while_merged.is_none()
+                        && self.mistaken.contains(&step.from)
+                        && !self.mistaken.contains(&step.to)
+                        && self.holder(&step.to) != row.origin_subject;
+                    more.then(|| step.to.clone())
+                }) {
+                    self.mistaken.extend(self.made_of(&to));
+                }
             }
             if unclear {
                 self.unclear.insert(row.origin_membership.clone());
@@ -1067,6 +1078,87 @@ fn an_account_that_took_in_another_one_is_linked_again_after_a_restore() {
     copy.link(&eve, &declared).unwrap();
     copy.check();
     assert_eq!(copy.holder(&declared), eve);
+}
+
+/// Eve linked an account, was merged into zoe by mistake, and zoe into alias. Whatever the order
+/// of the two splits, only eve has the account afterwards, and the product permits itself nothing
+/// on it. Zoe may have come back in between.
+#[test]
+fn an_account_goes_back_to_one_person_alone_after_two_mistaken_merges() {
+    let orders: [(&[usize], bool); 4] = [
+        (&[1, 0], false),
+        (&[1, 0], true),
+        (&[0, 1], false),
+        (&[0, 1], true),
+    ];
+    for (splits, returns) in orders {
+        for listed_first in [false, true] {
+            let mut world = World::new();
+            world.linking = true;
+            let declared = world.declare(true).unwrap();
+            let at = |who: &str| (CORE, who.to_owned());
+            for who in ["eve", "zoe"] {
+                world.accounts.insert(who.to_owned());
+                world.sign_up_with(&mut Dice(0), &[at(who)]).unwrap();
+                world.observe();
+            }
+            let (eve, zoe) = (world.holder_of(&at("eve")), world.holder_of(&at("zoe")));
+            world.link(&eve, &declared).unwrap();
+            for (who, into) in [(&eve, zoe.clone()), (&zoe, subject("alias"))] {
+                world
+                    .merge_with(&mut Dice(0), std::slice::from_ref(who), into, false)
+                    .unwrap();
+                world.observe();
+            }
+            if listed_first {
+                let of = world.merges[0].split.merge_case.clone();
+                world
+                    .register
+                    .settle_listed_split(
+                        &policy(),
+                        &of,
+                        world.now,
+                        &BTreeMap::new(),
+                        &ListedLeaves::default(),
+                    )
+                    .unwrap();
+                world.merges[0].listed = true;
+            }
+            for (step, at) in splits.iter().enumerate() {
+                world.now += DAY;
+                world.repair(*at).unwrap();
+                world.observe();
+                world.check();
+                if returns && step == 0 && splits[0] == 1 {
+                    world.approve(&zoe, true, true).unwrap();
+                    world.now += 4 * DAY;
+                    assert_eq!(world.complete(&zoe), Ok("returned"));
+                    world.observe();
+                }
+            }
+            if returns && splits[0] == 0 {
+                world.approve(&zoe, true, true).unwrap();
+                world.now += 4 * DAY;
+                assert_eq!(world.complete(&zoe), Ok("returned"));
+                world.observe();
+            }
+            world.check();
+            let live: Vec<_> = world
+                .register
+                .memberships
+                .sorted_iter()
+                .map(|(_, row)| row)
+                .filter(|row| row.application == application(APP_A))
+                .filter(|row| !row.state.is_terminal() && [&eve, &zoe].contains(&&row.subject))
+                .collect();
+            let holders: Vec<_> = live.iter().map(|row| &row.subject).collect();
+            assert_eq!(holders, [&eve], "{splits:?} {returns} {listed_first}");
+            assert!(world.register.check_application_permits(live[0]).is_err());
+            // The new sign-in of whoever came back still opens their own RataHQ account.
+            assert_eq!(world.core_sign_in_of(&zoe).is_some(), returns);
+            rows_roundtrip(&world.register);
+        }
+    }
 }
 
 #[test]

@@ -423,6 +423,10 @@ A compromised or recovery-held person cannot be merged or split. The identity re
 it, and proposing it is refused up front, so a compromise (above) also freezes any pending merge
 or split that names the person until recovery is settled.
 
+One exception: after a restore, a split that the removals list already names can be proposed and
+decided again while a person in it is compromised. The person stays compromised. A person whose
+return is under way (`recovery-held`) still has to wait.
+
 The credential files hold seeds. They are secrets. `deploy/development/runtime/` is
 gitignored; keep it that way and copy credentials out over a private channel.
 

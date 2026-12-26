@@ -417,8 +417,12 @@ async fn serve(runtime: LoadedRuntime) -> Result<(), &'static str> {
                 .await
                 .map_err(removals_refused)?;
             telemetry::metrics().set_splits_pending(settled.splits_pending);
+            telemetry::metrics().set_removed_sign_ins_open(settled.sign_ins_left_open);
             telemetry::log(
-                if settled.splits_pending > 0 || settled.unlinks_waiting > 0 {
+                if settled.splits_pending > 0
+                    || settled.unlinks_waiting > 0
+                    || settled.sign_ins_left_open > 0
+                {
                     Level::Warn
                 } else {
                     Level::Info
@@ -434,6 +438,11 @@ async fn serve(runtime: LoadedRuntime) -> Result<(), &'static str> {
                     ("links_applied", Value::from(settled.links_applied)),
                     ("unlinks_applied", Value::from(settled.unlinks_applied)),
                     ("unlinks_waiting", Value::from(settled.unlinks_waiting)),
+                    ("sign_ins_closed", Value::from(settled.sign_ins_closed)),
+                    (
+                        "sign_ins_left_open",
+                        Value::from(settled.sign_ins_left_open),
+                    ),
                     ("erasures_applied", Value::from(settled.erasures_applied)),
                     ("access_closed", Value::from(settled.access_closed)),
                     ("returns_stopped", Value::from(settled.returns_stopped)),

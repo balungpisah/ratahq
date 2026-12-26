@@ -28,6 +28,15 @@ groups:
           summary: "A restored merge needs a repeat split by two adjudicators"
           runbook: operations/production-consumer-v1.md#the-removals-list
 
+      - alert: RataHQRemovedSignInOpen
+        expr: ratahq_startup_removed_sign_ins_open > 0
+        for: 1m
+        labels:
+          severity: warn
+        annotations:
+          summary: "A restore opened a sign-in that its person had removed"
+          runbook: operations/production-consumer-v1.md#a-removed-sign-in-that-works-again
+
       - alert: RataHQNotAccepting
         expr: ratahq_readiness{component="accepting"} == 0
         for: 2m

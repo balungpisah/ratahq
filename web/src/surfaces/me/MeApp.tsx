@@ -79,6 +79,8 @@ interface SubjectClaim {
   signal_type: string;
   state: string;
   finalized?: boolean;
+  /** This claim, or one that it replaces, was disputed. It stays true after the claim changed. */
+  disputed?: boolean;
   confidential?: boolean;
   contest_path: string;
 }
@@ -118,6 +120,8 @@ interface SubjectBinding {
   binding_ref: string;
   issuer: string;
   current_session?: boolean;
+  /** The person removed it, and a restore of the service made it work again. */
+  removed_before_restore?: boolean;
   unlink_consequence: string;
 }
 
@@ -1327,6 +1331,9 @@ export function MeApp() {
                                 Current state: {claim.state}
                                 {claim.finalized ? " (Final)" : ""}
                               </Badge>
+                              {claim.disputed && claim.state.toLowerCase() !== "disputed" ? (
+                                <Badge tone="warn">Was disputed</Badge>
+                              ) : null}
                               {claim.confidential ? (
                                 <Badge tone="accent">Confidential</Badge>
                               ) : null}
@@ -1346,7 +1353,7 @@ export function MeApp() {
                                 <>Contest path: {claim.contest_path}</>
                               )}
                             </span>
-                            {!claim.finalized && claim.state.toLowerCase() !== "disputed" ? (
+                            {["active", "final"].includes(claim.state.toLowerCase()) ? (
                               <Button
                                 size="sm"
                                 variant="danger"
@@ -1495,6 +1502,18 @@ export function MeApp() {
                       <div>
                         <strong>{b.issuer}</strong>{" "}
                         {b.current_session ? <Badge tone="accent">This session</Badge> : null}
+                        {b.removed_before_restore ? (
+                          <>
+                            {" "}
+                            <Badge tone="warn">Works again</Badge>
+                            <p className="card-subtitle">
+                              You removed this sign-in method before. RataHQ was restored from an
+                              older backup. It has no working method for this account that you had
+                              kept, so this one works again. Link another one, then remove this one
+                              again.
+                            </p>
+                          </>
+                        ) : null}
                       </div>
                       <Button
                         size="sm"
@@ -1601,7 +1620,10 @@ export function MeApp() {
             <section className="card stack-sm">
               <h2 className="card-title">Direct Claim Contestation</h2>
               <p className="card-subtitle">
-                File a formal dispute directly on any non-finalized claim in your record.
+                File a formal dispute directly on any active or final claim in your record. “Final”
+                only means that the application no longer changes the claim. While you dispute it, the
+                application can still take it back. A claim that replaces a
+                disputed one stays disputed too.
               </p>
               <Field>
                 <FieldLabel>Claim ID to contest</FieldLabel>

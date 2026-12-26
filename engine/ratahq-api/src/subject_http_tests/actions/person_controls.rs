@@ -723,3 +723,379 @@ async fn a_person_pages_their_record_and_disputes_a_claim_about_themselves() {
         json!({"active": 0, "disputed": 2})
     );
 }
+
+/// Bob's claims in one story: what the application does and what Bob does, each with the answer.
+struct DisputedClaims<'a> {
+    world: &'a World,
+    handle: String,
+    bob: String,
+    at: u64,
+}
+
+impl DisputedClaims<'_> {
+    async fn put(&self, id: &str) {
+        submit(
+            self.world,
+            claim(
+                id,
+                &self.handle,
+                self.at,
+                ContributionSensitivity::MemberVisible,
+            ),
+        )
+        .await;
+    }
+
+    /// The application changes a claim. The answer is its state, or the code of the refusal.
+    async fn change(&self, id: &str, kind: ContributionLifecycleKind, by: Option<&str>) -> String {
+        let event = format!("{kind:?}-{id}-{}", by.unwrap_or("none"));
+        self.change_as(event, id, kind, by).await
+    }
+
+    async fn change_as(
+        &self,
+        event: String,
+        id: &str,
+        kind: ContributionLifecycleKind,
+        by: Option<&str>,
+    ) -> String {
+        let command = SubmitLifecycleEventCommand {
+            idempotency_key: format!("{event:_<60}"),
+            created_at_unix_seconds: self.at,
+            expected_participation_epoch: 1,
+            event: ContributionLifecycleEvent {
+                event_id: event,
+                target_claim_id: id.to_owned(),
+                kind,
+                actor: "actor-platform".to_owned(),
+                reason: "the application changes its claim".to_owned(),
+                occurred_at_unix_seconds: self.at,
+                replacement_claim_id: by.map(str::to_owned),
+            },
+        };
+        let mut service = self.world.service.lock().await;
+        match service
+            .submit_contribution_lifecycle_event(&self.world.consumer, command, self.at)
+            .await
+        {
+            Ok(view) => serde_json::to_value(view.result.state).unwrap(),
+            Err(ratahq_service::ServiceError::ConsumerRefused { code, .. }) => json!(code),
+            Err(other) => panic!("{other}"),
+        }
+        .as_str()
+        .unwrap()
+        .to_owned()
+    }
+
+    async fn contest(&self, id: &str, key: &str) -> (StatusCode, HeaderMap, Value) {
+        let path = format!("/api/v1/subject/claims/{id}/contest");
+        post_action(self.world, &path, &self.bob, key, Some(json!({}))).await
+    }
+
+    /// What Bob's page shows of one claim: its state, whether it is final and whether it was
+    /// disputed.
+    async fn shown(&self, id: &str) -> (String, bool, bool) {
+        let (_, view) = record(self.world, &self.bob).await;
+        let claims = &view["memberships"][0]["projection"]["claims"];
+        let claim = claims
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|claim| claim["claim_id"] == id)
+            .unwrap();
+        (
+            claim["state"].as_str().unwrap().to_owned(),
+            claim["finalized"].as_bool().unwrap(),
+            claim["disputed"] == true,
+        )
+    }
+
+    async fn counts(&self) -> Value {
+        let (_, view) = record(self.world, &self.bob).await;
+        view["memberships"][0]["projection"]["counts_by_type"]["test:affirmation/v1"].clone()
+    }
+
+    async fn dispute_state(&self, id: &str) -> Value {
+        let path = format!("/api/v1/contribution/claims/{id}/dispute-state");
+        let read = request("GET", &path, Body::empty(), Some(&self.world.consumer));
+        send(&self.world.app, read).await.2
+    }
+}
+
+async fn disputed_claims(world: &World) -> DisputedClaims<'_> {
+    let (handle, invitation) = world.invitations[0].clone();
+    DisputedClaims {
+        world,
+        handle,
+        bob: signed_in(world, APP, &invitation).await,
+        at: world.clock.load(Ordering::SeqCst),
+    }
+}
+
+/// "Final" means that the application no longer changes the claim. The person can still dispute
+/// it, and a disputed claim cannot be made final.
+#[tokio::test]
+async fn a_person_disputes_a_final_claim_and_a_disputed_claim_is_never_made_final() {
+    use ContributionLifecycleKind::{
+        Correction, Dispute, Finality, Revocation, Supersession, Withdrawal,
+    };
+    const REFUSED: &str = "lifecycle-transition-invalid";
+    let world = world().await;
+    let claims = disputed_claims(&world).await;
+
+    claims.put("final-first").await;
+    assert_eq!(claims.change("final-first", Finality, None).await, "final");
+    assert_eq!(
+        claims.shown("final-first").await,
+        ("final".to_owned(), true, false)
+    );
+    // The application has finished with it, so it files no dispute about it either.
+    assert_eq!(claims.change("final-first", Dispute, None).await, REFUSED);
+    let (status, _, receipt) = claims.contest("final-first", "contest-final").await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    assert_eq!(receipt["result"]["state"], "disputed");
+    assert_eq!(
+        claims.shown("final-first").await,
+        ("disputed".to_owned(), true, true)
+    );
+    assert_eq!(claims.counts().await, json!({"active": 0, "disputed": 1}));
+    assert_problem(
+        &claims.contest("final-first", "contest-final-again").await,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        REFUSED,
+    );
+    // Taking its own disputed claim back is all that the application may still do with it, once.
+    claims.put("correct").await;
+    for (kind, by) in [
+        (Correction, None),
+        (Supersession, Some("correct")),
+        (Finality, None),
+    ] {
+        let event = format!("disputed-{kind:?}");
+        let answer = claims.change_as(event, "final-first", kind, by).await;
+        assert_eq!(answer, REFUSED, "{kind:?}");
+    }
+    assert_eq!(
+        claims.change("final-first", Withdrawal, None).await,
+        "withdrawn"
+    );
+    assert_eq!(
+        claims.shown("final-first").await,
+        ("withdrawn".to_owned(), true, true)
+    );
+    for (kind, by) in [
+        (Withdrawal, None),
+        (Revocation, None),
+        (Supersession, Some("correct")),
+    ] {
+        let event = format!("late-{kind:?}");
+        let answer = claims.change_as(event, "final-first", kind, by).await;
+        assert_eq!(answer, REFUSED, "{kind:?}");
+    }
+    assert_problem(
+        &claims
+            .contest("final-first", "contest-withdrawn-final")
+            .await,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        REFUSED,
+    );
+
+    claims.put("disputed-first").await;
+    let (status, ..) = claims.contest("disputed-first", "contest-first").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        claims.change("disputed-first", Finality, None).await,
+        REFUSED
+    );
+    // The application may take its own claim back, and the page still says that it was disputed.
+    assert_eq!(
+        claims.change("disputed-first", Withdrawal, None).await,
+        "withdrawn"
+    );
+    assert_eq!(
+        claims.shown("disputed-first").await,
+        ("withdrawn".to_owned(), false, true)
+    );
+    // Nobody has settled the dispute yet, so the claim is not closed for good either.
+    assert_eq!(
+        claims.change("disputed-first", Finality, None).await,
+        REFUSED
+    );
+    let state = claims.dispute_state("disputed-first").await;
+    assert_eq!(
+        (&state["state"], &state["disputed"]),
+        (&json!("withdrawn"), &json!(true))
+    );
+    assert_eq!(state["lifecycle_event_ids"].as_array().unwrap().len(), 2);
+
+    // A claim that Bob's application withdrew does not come back into view by a dispute.
+    claims.put("withdrawn-final").await;
+    claims.change("withdrawn-final", Withdrawal, None).await;
+    assert_eq!(
+        claims.change("withdrawn-final", Finality, None).await,
+        "withdrawn"
+    );
+    assert_problem(
+        &claims.contest("withdrawn-final", "contest-withdrawn").await,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        REFUSED,
+    );
+}
+
+/// Whatever the application does to a disputed claim first, its replacement is held as disputed.
+#[tokio::test]
+async fn what_replaces_a_disputed_claim_stays_disputed() {
+    use ContributionLifecycleKind::{
+        Correction, Expiry, Finality, Revocation, Supersession, Withdrawal,
+    };
+    const REFUSED: &str = "lifecycle-transition-invalid";
+    let world = world().await;
+    let claims = disputed_claims(&world).await;
+    let mut held = 0;
+    for before in [
+        None,
+        Some(Withdrawal),
+        Some(Correction),
+        Some(Revocation),
+        Some(Expiry),
+    ] {
+        for final_replacement in [false, true] {
+            let name = format!("{before:?}-{final_replacement}").replace(['(', ')'], "-");
+            let [old, new, next] = ["old", "new", "next"].map(|part| format!("{part}-{name}"));
+            for id in [&old, &new, &next] {
+                claims.put(id).await;
+            }
+            let (status, ..) = claims.contest(&old, &format!("contest-{name}")).await;
+            assert_eq!(status, StatusCode::OK);
+            if let Some(kind) = before {
+                claims.change(&old, kind, None).await;
+            }
+            let (state, _, _) = claims.shown(&old).await;
+            // The application no longer changes a final claim, so it cannot set one aside like this.
+            let holder = if final_replacement {
+                assert_eq!(claims.change(&new, Finality, None).await, "final");
+                assert_eq!(
+                    claims.change(&old, Supersession, Some(&new)).await,
+                    REFUSED,
+                    "{name}"
+                );
+                assert_eq!(
+                    claims.shown(&new).await,
+                    ("final".to_owned(), true, false),
+                    "{name}"
+                );
+                assert_eq!(claims.shown(&old).await, (state, false, true), "{name}");
+                &next
+            } else {
+                &new
+            };
+            assert_eq!(
+                claims.change(&old, Supersession, Some(holder)).await,
+                "superseded"
+            );
+            held += 1;
+            assert_eq!(
+                claims.shown(&old).await,
+                ("superseded".to_owned(), false, true),
+                "{name}"
+            );
+            assert_eq!(
+                claims.shown(holder).await,
+                ("disputed".to_owned(), false, true),
+                "{name}"
+            );
+            // The event that held it is part of its own history too.
+            assert_eq!(
+                claims.dispute_state(holder).await["lifecycle_event_ids"]
+                    .as_array()
+                    .unwrap()
+                    .last()
+                    .unwrap(),
+                &json!(format!("Supersession-{old}-{holder}"))
+            );
+            // Through a chain it is the same.
+            if !final_replacement {
+                assert_eq!(
+                    claims.change(&new, Supersession, Some(&next)).await,
+                    "superseded"
+                );
+                assert_eq!(
+                    claims.shown(&next).await,
+                    ("disputed".to_owned(), false, true),
+                    "{name}"
+                );
+            }
+        }
+    }
+    // The final claims that were refused as a replacement count as before.
+    assert_eq!(
+        claims.counts().await,
+        json!({"active": held / 2, "disputed": held})
+    );
+
+    // Without a dispute a replacement counts, as before.
+    claims.put("plain-old").await;
+    claims.put("plain-new").await;
+    claims
+        .change("plain-old", Supersession, Some("plain-new"))
+        .await;
+    assert_eq!(
+        claims.shown("plain-new").await,
+        ("active".to_owned(), false, false)
+    );
+    assert_ne!(claims.dispute_state("plain-new").await["disputed"], true);
+}
+
+/// The application cannot reach a final claim, or get past a dispute, through a second claim.
+#[tokio::test]
+async fn no_second_claim_leads_past_a_final_claim_or_a_dispute() {
+    use ContributionLifecycleKind::{Dispute, Finality, Supersession, Withdrawal};
+    const REFUSED: &str = "lifecycle-transition-invalid";
+    let world = world().await;
+    let claims = disputed_claims(&world).await;
+
+    // Bob did nothing. The application disputes a helper of its own and replaces it.
+    claims.put("good").await;
+    claims.put("helper").await;
+    assert_eq!(claims.change("good", Finality, None).await, "final");
+    assert_eq!(claims.change("helper", Dispute, None).await, "disputed");
+    assert_eq!(
+        claims.change("helper", Supersession, Some("good")).await,
+        REFUSED
+    );
+    assert_eq!(
+        claims.shown("good").await,
+        ("final".to_owned(), true, false)
+    );
+    assert_eq!(claims.change("good", Withdrawal, None).await, REFUSED);
+
+    // A claim is replaced once. What comes next replaces the replacement, which Bob disputed.
+    for id in ["first", "second", "third"] {
+        claims.put(id).await;
+    }
+    assert_eq!(
+        claims.change("first", Supersession, Some("second")).await,
+        "superseded"
+    );
+    assert_eq!(
+        claims.contest("second", "contest-second").await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        claims.change("first", Supersession, Some("third")).await,
+        REFUSED
+    );
+    assert_eq!(claims.change("first", Withdrawal, None).await, "withdrawn");
+    assert_eq!(
+        claims.change("first", Supersession, Some("third")).await,
+        REFUSED
+    );
+    assert_eq!(
+        claims.change("second", Supersession, Some("third")).await,
+        "superseded"
+    );
+    assert_eq!(
+        claims.shown("third").await,
+        ("disputed".to_owned(), false, true)
+    );
+}

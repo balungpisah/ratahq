@@ -1,9 +1,10 @@
 //! The removals list: a file, kept apart from the database backups, with every departure, every
-//! erasure, everybody whose access was closed, every account return that is over and every account
-//! a person linked or unlinked. After a restore from an older backup it is applied again before the
+//! erasure, everybody whose access was closed, every account return that is over, every account a
+//! person linked or unlinked and every sign-in a person removed. After a restore from an older backup it is applied again before the
 //! service opens, so a person who left stays gone, an erased record stays erased, a closed sign-in
-//! stays closed, the application's own sign-in to a linked account stays ended, and an account that
-//! was unlinked stays unlinked.
+//! stays closed, the application's own sign-in to a linked account stays ended, an account that
+//! was unlinked stays unlinked, and a sign-in that its person removed opens nothing while they have
+//! another one.
 //!
 //! The database stays the source. The file is a copy of what it holds: each removal is appended
 //! right after its commit, and [`crate::persistence::PersistedService::settle_removals`] brings
@@ -26,7 +27,10 @@
 //! the account anew, and nobody else can: the entry has keyed checks of who linked it. An unlink
 //! names its membership in the same way and is applied again whole, with a keyed check of every
 //! sign-in that a return had closed meanwhile and that stays closed. Links and unlinks of one
-//! membership are numbered, and the last one in the list decides. An erasure is the signed
+//! membership are numbered, and the last one in the list decides. A removed sign-in has the random
+//! id of its removal, names its membership in the same way and has a keyed check of the sign-in.
+//! Once that sign-in comes to the account again, a second entry with the id ends the first. An
+//! erasure is the signed
 //! transition itself, which can carry the justification its author wrote; a record never changes
 //! its id or content, so that names it in any older database. A person whose access was closed is
 //! a keyed check over their id with the random id of that closure, and whoever recorded a
@@ -48,7 +52,7 @@ use ratahq_engine::{OperatorPrincipal, SubjectId};
 use ratahq_identity::domain::ResolutionCaseId;
 use ratahq_identity::{
     DepartureStage, IdentityRegister, Linker, MembershipRecord, MergeMembershipOutcome,
-    MergeRecord, MergedMembership, SignInChecks, SplitDepartureEvidence,
+    MergeRecord, MergedMembership, RemovedSignInState, SignInChecks, SplitDepartureEvidence,
 };
 use ratahq_tenancy::domain::TenantId;
 use serde::{Deserialize, Serialize};
@@ -59,7 +63,7 @@ use crate::{
     authority_integrity::RemovalsKey, error::ServiceError, evidence_persistence::StoredErasure,
 };
 
-pub const REMOVALS_LIST_SCHEMA: &str = "ratahq-removals-list/8";
+pub const REMOVALS_LIST_SCHEMA: &str = "ratahq-removals-list/9";
 const HEADER_DOMAIN: &str = "ratahq:removals-list:header:v1";
 const LINE_DOMAIN: &str = "ratahq:removals-list:line:v1";
 const PERSON_DOMAIN: &str = "ratahq:removals-list:person:v1";
@@ -169,6 +173,20 @@ pub(crate) enum Removal {
         /// closed. No older copy keeps them open.
         kept_closed: SignInChecks,
     },
+    /// A person removed one sign-in from this membership.
+    SignInRemoved {
+        /// A random id. A copy keeps those it was told of.
+        removal: String,
+        membership: ListedMembership,
+        /// The memberships that were the same relation before it.
+        earlier: Vec<EarlierMembership>,
+        /// A keyed check of the sign-in, which covers the id of the membership.
+        sign_in: String,
+        /// Whether no other one worked then: the person knowingly left none.
+        last: bool,
+    },
+    /// That sign-in came to the membership again, so no older copy closes it for that removal.
+    SignInBack { removal: String },
 }
 
 /// Every merge on this path must still stand for the entry to apply.
@@ -179,7 +197,7 @@ pub(crate) struct EarlierMembership {
     pub(crate) through: Vec<String>,
 }
 
-/// One membership of a departure, a link or an unlink.
+/// One membership of a departure, a link, an unlink or a removed sign-in.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ListedMembership {
@@ -201,6 +219,8 @@ enum RemovalId {
     LeaveCancelled(String),
     Link(String, u64),
     Unlink(String, u64),
+    SignInRemoved(String),
+    SignInBack(String),
 }
 
 impl Removal {
@@ -234,6 +254,8 @@ impl Removal {
             Self::Unlink {
                 membership, turn, ..
             } => RemovalId::Unlink(membership.membership_id.clone(), *turn),
+            Self::SignInRemoved { removal, .. } => RemovalId::SignInRemoved(removal.clone()),
+            Self::SignInBack { removal } => RemovalId::SignInBack(removal.clone()),
         }
     }
 }
@@ -433,6 +455,45 @@ impl RemovalsList {
                 linked_by: register.linker_of(membership),
             }
         }
+    }
+
+    /// What the list lacks about the sign-ins that were removed from `memberships`, in the order
+    /// in which that happened.
+    pub(crate) fn removed_sign_ins<'a>(
+        &self,
+        register: &IdentityRegister,
+        memberships: impl IntoIterator<Item = &'a MembershipRecord>,
+    ) -> Vec<Removal> {
+        let mut removed = Vec::new();
+        let mut back = Vec::new();
+        for membership in memberships {
+            for (removal, sign_in) in membership.removed_sign_ins() {
+                let lacks = |id| !self.state().known.contains(&id);
+                // A row under another number has it from this list.
+                if sign_in.account == membership.membership_id
+                    && lacks(RemovalId::SignInRemoved(removal.clone()))
+                {
+                    let entry = Removal::SignInRemoved {
+                        removal: removal.clone(),
+                        membership: self.listed(membership),
+                        earlier: self.earlier(register, membership),
+                        sign_in: sign_in.check.clone(),
+                        last: sign_in.last,
+                    };
+                    removed.push((sign_in.order, entry));
+                }
+                if sign_in.state == RemovedSignInState::Back
+                    && lacks(RemovalId::SignInBack(removal.clone()))
+                {
+                    back.push(Removal::SignInBack {
+                        removal: removal.clone(),
+                    });
+                }
+            }
+        }
+        removed.sort_by_key(|(order, _)| *order);
+        let removed = removed.into_iter().map(|(_, entry)| entry);
+        removed.chain(back).collect()
     }
 
     /// The memberships that were the relation of `membership` before it.
@@ -718,6 +779,7 @@ impl State {
                         | "ratahq-removals-list/5"
                         | "ratahq-removals-list/6"
                         | "ratahq-removals-list/7"
+                        | "ratahq-removals-list/8"
                 ) && header.operator == operator
                     && mac_matches(&header_mac(key, &header.schema, operator), &header.mac)
                 {
@@ -759,7 +821,14 @@ impl State {
                 {
                     return Err(RemovalsError::Invalid { line: number });
                 }
-                Removal::LeaveCancelled { leave: id } if !valid_id(id) => {
+                Removal::SignInRemoved {
+                    removal, sign_in, ..
+                } if ![removal, sign_in].into_iter().all(valid_id) => {
+                    return Err(RemovalsError::Invalid { line: number });
+                }
+                Removal::LeaveCancelled { leave: id } | Removal::SignInBack { removal: id }
+                    if !valid_id(id) =>
+                {
                     return Err(RemovalsError::Invalid { line: number });
                 }
                 Removal::AccessClosed {
@@ -869,6 +938,11 @@ pub struct RemovalsSettled {
     pub unlinks_applied: u64,
     /// Accounts whose listed unlink cannot be done yet. Nobody uses them until then.
     pub unlinks_waiting: u64,
+    /// Sign-ins that their person had removed and that this start closed.
+    pub sign_ins_closed: u64,
+    /// Sign-ins that their person had removed and that still open an account, because nothing
+    /// else does on this database.
+    pub sign_ins_left_open: u64,
     /// Splits the adjudicators still need to repeat after restore.
     pub splits_pending: u64,
     pub erasures_applied: u64,
@@ -958,7 +1032,7 @@ mod tests {
         let path = directory.list();
         let key = removals_key(&custody()).unwrap();
         let operator = operator().as_str().to_owned();
-        for version in [1, 2, 3, 4, 5, 6, 7, 9] {
+        for version in [1, 2, 3, 4, 5, 6, 7, 8, 10] {
             let schema = format!("ratahq-removals-list/{version}");
             let header = Header {
                 mac: encode_hex(&key.tag(&signing_message(
@@ -970,7 +1044,7 @@ mod tests {
             };
             std::fs::write(&path, encode_line(&header).unwrap()).unwrap();
             let error = open(&path).unwrap_err();
-            if version == 9 {
+            if version == 10 {
                 assert!(matches!(error, RemovalsError::Invalid { line: 1 }));
             } else {
                 let detail = error.to_string();
@@ -1019,12 +1093,12 @@ mod tests {
         list.append(closed).await.unwrap();
         assert_eq!(open(&path).unwrap().1, 1);
         let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.contains("ratahq-removals-list/8"));
+        assert!(text.contains("ratahq-removals-list/9"));
         let flag = r#","replayed_close":true"#;
         assert!(text.contains(flag));
         for (invalid, line) in [
             (
-                text.replace("ratahq-removals-list/8", "ratahq-removals-list/4"),
+                text.replace("ratahq-removals-list/9", "ratahq-removals-list/4"),
                 1,
             ),
             (text.replace(flag, ""), 2),

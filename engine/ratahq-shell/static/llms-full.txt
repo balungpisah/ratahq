@@ -32,6 +32,9 @@ Source of truth in repository: `api/production-consumer-v1/` (`openapi.json`, `s
    - Any other spelling (e.g. `dispute`, `reinstate`) is refused as `400 malformed-request`.
    - `Supersession` requires a distinct active `replacement_claim_id`.
    - `Correction` must set `replacement_claim_id: null`.
+   - `Finality` means that your application no longer changes the claim. Its person can still dispute it, and while it is disputed you may withdraw it.
+   - A disputed claim cannot be made final, and what replaces one is held as `disputed` too, so a final claim cannot replace one that was ever disputed.
+   - A claim is replaced only once. After that, replace its replacement.
    - **No `Reinstate` verb exists.**
 5. **Membership handles & `account_ref`:**
    - Membership handles are **32 lowercase hexadecimal characters** returned by `POST /api/v1/memberships` or operator provisioning. Never fabricate handles and never rename `demo_subject` display aliases from `bootstrap-summary.json`.

@@ -26,7 +26,13 @@ import {
   TabsTab,
   Textarea,
 } from "../../lib/ui";
-import { AccountReturn, NOT_YET, OVERRULING_CLOSES, ReturnConfirmation } from "./AccountReturn";
+import {
+  AccountReturn,
+  NOT_YET,
+  OVERRULING_CLOSES,
+  type ReturnCandidate,
+  ReturnConfirmation,
+} from "./AccountReturn";
 
 export interface OperationRecord {
   action?: string;
@@ -95,8 +101,13 @@ interface IdentityProposal {
   sign_ins_given_back?: string[];
   kept_closed_by_link?: string[];
   payload?: {
-    payload?: { assignments?: Record<string, { assignment?: string }>; overrules?: string | null };
+    payload?: {
+      assignments?: Record<string, { assignment?: string }>;
+      overrules?: string | null;
+      memberships?: string[];
+    };
   };
+  account?: Pick<ReturnCandidate, "returnable">;
 }
 
 export interface ShadowDiffReport {
@@ -538,6 +549,12 @@ export function OperatorApp() {
     .filter(([, { assignment }]) => assignment === "ambiguous")
     .map(([membership]) => membership);
   const overrules = proposalResult?.payload?.payload?.overrules;
+  const linkedAccounts = (proposalResult?.account?.returnable ?? []).filter((one) => one.linked);
+  const broughtBack = proposalResult?.payload?.payload?.memberships ?? [];
+  const linkedBack = linkedAccounts.filter((one) => broughtBack.includes(one.membership));
+  const linkedLeft = linkedAccounts.filter((one) => !broughtBack.includes(one.membership));
+  const namesOf = (accounts: typeof linkedAccounts) =>
+    accounts.map((one) => `${one.application}, membership ${one.membership}`).join("; ");
   const approvalHint = !proposalShown
     ? "Not available yet: read the proposal first. After a change to its type, ID or digest, read it again."
     : !reasonClass.trim()
@@ -1153,6 +1170,19 @@ export function OperatorApp() {
                     <Notice tone="warn" role="status">
                       <strong>This return goes on although somebody stopped the last one,</strong>{" "}
                       <code>{overrules}</code>. {OVERRULING_CLOSES}
+                    </Notice>
+                  ) : null}
+                  {linkedBack.length ? (
+                    <Notice tone="info" role="status">
+                      <strong>This return brings back accounts that the person linked:</strong>{" "}
+                      <code>{namesOf(linkedBack)}</code>.
+                    </Notice>
+                  ) : null}
+                  {linkedLeft.length ? (
+                    <Notice tone="warn" role="status">
+                      <strong>This return does not bring back accounts that the person linked:</strong>{" "}
+                      <code>{namesOf(linkedLeft)}</code>. The link ended the application's own
+                      sign-in, so nobody opens them.
                     </Notice>
                   ) : null}
                   {proposalResult?.not_restored ? (

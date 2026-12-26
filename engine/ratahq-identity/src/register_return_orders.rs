@@ -25,6 +25,8 @@ mod linking;
 mod passkeys;
 #[path = "register_restart_orders.rs"]
 mod restarts;
+#[path = "register_removed_sign_in_orders.rs"]
+mod sign_ins;
 
 /// RataHQ itself in these tests; [`APP_A`] is a product.
 const CORE: &str = APP_B;
@@ -104,6 +106,12 @@ struct World {
     keys: Vec<passkeys::Key>,
     /// How many of them only a split brought back.
     keys_back: usize,
+    /// Whether the order has the commands that add and remove sign-ins.
+    signing: bool,
+    /// Sign-ins that their person removed from an account and that did not come back to it.
+    taken_off: sign_ins::Removals,
+    /// The same, for those after whose removal nothing opened the account.
+    emptied: sign_ins::Removals,
     codes: BTreeMap<SubjectId, Vec<String>>,
     asked: BTreeMap<SubjectId, (String, ReturnId, BTreeSet<MembershipId>)>,
     trace: Vec<String>,
@@ -155,13 +163,19 @@ fn login(register: &IdentityRegister, at: &SignIn, now: u64) -> VerifiedProvider
     let first = verified.entry(at.clone()).or_insert_with(|| {
         if at.0 == CORE {
             core_login(register, CORE, &at.1)
+        } else if sign_ins::is_other(at) {
+            sign_ins::other_login(&at.1)
         } else {
             fresh_login(register, at.0, &at.1)
         }
     });
+    let mut sign_in_route = first.sign_in_route.clone();
+    if sign_ins::is_other(at) {
+        sign_in_route.route = sign_ins::other_route(register).0;
+    }
     VerifiedProviderLogin {
         application: first.application.clone(),
-        sign_in_route: first.sign_in_route.clone(),
+        sign_in_route,
         key_set_version: first.key_set_version,
         principal: first.principal.clone(),
         authenticated_at: now - 10,
@@ -236,6 +250,9 @@ impl World {
             back: 0,
             keys: Vec::new(),
             keys_back: 0,
+            signing: false,
+            taken_off: BTreeMap::new(),
+            emptied: BTreeMap::new(),
             codes: codes_of,
             asked: BTreeMap::new(),
             trace: Vec::new(),
@@ -310,9 +327,7 @@ impl World {
         for leaving in [false, true] {
             from(&|world| {
                 let at = (CORE, "alice".to_owned());
-                let cap = world.stepped(&at, StepUpAction::Unlink).unwrap();
-                let binding = cap.binding().unwrap().clone();
-                world.register.unlink_binding(&cap, &binding).unwrap();
+                world.take_off(&at, &at).unwrap();
                 if leaving {
                     world.leave(&(APP_A, "alice".to_owned()), &alice).unwrap();
                 }
@@ -502,6 +517,7 @@ impl World {
             self.shut.remove(&(at.clone(), on.clone()));
             self.used.insert(on);
         }
+        self.what_came_back();
         for (id, row) in self.register.memberships.sorted_iter() {
             if !row.state.is_pair_reserving() {
                 self.ended.insert(id.clone());
@@ -515,6 +531,9 @@ impl World {
     fn step(&mut self, dice: &mut Dice) -> Result<&'static str, IdentityError> {
         if self.linking && dice.one_in(3) {
             return self.link_step(dice);
+        }
+        if self.signing && dice.one_in(2) {
+            return self.sign_in_step(dice);
         }
         let people = self.canonical();
         // Whoever waits for something comes up more often.
@@ -606,9 +625,8 @@ impl World {
                     return Ok("nothing");
                 };
                 self.trace.push(format!("unlink {at:?}"));
-                let cap = self.stepped(at, StepUpAction::Unlink)?;
-                let binding = cap.binding().unwrap().clone();
-                self.register.unlink_binding(&cap, &binding)?;
+                let at = at.clone();
+                self.take_off(&at, &at)?;
                 Ok("unlinked")
             }
             14 => self.hold(dice, &who),
@@ -1788,12 +1806,14 @@ impl World {
     fn check(&mut self) {
         let _steps = Steps(self.trace.clone());
         let sessions = self.observe();
-        for (at, who, _) in &sessions {
+        for (at, who, class) in &sessions {
+            // One that only finishes a leave is of an account that was being left with it.
             assert!(
-                !self
-                    .people(who)
-                    .iter()
-                    .any(|who| self.closed.get(who).is_some_and(|old| old.contains(at))),
+                *class == SubjectSessionClass::Departure
+                    || !self
+                        .people(who)
+                        .iter()
+                        .any(|who| self.closed.get(who).is_some_and(|old| old.contains(at))),
                 "{at:?} signs in as {who:?} again: {:#?}",
                 self.trace
             );
@@ -1930,7 +1950,7 @@ impl World {
             .register
             .memberships_of(who)
             .any(|row| row.state.is_pair_reserving())
-            && row.restored_by_split.is_none()
+            && row.separated_by_split.is_none()
             && !self
                 .register
                 .memberships_of(who)
@@ -2088,6 +2108,8 @@ fn run(seed: u64, steps: u64, starts: &[World], done: &mut BTreeMap<&'static str
             }
         }
     }
+    // Only a copy has one that waits.
+    assert!(world.register.removed_sign_ins_open().is_empty());
     restart(&world, &backups, &listed, done);
 
     let mut other = restore(&listed, backup, &world);
@@ -2135,6 +2157,7 @@ fn restart(
         let (copy, again) = listed.start(backup, world.now).unwrap_or_else(|error| {
             panic!("the copy from after step {after} does not start: {error}")
         });
+        world.keeps_removed(backup, &copy, listed, done);
         if !world.shut.is_empty() {
             let mut started = world.clone();
             started.register = copy;
@@ -2148,6 +2171,11 @@ fn restart(
             }
         }
         *done.entry("restored and started").or_default() += 1;
+        if again.sign_ins > 0 {
+            *done
+                .entry("a restore closed a removed sign-in again")
+                .or_default() += 1;
+        }
         if again.closed {
             *done.entry("a restore closed access again").or_default() += 1;
         }
@@ -2283,4 +2311,402 @@ fn a_compromise_beside_an_undone_merge_closes_nobody_else() {
     assert!(closed(&apart, &alice));
     assert!(!closed(&apart, &alias));
     assert!(apart.session(&product).is_some());
+}
+
+impl World {
+    /// The person who signs in with `at` leaves the account there, and finishes that.
+    fn leaves_for_good(&mut self, at: &SignIn, who: &SubjectId) {
+        self.now += 60;
+        self.leave(at, who).unwrap();
+        self.now += 60;
+        let cap = self.stepped(at, StepUpAction::Leave).unwrap();
+        let account = cap.membership().unwrap().clone();
+        self.register.close_departure(&cap, &account).unwrap();
+        self.observe();
+    }
+
+    /// The RataHQ sign-in of `who`.
+    fn core_sign_in_of(&self, who: &SubjectId) -> Option<SignIn> {
+        let mut sessions = self.sessions().into_iter();
+        let found = sessions.find(|(at, of, _)| at.0 == CORE && of == who);
+        found.map(|(at, ..)| at)
+    }
+
+    fn removes_the_only_sign_in_of(&mut self, who: &SubjectId) {
+        self.now += 60;
+        let at = self.core_sign_in_of(who).unwrap();
+        self.take_off(&at, &at).unwrap();
+        assert_eq!(self.core_sign_in_of(who), None);
+    }
+
+    /// Alice was merged into alias by mistake, who came back by a return. An adjudicator ended
+    /// alias' own account, and they came back once more, to the one that was alice's. They
+    /// removed its only sign-in on purpose, or are `leaving` it. The merge is about to be undone.
+    fn alias_before_the_split(leaving: bool) -> Self {
+        let alias = subject("alias");
+        let mut world = Self::starts().remove(3);
+        let own = world.register.memberships_of(&alias);
+        let own = own.map(|row| row.membership_id.clone()).min().unwrap();
+        world.removes_the_only_sign_in_of(&alias);
+        world
+            .register
+            .transition_membership(
+                &adjudicator(),
+                &own,
+                MembershipTransition::Supersede,
+                "disputed",
+            )
+            .unwrap();
+        world.cut.insert(own);
+        world.observe();
+        world.now += DAY;
+        world.approve(&alias, true, true).unwrap();
+        world.now += 4 * DAY;
+        assert_eq!(world.complete(&alias), Ok("returned"));
+        if leaving {
+            world.now += 60;
+            let at = world.core_sign_in_of(&alias).unwrap();
+            world.leave(&at, &alias).unwrap();
+        } else {
+            world.removes_the_only_sign_in_of(&alias);
+        }
+        world.now += 60;
+        world
+    }
+}
+
+/// The split gives alice her account back, and alias has none any more. Removing a sign-in is not
+/// leaving, so two adjudicators can bring alias back. Leaving afterwards ends that.
+#[test]
+fn whoever_loses_their_last_account_to_a_split_can_come_back() {
+    let alias = subject("alias");
+    let mut world = World::alias_before_the_split(false);
+    world.repair(0).unwrap();
+    world.observe();
+    let live = |row: &MembershipRecord| row.state.is_pair_reserving();
+    assert!(!world.register.memberships_of(&alias).any(live));
+    assert_eq!(
+        world.register.return_ground(&alias),
+        Ok(ReturnGround::NoSignIn)
+    );
+    // Whoever records a compromise of them now still cannot let anybody in.
+    let mut compromised = world.clone();
+    compromised.compromise(&adjudicator(), &alias).unwrap();
+    assert_eq!(
+        compromised.register.return_ground(&alias),
+        Ok(ReturnGround::Compromised)
+    );
+    let recorders = &compromised
+        .register
+        .person(&alias)
+        .unwrap()
+        .compromise_recorders;
+    assert_eq!(recorders.len(), 1);
+    world.check();
+    world.now += DAY;
+    world.approve(&alias, true, true).unwrap();
+    world.now += 4 * DAY;
+    assert_eq!(world.complete(&alias), Ok("returned"));
+    let at = world.core_sign_in_of(&alias).unwrap();
+    world.check();
+
+    world.leaves_for_good(&at, &alias);
+    assert_eq!(
+        world.register.return_ground(&alias),
+        Err(refused(ReturnRefusal::NotEligible))
+    );
+    rows_roundtrip(&world.register);
+}
+
+/// Alias was leaving the account that the split takes. They can still finish that, and get no way
+/// back, neither then nor on a copy from before the split.
+#[test]
+fn a_split_gives_no_way_back_to_whoever_is_leaving() {
+    let alias = subject("alias");
+    let gains_nothing = |register: &IdentityRegister| {
+        assert_eq!(register.person(&alias).unwrap().separated_by_split, None);
+        assert_eq!(
+            register.return_ground(&alias),
+            Err(refused(ReturnRefusal::NotEligible))
+        );
+    };
+    let mut world = World::alias_before_the_split(true);
+    let backup = world.register.clone();
+    let mut listed = restarts::Listed::default();
+    listed.follow(&world.register);
+    world.repair(0).unwrap();
+    world.observe();
+    listed.follow(&world.register);
+    gains_nothing(&world.register);
+    gains_nothing(&listed.start(&backup, world.now).unwrap().0);
+
+    world.now += 60;
+    let at = world.core_sign_in_of(&alias).unwrap();
+    let cap = world.stepped(&at, StepUpAction::Leave).unwrap();
+    let account = cap.membership().unwrap().clone();
+    world.register.close_departure(&cap, &account).unwrap();
+    world.observe();
+    listed.follow(&world.register);
+    gains_nothing(&world.register);
+    gains_nothing(&listed.start(&backup, world.now).unwrap().0);
+}
+
+/// Alias had left their own account on purpose, and held only alice's, by the mistaken merge. The
+/// split takes that, which gives alias nothing.
+#[test]
+fn a_split_gives_no_way_back_to_whoever_had_left() {
+    let alias = subject("alias");
+    let mut world = World::new();
+    let people = world.canonical();
+    world
+        .merge_with(&mut Dice(4), &people, alias.clone(), false)
+        .unwrap();
+    world.observe();
+    world.leaves_for_good(&(APP_A, "alias".to_owned()), &alias);
+    assert!(world.core_sign_in_of(&alias).is_some());
+    world.repair(0).unwrap();
+    world.observe();
+    let person = world.register.person(&alias).unwrap();
+    assert_eq!(person.separated_by_split, None);
+    assert_eq!(
+        world.register.return_ground(&alias),
+        Err(refused(ReturnRefusal::NotEligible))
+    );
+}
+
+/// Alice was merged into alias, and alias into max, by mistake. The split of the second merge gave
+/// alias an account, which a later merge took on to bob, whose own one an adjudicator had ended. Bob
+/// came back to it and removed his only sign-in. When alice gets the account back, bob has lost his
+/// last one and may still ask for a return.
+#[test]
+fn whoever_loses_a_later_copy_of_an_account_may_return() {
+    let (alice, alias) = (subject("alice"), subject("alias"));
+    let mut world = World::new();
+    let [max, bob] = ["max", "bob"].map(|who| {
+        world.accounts.insert(who.to_owned());
+        let sign_in = (CORE, who.to_owned());
+        world
+            .sign_up_with(&mut Dice(0), std::slice::from_ref(&sign_in))
+            .unwrap();
+        world.observe();
+        world.session(&sign_in).unwrap().subject
+    });
+    for who in [&max, &bob, &alias] {
+        let own = world.register.memberships_of(who).next().unwrap();
+        let id = own.membership_id.clone();
+        world
+            .register
+            .transition_membership(&adjudicator(), &id, MembershipTransition::Supersede, "x")
+            .unwrap();
+        world.cut.insert(id);
+    }
+    for (who, into, splits) in [
+        (&alice, &alias, false),
+        (&alias, &max, true),
+        (&alias, &bob, false),
+    ] {
+        world.now += DAY;
+        world
+            .merge_with(&mut Dice(0), std::slice::from_ref(who), into.clone(), false)
+            .unwrap();
+        world.observe();
+        if splits {
+            world.now += DAY;
+            world.repair(1).unwrap();
+            world.observe();
+        }
+    }
+    world.now += DAY;
+    world.approve(&bob, true, true).unwrap();
+    world.now += 4 * DAY;
+    assert_eq!(world.complete(&bob), Ok("returned"));
+    world.observe();
+    world.removes_the_only_sign_in_of(&bob);
+    world.now += DAY;
+    world.repair(0).unwrap();
+    let left = world.register.memberships_of(&bob);
+    assert_eq!(left.filter(|held| !held.state.is_terminal()).count(), 0);
+    assert_eq!(
+        world.register.return_ground(&bob),
+        Ok(ReturnGround::NoSignIn)
+    );
+    rows_roundtrip(&world.register);
+}
+
+/// Alice was merged into alias by mistake, and alias into zed. The RataHQ account that was alice's
+/// goes back to her alone, in both orders of the splits. Alias, who may have come back in between,
+/// keeps the sign-in that the return gave.
+#[test]
+fn a_ratahq_account_goes_back_to_one_person_alone_after_two_mistaken_merges() {
+    let (alice, alias) = (subject("alice"), subject("alias"));
+    for (first, second, returns) in [(1, 0, false), (1, 0, true), (0, 1, false), (0, 1, true)] {
+        let mut world = World::new();
+        let own: Vec<_> = world
+            .register
+            .memberships_of(&alias)
+            .map(|row| row.membership_id.clone())
+            .collect();
+        for id in own {
+            world
+                .register
+                .transition_membership(&adjudicator(), &id, MembershipTransition::Supersede, "x")
+                .unwrap();
+            world.cut.insert(id);
+        }
+        let zed = (CORE, "zed".to_owned());
+        world.accounts.insert(zed.1.clone());
+        world
+            .sign_up_with(&mut Dice(0), std::slice::from_ref(&zed))
+            .unwrap();
+        world.observe();
+        let who = world.session(&zed).unwrap();
+        let (zed, account) = (who.subject.clone(), who.membership().unwrap().clone());
+        world
+            .register
+            .transition_membership(
+                &adjudicator(),
+                &account,
+                MembershipTransition::Supersede,
+                "x",
+            )
+            .unwrap();
+        world.cut.insert(account);
+        for (who, into) in [(&alice, &alias), (&alias, &zed)] {
+            world
+                .merge_with(&mut Dice(4), std::slice::from_ref(who), into.clone(), false)
+                .unwrap();
+            world.observe();
+        }
+        let comes_back = |world: &mut World| {
+            world.now += DAY;
+            world.approve(&alias, true, true).unwrap();
+            world.now += 4 * DAY;
+            assert_eq!(world.complete(&alias), Ok("returned"));
+            world.observe();
+        };
+        world.now += DAY;
+        world.repair(first).unwrap();
+        world.observe();
+        if returns && first == 1 {
+            comes_back(&mut world);
+        }
+        world.now += DAY;
+        world.repair(second).unwrap();
+        world.observe();
+        if returns && first == 0 {
+            comes_back(&mut world);
+        }
+        world.check();
+        let live: Vec<_> = world
+            .register
+            .memberships
+            .sorted_iter()
+            .map(|(_, row)| row)
+            .filter(|row| row.application == application(CORE) && !row.state.is_terminal())
+            .map(|row| row.subject.clone())
+            .collect();
+        let expected = if returns {
+            vec![alice.clone(), alias.clone()]
+        } else {
+            vec![alice.clone()]
+        };
+        let sorted: BTreeSet<_> = live.iter().cloned().collect();
+        assert_eq!(
+            (live.len(), sorted),
+            (expected.len(), expected.into_iter().collect()),
+            "{first} {returns}"
+        );
+        assert_eq!(world.core_sign_in_of(&alias).is_some(), returns);
+        // Whoever has none left can still ask for a return.
+        if !returns {
+            assert_eq!(
+                world.register.return_ground(&alias),
+                Ok(ReturnGround::Split)
+            );
+        }
+        rows_roundtrip(&world.register);
+    }
+}
+
+/// Alice was merged into alias by mistake, and the backup is from then. After the split alias had
+/// a compromise, came back, and may have left for good. The copy knows of the split, so it can be
+/// repeated although alias is compromised there. Alias stays compromised.
+#[test]
+fn a_listed_split_is_repeated_while_the_person_who_goes_on_is_compromised() {
+    let (alice, alias) = (subject("alice"), subject("alias"));
+    for leaves in [false, true] {
+        let mut world = World::new();
+        let people = world.canonical();
+        world
+            .merge_with(&mut Dice(4), &people, alias.clone(), false)
+            .unwrap();
+        world.observe();
+        let mut listed = restarts::Listed::default();
+        listed.follow(&world.register);
+        let backup = world.clone();
+        world.now += 60;
+        world.repair(0).unwrap();
+        world.observe();
+        listed.follow(&world.register);
+        world.now += DAY;
+        world.compromise(&adjudicator(), &alias).unwrap();
+        listed.follow(&world.register);
+        world.now += DAY;
+        world.approve(&alias, true, true).unwrap();
+        world.now += 4 * DAY;
+        assert_eq!(world.complete(&alias), Ok("returned"));
+        world.observe();
+        listed.follow(&world.register);
+        while leaves
+            && let Some((at, ..)) = world
+                .sessions()
+                .into_iter()
+                .find(|(_, who, class)| who == &alias && *class == SubjectSessionClass::Ordinary)
+        {
+            world.leaves_for_good(&at, &alias);
+            listed.follow(&world.register);
+        }
+
+        let mut unknown = backup.clone();
+        unknown.compromise(&adjudicator(), &alias).unwrap();
+        assert!(matches!(
+            unknown.repair(0),
+            Err(IdentityError::ControlNotCurrent { .. })
+        ));
+
+        let mut copy = backup.clone();
+        copy.register = listed.start(&backup.register, world.now).unwrap().0;
+        copy.now = world.now;
+        copy.merges[0].listed = true;
+        let control = |copy: &World| copy.register.person(&alias).unwrap().control();
+        assert_eq!(control(&copy), ControlState::Compromised);
+        if leaves {
+            // Nothing says which of the two left, so the relations are separated and closed.
+            assert_eq!(copy.repair(0), Err(IdentityError::SplitDepartureUndecided));
+            for to in copy.merges[0].split.assignments.values_mut() {
+                if matches!(to, SplitAssignment::AssignTo { .. }) {
+                    *to = SplitAssignment::Ambiguous;
+                }
+            }
+        }
+        // The split ends the compromise of neither of them.
+        let mut both = copy.clone();
+        both.register.persons.get_mut(&alice).unwrap().control = ControlState::Compromised;
+        assert_eq!(both.repair(0), Ok("repeated split"));
+        assert_eq!(
+            both.register.person(&alice).unwrap().control(),
+            ControlState::Compromised
+        );
+        assert_eq!(copy.repair(0), Ok("repeated split"));
+        assert_eq!(control(&copy), ControlState::Compromised);
+        assert!(copy.sessions().iter().all(|(_, who, _)| who != &alias));
+        assert_eq!(
+            copy.register.person(&alice).unwrap().control(),
+            ControlState::Uncontrolled
+        );
+        let person = copy.register.person(&alice).unwrap();
+        assert_eq!(person.disposition(), &PersonDisposition::Canonical);
+        assert_eq!(copy.register.return_ground(&alice), Ok(ReturnGround::Split));
+        rows_roundtrip(&copy.register);
+    }
 }

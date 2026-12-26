@@ -537,7 +537,8 @@ async fn the_adjudicator_opens_reads_and_closes_a_case() {
             "uncertainty": null,
             "open_case": null,
             "person_epoch": state["person_epoch"],
-            "participation_epoch_status": "active"
+            "participation_epoch_status": "active",
+            "removed_sign_ins_open": 0
         })
     );
 

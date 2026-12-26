@@ -218,7 +218,11 @@ required_tests=(
     returns::restore::postgres::a_newer_backup_of_another_line_keeps_what_was_closed
     returns::restore::postgres::a_restored_merge_closes_whoever_holds_the_access
     returns::restore::postgres::a_repeated_split_closes_what_waited
-    returns::restore::postgres::a_split_waits_for_the_closed_person
+    returns::restore::postgres::a_split_does_not_wait_for_the_closed_person
+    returns::restore::postgres::a_split_does_not_wait_for_whoever_left
+    returns::restore::postgres::a_restore_mixes_up_nobodys_last_sign_in
+    returns::restore::postgres::a_restore_fills_no_emptied_account
+    returns::restore::postgres::a_product_gives_itself_nothing_after_two_mistakes
     returns::restore::postgres::a_restored_closing_is_applied_once
     returns::restore::postgres::a_later_split_closes_nobody_again
     returns::restore::postgres::a_repeated_split_lists_whom_it_closed

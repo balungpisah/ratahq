@@ -285,6 +285,7 @@ pub struct ProcessMetrics {
     pub provider_key_routes_failing: Option<u64>,
     pub provider_key_routes_expired: Option<u64>,
     pub startup_splits_pending: Option<u64>,
+    pub startup_removed_sign_ins_open: Option<u64>,
     /// Returns of an account by state.
     pub returns: BTreeMap<String, u64>,
     pub returns_overruling_new: Option<u64>,
@@ -1310,6 +1311,10 @@ pub fn process_metrics(samples: &[MetricSample]) -> Option<ProcessMetrics> {
                 known = true;
                 metrics.startup_splits_pending = Some(count(sample.value));
             }
+            metrics::STARTUP_REMOVED_SIGN_INS_OPEN => {
+                known = true;
+                metrics.startup_removed_sign_ins_open = Some(count(sample.value));
+            }
             metrics::IDENTITY_RETURNS => {
                 known = true;
                 if let Some(state) = sample.label("state") {
@@ -1441,6 +1446,8 @@ enum Eval {
     ProviderKeysExpired,
     /// `ratahq_startup_splits_pending > 0`
     ListedSplitPending,
+    /// `ratahq_startup_removed_sign_ins_open > 0`
+    RemovedSignInOpen,
     /// `ratahq_identity_returns{state="<state>"} > 0`
     Returns(&'static str),
     /// `ratahq_identity_returns_overruling_new > 0`
@@ -1487,6 +1494,8 @@ pub struct Rule {
 
 const RUNBOOK_STEADY: &str = "operations/production-consumer-v1.md#steady-state-operation";
 const RUNBOOK_REMOVALS: &str = "operations/production-consumer-v1.md#the-removals-list";
+const RUNBOOK_REMOVED_SIGN_INS: &str =
+    "operations/production-consumer-v1.md#a-removed-sign-in-that-works-again";
 const RUNBOOK_RETURN: &str = "operations/production-consumer-v1.md#return-of-an-account";
 const RUNBOOK_DATABASE: &str =
     "operations/production-consumer-v1.md#database-preparation-and-least-privilege";
@@ -1792,6 +1801,14 @@ pub static RULES: &[Rule] = &[
         eval: Eval::ListedSplitPending,
     },
     Rule {
+        id: "RataHQRemovedSignInOpen",
+        severity: "warn",
+        summary: "A restore opened a sign-in that its person had removed",
+        runbook: Some(RUNBOOK_REMOVED_SIGN_INS),
+        for_duration: Duration::from_secs(60),
+        eval: Eval::RemovedSignInOpen,
+    },
+    Rule {
         id: "RataHQReturnNoticeDue",
         severity: "warn",
         summary: "An approved return of an account waits for its notice",
@@ -1859,6 +1876,9 @@ pub fn evaluate_alerts(
                 Eval::ListedSplitPending => metrics
                     .and_then(|m| m.startup_splits_pending)
                     .map_or("unknown", |splits| firing(splits > 0)),
+                Eval::RemovedSignInOpen => metrics
+                    .and_then(|m| m.startup_removed_sign_ins_open)
+                    .map_or("unknown", |open| firing(open > 0)),
                 Eval::Returns(state) => metrics
                     .and_then(|m| m.returns.get(state))
                     .map_or("unknown", |returns| firing(*returns > 0)),
@@ -1931,6 +1951,7 @@ ratahq_clock_steps_total{direction="forward"} 2
 ratahq_provider_key_routes{state="failing"} 1
 ratahq_provider_key_routes{state="expired"} 0
 ratahq_startup_splits_pending 1
+ratahq_startup_removed_sign_ins_open 2
 ratahq_identity_returns{state="notice-due"} 1
 ratahq_identity_returns{state="expired"} 0
 ratahq_identity_returns_overruling_new 1
@@ -2061,6 +2082,7 @@ ratahq_http_request_duration_seconds_count{route="/slow"} 10
         assert_eq!(states["RataHQSignInProviderKeyRefreshFailing"], "firing");
         assert_eq!(states["RataHQSignInProviderKeysExpired"], "ok");
         assert_eq!(states["RataHQListedSplitPending"], "firing");
+        assert_eq!(states["RataHQRemovedSignInOpen"], "firing");
         assert_eq!(states["RataHQReturnNoticeDue"], "firing");
         assert_eq!(states["RataHQReturnExpired"], "ok");
         assert_eq!(states["RataHQReturnOverrulesObjection"], "firing");
@@ -2230,6 +2252,7 @@ ratahq_http_request_duration_seconds_count{route="/slow"} 10
                 "ratahq_provider_key_routes{state=\"expired\"} > 0".to_owned()
             }
             Eval::ListedSplitPending => "ratahq_startup_splits_pending > 0".to_owned(),
+            Eval::RemovedSignInOpen => "ratahq_startup_removed_sign_ins_open > 0".to_owned(),
             Eval::Returns(state) => format!("ratahq_identity_returns{{state=\"{state}\"}} > 0"),
             Eval::ReturnsOverruling => "ratahq_identity_returns_overruling_new > 0".to_owned(),
             Eval::ReturnNoticeDue(limit) => {

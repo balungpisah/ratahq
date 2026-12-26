@@ -250,6 +250,7 @@ pub struct Metrics {
     return_objections_refused: AtomicU64,
     provider_key_refresh: [AtomicU64; ProviderKeyRefreshOutcome::ALL.len()],
     splits_pending: AtomicU64,
+    removed_sign_ins_open: AtomicU64,
     provider_key_routes_failing: AtomicU64,
     provider_key_routes_expired: AtomicU64,
     process_start_seconds: f64,
@@ -277,6 +278,7 @@ impl Metrics {
             return_objections_refused: AtomicU64::new(0),
             provider_key_refresh: Default::default(),
             splits_pending: AtomicU64::new(0),
+            removed_sign_ins_open: AtomicU64::new(0),
             provider_key_routes_failing: AtomicU64::new(0),
             provider_key_routes_expired: AtomicU64::new(0),
             process_start_seconds: unix_seconds_f64(),
@@ -329,6 +331,10 @@ impl Metrics {
 
     pub fn set_splits_pending(&self, count: u64) {
         self.splits_pending.store(count, Ordering::Relaxed);
+    }
+
+    pub fn set_removed_sign_ins_open(&self, count: u64) {
+        self.removed_sign_ins_open.store(count, Ordering::Relaxed);
     }
 
     /// Provider routes whose last key refresh failed, and those whose keys ran out.
@@ -519,6 +525,11 @@ impl Metrics {
             out,
             "# HELP ratahq_startup_splits_pending Listed splits still requiring adjudication at startup.\n# TYPE ratahq_startup_splits_pending gauge\nratahq_startup_splits_pending {}",
             self.splits_pending.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "# HELP ratahq_startup_removed_sign_ins_open Sign-ins that their person had removed and that still opened an account at startup.\n# TYPE ratahq_startup_removed_sign_ins_open gauge\nratahq_startup_removed_sign_ins_open {}",
+            self.removed_sign_ins_open.load(Ordering::Relaxed)
         );
         let _ = writeln!(
             out,
@@ -933,11 +944,13 @@ mod tests {
         registry.record_provider_key_refresh(ProviderKeyRefreshOutcome::Failed);
         registry.set_provider_key_status(2, 1);
         registry.set_splits_pending(2);
-        assert!(
-            registry
-                .render()
-                .contains("ratahq_startup_splits_pending 2")
-        );
+        registry.set_removed_sign_ins_open(3);
+        for gauge in [
+            "ratahq_startup_splits_pending 2",
+            "ratahq_startup_removed_sign_ins_open 3",
+        ] {
+            assert!(registry.render().contains(gauge), "{gauge}");
+        }
 
         let rendered = registry.render();
         assert!(

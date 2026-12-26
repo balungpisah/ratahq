@@ -1063,12 +1063,12 @@ A backup is older than what happened after it. Without more, a restore brings ba
 left after the backup was taken, and the content of a record that was erased after it. The
 removals list prevents this. It is one file, kept apart from the database backups, with every
 departure, every cancelled leave, every undone merge, every erasure, every person whose access was
-closed, every account return that is over and every account a person linked or unlinked. At each
-start, before the service answers anybody, it applies what the database lacks. `seed` and the
-offline commands that write do the same before they write. Without a list the service does not
-start.
+closed, every account return that is over, every account a person linked or unlinked and every
+sign-in a person removed. At each start, before the service answers anybody, it applies what the
+database lacks. `seed` and the offline commands that write do the same before they write. Without a
+list the service does not start.
 
-The file format is `ratahq-removals-list/8`. A copy from before a person linked an account still has
+The file format is `ratahq-removals-list/9`. A copy from before a person linked an account still has
 the application's own sign-in to it. The start ends that sign-in again, with its sessions, recovery
 codes and open invitation, before anybody can use it. It does not repeat the link: the person links
 the account anew. Nobody else can: the entry carries keyed checks of who linked it, and a link by
@@ -1086,10 +1086,19 @@ Until then nobody uses the account and nobody links it. It is done as soon as no
 person any more, at the latest at the next start. `startup-removals-settled` counts those that wait
 as `unlinks_waiting` and is then a warning: finish what holds the person.
 
+A copy from before a person removed a sign-in still has it. The start closes it again. If the same
+sign-in came to that account again since, by whatever command, it is left alone. If the copy has no
+other sign-in that works for the account, the removed one stays open, so that nobody is locked out:
+see [a removed sign-in that works again](#a-removed-sign-in-that-works-again). A sign-in works only
+while its provider route is live, and another removed one does not count, so more than one can stay
+open. Only where the person had removed the last one too does the start close them all, because they
+left none knowingly.
+
 A start first ends what the listed splits ended and then applies the links and unlinks, because a
-merged person can link no account again before the split. After the departures it closes the access
-that was closed and stops the returns that are over. It checks the rows by the rules of a start
-before each commit, so it never leaves a database that the next start refuses.
+merged person can link no account again before the split. Then it closes the removed sign-ins. After
+the departures it closes the access that was closed and stops the returns that are over. It checks
+the rows by the rules of a start before each commit, so it never leaves a database that the next
+start refuses.
 
 Each leave has its own identifier.
 The opening and closure share it. A split records the identifiers it cancelled
@@ -1191,14 +1200,13 @@ On `RataHQListedSplitPending`, have two adjudicators repeat each outstanding spl
 using the original evidence. Restart after approval to refresh the startup gauge
 `ratahq_startup_splits_pending` and confirm that it is zero.
 
-A split is refused while one of its people is compromised or in a recovery or return. If the list
-closed the access of the person who goes on, use this order:
-
-1. Bring back the person who goes on, by a recovery or a return.
-2. Repeat the split. If the list also closed the access of the person who is separated, that closing
-   waits for the split and applies in the same step. They are compromised from then on, and whoever
-   recorded it cannot approve their return.
-3. Bring back the person who was separated.
+A split that the list does not know is refused while one of its people is compromised. Every split
+is refused while one of them is in a recovery or return. A listed split can be repeated while a
+person is compromised, because it was decided before the restore. It ends nobody's compromise, so do
+not wait with it. If the list also closed the access of the person who is separated, that closing
+waits for the split and applies in the same step. They are compromised from then on, and whoever
+recorded it cannot approve their return. Bring back each of them afterwards, by a recovery or a
+return. No deployment can finish a return yet, see [return of an account](#return-of-an-account).
 
 The list can name the merged membership that was left without identifying
 which of the two people left it. If approval of a named assignment is refused
@@ -1223,31 +1231,16 @@ write and that is not part of the database or its backups. Then:
 | --- | --- |
 | First start with an empty database | The list is created. |
 | Start with an existing database, and the file is missing | The start is refused. Put back the newest copy. Only if there never was a list, run `ratahq-api removals init`: it creates one from what the database holds. |
-| Normal start | Both sides are compared. The log event `startup-removals-settled` gives the counts: `listed`, `splits_pending`, `departures_applied`, `links_applied`, `unlinks_applied`, `unlinks_waiting`, `access_closed`, `returns_stopped`, `erasures_applied`, `not_present`, `other_content`, `appended`. |
-| A person leaves, closes the departure or cancels the leave, links or unlinks an account, a merge is split, a record is erased, a compromise is recorded, or an account return is stopped or completed | The entry is on disk before the request is answered. If it cannot be written, the request fails and the process stops. The database already holds the change, and the next start adds it to the list or is refused. |
+| Normal start | Both sides are compared. The log event `startup-removals-settled` gives the counts: `listed`, `splits_pending`, `departures_applied`, `links_applied`, `unlinks_applied`, `unlinks_waiting`, `sign_ins_closed`, `sign_ins_left_open`, `access_closed`, `returns_stopped`, `erasures_applied`, `not_present`, `other_content`, `appended`. |
+| A person leaves, closes the departure or cancels the leave, links or unlinks an account, removes a sign-in or adds a removed one again, a merge is split, a record is erased, a compromise is recorded, or an account return is stopped or completed | The entry is on disk before the request is answered. If it cannot be written, the request fails and the process stops. The database already holds the change, and the next start adds it to the list or is refused. |
 | A changed, missing, reordered or foreign line | The start is refused. |
 | The database holds a listed membership id for another person | The start is refused, and the message gives the line. The database went on with an older copy of the list, or without one. Use the list this database ran with, or restore the backup again and start it with the newest list. |
 | `removals_file` is not set | The start is refused. Only a development setup without real people may set `"development_without_removals_list": true` instead; every start then logs the warning `startup-removals-disabled-for-development`, and a restore can undo a removal. |
 
-The restored copy does not know a sign-in from after it was made, and the list does not record
+The restored copy does not know a sign-in from after it was made, and the list does not record new
 sign-ins. Whoever signed in for the first time since then counts as never having signed in: an
 invitation works for them again, also one that the copy still holds open. Before the application
 issues new invitations, check the open ones and find out, from its own records, who had signed in.
-
-A sign-in that a person removed after the copy was made comes back with it and opens the account
-again. The list does not record that either, except where the account was unlinked after the sign-in
-was removed. No command of an operator removes a single sign-in.
-
-1. If the newer database can still be served, read its history before you replace it:
-   `GET /api/v1/management/history?kind=subject-binding-unlinked&from=<time of the backup>`, the
-   time in Unix seconds. Each event names the application and the membership handle, not the person
-   or the sign-in. The restored copy does not have these events.
-2. Have the application tell each of these people, over the contact it has on record, to open `/me`
-   and remove the sign-in again. If the history cannot be read, have it tell everybody who may have
-   removed one since the backup.
-3. If the sign-in may be in the wrong hands, do not wait for the person: an adjudicator records a
-   compromise. That closes every sign-in of the person, not only this one, and a code recovery opens
-   none of them again. The command needs the id of the person, which the history does not show.
 
 To restore: put the **newest** copy of the list in place, then start the restored database or run
 an offline command on it. A listed erasure also erases a record that was corrected or revoked in
@@ -1260,10 +1253,21 @@ author wrote.
 What the list does not do:
 
 - It covers departures, cancelled leaves, undone merges, erasures, closed access, account returns
-  that are over and accounts that were linked or unlinked, nothing else. Of a linked account it
-  repeats only that the application's own sign-in ended, not who linked it. A sign-in, a code
-  recovery, a new passkey or an open return from after the backup is lost, and a sign-in that a
-  person removed since then is back.
+  that are over, accounts that were linked or unlinked and sign-ins that were removed, nothing
+  else. Of a linked account it repeats only that the application's own sign-in ended, not who linked
+  it. A new sign-in, a code recovery, a new passkey or an open return from after the backup is lost.
+- It closes no removed sign-in while the account has no other one that works and was not removed.
+- If a sign-in was removed after a merge, one restore loses that merge and the person then adds the
+  sign-in to one of the two accounts, its removal is over for both. A second restore, from an older
+  backup, can then open it on the other account without a mark.
+- If somebody got a new account by a return and left it for good, a copy from before that account
+  existed does not have it, and they may ask for a return again. Two adjudicators decide about it.
+- If an account went through two mistaken merges and the later one was split first, a split of the
+  earlier one marked `ambiguous` suspends the account but not the one that the later split gave to
+  somebody else. That one is marked, and its product can give itself no permission on it.
+- It does not record that a provider route was withdrawn. If the backup is from before that, the
+  start counts the sign-ins of that route as working. Withdraw the route again only after the people
+  who depend on it have another sign-in.
 - A removal of a membership or record that the restored database does not hold is counted as
   `not_present`; there is nothing to apply. A departure is looked up under every id and subject the
   membership had, so a backup from before a claim or a merge is covered.
@@ -1297,6 +1301,54 @@ an unknown operation, exposes `ratahq_readiness{component="database"} 1`, surviv
 restart with equal reads, and leaves the source instance's results untouched. The rehearsal
 proves the procedure and the binary's behaviour under it; it does not prove a production
 backup's encryption, custody, retention, or timing. Those remain deployment evidence.
+
+#### A removed sign-in that works again
+
+A person removed a sign-in after the backup was made, and had added the one they use now after it
+too. The restored copy has only the removed one. It opens the account again, because closing it
+would lock out somebody who did nothing wrong. This concerns only accounts where nothing else works
+in the copy; every other removed sign-in is closed. If the person had removed several of those that
+the copy has, all of them are open: the copy cannot tell which one is still theirs.
+
+`RataHQRemovedSignInOpen` fires on `ratahq_startup_removed_sign_ins_open`, and
+`startup-removals-settled` is a warning with the same number as `sign_ins_left_open`. Neither says
+whose they are. The person sees it on `/me`, next to the sign-in. An adjudicator sees it in
+`GET /api/v1/management/identity/persons/{subject}` as `removed_sign_ins_open`.
+
+1. If the newer database can still be served, read its history before you replace it:
+   `GET /api/v1/management/history?kind=subject-binding-unlinked&from=<time of the backup>`, the
+   time in Unix seconds. Each event names the application and the membership handle, not the person
+   or the sign-in. The restored copy does not have these events.
+   The startup log names nobody, because no log line names a membership handle. If the history cannot
+   be read, the number says only how many there are. An adjudicator can then read each person whom
+   the application names, and finds `removed_sign_ins_open` on those it concerns.
+2. Have the application tell each of these people, over the contact it has on record, to open `/me`,
+   link the sign-in they use now and remove the marked one. If the history cannot be read, have it
+   tell everybody who may have removed one since the backup.
+3. If the sign-in may be in the wrong hands, do not wait for the person: an adjudicator records a
+   compromise. That closes every sign-in of the person, and a code recovery opens none of them again.
+4. If the person can no longer use the marked sign-in, they cannot do step 2, and a return of the
+   account is refused with `identity-return-not-eligible` while that sign-in works. The way is a
+   compromise first and then a return by two others: whoever recorded the compromise cannot approve
+   the return. **No deployment can finish a return yet**, because it needs a sign-in to RataHQ
+   itself, which does not exist yet. A compromise closes the last sign-in, and until then nobody can
+   let the person in again. So if the sign-in is not in the wrong hands, wait with recording the
+   compromise until a return can be finished.
+
+Once another sign-in that was not removed works for the account, the next start closes the marked
+ones, also if their person does nothing. The gauge is set at a start: restart after people have
+acted, and confirm that it is zero.
+
+**Zero does not prove that the owner is back.** Whoever holds the marked sign-in can add another one,
+and the next start then closes only the marked one. Ask the person, over the contact on record,
+whether they can sign in and know every sign-in on their page.
+
+**A restore does not undo a removal**, also not one that a thief made. The list repeats what was done
+last and cannot know who did it. If somebody else removed the owner's sign-ins, the way back is a
+compromise, where the thief can still sign in, and then a return of the account. No deployment can
+finish a return yet, because it needs a sign-in to RataHQ itself, which does not exist yet. Record
+the compromise all the same, since it keeps the thief out, and tell the owner that they have to wait
+for the return.
 
 ## Rollback
 

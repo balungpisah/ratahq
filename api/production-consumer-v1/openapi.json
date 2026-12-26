@@ -4778,6 +4778,7 @@
                       "claim_id": "claim-one",
                       "participation_epoch": 1,
                       "state": "disputed",
+                      "disputed": true,
                       "lifecycle_event_ids": [
                         "event-one"
                       ]
@@ -5623,7 +5624,7 @@
     "/subject/claims/{claim_id}/contest": {
       "post": {
         "operationId": "contestSubjectClaim",
-        "description": "Signed-in subject directly records a Dispute lifecycle event on a claim naming their own membership.",
+        "description": "The signed-in person disputes a claim about their own membership, also one that the platform made final. A claim that is withdrawn, corrected, superseded, revoked, expired or already disputed is 422 lifecycle-transition-invalid.",
         "security": [
           {
             "subjectSession": []

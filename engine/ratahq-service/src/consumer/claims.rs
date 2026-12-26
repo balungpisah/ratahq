@@ -294,9 +294,17 @@ pub(super) struct StoredContributionClaim {
     pub(super) participation_epoch: u64,
     pub(super) state: ContributionClaimState,
     /// Orthogonal to substantive eligibility: `true` means a Finality event has been applied and
-    /// the record refuses further lifecycle. `state == Final` is only ever written together with
-    /// `finalized == true`; a record that says otherwise is not this format.
+    /// the application changes the record no more, except that it may withdraw it while it is
+    /// disputed. Its person may still dispute it. `state ==
+    /// Final` is only ever written together with `finalized == true`; a record that says otherwise
+    /// is not this format.
     pub(super) finalized: bool,
+    /// This claim, or one that it replaces, was disputed, and nobody has settled that. It stays
+    /// whatever the application does to the claim. Nothing ends a dispute yet.
+    pub(super) disputed: bool,
+    /// The claim that replaced this one, whatever happened to this one since. There is only one,
+    /// so that a dispute about it cannot be passed by naming another.
+    pub(super) replaced_by: Option<String>,
     pub(super) lifecycle_event_ids: Vec<String>,
 }
 
@@ -433,6 +441,8 @@ pub(crate) struct LifecycleEventRows {
     pub claim: Option<ratahq_store::StoredContributionRecord>,
     pub event: Option<ratahq_store::StoredContributionRecord>,
     pub replacement_claim: Option<ratahq_store::StoredContributionRecord>,
+    /// The claim's person sent it from their own page, and not the application.
+    pub by_person: bool,
 }
 
 impl RataHqService {
@@ -475,6 +485,8 @@ impl RataHqService {
             participation_epoch: command.expected_participation_epoch,
             state: ContributionClaimState::Active,
             finalized: false,
+            disputed: false,
+            replaced_by: None,
             lifecycle_event_ids: Vec::new(),
         };
         self.client_authority_mut().stage_contribution_record(
@@ -540,12 +552,33 @@ impl RataHqService {
                 "event identifier already names a different lifecycle event",
             );
         }
-        let replacement = rows
+        let mut replacement = rows
             .replacement_claim
             .as_ref()
             .map(decode_contribution_claim)
             .transpose()?;
-        let next_state = lifecycle_next_state(&mut stored, &command.event, replacement.as_ref())?;
+        let next_state = lifecycle_next_state(
+            &mut stored,
+            &command.event,
+            replacement.as_ref(),
+            rows.by_person,
+        )?;
+        // What replaces a claim that was ever disputed is held with it. A later replacement finds
+        // the mark there, so a chain is held too.
+        let held = replacement.as_mut().filter(|_| stored.disputed);
+        if let (Some(held), Some(row)) = (held, rows.replacement_claim) {
+            held.state = ContributionClaimState::Disputed;
+            held.disputed = true;
+            held.lifecycle_event_ids
+                .push(command.event.event_id.clone());
+            self.client_authority_mut().stage_contribution_record(
+                ratahq_store::ContributionRecordKind::Claim,
+                row.record_key,
+                row.scope_key,
+                encode(held)?,
+                Some(held.projection_fields()),
+            )?;
+        }
         stored
             .lifecycle_event_ids
             .push(command.event.event_id.clone());
@@ -818,6 +851,7 @@ pub(super) fn decode_contribution_claim(
             != contribution_scope_key(tenant_id, application_id, &stored.claim.envelope.subject)
         || stored.participation_epoch == 0
         || (stored.state == ContributionClaimState::Final && !stored.finalized)
+        || !marks_fit(&stored)
         || validate_typed_claim(&stored.claim).is_err()
         || stored.claim.envelope.protected_origin_attribution != platform_authority
         || stored.claim.envelope.accountable_operator != platform_authority
@@ -1200,22 +1234,36 @@ fn validate_lifecycle_event(event: &ContributionLifecycleEvent) -> Result<(), Se
     Ok(())
 }
 
-fn claim_is_terminal(stored: &StoredContributionClaim) -> bool {
-    stored.finalized || stored.state == ContributionClaimState::Final
+/// A disputed claim always has the mark, and one that counts never does. A replaced claim names what
+/// replaced it.
+fn marks_fit(stored: &StoredContributionClaim) -> bool {
+    match stored.state {
+        ContributionClaimState::Disputed => stored.disputed,
+        ContributionClaimState::Active | ContributionClaimState::Final => !stored.disputed,
+        ContributionClaimState::Superseded => stored.replaced_by.is_some(),
+        _ => true,
+    }
 }
 
 fn lifecycle_next_state(
     stored: &mut StoredContributionClaim,
     event: &ContributionLifecycleEvent,
     replacement: Option<&StoredContributionClaim>,
+    by_person: bool,
 ) -> Result<ContributionClaimState, ServiceError> {
-    if claim_is_terminal(stored) {
+    // Taking a claim back while it is disputed is in the person's favour, so "final" does not stop
+    // that. Only a person can have disputed a final claim.
+    let taken_back = event.kind == ContributionLifecycleKind::Withdrawal
+        && stored.state == ContributionClaimState::Disputed;
+    if stored.finalized && !by_person && !taken_back {
         return consumer_refusal(
             "lifecycle-transition-invalid",
-            "Finality is terminal and cannot be reopened",
+            "the application made this claim final and no longer changes it",
         );
     }
-    if stored.lifecycle_event_ids.len() >= MAX_LIFECYCLE_EVENTS_PER_CLAIM {
+    // The application fills this history, so its bound must never stop the person, nor whoever will
+    // decide about a dispute.
+    if !by_person && stored.lifecycle_event_ids.len() >= MAX_LIFECYCLE_EVENTS_PER_CLAIM {
         return consumer_refusal(
             "input-bound-exceeded",
             "the claim has reached its bounded lifecycle event history",
@@ -1245,19 +1293,37 @@ fn lifecycle_next_state(
                     "Supersession requires a distinct eligible replacement claim for the same subject",
                 );
             }
+            if stored.replaced_by.is_some() {
+                return consumer_refusal(
+                    "lifecycle-transition-invalid",
+                    "this claim was replaced before; replace the claim that replaced it",
+                );
+            }
+            // It would be held as disputed, and the application no longer changes a final claim.
+            if stored.disputed && replacement.is_some_and(|replacement| replacement.finalized) {
+                return consumer_refusal(
+                    "lifecycle-transition-invalid",
+                    "a final claim cannot replace one that was disputed",
+                );
+            }
+            stored.replaced_by = Some(replacement_id.to_owned());
             stored.state = ContributionClaimState::Superseded;
         }
         ContributionLifecycleKind::Dispute => {
             // Only an eligible claim can be contested. Disputed payloads are disclosed, so a
             // Dispute must never move a withdrawn, corrected, superseded, revoked, or expired
             // claim back into view; a repeat Dispute adds nothing but history.
-            if stored.state != ContributionClaimState::Active {
+            if !matches!(
+                stored.state,
+                ContributionClaimState::Active | ContributionClaimState::Final
+            ) {
                 return consumer_refusal(
                     "lifecycle-transition-invalid",
-                    "Dispute applies only to an active claim",
+                    "Dispute applies only to an active or final claim",
                 );
             }
             stored.state = ContributionClaimState::Disputed;
+            stored.disputed = true;
         }
         ContributionLifecycleKind::Revocation => {
             stored.state = ContributionClaimState::Revoked;
@@ -1266,6 +1332,12 @@ fn lifecycle_next_state(
             stored.state = ContributionClaimState::Expired;
         }
         ContributionLifecycleKind::Finality => {
+            if stored.disputed {
+                return consumer_refusal(
+                    "lifecycle-transition-invalid",
+                    "a claim whose dispute is not settled cannot be made final",
+                );
+            }
             stored.finalized = true;
             if stored.state == ContributionClaimState::Active {
                 stored.state = ContributionClaimState::Final;
@@ -1352,6 +1424,80 @@ mod lifecycle_wire_tests {
             lifecycle_fingerprint(&first)?,
             lifecycle_fingerprint(&different_event)?
         );
+        Ok(())
+    }
+
+    fn stored_claim(
+        state: &str,
+        events: &[String],
+    ) -> Result<StoredContributionClaim, ServiceError> {
+        let period = serde_json::json!({"starts_at_unix_seconds": 1, "ends_at_unix_seconds": 9});
+        serde_json::from_value(serde_json::json!({
+            "claim": {
+                "claim_id": "claim-static-fixture",
+                "signal_type": "test:affirmation/v1",
+                "evidence_kind": ContributionEvidenceKind::HumanTestimony,
+                "category": ContributionClaimType::Affirmation,
+                "origin": ContributionOrigin::Human,
+                "envelope": {
+                    "actor": "actor", "subject": "member", "activity_context": "context",
+                    "protected_origin_attribution": "origin", "witness_source": "source",
+                    "vantage": null, "authority": "authority",
+                    "audience_purpose": ContributionPurpose::LivingRecord,
+                    "evidence_uris": [], "known_gaps": "none",
+                    "activity_at_unix_seconds": 1, "observed_at_unix_seconds": 1,
+                    "claimed_at_unix_seconds": 1, "book_open_at_unix_seconds": 1,
+                    "consent_grant_id": "grant", "consent_recipient": "recipient",
+                    "consent_period": period, "contest_path": "path",
+                    "sensitivity": ContributionSensitivity::MemberVisible,
+                    "processing_basis": "basis", "jurisdiction": "place",
+                    "affected_parties": [], "accountable_operator": "operator",
+                },
+                "domain": null, "claim_text": null, "basis": null, "modifier": null,
+                "stake": null, "outcome": null, "criteria": null, "role_label": null,
+                "period": null, "assisted_by": null, "supersedes": null, "value": null,
+                "incentive_context": null,
+            },
+            "participation_epoch": 1,
+            "state": state,
+            "finalized": state == "final",
+            "disputed": false,
+            "replaced_by": null,
+            "lifecycle_event_ids": events,
+        }))
+        .map_err(|error| ServiceError::DurableStateUnreadable {
+            detail: error.to_string(),
+        })
+    }
+
+    /// The application has filled the history of its claim. That is its own limit, and the person
+    /// can still dispute the claim.
+    #[test]
+    fn a_full_history_stops_only_the_application() -> Result<(), ServiceError> {
+        let events: Vec<_> = (0..MAX_LIFECYCLE_EVENTS_PER_CLAIM)
+            .map(|index| format!("event-{index}"))
+            .collect();
+        let full = |state: &str| stored_claim(state, &events);
+        let event = command(1).event;
+        for state in ["active", "final"] {
+            assert!(matches!(
+                lifecycle_next_state(&mut full(state)?, &event, None, false),
+                Err(ServiceError::ConsumerRefused { .. })
+            ));
+            assert_eq!(
+                lifecycle_next_state(&mut full(state)?, &event, None, true)?,
+                ContributionClaimState::Disputed
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_replaced_claim_names_its_replacement() -> Result<(), ServiceError> {
+        let mut replaced = stored_claim("superseded", &[])?;
+        assert!(!marks_fit(&replaced));
+        replaced.replaced_by = Some("claim-replacement".to_owned());
+        assert!(marks_fit(&replaced));
         Ok(())
     }
 

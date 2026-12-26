@@ -18,6 +18,7 @@ mod linked_accounts;
 mod passkeys;
 mod person_controls;
 mod recovery;
+mod removed_sign_ins;
 mod returns;
 mod served_page;
 
@@ -765,6 +766,43 @@ async fn link_takes_its_own_fresh_login_and_a_principal_bound_elsewhere_reveals_
     assert!(
         !text.contains("subject-bob") && !text.contains("subject-dave"),
         "{text}"
+    );
+}
+
+/// Bob has two sign-ins and is signed in. Once their provider's route is gone, no login comes
+/// through either, so neither counts as another one that is left.
+#[tokio::test]
+async fn unlink_counts_no_sign_in_whose_provider_is_gone() {
+    let world = world().await;
+    let (_, invitation) = world.invitations[0].clone();
+    let cookie = signed_in(&world, APP, &invitation).await;
+    let cookie = step_up(&world, &cookie, "link").await;
+    let cookie = link_with(&world, &cookie, "idp-sub-bob-second").await.1;
+    let cookie = cookie.unwrap();
+    let told = async |world: &World| {
+        let (_, listed) = bindings(world, &cookie).await;
+        let mut told: Vec<_> = listed["bindings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["unlink_consequence"].as_str().unwrap().to_owned())
+            .collect();
+        told.sort();
+        told
+    };
+    assert_eq!(
+        told(&world).await,
+        ["ends-this-session", "removes-one-sign-in"]
+    );
+    let path =
+        format!("/api/v1/management/identity/applications/{APP}/provider-routes/{ROUTE}/withdraw");
+    let command = json!({"created_at_unix_seconds": world.clock.load(Ordering::SeqCst)});
+    let withdrawal = command_request(&path, command, &world.manager, "both-lose-their-route-key");
+    let (status, _, response) = send(&world.app, withdrawal).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(
+        told(&world).await,
+        ["removes-last-sign-in", "removes-last-sign-in"]
     );
 }
 

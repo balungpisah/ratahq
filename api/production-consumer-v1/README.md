@@ -80,7 +80,9 @@ A split proposal names in `left_without_sign_in` each person it separates again,
 to filing it, to reading it and to deciding it. Approval leaves them without any sign-in. Only the
 return of the account can give one back; no application invitation, recovery or claim does. **No
 deployment can finish a return yet**: it needs a sign-in to RataHQ itself, which does not exist yet. This is a
-notice for both adjudicators, not a refusal; it is absent when a split separates nobody. When a
+notice for both adjudicators, not a refusal; it is absent when a split separates nobody. If the split
+takes the last account of the person who continues, that person can come back by a return in the same
+way, unless they had left their own accounts; the field does not name them. When a
 split marks everything of the merged person `ambiguous`, nobody restores them: `not_restored` names
 them, they get no account back, and the merge cannot be split a second time. The exception is the
 split of a restored database where it is unknown who left: `ambiguous` separates the two people
@@ -357,12 +359,19 @@ departure session steps up again with the account that left.
   `subject-binding-linked` by handle.
 - `GET /subject/bindings` lists the membership's provider sign-in methods by a per-session
   `binding_ref` (never a binding id) with `unlink_consequence`: `removes-last-sign-in`,
-  `ends-this-session` or `removes-one-sign-in`. `POST /subject/bindings/unlink`
+  `ends-this-session` or `removes-one-sign-in`. Another method counts as one that is left only
+  while a login can come through it: one whose provider route was withdrawn does not.
+  `POST /subject/bindings/unlink`
   (`{binding_ref, acknowledged_consequence}`, `unlink` step-up, `Idempotency-Key`) must
   acknowledge exactly the current consequence (`409 subject-confirmation-required`); a
   reference not shown in this session is `404 not-found`. It writes `subject-binding-unlinked`
   by handle; `session_ended` says whether this session ended (otherwise the response sets the
   rotated session cookie).
+  A method the person removed stays removed when the service is restored from an older backup.
+  Where that backup has no other method that works for the account and was not removed too, it works
+  again, so that nobody is locked out: `removed_before_restore` is then `true`, for more than one
+  method if the person had removed several, and the person can remove it again. Once another one
+  works, the next start of the service closes it.
 - `GET /subject/record` (ordinary or rights session; read-only; no step-up) is the person's own
   record at the application they signed in through: exactly that one membership (never the
   person's memberships in another application or tenant), with its state and, unless
@@ -375,8 +384,8 @@ departure session steps up again with the account that left.
   With `?account=` it is the record of a linked account instead (below).
 - `POST /subject/claims/{claim_id}/contest` (ordinary or rights session; `x-csrf-token`,
   `Idempotency-Key`; optional `{reason}`, at most 512 bytes) records a `Dispute` lifecycle event on
-  a claim about this membership and returns the lifecycle receipt platforms get. A claim that is not
-  about this membership is `404 claim-not-found`.
+  a claim about this membership and returns the lifecycle receipt platforms get. It must be active
+  or final. A claim that is not about this membership is `404 claim-not-found`.
 - `GET /subject/grants` lists the membership's presentation grants with the current
   `consent_revision`. `POST /subject/grants` creates one (it needs a fresh step-up, not
   one for a passkey action, and rotates the session), `POST /subject/grants/{grant_id}/narrow` shortens its `period`, and
@@ -518,7 +527,9 @@ invitation can do it.
    `GET /subject/returns/request-code`. The person gives the `request_code` to each of the two
    adjudicators themselves. It names a provider account, is valid for seven days and gives no access.
 2. One adjudicator reads `GET /management/identity/persons/{subject}/return` and files
-   `POST /management/identity/return-proposals`. The answer names the open proposal and the open return
+   `POST /management/identity/return-proposals`. Both adjudicators see what can come back. An account
+   with `linked: true` is one that the person linked: its product's sign-in ended then, so nobody
+   opens it unless it comes back. The answer names the open proposal and the open return
    of the person (`open_proposal_id`, `open_return_id`): there is one at a time, and the refusal of
    another filing names it too. A second approves with the code the person gave
    *them* (`409 identity-return-request-code-mismatch`) and, where required, their own check of the
@@ -573,10 +584,32 @@ semantic event; receipt time is assigned by the service and does not participate
 fingerprint. Unknown top-level fields are refused as `malformed-request`; retired or
 renamed fields are never accepted as aliases.
 
-Dispute applies only to an active claim; a repeat Dispute, or a Dispute of a withdrawn,
+An application's Dispute applies only to an active claim; a repeat Dispute, or a Dispute of a withdrawn,
 corrected, superseded, revoked, expired, or finalized claim, is `lifecycle-transition-invalid`.
+Finality means only that the application no longer changes the claim: every later event of the
+application is `lifecycle-transition-invalid`, with one exception below, and the person can still
+contest a final claim from their own page. A claim whose dispute is not settled cannot be made final. Nobody can settle or
+take back a dispute yet, and an application never can. It may still withdraw, correct, supersede,
+revoke or expire its own disputed claim. If the claim was final, it may only withdraw it, and only
+while it is `disputed`; the claim stays final and nothing else can be done with it afterwards.
 Supersession requires a distinct replacement that is active (or finalized while active) for the
-same subject. One claim accepts at most 64 lifecycle events; the next is `input-bound-exceeded`.
+same subject. A claim is replaced once: what comes later replaces its replacement, and a second
+Supersession of the same claim is refused, whatever happened to it in between. What replaces a claim that was ever disputed becomes `disputed` in the same commit,
+also when the old claim was withdrawn first, and so does whatever replaces that one. The
+supersession event is then in the `lifecycle_event_ids` of both claims. The dispute state and the
+person's record say in `disputed` whether a claim, or one that it replaces, was disputed; it stays
+true whatever happens to the claim. A final claim cannot replace one that was ever disputed, because
+that would change it: name a claim that is not final.
+
+Known limit: an application that withdraws a disputed claim and submits a new one, without a
+Supersession between them, gets a claim that is not disputed. RataHQ cannot tell that the two belong
+together. The person can dispute the new claim too, and their page keeps showing the old one as
+disputed.
+
+Once a claim has 64 lifecycle events, the next one that an application sends is
+`input-bound-exceeded`. Every event in the claim's history counts, also a dispute by its person and
+the Supersession that made it `disputed`, so fewer than 64 may be left for the application. The
+limit never refuses a dispute that the person files from their own page.
 
 Passport reads are authenticated projections bound to one tenant, calling application,
 owner-presented consent grant, purpose, recipient, and period. Sharing records between

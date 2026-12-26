@@ -35,8 +35,12 @@ let leaves: Array<{ application: string; membership_handle: string }>;
 /** The account whose record the last confirmation opened. */
 let opened: string | null;
 let refusal: Record<string, unknown> | null;
+/** More claims about the person's own account. */
+let more: Array<Record<string, unknown>>;
 /** How long a confirmation holds, in seconds. */
 let holds: number;
+/** The sign-in methods of the session's account. */
+let methods: Array<Record<string, unknown>>;
 /** What the service says now that unlinking the account at shop ends. */
 let preview: Record<string, unknown>;
 
@@ -49,6 +53,7 @@ function read(path: string): Response {
   const about = url.searchParams.get("account");
   if (url.pathname === `${SUBJECT}/session`) return json(session);
   if (url.pathname === `${SUBJECT}/accounts`) return json({ accounts });
+  if (url.pathname === `${SUBJECT}/bindings`) return json({ bindings: methods });
   if (url.pathname === `${SUBJECT}/open-leaves`) return json({ leaves });
   if (url.pathname === `${SUBJECT}/passkeys`) {
     const phone = { passkey: "p-1", name: "Phone", added_at_unix_seconds: 1, synced: true };
@@ -68,7 +73,7 @@ function read(path: string): Response {
           application: about ? "shop" : "ratahq",
           membership_handle: about ?? OWN,
           state: "active",
-          projection: { claims: [claim] },
+          projection: { claims: about ? [claim] : [claim, ...more] },
         },
       ],
     });
@@ -99,7 +104,9 @@ beforeEach(() => {
   leaves = [];
   opened = null;
   refusal = null;
+  more = [];
   holds = 300;
+  methods = [];
   preview = {
     application: "shop",
     membership_handle: SHOP,
@@ -172,6 +179,22 @@ describe("Linked accounts on the person's page", () => {
     await openTab(/Memberships/);
     await screen.findByText("Connected Sign-In Methods");
     expect(screen.queryByText("Your Accounts")).toBeNull();
+  });
+
+  it("offers to contest a final claim and still says what was disputed", async () => {
+    const claim = { signal_type: "test:affirmation/v1", contest_path: "contest" };
+    more = [
+      { ...claim, claim_id: "final-one", state: "final", finalized: true, disputed: false },
+      { ...claim, claim_id: "taken-back", state: "withdrawn", finalized: false, disputed: true },
+      { ...claim, claim_id: "open-dispute", state: "disputed", finalized: true, disputed: true },
+    ];
+    await openTab(/My Record/);
+    await screen.findByText("final-one");
+    press("Contest claim final-on");
+    await waitFor(() => expect(last().path).toContain("final-one/contest"));
+    expect(screen.queryByRole("button", { name: "Contest claim taken-ba" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Contest claim open-dis" })).toBeNull();
+    expect(screen.getAllByText("Was disputed")).toHaveLength(1);
   });
 
   it("opens the record of one account after a confirmation that names it", async () => {
@@ -416,5 +439,23 @@ describe("Linked accounts on the person's page", () => {
     cleanup();
     render(<MeApp />);
     await screen.findByRole("button", { name: "Confirm to stay in shop" });
+  });
+
+  it("says that a removed sign-in works again after a restore", async () => {
+    const method = (binding_ref: string, issuer: string, removed_before_restore: boolean) => ({
+      binding_ref,
+      issuer,
+      current_session: !removed_before_restore,
+      removed_before_restore,
+      unlink_consequence: "removes-one-sign-in",
+    });
+    methods = [
+      method("b-1", "https://now.example", false),
+      method("b-2", "https://removed.example", true),
+    ];
+    await openTab(/Memberships/);
+    await screen.findByRole("button", { name: "Remove https://removed.example" });
+    expect(screen.getAllByText("Works again")).toHaveLength(1);
+    screen.getByText(/You removed this sign-in method before/);
   });
 });

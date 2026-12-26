@@ -29,6 +29,7 @@ pub const IDENTITY_RETURN_OBJECTIONS_REFUSED_TOTAL: &str =
     "ratahq_identity_return_objections_refused_total";
 pub const PROVIDER_KEY_ROUTES: &str = "ratahq_provider_key_routes";
 pub const STARTUP_SPLITS_PENDING: &str = "ratahq_startup_splits_pending";
+pub const STARTUP_REMOVED_SIGN_INS_OPEN: &str = "ratahq_startup_removed_sign_ins_open";
 
 /// Counters whose events happen below the HTTP process. `ratahq-api` renders them; the crate
 /// that sees the event increments them.

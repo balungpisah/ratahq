@@ -98,6 +98,7 @@ export function createStandInApi(contract, meStatic) {
     claim_id: claim,
     participation_epoch: 1,
     state: "active",
+    disputed: true,
     lifecycle_event_ids: [],
   });
   const lifecycle = (id) => ({

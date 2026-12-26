@@ -572,7 +572,7 @@ impl RestoredRegisterView<'_> {
                 .iter()
                 .eq(&attempt.conflicted_adjudicators),
             ControlState::Uncontrolled => {
-                person.restored_by_split.is_some() && attempt.conflicted_adjudicators.is_empty()
+                person.separated_by_split.is_some() && attempt.conflicted_adjudicators.is_empty()
             }
             ControlState::Controlled => attempt.conflicted_adjudicators.is_empty(),
             ControlState::RecoveryHeld => false,

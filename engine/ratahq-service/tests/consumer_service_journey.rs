@@ -2612,7 +2612,11 @@ async fn typed_claim_input_refuses_service_owned_fields() {
 #[tokio::test]
 async fn remediation_persist_01_inactive_finality_keeps_projection_excluded() {
     let (mut service, token) = onboarded().await;
-    for (label, kind, expected_state) in inactive_lifecycle_cases() {
+    // One that is disputed cannot be made final at all.
+    let withdrawn = |(_, kind, _): &(_, ContributionLifecycleKind, _)| {
+        *kind != ContributionLifecycleKind::Dispute
+    };
+    for (label, kind, expected_state) in inactive_lifecycle_cases().into_iter().filter(withdrawn) {
         let claim_id = format!("claim-{label}");
         let prior_id = format!("prior-{label}");
         let final_id = format!("final-{label}");
@@ -2882,15 +2886,18 @@ async fn remediation_persist_01_restart_preserves_finality_disposition() {
         None,
     )
     .await;
-    apply_lifecycle(
-        &mut service,
-        &token,
-        "final-disputed-restart",
-        "claim-disputed-restart",
-        ContributionLifecycleKind::Finality,
-        None,
-    )
-    .await;
+    // Whoever disputed it is still owed an answer, so the application cannot close it.
+    assert_transition_invalid(
+        try_lifecycle(
+            &mut service,
+            &token,
+            "final-disputed-restart",
+            "claim-disputed-restart",
+            ContributionLifecycleKind::Finality,
+            None,
+        )
+        .await,
+    );
     apply_lifecycle(
         &mut service,
         &token,
@@ -2919,7 +2926,7 @@ async fn remediation_persist_01_restart_preserves_finality_disposition() {
         .find(|signal| signal.claim.claim_id == "claim-disputed-restart")
         .unwrap();
     assert_eq!(disputed.state, ContributionClaimState::Disputed);
-    assert!(disputed.finalized);
+    assert!(!disputed.finalized);
     assert_eq!(
         restarted
             .read_authority_handle()
@@ -3083,7 +3090,8 @@ async fn remediation_persist_01_dispute_cannot_resurrect_ineligible_claims() {
         assert_eq!(state.state, expected_state);
         assert_eq!(state.lifecycle_event_ids.len(), 1);
     }
-    // A claim finalized while active is terminal, so it cannot be disputed either.
+    // The application has finished with a final claim, so it files no dispute about it either. The
+    // person still can: the tests of their own page show it.
     admit_claim(&mut service, &token, "claim-resurrect-final").await;
     apply_lifecycle(
         &mut service,

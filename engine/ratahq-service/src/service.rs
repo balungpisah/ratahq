@@ -925,6 +925,36 @@ impl RataHqService {
         Ok(())
     }
 
+    /// Close the sign-ins whose removal this copy lacks, `most` in one commit. Answers how many.
+    pub(crate) fn apply_listed_sign_ins(
+        &mut self,
+        listed: &[ratahq_identity::ListedSignIn],
+        most: usize,
+    ) -> Result<u64, ServiceError> {
+        let cap = self.list_capability()?;
+        let applied = self
+            .touch_identity()
+            .apply_listed_sign_ins(&cap, listed, most)?;
+        Ok(applied.closed as u64)
+    }
+
+    /// Whether [`Self::apply_listed_sign_ins`] would change anything.
+    pub(crate) fn lacks_listed_sign_ins(
+        &self,
+        listed: &[ratahq_identity::ListedSignIn],
+    ) -> Result<bool, ServiceError> {
+        let cap = self.list_capability()?;
+        let mut tried = self.identity().clone();
+        Ok(tried.apply_listed_sign_ins(&cap, listed, 1)?.entries > 0)
+    }
+
+    fn list_capability(&self) -> Result<ratahq_identity::RoleCapability, ServiceError> {
+        let actor = ratahq_identity::domain::ActorRef::new("removals-list")?;
+        Ok(self
+            .bootstrap
+            .grant(IdentityActorRole::ConstitutionalPolicyAuthority, actor)?)
+    }
+
     /// End every permission that ends with the link of `account`: those on the account, and
     /// [those elsewhere](Self::end_permissions_elsewhere).
     pub(crate) fn end_unlinked_permissions(

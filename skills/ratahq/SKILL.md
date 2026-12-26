@@ -28,6 +28,9 @@ Use this skill whenever integrating an application with **RataHQ** (Production C
    - Anything else (e.g. `reinstate`, `dispute`) is refused as `400 malformed-request`.
    - `Supersession` requires a distinct, active `replacement_claim_id`.
    - `Correction` must leave `replacement_claim_id` as `null`.
+   - `Finality` means that your application no longer changes the claim. Its person can still dispute it, and while it is disputed you may withdraw it.
+   - A disputed claim cannot be made final, and what replaces one is held as `disputed` too, so a final claim cannot replace one that was ever disputed.
+   - A claim is replaced only once. After that, replace its replacement.
    - **No `Reinstate` verb exists.**
 5. **Membership handles are 32 lowercase hex characters.** Never fabricate handles, never rename `demo_subject` aliases from `bootstrap-summary.json` into handles, and never send emails/phones/names as `account_ref`.
 6. **Current state ≠ recorded state.** A `claim-submitted` business-history row shows state *at commit*; later lifecycle events may have changed it. Always check `/dispute-state` or current lifecycle state.

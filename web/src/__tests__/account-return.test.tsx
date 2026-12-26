@@ -24,9 +24,9 @@ const CANDIDATE = {
   ground: "compromised",
   needs_both_checks: true,
   returnable: [
-    { membership: "mem-core", application: "ratahq", ratahq_account: true, holds: ["leaving", "suspended"] },
-    { membership: "mem-shop", application: "shop", ratahq_account: false, holds: ["leaving", "restricted"] },
-    { membership: "mem-club", application: "club", ratahq_account: false, holds: [] },
+    { membership: "mem-core", application: "ratahq", ratahq_account: true, linked: false, holds: ["leaving", "suspended"] },
+    { membership: "mem-shop", application: "shop", ratahq_account: false, linked: false, holds: ["leaving", "restricted"] },
+    { membership: "mem-club", application: "club", ratahq_account: false, linked: true, holds: [] },
   ],
   superseded_alone: ["mem-old"],
   last_stopped: { return_id: RETURN, stopped_at: 1_799_000_000, by: "somebody-with-objection-code" },
@@ -264,6 +264,11 @@ describe("the adjudicators of a return", () => {
     await screen.findByText("The account was recorded as compromised.", { exact: false });
     expect(screen.getByText("mem-old")).toBeTruthy();
     expect(isDisabled("File the return")).toBe(true);
+    // An account that the person linked is opened by nothing else, so the page says it is one.
+    expect(screen.getAllByText(/The person linked this account/)).toHaveLength(1);
+    await choose("club, linked by the person, membership mem-club", "Comes back");
+    expect(screen.queryByText(/The person linked this account/)).toBeNull();
+    await choose("club, linked by the person, membership mem-club", "Does not come back");
     await choose("shop, membership mem-shop", "Comes back");
     await choose('State "restricted" of mem-shop', "Ends with the return");
     // Only the returned person decides about leaving the product.
@@ -365,6 +370,28 @@ describe("the adjudicators of a return", () => {
     ).toBeTruthy();
     type("Request code from the person", "rr1_mine");
     expect(confirms("Approve proposal")).toContain("closes every sign-in the person has left");
+  });
+
+  it("tells the approver which accounts were linked and stay closed", async () => {
+    const proposal = (memberships: string[]) => ({
+      proposal_id: RETURN,
+      payload_digest: DIGEST,
+      payload: { kind: "return", payload: { memberships } },
+      account: { returnable: CANDIDATE.returnable },
+    });
+    reads[`${IDENTITY}/return-proposals/${RETURN}`] = proposal(["mem-shop"]);
+    await openIdentity();
+    await choose("Proposal type", "Return proposal");
+    type("Proposal ID", RETURN);
+    press("Read proposal");
+    const warning = await screen.findByText(/does not bring back accounts that the person linked/);
+    expect(warning.parentElement?.textContent).toContain("club, membership mem-club");
+    expect(warning.parentElement?.textContent).toContain("nobody opens them");
+    reads[`${IDENTITY}/return-proposals/${RETURN}`] = proposal(["mem-shop", "mem-club"]);
+    press("Read proposal");
+    const said = await screen.findByText(/brings back accounts that the person linked/);
+    expect(said.parentElement?.textContent).toContain("club, membership mem-club");
+    expect(screen.queryByText(/does not bring back accounts/)).toBeNull();
   });
 
   it("says before a split that nobody can finish a return yet", async () => {

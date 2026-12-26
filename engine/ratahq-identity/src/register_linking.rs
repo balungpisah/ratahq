@@ -5,7 +5,9 @@
 //! keeps the membership it declared.
 
 use super::*;
-use crate::subject::{StepUpAction, StepUpProof};
+use crate::subject::StepUpAction;
+#[cfg(any(test, feature = "test-support"))]
+use crate::subject::StepUpProof;
 
 impl IdentityRegister {
     /// Whether the person linked an account in `application`, so that its own sign-in opens

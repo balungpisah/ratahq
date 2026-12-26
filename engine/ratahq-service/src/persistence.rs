@@ -3718,6 +3718,7 @@ impl<S: Store> PersistedService<S> {
             claim,
             event,
             replacement_claim,
+            by_person: false,
         };
         self.run(move |service| service.submit_contribution_lifecycle_event(prepared, rows, now))
             .await
@@ -3912,7 +3913,7 @@ impl<S: Store> PersistedService<S> {
         // Live memory is back at the pre-command state, so a refusal from here on is an
         // ordinary error: the working components and the staged advance drop together
         // (design section 12, F2).
-        let staged_authority = {
+        let (staged_authority, memberships) = {
             let core = &self.service.core;
             let scalars = components
                 .client_auth
@@ -3928,12 +3929,18 @@ impl<S: Store> PersistedService<S> {
                     owner_grants: components.owner_grants.as_mut(),
                 },
             );
-            self.authority.stage(
+            // A change set that could not be captured refuses the command below.
+            let memberships = changes
+                .as_ref()
+                .map(crate::authority_integrity::AuthorityChanges::written_memberships)
+                .unwrap_or_default();
+            let staged = self.authority.stage(
                 core.custody(),
                 &self.operator,
                 candidate_revision,
                 crate::authority_rows::CommitInput { changes, scalars },
-            )?
+            )?;
+            (staged, memberships)
         };
 
         timing.mark("stage");
@@ -4006,6 +4013,7 @@ impl<S: Store> PersistedService<S> {
         self.assert_authority_shadow().await;
         self.publish_read_authority();
         self.clear_poisoned();
+        self.list_sign_ins(&memberships).await?;
         Ok(outcome)
     }
 

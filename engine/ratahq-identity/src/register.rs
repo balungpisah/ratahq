@@ -95,7 +95,7 @@ mod journal;
 pub use journal::{Events, RetainedEvents};
 #[path = "register_rows.rs"]
 mod rows;
-pub use rows::{IDENTITY_COLLECTIONS, RegisterLoader};
+pub use rows::{IDENTITY_COLLECTIONS, MEMBERSHIP as MEMBERSHIP_COLLECTION, RegisterLoader};
 #[path = "register_return.rs"]
 mod account_return;
 #[path = "register_return_listed.rs"]
@@ -112,6 +112,9 @@ pub use unlinking::LinkedAccountChoice;
 mod passkeys;
 #[path = "register_recovery.rs"]
 mod recovery;
+#[path = "register_removed_sign_ins.rs"]
+mod removed_sign_ins;
+pub use removed_sign_ins::{ListedSignIn, ListedSignInsApplied};
 #[path = "register_restore.rs"]
 mod restore;
 #[path = "register_routes.rs"]
@@ -931,7 +934,7 @@ impl IdentityRegister {
                 ordinal: 1,
             },
             person_epoch: 1,
-            restored_by_split: None,
+            separated_by_split: None,
             compromise_recorders: BTreeSet::new(),
             compromise_held_names: BTreeSet::new(),
             closures: BTreeMap::new(),
@@ -1666,15 +1669,17 @@ impl IdentityRegister {
                 }
                 Ok(after)
             }
-            None => self
-                .apply_single_membership_transition(
+            None => {
+                let (after, _) = self.apply_single_membership_transition(
                     cap,
                     membership_id,
                     transition,
                     reason_class,
                     None,
-                )
-                .map(|(after, _)| after),
+                )?;
+                self.end_way_back_after_leave(&membership.subject);
+                Ok(after)
+            }
         }
     }
 
@@ -1984,12 +1989,15 @@ impl IdentityRegister {
             )?;
             register.require_step_up(cap, crate::subject::StepUpAction::Unlink)?;
             require_capability(&cap.role, &[IdentityActorRole::SubjectController], "unlink")?;
+            let removal = random_id("sign-in-removal")?;
             register.transition_binding(
                 &cap.role,
                 binding_id,
                 BindingTransition::Revoke,
                 "unlinked",
-            )
+            )?;
+            register.record_removed_sign_in(binding_id, removal);
+            Ok(())
         })
     }
 
@@ -2378,6 +2386,7 @@ impl IdentityRegister {
             claimed_after: None,
             sign_in_ended_by_link: false,
             link: crate::membership::LinkHistory::default(),
+            removed_sign_ins: BTreeMap::new(),
         };
         self.indexes.record_membership(&record);
         self.memberships.insert(membership_id.clone(), record);
@@ -2502,6 +2511,7 @@ impl IdentityRegister {
         let ordinal = self.next_binding_ordinal;
         let next_ordinal = checked_advance(ordinal, "binding")?;
         let binding_id = BindingId::new(format!("bnd-{ordinal:012}"))?;
+        self.end_removals_of(membership_id, &key, cause);
         let membership = self
             .memberships
             .get(membership_id)
