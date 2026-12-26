@@ -21,3 +21,5 @@ When external contributions open, they will be announced in this file and the
 README. All changes to the public contract go through the gate and fixture
 checks described in `api/production-consumer-v1/README.md`; code changes must
 pass `scripts/verify.sh`.
+
+<!-- Temporary CI skip-path verification; do not merge. -->
