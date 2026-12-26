@@ -357,6 +357,11 @@ jobs:
           echo "$PWD/.ci-python/bin" >> "$GITHUB_PATH"
       - name: Implemented readiness-row gates
         run: bash scripts/test_readiness_gates.sh
+      # Swatinem/rust-cache sets CARGO_INCREMENTAL=0 for clean workspace target caching. Guard
+      # falsification compiles dozens of single-line mutations in a separate disposable target dir,
+      # so incremental compilation cuts its runtime by ~11 min without touching `engine/target`.
+      - name: Re-enable incremental compilation for disposable guard falsification
+        run: echo "CARGO_INCREMENTAL=1" >> "$GITHUB_ENV"
       # Breaks each security guard in a disposable copy and requires its test to notice. It is a step
       # of this required job because a failed job that is not required would not stop a merge;
       # check_gate_wiring.py refuses a workflow in which this step is absent or can be skipped.
